@@ -74,10 +74,16 @@ def against_its_start(ok: dict | None, entries: list) -> dict:
     and two starts when one began closer to the line's time than their spans. It is compared with the earliest of them,
     or the first start when the line said it before any surely began: `same_start` is then True when that is surely
     the start running then, False when surely not (the line said it before uBlock Origin's first start), None when it
-    may not be. A trace that could not be read or placed, or a start without an own icon, compares nothing."""
+    may not be. A trace that could not be read or placed, or a start without an own icon, compares nothing. With no
+    placed "active" to compare (the line never said it, or could not be read or placed), `start` is the last one and
+    `own_icon_at` its own icon, as before #1007, so the record keeps the toolbar's time (#1008)."""
     none = {"own_icon_at": None, "line_active_is": None, "start": None, "running": None, "same_start": None}
-    if ok is None or "at" not in ok or not entries or any("at" not in e for e in entries):
+    if not entries or any("at" not in e for e in entries):
         return none
+    if ok is None or "at" not in ok:
+        last = max(e["start"] for e in entries)
+        own = next((e for e in entries if e["start"] == last and e["icon"] == "own"), None)
+        return {**none, "own_icon_at": own and own["at"], "start": last}
     began: dict[int, list] = {}
     for e in entries:
         began.setdefault(e["start"], e["at"])
@@ -98,13 +104,21 @@ def against_its_start(ok: dict | None, entries: list) -> dict:
 def said_active(c: dict, line: object) -> str:
     """The words of the stderr line of test_first_start_filter.py for one "active" of `line_vs_toolbar` (`c`, the
     top level or `last`), `line` being the tab's placed line trace: a line that never said "active", or could not be
-    read or placed, says so rather than "said 'active'" (OpenCodeReview round 3 on #1008)."""
+    read or placed, says so rather than "said 'active'", with the own icon of the last start, which main printed as
+    "toolbar" (OpenCodeReview round 3 on #1008)."""
+    toolbar = (
+        ""
+        if c["start"] is None
+        else f" (start {c['start']} showed no own icon)"
+        if c["own_icon_at"] is None
+        else f" (own icon of start {c['start']} at {c['own_icon_at']})"
+    )
     if not isinstance(line, list):
-        return "its line could not be read"
+        return "its line could not be read" + toolbar
     if not any(e.get("level") == "ok" for e in line):
-        return "never said 'active'"
+        return "never said 'active'" + toolbar
     if c["line_active_at"] is None:
-        return "said 'active' at a time its trace could not place"
+        return "said 'active' at a time its trace could not place" + toolbar
     if c["start"] is None:
         return f"said 'active' with no start to set it against (line {c['line_active_at']})"
     same = {True: "same start", False: "different starts", None: "maybe different starts"}[c["same_start"]]

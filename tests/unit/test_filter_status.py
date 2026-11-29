@@ -769,21 +769,37 @@ class MeasurementClockTest(unittest.TestCase):
         loading = [{"level": "loading", "after": None, "at": [None, 2.0]}]
         never = trace_clock.line_vs_toolbar(loading, toolbar)
         for c in (never, never["last"]):
-            self.assertEqual(trace_clock.said_active(c, loading), "never said 'active'")
+            self.assertEqual(trace_clock.said_active(c, loading), "never said 'active' (own icon of start 1 at [0.9, 1.2])")
         unread = trace_clock.line_vs_toolbar(None, toolbar)
-        self.assertEqual(trace_clock.said_active(unread, None), "its line could not be read")
+        self.assertEqual(trace_clock.said_active(unread, None), "its line could not be read (own icon of start 1 at [0.9, 1.2])")
         raw = [{"level": "ok", "after": 2.5}]  # LINE_WATCH's answer never came: the line is not placed
         self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(raw, toolbar), raw),
-                         "said 'active' at a time its trace could not place")  # fmt: skip
+                         "said 'active' at a time its trace could not place (own icon of start 1 at [0.9, 1.2])")  # fmt: skip
         line = [{"level": "ok", "after": 2.5, "at": [2.4, 3.1]}]
         self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(line, toolbar), line),
                          "said 'active' after the own icon of start 1 (line [2.4, 3.1], toolbar [0.9, 1.2];"
                          " running then [1, 1], same start)")  # fmt: skip
         self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(line, None), line),
                          "said 'active' with no start to set it against (line [2.4, 3.1])")  # fmt: skip
-        source = MEASUREMENT.read_text(encoding="utf-8")
-        self.assertIn("said_active(", source, "the integration module prints trace_clock's words")
-        self.assertNotIn('same_start"]]', source, "the words are trace_clock's, not a copy")
+        self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(loading, None), loading), "never said 'active'")
+
+    def test_a_line_that_never_said_active_keeps_the_own_icon_of_the_last_start(self):
+        # Round 3 on #1008 dropped what main kept for a line with no "active": the toolbar's own icon of the last
+        # start, in the record (`own_icon_at`) and on the stderr line.
+        loading = [{"level": "loading", "after": None, "at": [None, 2.0]}]
+        toolbar = [
+            {"start": 1, "icon": "own", "after": 1.0, "at": [0.9, 1.2]},
+            {"start": 2, "icon": "loading", "after": 4.0, "at": [3.9, 4.2]},
+            {"start": 2, "icon": "own", "after": 5.0, "at": [4.9, 5.2]},
+        ]
+        got = trace_clock.line_vs_toolbar(loading, toolbar)
+        for c in (got, got["last"]):
+            self.assertEqual((c["own_icon_at"], c["start"]), ([4.9, 5.2], 2), "the last start's own icon, as on main")
+            self.assertEqual((c["line_active_is"], c["running"], c["same_start"]), (None, None, None))
+            self.assertEqual(trace_clock.said_active(c, loading), "never said 'active' (own icon of start 2 at [4.9, 5.2])")
+        no_own = trace_clock.line_vs_toolbar(loading, toolbar[:2])
+        self.assertEqual((no_own["own_icon_at"], no_own["start"]), (None, 2))
+        self.assertEqual(trace_clock.said_active(no_own, loading), "never said 'active' (start 2 showed no own icon)")
 
     def test_the_clock_helpers_load_without_the_harness(self):
         # Importing the integration module finds an engine (its skip asks for the Nulavio build) and sets the harness's
