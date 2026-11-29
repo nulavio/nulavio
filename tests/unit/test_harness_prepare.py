@@ -99,12 +99,15 @@ class PrepareTest(unittest.TestCase):
         self.assertEqual(prefs.parse_user_prefs(overlay).get("browser.download.dir"), value)
         return value
 
-    def assert_comes_back_whole(self, char: str) -> None:
-        session = self.session_in(f"nulavio harness{char}prepare ")
+    def assert_comes_back_whole(self, char: str, in_dry_run: bool = True) -> None:
+        """`char` in the download folder, and with `in_dry_run` in the profile path and the engine path too (real
+        paths, so `char` must be one the filesystem encoding can write)."""
+        tag = char if in_dry_run else ""
+        session = self.session_in(f"nulavio harness{tag}prepare ")
         session.downloads = self.tmp / f"down{char}loads"
         profile = str(session.profile_dir)
-        self.assertIn(char, profile)
-        command = ["/usr/bin/bwrap", "--bind", profile, profile, "--", f"/opt/a{char}b/nulavio", "--profile", profile]
+        self.assertIn(tag, profile)
+        command = ["/usr/bin/bwrap", "--bind", profile, profile, "--", f"/opt/a{tag}b/nulavio", "--profile", profile]
         got, _ = self.prepare(session, command)
         self.assertEqual(got, command)
         self.assertEqual(self.download_dir_in_overlay(session), str(session.downloads))
@@ -133,8 +136,9 @@ class PrepareTest(unittest.TestCase):
 
     def test_a_next_line_in_a_path_comes_back_whole(self):
         # U+0085 (NEL) is a C1 control: written raw, it split the line for the launcher's reader (OpenCodeReview on
-        # #1009).
-        self.assert_comes_back_whole("\x85")
+        # #1009). Only in the download folder, which prepare() never creates: an ASCII filesystem encoding (LC_ALL=C
+        # without UTF-8 mode) cannot write it in a real path (OpenCodeReview round 2 on #1009).
+        self.assert_comes_back_whole("\x85", in_dry_run=False)
 
     def test_js_escapes_every_control_character(self):
         js = harness.Session._js
