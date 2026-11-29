@@ -30,6 +30,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,7 @@ ENTRY_USER = "alice.fixture"
 ENTRY_PASSWORD = "Fixture-Only-9b1d"  # noqa: S105
 EXT_ID = "keepassxc-browser@keepassxc.org"
 KEY_NAME = "nulavio-spike"  # the name typed into KeePassXC's association dialog
+BROWSER_KEY_PREFIX = "KPXC_BROWSER_"  # KeePassXC keeps each browser key in the database's custom data under this
 
 EXT_INFO = """
 const {ExtensionParent} = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
@@ -316,6 +318,30 @@ def extension_state(m) -> dict:
         return {"error_reading": f"{exc}"[:200]}
 
 
+def not_configured_cause(state: dict) -> str:
+    """Why KeePassXC-Browser's popup says "not configured" with the key stored, in the terms of its own code (#815).
+
+    The popup holds no state of its own: each opening asks the background for its status ("get_status"), and the
+    background tests the association with KeePassXC every time (`kpxcEvent.onGetStatus` -> `keepass.testAssociation`),
+    so opening it again is already the extension's own refresh. "Not configured" comes from that test returning false
+    while KeePassXC answers and its database is open; `state` (from `extension_state`) tells which part failed:
+    - the key ring in memory has no key for the database hash it uses ("No saved databases found."), either because
+      it lacks a key that storage holds, or because the hash differs from the one the key was stored under;
+    - or the key is there and the test itself failed: `error` is the extension's message for it, "KeePassXC
+      association failed, try again." when KeePassXC no longer accepts the stored key.
+    """
+    if "error_reading" in state:
+        return f"extension state unreadable: {state['error_reading']}"
+    stored, current = state.get("stored_hashes") or [], state.get("database_hash", "")
+    if not state.get("configured"):
+        if not stored:
+            return "no key stored"
+        if current in stored:
+            return "the key ring in memory lacks the key storage holds for this database"
+        return "the database hash differs from the one the key was stored under"
+    return f"the stored key failed the association test: {state.get('error') or 'no error given'}"
+
+
 POPUP_STATE = (
     "return {text: (document.body.innerText || '').trim().slice(0, 400),"
     " buttons: [...document.querySelectorAll('button')].filter(b => b.offsetParent !== null)"
@@ -441,7 +467,22 @@ def diagnostics(runtime: Path, work: Path) -> dict:
         "proxy_pids": proxies,
         "keepassxc_log": tail(work / "keepassxc.log"),
         "engine_log": tail(work / "engine.log", "keepassxc|proxy|native|qlocalsocket|qstandardpaths"),
+        "saved_browser_keys": saved_browser_keys(work / "spike.kdbx"),
     }
+
+
+def saved_browser_keys(db: Path) -> list[str] | str:
+    """KeePassXC's side of the association: the names of the browser keys in the database file it saved (#815).
+
+    Read with keepassxc-cli from the file on disk, not from the running KeePassXC; only the names are returned,
+    never the keys. A string says why they could not be read.
+    """
+    if not db.exists():
+        return "no database file"
+    out = run(["keepassxc-cli", "export", "-q", "-f", "xml", str(db)], stdin=f"{DB_PASSWORD}\n")
+    if out.returncode != 0:
+        return f"export failed with status {out.returncode}"
+    return re.findall(rf"<Key>{BROWSER_KEY_PREFIX}([^<]*)</Key>", out.stdout)
 
 
 NO_PICTURE = 3  # the exit status of the capture process when the X display could not be read
@@ -693,6 +734,8 @@ def main() -> int:
                 time.sleep(2)
             report["steps"]["popup_after_association"] = {k: after[k] for k in ("text", "buttons")}
             report["steps"]["popup_reloads_after_association"] = reloads
+            if "is connected" not in after["text"] and report["extension_state_after"]:
+                report["not_configured_cause"] = not_configured_cause(report["extension_state_after"][-1])
 
             # 6. autofill on the fixture page (enable "auto-fill single entry" in the extension's own options)
             if info.get("options"):
@@ -734,6 +777,8 @@ def main() -> int:
                 "password_filled": bool(filled) and filled["pass"] == ENTRY_PASSWORD,
             }
             (args.artifacts / "keepassxc-autofill.png").write_bytes(m.screenshot_png())
+            # KeePassXC's side of the association, from the file it saved: compared with the extension's (#815).
+            report["keepassxc_saved_keys_at_end"] = saved_browser_keys(db)
             completed = True
         except BaseException as exc:  # recorded in the report, then raised as it was
             report["error"] = repr(exc)[:300]

@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -614,6 +615,86 @@ class RoundTwoReviewTest(unittest.TestCase):
             mock.patch.object(spike.harness, "wait_until", instant_wait),
         ):
             self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
+
+
+class RoundFourTest(unittest.TestCase):
+    """CI run 46302163779: "not configured" after the key was stored. The report says which part of the extension's
+    own status test failed (#815)."""
+
+    def state(self, **changes):
+        state = {
+            "keepassxc_available": True,
+            "database_closed": False,
+            "configured": True,
+            "error": None,
+            "database_hash": "3d9aecab84b2",
+            "keys_in_memory": 1,
+            "stored_hashes": ["3d9aecab84b2"],
+        }
+        state.update(changes)
+        return state
+
+    def test_a_key_in_memory_that_fails_the_test_is_named_with_the_extensions_error(self):
+        cause = spike.not_configured_cause(self.state(error="KeePassXC association failed, try again."))
+        self.assertEqual(cause, "the stored key failed the association test: KeePassXC association failed, try again.")
+
+    def test_a_key_ring_in_memory_without_the_stored_key(self):
+        cause = spike.not_configured_cause(self.state(configured=False, keys_in_memory=0, error="No saved databases found."))
+        self.assertEqual(cause, "the key ring in memory lacks the key storage holds for this database")
+
+    def test_a_database_hash_other_than_the_stored_keys(self):
+        cause = spike.not_configured_cause(self.state(configured=False, database_hash="e3b0c44298fc"))
+        self.assertEqual(cause, "the database hash differs from the one the key was stored under")
+
+    def test_no_key_stored_and_an_unreadable_state(self):
+        self.assertEqual(spike.not_configured_cause(self.state(configured=False, stored_hashes=[])), "no key stored")
+        self.assertIn("unreadable: boom", spike.not_configured_cause({"error_reading": "boom"}))
+
+    def test_the_state_is_read_with_messages_that_send_nothing_to_keepassxc_and_change_nothing(self):
+        # get_status with internalPoll=true skips testAssociation (background/event.js); the other two only read.
+        script = spike.EXTENSION_STATE
+        self.assertIn('{action: "get_status", args: [true]}', script)
+        self.assertEqual(
+            sorted(re.findall(r'action: "([a-z_]+)"', script)), ["check_database_hash", "get_connected_database", "get_status"]
+        )
+        self.assertEqual(len(re.findall(r"sendMessage\(", script)), 1)  # every message goes through ask()
+        self.assertNotIn(".set(", script)  # storage is only read
+        self.assertNotIn(".remove(", script)
+
+    def test_a_state_that_cannot_be_read_is_noted(self):
+        class Broken:
+            def execute_async(self, script, args=None):
+                raise RuntimeError("no such window")
+
+        self.assertEqual(spike.extension_state(Broken()), {"error_reading": "no such window"})
+
+    def test_keepassxc_saved_keys_are_named_from_the_export_and_never_valued(self):
+        xml = (
+            "<KeePassFile><Meta><CustomData>"
+            "<Item><Key>KPXC_RANDOM_SLUG</Key><Value>x</Value></Item>"
+            "<Item><Key>KPXC_BROWSER_nulavio-spike</Key><Value>secret-public-key</Value></Item>"
+            "</CustomData></Meta></KeePassFile>"
+        )
+        calls = []
+
+        def run(cmd, stdin="", env=None):
+            calls.append((cmd, stdin))
+            return subprocess.CompletedProcess(cmd, 0, stdout=xml, stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(spike, "run", run):
+            db = Path(tmp) / "spike.kdbx"
+            self.assertEqual(spike.saved_browser_keys(db), "no database file")
+            db.write_bytes(b"")
+            self.assertEqual(spike.saved_browser_keys(db), ["nulavio-spike"])
+        self.assertNotIn(spike.DB_PASSWORD, " ".join(calls[0][0]))  # the password goes on stdin, not the command line
+        self.assertEqual(calls[0][1], spike.DB_PASSWORD + "\n")
+
+    def test_an_export_that_fails_is_said(self):
+        failed = mock.Mock(return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="bad"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(spike, "run", failed):
+            db = Path(tmp) / "spike.kdbx"
+            db.write_bytes(b"")
+            self.assertEqual(spike.saved_browser_keys(db), "export failed with status 1")
 
 
 if __name__ == "__main__":
