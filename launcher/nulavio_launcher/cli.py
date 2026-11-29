@@ -308,7 +308,10 @@ def cmd_extensions(args: argparse.Namespace) -> int:
         for ext_id, state in installed.items():
             if ext_id not in {e.id for e in lock.values()}:
                 _out(f"{'(unpinned)':18} {state['version'] or '?':12} {state['name']}")
-        return 0
+        damaged = sorted(ext_id for ext_id, state in installed.items() if state["malformed"])
+        for ext_id in damaged:
+            _err(f"extensions.json of profile '{prof.name}': the entry {ext_id} has a name or version that is not text")
+        return 1 if damaged else 0
     if args.ext_cmd == "fetch":
         keys = args.keys or list(lock)
         for key in keys:

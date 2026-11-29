@@ -907,7 +907,7 @@ class MalformedInputTest(TempHome):
             (check.status, check.detail), ("warn", "host binary cannot be inspected: /usr/lib/h/host: Permission denied")
         )
 
-    def test_an_extension_version_of_another_type_is_listed_as_unknown(self):
+    def test_an_extension_version_of_another_type_is_listed_as_unknown_and_reported(self):
         registry = {
             "addons": [
                 {"id": "x@y", "type": "extension", "location": "app-profile", "version": {"a": 1}, "active": True,
@@ -916,10 +916,18 @@ class MalformedInputTest(TempHome):
         }  # fmt: skip
         self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
         code, out, said = self.cli("extensions", "list", "--profile", "work")
-        self.assertEqual(code, 0, said)
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, "extensions.json", "x@y", "not text")
         unpinned = [line for line in out.splitlines() if line.startswith("(unpinned)")]
         self.assertEqual(len(unpinned), 1, out)
         self.assertEqual(unpinned[0].split(), ["(unpinned)", "?", "x@y"])
+
+    def test_a_well_formed_registry_lists_with_exit_zero(self):
+        registry = {"addons": [{"id": "x@y", "type": "extension", "location": "app-profile", "version": "1.2", "active": True}]}
+        self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
+        code, out, said = self.cli("extensions", "list", "--profile", "work")
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn(["(unpinned)", "1.2", "x@y"], [line.split() for line in out.splitlines()])
 
     def test_extension_text_that_cannot_be_printed_is_listed_as_unknown(self):
         registry = {
@@ -931,7 +939,8 @@ class MalformedInputTest(TempHome):
         }  # fmt: skip
         self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
         code, out, said = self.cli("extensions", "list", "--profile", "work")
-        self.assertEqual(code, 0, said)
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, "x@y", "not text")
         out.encode()  # what a UTF-8 terminal gets
         unpinned = [line for line in out.splitlines() if line.startswith("(unpinned)")]
         self.assertEqual([line.split() for line in unpinned], [["(unpinned)", "?", "x@y"]])

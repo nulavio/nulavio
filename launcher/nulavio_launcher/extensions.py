@@ -198,6 +198,8 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
                 # A version of another type, or one that cannot be printed, is unknown, as for an extension not
                 # registered yet (#675).
                 "version": version if paths.is_text(version) else None,
+                # A name or version present but not text is a damaged entry: `extensions list` says so and exits 1.
+                "malformed": not all(value is None or paths.is_text(value) for value in (name, version)),
                 "active": bool(addon.get("active")),
                 "registered": True,
                 # Engines with autoDisableScopes covering the profile (Mozilla's own builds)
@@ -212,6 +214,14 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
                 continue  # language packs are engine resources, not extensions
             found.setdefault(
                 ext_id,
-                {"id": ext_id, "name": ext_id, "version": None, "active": None, "registered": False, "awaiting_approval": False},
+                {
+                    "id": ext_id,
+                    "name": ext_id,
+                    "version": None,
+                    "malformed": False,
+                    "active": None,
+                    "registered": False,
+                    "awaiting_approval": False,
+                },
             )
     return sorted(found.values(), key=lambda item: item["id"])
