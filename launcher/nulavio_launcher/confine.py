@@ -384,4 +384,11 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     args += ["--chdir", str(home), "--new-session"]
     if supervised:
         args.append("--die-with-parent")
+    # The engine starts at its resolved path, in the engine's folder put back above: a link to it in a hidden folder
+    # (~/.local/bin/nulavio-engine to a build unpacked elsewhere) is not there inside, and bubblewrap could not find
+    # it (#717). A command that does not lead into the engine's folder is left as it is.
+    if command and Path(command[0]).is_absolute():
+        engine = Path(command[0]).resolve()
+        if engine.is_relative_to(engine_dir):
+            command = [str(engine), *command[1:]]
     return [*args, "--", *command]

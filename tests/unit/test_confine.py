@@ -452,6 +452,19 @@ class WrapTest(unittest.TestCase):
         self.assertIn(str(engine.resolve()), self.pairs(args, "--ro-bind"))
         self.assertNotIn(str(self.home.resolve()), self.pairs(args, "--ro-bind"))
 
+    def test_an_engine_reached_through_a_link_in_the_home_folder_starts_at_its_resolved_path(self):
+        # #717: ~/.local/bin/nulavio-engine links to a build unpacked elsewhere. The link is in the hidden home folder,
+        # so it is not there inside: the command must name the engine in its folder, which is put back.
+        (self.engine / "nulavio").write_text("artificial engine\n")
+        link = self.home / ".local/bin/nulavio-engine"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.engine / "nulavio")
+        args = confine.wrap([str(link), "--profile", str(self.profile)], profile_dir=self.profile,
+                            engine_dir=link.resolve().parent, home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
+        self.assertIn(str(self.engine.resolve()), self.pairs(args, "--ro-bind"))
+        self.assertEqual(args[args.index("--") + 1 :],
+                         [str((self.engine / "nulavio").resolve()), "--profile", str(self.profile)])  # fmt: skip
+
     def test_a_link_then_dots_names_the_folder_and_the_way_out(self):
         # A4: ~/Downloads -> disk, then '..' in what follows the link.
         (self.tmp / "disk/x").mkdir(parents=True)
@@ -857,6 +870,25 @@ class RealBubblewrapTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.split(), ["engine-visible"])
         self.assertFalse((engine / "written").exists())
+
+    def test_an_engine_reached_through_a_link_in_the_home_folder_starts(self):
+        # #717 with real bubblewrap: the engine is started through ~/.local/bin/nulavio-engine, a link to a build in
+        # a folder of its own. Before the fix bubblewrap could not find the link inside and the start failed.
+        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home = tmp / "home"
+        profile, engine = home / ".local/share/nulavio/data/profiles/p", home / "opt/nulavio"
+        for folder in (profile, engine, home / ".local/bin"):
+            folder.mkdir(parents=True)
+        (engine / "nulavio").write_text("#!/bin/sh\necho engine-started\n")
+        (engine / "nulavio").chmod(0o700)
+        link = home / ".local/bin/nulavio-engine"
+        link.symlink_to(engine / "nulavio")
+        args = confine.wrap([str(link)], profile_dir=profile, engine_dir=link.resolve().parent, home=home,
+                            binary=confine.bwrap())  # fmt: skip
+        run = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.split(), ["engine-started"])
 
     def test_a_link_before_a_read_only_put_back_is_refused_not_started(self):
         # A1 with real bubblewrap: ~/.local/share is a link and Downloads is in its fonts/, put back read-only. A bind
