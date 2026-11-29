@@ -646,6 +646,26 @@ class RoundFourTest(unittest.TestCase):
         cause = spike.not_configured_cause(self.state(configured=False, database_hash="e3b0c44298fc"))
         self.assertEqual(cause, "the database hash differs from the one the key was stored under")
 
+    def test_a_port_marked_lost_while_keepassxc_shows_available_is_named_and_only_that_is_reconnected(self):
+        lost = self.state(error="Cannot connect to KeePassXC. Check that browser integration is enabled in KeePassXC settings.")
+        self.assertTrue(spike.lost_connection(lost))
+        self.assertEqual(
+            spike.not_configured_cause(lost), "the extension marked its connection lost while it shows KeePassXC available"
+        )
+        # The other states keep their failure: no reconnect for them.
+        for other in (
+            self.state(error="KeePassXC association failed, try again."),
+            self.state(configured=False, error=lost["error"]),
+            {**lost, "keepassxc_available": False},
+            {**lost, "database_closed": True},
+            {"error_reading": "boom"},
+        ):
+            self.assertFalse(spike.lost_connection(other), other)
+
+    def test_the_reconnect_is_what_the_extensions_reload_button_sends(self):
+        # popups/popup.js: #reload-status-button sends {action: 'reconnect'} and nothing else.
+        self.assertEqual(re.findall(r'"action": "([a-z_]+)"', spike.RECONNECT), ["reconnect"])
+
     def test_no_key_stored_and_an_unreadable_state(self):
         self.assertEqual(spike.not_configured_cause(self.state(configured=False, stored_hashes=[])), "no key stored")
         self.assertIn("unreadable: boom", spike.not_configured_cause({"error_reading": "boom"}))

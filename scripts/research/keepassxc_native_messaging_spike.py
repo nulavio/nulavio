@@ -318,6 +318,39 @@ def extension_state(m) -> dict:
         return {"error_reading": f"{exc}"[:200]}
 
 
+# The message KeePassXC-Browser 1.10.4.1 gives a request it sends nothing for because its port is marked lost
+# (`kpErrors.TIMEOUT_OR_NOT_CONNECTED`, `_locales/en/messages.json` errorMessageTimeout).
+NOT_CONNECTED = "Cannot connect to KeePassXC"
+
+# What the extension's own Reload button sends (popups/popup.js, #reload-status-button): `keepass.reconnect()` opens
+# the native port again, exchanges keys and tests the association.
+RECONNECT = """
+const resolve = arguments[arguments.length - 1];
+const w = window.wrappedJSObject || window;
+w.browser.runtime.sendMessage(w.JSON.parse('{"action": "reconnect"}')).then(() => resolve(true), e => resolve(String(e)));
+"""
+
+
+def lost_connection(state: dict) -> bool:
+    """True when KeePassXC-Browser has marked its native port lost while it still shows KeePassXC available.
+
+    In 1.10.4.1 a status request that misses its 500 ms sets `isConnected = false` together with
+    `isKeePassXCAvailable = false` and `isDatabaseClosed = true` (background/keepass.js, getDatabaseHash). A second
+    request sent just before that, and answered just after, sets the last two back (KeePassXC available, database
+    open) but not `isConnected`. From then on getDatabaseHash returns "" without asking KeePassXC, with the
+    not-connected error, so every status test fails and the popup, seeing KeePassXC available and the database open,
+    says "not configured" with a Connect button and no Reload. Only `keepass.reconnect()` sets `isConnected` again.
+    That state reads: available, database open, a key for this database in memory (`configured`, the internal poll
+    does not test the association) and the not-connected error (#815, CI run 46302163779).
+    """
+    return bool(
+        state.get("keepassxc_available")
+        and not state.get("database_closed")
+        and state.get("configured")
+        and str(state.get("error") or "").startswith(NOT_CONNECTED)
+    )
+
+
 def not_configured_cause(state: dict) -> str:
     """Why KeePassXC-Browser's popup says "not configured" with the key stored, in the terms of its own code (#815).
 
@@ -339,6 +372,8 @@ def not_configured_cause(state: dict) -> str:
         if current in stored:
             return "the key ring in memory lacks the key storage holds for this database"
         return "the database hash differs from the one the key was stored under"
+    if lost_connection(state):
+        return "the extension marked its connection lost while it shows KeePassXC available"
     return f"the stored key failed the association test: {state.get('error') or 'no error given'}"
 
 
@@ -717,7 +752,7 @@ def main() -> int:
             # pressed, as before the association, and counted in the report; the popup must still say "connected"
             # and the login page must still be filled. A login page loaded before the popup says "connected" is not
             # filled.
-            reloads = 0
+            reloads = reconnects = 0
             deadline = time.monotonic() + 60
             while True:
                 after = settle_popup(
@@ -728,12 +763,21 @@ def main() -> int:
                 states = report.setdefault("extension_state_after", [])
                 if (state := extension_state(m)) not in states[-1:]:
                     states.append(state)  # each change of the extension's own view, in order
+                # "Not configured" while the extension has marked its connection lost (see `lost_connection`): its
+                # popup shows no Reload button then, so the step sends what that button sends, as for "Cannot
+                # connect", bounded and counted. Any other "not configured" is left as it is and fails the step.
+                lost = "is connected" not in after["text"] and lost_connection(state)
+                if lost and reconnects < 4 and time.monotonic() <= deadline:
+                    m.execute_async(RECONNECT)
+                    reconnects += 1
+                    watcher.note("reconnect sent: the extension had marked its connection lost")
                 close_popup()
                 if "is connected" in after["text"] or time.monotonic() > deadline:
                     break
                 time.sleep(2)
             report["steps"]["popup_after_association"] = {k: after[k] for k in ("text", "buttons")}
             report["steps"]["popup_reloads_after_association"] = reloads
+            report["steps"]["reconnects_after_association"] = reconnects
             if "is connected" not in after["text"] and report["extension_state_after"]:
                 report["not_configured_cause"] = not_configured_cause(report["extension_state_after"][-1])
 
