@@ -18,7 +18,7 @@
 // Rules for contributors (enforced by tests/unit/test_prefs.py):
 //   * never weaken sandboxing, TLS, signature checks, Safe Browsing or updates;
 //   * every pref must exist in the supported engine (integration test);
-//   * no pref may send data to a Nulavio server (there is none).
+//   * no pref may make the browser, on its own, contact a Nulavio server.
 // Values like "@STARTPAGE_URL@" are substituted by the launcher.
 
 // --- Data collection: nothing leaves the machine unless the user opts in ---
