@@ -407,7 +407,12 @@ class Container:
         The handle on P is taken before the mount table is read (#1011 review): a file system mounted over the
         volume before the handle is seen and refused, and one mounted after it is not what the handle reaches, so
         the check reads and writes the record in the volume or not at all. A volume whose folder cannot be opened
-        is not checked, so it is refused, and unmounted when gocryptfs alone is at P (#1011 review, round 2)."""
+        is not checked, so it is refused, and unmounted when gocryptfs alone is at P (#1011 review, round 2). The table
+        is read once before the handle too: another file system already at P is refused without opening it, so a FUSE
+        mount whose directory open never answers does not hold the state lock (round 3)."""
+        gocryptfs, other = self.mount_kinds()
+        if other or not gocryptfs:
+            raise StorageError("storage-failed", "another file system is mounted at the profile's folder")
         try:
             volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError as exc:
@@ -608,7 +613,11 @@ class Container:
         try:
             record = {"profile_id": vault.profile_id, "generation": generation}
             if self._refuse_older(vault, state_dir, new_volume=new_volume) == record:
-                return  # in step already: nothing to write, so a full disk does not refuse it (#1011 review, round 2)
+                # In step already: nothing to write, so a full disk does not refuse it (#1011 review, round 2). The
+                # folder is still synced: a change whose rename landed and whose sync failed ("not-recorded") is made
+                # durable by the next unlock, as the message for it says (round 3).
+                os.fsync(state_dir)
+                return
             # Its own name: the profile's mount and a maintenance mount are two views of one directory.
             tmp = f"state.{os.getpid()}.tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | flags, 0o600, dir_fd=state_dir)
@@ -640,16 +649,22 @@ class Container:
         """Read the record in the volume (`state_dir`: an open handle on its directory) and refuse a
         vault that is another profile's, or older than the record, or one whose record is missing
         (`_refuse_missing`). Returns the record read, None when there is none. A record that is not a regular file
-        (a FIFO) is refused without waiting on it (#1011 review, round 2)."""
+        (a FIFO, a folder) is refused without waiting on it (#1011 review, round 2) and without keeping a handle on
+        it, which would keep the volume busy (round 3)."""
         flags = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open("state.json", os.O_RDONLY | flags, dir_fd=state_dir)
         except FileNotFoundError:
             Container._refuse_missing(vault, new_volume=new_volume)
             return None
-        with os.fdopen(fd, encoding="utf-8") as handle:
+        try:  # checked before it is wrapped: fdopen() of a folder raises and leaves the handle open (round 3)
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise StorageError("storage-failed", "the record is not a regular file")
+            handle = os.fdopen(fd, encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
             state = json.load(handle)
         if state.get("profile_id") != vault.profile_id:
             raise StorageError("wrong-container")

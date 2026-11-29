@@ -1627,6 +1627,84 @@ class VaultFolderTest(StorageCase):
         self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "PermissionError"))
         self.assertFalse(box.mounted())
 
+    def test_an_unlock_after_a_change_whose_record_folder_was_not_synced_syncs_it(self):
+        # A change of the unlock methods whose record was renamed into place but whose folder sync failed says
+        # "not-recorded": unlock once to record it. With the record in step, the check returned without syncing, so
+        # that unlock left the rename as the failed change had, for a power loss to undo (#1011 review, round 3). The
+        # folder is synced now on both paths, also when nothing is written.
+        real_fsync = os.fsync
+
+        def folder(fd: int) -> tuple[int, int] | None:
+            st = os.fstat(fd)
+            return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+        def failing(fd: int) -> None:
+            if folder(fd):
+                raise OSError(errno.EIO, "the folder sync failed")
+            real_fsync(fd)
+
+        synced = []
+
+        def syncing(fd: int) -> None:
+            synced.append(folder(fd))
+            real_fsync(fd)
+
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, again = self._reopened(f"sync-{number}")
+                record = json.loads(box.state_path.read_text())
+                box.state_path.write_text(json.dumps({**record, "generation": record["generation"] - 1}))
+                with mock.patch.object(storage.os, "fsync", side_effect=failing), self.assertRaises(OSError):
+                    box._check_state(again)
+                self.assertEqual(json.loads(box.state_path.read_text()), record)  # renamed into place, not synced
+                if not already_open:
+                    box.unmount()
+                synced.clear()
+                with mock.patch.object(storage.os, "fsync", side_effect=syncing):
+                    box.mount(again)
+                st = os.stat(box.state_path.parent)
+                self.assertIn((st.st_dev, st.st_ino), synced)
+                self.assertTrue(box.gocryptfs_mounted())
+
+    def test_an_unlock_refuses_another_file_system_at_the_folder_without_opening_it(self):
+        # The shortcut opened P before it read the mount table: a FUSE mount there whose directory open does not answer
+        # held the state lock, and one whose open failed gave the error's name, not the reason (#1011 review, round 3).
+        # Another file system already at P is refused now without P being opened.
+        prof, _ = self.encrypted_profile()
+        opened, real_open = [], os.open
+
+        def opening(path, flags, *args, **kwargs):
+            if os.fspath(path) == os.fspath(prof.path) and flags & os.O_DIRECTORY and not flags & os.O_PATH:
+                opened.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        for name, rows in self._other_mounts(prof).items():
+            opened.clear()
+            with (
+                self.subTest(name),
+                self._mount_table(*rows) as fusermount,
+                mock.patch.object(storage.os, "open", side_effect=opening),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.unlock(prof, password=PASSWORD)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn("another file system", str(ctx.exception))
+            self.assertEqual((opened, fusermount), ([], []))
+
+    def test_an_open_profile_whose_record_is_a_folder_is_refused_and_unmounted(self):
+        # A folder where the record goes: fdopen() refused the handle before the check that it is a regular file, and
+        # the handle stayed open, so the volume stayed busy and the shortcut's unmount (which does not detach) left the
+        # refused volume mounted (#1011 review, round 3). The handle is closed now and the idle volume unmounted.
+        box, again = self._reopened("folder-record")
+        box.state_path.unlink()
+        box.state_path.mkdir()
+        before = len(os.listdir("/proc/self/fd"))
+        with self.assertRaises(storage.StorageError) as ctx:
+            box.mount(again)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertFalse(box.mounted())
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
