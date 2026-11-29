@@ -1233,6 +1233,33 @@ class VaultFolderTest(StorageCase):
                     self.assertEqual(fusermount, [["-u", str(prof.path)]])
                     self.assertFalse(storage.Container(prof.path).mounted())
 
+    def test_a_lock_request_on_an_open_profile_whose_vault_folder_is_gone_still_unmounts_its_volume(self):
+        # The profile is open (its gocryptfs volume mounted at P) and P.vault is renamed away: with no P.vault, the
+        # profile read as plain, and a lock request answered not-encrypted and left the decrypted volume mounted,
+        # where main unmounted it (#970 review). A gocryptfs volume at P, visible or covered by another file system
+        # mounted over it, keeps the lock fail-closed; only its type is looked at, not its source.
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        for covered in (False, True):
+            for number, (name, request) in enumerate(requests.items()):
+                with self.subTest(name, covered=covered):
+                    prof, _ = self.encrypted_profile(f"open-{int(covered)}-{number}")
+                    root = storage.Container(prof.path).root
+                    os.rename(root, root.with_name(root.name + ".aside"))
+                    target = os.fsencode(str(prof.path.resolve()))
+                    rows = [b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+                    if covered:
+                        rows.append(b"41 40 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home rw")
+                    with self._mount_table(*rows) as fusermount:
+                        outcome = request(prof)
+                        self.assertNotEqual(outcome, "not-encrypted")
+                        self.assertIn(["-u", str(prof.path)], fusermount)
+                        self.assertFalse(storage.Container(prof.path).mounted())
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
