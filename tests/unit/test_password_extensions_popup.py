@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -10,9 +13,21 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "launcher"))
-SPEC = importlib.util.spec_from_file_location("pwext", ROOT / "tests" / "integration" / "test_password_extensions.py")
-pwext = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(pwext)
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
+import harness  # noqa: E402  (the module below imports this same one)
+
+
+def load_pwext(name: str = "pwext"):
+    """The integration module, loaded for its methods. Its skip decorator asks harness.engine_available(), which runs
+    `<engine> --version` when an engine is found: a unit run starts no browser binary (#1015, point 8)."""
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tests" / "integration" / "test_password_extensions.py")
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.object(harness, "engine_available", lambda: False):
+        spec.loader.exec_module(module)
+    return module
+
+
+pwext = load_pwext()
 
 
 def error(message: str) -> pwext.MarionetteError:
@@ -96,12 +111,40 @@ class ReadPopupTest(unittest.TestCase):
             mock.patch.object(pwext.time, "sleep", lambda s: None),
             mock.patch.object(pwext.extensions, "fetch", lambda entry: "/nonexistent.xpi"),
             mock.patch.object(test, "popup_info", lambda ext_id: info),
+            mock.patch.dict(os.environ),  # check_provider sets and pops NULAVIO_HOME (#1015, point 9)
             self.assertRaises(pwext.MarionetteError),
         ):
             test.check_provider("proton-pass")
         evidence = test.evidence["proton-pass"]
         self.assertEqual(evidence["popup_counts_stopped"], 6)  # the wait's reads, none of them drawn
         self.assertIn(pwext.SCRIPT_STOPPED, evidence["popup_error"])
+
+
+class UnitHygieneTest(unittest.TestCase):
+    """#1015, points 8 and 9: this file starts no process and leaves os.environ as it found it."""
+
+    def test_loading_the_module_starts_no_engine_even_when_one_is_found(self):
+        started = []
+
+        def run(cmd, **kwargs):
+            started.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="Mozilla Firefox 161.0\n", stderr="")
+
+        with mock.patch.dict(os.environ, {"NULAVIO_ENGINE": sys.executable}), mock.patch("subprocess.run", run):
+            self.assertTrue(harness.engine_available())  # the engine is found, and asked for its version
+            self.assertEqual(len(started), 1)
+            load_pwext("pwext_again")
+        self.assertEqual(len(started), 1, started)
+
+    def test_the_popup_tests_leave_the_environment_as_they_found_it(self):
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": "/inherited"}):
+            before = dict(os.environ)
+            with mock.patch("subprocess.Popen", side_effect=AssertionError("a process was started")):
+                result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(
+                    unittest.defaultTestLoader.loadTestsFromTestCase(ReadPopupTest)
+                )
+            self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+            self.assertEqual(dict(os.environ), before)
 
 
 if __name__ == "__main__":

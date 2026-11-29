@@ -26,6 +26,7 @@ spike = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(spike)
 
 NOT_CONFIGURED = {"text": "Not configured", "buttons": [{"id": "c", "text": "Connect"}]}
+CANNOT_CONNECT = {"text": "Cannot connect to KeePassXC", "buttons": [{"id": "reload-status-button", "text": "Reload"}]}
 
 
 def instant_wait(predicate, timeout=0.0, interval=0.0):
@@ -47,7 +48,7 @@ class ConnectUntilDialogTest(unittest.TestCase):
         presses = []
         popups = list(popups or [])
 
-        def open_popup():
+        def open_popup(guard=None):
             return popups.pop(0) if popups else NOT_CONFIGURED
 
         def press(state):
@@ -120,7 +121,7 @@ class WatcherTest(unittest.TestCase):
         calls = []
         rounds = iter([{"7": "KeePassXC"}, {"7": "KeePassXC - Association"}, {"7": "KeePassXC - Association"}])
 
-        def windows():
+        def windows(timeout=60):
             try:
                 return next(rounds)
             except StopIteration:
@@ -140,7 +141,7 @@ class WatcherTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         rounds = iter([{"7": "KeePassXC - Association"}, {"7": "KeePassXC - Associate key"}, {"7": "KeePassXC - Associate key"}])
 
-        def windows():
+        def windows(timeout=60):
             try:
                 return next(rounds)
             except StopIteration:
@@ -159,7 +160,7 @@ class WatcherTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         reads = []
 
-        def windows():
+        def windows(timeout=60):
             reads.append(1)
             if len(reads) > 3:
                 watcher.stop.set()
@@ -183,7 +184,7 @@ class WatcherTest(unittest.TestCase):
         order = []
         rounds = iter([{"7": "KeePassXC - New key association request"}, {}])
 
-        def windows():
+        def windows(timeout=60):
             try:
                 return next(rounds)
             except StopIteration:
@@ -241,7 +242,7 @@ class RoundOneReviewTest(unittest.TestCase):
         seen = []
         rounds = iter([{"7": "KeePassXC - New key association request"}])
 
-        def query():
+        def query(timeout=60):
             try:
                 return next(rounds)
             except StopIteration:
@@ -282,10 +283,11 @@ class RoundOneReviewTest(unittest.TestCase):
         self.assertFalse(spike.passed(self.steps(autofill={"username_filled": True, "password_filled": False})))
         self.assertFalse(spike.passed({"autofill": {"username_filled": True, "password_filled": True}}))
 
-    def run_main(self, diagnostics=None, server=None, extra=(), prepare=None):
+    def run_main(self, diagnostics=None, server=None, extra=(), prepare=None, raises=True):
         """main() with a fixture server that fails at once: returns (exception raised, report.json or None).
         `server` replaces that server, `extra` adds patches (callables given the temporary folder) and `prepare(artifacts)`
-        runs before main()."""
+        runs before main(). With `raises` false, main() must return, and its exit status is returned in place of the
+        exception."""
 
         class Server:
             port = 1
@@ -317,13 +319,18 @@ class RoundOneReviewTest(unittest.TestCase):
                 patch.start()
             self.printed = io.StringIO()  # main() prints the report too
             try:
-                with self.assertRaises(Exception) as raised, contextlib.redirect_stdout(self.printed):
-                    spike.main()
+                with contextlib.redirect_stdout(self.printed):
+                    if raises:
+                        with self.assertRaises(Exception) as raised:
+                            spike.main()
+                        outcome = raised.exception
+                    else:
+                        outcome = spike.main()
             finally:
                 for patch in reversed(patches):
                     patch.stop()
             path = artifacts / "report.json"
-            return raised.exception, (json.loads(path.read_text()) if path.is_file() else None)
+            return outcome, (json.loads(path.read_text()) if path.is_file() else None)
 
     def test_an_exception_still_writes_the_report(self):
         error, report = self.run_main()
@@ -359,7 +366,7 @@ class RoundOneReviewTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         release = threading.Event()
         rounds = iter([{"7": "KeePassXC - New key association request"}])
-        watcher.query = lambda: next(rounds, {})
+        watcher.query = lambda timeout=60: next(rounds, {})
 
         def confirm(wid, keys):
             release.wait(5)
@@ -382,7 +389,7 @@ class RoundOneReviewTest(unittest.TestCase):
             self.assertIsNone(watcher.query())
         with mock.patch.object(spike, "run", xdotool("")):
             self.assertEqual(watcher.query(), {})  # a search that finds nothing
-        watcher.query = lambda: None
+        watcher.query = lambda timeout=60: None
         with (
             mock.patch.object(spike, "run", lambda cmd, **kw: None),
             mock.patch.object(spike.harness, "wait_until", instant_wait),
@@ -394,7 +401,7 @@ class RoundOneReviewTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         rounds = iter([{"5": "KeePassXC"}, {}, {"5": "KeePassXC"}, {}])
 
-        def query():
+        def query(timeout=60):
             try:
                 return next(rounds)
             except StopIteration:
@@ -486,7 +493,7 @@ class RoundTwoReviewTest(unittest.TestCase):
         """One press of Connect; the watcher takes its dialog on the `taken_on_call`th look at the count after it."""
         presses, opened, looks = [], [], []
 
-        def open_popup():
+        def open_popup(guard=None):
             opened.append(1)
             return NOT_CONFIGURED
 
@@ -559,7 +566,7 @@ class RoundTwoReviewTest(unittest.TestCase):
             def cleanup(self):
                 raise subprocess.TimeoutExpired(["firefox"], 10)
 
-        def done(cmd, stdin="", env=None):
+        def done(cmd, stdin="", env=None, timeout=60):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         FakeProcess.stopped = []
@@ -589,7 +596,7 @@ class RoundTwoReviewTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         release = threading.Event()
         rounds = iter([{"7": "KeePassXC - New key association request"}])
-        watcher.query = lambda: next(rounds, {})
+        watcher.query = lambda timeout=60: next(rounds, {})
 
         def confirm(wid, keys):
             release.wait(10)
@@ -609,7 +616,7 @@ class RoundTwoReviewTest(unittest.TestCase):
     def test_a_dialog_that_closed_just_after_the_last_poll_is_closed(self):
         watcher = spike.DialogWatcher({})
         looks = iter([{"7": "KeePassXC - Association"}, {}])  # the wait's last poll, then the look after it
-        watcher.query = lambda: next(looks)
+        watcher.query = lambda timeout=60: next(looks)
         with (
             mock.patch.object(spike, "run", lambda cmd, **kw: None),
             mock.patch.object(spike.harness, "wait_until", instant_wait),
@@ -697,7 +704,7 @@ class RoundFourTest(unittest.TestCase):
         )
         calls = []
 
-        def run(cmd, stdin="", env=None):
+        def run(cmd, stdin="", env=None, timeout=60):
             calls.append((cmd, stdin))
             return subprocess.CompletedProcess(cmd, 0, stdout=xml, stderr="")
 
@@ -737,9 +744,25 @@ class ReconnectLoopTest(unittest.TestCase):
     run_main = RoundOneReviewTest.run_main
     LOST = RoundFourTest.state(None, error="Cannot connect to KeePassXC. Check that browser integration is enabled.")
 
-    def run_loop(self, state, step=2.0, connected_after=None):
+    def run_loop(
+        self,
+        state,
+        step=2.0,
+        connected_after=None,
+        reconnect_result=True,
+        reconnect_takes=0.0,
+        after_popup=None,
+        stored=True,
+        popup=None,
+        raises=LookupError,
+    ):
         """main() with `state` as the extension's view after the association and a clock that `sleep` moves by `step`
-        seconds; the popup says "is connected" once `connected_after` reconnects were sent. Returns (sent, report)."""
+        seconds; the popup says "is connected" once `connected_after` reconnects were sent. Returns (sent, report).
+
+        A reconnect gives `reconnect_result` back and moves the clock by `reconnect_takes` seconds; a popup that is not
+        connected says `after_popup` (NOT_CONFIGURED by default); `stored` is what the wait for the stored key finds.
+        `popup(label)` replaces popup_state and the real settle_popup runs. `raises` is the exception main() ends
+        with, or None when it must return (its status is then in self.status)."""
         clock = [0.0]
         sent = []
 
@@ -773,6 +796,11 @@ class ReconnectLoopTest(unittest.TestCase):
 
             def execute_async(self, script, args=None):
                 sent.append(script)
+                clock[0] += reconnect_takes
+                return reconnect_result
+
+            def execute(self, script, args=None):
+                pass  # the Reload button's click
 
             def navigate(self, url):
                 raise LookupError("stop at the login page")
@@ -812,9 +840,9 @@ class ReconnectLoopTest(unittest.TestCase):
             openings.append(deadline)
             if len(openings) == 1 or (connected_after is not None and len(sent) >= connected_after):
                 return {**connected, "reloads": 0}  # the popup before the association, or after the recovery
-            return {**NOT_CONFIGURED, "reloads": 0}
+            return {**(after_popup or NOT_CONFIGURED), "reloads": 0}
 
-        def done(cmd, stdin="", env=None):
+        def done(cmd, stdin="", env=None, timeout=60):
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         fake_time = type("FakeTime", (), {"monotonic": staticmethod(lambda: clock[0]), "sleep": staticmethod(sleep)})
@@ -828,15 +856,25 @@ class ReconnectLoopTest(unittest.TestCase):
             lambda tmp: mock.patch.object(spike, "stop_watcher", lambda w: {}),
             lambda tmp: mock.patch.object(spike, "find_sockets", lambda roots: [Path("s")]),
             lambda tmp: mock.patch.object(spike, "can_connect", lambda path: True),
-            lambda tmp: mock.patch.object(spike, "settle_popup", settle),
             lambda tmp: mock.patch.object(spike, "extension_state", lambda m: dict(state)),
-            lambda tmp: mock.patch.object(spike, "wait_until_stored", lambda read: {"stored": True, "keys": [spike.KEY_NAME]}),
+            lambda tmp: mock.patch.object(
+                spike, "wait_until_stored", lambda read: {"stored": stored, "keys": [spike.KEY_NAME] if stored else []}
+            ),
             lambda tmp: mock.patch.object(spike, "save_x_screenshot", lambda *a: None),
             lambda tmp: mock.patch.object(spike, "time", fake_time),
         ]
-        error, report = self.run_main(server=Server, extra=extra, diagnostics=lambda runtime, work: {})
-        self.assertIsInstance(error, LookupError)  # the loop ended and the step went on to the login page
-        self.assertGreater(len(openings), 1)
+        if popup is None:
+            extra.append(lambda tmp: mock.patch.object(spike, "settle_popup", settle))
+        else:
+            extra.append(lambda tmp: mock.patch.object(spike, "popup_state", lambda m, url, label, *a, **kw: popup(label)))
+        outcome, report = self.run_main(server=Server, extra=extra, diagnostics=lambda runtime, work: {}, raises=raises)
+        if raises:
+            self.assertIsInstance(outcome, raises)  # LookupError: the loop ended and the step went on to the login page
+        else:
+            self.status = outcome
+        if popup is None and stored:
+            self.assertGreater(len(openings), 1)
+        self.openings = len(openings)
         return sent, report
 
     def test_a_lost_port_is_reconnected_at_most_4_times(self):
@@ -866,6 +904,333 @@ class ReconnectLoopTest(unittest.TestCase):
                 sent, report = self.run_loop(state)
                 self.assertEqual(sent, [])
                 self.assertEqual(report["steps"]["reconnects_after_association"], 0)
+
+
+class ConnectLoopClaimsTest(unittest.TestCase):
+    """#1015, points 1 and 2: once the watcher has taken a dialog, the Connect loop presses neither Connect nor Reload
+    and opens no popup again. The watcher takes a dialog under the lock the loop holds while it looks at the count and
+    acts, so a dialog is taken either before a look (which then sees it) or after the action, never in between."""
+
+    def flow(self, taken_at):
+        """main()'s Connect loop, with its real popup opening and settling, against a popup that says "Cannot connect"
+        when it opens and "not configured" when it opens after a Reload. The watcher takes the dialog right before the
+        loop's `taken_at`th hold of the lock (it got the lock first). Returns (result, events)."""
+        events, taken, holds = [], [0], [0]
+        shown, reloaded = [None], [False]
+
+        class Claims:
+            def __enter__(self):
+                holds[0] += 1
+                if holds[0] == taken_at:
+                    taken[0] = 1
+                    events.append("taken")
+
+            def __exit__(self, *exc):
+                return False
+
+        class Marionette:
+            def new_tab(self):
+                return "tab"
+
+            def switch_to(self, handle):
+                pass
+
+            def navigate(self, url):
+                events.append("open")
+                shown[0] = NOT_CONFIGURED if reloaded[0] else CANNOT_CONNECT
+                reloaded[0] = False
+
+            def execute(self, script, args=None):
+                return shown[0]
+
+            def screenshot_png(self):
+                return b"png"
+
+        m = Marionette()
+
+        def reload(button_id):
+            events.append("reload")
+            reloaded[0] = True
+
+        def close():
+            pass
+
+        def open_popup(guard):
+            return spike.settle_popup(
+                lambda: spike.popup_state(m, "moz-extension://x/popup.html", "before", Path(tmp), guard=guard),
+                reload,
+                close,
+                pause=0,
+                guard=guard,
+            )
+
+        def press(state):
+            if not any("connect" in b["text"].lower() for b in state["buttons"]):
+                return False
+            events.append("connect")
+            return True
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(spike.harness, "wait_until", instant_wait),
+            mock.patch.object(spike.time, "sleep", lambda s: None),
+        ):
+            first = [NOT_CONFIGURED]
+            result = spike.connect_until_dialog(
+                lambda guard: first.pop() if first else open_popup(guard), press, lambda: taken[0], claims=Claims()
+            )
+        return result, events
+
+    def test_nothing_is_pressed_or_opened_once_the_dialog_is_taken(self):
+        # Holds of the lock in attempt 2: the popup's opening, its Reload, its opening again, Connect; attempt 1's
+        # Connect is the first. The dialog is taken at each of them in turn.
+        _, untaken = self.flow(taken_at=0)
+        self.assertEqual(untaken[:5], ["connect", "open", "reload", "open", "connect"])
+        for at in range(2, 6):
+            with self.subTest(taken_at=at):
+                result, events = self.flow(taken_at=at)
+                self.assertTrue(result["answered"], result)
+                after = events[events.index("taken") + 1 :]
+                self.assertEqual(after, [], events)
+                self.assertEqual(events[: events.index("taken")], untaken[: at - 1])
+
+    def test_connect_is_pressed_while_the_watcher_cannot_take_a_dialog(self):
+        claims = threading.Lock()
+        held = []
+
+        def press(state):
+            held.append(claims.locked())
+            return True
+
+        with mock.patch.object(spike.harness, "wait_until", instant_wait):
+            spike.connect_until_dialog(lambda guard: NOT_CONFIGURED, press, lambda: 0, attempts=2, wait=0, claims=claims)
+        self.assertEqual(held, [True, True])
+        self.assertFalse(claims.locked())
+
+    def test_the_watcher_takes_a_dialog_under_the_same_lock(self):
+        watcher = spike.DialogWatcher({})
+        held = []
+
+        class Answered(set):
+            def add(self, wid):
+                held.append(watcher.claims.locked())
+                super().add(wid)
+
+        watcher.answered = Answered()
+        rounds = iter([{"7": "KeePassXC - New key association request"}])
+
+        def query(timeout=60):
+            try:
+                return next(rounds)
+            except StopIteration:
+                watcher.stop.set()
+                return {}
+
+        watcher.query = query
+        watcher.confirm = lambda wid, keys: "closed"
+        with mock.patch.object(spike.time, "sleep", lambda s: None):
+            watcher.run()
+        self.assertEqual(held, [True])
+
+    def test_a_reload_refused_by_the_guard_ends_the_settling(self):
+        presses = []
+        result = spike.settle_popup(
+            lambda: CANNOT_CONNECT, presses.append, lambda: presses.append("close"), guard=lambda action, *a: False
+        )
+        self.assertEqual((presses, result["reloads"]), ([], 0))
+
+    def test_a_popup_refused_by_the_guard_is_not_loaded(self):
+        m = mock.Mock()
+        m.new_tab.return_value = "tab"
+        state = spike.popup_state(m, "moz-extension://x/popup.html", "before", Path("/nonexistent"), guard=lambda a, *x: False)
+        m.navigate.assert_not_called()
+        m.screenshot_png.assert_not_called()
+        self.assertEqual((state["text"], state["buttons"]), ("", []))
+
+
+class ReportRobustnessTest(unittest.TestCase):
+    """#1015, points 3 to 5: each of these ways out leaves a report with the reason."""
+
+    run_main = RoundOneReviewTest.run_main
+
+    def test_an_artifacts_path_that_is_a_file_still_prints_the_report(self):
+        error, report = self.run_main(prepare=lambda artifacts: artifacts.write_text("x"))
+        self.assertIsInstance(error, FileExistsError)
+        self.assertIsNone(report)  # it cannot be written there; the log has it
+        printed = json.loads(self.printed.getvalue())
+        self.assertIn("FileExistsError", printed["error"])
+        self.assertIn("report_write_error", printed)
+
+    def test_a_preset_runtime_folder_that_cannot_be_changed_writes_the_report(self):
+        preset = lambda tmp: mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(Path(tmp) / "missing")})  # noqa: E731
+        error, report = self.run_main(extra=[preset])
+        self.assertIsInstance(error, FileNotFoundError)
+        self.assertIn("FileNotFoundError", report["error"])
+        self.assertTrue(report["xdg_runtime_dir_preset"])
+
+    def test_a_work_folder_that_cannot_be_made_writes_the_report(self):
+        def refused(prefix=None):
+            raise PermissionError("no temporary folder")
+
+        error, report = self.run_main(extra=[lambda tmp: mock.patch.object(spike.tempfile, "mkdtemp", refused)])
+        self.assertIsInstance(error, PermissionError)
+        self.assertIn("no temporary folder", report["error"])
+
+    def test_a_fixture_server_that_fails_to_shut_down_is_in_the_report_and_keeps_the_failure(self):
+        class Server:
+            port = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                raise OSError("server_close failed")
+
+            def url(self, path):
+                raise RuntimeError("boom")
+
+        error, report = self.run_main(server=Server)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("boom", report["error"])
+        self.assertIn("server_close failed", report["teardown_errors"][-1])
+
+    def test_a_reload_pressed_before_an_exception_is_counted(self):
+        connected = {"text": f"KeePassXC-Browser is connected ... {spike.KEY_NAME}", "buttons": []}
+        after = []
+
+        def popup(label):
+            if label == "before":
+                return dict(connected)
+            after.append(1)
+            if len(after) == 1:
+                return dict(CANNOT_CONNECT)
+            raise RuntimeError("the popup's tab was closed")
+
+        _, report = ReconnectLoopTest.run_loop(self, ReconnectLoopTest.LOST, popup=popup, raises=RuntimeError)
+        self.assertIn("tab was closed", report["error"])
+        self.assertEqual(report["steps"]["popup_reloads_after_association"], 1)
+        self.assertEqual(report["steps"]["popup_reloads"], 0)
+
+
+class WatcherRobustnessTest(unittest.TestCase):
+    """#1015, points 6 and 7: a watcher told to stop takes no dialog more, and an xdotool command that times out does
+    not end it unnoted."""
+
+    def test_a_dialog_seen_after_the_stop_request_is_noted_and_not_taken(self):
+        watcher = spike.DialogWatcher({})
+        confirmed = []
+
+        def query(timeout=60):
+            watcher.stop.set()  # stop_watcher runs while this list is read
+            return {"7": "KeePassXC - New key association request", "8": "KeePassXC - Access request"}
+
+        watcher.query = query
+        watcher.confirm = lambda wid, keys: confirmed.append(wid) or "closed"
+        with mock.patch.object(spike.time, "sleep", lambda s: None):
+            watcher.run()
+        self.assertEqual((confirmed, watcher.dialogs_taken(), watcher.actions), ([], 0, []))
+        self.assertEqual(sum("not answered: the watcher was told to stop" in line for line in watcher.timeline), 2)
+
+    def test_stop_watcher_sets_the_stop_under_the_claims_lock(self):
+        watcher = spike.DialogWatcher({})
+        held = []
+        watcher.stop = mock.Mock(set=lambda: held.append(watcher.claims.locked()))
+        spike.stop_watcher(watcher)
+        self.assertEqual(held, [True])
+
+    def test_a_query_that_times_out_or_cannot_start_is_a_display_that_could_not_be_asked(self):
+        watcher = spike.DialogWatcher({})
+        for error in (subprocess.TimeoutExpired(["xdotool"], 60), FileNotFoundError("xdotool")):
+            with self.subTest(error=type(error).__name__), mock.patch.object(spike, "run", mock.Mock(side_effect=error)):
+                self.assertIsNone(watcher.query())
+
+    def test_a_query_gives_each_command_what_is_left_of_its_time(self):
+        watcher = spike.DialogWatcher({})
+        timeouts = []
+        clock = [0.0]
+
+        def run(cmd, stdin="", env=None, timeout=60):
+            timeouts.append(timeout)
+            clock[0] += 4
+            return subprocess.CompletedProcess(cmd, 0, stdout="1 2 3" if cmd[1] == "search" else "w", stderr="")
+
+        with mock.patch.object(spike, "run", run), mock.patch.object(spike.time, "monotonic", lambda: clock[0]):
+            self.assertIsNone(watcher.query(timeout=10))  # 4 s each: the third title is past the 10 s
+        self.assertEqual(timeouts, [10, 6, 2])
+
+    def test_a_key_press_that_times_out_is_noted_and_the_dialog_still_looked_at(self):
+        watcher = spike.DialogWatcher({})
+        looks = []
+
+        def query(timeout=60):
+            looks.append(timeout)
+            return {}
+
+        watcher.query = query
+        with (
+            mock.patch.object(spike, "run", mock.Mock(side_effect=subprocess.TimeoutExpired(["xdotool"], 60))),
+            mock.patch.object(spike.harness, "wait_until", instant_wait),
+        ):
+            self.assertEqual(watcher.confirm("7", [spike.KEY_NAME, "Return"]), "closed")
+        self.assertTrue(any("a key press failed" in line for line in watcher.timeline), watcher.timeline)
+        self.assertTrue(looks and all(t <= spike.CONFIRM_WAIT for t in looks), looks)
+
+    def test_a_watcher_that_fails_says_why_in_the_timeline(self):
+        watcher = spike.DialogWatcher({})
+
+        def query(timeout=60):
+            raise subprocess.TimeoutExpired(["xdotool"], 60)
+
+        watcher.query = query
+        watcher.run()
+        self.assertIn("watcher ended: TimeoutExpired", watcher.timeline[-1])
+
+
+class AfterAssociationTest(unittest.TestCase):
+    """#1015, points 10 to 13: the loop after the association."""
+
+    run_main = RoundOneReviewTest.run_main
+    LOST = ReconnectLoopTest.LOST
+    run_loop = ReconnectLoopTest.run_loop
+
+    def test_a_reconnect_sent_in_the_budget_gets_one_more_look(self):
+        # The reconnect takes the clock past the deadline: the popup is looked at once more, and that look decides.
+        sent, report = self.run_loop(self.LOST, reconnect_takes=61, connected_after=1)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("is connected", report["steps"]["popup_after_association"]["text"])
+
+    def test_after_the_deadline_nothing_more_is_sent(self):
+        sent, report = self.run_loop(self.LOST, reconnect_takes=61)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.openings, 3)  # before the association, the reconnect's, the look after it
+        self.assertEqual(report["steps"]["reconnects_after_association"], 1)
+
+    def test_each_reconnect_keeps_what_it_got_back(self):
+        _, report = self.run_loop(self.LOST, reconnect_result="Error: Could not establish connection.")
+        results = report["steps"]["reconnect_results"]
+        self.assertEqual(results, ["rejected: Error: Could not establish connection."] * 4)
+        self.assertEqual(report["steps"]["reconnects_after_association"], 4)
+        _, report = self.run_loop(self.LOST, connected_after=1)
+        self.assertEqual(report["steps"]["reconnect_results"], ["delivered"])
+
+    def test_the_cause_is_named_only_for_a_popup_that_says_not_configured(self):
+        failed = RoundFourTest.state(None, error="KeePassXC association failed, try again.")
+        for text in ("Checking status...", "Database is closed"):
+            with self.subTest(text=text):
+                _, report = self.run_loop(failed, after_popup={"text": text, "buttons": []})
+                self.assertNotIn("not_configured_cause", report)
+        said = {"text": "KeePassXC-Browser has not been configured. Click the connect button", "buttons": []}
+        _, report = self.run_loop(failed, after_popup=said)
+        self.assertEqual(report["not_configured_cause"], spike.not_configured_cause(failed))
+
+    def test_a_key_that_was_not_stored_skips_the_popups_and_the_autofill(self):
+        sent, report = self.run_loop(self.LOST, stored=False, raises=None)
+        self.assertEqual(self.status, 1)
+        self.assertEqual((sent, self.openings), ([], 1))  # only the popup before the association
+        self.assertNotIn("popup_after_association", report["steps"])
+        self.assertNotIn("autofill", report["steps"])
+        self.assertIn("not stored", report["steps"]["skipped_after_association"])
+        self.assertIn("diagnostics_at_failure", report)
 
 
 if __name__ == "__main__":
