@@ -605,10 +605,12 @@ class MeasurementClockTest(unittest.TestCase):
         for x in (6.999999996, 7.000000004, 6.999999999999999, 7.000000000000001, 0.29, 3.562, 7.0, 0.0, -0.004):
             self.assertLessEqual(trace_clock.floor2(x), x, x)
             self.assertGreaterEqual(trace_clock.ceil2(x), x, x)
-            self.assertLess(x - trace_clock.floor2(x), 0.0200001, x)
-            self.assertLess(trace_clock.ceil2(x) - x, 0.0200001, x)
+            self.assertLess(x - trace_clock.floor2(x), 0.0100001, x)
+            self.assertLess(trace_clock.ceil2(x) - x, 0.0100001, x)
         self.assertEqual([trace_clock.floor2(6.999999996), trace_clock.ceil2(7.000000004)], [6.99, 7.01])
         self.assertEqual([trace_clock.floor2(7.0), trace_clock.ceil2(7.0)], [7.0, 7.0])
+        # The float-noise guard: without the inner round() these widen by a whole hundredth (1.11 and 0.28).
+        self.assertEqual([trace_clock.ceil2(1.1), trace_clock.floor2(0.29)], [1.1, 0.29])
         at = trace_clock.placed([{"t": 0.002000004, "after": 0.002000004}], [6.999999996, 6.999999996])[0]["at"]
         self.assertLessEqual(at[0], 6.999999996 + 0.002000004 - trace_clock.SLACK)
         self.assertGreaterEqual(at[1], 6.999999996 + 0.002000004 + trace_clock.SLACK)
