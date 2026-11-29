@@ -854,7 +854,7 @@ class BumpTest(TempDirTest):
         super().setUp()
         # The repository's file shape with a fixed pin, so these tests survive every real engine bump.
         self.engine = self.tmp / "engine.json"
-        shape = json.loads((ROOT / "browser" / "build" / "engine.json").read_text())
+        shape = json.loads((ROOT / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))
         shape.update(firefox="158.0.1", source_sha256=D158)
         self.engine.write_text(json.dumps(shape, indent=2) + "\n")
         self.original = self.engine.read_text()
@@ -878,7 +878,7 @@ class BumpTest(TempDirTest):
         return caught.exception.code
 
     def test_engine_json_pins_a_verified_digest(self):
-        engine = json.loads((ROOT / "browser" / "build" / "engine.json").read_text())
+        engine = json.loads((ROOT / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))
         self.assertRegex(engine["firefox"], watch_upstream.RELEASE_RE)
         self.assertRegex(engine["source_sha256"], r"^[0-9a-f]{64}$")
 
@@ -925,7 +925,7 @@ class BumpTest(TempDirTest):
             fetch_firefox_source.check_pin("158.0.1", D159, self.engine)
 
     def test_fetch_checks_the_pin_before_downloading(self):
-        pinned = json.loads((ROOT / "browser" / "build" / "engine.json").read_text())["firefox"]  # the real pin
+        pinned = json.loads((ROOT / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))["firefox"]  # the real pin
         with (
             mock.patch.object(fetch_firefox_source, "signed_source_digest", return_value=("f" * 64, SUBKEY)),
             mock.patch.object(fetch_firefox_source, "download", side_effect=AssertionError("downloaded")),
@@ -1381,7 +1381,7 @@ class AutobuildRunTest(TempDirTest):
         third.close()
 
     def test_safe_browsing_key_is_the_file_build_nulavio_reads(self):
-        script = (ROOT / "scripts" / "build" / "build_nulavio.sh").read_text()
+        script = (ROOT / "scripts" / "build" / "build_nulavio.sh").read_text(encoding="utf-8")
         self.assertIn(
             "NULAVIO_SAFEBROWSING_KEYFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/nulavio-build/google-safebrowsing.key", script
         )
@@ -1396,7 +1396,7 @@ class AutobuildRunTest(TempDirTest):
         self.assertEqual(autobuild.key_state(self.tmp / "absent"), "missing")
 
     def test_autobuild_never_commits_pushes_or_fetches(self):
-        source = (ROOT / "scripts" / "release" / "autobuild.py").read_text()
+        source = (ROOT / "scripts" / "release" / "autobuild.py").read_text(encoding="utf-8")
         for git_call in re.findall(r"self\.git\(([^)]*)\)", source):
             self.assertNotRegex(git_call, r'"(commit|push|fetch|pull|reset|checkout)"')
         self.assertNotRegex(source, r'"git",\s*"(commit|push)')
@@ -1423,7 +1423,7 @@ class AutobuildRunTest(TempDirTest):
 
 class ReleaseFilesTest(TempDirTest):
     def test_rehearsal_writes_a_manifest_of_what_it_checked(self):
-        script = (ROOT / "scripts" / "release" / "rehearse_release.sh").read_text()
+        script = (ROOT / "scripts" / "release" / "rehearse_release.sh").read_text(encoding="utf-8")
         match = re.search(
             r"manifest\(\) \{\n    python3 -I - \"\$out\" \"\$version\" \"\$repo\" \"\$work/firefox-\$version\""
             r" \"\$install\" <<'EOF'\n"
@@ -1433,7 +1433,7 @@ class ReleaseFilesTest(TempDirTest):
         )
         self.assertIsNotNone(match, "rehearse_release.sh must end with the manifest step")
         writer = self.tmp / "manifest_writer.py"
-        writer.write_text(match.group(1))
+        writer.write_text(match.group(1), encoding="utf-8")
         repo = self.tmp / "repo"
         (repo / "browser" / "build").mkdir(parents=True)
         (repo / "browser" / "build" / "engine.json").write_text(json.dumps({"firefox": "159.0", "source_sha256": D159}))
@@ -1472,7 +1472,8 @@ class ReleaseFilesTest(TempDirTest):
 
         def write():
             command = [sys.executable, "-I", str(writer), str(out), "159.0", str(repo), str(tree), str(install)]
-            return subprocess.run(command, capture_output=True, text=True, env=env)
+            # Under LC_ALL=C the writer's Python is in UTF-8 mode (PEP 540): it names paths in UTF-8 (#986).
+            return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env)
 
         run = write()
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -1522,7 +1523,7 @@ class ReleaseFilesTest(TempDirTest):
         self.assertNotEqual(write().returncode, 0)
 
     def test_upstream_workflow_is_least_privilege_and_takes_no_outside_data_into_shell(self):
-        text = (ROOT / ".github" / "workflows" / "upstream.yml").read_text()
+        text = (ROOT / ".github" / "workflows" / "upstream.yml").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r'cron: "([^"]+)"', text), ["47 4 * * *", "47 14 * * *"])
         self.assertIn("\npermissions:\n  contents: read\n", text)
         self.assertEqual(re.findall(r"(?m)^\s+(\w[\w-]*): write(?:\s+#.*)?$", text), ["issues"])
@@ -1550,8 +1551,8 @@ class ReleaseFilesTest(TempDirTest):
             self.assertNotIn("${{", "\n".join(block), f"expression expanded into a shell command near line {index + 1}")
 
     def test_systemd_units_are_inert_and_run_isolated_python(self):
-        service = (ROOT / "contrib" / "systemd" / "nulavio-upstream.service").read_text()
-        timer = (ROOT / "contrib" / "systemd" / "nulavio-upstream.timer").read_text()
+        service = (ROOT / "contrib" / "systemd" / "nulavio-upstream.service").read_text(encoding="utf-8")
+        timer = (ROOT / "contrib" / "systemd" / "nulavio-upstream.timer").read_text(encoding="utf-8")
         for path in (ROOT / "contrib" / "systemd").iterdir():
             self.assertFalse(path.stat().st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH), path.name)
         self.assertIn("ExecStart=/usr/bin/python3 -I ${NULAVIO_REPO}/scripts/release/autobuild.py --notify", service)
@@ -1560,7 +1561,7 @@ class ReleaseFilesTest(TempDirTest):
         self.assertNotIn("sudo", service + timer)
         self.assertIn("OnCalendar=*-*-* *:07,37:00", timer)
         self.assertIn("Persistent=true", timer)
-        policy = (ROOT / "docs" / "architecture" / "update-policy.md").read_text()
+        policy = (ROOT / "docs" / "architecture" / "update-policy.md").read_text(encoding="utf-8")
         for command in (
             "install -Dm644 contrib/systemd/nulavio-upstream.service contrib/systemd/nulavio-upstream.timer"
             " -t ~/.config/systemd/user/",
