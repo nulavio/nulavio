@@ -4,7 +4,9 @@ Where it lives: ``$XDG_RUNTIME_DIR/nulavio/temporary/tmp-<random>/``. On
 systemd desktops that directory is a per-user tmpfs, so the profile is kept
 in memory and also disappears at logout or reboot. Memory pages can still
 reach a swap device; :func:`storage` reports which case applies, and the UI
-only says "kept in memory" when no swap on disk is active. Without a private
+only says "kept in memory" when no swap on disk is active (a zram device
+without a backing device is memory; anything else, or what cannot be read,
+counts as disk). Without a private
 runtime directory the profile goes to the cache directory on disk and is
 reported as such.
 
@@ -29,6 +31,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -109,7 +112,10 @@ def filesystem_type(path: Path, mountinfo: str | None = None) -> str | None:
 
 
 def swap_on_disk(swaps: str | None = None) -> bool:
-    """True if a swap area other than compressed RAM (zram) is active."""
+    """True if a swap area other than compressed RAM (zram) without a backing device may be active.
+
+    A row counts as memory only when it is a zram block device (`_zram_in_memory`): its name alone does not say so
+    (#958). Whatever cannot be read or told apart counts as possible swap on disk."""
     if swaps is None:
         try:
             swaps = os.fsdecode(Path("/proc/swaps").read_bytes())  # a swap file's name need not be UTF-8 (#942)
@@ -123,9 +129,52 @@ def swap_on_disk(swaps: str | None = None) -> bool:
         if not fields:
             continue
         kind = fields[1] if len(fields) > 1 else ""
-        if kind != "partition" or not re.fullmatch(r"/dev/zram[0-9]+", fields[0]):
+        if kind != "partition" or not re.fullmatch(r"/dev/zram[0-9]+", fields[0]) or not _zram_in_memory(fields[0]):
             return True
     return False
+
+
+def _zram_major() -> int | None:
+    """zram's block-device major number, from the "Block devices:" part of /proc/devices; None if not listed."""
+    try:
+        devices = Path("/proc/devices").read_bytes()
+    except OSError:
+        return None
+    block = False
+    for line in devices.split(b"\n"):
+        if line.endswith(b":"):
+            block = line == b"Block devices:"
+            continue
+        fields = line.split()
+        if block and len(fields) == 2 and fields[1] == b"zram" and fields[0].isdigit():
+            return int(fields[0])
+    return None
+
+
+def _zram_in_memory(node: str) -> bool:
+    """True if the swap area named `node` is a zram device that writes nothing to a disk (#958).
+
+    The node must be a block device whose major number is zram's: an administrator can make a disk partition's node
+    under a zram name. The device must have no backing device (`backing_dev` "none" or empty): with one, zram writes
+    idle or incompressible pages to that partition. A zram device takes a backing device only before it is set up,
+    so this does not change while it is swap. A `backing_dev` that is missing (a kernel without writeback) or cannot
+    be read is not known to be none. The node is read as it is now at that name: a node an administrator mounts over
+    the name after `swapon` is not told apart (root is out of scope, residual risks)."""
+    zram_major = _zram_major()
+    if zram_major is None:
+        return False
+    try:
+        st = os.stat(node)
+    except (OSError, ValueError):
+        return False
+    if not stat.S_ISBLK(st.st_mode) or os.major(st.st_rdev) != zram_major:
+        return False
+    entry = Path("/sys/dev/block") / f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+    try:
+        backing = (entry / "backing_dev").read_bytes()
+    except OSError:
+        return False
+    return backing.strip() in (b"", b"none")
 
 
 def storage(path: Path) -> tuple[bool, bool]:
