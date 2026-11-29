@@ -6,6 +6,7 @@ import ctypes
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,16 @@ def listen(path: Path) -> socket.socket:
     """A listening Unix socket at `path`, closed when the test ends."""
     path.parent.mkdir(parents=True, exist_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
+    # Bound by its name from its folder: a resolved $TMPDIR can make the whole path longer than AF_UNIX takes (#961).
+    cwd = os.getcwd()
+    try:
+        os.chdir(path.parent)
+        server.bind(path.name)
+    except BaseException:
+        server.close()
+        raise
+    finally:
+        os.chdir(cwd)
     server.listen(4)
     return server
 
@@ -69,6 +79,13 @@ class WrapTest(unittest.TestCase):
 
     def pairs(self, args: list[str], option: str) -> list[str]:
         return [args[i + 1] for i, a in enumerate(args[: args.index("--")]) if a == option]
+
+    def test_a_socket_fixture_deeper_than_af_unix_allows_is_still_made(self):
+        # #961 round 2: the resolved temporary root can be long; the fixture's sockets must not depend on it.
+        deep = self.runtime / ("d" * 120)
+        self.socket(deep / "wayland-7")
+        self.assertGreater(len(str(deep / "wayland-7")), 108)
+        self.assertTrue(stat.S_ISSOCK((deep / "wayland-7").stat().st_mode))
 
     def test_home_is_hidden_and_only_profile_and_downloads_are_writable(self):
         args = self.wrap()
