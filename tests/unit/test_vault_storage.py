@@ -33,7 +33,7 @@ if not (sodium.available() and storage.tools_available()):  # pragma: no cover -
         raise RuntimeError("gocryptfs, FUSE and libsodium are required for the storage tests")
     raise unittest.SkipTest("needs gocryptfs, FUSE (/dev/fuse) and libsodium")
 
-from nulavio_launcher import paths, profile  # noqa: E402
+from nulavio_launcher import log, paths, profile  # noqa: E402
 from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import core, phone_session, profiles  # noqa: E402
 from nulavio_launcher.vault.core import Vault, VaultError  # noqa: E402
@@ -653,6 +653,90 @@ class VaultFolderTest(StorageCase):
         os.symlink(storage.Container(prof_b.path).root, box_a.root)
         self.assert_refused(lambda: vault_cli.api_request({"op": "rekey-check", "path": str(prof_a.path)}))
         self.assert_refused(lambda: storage.rekey_space(box_a))
+
+    # -- the #952 review, round 3 --------------------------------------------------------------------------------
+
+    def _unusable_state_lock(self, box: storage.Container) -> None:
+        lock = box.root / "state.lock"
+        lock.unlink(missing_ok=True)
+        lock.mkdir()  # a folder put back where the lock file goes: the state lock cannot be had
+
+    def test_forget_deletes_nothing_while_an_interrupted_new_key_is_not_settled(self):
+        # What a new key left in rekey/ (a copy may still be mounted there), and the state lock refused: on main the
+        # recovery's refusal stopped the deletion; it still stops before anything is removed.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        left = box.root / storage.REKEY / "new"
+        left.mkdir(parents=True)
+        (left / "left-behind").write_text("x")
+        self._unusable_state_lock(box)
+        with self.assertRaises(VaultError) as ctx:
+            vault_cli.api_request({"op": "forget", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertTrue(box.vault_path.exists())
+        self.assertTrue(box.exists())
+        self.assertTrue((left / "left-behind").exists())
+
+    def test_an_open_profile_with_a_protection_left_is_still_locked_when_its_vault_folder_is_refused(self):
+        # A protection stopped after its volume was mounted for the copy, and P.vault refused (put back 0755 on a
+        # file system that refuses the repair): the lock request and the watcher still close the volume, and the
+        # copy in staging stays as it is.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        for after_exit in (False, True):
+            with self.subTest(after_exit=after_exit):
+                profiles.unlock(prof, password=PASSWORD).lock()
+                self.assertTrue(box.mounted())
+                staging.mkdir(mode=0o700, exist_ok=True)
+                (staging / "prefs.js").write_text("the only copy")
+                os.chmod(box.root, 0o755)
+                with self._failing_repair(box.root.name):
+                    profiles.lock(prof, after_exit=after_exit)
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(prof.path), 0o500)
+                self.assertEqual((staging / "prefs.js").read_text(), "the only copy")
+                os.chmod(box.root, 0o700)
+                shutil.rmtree(staging)
+
+    def test_the_new_key_check_measures_no_volume_that_is_not_in_place(self):
+        # A switch stopped after the old volume was moved aside, with the state lock refused so that it is not
+        # finished: the check says the new key did not finish, not "0 bytes, enough space".
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        (box.root / storage.REKEY).mkdir()
+        (box.root / storage.REKEY / storage.REKEY_COMPLETE).write_text("")
+        os.rename(box.cipher, box.root / "cipher.old")
+        self._unusable_state_lock(box)
+        with self.assertRaises(storage.StorageError) as ctx:
+            vault_cli.api_request({"op": "rekey-check", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "rekey-unfinished")
+
+    def test_a_log_file_that_is_a_fifo_does_not_hold_up_a_lock(self):
+        # The repair of P.vault is logged before the volume is unmounted: a FIFO nobody reads in the log's place
+        # must not keep the lock request waiting with the profile open.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        os.chmod(box.root, 0o755)
+        target = log.log_path()
+        target.unlink(missing_ok=True)
+        os.mkfifo(target, 0o600)
+        locker = threading.Thread(target=profiles.lock, args=(prof,), daemon=True)
+        locker.start()
+        locker.join(30)
+        if locker.is_alive():  # let it go, so that the clean-up can unmount
+            os.close(os.open(target, os.O_RDONLY | os.O_NONBLOCK))
+            locker.join(30)
+            self.fail("the lock waited on the log")
+        self.assertFalse(box.mounted())
+        # With a reader there, nothing is written into it either.
+        reader = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            log.event("vault.test")
+            self.assertEqual(os.read(reader, 100), b"")  # no writer left, and nothing was written
+        finally:
+            os.close(reader)
 
 
 class OverlappingUnlockTest(StorageCase):

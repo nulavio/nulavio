@@ -44,7 +44,14 @@ def container(prof: profile.Profile) -> Container:
     # (a link, not a folder, another user's) is left to the calls below that read or lock (#952 review, round 2).
     with contextlib.suppress(storage.StorageError):
         Container(prof.path).check_root()
-    outcome = recover_interrupted(prof.path)
+    try:
+        outcome = recover_interrupted(prof.path)
+    except storage.UnsafeVaultPath as exc:
+        # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right. A
+        # lock request and the watcher still close an open profile; the calls that read or lock refuse on their own
+        # (#952 review, round 3).
+        log.event("vault.migration-not-settled", profile=prof.name, code=exc.code)
+        outcome = None
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
         print("nulavio: " + RECOVERED[outcome].format(name=prof.name), file=sys.stderr)  # never stdout: a helper's protocol

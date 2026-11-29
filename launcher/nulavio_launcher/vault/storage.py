@@ -951,6 +951,10 @@ def _tree_size(root: Path) -> int:
 def rekey_space(box: Container) -> dict:
     """What a new key needs: the volume's size (a second copy exists while it runs) and the free space."""
     box.check_root()  # never another profile's through a link (#952 review, round 2)
+    if not box.cipher.is_dir():
+        # A new key that was interrupted while its volume took the old one's place, and not settled yet (its state
+        # lock refused, say): the volume's size cannot be measured, and a new key could not start (#952, round 3).
+        raise StorageError("rekey-unfinished", "the profile's volume is not in place")
     size = _tree_size(box.cipher)
     free = shutil.disk_usage(box.root).free
     return {"size": size, "free": free, "enough": free >= size + REKEY_MARGIN}

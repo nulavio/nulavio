@@ -17,6 +17,7 @@ import datetime as _dt
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -80,8 +81,17 @@ def event(action: str, **fields: Any) -> None:
             "action": action,
             **_sanitize(fields),
         }
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        # Never waited on: a FIFO with no reader in its place refuses the open (ENXIO), and one with a reader, or
+        # anything else that is not a regular file, is not written to (#952 review, round 3).
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(target, flags, paths.PRIVATE_FILE_MODE)
+        try:
+            regular = stat.S_ISREG(os.fstat(fd).st_mode)
+        except OSError:
+            regular = False
+        if not regular:
+            os.close(fd)
+            return
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
     except (OSError, paths.UnsafePathError):  # a state folder that is a link, say: refused, and nothing is logged
