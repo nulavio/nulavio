@@ -119,9 +119,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.temporary:
         return _run_temporary(args, eng)
     prof = profile.get(args.profile)
+    from .vault import cli as vault_cli
     from .vault import profiles as vault_profiles
+    from .vault.storage import StorageError
 
-    if vault_profiles.is_encrypted(prof) and not vault_profiles.container(prof).mounted():
+    try:
+        # A P.vault that is a link or not a folder is refused here, never run as a plain profile (#954).
+        # The second look too: one put back in between is said the same way (#964 review).
+        locked = vault_profiles.is_encrypted(prof) and not vault_profiles.container(prof).mounted()
+    except StorageError as exc:
+        _err(vault_cli.MESSAGES.get(exc.code, str(exc)))
+        return 1
+    if locked:
         return _run_encrypted(args, eng, prof)
     return _run(args, eng, prof)
 
