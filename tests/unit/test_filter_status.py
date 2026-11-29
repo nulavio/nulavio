@@ -18,8 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SHELL = ROOT / "browser" / "shell"
-sys.path.insert(0, str(ROOT / "tests" / "lib"))
+LIB = ROOT / "tests" / "lib"
+sys.path.insert(0, str(LIB))
 
+import trace_clock  # noqa: E402
 from node_tool import requires_node  # noqa: E402
 
 READY = """
@@ -437,6 +439,237 @@ class FilterLineTest(unittest.TestCase):
             self.assertIn(said, messages["filterLoading"]["message"], language)
             self.assertIn("$VERSION$", messages["filterLoading"]["message"], language)
             self.assertNotIn("ativo", messages["filterLoading"]["message"].lower(), language)
+
+
+MEASUREMENT = ROOT / "tests" / "integration" / "test_first_start_filter.py"
+
+
+def measurement_script(name: str) -> str:
+    return MEASUREMENT.read_text(encoding="utf-8").split(f'\n{name} = """')[1].split('"""')[0]
+
+
+# The measurement's two browser traces (tests/integration/test_first_start_filter.py, #946) run under Node on stand-ins
+# for the window, the page, the add-on's policy and the engine's browserAction API. Each script gets a stray second
+# argument, the test's clock as it used to be passed: a trace that still added it would be shifted by it.
+TRACES = r"""
+const [toolbar, line] = [process.argv[1], process.argv[2]];
+const out = {};
+let clock = 5000;
+const runToolbar = (global, states, step = 100) => {
+  const ticks = [];
+  const win = { performance: { now: () => clock }, setInterval: f => ticks.push(f) };
+  globalThis.Services = { wm: { getMostRecentWindow: () => win } };
+  globalThis.ChromeUtils = { importESModule: () => ({ ExtensionParent: { apiManager: { global } } }) };
+  const policy = { active: true, extension: {} };
+  globalThis.WebExtensionPolicy = { getByID: () => policy };
+  let n = 0;
+  global.state = () => states[Math.min(n, states.length - 1)];
+  new Function(toolbar)("uBlock0@raymondhill.net", 41.5);
+  for (n = 1; n < 4; n++) { clock += step; ticks[0](); }
+  return win.nulavioFilterTrace;
+};
+const button = data => ({ browserActionFor() { return { action: { getContextData: () => data() } }; } });
+const buttonOf = (states, step) => {
+  const g = button(() => { const s = g.state(); if (s === "throw") throw new Error("busy"); return s; });
+  return runToolbar(g, states, step);
+};
+out.missing_api = runToolbar({}, [null]);
+out.no_button = runToolbar({ browserActionFor: () => undefined }, [null]);
+out.throws = runToolbar({ browserActionFor() { throw new Error("gone"); } }, [null]);
+const loading = { icon: { 16: "moz-extension://u/img/icon_16-loading.png" }, badgeText: "" };
+const own = { icon: { 16: "moz-extension://u/img/icon_16.png" }, badgeText: "" };
+out.changes = buttonOf([loading, loading, own]);
+out.changes_fine = buttonOf([loading, loading, own], 100.4);
+out.unreadable_between = buttonOf([loading, "throw", own]);
+out.recovered = buttonOf([own, "throw", own]);
+out.opened_own = buttonOf([own]);
+
+// The line: set up with what the page shows, then each step moves the clock and runs the page's timers, or changes the
+// line and calls the page's observer (which a page calls after the script that changed it).
+const runLine = (shown, steps) => {
+  const dd = { dataset: shown ? { level: shown[0] } : {}, textContent: shown ? shown[1] : "…" };
+  const ticks = [];
+  let observed = null;
+  globalThis.performance = { now: () => clock };
+  globalThis.window = {};
+  globalThis.setInterval = f => ticks.push(f);
+  globalThis.document = { querySelector: () => dd, getElementById: () => ({ textContent: "" }) };
+  globalThis.MutationObserver = class { constructor(f) { observed = f; } observe() {} };
+  new Function(line)(41.5);
+  for (const [ms, change] of steps) {
+    clock += ms;
+    if (change) {
+      [dd.dataset.level, dd.textContent] = change;
+      observed();
+    } else {
+      ticks.forEach(f => f());
+    }
+  }
+  return window.nulavioLineTrace;
+};
+out.line = runLine(["warn", "loading"], [[100], [100], [1050.4, ["ok", "active"]]]);
+out.line_unread = runLine(null, [[50, ["ok", "active"]]]);
+console.log(JSON.stringify(out));
+"""
+
+
+@requires_node
+class MeasurementTraceTest(unittest.TestCase):
+    """The toolbar trace says what the Shell reads, and both traces keep their own clock, with the reading before each
+    change, for the test to place."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(["node", "--input-type=module", "-e", TRACES, measurement_script("TRACE_START"),
+                               measurement_script("LINE_WATCH")], capture_output=True, text=True, timeout=60,
+                              check=True)  # fmt: skip
+        cls.out = json.loads(done.stdout)
+
+    def test_an_engine_without_the_browser_action_api_is_unreadable_not_no_button(self):
+        # The Shell's ublockReady() returns null there, so the line keeps the add-on manager's "active".
+        first = self.out["missing_api"][0]
+        self.assertEqual((first["icon"], first["error"]), ("unreadable", "no browserActionFor"))
+        self.assertEqual(len(self.out["missing_api"]), 1, "it goes on sampling without a new entry")
+
+    def test_no_button_from_a_readable_api_is_none(self):
+        # The Shell's false: "loading".
+        self.assertEqual(self.out["no_button"][0]["icon"], "none")
+        self.assertNotIn("error", self.out["no_button"][0])
+
+    def test_a_button_that_throws_is_unreadable_with_its_error(self):
+        self.assertEqual(self.out["throws"][0]["icon"], "unreadable")
+        self.assertIn("gone", self.out["throws"][0]["error"])
+
+    def test_the_toolbar_trace_keeps_its_own_clock_and_the_sample_before(self):
+        trace = self.out["changes"]
+        self.assertEqual([(e["icon"], e["t"], e["after"]) for e in trace], [("loading", 0, None), ("own", 0.2, 0.1)])
+        self.assertNotIn("at", trace[0], "the test places the trace on its own clock")
+
+    def test_the_toolbar_trace_keeps_its_times_unrounded(self):
+        # OpenCodeReview on #1000: rounding in the browser could shrink the span; placed() rounds outward.
+        own = self.out["changes_fine"][-1]
+        self.assertAlmostEqual(own["t"], 0.2008, places=6)
+        self.assertAlmostEqual(own["after"], 0.1004, places=6)
+
+    def test_an_unreadable_sample_does_not_say_when_the_icon_changed(self):
+        # OpenCodeReview on #1000: the own icon may have come before the sample that could not read the button.
+        trace = self.out["unreadable_between"]
+        self.assertEqual([(e["icon"], e["after"]) for e in trace], [("loading", None), ("unreadable", 0), ("own", 0)])
+
+    def test_a_button_read_again_as_it_was_has_no_sample_before(self):
+        # OpenCodeReview round 3 on #1000: the own icon, a sample that throws, the own icon again. The last readable
+        # sample already showed it, so the entry after the unreadable one bounds no change: no earliest.
+        trace = self.out["recovered"]
+        self.assertEqual([(e["icon"], e["after"]) for e in trace], [("own", None), ("unreadable", 0), ("own", None)])
+        self.assertIsNone(trace_clock.placed(trace, [2.0, 2.1])[-1]["at"][0])
+
+    def test_an_icon_already_shown_when_the_trace_began_has_no_sample_before(self):
+        self.assertEqual([(e["icon"], e["after"]) for e in self.out["opened_own"]], [("own", None)])
+
+    def test_the_line_trace_keeps_its_own_clock_and_the_reading_before(self):
+        # The page's observer runs after the script that changed the line: the poll's last reading is the earliest.
+        line = self.out["line"]
+        self.assertEqual([(e["level"], e["after"]) for e in line], [("warn", None), ("ok", 0.2)])
+        self.assertEqual(line[0]["t"], 0)
+        self.assertAlmostEqual(line[1]["t"], 1.2504, places=6, msg="unrounded: rounding could shrink the span")
+        self.assertNotIn("at", line[0])
+
+    def test_a_line_without_a_level_when_the_watch_began_did_not_open_active(self):
+        line = trace_clock.placed(self.out["line_unread"], [3.41, 3.56])
+        self.assertEqual([(e["level"], e["after"]) for e in line], [("ok", 0)])
+        self.assertFalse(trace_clock.line_vs_toolbar(line, [])["line_opened_active"])
+        opened = trace_clock.placed(self.out["line"][:1], [3.41, 3.56])
+        self.assertFalse(trace_clock.line_vs_toolbar(opened, [])["line_opened_active"], "it said 'loading'")
+        active = [dict(self.out["line"][0], level="ok")]
+        self.assertTrue(trace_clock.line_vs_toolbar(trace_clock.placed(active, [3.41, 3.56]), [])["line_opened_active"])
+
+
+class MeasurementClockTest(unittest.TestCase):
+    """How the measurement places a browser trace on the test's clock and orders two times (tests/lib/trace_clock.py,
+    #946)."""
+
+    def test_an_entry_spans_from_the_reading_before_to_its_own(self):
+        base = [1.9, 1.95]  # the test's clock before the command was sent and after its answer came
+        trace = trace_clock.placed([{"t": 5.1, "after": 5.0, "icon": "own"}], base)
+        # 1.9 + 5.0 and 1.95 + 5.1, each widened by the browser clock's precision and rounded outward.
+        self.assertEqual(trace[0]["at"], [6.89, 7.06])
+        self.assertEqual(trace[0]["icon"], "own")
+
+    def test_an_entry_no_reading_came_before_has_no_earliest(self):
+        # The state was already there when its trace began: it did not turn inside the setup span.
+        self.assertEqual(trace_clock.placed([{"t": 0, "after": None}], [3.41, 3.56])[0]["at"], [None, 3.57])
+
+    def test_rounding_never_puts_the_latest_before_the_reading(self):
+        # OpenCodeReview on #1000: the script ran at 3.5598 inside [3.55, 3.56] and read at 3.4404 on its own clock,
+        # so at 7.0002 on the test's; and the earliest is no later than its reading before, at 3.55 + 3.4.
+        at = trace_clock.placed([{"t": 3.4404, "after": 3.4}], [3.55, 3.56])[0]["at"]
+        self.assertLessEqual(at[0], 3.55 + 3.4)
+        self.assertGreaterEqual(at[1], 3.5598 + 3.4404)
+        self.assertGreaterEqual(trace_clock.placed([{"t": 3.44, "after": 3.4}], [3.55, 3.56])[0]["at"][1], 7.0002)
+
+    def test_rounding_keeps_a_bound_next_to_a_hundredth(self):
+        # OpenCodeReview round 2 on #1000: the float-noise guard rounded 6.999999996 up to 7.0 before the floor, and
+        # 7.000000004 down to 7.0 before the ceiling, so a span could leave out the reading it bounds.
+        for x in (6.999999996, 7.000000004, 6.999999999999999, 7.000000000000001, 0.29, 3.562, 7.0, 0.0, -0.004):
+            self.assertLessEqual(trace_clock.floor2(x), x, x)
+            self.assertGreaterEqual(trace_clock.ceil2(x), x, x)
+            self.assertLess(x - trace_clock.floor2(x), 0.0100001, x)
+            self.assertLess(trace_clock.ceil2(x) - x, 0.0100001, x)
+        self.assertEqual([trace_clock.floor2(6.999999996), trace_clock.ceil2(7.000000004)], [6.99, 7.01])
+        self.assertEqual([trace_clock.floor2(7.0), trace_clock.ceil2(7.0)], [7.0, 7.0])
+        # The float-noise guard: without the inner round() these widen by a whole hundredth (1.11 and 0.28).
+        self.assertEqual([trace_clock.ceil2(1.1), trace_clock.floor2(0.29)], [1.1, 0.29])
+        at = trace_clock.placed([{"t": 0.002000004, "after": 0.002000004}], [6.999999996, 6.999999996])[0]["at"]
+        self.assertLessEqual(at[0], 6.999999996 + 0.002000004 - trace_clock.SLACK)
+        self.assertGreaterEqual(at[1], 6.999999996 + 0.002000004 + trace_clock.SLACK)
+
+    def test_a_trace_that_could_not_be_read_stays_as_it_is(self):
+        self.assertIsNone(trace_clock.placed(None, [0, 1]))
+        self.assertEqual(trace_clock.placed({"unreadable": "x"}, [0, 1]), {"unreadable": "x"})
+
+    def test_a_trace_whose_setup_answer_never_came_is_kept_unplaced(self):
+        # The cleanup still reads the samples when TRACE_START's answer was lost (OpenCodeReview on #1000).
+        raw = [{"t": 0.1, "after": 0, "icon": "loading"}]
+        self.assertEqual(trace_clock.placed(raw, None), raw)
+
+    def test_times_closer_than_their_spans_are_unordered(self):
+        order = trace_clock.order
+        # #939's record: the line said "active" at 7.00 on the page's clock and the own icon came at 7.08.
+        self.assertEqual(order([6.85, 7.01], [6.9, 7.05]), "unordered")
+        self.assertEqual(order([6.85, 7.01], [7.02, 7.1]), "before")
+        self.assertEqual(order([7.2, 7.3], [6.9, 7.05]), "after")
+        self.assertEqual(order(7.0, [6.9, 7.05]), "unordered", "a fixture request inside a span")
+        self.assertEqual(order(7.06, [6.9, 7.05]), "after")
+        self.assertEqual(order(1.0, 2.0), "before")
+
+    def test_a_span_with_no_earliest_is_before_nothing_it_could_follow(self):
+        order = trace_clock.order
+        self.assertEqual(order([7.2, 7.3], [None, 7.05]), "after", "an icon already shown by 7.05")
+        self.assertEqual(order([6.0, 6.5], [None, 7.05]), "unordered")
+        self.assertEqual(order([None, 6.5], [7.0, 7.1]), "before")
+
+    def test_the_line_against_the_toolbar_uses_the_last_start(self):
+        line = [{"level": "warn", "after": None, "at": [None, 3.57]}, {"level": "ok", "after": 6.0, "at": [9.4, 10.2]}]
+        toolbar = [
+            {"start": 1, "icon": "own", "after": None, "at": [None, 2.0]},
+            {"start": 2, "icon": "loading", "after": 3.0, "at": [4.9, 5.1]},
+            {"start": 2, "icon": "own", "after": 7.0, "at": [8.9, 9.1]},
+        ]
+        got = trace_clock.line_vs_toolbar(line, toolbar)
+        self.assertEqual(got, {"line_active_at": [9.4, 10.2], "line_opened_active": False, "own_icon_at": [8.9, 9.1],
+                               "line_active_is": "after"})  # fmt: skip
+
+    def test_the_clock_helpers_load_without_the_harness(self):
+        # Importing the integration module finds an engine (its skip asks for the Nulavio build) and sets the harness's
+        # variables: the unit suite tests the arithmetic without either (OpenCodeReview on #1000).
+        loaded = "sorted(m for m in ('harness', 'marionette', 'nulavio_launcher') if m in sys.modules)"
+        probe = f"import sys, trace_clock; print({loaded})"
+        done = subprocess.run([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(LIB)!r}); {probe}"],
+                              capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
+        self.assertEqual(done.stdout.strip(), "[]")
+        source = MEASUREMENT.read_text(encoding="utf-8")
+        self.assertIn("from trace_clock import", source)
+        self.assertNotIn("\ndef placed(", source, "the integration module uses trace_clock's, not a copy")
 
 
 if __name__ == "__main__":
