@@ -55,7 +55,7 @@ docs/brand/tokens.json ──▶ scripts/brand/build_tokens.py ──▶ browser
 | Verified XPI cache | `$XDG_CACHE_HOME/nulavio/xpi/<sha256>.xpi` | 0600 | Never |
 | Desktop entry and icons | `$XDG_DATA_HOME/applications`, `$XDG_DATA_HOME/icons` | 0644 | Never |
 
-There is no Nulavio server. Nothing is sent to the project.
+No telemetry, and on its own the browser contacts no Nulavio server ([what a new profile contacts](../security/new-profile-connections.md)). The servers the project runs, the website with its waitlist and the package repository, are reached by a person who visits nulavio.net or by the system's package manager, not by the browser by itself.
 
 ## Process model notes (verified on Firefox 158, Fedora 44)
 
