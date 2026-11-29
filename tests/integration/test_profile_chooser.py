@@ -524,7 +524,7 @@ class ProfileChooserTest(unittest.TestCase):
         def interrupt(how: str) -> None:
             for name in files:
                 (path / name).write_text(f"kept {name}")
-            done = subprocess.run(
+            done = subprocess.run(  # nosemgrep: nulavio-py-secret-in-argv -- artificial password of a throwaway test vault
                 [sys.executable, "-I", str(script), str(launcher), str(path), how, PASSWORD],
                 capture_output=True,
                 text=True,
