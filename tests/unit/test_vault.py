@@ -1086,6 +1086,37 @@ class UpgradeTest(VaultTestCase):
         self.assertEqual(ctx.exception.code, "unreadable")
         self.assertTrue(backup.exists())  # left for the person, as any damaged key file's copy
 
+    def test_a_damaged_key_file_never_falls_back_to_another_profiles_copy(self):
+        # #972 review, round 3: with another profile's key file put back as the .bak, a vault.json that now reads as
+        # damaged (a label that is a number) showed that profile's methods under this one's name. On `main` the label
+        # alone did not make the loader switch files. A damaged vault.json that still names its profile keeps a copy
+        # of that profile only.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        other, _, _ = self.new_vault("other.json", recovery=True)
+        for _ in range(3):
+            other.save()  # a newer generation than this profile's: no generation check turns it away
+        backup = vault.path.with_suffix(".json.bak")
+        good = json.loads(vault.path.read_text())
+        damages = {
+            "a label that is a number": lambda e: e.update(label=1),
+            "an envelope without its id": lambda e: e.pop("id"),
+        }
+        for name, damage in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                damage(meta["envelopes"][0])
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(other.path.read_text())
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                # Its own good copy is still used.
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.profile_id, vault.profile_id)
+
     def test_a_generation_that_reads_as_infinity_is_an_unknown_generation(self):
         # #972 review, round 2: JSON 1e309 decodes as infinity, and int() of it raised OverflowError, which no caller
         # catches: `nulavio vault status` stopped before the healthy profiles. It is a generation nobody can compare.

@@ -246,6 +246,7 @@ class Vault:
         A newer format is refused, never "downgraded" to the backup.
         """
         damaged = None  # the generation of a vault.json that reads but is damaged
+        owner = None  # and the profile it names, when it names one
         for candidate in (path, path.with_suffix(path.suffix + ".bak")):
             try:
                 meta = json.loads(candidate.read_text(encoding="utf-8"))
@@ -258,6 +259,10 @@ class Vault:
             if not _well_formed(meta):
                 if candidate == path:
                     damaged = _generation(meta)
+                    owner = meta.get("profile_id") if isinstance(meta.get("profile_id"), str) else None
+                continue
+            # Another profile's key file put back as the copy is never shown as this profile's methods (#972 review).
+            if candidate != path and owner is not None and meta["profile_id"] != owner:
                 continue
             # A .bak older than that vault.json is the previous file kept by versions up to 160.0-0.1, with methods
             # since removed or replaced (audit V2): never shown as the profile's methods (#972 review).
