@@ -35,7 +35,8 @@ of their times is a span on the test's clock, `at: [earliest, latest]`, from the
 state before (`after`) to its own (tests/lib/trace_clock.py: `placed`). An entry no reading came before has no
 earliest (null): the state was already there when its trace began. The record keeps each trace's `*_base` span. A time
 the test took itself, a fixture request or a probe, is a point. `order` compares two times and says "unordered" when
-they are closer than their spans: that is how the record is read, and `line_vs_toolbar` uses it.
+they are closer than their spans: that is how the record is read, and `line_vs_toolbar` uses it, setting each
+"active" of the line against the own icon of the start of uBlock Origin running then, which it names.
 
 It needs the network, as a first start does: without it uBlock Origin is never installed, and the module is skipped
 and says so, or fails where the run requires the network (NULAVIO_REQUIRE_NETWORK=1).
@@ -365,14 +366,22 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         def word(entry: dict) -> str:
             return f"LEAKED@{entry['leaked_at']}s" if entry["leaked"] else f"blocked@{entry['requested']}s"
 
+        def said(c: dict) -> str:
+            # Which start the own icon came from, and whether the line said it in that one (#1007).
+            if c["start"] is None:
+                return f"with no start to set it against (line {c['line_active_at']})"
+            same = {True: "same start", False: "different starts", None: "maybe different starts"}[c["same_start"]]
+            return (f"{c['line_active_is']} the own icon of start {c['start']} (line {c['line_active_at']},"
+                    f" toolbar {c['own_icon_at']}; running then {c['running']}, {same})")  # fmt: skip
+
         print(
             f"\nfirst-start-filter {case}: first page asked@{r['first_page']['asked']}s {word(r['first_page'])},"
             f" uBlock Origin at the first answer {r['ublock_at_first_answer']}, active@{r['ublock_active_at']}s,"
             f" last new tab leaked@{r['last_new_tab_leaked_at']}s, new tab filtered@{r['new_tab_filtered_at']}s,"
             f" early page after ready {[word(e) for e in r['early_page_after_ready']]},"
             f" new address {word(r['early_tab_new_address'])}, reload {word(r['early_tab_reload'])};"
-            f" the tab left open said 'active' {r['line_vs_toolbar']['line_active_is']} the own icon"
-            f" (line {r['line_vs_toolbar']['line_active_at']}, toolbar {r['line_vs_toolbar']['own_icon_at']});"
+            f" the tab left open said 'active' {said(r['line_vs_toolbar'])}, last {said(r['line_vs_toolbar']['last'])}"
+            f" ({r['line_vs_toolbar']['starts']} starts in the toolbar trace);"
             f" new tabs after ready leaked {sum(p['leaked'] for p in r['new_tabs_after_ready'])}"
             f"/{len(r['new_tabs_after_ready'])}; uBlock Origin {r.get('ublock_version')}, engine {r['engine']}; {name}",
             file=sys.stderr,

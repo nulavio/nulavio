@@ -51,18 +51,47 @@ def order(a: float | list, b: float | list) -> str:
 
 
 def line_vs_toolbar(line: object, toolbar: object) -> dict:
-    """When the tab left open first said "active" against when the toolbar button first showed uBlock Origin's own
-    icon in its last start, both placed. A line that already said "active" when its watch began (`line_opened_active`:
-    no reading before it) gives the watch's start, not a turn; an own icon with no earliest was already there, or came
-    after readings that could not tell."""
-    ok = next((e for e in line if e["level"] == "ok"), None) if isinstance(line, list) else None
-    last = max((e["start"] for e in toolbar), default=0) if isinstance(toolbar, list) else 0
-    own = next((e for e in toolbar if e["start"] == last and e["icon"] == "own"), None) if last else None
+    """When the tab left open said "active" against when the toolbar button showed uBlock Origin's own icon, both
+    placed (#946), each "active" against the start of the add-on that was running then (#1007): the line's first
+    "active" at the top level, its last one in `last`, and `starts`, how many starts the toolbar trace saw. A line that
+    already said "active" when its watch began (`line_opened_active`: no reading before it) gives the watch's start, not
+    a turn; an own icon with no earliest was already there, or came after readings that could not tell."""
+    oks = [e for e in line if e["level"] == "ok"] if isinstance(line, list) else []
+    entries = [e for e in toolbar if e["start"]] if isinstance(toolbar, list) else []
+    first = oks[0] if oks else None
     return {
-        "line_active_at": ok and ok.get("at"),
-        "line_opened_active": ok is not None and ok.get("after") is None,
-        "own_icon_at": own and own.get("at"),
-        "line_active_is": order(ok["at"], own["at"]) if ok and own and "at" in ok and "at" in own else None,
+        "line_active_at": first and first.get("at"),
+        "line_opened_active": first is not None and first.get("after") is None,
+        **against_its_start(first, entries),
+        "last": {"line_active_at": oks[-1].get("at") if oks else None, **against_its_start(oks[-1] if oks else None, entries)},
+        "starts": max((e["start"] for e in entries), default=0),
+    }
+
+
+def against_its_start(ok: dict | None, entries: list) -> dict:
+    """One "active" of the line against the first own icon of the start running then. `running` is [earliest, latest]
+    of the starts that could have been: a start runs from its first entry until the next one's, 0 is before the first,
+    and two starts when one began closer to the line's time than their spans. It is compared with the earliest of them,
+    or the first start when the line said it before any surely began: `same_start` is then True when that is surely
+    the start running then, False when surely not (the line said it before uBlock Origin's first start), None when it
+    may not be. A trace that could not be read or placed, or a start without an own icon, compares nothing."""
+    none = {"own_icon_at": None, "line_active_is": None, "start": None, "running": None, "same_start": None}
+    if ok is None or "at" not in ok or not entries or any("at" not in e for e in entries):
+        return none
+    began: dict[int, list] = {}
+    for e in entries:
+        began.setdefault(e["start"], e["at"])
+    before = [s for s, at in began.items() if order(at, ok["at"]) == "before"]
+    could = [s for s, at in began.items() if order(at, ok["at"]) != "after"]
+    running = [max(before, default=0), max(could, default=0)]
+    start = max(running[0], min(began))
+    own = next((e for e in entries if e["start"] == start and e["icon"] == "own"), None)
+    return {
+        "own_icon_at": own and own["at"],
+        "line_active_is": order(ok["at"], own["at"]) if own else None,
+        "start": start,
+        "running": running,
+        "same_start": running == [start, start] or (False if running == [0, 0] else None),
     }
 
 
