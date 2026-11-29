@@ -102,9 +102,9 @@ Recommends: libsodium23, gocryptfs, fuse3, pkexec, $codecs
 Provides: www-browser
 Description: Private, calm web browser built on the Gecko engine
  Nulavio keeps your data with you: strict tracking protection, uBlock Origin
- from the start, HTTPS-Only, no telemetry to Nulavio (there is no Nulavio
- server), separate profiles, encrypted profiles at rest, and an AI Bridge
- whose permissions you decide.
+ from the start, HTTPS-Only, no telemetry, separate profiles, encrypted
+ profiles at rest, and an AI Bridge whose permissions you decide. On its own,
+ the browser contacts no Nulavio server.
 CONTROL
 
 podman run --rm --security-opt label=disable -v "$work:/work" -v "$out:/out" "$image" bash -euc '
