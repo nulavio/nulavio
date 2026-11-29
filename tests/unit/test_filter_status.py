@@ -481,6 +481,7 @@ const own = { icon: { 16: "moz-extension://u/img/icon_16.png" }, badgeText: "" }
 out.changes = buttonOf([loading, loading, own]);
 out.changes_fine = buttonOf([loading, loading, own], 100.4);
 out.unreadable_between = buttonOf([loading, "throw", own]);
+out.recovered = buttonOf([own, "throw", own]);
 out.opened_own = buttonOf([own]);
 
 // The line: set up with what the page shows, then each step moves the clock and runs the page's timers, or changes the
@@ -554,6 +555,13 @@ class MeasurementTraceTest(unittest.TestCase):
         # OpenCodeReview on #1000: the own icon may have come before the sample that could not read the button.
         trace = self.out["unreadable_between"]
         self.assertEqual([(e["icon"], e["after"]) for e in trace], [("loading", None), ("unreadable", 0), ("own", 0)])
+
+    def test_a_button_read_again_as_it_was_has_no_sample_before(self):
+        # OpenCodeReview round 3 on #1000: the own icon, a sample that throws, the own icon again. The last readable
+        # sample already showed it, so the entry after the unreadable one bounds no change: no earliest.
+        trace = self.out["recovered"]
+        self.assertEqual([(e["icon"], e["after"]) for e in trace], [("own", None), ("unreadable", 0), ("own", None)])
+        self.assertIsNone(trace_clock.placed(trace, [2.0, 2.1])[-1]["at"][0])
 
     def test_an_icon_already_shown_when_the_trace_began_has_no_sample_before(self):
         self.assertEqual([(e["icon"], e["after"]) for e in self.out["opened_own"]], [("own", None)])

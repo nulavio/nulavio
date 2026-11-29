@@ -4,7 +4,8 @@ A script the test runs in the browser takes its clock's zero when it runs, somew
 Marionette command and its answer: `base`, [earliest, latest] on the test's clock. Each entry of its trace has `t`, its
 seconds after that zero on the browser's monotonic clock, and `after`, the time of the reading before it that still saw
 the state before (null when none did: the state was already there when the trace began, or the readings before it could
-not tell). `placed` turns them into `at`, [earliest, latest] on the test's clock, and `order` compares two times.
+not tell, or the last that could already saw it). `placed` turns them into `at`, [earliest, latest] on the test's
+clock, and `order` compares two times.
 
 Arithmetic only: this module imports nothing of the harness and finds or starts no engine, so the unit suite checks it
 (tests/unit/test_filter_status.py) without a browser.

@@ -109,20 +109,22 @@ LINE_TRACE = """return {trace: window.nulavioLineTrace ?? null, said_at_watch: w
   announced: document.getElementById('filter-now')?.textContent ?? null};"""
 # uBlock Origin's toolbar button, every 100 ms from Marionette's first answer, each change with `t`, its seconds after
 # this script ran on the window's monotonic clock, and `after`, the last sample before it that could read the button
-# (null when none could: the first, or only "unreadable" ones before), so the change came after it (#898). The test
+# (null when none could: the first, or only "unreadable" ones before; null too when it reads again what that sample
+# read, after "unreadable" ones, since the button did not change), so the change came after it (#898). The test
 # places them on its own clock (`placed`). "loading" from the start of its background, "own" once its request listener
 # took over, and its badge "!" when a request went out while it had no listener (vAPI.Net in its
 # js/vapi-background.js). A new `start` is a new start of the add-on. The Shell keeps the add-on manager's word where it
 # cannot read the button (ublockReady() in NulavioPrivacy.sys.mjs returns null), so the trace says "unreadable", with
 # the error and going on, both for a button that throws when read and for an engine without the browserAction API
-# ("no browserActionFor"); "none" is a readable API that gives no button yet (the Shell's false).
+# ("no browserActionFor"); "none" is the Shell's false: no add-on yet (`start` 0: the Shell reads it as not active
+# before it looks at the API), or a readable API that gives no button yet.
 # Read-only; it shows what NulavioPrivacy.filterReady() reads.
 TRACE_START = """
 const win = Services.wm.getMostRecentWindow("navigator:browser");
 const { ExtensionParent } = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
 const [id] = arguments, base = win.performance.now();
 const trace = (win.nulavioFilterTrace = []);
-let last = "", seen = null, starts = 0, previous = null;
+let last = "", seen = null, starts = 0, previous = null, readable = "";
 const look = () => {
   const t = (win.performance.now() - base) / 1000;
   const policy = WebExtensionPolicy.getByID(id);
@@ -145,8 +147,8 @@ const look = () => {
   const icon = error ? "unreadable" : !data ? "none" : !Object.hasOwn(data, "icon") ? "manifest" : loading ? "loading" : "own";
   const now = {active: Boolean(policy?.active), icon, badge: data ? data.badgeText : null, start: starts, ...(error && {error})};
   const key = JSON.stringify(now);
-  if (key !== last) { last = key; trace.push({t, after: previous, ...now}); }
-  if (!error) { previous = t; }
+  if (key !== last) { last = key; trace.push({t, after: key === readable ? null : previous, ...now}); }
+  if (!error) { previous = t; readable = key; }
 };
 look();
 win.nulavioFilterTraceTimer = win.setInterval(look, 100);
