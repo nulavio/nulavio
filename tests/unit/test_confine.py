@@ -1028,10 +1028,12 @@ class RealBubblewrapTest(unittest.TestCase):
         """A fixture folder in $TMPDIR, removed after the test. Resolved, as WrapTest's root (#961): a $TMPDIR through
         a link would add a hidden link of its own to every walk, and the refusals name the resolved paths (#967).
         Only these: the runtime and /dev/shm folders keep the path the test is about (OpenCodeReview round 1 on #997).
-        Its removal is registered before resolve(), which can raise (OpenCodeReview round 2 on #997)."""
-        folder = Path(tempfile.mkdtemp(prefix=prefix))
+        $TMPDIR is resolved before the folder is made: a resolve() that raises (a link loop, Python 3.11 and 3.12)
+        leaves nothing behind, and the removal names the folder itself, not a path through a link that may change
+        (OpenCodeReview rounds 2 and 3 on #997)."""
+        folder = Path(tempfile.mkdtemp(prefix=prefix, dir=Path(tempfile.gettempdir()).resolve()))
         self.addCleanup(shutil.rmtree, folder, True)
-        return folder.resolve()
+        return folder
 
     def test_a_confined_program_reaches_no_session_socket_and_no_other_profile(self):
         # The fixture stands in for the session's runtime folder. It is made inside the real one where there is
@@ -1411,7 +1413,7 @@ class RealBubblewrapFixtureTest(unittest.TestCase):
     def test_a_fixture_folder_is_removed_even_when_resolving_it_fails(self):
         # OpenCodeReview round 2 on #997: on Python 3.11 and 3.12, resolve() raises on a link loop. The folder is
         # already made by then, so its removal is registered first.
-        parent = Path(tempfile.mkdtemp(prefix="nv-confine-fixture-")).resolve()
+        parent = Path(tempfile.mkdtemp(prefix="nv-confine-fixture-", dir=Path(tempfile.gettempdir()).resolve()))
         self.addCleanup(shutil.rmtree, parent, True)
         case = RealBubblewrapTest("test_a_confined_program_reaches_no_session_socket_and_no_other_profile")
         with (
@@ -1420,9 +1422,27 @@ class RealBubblewrapFixtureTest(unittest.TestCase):
             self.assertRaises(RuntimeError),
         ):
             case.mkdtemp("nv-confine-real-")
-        self.assertEqual(len(list(parent.iterdir())), 1, "the folder was made before resolve() failed")
+        self.assertEqual(list(parent.iterdir()), [], "no folder is made when resolving $TMPDIR fails")
         case.doCleanups()
-        self.assertEqual(list(parent.iterdir()), [], "the folder is removed after the test")
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_a_fixture_folder_is_removed_even_when_the_tmpdir_link_is_repointed(self):
+        # OpenCodeReview round 3 on #997: the removal names the folder itself, not a path through the $TMPDIR link,
+        # as the engine-folder test did on main before the helper.
+        parent = Path(tempfile.mkdtemp(prefix="nv-confine-fixture-", dir=Path(tempfile.gettempdir()).resolve()))
+        self.addCleanup(shutil.rmtree, parent, True)
+        (parent / "a").mkdir()
+        (parent / "b").mkdir()
+        link = parent / "tmp"
+        link.symlink_to("a")
+        case = RealBubblewrapTest("test_a_confined_program_reaches_no_session_socket_and_no_other_profile")
+        with mock.patch.object(tempfile, "tempdir", str(link)):
+            folder = case.mkdtemp("nv-confine-real-")
+        self.assertEqual(folder.parent, parent / "a")
+        link.unlink()
+        link.symlink_to("b")
+        case.doCleanups()
+        self.assertEqual(list((parent / "a").iterdir()), [], "the folder is removed after the test")
 
 
 if __name__ == "__main__":
