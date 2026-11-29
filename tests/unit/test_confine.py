@@ -477,8 +477,9 @@ class WrapTest(unittest.TestCase):
 
     def test_a_link_inside_the_engine_folder_keeps_its_name_although_that_folder_is_in_the_home_folder(self):
         # #717 review, round 2: the engine's folder is unpacked in the hidden home folder and put back read-only with
-        # its links, so a link in it (sh to bash) is there inside: the command keeps the name it was given.
-        build = self.home / "opt/nulavio"
+        # its links, so a link in it (sh to bash) is there inside: the command keeps the name it was given. The home
+        # folder is resolved (round 3): a TMPDIR that is a link under /home would be a hidden link before build/sh.
+        build = self.home.resolve() / "opt/nulavio"
         build.mkdir(parents=True)
         (build / "bash").write_text("artificial engine\n")
         (build / "sh").symlink_to("bash")
@@ -486,6 +487,58 @@ class WrapTest(unittest.TestCase):
                             home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
         self.assertIn(str(build.resolve()), self.pairs(args, "--ro-bind"))
         self.assertEqual(args[args.index("--") + 1 :], [str(build / "sh"), "-c", "true"])
+
+    def test_a_link_in_a_folder_also_put_back_at_the_path_of_its_link_keeps_its_name(self):
+        # #717 review, round 3: ~/Downloads links to another disk and is also put back at ~/Downloads, so the link sh
+        # in it (to bash in the engine's folder) is there inside: the command keeps the name it was given.
+        (self.engine / "bash").write_text("artificial engine\n")
+        disk = self.tmp / "disk/Downloads"
+        disk.mkdir(parents=True)
+        (disk / "sh").symlink_to(self.engine / "bash")
+        (self.home / "Downloads").symlink_to(disk)
+        command = [str(self.home / "Downloads/sh"), "-c", "true"]
+        args = confine.wrap(command, profile_dir=self.profile, engine_dir=self.engine, home=self.home,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        self.assertIn((str(disk.resolve()), str(self.home.resolve() / "Downloads")), self.binds(args))
+        self.assertEqual(args[args.index("--") + 1 :], command)
+
+    def test_a_link_in_a_profile_also_put_back_under_a_hidden_link_keeps_its_name(self):
+        # #717 review, round 3: the data folder is reached through ~/.local/share/nulavio-linked, a link to another
+        # disk, so the profile is also put back at the path through that link, which is a plain folder inside: the
+        # link sh in the profile (to bash in the engine's folder) is there inside, and the command keeps its name.
+        (self.engine / "bash").write_text("artificial engine\n")
+        disk = self.tmp / "disk/nulavio"
+        (disk / "data/profiles/p").mkdir(parents=True)
+        (disk / "data/profiles/p/sh").symlink_to(self.engine / "bash")
+        link = self.home / ".local/share/nulavio-linked"
+        link.symlink_to(disk)
+        os.environ["NULAVIO_HOME"] = str(link)
+        profile = link / "data/profiles/p"
+        command = [str(profile / "sh"), "-c", "true"]
+        args = confine.wrap(command, profile_dir=profile, engine_dir=self.engine, home=self.home,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        self.assertIn((str((disk / "data/profiles/p").resolve()), str(profile)), self.binds(args))
+        self.assertEqual(args[args.index("--") + 1 :], command)
+
+    def test_a_symlink_loop_met_while_choosing_the_name_leaves_the_command_as_given(self):
+        # #717 review, round 3: an install may turn the engine into a symlink loop after the launcher found it. Python
+        # 3.11 and 3.12 raise RuntimeError from resolve() on a loop: the command is left as it is for bubblewrap, which
+        # reports the start that fails, with no traceback from wrap().
+        (self.engine / "nulavio").write_text("artificial engine\n")
+        link = self.home / ".local/bin/nulavio-engine"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.engine / "nulavio")
+        resolve = Path.resolve
+
+        def looping(path, *args, **kwargs):
+            if path == link:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=looping):
+            args = confine.wrap([str(link)], profile_dir=self.profile, engine_dir=self.engine.resolve(),
+                                home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
+        self.assertEqual(args[args.index("--") + 1 :], [str(link)])
 
     def test_a_link_replaced_by_a_folder_while_it_is_followed_does_not_stop_the_start(self):
         # #717 review, round 2: an install may replace a link with a folder between two looks at it. Each link is read

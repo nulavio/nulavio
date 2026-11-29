@@ -190,11 +190,14 @@ def _inside_hidden(path: Path, hidden: list[Path]) -> bool:
     return any(path != folder and path.is_relative_to(folder) for folder in folders)
 
 
-def _hidden_link(path: Path, hidden: list[Path], shown: list[Path] = ()) -> bool:
+def _hidden_link(path: Path, hidden: list[Path], shown: list[Path] = (), bound: list[Path] = ()) -> bool:
     """Whether following the absolute `path` as the kernel would meets a link in a hidden folder (not there inside).
 
     A link inside a folder put back at its own path (`shown`, such as the engine's folder) is there inside, with
-    the folder. Each link is read once, so one replaced by a folder meanwhile is walked as that folder.
+    the folder. So is one inside a folder bound writable (`bound`, the profile and Downloads), also where that folder
+    is bound at the path of a link (~/Downloads to another disk): inside, that path and the hidden links above it are
+    plain folders, the mount point and those bubblewrap made on the way to it. Each link is read once, so one replaced
+    by a folder meanwhile is walked as that folder.
     """
     pending, current, links = list(reversed(path.parts[1:])), Path("/"), 0
     while pending:
@@ -205,6 +208,9 @@ def _hidden_link(path: Path, hidden: list[Path], shown: list[Path] = ()) -> bool
             current = current.parent
             continue
         candidate = current / part
+        if _inside_hidden(candidate, hidden) and any(f.is_relative_to(candidate) for f in bound):
+            current = candidate  # a mount point, or a folder made on the way to one, whatever the host has there
+            continue
         try:
             target = Path(os.readlink(candidate))
         except OSError:  # not a link (or no longer one), or not there
@@ -213,7 +219,7 @@ def _hidden_link(path: Path, hidden: list[Path], shown: list[Path] = ()) -> bool
         links += 1
         if links > 40:
             return True
-        if _inside_hidden(candidate, hidden) and not any(candidate.is_relative_to(f) for f in shown):
+        if _inside_hidden(candidate, hidden) and not any(candidate.is_relative_to(f) for f in [*shown, *bound]):
             return True
         if target.is_absolute():
             current = Path("/")
@@ -419,10 +425,14 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     # in a hidden folder (~/.local/bin/nulavio-engine to a build unpacked elsewhere): that link is not there inside,
     # and bubblewrap could not find it (#717). A command that still reaches it inside (/bin/sh, /bin a link; a link in
     # a folder put back at its own path, such as the engine's), or that does not lead into the engine's folder, is
-    # left as it is.
+    # left as it is. So is one met with a symlink loop (resolve() raises RuntimeError on Python 3.11 and 3.12): the
+    # start then fails in bubblewrap, which says why, as before.
     if command and Path(command[0]).is_absolute():
-        engine = Path(command[0]).resolve()
-        shown = [f for f in [*read_only, *(at for at, real in bound.items() if at == real)] if f.resolve() == f]
-        if engine.is_relative_to(engine_dir) and _hidden_link(Path(command[0]), emptied, shown):
-            command = [str(engine), *command[1:]]
+        try:
+            engine = Path(command[0]).resolve()
+            shown = [f for f in read_only if f.resolve() == f]
+            if engine.is_relative_to(engine_dir) and _hidden_link(Path(command[0]), emptied, shown, list(bound)):
+                command = [str(engine), *command[1:]]
+        except (OSError, RuntimeError):
+            pass
     return [*args, "--", *command]
