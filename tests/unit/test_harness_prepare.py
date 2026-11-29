@@ -1,9 +1,14 @@
-"""The integration harness reads the engine command back whole (#956).
+"""The integration harness reads the engine command back whole (#956, #1006).
 
 `Session.prepare()` starts the engine from the line `nulavio run --dry-run` prints. It split that line on
 whitespace, so under a TMPDIR with a space in it the profile path, and each bind operand of `--confined`, became
 several arguments and every integration class failed in setUpClass. The launcher now prints the command quoted for a
 POSIX shell (`shlex.join`); these check that the harness reads it with `shlex.split`.
+
+It also read that output with `text=True`, whose universal newlines turn a carriage return into a line feed, so under
+a TMPDIR with a CR in it the profile path came back as another path; and `Session._js` wrote a line feed raw into the
+overlay's JS string, which split the `user_pref` line (#1006). These run the dry run as a real process, so the
+capture is the one the harness makes.
 
 The private D-Bus session bus failed the same way: its socket path went into a D-Bus address unescaped, and a space
 is not allowed there, so `dbus-daemon` never listened and the `GeckoProfileSession` classes failed in setUpClass.
@@ -11,8 +16,9 @@ is not allowed there, so `dbus-daemon` never listened and the `GeckoProfileSessi
 
 from __future__ import annotations
 
+import json
 import os
-import shlex
+import re
 import shutil
 import subprocess
 import sys
@@ -23,49 +29,145 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
+sys.path.insert(0, str(ROOT / "launcher"))
 
 import harness  # noqa: E402
+from nulavio_launcher import prefs  # noqa: E402
+
+# Stands in for bin/nulavio: `run --dry-run` prints the command it is given, quoted as the launcher quotes it
+# (`shlex.join`, then a line feed), and every other call prints nothing.
+FAKE_LAUNCHER = """
+import json, os, shlex, sys
+if "--dry-run" in sys.argv:
+    sys.stdout.buffer.write(os.fsencode(shlex.join(json.loads(os.environ["NULAVIO_FAKE_DRY_RUN"])) + "\\n"))
+"""
+
+
+def pref_string(literal: str) -> str:
+    """A double-quoted string of a prefs file, read with the escapes the engine's prefs parser takes
+    (modules/libpref/parser: \\\\, \\", \\', \\n, \\r, \\xNN, \\uNNNN)."""
+    if not (literal.startswith('"') and literal.endswith('"')):
+        raise ValueError(f"not a double-quoted string: {literal!r}")
+    named = {"\\": "\\", '"': '"', "'": "'", "n": "\n", "r": "\r"}
+
+    def one(match: re.Match) -> str:
+        code = match.group(1)
+        return named[code] if code in named else chr(int(code[1:], 16))
+
+    return re.sub(r"\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)", one, literal[1:-1])
 
 
 class PrepareTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="nulavio harness prepare ")
+    def session_in(self, prefix: str, downloads: Path | None = None) -> harness.Session:
+        tmp = tempfile.TemporaryDirectory(prefix=prefix)
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
-        self.session = object.__new__(harness.Session)  # no engine is started: nulavio() is replaced below
-        self.session.home = self.tmp / "home"
-        # A fixed folder, not under TMPDIR: the overlay check reads one line, and a line feed in TMPDIR would split it.
-        # It holds what the JS string must escape (a quote, a backslash) and a space; prepare() never creates it.
-        self.session.downloads = Path('/nonexistent/down "loads"\\x')
-        self.session.profile_name = "contrast"
-        self.session.setup_args = ()
-        self.session.run_args = ("--confined",)
-        self.session.profile_dir.mkdir(parents=True)
+        session = object.__new__(harness.Session)  # no engine is started, and bin/nulavio is replaced below
+        session.home = self.tmp / "home"
+        session.env = {**os.environ, "NULAVIO_HOME": str(session.home)}
+        session.downloads = downloads or self.tmp / "downloads"
+        session.profile_name = "contrast"
+        session.setup_args = ()
+        session.run_args = ("--confined",)
+        session.profile_dir.mkdir(parents=True)
+        return session
 
-    def prepare(self, command: list[str]) -> tuple[list[str], list[tuple[str, ...]]]:
-        calls = []
+    def prepare(self, session: harness.Session, command: list[str]) -> tuple[list[str], list[list[str]]]:
+        """`session.prepare()`, with bin/nulavio replaced by FAKE_LAUNCHER in a real process: the harness captures its
+        output as it captures the launcher's."""
+        session.env["NULAVIO_FAKE_DRY_RUN"] = json.dumps(command)
+        launcher, real_run, calls = str(harness.ROOT / "bin" / "nulavio"), subprocess.run, []
 
-        def nulavio(*args, check=True):
-            calls.append(args)
-            printed = shlex.join(command) + "\n" if "--dry-run" in args else ""
-            return subprocess.CompletedProcess(["nulavio", *args], 0, stdout=printed, stderr="")
+        def run(argv, *args, **kwargs):
+            if argv[0] == launcher:
+                calls.append(list(argv[1:]))
+                argv = [sys.executable, "-I", "-c", FAKE_LAUNCHER, *argv[1:]]
+            return real_run(argv, *args, **kwargs)
 
-        with mock.patch.object(self.session, "nulavio", side_effect=nulavio):
-            return self.session.prepare(), calls
+        with mock.patch.object(subprocess, "run", side_effect=run):
+            return session.prepare(), calls
+
+    def download_dir_in_overlay(self, session: harness.Session) -> str:
+        """The download folder, as the engine reads it from the overlay's one `browser.download.dir` line. Read as
+        bytes: read_text() would turn a raw carriage return into a line feed. The launcher's reader (`str.splitlines`,
+        which also breaks at U+0085, U+2028 and U+2029) must read the same value, or the Guard would miss it."""
+        overlay = (session.profile_dir / "user.js").read_bytes().decode()
+        self.assertNotIn("\r", overlay, "a raw carriage return in the overlay")
+        [line] = [line for line in overlay.split("\n") if line.startswith('user_pref("browser.download.dir", ')]
+        self.assertTrue(line.endswith(");"), f"the line does not end where it should: {line!r}")
+        value = pref_string(line[len('user_pref("browser.download.dir", ') : -len(");")])
+        self.assertEqual(prefs.parse_user_prefs(overlay).get("browser.download.dir"), value)
+        return value
+
+    def assert_comes_back_whole(self, char: str, in_dry_run: bool = True) -> None:
+        """`char` in the download folder, and with `in_dry_run` in the profile path and the engine path too (real
+        paths, so `char` must be one the filesystem encoding can write). The download folder is not under TMPDIR:
+        prepare() never creates it, and under an ASCII filesystem encoding a TMPDIR with a byte that is not ASCII
+        comes back with surrogates, which the UTF-8 overlay cannot hold (OpenCodeReview round 3 on #1009)."""
+        tag = char if in_dry_run else ""
+        session = self.session_in(f"nulavio harness{tag}prepare ", Path(f"/nonexistent/down{char}loads"))
+        profile = str(session.profile_dir)
+        self.assertIn(tag, profile)
+        command = ["/usr/bin/bwrap", "--bind", profile, profile, "--", f"/opt/a{tag}b/nulavio", "--profile", profile]
+        got, _ = self.prepare(session, command)
+        self.assertEqual(got, command)
+        self.assertEqual(self.download_dir_in_overlay(session), str(session.downloads))
 
     def test_a_path_with_a_space_stays_one_argument(self):
-        profile = str(self.session.profile_dir)
+        # The download folder holds what the JS string must escape (a quote, a backslash) and a space; prepare() never
+        # creates it.
+        session = self.session_in("nulavio harness prepare ", Path('/nonexistent/down "loads"\\x'))
+        profile = str(session.profile_dir)
         command = ["/usr/bin/bwrap", "--bind", profile, profile, "--", "/opt/a b/nulavio", "--profile", profile]
-        got, calls = self.prepare(command)
+        got, calls = self.prepare(session, command)
         self.assertEqual(got, command)
-        self.assertEqual(calls[1], ("run", "--dry-run", "--profile", "contrast", "--confined"))
+        self.assertEqual(calls[1], ["run", "--dry-run", "--profile", "contrast", "--confined"])
         # The overlay still reaches the profile, with the download folder whole and escaped for its JS string.
-        overlay = (self.session.profile_dir / "user.js").read_text(encoding="utf-8")
+        overlay = (session.profile_dir / "user.js").read_text(encoding="utf-8")
         self.assertIn('user_pref("browser.download.dir", "/nonexistent/down \\"loads\\"\\\\x");\n', overlay)
+        self.assertEqual(self.download_dir_in_overlay(session), '/nonexistent/down "loads"\\x')
+
+    def test_a_carriage_return_in_a_path_comes_back_whole(self):
+        # text=True read the dry run with universal newlines: the CR came back as a line feed (#1006).
+        self.assert_comes_back_whole("\r")
+
+    def test_a_line_feed_in_a_path_comes_back_whole(self):
+        # _js wrote the line feed raw into the JS string, which split the overlay's line (#1006).
+        self.assert_comes_back_whole("\n")
+
+    def test_a_next_line_in_a_path_comes_back_whole(self):
+        # U+0085 (NEL) is a C1 control: written raw, it split the line for the launcher's reader (OpenCodeReview on
+        # #1009). Only in the download folder, which prepare() never creates: an ASCII filesystem encoding (LC_ALL=C
+        # without UTF-8 mode) cannot write it in a real path (OpenCodeReview round 2 on #1009).
+        self.assert_comes_back_whole("\x85", in_dry_run=False)
+
+    def test_js_escapes_every_control_character(self):
+        js = harness.Session._js
+        self.assertEqual(js("a\tb\x01c\x1f\x7fd\u2028e\u2029"), '"a\\u0009b\\u0001c\\u001f\\u007fd\\u2028e\\u2029"')
+        self.assertEqual(js("a\x80b\x85c\x9fd\xa0"), '"a\\u0080b\\u0085c\\u009fd\xa0"')  # C1 too; NBSP is not one
+        self.assertEqual(harness.Session._js("é ü"), '"é ü"')  # other text is written as it is, in UTF-8
+        every = "".join(chr(c) for c in range(1, 0xA1)) + "\u2028\u2029é"
+        written = harness.Session._js(every)
+        self.assertFalse([c for c in written if ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 or ord(c) in (0x2028, 0x2029)], written)
+        self.assertEqual(len(written.splitlines()), 1, written)
+        self.assertEqual(pref_string(written), every)
+        self.assertEqual((harness.Session._js(True), harness.Session._js(False), harness.Session._js(7)), ("true", "false", "7"))
+        with self.assertRaises(ValueError):  # the prefs parser has no escape for NUL
+            harness.Session._js("a\0b")
+
+    def test_run_captured_keeps_carriage_returns_both_ways(self):
+        echo = "import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stderr.buffer.write(data)"
+        done = harness.run_captured([sys.executable, "-I", "-c", echo], env=dict(os.environ), timeout=30, input="a\rb\r\nc")
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "a\rb\r\nc", "a\rb\r\nc"))
+        fail = "import sys; sys.stderr.write('no\\r'); sys.exit(3)"
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            harness.run_captured([sys.executable, "-I", "-c", fail], env=dict(os.environ), timeout=30, check=True)
+        self.assertEqual((raised.exception.returncode, raised.exception.stderr), (3, "no\r"))
 
     def test_engine_command_reads_quotes_as_a_shell_would(self):
         self.assertEqual(harness.engine_command("/e --profile '/t/a b' 'it'\"'\"'s'\n"), ["/e", "--profile", "/t/a b", "it's"])
         self.assertEqual(harness.engine_command("/e --profile /t/plain\n"), ["/e", "--profile", "/t/plain"])
+        self.assertEqual(harness.engine_command("/e --profile '/t/a\rb'\n"), ["/e", "--profile", "/t/a\rb"])
 
 
 class PrivateBusAddressTest(unittest.TestCase):
