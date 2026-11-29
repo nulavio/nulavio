@@ -28,6 +28,12 @@ def mode(path: Path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
 
+def as_reported(path: Path) -> str:
+    """A path as doctor reports it: each byte that came as a lone surrogate (PEP 383) is \\xNN on its own, so two
+    bytes that are UTF-8 together read the same under an ASCII file system encoding as the report shows them (#975)."""
+    return "".join(f"\\x{ord(c) - 0xDC00:02x}" if "\udc80" <= c <= "\udcff" else c for c in os.fspath(path))
+
+
 class TempHome(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1129,7 +1135,7 @@ class MalformedInputTest(TempHome):
             shutil.rmtree(prof.meta_dir)
             prof.meta_dir.symlink_to(self.home)
             linked = doctor.check_seeds(prof)
-        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        shown = as_reported(prof.path)
         self.assertEqual(
             [(c.name, c.status, c.detail) for c in denied + linked],
             [
@@ -1147,11 +1153,71 @@ class MalformedInputTest(TempHome):
             prof = profile.create("odd")
             prof.path.joinpath("user.js").symlink_to(self.home / "elsewhere.js")
             checks = [c for c in doctor.check_guard(prof) if c.status == "fail"]
-        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        shown = as_reported(prof.path)
         self.assertEqual(len(checks), 1, checks)
         self.assertIn(f"{shown}/user.js", checks[0].detail)
         self.assertIn("-\\xff/", checks[0].detail)
         doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
+
+    @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")
+    def test_doctor_prints_every_detail_as_utf8_under_a_path_that_is_not_utf8(self):
+        # #971: a profile folder of mode 0755 (check_profiles), a settings.json that is not JSON (check_seeds) and a
+        # native-messaging folder (a manifest file name, and the folder named in a detail) under NULAVIO_HOME with a
+        # byte that is not UTF-8. `doctor` printed the lone surrogate those paths come with, and UTF-8 output ended in
+        # UnicodeEncodeError, in both forms.
+        home = Path(os.fsdecode(bytes(self.home) + b"-\xff"))
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": str(home)}):
+            prof = profile.create("odd")
+            os.chmod(prof.path, 0o755)
+            paths.write_private_file(prof.settings_path, b"{not json")
+            hosts = home / "hosts"
+            hosts.mkdir()
+            # A manifest is JSON, so the host it names is text: the root folder is a path that is UTF-8 whatever the
+            # temporary folder is called (review 1 of #975). Its mode is the system's, so it is read as 0755 here: a
+            # container's root may be writable, which this test is not about (review 2).
+            host = Path("/")
+            real_stat = os.stat
+
+            def host_stat(path, *args, **kwargs):
+                st = real_stat(path, *args, **kwargs)
+                if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(host):
+                    return os.stat_result((stat.S_IFDIR | 0o755, *tuple(st)[1:]))
+                return st
+
+            hosts.joinpath("odd.host.json").write_text(json.dumps({"name": "odd.host", "path": str(host)}))
+            hosts.joinpath(os.fsdecode(b"\xff.json")).write_text("{not json")  # named by its file name
+            system = ("check_engine", "check_platform", "check_media", "check_secrets", "check_1password")
+            with (
+                mock.patch.object(doctor, "NATIVE_MANIFEST_DIRS", [hosts]),
+                mock.patch.object(doctor.os, "stat", host_stat),
+                mock.patch.multiple(doctor, **{name: mock.DEFAULT for name in system}) as stubs,
+            ):
+                for stub in stubs.values():
+                    stub.return_value = []
+                code, as_json, said = self.cli("doctor", "--json")
+                text_code, as_text, text_said = self.cli("doctor")
+        shown = as_reported(prof.path)
+        self.assertIn("-\\xff/", shown)
+        self.assertEqual((code, text_code, said, text_said), (1, 1, "", ""))
+        as_json.encode("utf-8")  # what a UTF-8 stdout takes
+        as_text.encode("utf-8")
+        details = {(c["area"], c["name"]): c["detail"] for c in json.loads(as_json)}
+        self.assertEqual(details[("profile", "odd permissions")], f"{shown}: mode 0755 broader than 0700")
+        self.assertEqual(details[("profile", "odd settings")], f"unreadable Nulavio settings in {shown}/nulavio/settings.json")
+        hosts_shown = as_reported(hosts)
+        self.assertEqual(details[("native-messaging", "odd.host")], f"{host} (allowed: none) [{hosts_shown}]")
+        self.assertRegex(details[("native-messaging", "\\xff.json")], "^unreadable manifest: ")
+        for (area, name), detail in details.items():
+            self.assertNotRegex(detail, "[\ud800-\udfff]", (area, name))
+            self.assertIn(f"{name}: {detail}", as_text)
+
+    def test_doctor_escapes_each_lone_surrogate_on_its_own(self):
+        # Review 1 of #975: two escaped bytes that are UTF-8 together (as a rule's text in guard-rules.json may hold)
+        # stay two bytes, and one reads the same whatever else the text holds.
+        check = doctor.Check("guard", "\udcc3\udca9", "info", "\udcff \ud800 é")
+        self.assertEqual((check.name, check.detail), ("\\xc3\\xa9", "\\xff \\ud800 é"))
+        self.assertEqual(doctor.Check("guard", "x", "info", "\udcff").detail, "\\xff")
+        self.assertEqual(doctor.Check("guard", "x", "info", check.detail).detail, check.detail)  # idempotent
 
     def test_an_explicit_null_extension_name_or_version_is_reported(self):
         # #947: a key that is there with null is damaged, like a number; a key that is not there is not.
