@@ -1048,9 +1048,10 @@ class RealBubblewrapTest(unittest.TestCase):
         args = confine.wrap([sys.executable, "-I", "-c", CONNECT, *(str(run / n) for n in sockets)],
                             profile_dir=profile, engine_dir=Path(sys.executable).resolve().parent, home=home,
                             binary=confine.bwrap())  # fmt: skip
-        script = f"test -e {other}/cookies.sqlite && echo other-profile-visible; echo runtime-mode-$(stat -c %a {run}); true"
+        # A fixed script, the paths as its arguments (I4, #953).
+        script = 'test -e "$1/cookies.sqlite" && echo other-profile-visible; echo "runtime-mode-$(stat -c %a "$2")"; true'
         seen = subprocess.run(args, capture_output=True, text=True, timeout=30, check=True).stdout.split("\n")
-        shell = [*args[: args.index("--") + 1], "/bin/sh", "-c", script]
+        shell = [*args[: args.index("--") + 1], "/bin/sh", "-c", script, "sh", str(other), str(run)]
         seen += subprocess.run(shell, capture_output=True, text=True, timeout=30, check=True).stdout.split("\n")
         connected = sorted(Path(line.split(" ", 1)[1]).name for line in seen if line.startswith("connected "))
         self.assertEqual(connected, ["pipewire-0", "wayland-7"], "only the display and sound sockets answer")
@@ -1067,9 +1068,10 @@ class RealBubblewrapTest(unittest.TestCase):
         (home / "p").mkdir()
         written = Path(f"{marker}.inside")
         self.addCleanup(written.unlink, missing_ok=True)
-        script = f"test -e {marker} && echo host-shm-visible; touch {written}; true"
-        args = confine.wrap(["/bin/sh", "-c", script], profile_dir=home / "p", engine_dir=Path("/usr/bin"), home=home,
-                            binary=confine.bwrap())  # fmt: skip
+        # A fixed script, the paths as its arguments (I4, #953).
+        script = 'test -e "$1" && echo host-shm-visible; touch "$2"; true'
+        args = confine.wrap(["/bin/sh", "-c", script, "sh", str(marker), str(written)], profile_dir=home / "p",
+                            engine_dir=Path("/usr/bin"), home=home, binary=confine.bwrap())  # fmt: skip
         out = subprocess.run(args, capture_output=True, text=True, timeout=30, check=True).stdout.split()
         self.assertNotIn("host-shm-visible", out)
         self.assertFalse(written.exists(), "a write in /dev/shm reached the host")
@@ -1086,13 +1088,15 @@ class RealBubblewrapTest(unittest.TestCase):
         segment = libc.shmget(0, 4096, 0o600)  # IPC_PRIVATE: a System V segment made outside
         self.assertGreaterEqual(segment, 0, os.strerror(ctypes.get_errno()))
         self.addCleanup(libc.shmctl, segment, 0, None)  # IPC_RMID, this segment only
+        # A fixed script, the terminal and the segment as its arguments (I4, #953).
         script = (
-            f"test -e {terminal} && echo host-terminal-visible;"
-            "for n in /dev/input /dev/uinput /dev/hidraw0 /dev/kvm /dev/fuse; do test -e $n && echo visible-$n; done;"
-            f"awk '$2 == {segment} {{ print \"segment-visible\" }}' /proc/sysvipc/shm; echo listing; ls -A /dev; true"
+            'test -e "$1" && echo host-terminal-visible;'
+            'for n in /dev/input /dev/uinput /dev/hidraw0 /dev/kvm /dev/fuse; do test -e "$n" && echo "visible-$n"; done;'
+            'awk -v segment="$2" \'$2 == segment { print "segment-visible" }\' /proc/sysvipc/shm;'
+            "echo listing; ls -A /dev; true"
         )
-        args = confine.wrap(["/bin/sh", "-c", script], profile_dir=home / "p", engine_dir=Path("/usr/bin"), home=home,
-                            binary=confine.bwrap())  # fmt: skip
+        args = confine.wrap(["/bin/sh", "-c", script, "sh", terminal, str(segment)], profile_dir=home / "p",
+                            engine_dir=Path("/usr/bin"), home=home, binary=confine.bwrap())  # fmt: skip
         out = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
                              check=True).stdout.split()  # fmt: skip
         self.assertNotIn("host-terminal-visible", out)
@@ -1122,15 +1126,17 @@ class RealBubblewrapTest(unittest.TestCase):
         profile.mkdir(parents=True)
         (home / ".ssh").mkdir()
         (home / ".ssh" / "id_fake").write_text("artificial, not a key\n")
+        # A fixed script, the paths as its arguments (I4): a temporary folder with a space in it stays one path (#953).
         script = (
-            f"test -e {home}/.ssh/id_fake && echo secret-visible;"
-            f"touch {profile}/written && echo profile-ok;"
-            f"touch {home}/Downloads/written && echo downloads-ok;"
-            f"touch {home}/elsewhere 2>/dev/null; test -e {home}/elsewhere && echo home-writable-but-in-memory;"
-            f"test -e {Path.home()}/.bashrc -o -e {ROOT}/README.md && echo real-home-visible; true"
+            'test -e "$2/.ssh/id_fake" && echo secret-visible;'
+            'touch "$1/written" && echo profile-ok;'
+            'touch "$2/Downloads/written" && echo downloads-ok;'
+            'touch "$2/elsewhere" 2>/dev/null; test -e "$2/elsewhere" && echo home-writable-but-in-memory;'
+            'test -e "$3/.bashrc" -o -e "$4/README.md" && echo real-home-visible; true'
         )
+        command = ["/bin/sh", "-c", script, "sh", str(profile), str(home), str(Path.home()), str(ROOT)]
         # binary= : what is hidden is checked even where the probe refuses the engine (Ubuntu), so this still runs there.
-        args = confine.wrap(["/bin/sh", "-c", script], profile_dir=profile, engine_dir=Path("/usr/bin"), home=home,
+        args = confine.wrap(command, profile_dir=profile, engine_dir=Path("/usr/bin"), home=home,
                             binary=confine.bwrap())  # fmt: skip
         out = subprocess.run(args, capture_output=True, text=True, timeout=30, check=True).stdout.split()
         self.assertNotIn("secret-visible", out)
