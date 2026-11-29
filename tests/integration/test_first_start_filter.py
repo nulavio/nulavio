@@ -53,7 +53,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
-from trace_clock import ceil2, floor2, line_vs_toolbar, placed
+from trace_clock import ceil2, floor2, line_vs_toolbar, placed, said_active
 
 UBLOCK = "uBlock0@raymondhill.net"
 READY_WITHIN = 180  # seconds after the engine process started: a new tab is filtered by then
@@ -370,12 +370,8 @@ class FirstStartFilterWindowTest(unittest.TestCase):
             return f"LEAKED@{entry['leaked_at']}s" if entry["leaked"] else f"blocked@{entry['requested']}s"
 
         def said(c: dict) -> str:
-            # Which start the own icon came from, and whether the line said it in that one (#1007).
-            if c["start"] is None:
-                return f"with no start to set it against (line {c['line_active_at']})"
-            same = {True: "same start", False: "different starts", None: "maybe different starts"}[c["same_start"]]
-            return (f"{c['line_active_is']} the own icon of start {c['start']} (line {c['line_active_at']},"
-                    f" toolbar {c['own_icon_at']}; running then {c['running']}, {same})")  # fmt: skip
+            # Which start the own icon came from, and whether the line said it in that one (#1007), or that it never did.
+            return said_active(c, r.get("status_tab_line"))
 
         print(
             f"\nfirst-start-filter {case}: first page asked@{r['first_page']['asked']}s {word(r['first_page'])},"
@@ -383,7 +379,7 @@ class FirstStartFilterWindowTest(unittest.TestCase):
             f" last new tab leaked@{r['last_new_tab_leaked_at']}s, new tab filtered@{r['new_tab_filtered_at']}s,"
             f" early page after ready {[word(e) for e in r['early_page_after_ready']]},"
             f" new address {word(r['early_tab_new_address'])}, reload {word(r['early_tab_reload'])};"
-            f" the tab left open said 'active' {said(r['line_vs_toolbar'])}, last {said(r['line_vs_toolbar']['last'])}"
+            f" the tab left open {said(r['line_vs_toolbar'])}, last {said(r['line_vs_toolbar']['last'])}"
             f" ({r['line_vs_toolbar']['starts']} starts in the toolbar trace);"
             f" new tabs after ready leaked {sum(p['leaked'] for p in r['new_tabs_after_ready'])}"
             f"/{len(r['new_tabs_after_ready'])}; uBlock Origin {r.get('ublock_version')}, engine {r['engine']}; {name}",

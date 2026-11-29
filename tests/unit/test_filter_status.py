@@ -762,6 +762,29 @@ class MeasurementClockTest(unittest.TestCase):
             got = trace_clock.line_vs_toolbar(line, toolbar)
             self.assertEqual((got["start"], got["line_active_is"], got["starts"]), (None, None, 0), toolbar)
 
+    def test_the_stderr_line_says_a_line_that_never_said_active_or_could_not_be_read(self):
+        # OpenCodeReview round 3 on #1008: a line with no "active" reading printed "with no start to set it against
+        # (line None)", though the toolbar trace had a start, and the line's "said 'active'" before it.
+        toolbar = [{"start": 1, "icon": "own", "after": 1.0, "at": [0.9, 1.2]}]
+        loading = [{"level": "loading", "after": None, "at": [None, 2.0]}]
+        never = trace_clock.line_vs_toolbar(loading, toolbar)
+        for c in (never, never["last"]):
+            self.assertEqual(trace_clock.said_active(c, loading), "never said 'active'")
+        unread = trace_clock.line_vs_toolbar(None, toolbar)
+        self.assertEqual(trace_clock.said_active(unread, None), "its line could not be read")
+        raw = [{"level": "ok", "after": 2.5}]  # LINE_WATCH's answer never came: the line is not placed
+        self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(raw, toolbar), raw),
+                         "said 'active' at a time its trace could not place")  # fmt: skip
+        line = [{"level": "ok", "after": 2.5, "at": [2.4, 3.1]}]
+        self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(line, toolbar), line),
+                         "said 'active' after the own icon of start 1 (line [2.4, 3.1], toolbar [0.9, 1.2];"
+                         " running then [1, 1], same start)")  # fmt: skip
+        self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(line, None), line),
+                         "said 'active' with no start to set it against (line [2.4, 3.1])")  # fmt: skip
+        source = MEASUREMENT.read_text(encoding="utf-8")
+        self.assertIn("said_active(", source, "the integration module prints trace_clock's words")
+        self.assertNotIn('same_start"]]', source, "the words are trace_clock's, not a copy")
+
     def test_the_clock_helpers_load_without_the_harness(self):
         # Importing the integration module finds an engine (its skip asks for the Nulavio build) and sets the harness's
         # variables: the unit suite tests the arithmetic without either (OpenCodeReview on #1000).

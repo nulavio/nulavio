@@ -7,8 +7,8 @@ the state before (null when none did: the state was already there when the trace
 not tell, or the last that could already saw it). `placed` turns them into `at`, [earliest, latest] on the test's
 clock, and `order` compares two times.
 
-Arithmetic only: this module imports nothing of the harness and finds or starts no engine, so the unit suite checks it
-(tests/unit/test_filter_status.py) without a browser.
+Arithmetic, and the words the test prints for it (`said_active`), only: this module imports nothing of the harness
+and finds or starts no engine, so the unit suite checks it (tests/unit/test_filter_status.py) without a browser.
 """
 
 from __future__ import annotations
@@ -93,6 +93,23 @@ def against_its_start(ok: dict | None, entries: list) -> dict:
         "running": running,
         "same_start": running == [start, start] or (False if running == [0, 0] else None),
     }
+
+
+def said_active(c: dict, line: object) -> str:
+    """The words of the stderr line of test_first_start_filter.py for one "active" of `line_vs_toolbar` (`c`, the
+    top level or `last`), `line` being the tab's placed line trace: a line that never said "active", or could not be
+    read or placed, says so rather than "said 'active'" (OpenCodeReview round 3 on #1008)."""
+    if not isinstance(line, list):
+        return "its line could not be read"
+    if not any(e.get("level") == "ok" for e in line):
+        return "never said 'active'"
+    if c["line_active_at"] is None:
+        return "said 'active' at a time its trace could not place"
+    if c["start"] is None:
+        return f"said 'active' with no start to set it against (line {c['line_active_at']})"
+    same = {True: "same start", False: "different starts", None: "maybe different starts"}[c["same_start"]]
+    return (f"said 'active' {c['line_active_is']} the own icon of start {c['start']} (line {c['line_active_at']},"
+            f" toolbar {c['own_icon_at']}; running then {c['running']}, {same})")  # fmt: skip
 
 
 # Both round to the hundredth, never past x: the inner round() keeps float noise (1.1 * 100 is 110.00000000000001,
