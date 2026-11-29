@@ -3,8 +3,10 @@ waits for the extension to store its key before it opens the popup again (#815).
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import typing
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -275,8 +278,10 @@ class RoundOneReviewTest(unittest.TestCase):
         self.assertFalse(spike.passed(self.steps(autofill={"username_filled": True, "password_filled": False})))
         self.assertFalse(spike.passed({"autofill": {"username_filled": True, "password_filled": True}}))
 
-    def run_main(self, diagnostics=None):
-        """main() with a fixture server that fails at once: returns (exception raised, report.json or None)."""
+    def run_main(self, diagnostics=None, server=None, extra=(), prepare=None):
+        """main() with a fixture server that fails at once: returns (exception raised, report.json or None).
+        `server` replaces that server, `extra` adds patches (callables given the temporary folder) and `prepare(artifacts)`
+        runs before main()."""
 
         class Server:
             port = 1
@@ -292,25 +297,29 @@ class RoundOneReviewTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             artifacts = Path(tmp) / "artifacts"
+            if prepare:
+                prepare(artifacts)
             env = {k: v for k, v in os.environ.items() if k not in ("XDG_RUNTIME_DIR", "NULAVIO_TEST_ENGINE_LOG")}
+            env["HOME"] = tmp  # the native-messaging manifest goes in the temporary folder
             patches = [
-                mock.patch.object(spike.harness, "FixtureServer", Server),
+                mock.patch.object(spike.harness, "FixtureServer", server or Server),
                 mock.patch.object(sys, "argv", ["spike", "--artifacts", str(artifacts)]),
                 mock.patch.object(spike.tempfile, "tempdir", tmp),
                 mock.patch.dict(os.environ, env, clear=True),
-            ]
+            ] + [make(tmp) for make in extra]
             if diagnostics:
                 patches.append(mock.patch.object(spike, "diagnostics", diagnostics))
             for patch in patches:
                 patch.start()
+            self.printed = io.StringIO()  # main() prints the report too
             try:
-                with self.assertRaises(Exception) as raised:
+                with self.assertRaises(Exception) as raised, contextlib.redirect_stdout(self.printed):
                     spike.main()
             finally:
                 for patch in reversed(patches):
                     patch.stop()
             path = artifacts / "report.json"
-            return raised.exception, (json.loads(path.read_text()) if path.exists() else None)
+            return raised.exception, (json.loads(path.read_text()) if path.is_file() else None)
 
     def test_an_exception_still_writes_the_report(self):
         error, report = self.run_main()
@@ -328,8 +337,16 @@ class RoundOneReviewTest(unittest.TestCase):
         self.assertIn("log unreadable", report["diagnostics_at_failure"]["error"])
 
     def test_a_picture_that_cannot_be_written_does_not_stop_the_step(self):
+        # Round 2: the picture is taken and written in a process of its own; a write that fails ends that process.
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(spike, "x_screenshot", lambda display: b"png"),
+            self.assertRaises(OSError),
+        ):
+            spike.capture_x_screen(":99", Path(tmp) / "missing" / "x-association-dialog.png")
         notes = []
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(spike, "x_screenshot", lambda display: b"png"):
+        failing = [sys.executable, "-c", "import sys; sys.exit('No such file or directory')"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(spike, "screenshot_command", lambda d, p: failing):
             spike.save_x_screenshot(":99", Path(tmp) / "missing" / "x-association-dialog.png", notes.append)
         self.assertEqual(len(notes), 1)
         self.assertIn("x-association-dialog.png failed", notes[0])
@@ -417,6 +434,182 @@ class RoundOneReviewTest(unittest.TestCase):
 
     def test_each_storage_read_closes_its_connection(self):
         self.assertRegex(spike.STORED_KEYS, r"finally \{\s*db\?\.close\?\.\(\);")
+
+
+class FakeProcess:
+    """A process of main() that is never started: it records how it was stopped."""
+
+    stopped: typing.ClassVar[list[str]] = []
+
+    def __init__(self, cmd, **kwargs):
+        self.name = cmd[0]
+        self.stdin = mock.Mock()
+
+    def terminate(self):
+        FakeProcess.stopped.append(self.name)
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+class RoundTwoReviewTest(unittest.TestCase):
+    """The findings of the second review of #1012: each test fails on its head a8fa9d23."""
+
+    run_main = RoundOneReviewTest.run_main
+
+    def test_ci_refuses_what_the_step_before_left_at_the_keepassxc_folder(self):
+        text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        line = next(line.strip() for line in text.splitlines() if "mkdir" in line and "artifacts/keepassxc" in line)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "runner-folder"
+            target.mkdir(mode=0o755)
+            (Path(tmp) / "artifacts").mkdir()
+            (Path(tmp) / "artifacts" / "keepassxc").symlink_to(target)
+            done = subprocess.run(["sh", "-c", line], cwd=tmp, capture_output=True, text=True, check=False)
+            self.assertNotEqual(done.returncode, 0, line)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        with tempfile.TemporaryDirectory() as tmp:  # a clean workspace still gets its folder
+            (Path(tmp) / "artifacts").mkdir()
+            done = subprocess.run(["sh", "-c", line], cwd=tmp, capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual((Path(tmp) / "artifacts" / "keepassxc").stat().st_mode & 0o777, 0o777)
+
+    def connect_with_a_late_dialog(self, taken_on_call: int):
+        """One press of Connect; the watcher takes its dialog on the `taken_on_call`th look at the count after it."""
+        presses, opened, looks = [], [], []
+
+        def open_popup():
+            opened.append(1)
+            return NOT_CONFIGURED
+
+        def press(state):
+            presses.append(1)
+            return True
+
+        def taken():
+            if presses:
+                looks.append(1)
+            return 1 if len(looks) >= taken_on_call else 0
+
+        with mock.patch.object(spike.harness, "wait_until", instant_wait):
+            result = spike.connect_until_dialog(open_popup, press, taken, attempts=4, wait=0)
+        return result, len(presses), len(opened)
+
+    def test_a_dialog_taken_after_the_wait_ends_the_loop_before_another_popup(self):
+        result, presses, opened = self.connect_with_a_late_dialog(2)  # look 1: the wait; look 2: before the popup
+        self.assertEqual((result["answered"], result["attempts"], presses, opened), (True, 1, 1, 1))
+        self.assertIn("came after the last wait", result["log"][-1])
+
+    def test_a_dialog_taken_while_the_popup_opens_again_stops_a_second_connect(self):
+        result, presses, opened = self.connect_with_a_late_dialog(3)  # look 3: after the popup, before Connect
+        self.assertEqual((result["answered"], presses, opened), (True, 1, 2))
+
+    def test_a_capture_that_ends_its_own_process_does_not_end_the_step(self):
+        # libX11 ends the process whose X connection breaks; here the capture process ends the same way.
+        notes = []
+        dying = [sys.executable, "-c", "import os, sys; sys.stderr.write('XIO: fatal IO error 11\\n'); os._exit(1)"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(spike, "screenshot_command", lambda d, p: dying):
+            spike.save_x_screenshot(":99", Path(tmp) / "x-at-failure.png", notes.append)
+        self.assertEqual(notes, ["screenshot x-at-failure.png failed: exit status 1 XIO: fatal IO error 11"])
+
+    def test_a_display_that_cannot_be_read_is_noted(self):
+        notes = []
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x-at-failure.png"
+            spike.save_x_screenshot(":815-no-such-display", path, notes.append)
+            self.assertFalse(path.exists())
+        self.assertEqual(notes, ["screenshot x-at-failure.png unavailable: the X display could not be read"])
+
+    def test_a_server_that_cannot_start_still_writes_the_report(self):
+        def refused():
+            raise OSError("Address already in use")
+
+        error, report = self.run_main(server=refused)
+        self.assertIsInstance(error, OSError)
+        self.assertIn("Address already in use", report["error"])
+
+    def test_a_teardown_step_that_fails_keeps_the_failure_the_other_steps_and_the_report(self):
+        class Server:
+            port = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def url(self, path):
+                return "http://127.0.0.1:1/login"
+
+        class Session:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("engine did not start")
+
+            def cleanup(self):
+                raise subprocess.TimeoutExpired(["firefox"], 10)
+
+        def done(cmd, stdin="", env=None):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        FakeProcess.stopped = []
+        extra = [
+            lambda tmp: mock.patch.object(spike, "run", done),
+            lambda tmp: mock.patch.object(spike.subprocess, "Popen", FakeProcess),
+            lambda tmp: mock.patch.object(spike.harness, "Session", Session),
+            lambda tmp: mock.patch.object(spike.harness, "wait_until", instant_wait),
+            lambda tmp: mock.patch.object(spike, "save_x_screenshot", lambda *a: None),
+            lambda tmp: mock.patch.object(spike.time, "sleep", lambda s: None),
+        ]
+        error, report = self.run_main(server=Server, extra=extra)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("engine did not start", report["error"])
+        self.assertIn("TimeoutExpired", report["teardown_errors"][0])
+        self.assertEqual(FakeProcess.stopped, ["keepassxc", "Xvfb"])
+        self.assertFalse(report["watcher_running_at_teardown"])
+
+    def test_a_report_that_cannot_be_written_keeps_the_failure_and_is_printed(self):
+        error, _ = self.run_main(prepare=lambda artifacts: (artifacts / "report.json").mkdir(parents=True))
+        self.assertIsInstance(error, RuntimeError)
+        printed = json.loads(self.printed.getvalue())
+        self.assertIn("boom", printed["error"])
+        self.assertIn("report_write_error", printed)
+
+    def test_a_watcher_still_busy_at_teardown_is_said_in_the_report(self):
+        watcher = spike.DialogWatcher({})
+        release = threading.Event()
+        rounds = iter([{"7": "KeePassXC - New key association request"}])
+        watcher.query = lambda: next(rounds, {})
+
+        def confirm(wid, keys, label):
+            release.wait(10)
+            return "closed"
+
+        watcher.confirm = confirm
+        watcher.start()
+        try:
+            self.assertTrue(spike.harness.wait_until(lambda: watcher.dialogs_taken() == 1, timeout=5, interval=0.05))
+            report = spike.stop_watcher(watcher, timeout=0.2)
+        finally:
+            release.set()
+            watcher.join(5)
+        self.assertTrue(report["watcher_running_at_teardown"])
+        self.assertIn("timeline ends unfinished", report["timeline"][-1])
+
+    def test_a_dialog_that_closed_just_after_the_last_poll_is_closed(self):
+        watcher = spike.DialogWatcher({})
+        looks = iter([{"7": "KeePassXC - Association"}, {}])  # the wait's last poll, then the look after it
+        watcher.query = lambda: next(looks)
+        with (
+            mock.patch.object(spike, "run", lambda cmd, **kw: None),
+            mock.patch.object(spike.harness, "wait_until", instant_wait),
+        ):
+            self.assertEqual(watcher.confirm("7", ["Return"], "access-dialog"), "closed")
 
 
 if __name__ == "__main__":

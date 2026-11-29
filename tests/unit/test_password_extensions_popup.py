@@ -70,9 +70,38 @@ class ReadPopupTest(unittest.TestCase):
         test = pwext.PasswordExtensionSmokeTest("test_proton_pass")
         test.m = FakeMarionette()
         with mock.patch.object(pwext.harness, "wait_until", polling_wait), mock.patch.object(pwext.time, "sleep", lambda s: None):
-            text, _title, elements, _shot, stopped = test.read_popup("moz-extension://x/popup.html")
+            stopped = []
+            text, _title, elements, _shot = test.read_popup("moz-extension://x/popup.html", stopped)
         self.assertEqual((text, elements, test.m.opened), ("popup text", 12, 2))
-        self.assertEqual(stopped, 1)
+        self.assertEqual(len(stopped), 1)
+
+    def test_counts_stopped_are_in_the_evidence_when_the_popup_fails(self):
+        # Round 2 of #1012: a popup whose counts keep stopping fails on the read after the wait, with Marionette's
+        # error, and the evidence still has the counts that were stopped.
+        class Stuck(FakeMarionette):
+            def execute(self, script):
+                raise error(f"Component returned failure code: 0x8007000e ({pwext.SCRIPT_STOPPED})")
+
+            def install_addon(self, path, temporary=False):
+                return "x@example.org"
+
+        test = pwext.PasswordExtensionSmokeTest("test_proton_pass")
+        test.m = Stuck()
+        test.lock = {"proton-pass": mock.Mock(id="x@example.org")}
+        test.session = mock.Mock(home="/nonexistent")
+        test.evidence = {}
+        info = {"active": True, "signedState": 2, "popup": "moz-extension://x/popup.html", "version": "1.0"}
+        with (
+            mock.patch.object(pwext.harness, "wait_until", polling_wait),
+            mock.patch.object(pwext.time, "sleep", lambda s: None),
+            mock.patch.object(pwext.extensions, "fetch", lambda entry: "/nonexistent.xpi"),
+            mock.patch.object(test, "popup_info", lambda ext_id: info),
+            self.assertRaises(pwext.MarionetteError),
+        ):
+            test.check_provider("proton-pass")
+        evidence = test.evidence["proton-pass"]
+        self.assertEqual(evidence["popup_counts_stopped"], 6)  # the wait's reads, none of them drawn
+        self.assertIn(pwext.SCRIPT_STOPPED, evidence["popup_error"])
 
 
 if __name__ == "__main__":

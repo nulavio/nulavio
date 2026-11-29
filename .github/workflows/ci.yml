@@ -214,8 +214,10 @@ jobs:
       - name: KeePassXC native messaging end to end (throwaway database)
         if: matrix.image == 'fedora-itest'
         # Its report, popup captures and the X screen at the dialog and at a failure go up with the artifacts (#815).
+        # The folder is made here, without -p: the step before could write in artifacts/, and anything it left at
+        # this name (a link to a folder of the runner's included) makes mkdir fail rather than get mounted.
         run: |
-          mkdir -p artifacts/keepassxc && chmod 777 artifacts/keepassxc
+          mkdir -p artifacts && mkdir artifacts/keepassxc && chmod 777 artifacts/keepassxc
           docker run --rm --security-opt seccomp=unconfined -v "$GITHUB_WORKSPACE":/src:ro \
             -v "$GITHUB_WORKSPACE/artifacts/keepassxc":/artifacts "nulavio-$IMAGE" \
             sh -c 'cp -r /src "$HOME/nulavio" && cd "$HOME/nulavio" && python3 -I scripts/research/keepassxc_native_messaging_spike.py --artifacts /artifacts'

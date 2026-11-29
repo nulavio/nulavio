@@ -28,6 +28,7 @@ failure) in --artifacts.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -106,10 +107,10 @@ class DialogWatcher(threading.Thread):
 
         if harness.wait_until(closed, timeout=15, interval=0.3):
             outcome = "closed"
-        elif self.query() is None:
-            outcome = "outcome unknown"
         else:
-            outcome = "stayed open"
+            # One more look decides, by what it shows: the dialog may have closed just after the wait's last poll.
+            final = self.query()
+            outcome = "outcome unknown" if final is None else "closed" if wid not in final else "stayed open"
         said = {
             "stayed open": "still open 15 s after it was confirmed",
             "outcome unknown": "outcome unknown: the X display could not be asked",
@@ -179,16 +180,28 @@ def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: 
     waited for, not slept for, and when it does not come the popup is opened again and the button pressed again,
     as a person would. `open_popup()` returns the popup's state, `click_connect(state)` presses Connect (False
     when the popup has no such button) and `dialogs_answered()` is how many dialogs the watcher has answered so
-    far. It is a count, and each attempt compares it with its own start: a dialog answered before (or by an
-    earlier attempt that was only slow) must not satisfy a later press.
+    far. It is a count: a dialog answered before the first attempt does not satisfy any press. A dialog that an
+    earlier press brought only after its wait ends the loop before another popup is opened and before Connect is
+    pressed again, so neither a status request nor a second association runs while it is confirmed (#815).
     """
     log: list[str] = []
     first_count = dialogs_answered()
+
+    def late(attempt: int, when: str):
+        if dialogs_answered() > first_count:
+            log.append(f"attempt {attempt}: a dialog came after the last wait, {when}")
+            return {"answered": True, "attempts": attempt - 1, "log": log}  # an earlier press brought it
+        return None
+
     for attempt in range(1, attempts + 1):
+        if attempt > 1 and (done := late(attempt, "before the popup")):
+            return done
         state = open_popup()
         if "is connected" in state["text"]:
             log.append(f"attempt {attempt}: already connected")
             return {"answered": dialogs_answered() > first_count, "attempts": attempt, "log": log}
+        if attempt > 1 and (done := late(attempt, "before Connect")):
+            return done
         before_press = dialogs_answered()
         if not click_connect(state):
             log.append(f"attempt {attempt}: no Connect button, popup says {state['text'][:80]!r}")
@@ -400,29 +413,67 @@ def diagnostics(runtime: Path, work: Path) -> dict:
     }
 
 
+NO_PICTURE = 3  # the exit status of the capture process when the X display could not be read
+
+
+def capture_x_screen(display: str, path: Path) -> int:
+    """The capture process: writes a picture of the X screen at `path`. Returns 0, or NO_PICTURE."""
+    png = x_screenshot(display)
+    if not png:
+        return NO_PICTURE
+    path.write_bytes(png)
+    return 0
+
+
+def screenshot_command(display: str, path: Path) -> list[str]:
+    return [sys.executable, "-I", str(Path(__file__).resolve()), "--x-screenshot", display, str(path)]
+
+
 def save_x_screenshot(display: str, path: Path, note) -> None:
     """Saves a picture of the X screen at `path` for the report. It is evidence only: neither reading the screen nor
-    writing the file may stop the step (a full or read-only artifacts folder), so a failure is noted instead."""
+    writing the file may stop the step (a full or read-only artifacts folder), so a failure is noted instead.
+
+    The picture is taken in a process of its own: libX11 ends the process whose connection to the X server breaks,
+    and an X server that stops during a capture must not end the step before its report is written (#815)."""
     try:
-        png = x_screenshot(display)
-        if png:
-            path.write_bytes(png)
-            note(f"screenshot {path.name}")
-    except Exception as exc:
+        done = subprocess.run(screenshot_command(display, path), capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
         note(f"screenshot {path.name} failed: {exc!r}"[:200])
+        return
+    if done.returncode == 0:
+        note(f"screenshot {path.name}")
+    elif done.returncode == NO_PICTURE:
+        note(f"screenshot {path.name} unavailable: the X display could not be read")
+    else:
+        said = (done.stderr.strip().splitlines() or [""])[-1]
+        note(f"screenshot {path.name} failed: exit status {done.returncode} {said}"[:200])
 
 
-def stop_watcher(watcher: DialogWatcher) -> dict:
+def stop_watcher(watcher: DialogWatcher, timeout: float = 20) -> dict:
     """Stops the watcher and waits for a dialog it is confirming (at most its 15 s wait), before the X server is
-    stopped: the report then has that dialog's outcome, not a window that vanished with the display."""
+    stopped: the report then has that dialog's outcome, not a window that vanished with the display. A watcher
+    still busy after `timeout` (an xdotool command that hangs) is reported as such: its timeline is not final."""
     watcher.stop.set()
     if watcher.is_alive():
-        watcher.join(timeout=20)
+        watcher.join(timeout=timeout)
+    running = watcher.is_alive()
+    if running:
+        watcher.note(f"watcher still running {timeout:.0f} s after it was told to stop: the timeline ends unfinished")
     return {
         "keepassxc_windows_seen": sorted(watcher.titles),
         "dialog_actions": list(watcher.actions),
         "timeline": list(watcher.timeline),
+        "watcher_running_at_teardown": running,
     }
+
+
+def stop_process(proc: subprocess.Popen) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
 
 
 def passed(steps: dict) -> bool:
@@ -442,7 +493,10 @@ def passed(steps: dict) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--artifacts", type=Path, default=Path(tempfile.gettempdir()) / "kpx-artifacts")
+    parser.add_argument("--x-screenshot", nargs=2, metavar=("DISPLAY", "PATH"), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.x_screenshot:  # the capture process of save_x_screenshot
+        return capture_x_screen(args.x_screenshot[0], Path(args.x_screenshot[1]))
     args.artifacts.mkdir(parents=True, exist_ok=True)
     report: dict = {"steps": {}}
     work = Path(tempfile.mkdtemp(prefix="nulavio-kpx-"))
@@ -458,8 +512,10 @@ def main() -> int:
     session = None
     watcher = None
     completed = False  # the last step was reached; an exception on the way is a failure too
-    with harness.FixtureServer() as server:
+    teardown_errors: list[BaseException] = []
+    with contextlib.ExitStack() as stack:
         try:
+            server = stack.enter_context(harness.FixtureServer())  # a server that cannot start is reported too
             login_url = server.url("/login")
             # 1. throwaway database
             db = work / "spike.kdbx"
@@ -648,6 +704,15 @@ def main() -> int:
             report["error"] = repr(exc)[:300]
             raise
         finally:
+
+            def attempt(step, *args) -> None:
+                """One teardown step: one that fails is noted and the others still run (#815)."""
+                try:
+                    step(*args)
+                except Exception as exc:
+                    teardown_errors.append(exc)
+                    report.setdefault("teardown_errors", []).append(repr(exc)[:200])
+
             if not completed or not passed(report["steps"]):
                 # Read while KeePassXC, the proxy and the browser still run: after they are stopped below, the
                 # sockets are gone whatever happened (#815). A probe that fails is noted and the teardown goes on.
@@ -658,21 +723,23 @@ def main() -> int:
                 if watcher is not None and watcher.screenshot:
                     watcher.screenshot("at-failure")
             if watcher is not None:
-                report.update(stop_watcher(watcher))
+                attempt(lambda: report.update(stop_watcher(watcher)))
             if session is not None:
-                session.cleanup()
+                attempt(session.cleanup)
             for proc in reversed(procs):
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                attempt(stop_process, proc)
             shutil.rmtree(work, ignore_errors=True)
             if not report["xdg_runtime_dir_preset"]:
                 shutil.rmtree(runtime, ignore_errors=True)
-            # Written on every way out, an exception included, so the uploaded artifacts always hold it.
-            (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+            # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file that
+            # cannot be written is said in the log, which shows the report either way.
+            try:
+                (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+            except OSError as exc:
+                report["report_write_error"] = repr(exc)[:200]
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+    if teardown_errors:  # after a failure of the step itself, that failure is the one raised above
+        raise teardown_errors[0]
     return 0 if passed(report["steps"]) else 1
 
 
