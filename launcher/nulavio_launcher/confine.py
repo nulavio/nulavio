@@ -50,6 +50,7 @@ engine's own sandbox (SEC-19).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -330,16 +331,28 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     # Also at $HOME as given, when it goes through a link in a hidden folder (#722): that link is not there inside,
     # so the settings are put back in the plain folder bubblewrap makes at its place. The folders put back from the
     # host are there inside as on the host, so a link in them is followed: the runtime folders put back so far, the
-    # read-only settings and the profile put back below (a home link in ~/.fonts or in the profile, as on main). The
-    # resolved home is where the walk must end, but it is hidden, so a link inside it (HOME=/data/u/alias,
-    # alias -> /data/u) is not there either.
-    shown = [*read_only, *(home / f for f in READ_ONLY_HOME if (home / f).exists()), profile_dir.resolve()]
-    home_seen = seen_inside(given_home, emptied, (), shown, "home", [home]) if given_home != home else None
+    # read-only settings, and the engine's folder, the profile and Downloads put back below, at their resolved paths
+    # and, outside $HOME as given, at the paths the browser is given (a home link in ~/.fonts, in the engine's folder
+    # or in the profile, as on main). The resolved home is where the walk must end, but it is hidden, so a link inside
+    # it (HOME=/data/u/alias, alias -> /data/u) is not there either.
+    home_seen = None
+    if given_home != home:
+        ahead: list[Path] = []  # where the profile and Downloads are bound below, as far as is known here
+        for name, path in (("profile", profile_dir), ("Downloads", downloads)):
+            ahead.append(path.resolve())
+            if not path.is_relative_to(given_home):  # under $HOME as given, its place inside comes from this walk
+                with contextlib.suppress(ConfineError):  # refused below, with every check of the put-back
+                    seen = seen_inside(path, emptied, read_only, list(ahead), name)
+                    ahead += [seen] if seen is not None else []
+        settings = [home / f for f in READ_ONLY_HOME if (home / f).exists()]
+        shown = [*read_only, *settings, Path(engine_dir).resolve(), *ahead]
+        home_seen = seen_inside(given_home, emptied, (), shown, "home", [home])
     if home_seen is None and given_home != home and downloads.is_relative_to(given_home):
         # That link is still there inside, so the resolved path is enough, as before #722 (and a plain Downloads in a
         # read-only put-back is bound at itself, not refused as a path through a link into it). The same folder as the
         # one made above: the desktop's setting is read once.
         downloads = home / downloads.relative_to(given_home)
+    copies: list[Path] = []  # the settings put back at $HOME as given
     for relative in READ_ONLY_HOME:
         path = home / relative
         if path.exists():
@@ -348,6 +361,7 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
             if home_seen is not None:
                 args += ["--ro-bind", str(path), str(home_seen / relative)]
                 read_only.append(home_seen / relative)
+                copies.append(home_seen / relative)
     # The engine's folder may live under a hidden folder. Refused: / or a folder that holds one hidden or put back
     # before, such as the home folder (an engine straight in it, NULAVIO_ENGINE=~/nulavio) or a folder above it: put
     # back read-only there, it would show the browser what is hidden (#712).
@@ -394,10 +408,21 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
         args.extend(["--bind", str(real), str(at)])
         bound[at] = real
 
-    for name, path in (("profile", profile_dir), ("Downloads", downloads)):
+    folders = [("profile", profile_dir, read_only), ("Downloads", downloads, read_only)]
+    if home_seen is not None and downloads.is_relative_to(given_home):
+        # Downloads is also where main found it, from the resolved home, as a saved download folder may name it.
+        as_main = home / downloads.relative_to(given_home)
+        as_main_read_only = [f for f in read_only if f not in copies]  # what main had
+        if Path(os.path.realpath(as_main)) == as_main:
+            # No link under the home: at $HOME it is in the copy of the settings as at the resolved home, so a plain
+            # ~/.fonts/Downloads is bound over the read-only copy there too, not refused as a path into it.
+            folders[1] = ("Downloads", downloads, as_main_read_only)
+        else:
+            folders.append(("Downloads", as_main, as_main_read_only))  # a Downloads link, followed as on main
+    for name, path, through in folders:
         real = path.resolve()
         put_back(name, path, real, real)
-        seen = seen_inside(path, emptied, read_only, list(bound), name)
+        seen = seen_inside(path, emptied, through, list(bound), name)
         if seen is not None and seen != real:
             put_back(name, path, real, seen)
     for name in UNSET_ENV:
