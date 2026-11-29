@@ -9,6 +9,7 @@ read from the sources; tests/integration/test_first_start_filter.py checks the l
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import subprocess
@@ -437,6 +438,132 @@ class FilterLineTest(unittest.TestCase):
             self.assertIn(said, messages["filterLoading"]["message"], language)
             self.assertIn("$VERSION$", messages["filterLoading"]["message"], language)
             self.assertNotIn("ativo", messages["filterLoading"]["message"].lower(), language)
+
+
+MEASUREMENT = ROOT / "tests" / "integration" / "test_first_start_filter.py"
+
+
+def measurement_script(name: str) -> str:
+    return MEASUREMENT.read_text(encoding="utf-8").split(f'\n{name} = """')[1].split('"""')[0]
+
+
+# The measurement's two browser traces (tests/integration/test_first_start_filter.py, #946) run under Node on stand-ins
+# for the window, the add-on's policy and the engine's browserAction API. Each script gets a stray second argument, the
+# test's clock as it used to be passed: a trace that still added it would be shifted by it.
+TRACES = r"""
+const [toolbar, line] = [process.argv[1], process.argv[2]];
+const out = {};
+let clock = 5000;
+const runToolbar = (global, states) => {
+  const ticks = [];
+  const win = { performance: { now: () => clock }, setInterval: f => ticks.push(f) };
+  globalThis.Services = { wm: { getMostRecentWindow: () => win } };
+  globalThis.ChromeUtils = { importESModule: () => ({ ExtensionParent: { apiManager: { global } } }) };
+  const policy = { active: true, extension: {} };
+  globalThis.WebExtensionPolicy = { getByID: () => policy };
+  let n = 0;
+  global.state = () => states[Math.min(n, states.length - 1)];
+  new Function(toolbar)("uBlock0@raymondhill.net", 41.5);
+  for (n = 1; n < 4; n++) { clock += 100; ticks[0](); }
+  return win.nulavioFilterTrace;
+};
+const button = data => ({ browserActionFor() { return { action: { getContextData: () => data() } }; } });
+out.missing_api = runToolbar({}, [null]);
+out.no_button = runToolbar({ browserActionFor: () => undefined }, [null]);
+out.throws = runToolbar({ browserActionFor() { throw new Error("gone"); } }, [null]);
+const loading = { icon: { 16: "moz-extension://u/img/icon_16-loading.png" }, badgeText: "" };
+const own = { icon: { 16: "moz-extension://u/img/icon_16.png" }, badgeText: "" };
+const states = [loading, loading, own];
+const g = button(() => g.state());
+out.changes = runToolbar(g, states);
+
+const dd = { dataset: { level: "warn" }, textContent: "loading" };
+let observed = null;
+globalThis.performance = { now: () => clock };
+globalThis.window = {};
+globalThis.document = {
+  querySelector: () => dd,
+  getElementById: () => ({ textContent: "" }),
+};
+globalThis.MutationObserver = class { constructor(f) { observed = f; } observe() {} };
+new Function(line)(41.5);
+clock += 1250;
+dd.dataset.level = "ok";
+dd.textContent = "active";
+observed();
+out.line = window.nulavioLineTrace;
+console.log(JSON.stringify(out));
+"""
+
+
+@requires_node
+class MeasurementTraceTest(unittest.TestCase):
+    """The toolbar trace says what the Shell reads, and both traces keep their own clock for the test to place."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(["node", "--input-type=module", "-e", TRACES, measurement_script("TRACE_START"),
+                               measurement_script("LINE_WATCH")], capture_output=True, text=True, timeout=60,
+                              check=True)  # fmt: skip
+        cls.out = json.loads(done.stdout)
+
+    def test_an_engine_without_the_browser_action_api_is_unreadable_not_no_button(self):
+        # The Shell's ublockReady() returns null there, so the line keeps the add-on manager's "active".
+        first = self.out["missing_api"][0]
+        self.assertEqual((first["icon"], first["error"]), ("unreadable", "no browserActionFor"))
+        self.assertEqual(len(self.out["missing_api"]), 1, "it goes on sampling without a new entry")
+
+    def test_no_button_from_a_readable_api_is_none(self):
+        # The Shell's false: "loading".
+        self.assertEqual(self.out["no_button"][0]["icon"], "none")
+        self.assertNotIn("error", self.out["no_button"][0])
+
+    def test_a_button_that_throws_is_unreadable_with_its_error(self):
+        self.assertEqual(self.out["throws"][0]["icon"], "unreadable")
+        self.assertIn("gone", self.out["throws"][0]["error"])
+
+    def test_the_toolbar_trace_keeps_its_own_clock_and_the_sample_before(self):
+        trace = self.out["changes"]
+        self.assertEqual([(e["icon"], e["t"], e["after"]) for e in trace], [("loading", 0, None), ("own", 0.2, 0.1)])
+        self.assertNotIn("at", trace[0], "the test places the trace on its own clock")
+
+    def test_the_line_trace_keeps_its_own_clock(self):
+        self.assertEqual([(e["level"], e["t"]) for e in self.out["line"]], [("warn", 0), ("ok", 1.25)])
+        self.assertNotIn("at", self.out["line"][0])
+
+
+class MeasurementClockTest(unittest.TestCase):
+    """How the measurement places a browser trace on the test's clock and orders two times (#946)."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("first_start_filter", MEASUREMENT)
+        cls.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.m)
+
+    def test_each_entry_spans_the_marionette_call_that_set_the_trace_up(self):
+        base = [3.41, 3.56]  # the test's clock before the command was sent and after its answer came
+        line = self.m.placed([{"t": 0, "level": "warn"}, {"t": 3.444, "level": "ok"}], base)
+        self.assertEqual([e["at"] for e in line], [[3.41, 3.56], [6.85, 7.01]])
+        self.assertEqual(line[1]["level"], "ok")
+
+    def test_a_polled_entry_starts_at_the_sample_before(self):
+        toolbar = self.m.placed([{"t": 0.0, "after": None}, {"t": 5.1, "after": 5.0}], [1.9, 1.95])
+        self.assertEqual([e["at"] for e in toolbar], [[1.9, 1.95], [6.9, 7.05]])
+
+    def test_a_trace_that_could_not_be_read_stays_as_it_is(self):
+        self.assertIsNone(self.m.placed(None, [0, 1]))
+        self.assertEqual(self.m.placed({"unreadable": "x"}, [0, 1]), {"unreadable": "x"})
+
+    def test_times_closer_than_their_spans_are_unordered(self):
+        order = self.m.order
+        # #939's record: the line said "active" at 7.00 on the page's clock and the own icon came at 7.08.
+        self.assertEqual(order([6.85, 7.01], [6.9, 7.05]), "unordered")
+        self.assertEqual(order([6.85, 7.01], [7.02, 7.1]), "before")
+        self.assertEqual(order([7.2, 7.3], [6.9, 7.05]), "after")
+        self.assertEqual(order(7.0, [6.9, 7.05]), "unordered", "a fixture request inside a span")
+        self.assertEqual(order(7.06, [6.9, 7.05]), "after")
+        self.assertEqual(order(1.0, 2.0), "before")
 
 
 if __name__ == "__main__":
