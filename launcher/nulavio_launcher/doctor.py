@@ -265,6 +265,14 @@ def _check_manifest(path: Path) -> Check:
     if not paths.is_text(data.get("path", "")):
         return Check("native-messaging", name, "warn", "unreadable manifest: 'path' is not a string")
     host = Path(data.get("path", ""))
+    listed = data.get("allowed_extensions", [])
+    bad_list = "'allowed_extensions' is not a list of strings"
+    malformed = not isinstance(listed, list) or not all(paths.is_text(item) for item in listed)
+
+    def unusable(problem: str) -> Check:
+        # Reinstalling the host does not make this manifest usable: its own malformed list is named too (#947).
+        return Check("native-messaging", name, "warn", f"{problem}; unreadable manifest: {bad_list}" if malformed else problem)
+
     try:
         # One stat: a host removed after an exists() check is missing too, not an error for the whole report.
         st = os.stat(host) if host.is_absolute() else None
@@ -272,15 +280,14 @@ def _check_manifest(path: Path) -> Check:
         st = None
     except OSError as exc:
         # One that is there but cannot be read, such as under a folder this user cannot enter, is not missing.
-        return Check("native-messaging", name, "warn", f"host binary cannot be inspected: {host}: {exc.strerror or exc}")
+        return unusable(f"host binary cannot be inspected: {host}: {exc.strerror or exc}")
     if st is None:
-        return Check("native-messaging", name, "warn", f"host binary missing: {host}")
+        return unusable(f"host binary missing: {host}")
     # The host is checked before the extension list, so a malformed list never hides a writable host.
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         return Check("native-messaging", name, "fail", f"host {host} is group/world-writable")
-    listed = data.get("allowed_extensions", [])
-    if not isinstance(listed, list) or not all(paths.is_text(item) for item in listed):
-        return Check("native-messaging", name, "warn", "unreadable manifest: 'allowed_extensions' is not a list of strings")
+    if malformed:
+        return Check("native-messaging", name, "warn", f"unreadable manifest: {bad_list}")
     allowed = ", ".join(listed) or "none"
     return Check("native-messaging", name, "ok", f"{host} (allowed: {allowed}) [{path.parent}]")
 
@@ -412,17 +419,39 @@ def check_1password(engine_path: Path | None = None) -> list[Check]:
     ]
 
 
+def _settings_there(prof: profile.Profile) -> bool:
+    """Whether the profile has a settings entry, readable or not. One under a folder this user cannot enter may be
+    there: only "no such file" says it is not."""
+    try:
+        os.lstat(prof.settings_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def check_seeds(prof: profile.Profile) -> list[Check]:
     """A default of Nulavio whose value changed since this profile got it (#384): on its way, or kept as the
     person's. A choice is only named when the default moved after it was made; any other choice is just a choice."""
     try:
         settings = prof.load_settings()
-        states = profile.seed_states(prof, settings)
     except profile.ProfileError as exc:
         # Settings that are there but malformed stop `run`: doctor says so. A profile with none is not a problem here.
         return [Check("profile", f"{prof.name} settings", "fail", str(exc))] if prof.exists() else []
+    except (paths.UnsafePathError, OSError) as exc:
+        # Settings that are there but cannot be read (mode 000, a folder in their place, a link) stop `run` too (#947).
+        if not _settings_there(prof):
+            return []  # none to read: a locked protected profile, or one not set up
+        if isinstance(exc, OSError):
+            # The path that failed, if the error names one (a folder in place of the file is named by its descriptor).
+            where = exc.filename if isinstance(exc.filename, str) else prof.settings_path
+            return [Check("profile", f"{prof.name} settings", "fail", f"{where}: {exc.strerror or exc}")]
+        return [Check("profile", f"{prof.name} settings", "fail", str(exc))]
+    try:
+        states = profile.seed_states(prof, settings)
     except (paths.UnsafePathError, OSError, ValueError):
-        return []  # no settings to read (a locked protected profile, one not set up, or one refused: check_profiles)
+        return []  # prefs.js or the baseline cannot be read: no default to compare, as before #947
     checks = []
     for name, (state, want) in sorted(states.items()):
         if state == "follows":
