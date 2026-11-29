@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime as _dt
+import fcntl
 import hashlib
 import io
 import json
@@ -18,8 +19,10 @@ import shlex
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import tomllib
@@ -98,6 +101,13 @@ def run_server(lines: list, bridge=None) -> list[dict]:
     server = stdin.server = mcp.Server(bridge or FakeBridge(), stdin, out)
     server.serve()
     return [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+def pipe_is_full(read_fd: int) -> bool:
+    """True once a pipe nobody reads holds all it can, give or take the page an earlier short line began: a write of
+    more than what is left blocks."""
+    queued = struct.unpack("i", fcntl.ioctl(read_fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+    return queued > fcntl.fcntl(read_fd, fcntl.F_GETPIPE_SZ) - os.sysconf("SC_PAGE_SIZE")
 
 
 def req(i, method, params=None):
@@ -5905,13 +5915,22 @@ class DisconnectTest(Home):
         cancel = threading.Event()
         server._gone.set()  # the end of stdin came after the worker's last look, while the result was serialized
         server._result(1, {"content": [], "isError": False}, False, cancel)
+        self.drain(server)
         self.assertEqual(out.getvalue(), b"")
         server._gone.clear()
         cancel.set()
         server._result(1, {"content": [], "isError": False}, False, cancel)
+        self.drain(server)
         self.assertEqual(out.getvalue(), b"")
         server._result(2, {}, False)  # a protocol answer (no call's cancel) still goes out
+        self.drain(server)
         self.assertEqual(json.loads(out.getvalue())["id"], 2)
+
+    @staticmethod
+    def drain(server: mcp.Server) -> None:
+        """Run the server's writer here until it has written all that was sent (#886)."""
+        server._outbox.put(None)
+        server._write_out()
 
     def test_the_end_and_a_call_that_sees_it_stop_an_engine_one_after_the_other(self):
         agent, _ = registry.add("w", "other", "autonomous")
@@ -5955,6 +5974,88 @@ class DisconnectTest(Home):
         # close() let go of the workspace while its engine started: the call stops the engine that start left running.
         self.assertEqual(events, ["stop", "engine", "stop"])
         self.assertIsNone(bridge.workspace)
+
+    # #886: a client that stops reading stdout while a large result is written.
+
+    def test_a_stdout_nobody_reads_does_not_hide_the_end_of_stdin(self):
+        calls: list = []
+
+        class Large(FakeBridge):
+            def call(self, name, arguments, cancel):
+                calls.append(arguments.get("n"))
+                return {"content": [{"type": "text", "text": "x" * 400_000}], "isError": False}  # a long page read
+
+        bridge = Large()
+        server_in_r, server_in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        out = os.fdopen(out_w, "wb")
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+
+        def unblock():
+            os.close(out_r)  # a write still blocked fails: the threads end, then stdout can close
+            for blocked in (thread, server._worker, getattr(server, "_writer", None)):
+                if blocked is not None and blocked.ident is not None:
+                    blocked.join(5)
+            with contextlib.suppress(OSError):  # main left a line in its buffer
+                out.close()
+
+        self.addCleanup(unblock)
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0, create=True))
+        thread.start()
+        writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(writer.close)
+        for message in (INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}})):
+            writer.write(json.dumps(message).encode() + b"\n")
+        writer.flush()
+        self.assertTrue(wait_for(lambda: calls == [1] and pipe_is_full(out_r)), "the result never filled stdout")
+        # The client has stopped reading stdout: it sends another call and a ping, then closes stdin.
+        for message in (req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2}}), req(3, "ping")):
+            writer.write(json.dumps(message).encode() + b"\n")
+        writer.flush()
+        started = time.monotonic()
+        writer.close()
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "the end of stdin did not end the bridge")
+        thread.join(mcp.DRAIN + 3)
+        self.assertFalse(thread.is_alive(), "serve() still waits for stdout")
+        self.assertLess(time.monotonic() - started, mcp.DRAIN + 3)
+        self.assertEqual(calls, [1])  # the queued call never started
+
+    def test_the_process_ends_while_its_stdout_is_not_read(self):
+        """`nulavio ai serve` returns and its interpreter exits while the writer is still blocked: the write holds no
+        lock of sys.stdout that the exit would wait for."""
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from nulavio_launcher.ai import mcp\n"
+            "class Bridge:\n"
+            "    def list_tools(self): return []\n"
+            "    def call(self, name, arguments, cancel):\n"
+            "        return {'content': [{'type': 'text', 'text': 'x' * 400000}], 'isError': False}\n"
+            "    def end(self): print('ended', file=sys.stderr, flush=True)\n"
+            "mcp.DRAIN = 0.5\n"
+            "mcp.Server(Bridge()).serve()\n"
+        )
+        launcher = str(Path(mcp.__file__).resolve().parents[2])
+        out_r, out_w = os.pipe()
+        self.addCleanup(os.close, out_r)
+        process = subprocess.Popen([sys.executable, "-I", "-c", code, launcher], stdin=subprocess.PIPE, stdout=out_w,
+                                   stderr=subprocess.PIPE)  # fmt: skip
+        os.close(out_w)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        call = req(1, "tools/call", {"name": "session_state", "arguments": {}})
+        process.stdin.write(json.dumps(INIT).encode() + b"\n" + json.dumps(call).encode() + b"\n")
+        process.stdin.flush()
+        self.assertTrue(wait_for(lambda: pipe_is_full(out_r), timeout=10), "the result never filled stdout")
+        process.stdin.write(json.dumps(req(2, "ping")).encode() + b"\n")
+        process.stdin.close()
+        try:
+            _, err = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            self.fail("the process still runs with its stdout not read")
+        self.assertEqual(process.returncode, 0, err)
+        self.assertIn(b"ended", err)
 
     def test_a_call_cancelled_while_the_registry_is_read_makes_no_workspace(self):
         agent, _ = registry.add("v", "other", "autonomous")
