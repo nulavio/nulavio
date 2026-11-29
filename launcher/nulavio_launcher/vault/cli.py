@@ -19,7 +19,7 @@ from ..log import event as log_event
 from . import profiles, sodium
 from .core import Vault, VaultError, normalize_recovery_code
 from .providers import Keyring, add_os_keyring, remove_os_keyring
-from .storage import Container, StorageError, encrypt_existing, rekey_space, tools_available
+from .storage import REKEY, Container, StorageError, encrypt_existing, rekey_space, tools_available
 
 PR_SET_DUMPABLE = 4
 
@@ -552,6 +552,11 @@ def api_request(request: dict) -> dict:
             raise VaultError("unlocked", "lock the profile first")
         if any(prof.path.iterdir()):
             raise VaultError("mountpoint-not-empty")
+        box.check_root()  # never through a P.vault that is a link to another folder (#841)
+        if (box.root / REKEY).exists():
+            # A new key that was interrupted and not settled yet (its state lock refused, say): a copy may still be
+            # mounted under rekey/, and nothing is deleted through a volume (#952 review, round 3).
+            raise StorageError("storage-failed", "an interrupted new key is not settled yet")
         for dirpath, _dirs, _files in os.walk(box.root):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(box.root)

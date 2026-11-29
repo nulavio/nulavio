@@ -199,7 +199,10 @@ def control(session_id: str, request: dict, timeout: float = 5.0) -> dict:
 def _request_lock(box: storage.Container, wait: float | None = None):
     """A lock of its own for the record, never the state lock: a rekey or a mount holds that one for long, and a
     new request must show its QR before the browser gives up on the helper. Waited for `wait` seconds at most
-    (REQUEST_LOCK_WAIT), then BlockingIOError: a helper stopped while holding it holds up no one for ever."""
+    (REQUEST_LOCK_WAIT), then BlockingIOError: a helper stopped while holding it holds up no one for ever. The
+    record and its lock are read and written only after P.vault itself is checked (#841): never through a link to
+    another profile's folder."""
+    box.check_root()
     fd = os.open(box.root / f"{REQUEST_RECORD}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         st = os.fstat(fd)

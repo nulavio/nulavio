@@ -38,9 +38,23 @@ RECOVERED = {
 }
 
 
-def container(prof: profile.Profile) -> Container:
-    # Every launcher path that touches a protected profile comes here first.
-    outcome = recover_interrupted(prof.path)
+def container(prof: profile.Profile, *, closing: bool = False) -> Container:
+    # Every launcher path that touches a protected profile comes here first. P.vault put back with a broader mode
+    # (0644: nothing in it can be looked up by name) is made 0700 before anything in it is looked for; a refusal
+    # (a link, not a folder, another user's) is left to the calls below that read or lock (#952 review, round 2).
+    with contextlib.suppress(storage.StorageError):
+        Container(prof.path).check_root()
+    try:
+        outcome = recover_interrupted(prof.path)
+    except storage.UnsafeVaultPath as exc:
+        # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
+        # Only `closing` (a lock request, the watcher) goes on, so that an open profile is still closed (#952 review,
+        # round 3). Every other call refuses: is_encrypted() going on would read the profile as plain and empty, with
+        # the person's files left in staging (#952 review, round 4).
+        if not closing:
+            raise
+        log.event("vault.migration-not-settled", profile=prof.name, code=exc.code)
+        outcome = None
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
         print("nulavio: " + RECOVERED[outcome].format(name=prof.name), file=sys.stderr)  # never stdout: a helper's protocol
@@ -122,7 +136,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     `after_exit`: the engine has just exited (supervised run); give its helper
     processes time to close files, then detach the volume regardless.
     """
-    box = container(prof)
+    box = container(prof, closing=True)
     if not box.mounted():
         return
     pid = prof.running_pid()
@@ -361,7 +375,7 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     it exits, then unmounts. An engine that took the lock and was gone again
     between two looks ends the wait too (#277). Returns what happened, for the log.
     """
-    box = container(prof)
+    box = container(prof, closing=True)
     deadline = time.monotonic() + grace
     seen = _LockSeen(prof.path)
     reason = "closed"
