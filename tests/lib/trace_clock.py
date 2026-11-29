@@ -65,9 +65,14 @@ def line_vs_toolbar(line: object, toolbar: object) -> dict:
     }
 
 
+# Both round to the hundredth, never past x: the inner round() keeps float noise (3.56 + 3.44 + 0.002 is
+# 7.002000000000001) from widening a span by a whole hundredth, and the check steps back out when it moved a bound
+# that was itself within 5e-9 of a hundredth across it (OpenCodeReview round 2 on #1000).
 def floor2(x: float) -> float:
-    return math.floor(round(x * 100, 6)) / 100
+    n = math.floor(round(x * 100, 6))
+    return n / 100 if n / 100 <= x else (n - 1) / 100
 
 
 def ceil2(x: float) -> float:
-    return math.ceil(round(x * 100, 6)) / 100
+    n = math.ceil(round(x * 100, 6))
+    return n / 100 if n / 100 >= x else (n + 1) / 100
