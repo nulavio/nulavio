@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -266,15 +267,15 @@ class CompanionVersionTest(unittest.TestCase):
         self.assertIsNotNone(real)
         stub = Path(tempfile.mkdtemp(prefix="nulavio-companion-version-git-"))
         self.addCleanup(shutil.rmtree, stub, True)
-        latin1 = r"printf 'fatal: n\343o existe\n' >&2"
+        latin1 = r"printf 'fatal: n\343o existe\nhint: outra linha\n' >&2"
         loop = 'for arg in "$@"; do case "$arg" in show|diff) ' + latin1 + "; exit 128;; esac; done"
-        (stub / "git").write_text(f'#!/bin/sh\n{loop}\nexec "{real}" "$@"\n', encoding="utf-8")
+        (stub / "git").write_text(f'#!/bin/sh\n{loop}\nexec {shlex.quote(real)} "$@"\n', encoding="utf-8")
         (stub / "git").chmod(0o700)
         env = {**os.environ, "PATH": f"{stub}{os.pathsep}{os.environ.get('PATH', '')}"}
         base = self.git("rev-parse", "HEAD").strip()
         cases = (
-            ((), "cannot read android/app/build.gradle.kts at HEAD: fatal: n\ufffdo existe"),
-            (("--changed-since", base), f"git diff failed for {base}...{base}: fatal: n\ufffdo existe"),
+            ((), "cannot read android/app/build.gradle.kts at HEAD: fatal: n\ufffdo existe; hint: outra linha"),
+            (("--changed-since", base), f"git diff failed for {base}...{base}: fatal: n\ufffdo existe; hint: outra linha"),
         )
         for args, error in cases:
             with self.subTest(args=args):
