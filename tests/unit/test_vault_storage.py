@@ -1349,6 +1349,135 @@ class VaultFolderTest(StorageCase):
                 self.assertFalse(box.serves_own_volume())  # visible, but from another cipher folder
             self.assertEqual(unescaped, [target, b"/else\\040where/cipher"])
 
+    # -- #984: status, the run path and an unlock of an open profile go by the mount's type ------------------------
+
+    def _gocryptfs_row(self, prof: profile.Profile, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+        target, cipher = self._mount_field(prof.path), self._mount_field(storage.Container(prof.path).cipher)
+        return mount_id + b" " + parent + b" 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs " + cipher + b" rw"
+
+    def _other_mounts(self, prof: profile.Profile) -> dict[str, list[bytes]]:
+        """Another file system at P: alone, and over the profile's volume there."""
+        over = b"41 40 0:99 / " + self._mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        return {"alone": [self._sshfs_row(prof)], "over the volume": [self._gocryptfs_row(prof), over]}
+
+    def test_status_reads_another_file_system_at_a_protected_profiles_folder_as_locked(self):
+        # SSHFS mounted at P of a protected, locked profile: status said `locked: false`, and the Shell took the
+        # profile for unlocked. Only a gocryptfs volume at P reads as unlocked; one covered by another file system
+        # is still decrypted, so it still does.
+        prof, _ = self.encrypted_profile()
+        other = self._other_mounts(prof)
+        cases = {
+            "nothing mounted": ([], True, False),
+            "another file system alone": (other["alone"], True, True),
+            "the volume alone": ([self._gocryptfs_row(prof)], False, False),
+            "the volume covered by another file system": (other["over the volume"], False, True),
+        }
+        for name, (rows, locked, other_mount) in cases.items():
+            with self.subTest(name), self._mount_table(*rows):
+                state = profiles.status(prof)
+                self.assertEqual(state["locked"], locked)
+                self.assertEqual(state["open_without_engine"], not locked)
+                self.assertEqual(state.get("other_mount", False), other_mount)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    vault_cli._status(argparse.Namespace(name=prof.name, path=None, json=False))
+                self.assertEqual(", other mount" in out.getvalue(), other_mount)
+                self.assertTrue(out.getvalue().startswith(f"{prof.name:16} {'locked' if locked else 'OPEN'}"))
+
+    def test_nulavio_run_starts_no_engine_on_another_file_system_at_a_protected_profiles_folder(self):
+        # `locked = ... not container.mounted()`: with SSHFS at P, `nulavio run` took the profile for open and started
+        # the engine on that file system. It now says so in one line and starts nothing; nothing is unmounted.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        cases = {**self._other_mounts(prof), "the volume alone": [self._gocryptfs_row(prof)], "nothing mounted": []}
+        for name, rows in cases.items():
+            stderr = io.StringIO()
+            with (
+                self.subTest(name),
+                mock.patch.dict(os.environ, self.fake_engine()),
+                self._mount_table(*rows) as fusermount,
+                mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                mock.patch.object(launcher_cli, "_run_encrypted", return_value=0) as run_encrypted,
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = launcher_cli.main(["run", "--profile", prof.name])
+                self.assertEqual(fusermount, [])
+                if name == "the volume alone":
+                    self.assertEqual((code, run.call_count, run_encrypted.call_count), (0, 1, 0))  # open: run as it is
+                elif name == "nothing mounted":
+                    self.assertEqual((code, run.call_count, run_encrypted.call_count), (0, 0, 1))  # locked: unlock first
+                else:
+                    self.assertEqual((code, run.call_count, run_encrypted.call_count), (1, 0, 0))
+                    message = stderr.getvalue().strip().splitlines()
+                    self.assertEqual(len(message), 1, message)
+                    self.assertIn("another file system is mounted", message[0])
+
+    def test_an_unlock_never_says_a_profile_with_another_file_system_at_its_folder_is_open(self):
+        # The "already unlocked" shortcut in mount() took any mount at P for the profile's checked volume: with SSHFS
+        # at P, an unlock said the profile was open and wrote nothing, checked nothing. It refuses now, and leaves that
+        # file system and the bare folder as they were.
+        prof, _ = self.encrypted_profile()
+        for name, rows in self._other_mounts(prof).items():
+            with (
+                self.subTest(name),
+                self._mount_table(*rows) as fusermount,
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.unlock(prof, password=PASSWORD)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn("another file system", str(ctx.exception))
+            self.assertEqual(fusermount, [])
+            self.assertEqual(list(prof.path.iterdir()), [])
+            self.assertEqual(mode(prof.path), 0o500)
+        profiles.unlock(prof, password=PASSWORD).lock()  # nothing mounted: a fresh unlock, as before
+        self.assertTrue(profiles.container(prof).gocryptfs_mounted())
+        profiles.lock(prof)
+
+    def test_an_unlock_of_an_open_profile_checks_its_volumes_generation_as_a_fresh_unlock_does(self):
+        # A volume whose generation check failed and that the clean-up could not unmount (another file system covered
+        # it for a moment) stayed mounted; once the cover was gone, the next unlock took the shortcut and said the
+        # profile was open, without the check (U-T21). The shortcut now makes the check, and a volume it refuses is
+        # unmounted as a fresh unlock's is.
+        records = {
+            "rollback": lambda record: {**record, "generation": record["generation"] + 1},
+            "wrong-container": lambda record: {**record, "profile_id": "another profile"},
+        }
+        for number, (code, changed) in enumerate(records.items()):
+            with self.subTest(code):
+                box, vault = self.new_container(f"work-{number}")
+                box.mount(vault)
+                vault.lock()
+                box.state_path.write_text(json.dumps(changed(json.loads(box.state_path.read_text()))))
+                again = box.load_vault()
+                again.unlock_password(PASSWORD)
+                self.addCleanup(again.lock)
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(again)
+                self.assertEqual(ctx.exception.code, code)
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_an_open_profile_whose_generation_check_fails_is_never_pulled_from_under_open_files(self):
+        # The shortcut refuses, but a volume with a file held open (an engine using it) is not detached: unmounting it
+        # is tried as a fresh unlock tries, and it stays mounted while that file is open.
+        box, vault = self.new_container()
+        box.mount(vault)
+        vault.lock()
+        record = json.loads(box.state_path.read_text())
+        box.state_path.write_text(json.dumps({**record, "generation": record["generation"] + 1}))
+        again = box.load_vault()
+        again.unlock_password(PASSWORD)
+        self.addCleanup(again.lock)
+        with open(box.mountpoint / "prefs.js", "w") as held:
+            held.write("inside")
+            with self.assertRaises(storage.StorageError) as ctx:
+                box.mount(again)
+            self.assertEqual(ctx.exception.code, "rollback")
+            self.assertTrue(box.gocryptfs_mounted())
+        box.unmount()
+        self.assertFalse(box.mounted())
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a

@@ -127,7 +127,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         # A P.vault that is a link or not a folder is refused here, never run as a plain profile (#954).
         # The second look too: one put back in between is said the same way (#964 review).
-        locked = vault_profiles.is_encrypted(prof) and not vault_profiles.container(prof).mounted()
+        box = vault_profiles.container(prof) if vault_profiles.is_encrypted(prof) else None
+        # Open only with a gocryptfs volume alone at P, by the mount table's type field (#984): the engine is never
+        # started on another file system mounted there (SSHFS, say), alone or over the volume.
+        if box is not None and box.other_mounted():
+            _err(f"another file system is mounted at the folder of protected profile '{prof.name}'; nothing was started")
+            return 1
+        locked = box is not None and not box.gocryptfs_mounted()
     except StorageError as exc:
         _err(vault_cli.MESSAGES.get(exc.code, str(exc)))
         return 1

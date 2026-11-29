@@ -133,6 +133,13 @@ class Container:
         decrypted volume mounted there, and a lock runs as for any protected profile (#970 review)."""
         return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in self._mounts_at_mountpoint())
 
+    def other_mounted(self) -> bool:
+        """Whether a file system other than gocryptfs (SSHFS, a bind mount, a tmpfs) is mounted at the profile's
+        directory, alone or over or under a volume there, by the mount table's type field alone, as
+        gocryptfs_mounted(). Such a mount is never read as the profile's open volume: `status` does not say unlocked
+        for it alone, `nulavio run` starts no engine on it, and an unlock does not say the profile is open (#984)."""
+        return any(kind != b"fuse.gocryptfs" for _mount, _parent, kind, _source in self._mounts_at_mountpoint())
+
     def _mounts_at_mountpoint(self) -> list[tuple[bytes, bytes, bytes, bytes]]:
         """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
         source is the table's field as it is, neither unescaped nor decoded: only serves_own_volume() compares it, and
@@ -335,7 +342,7 @@ class Container:
             # (U-T21). Not with a key file that changed since this request read it, as when nothing is mounted
             # (#783 review).
             if self.mounted():
-                self._refuse_changed(vault)
+                self._already_open(vault)
                 log.event("vault.already-unlocked")
                 return
             if any(self.mountpoint.iterdir()):
@@ -383,6 +390,26 @@ class Container:
                     raise StorageError("storage-failed", type(exc).__name__) from None
                 raise
             self._settle_recovery_code(vault)
+
+    def _already_open(self, vault: Vault) -> None:
+        """Under the state lock, with something mounted at P: go on only when it is a gocryptfs volume alone, and only
+        after the same generation check a fresh unlock makes (#984). Another file system there (SSHFS, alone or over
+        or under a volume) is refused and left alone: it is not the profile's volume, and its files are not read as
+        the volume's record. A volume whose check fails is refused too, and unmounted as a fresh unlock unmounts one,
+        but never detached: an engine that has files open in it keeps them, and the volume stays mounted then (an
+        unlock in an earlier version may have left a refused volume mounted under a cover, U-T21). `new_volume` is
+        never assumed here: a volume mounted by another request had its record written by that request."""
+        if self.other_mounted() or not self.gocryptfs_mounted():
+            raise StorageError("storage-failed", "another file system is mounted at the profile's folder")
+        self._refuse_changed(vault)
+        try:
+            self._check_state(vault)
+        except BaseException as exc:
+            with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
+                self.unmount(wait=2.0)
+            if isinstance(exc, RECORD_ERRORS):
+                raise StorageError("storage-failed", type(exc).__name__) from None
+            raise
 
     def _settle_new_key(self) -> str | None:
         """Under the state lock: finish ("finished") or undo ("undone") what an interrupted new key left
