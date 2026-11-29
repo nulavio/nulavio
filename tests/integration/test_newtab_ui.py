@@ -109,7 +109,10 @@ class NewTabHereTest(unittest.TestCase):
             self.assertTrue(state["detailsOpen"])
         else:
             self.assertEqual(state["summary"], {"level": "ok", "text": self.message("protectionsOn")})
-            self.assertFalse(state["detailsOpen"])
+            # Closed when it started healthy. A filter that was still loading its lists when the page opened has
+            # opened them and said its change since (#898): they stay open, as the person may be reading them.
+            if not [e["text"] for e in state["live"] if e["id"] == "filter-now" and e["text"]]:
+                self.assertFalse(state["detailsOpen"])
             # "Proteções ativas" is a state, not a seal: no check mark before it (audit 2026-11 S-02).
             self.assertEqual(state["mark"], "none")
         # What needs attention, or could not be read, keeps its mark before the words.

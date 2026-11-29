@@ -71,45 +71,54 @@ FILTER = """return ChromeUtils.importESModule("resource://builtin-addons/nulavio
 NEWTAB = "return WebExtensionPolicy.getByID('shell@nulavio.net').getURL('newtab/newtab.html');"
 LINE = """const dd = document.querySelector('#status [data-status=filter]');
 return dd?.dataset.level ? {level: dd.dataset.level, text: dd.textContent} : null;"""
-# The same line in a tab left open, each change with its time (arguments[0]: the test's clock when this runs), and
-# what the page said in its polite status line (#filter-now) by then. Set up in one call that does not wait, so the
-# probes after it start at once; read with LINE_TRACE.
+# The same line in a tab left open, each change with its time (arguments[0]: the test's clock when this runs, then
+# the page's monotonic clock), and what the page said in its polite status line (#filter-now) when the watch began and
+# by the end. Set up in one call that does not wait, so the probes after it start at once; read with LINE_TRACE.
 LINE_WATCH = """
-const [since] = arguments, base = Date.now();
+const [since] = arguments, base = performance.now();
+const at = () => Math.round((since + (performance.now() - base) / 1000) * 100) / 100;
+window.nulavioSaidAtWatch = document.getElementById('filter-now')?.textContent ?? null;
 const dd = document.querySelector('#status [data-status=filter]');
 const seen = (window.nulavioLineTrace = []);
 const note = () => {
   const last = seen[seen.length - 1];
   if (dd.dataset.level && (!last || last.level !== dd.dataset.level || last.text !== dd.textContent)) {
-    seen.push({at: Math.round((since + (Date.now() - base) / 1000) * 100) / 100, level: dd.dataset.level, text: dd.textContent});
+    seen.push({at: at(), level: dd.dataset.level, text: dd.textContent});
   }
 };
 note();
 new MutationObserver(note).observe(dd, {attributes: true, childList: true, characterData: true, subtree: true});
 """
-LINE_TRACE = """return {trace: window.nulavioLineTrace ?? null,
+LINE_TRACE = """return {trace: window.nulavioLineTrace ?? null, said_at_watch: window.nulavioSaidAtWatch ?? null,
   announced: document.getElementById('filter-now')?.textContent ?? null};"""
 # uBlock Origin's toolbar button, every 100 ms from Marionette's first answer, each change with its time since the
-# engine started (#898): "loading" from the start of its background, "own" once its request listener took over, and
-# its badge "!" when a request went out while it had no listener (vAPI.Net in its js/vapi-background.js). A new
-# `start` is a new start of the add-on. Read-only; it shows what NulavioPrivacy.filterReady() reads.
+# engine started (arguments[1]: the test's clock when this runs, then the window's monotonic clock) (#898): "loading"
+# from the start of its background, "own" once its request listener took over, and its badge "!" when a request went
+# out while it had no listener (vAPI.Net in its js/vapi-background.js). A new `start` is a new start of the add-on. A
+# button that throws when read is "unreadable", with the error, and the trace goes on (the Shell then keeps the add-on
+# manager's word). Read-only; it shows what NulavioPrivacy.filterReady() reads.
 TRACE_START = """
 const win = Services.wm.getMostRecentWindow("navigator:browser");
 const { ExtensionParent } = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
-const zero = Services.startup.getStartupInfo().process.getTime();
+const [id, since] = arguments, base = win.performance.now();
 const trace = (win.nulavioFilterTrace = []);
-const id = arguments[0];
 let last = "", seen = null, starts = 0;
 const look = () => {
   const policy = WebExtensionPolicy.getByID(id);
   const ext = policy?.extension ?? null;
   if (ext && ext !== seen) { seen = ext; starts++; }
-  const data = ext ? ExtensionParent.apiManager.global.browserActionFor?.(ext)?.action?.getContextData(null) : null;
-  const loading = data && JSON.stringify(data.icon).includes("-loading.");
-  const icon = !data ? "none" : !Object.hasOwn(data, "icon") ? "manifest" : loading ? "loading" : "own";
-  const now = {active: Boolean(policy?.active), icon, badge: data ? data.badgeText : null, start: starts};
+  let data = null, error = null;
+  try {
+    data = ext ? ExtensionParent.apiManager.global.browserActionFor?.(ext)?.action?.getContextData(null) : null;
+  } catch (e) {
+    error = String(e);
+  }
+  const loading = data && JSON.stringify(data.icon ?? null).includes("-loading.");
+  const icon = error ? "unreadable" : !data ? "none" : !Object.hasOwn(data, "icon") ? "manifest" : loading ? "loading" : "own";
+  const now = {active: Boolean(policy?.active), icon, badge: data ? data.badgeText : null, start: starts, ...(error && {error})};
   const key = JSON.stringify(now);
-  if (key !== last) { last = key; trace.push({at: Math.round(Date.now() - zero) / 1000, ...now}); }
+  const at = Math.round((since + (win.performance.now() - base) / 1000) * 100) / 100;
+  if (key !== last) { last = key; trace.push({at, ...now}); }
 };
 look();
 win.nulavioFilterTraceTimer = win.setInterval(look, 100);
@@ -165,7 +174,7 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         self.m.set_context("chrome")
         try:
             self.record["ublock_at_first_answer"] = {"at": self.now(), **self.m.execute_async(FIRST_ANSWER, [UBLOCK])}
-            self.m.execute(TRACE_START, [UBLOCK])
+            self.m.execute(TRACE_START, [UBLOCK, self.now()])
         finally:
             self.m.set_context("content")
 
@@ -216,11 +225,13 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         n = self.fresh("p")
         handle = self.m.new_tab()
         self.m.switch_to(handle)
-        ready = self.m.chrome(FILTER).get("ready")  # what the new tab's line says now
+        # What the new tab's line says now: "active" unless the reading is false (null, an unreadable button, leaves
+        # the add-on manager's word, so "active" when it is active: filter() is false when it is not).
+        ready = self.m.chrome(FILTER).get("ready")
         asked = self.now()
         self.m.navigate(self.server.url(f"/ads-fixture?n={n}"))
-        into.append({**self.read(n, asked), "shell_ready": ready})
-        if ready and self.record.get("shell_ready_at") is None:
+        into.append({**self.read(n, asked), "shell_ready": ready, "shell_says_active": ready is not False})
+        if ready is not False and self.record.get("shell_ready_at") is None:
             self.record["shell_ready_at"] = asked
         self.m.send("WebDriver:CloseWindow")
         self.m.switch_to(self.early)
@@ -324,9 +335,11 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         after = [*r["new_tabs_after_ready"], *r["early_page_after_ready"], r["early_tab_new_address"], r["early_tab_reload"]]
         self.assertEqual([e for e in after if e["leaked"]], [], f"a request left after the filter was ready: {name}")
         # #898: the new tab's line says "active" only once uBlock Origin filters, and says it once it does.
-        said_ready = [p for p in [*r["probes"], *r["new_tabs_after_ready"]] if p["shell_ready"] and p["leaked"]]
+        probes = [*r["probes"], *r["new_tabs_after_ready"]]
+        said_ready = [p for p in probes if p["shell_says_active"] and p["leaked"]]
         self.assertEqual(said_ready, [], f"the Shell said uBlock Origin filtered before a page it let through: {name}")
-        self.assertTrue(all(p["shell_ready"] for p in r["new_tabs_after_ready"]), f"still 'loading' once it filters: {name}")
+        still = [p for p in r["new_tabs_after_ready"] if not p["shell_says_active"]]
+        self.assertEqual(still, [], f"still 'loading' once it filters: {name}")
         line = r.get("newtab_line_at_first_page")
         if line is not None and r["first_page"]["leaked"]:
             self.assertNotEqual(line["level"], "ok", f"the new tab said 'active' before a page it let through: {name}")
@@ -352,14 +365,16 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         self.record["status_tab_line"] = line["trace"]
         self.record["status_tab_opened"] = (line["trace"] or [None])[0]
         self.record["status_tab_announced"] = line["announced"]
+        self.record["status_tab_said_at_watch"] = line["said_at_watch"]
         self.m.switch_to(self.early)
 
     def assert_status_tab_turned(self) -> None:
         r = self.record
         self.assertEqual(r["status_tab_after_ready"].get("text"), self.active_words,
                          "the new tab left open did not turn to 'active' once it filtered")  # fmt: skip
-        # It says so to a screen reader once, and only a real change: a tab that opened 'active' announces nothing.
-        if any(entry["level"] != "ok" for entry in r["status_tab_line"] or []):
+        # It says so to a screen reader once, and only a real change: a tab that opened 'active' announces nothing. A
+        # change said before the watch began (an install event right after the first reading) is a change too.
+        if r["status_tab_said_at_watch"] or any(entry["level"] != "ok" for entry in r["status_tab_line"] or []):
             announced = r["status_tab_announced"] or ""
             self.assertTrue(announced.endswith(self.active_words), f"the change to 'active' was not announced: {announced!r}")
         else:
