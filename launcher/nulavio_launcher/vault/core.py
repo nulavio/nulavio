@@ -141,6 +141,19 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _envelope_well_formed(e: Any) -> bool:
+    """Each field the launcher reads, of the kind `Envelope` holds: a key file put back by hand or damaged whose
+    envelope has an unknown method or an id that is not a string reads as damaged, never as a KeyError or
+    TypeError later in `vault status` (#972)."""
+    return (
+        isinstance(e, dict)
+        and all(isinstance(e.get(name), str) for name in ("id", "method", "nonce", "ct", "created"))
+        and e["method"] in METHOD_STATES
+        and isinstance(e.get("data", {}), dict)
+        and isinstance(e.get("label", ""), str)
+    )
+
+
 def _well_formed(meta: dict) -> bool:
     try:
         return (
@@ -148,7 +161,7 @@ def _well_formed(meta: dict) -> bool:
             and isinstance(meta["dek_check"], str)
             and isinstance(meta.get("policy", {}), dict)
             and isinstance(meta["envelopes"], list)
-            and all(isinstance(e, dict) and {"id", "method", "nonce", "ct", "created"} <= e.keys() for e in meta["envelopes"])
+            and all(_envelope_well_formed(e) for e in meta["envelopes"])
         )
     except (KeyError, TypeError):
         return False
@@ -427,7 +440,8 @@ class Vault:
         """{"new": id, "old": [ids]} while a replacement waits for its new code to be confirmed."""
         pending = self.meta.get("pending_recovery")
         ids = {e["id"] for e in self.meta["envelopes"]}
-        if isinstance(pending, dict) and pending.get("new") in ids and isinstance(pending.get("old"), list):
+        new = pending.get("new") if isinstance(pending, dict) else None
+        if isinstance(new, str) and new in ids and isinstance(pending.get("old"), list):  # a list is no id (#972)
             return pending
         return None
 

@@ -957,6 +957,28 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(text.returncode, 1, text.stderr)
         self.assertRegex(text.stdout, r"(?m)^locked +locked ")
         self.assertRegex(text.stdout, r"(?m)^garbled +unreadable$")
+        # #972: a key file whose envelope has an unknown method or an id that is not a string is refused the same
+        # way, by name and in the listing, never with a traceback.
+        damaged, _ = self.encrypted_profile("damaged")
+        damaged_file = storage.Container(damaged.path).vault_path
+        good = json.loads(damaged_file.read_text())
+        for field, value in (("method", "fingerprint"), ("id", ["a", "b"])):
+            with self.subTest(field=field):
+                meta = json.loads(json.dumps(good))
+                meta["envelopes"][0][field] = value
+                for candidate in (damaged_file, damaged_file.with_suffix(damaged_file.suffix + ".bak")):
+                    candidate.write_text(json.dumps(meta))
+                listed = self.nulavio("vault", "status", "--json")
+                self.assertEqual(listed.returncode, 1, listed.stderr)
+                self.assertNotIn("Traceback", listed.stderr)
+                items = {item["profile"]: item for item in json.loads(listed.stdout)}
+                self.assertEqual(items["damaged"], {"profile": "damaged", "error": "unreadable"})
+                self.assertTrue(items["locked"]["encrypted"] and items["locked"]["locked"])
+                one = self.nulavio("vault", "status", "damaged")
+                self.assertNotEqual(one.returncode, 0)
+                self.assertNotIn("Traceback", one.stderr)
+                self.assertEqual(one.stderr.strip().count("\n"), 0, one.stderr)
+                self.assertIn("unreadable", one.stderr)
 
     def test_a_protection_that_loses_to_another_takes_back_its_own_computer_login_entry(self):
         # Two protections at once: the one that waited for the migration lock finds the other's key file ("exists").

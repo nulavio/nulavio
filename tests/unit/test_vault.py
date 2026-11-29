@@ -996,6 +996,46 @@ class UpgradeTest(VaultTestCase):
         vault.unlock_password(self.secrets["password"])
         self.assertTrue(vault.unlocked)
 
+    def test_an_envelope_with_fields_of_the_wrong_kind_is_refused_as_unreadable(self):
+        # #972: a key file put back by hand or damaged, whose envelope has an unknown method or an id that is not a
+        # string, loaded, and `vault status` then ended in a KeyError or TypeError instead of the Vault's message.
+        damages = {
+            "unknown method": ("method", "fingerprint"),
+            "method a list": ("method", ["password"]),
+            "id a list": ("id", ["a", "b"]),
+            "id a number": ("id", 7),
+            "nonce null": ("nonce", None),
+            "ct a number": ("ct", 3),
+            "created a list": ("created", []),
+            "data a list": ("data", []),
+            "label a number": ("label", 1),
+        }
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        for name, (field, value) in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                meta["envelopes"][1][field] = value
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(json.dumps(meta))
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                # A good copy beside it is used, as for any damaged key file.
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.protection_states(), ["password_protected"])
+                self.assertIsNone(kept.pending_recovery_code())
+
+    def test_a_pending_replacement_with_an_id_that_is_not_a_string_is_not_pending(self):
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.replace_recovery_code(FAST)
+        vault.meta["pending_recovery"]["new"] = [vault.meta["pending_recovery"]["new"]]
+        self.assertIsNone(self.reopen(vault).pending_recovery_code())
+
     def test_real_password_parameters(self):
         vault = Vault.create(self.dir / "defaults.json")
         env = vault.add_password(PASSWORD)
