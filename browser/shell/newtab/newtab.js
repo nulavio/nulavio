@@ -82,7 +82,9 @@ function showFilter(ublock, ready) {
 /* One reading of the line, the only way it is read: a reading that ends after a newer one was shown is dropped, so
    a slow page read cannot put "loading" back over "active". A change after the first reading (the poll, an
    install, the first run reading again) is said once in the polite status line beside the details, and the summary
-   follows it; the first reading is not said (SPA-23). */
+   follows it once every fact has been read (a summary before would say unread facts are on); the first reading is
+   not said (SPA-23). The first run's "Tudo pronto" has its own status line: the details' card is hidden meanwhile. */
+let factsRead = false;
 let filterReads = 0;
 let filterShown = 0;
 async function readFilter() {
@@ -96,8 +98,12 @@ async function readFilter() {
   const before = line.dataset.level ? line.textContent : null;
   showFilter(ublock, ready);
   if (before !== null && line.textContent !== before) {
-    document.getElementById("filter-now").textContent = `${line.previousElementSibling.textContent}: ${line.textContent}`;
-    summarise();
+    for (const id of ["filter-now", "firstrun-filter-now"]) {
+      document.getElementById(id).textContent = `${line.previousElementSibling.textContent}: ${line.textContent}`;
+    }
+    if (factsRead) {
+      summarise();
+    }
   }
 }
 
@@ -1012,7 +1018,10 @@ showNulavioKeys().catch(e => console.error(e));
 // UX3G N1: paint once, in the final shape. The page stays invisible (pages.css)
 // until the first-run cards, the engine label and the "Você está em" line are
 // known, so nothing moves after the first frame; a slow API never holds it longer than 400 ms.
-const facts = Promise.allSettled([refresh(), showDns()]).then(summarise);
+const facts = Promise.allSettled([refresh(), showDns()]).then(() => {
+  factsRead = true;
+  summarise();
+});
 const layoutShown = showLayoutChoice();
 const firstRunShown = Promise.allSettled([facts, layoutShown]).then(() => firstRun()).catch(e => console.error(e));
 const shaped = Promise.allSettled([engineShown, facts, showHere(), layoutShown, firstRunShown]);
