@@ -8,13 +8,14 @@ folder names, registered native-messaging hosts). The profile and Downloads
 are put back at the paths the browser is given too, when those go through a
 symlink in a hidden folder (a `~/Downloads` link to another disk, a data
 folder reached through a link), since that link is not there inside (#711).
+So are Downloads and the read-only settings when the home folder itself is
+such a link (`/home/u` linked to another disk): the browser uses $HOME as
+given, not the folder it leads to (#722).
 Refused instead: a path with a link that goes into a folder put back read-only (a linked ~/.fonts holding Downloads),
 a profile or Downloads folder that is / or would cover a folder hidden or put back (the home folder, a Downloads
 folder above the profiles, a `~/Downloads` link to the home folder or above it), a Downloads folder that holds the
 engine's folder, and an engine's folder that is / or would cover a folder hidden or put back (the engine straight in
 the home folder, #712).
-A home folder that is itself such a link is not handled yet: Downloads and the
-read-only settings are bound under the resolved home only (#722).
 The rest of the system is
 visible read-only, as for any program; /tmp, /var/tmp, /dev/shm and removable
 media are empty, and so are the user's runtime folder and Nulavio's own
@@ -275,7 +276,10 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
 
     Everything is hidden first and put back after, so a folder put back is never covered by a later empty one.
     """
-    home = (home or Path.home()).resolve()
+    given_home = home or Path.home()  # $HOME as the engine uses it, which may be a link (#722)
+    home = given_home.resolve()
+    if not given_home.is_absolute():
+        given_home = home
     runtime = runtime_dirs()
     env_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
     socket_dir = Path(env_runtime) if env_runtime.startswith("/") else (runtime[0] if runtime else None)
@@ -290,7 +294,7 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     profile_dir = Path(profile_dir)
     if not profile_dir.is_absolute() or not profile_dir.is_dir():
         raise ConfineError(f"not starting: the profile folder {profile_dir} is not there")
-    downloads = download_dir(home)
+    downloads = download_dir(given_home)  # $HOME in the desktop's setting is the one the engine sees
     try:
         downloads.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -322,11 +326,17 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     for path in sockets:
         args += ["--ro-bind", str(path.resolve()), str(path)]
         read_only.append(path)
+    # Also at $HOME as given, when it goes through a link in a hidden folder (#722): that link is not there inside,
+    # so the settings are put back in the plain folder bubblewrap makes at its place.
+    home_seen = seen_inside(given_home, emptied, (), [home], "home") if given_home != home else None
     for relative in READ_ONLY_HOME:
         path = home / relative
         if path.exists():
             args += ["--ro-bind", str(path), str(path)]
             read_only.append(path)
+            if home_seen is not None:
+                args += ["--ro-bind", str(path), str(home_seen / relative)]
+                read_only.append(home_seen / relative)
     # The engine's folder may live under a hidden folder. Refused: / or a folder that holds one hidden or put back
     # before, such as the home folder (an engine straight in it, NULAVIO_ENGINE=~/nulavio) or a folder above it: put
     # back read-only there, it would show the browser what is hidden (#712).
@@ -350,7 +360,7 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     # memory, and a download or a whole profile would be lost when it closes (#711). A link inside a folder bound
     # writable before (a Downloads link inside the profile) is there inside and needs nothing more. Refused: a path
     # through a folder put back read-only, and a bind over a folder hidden or put back before, or over /. Downloads
-    # is found from the resolved home, so a home folder that is itself such a link still loses it (#722).
+    # is found from $HOME as given, so a home folder that is itself such a link gets it there too (#722).
     earlier.append(engine_dir)
     bound: dict[Path, Path] = {}  # destination: source
 

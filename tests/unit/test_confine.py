@@ -214,6 +214,35 @@ class WrapTest(unittest.TestCase):
         self.assertIn((str(real.resolve()), str(self.home.resolve() / "Downloads")), binds)
         self.assertEqual(len(binds), 4, binds)  # /proc, the profile, Downloads twice: nothing else writable
 
+    def test_a_home_folder_that_is_a_hidden_link_gets_downloads_and_settings_where_the_browser_looks(self):
+        # #722: $HOME a link in a folder hidden inside (/home/u -> /data/u; `users` stands in for /home). The engine
+        # uses $HOME as given, so Downloads (from the desktop's setting, with $HOME as given) and the read-only
+        # settings are put back there too, or it would find an empty in-memory folder.
+        users = self.tmp / "users"
+        users.mkdir()
+        linked = users / "u"
+        linked.symlink_to(self.home)
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        profile = linked / ".local/share/nulavio/data/profiles/p"  # as the launcher finds it from $HOME
+        with mock.patch.object(confine, "EMPTY_DIRS", (*confine.EMPTY_DIRS, str(users))):
+            args = confine.wrap(["/engine/nulavio", "--profile", str(profile)], profile_dir=profile,
+                                engine_dir=self.engine, home=linked, binary="/usr/bin/bwrap")  # fmt: skip
+        home = self.home.resolve()
+        self.assertIn(str(users), self.pairs(args, "--tmpfs"))
+        self.assertTrue((home / "Transfers").is_dir())
+        real_profile, real_downloads = str(self.profile.resolve()), str(home / "Transfers")
+        self.assertEqual(
+            sorted(self.binds(args)),
+            sorted([("/proc", "/proc"), (real_profile, real_profile), (real_profile, str(profile)),
+                    (real_downloads, real_downloads), (real_downloads, str(linked / "Transfers"))]),
+        )  # fmt: skip
+        triples = self.triples(args)
+        for relative in (".config/fontconfig", ".config/user-dirs.dirs"):
+            self.assertIn(("--ro-bind", str(home / relative), str(home / relative)), triples)
+            self.assertIn(("--ro-bind", str(home / relative), str(linked / relative)), triples)
+        self.assertNotIn(str(linked / ".mozilla/native-messaging-hosts"), self.destinations(args))
+        self.assertEqual(args[args.index("--chdir") + 1], str(home))
+
     def test_a_data_folder_through_a_link_is_put_back_at_the_profile_path_the_engine_is_given(self):
         disk = self.tmp / "disk/nulavio"
         (disk / "data/profiles/p").mkdir(parents=True)
@@ -742,6 +771,34 @@ class RealBubblewrapTest(unittest.TestCase):
         self.assertEqual(out, ["profile-ok", "downloads-ok"])
         self.assertTrue((disk / "share/nulavio/data/profiles/p/written").exists())
         self.assertTrue((disk / "Downloads/written").exists())
+
+    def test_a_home_folder_that_is_a_hidden_link_keeps_downloads_and_its_settings(self):
+        # #722, as reported: $HOME a link in a hidden folder (`users` stands in for /home). Without the binds at $HOME
+        # the download goes to an empty in-memory folder and the desktop's settings are not there.
+        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        real, users = tmp / "realhome", tmp / "users"
+        (real / ".config").mkdir(parents=True)
+        (real / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        users.mkdir()
+        home = users / "u"
+        home.symlink_to(real)
+        profile = home / ".local/share/nulavio/data/profiles/p"
+        profile.mkdir(parents=True)
+        settings = home / ".config/user-dirs.dirs"
+        script = (
+            f"touch {profile}/written && echo profile-ok; touch {home}/Transfers/written && echo downloads-ok;"
+            f"grep -q Transfers {settings} && echo settings-ok; touch {settings} 2>/dev/null || echo settings-read-only;"
+            f"touch {home}/elsewhere 2>/dev/null; true"
+        )
+        with mock.patch.object(confine, "EMPTY_DIRS", (*confine.EMPTY_DIRS, str(users))):
+            args = confine.wrap(["/bin/sh", "-c", script], profile_dir=profile, engine_dir=Path("/usr/bin"),
+                                home=home, binary=confine.bwrap())  # fmt: skip
+        out = subprocess.run(args, capture_output=True, text=True, timeout=30, check=True).stdout.split()
+        self.assertEqual(out, ["profile-ok", "downloads-ok", "settings-ok", "settings-read-only"])
+        self.assertTrue((real / ".local/share/nulavio/data/profiles/p/written").exists())
+        self.assertTrue((real / "Transfers/written").exists())
+        self.assertFalse((real / "elsewhere").exists(), "a write outside the bound folders reached the disk")
 
     def test_a_downloads_link_inside_the_profile_starts_and_writes_to_the_real_folder(self):
         # The profile bind puts the link back; a bind on the link itself would stop the start (bubblewrap refuses it).
