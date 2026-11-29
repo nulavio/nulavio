@@ -1277,26 +1277,22 @@ class OwnVolumeOnlyTest(StorageCase):
         self.assertEqual(calls, [])
         self.assertTrue(box.vault_path.exists())
 
-    def test_the_watcher_waits_while_another_file_system_covers_its_volume(self):
-        # SSHFS over the volume, then gone: the watcher unmounts nothing while it is there, and locks after.
+    def test_the_watcher_stops_and_says_so_while_another_file_system_covers_its_volume(self):
+        # SSHFS over the volume: the watcher unmounts nothing, and stops with a line in the log rather than wait unseen
+        # (#979 review, round 2). The profile reads as unlocked, open without an engine.
         prof, _ = self.encrypted_profile()
         table = [self.own_row(prof.path), self.sshfs_row(prof.path, b"41", b"40")]
-        looks = []
-
-        def uncover(*_args):
-            looks.append(1)
-            if len(looks) == 3:
-                table[:] = [self.own_row(prof.path)]
-
-        calls, run = self.fusermount(lambda argv: table.clear() or 0)
+        calls, run = self.fusermount()
         with (
             run,
             mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)),
             mock.patch.object(profiles, "_LockSeen", _GoneEngine),
-            mock.patch.object(profiles.time, "sleep", side_effect=uncover),
+            mock.patch.object(profiles.time, "sleep", side_effect=AssertionError("the watcher looked again")),
+            mock.patch.object(profiles.log, "event") as event,
         ):
-            self.assertEqual(profiles.autolock(prof, grace=60, poll=0), "closed")
-        self.assertEqual(calls, [[calls[0][0], "-u", str(prof.path)]])
+            self.assertEqual(profiles.autolock(prof, grace=60, poll=0), "covered")
+        self.assertEqual(calls, [])
+        event.assert_any_call("vault.autolock-covered", profile=prof.name, reason="closed")
 
     def test_an_interrupted_protection_is_never_undone_through_another_file_system(self):
         # A protection interrupted before its copy was whole, and SSHFS at P in the volume's place: undoing it removed
@@ -1440,6 +1436,45 @@ class OwnVolumeOnlyTest(StorageCase):
         profiles.lock(profile.Profile(name="work", path=box.mountpoint))
         self.assertFalse(box.mounted())
         self.assertEqual(os.stat(box.mountpoint).st_mode & 0o777, 0o500)
+
+    def unsure_own_volume(self) -> tuple[storage.Container, Vault]:
+        """A profile under "a,b" beside a literal "a_b/work.vault/cipher": the mount table cannot tell its own volume
+        ("a_b/work.vault/cipher" too) from one mounted from that folder."""
+        (self.tmp / "a,b").mkdir()
+        (self.tmp / "a_b" / "work.vault" / "cipher").mkdir(parents=True)
+        return self.new_container("a,b/work")
+
+    def test_a_volume_whose_check_fails_is_unmounted_also_when_its_source_is_unsure(self):
+        # U-T21 with the volume's own source unsure: the clean-up's unmount said "covered", which was swallowed, and the
+        # volume refused by its generation check stayed open. mount() now unmounts the volume it mounted, by its id.
+        box, vault = self.unsure_own_volume()
+        with (
+            mock.patch.object(storage.Container, "_check_state", side_effect=storage.StorageError("rollback")),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            box.mount(vault)
+        self.assertEqual(ctx.exception.code, "rollback")
+        self.assertFalse(box.mounted())
+        self.assertEqual(os.stat(box.mountpoint).st_mode & 0o777, 0o500)
+
+    def test_the_watcher_stops_and_says_so_when_its_own_volume_is_unsure(self):
+        # Its own volume, which the mount table cannot tell apart: the watcher slept on "covered" for ever, unseen
+        # (#979 review, round 2). It now stops, logs it, and the profile reads as open without an engine.
+        box, vault = self.unsure_own_volume()
+        box.mount(vault)
+        vault.lock()
+        prof = profile.Profile(name="work", path=box.mountpoint)
+        with (
+            mock.patch.object(profiles, "_LockSeen", _GoneEngine),
+            mock.patch.object(profiles.time, "sleep", side_effect=AssertionError("the watcher looked again")),
+            mock.patch.object(profiles.log, "event") as event,
+        ):
+            self.assertEqual(profiles.autolock(prof, grace=60, poll=0), "covered")
+        event.assert_any_call("vault.autolock-covered", profile="work", reason="closed")
+        self.assertTrue(box.mounted())
+        state = profiles.status(prof)
+        self.assertFalse(state["locked"])
+        self.assertTrue(state["open_without_engine"])
 
     def test_a_volume_opened_through_another_path_to_its_folder_is_still_its_own(self):
         # Opened through a link in a parent folder (/home and /var/home on an image-based system, say), locked

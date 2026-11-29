@@ -409,8 +409,12 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     between two looks ends the wait too (#277). Returns what happened, for the log.
     The watcher stops ("already-locked") once none of the profile's own volume is
     mounted at P: gone, or replaced by another file system, which it never
-    unmounts (#970). A volume another file system covers is not unmounted, and
-    the watcher looks again until it can be (#979 review).
+    unmounts (#970). A volume another file system covers, or one the mount
+    table cannot tell apart from another volume (a folder named with a comma),
+    is not unmounted: the watcher stops ("covered") and says so in the log,
+    rather than wait unseen for what may never change. The profile then reads
+    as unlocked (status(): open without an engine), as it is, until a lock
+    request closes it (#979 review, round 2).
     """
     box = container(prof, closing=True)
     deadline = time.monotonic() + grace
@@ -443,7 +447,10 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
             return reason
         if outcome == "gone":
             return "already-locked"
-        if outcome in ("busy", "covered"):
-            time.sleep(poll)  # a change or an agent's engine start holds the profile, or a file system covers it: look again
+        if outcome == "covered":
+            log.event("vault.autolock-covered", profile=prof.name, reason=reason)
+            return "covered"
+        if outcome == "busy":
+            time.sleep(poll)  # a change or an agent's engine start holds the profile: look again
         else:
             reason = "closed"  # "taken": the profile is closed when that engine is gone

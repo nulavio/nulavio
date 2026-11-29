@@ -125,19 +125,16 @@ class Container:
         volume however its path was spelled when it was mounted (_is_own_cipher)."""
         return self.own_volume() == "visible"
 
-    def own_volume(self) -> str | None:
+    def own_volume(self, mounted_here: bytes | None = None) -> str | None:
         """Where this profile's own volume is at P, by the mount table alone (serves_own_volume()): "visible" (the
         mount visible at P), "covered" (mounted at P under another file system, or a gocryptfs mount at P that cannot
         be told apart from it), or None (none of it at P: nothing, or only another file system). A lock never
-        unmounts what covers the volume, and never reads a covered volume as locked (#979 review)."""
-        target = str(self.mountpoint.resolve())
-        at_target = []  # (mount id, parent id, own: True, False or None for unsure), in the table's order
-        for line in mountinfo_lines():
-            before, _, after = line.partition(b" - ")
-            head, fields = before.split(b" "), after.split(b" ")
-            if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
-                own = fields[0] == b"fuse.gocryptfs" and self._is_own_cipher(unescape_mount_field(fields[1]))
-                at_target.append((head[0], head[1], own))
+        unmounts what covers the volume, and never reads a covered volume as locked (#979 review).
+
+        `mounted_here`: the mount id of the volume this process has just mounted (mount(), _visible_mount_id()). A
+        gocryptfs mount with that id whose source is unsure is this profile's own: the source alone cannot tell it
+        apart, the id can (#979 review, round 2)."""
+        at_target = self._mounts_at_target(mounted_here)
         covered = {parent for _mount, parent, _own in at_target}
         visible = [row for row in at_target if row[0] not in covered]
         if visible and visible[-1][2] is True:
@@ -145,6 +142,29 @@ class Container:
         if any(own is not False for _mount, _parent, own in at_target):
             return "covered"
         return None
+
+    def _mounts_at_target(self, mounted_here: bytes | None = None) -> list[tuple[bytes, bytes, bool | None]]:
+        """The mounts at P as (mount id, parent id, own: True, False or None for unsure), in the table's order."""
+        target = str(self.mountpoint.resolve())
+        at_target = []
+        for line in mountinfo_lines():
+            before, _, after = line.partition(b" - ")
+            head, fields = before.split(b" "), after.split(b" ")
+            if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
+                own = fields[0] == b"fuse.gocryptfs" and self._is_own_cipher(unescape_mount_field(fields[1]))
+                if own is None and mounted_here is not None and head[0] == mounted_here:
+                    own = True
+                at_target.append((head[0], head[1], own))
+        return at_target
+
+    def _visible_mount_id(self) -> bytes | None:
+        """The mount id of the gocryptfs volume visible at P, if its source may be this profile's own (unsure
+        included): read right after mount() mounted it, so that its clean-up unmounts that volume (#979 review,
+        round 2)."""
+        at_target = self._mounts_at_target()
+        covered = {parent for _mount, parent, _own in at_target}
+        visible = [row for row in at_target if row[0] not in covered]
+        return visible[-1][0] if visible and visible[-1][2] is not False else None
 
     def _cipher_spellings(self) -> set[str]:
         return {str(self.cipher), str(self._mount_source())}
@@ -402,15 +422,19 @@ class Container:
                     os.fchmod(bare, LOCKED_MODE)
             finally:
                 os.close(bare)
+            mounted_here = None
             try:
+                mounted_here = self._visible_mount_id()
                 self._check_state(vault, new_volume=self.new_volume)
                 self.new_volume = False
             except BaseException as exc:
                 # Whatever went wrong with the check (a rollback, a damaged record, an I/O error):
                 # a volume whose generation was not checked does not stay open, also when a file
                 # in it is held open (it is then detached), and the reason given is the check's.
+                # The volume this call mounted, by its mount id: also when its source alone cannot be
+                # told apart from another volume's (a folder named with a comma: #979 review, round 2).
                 with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
-                    self.unmount(wait=2.0, lazy_after=True)
+                    self.unmount(wait=2.0, lazy_after=True, mounted_here=mounted_here)
                 if isinstance(exc, RECORD_ERRORS):
                     raise StorageError("storage-failed", type(exc).__name__) from None
                 raise
@@ -745,7 +769,7 @@ class Container:
                 break
             time.sleep(0.3)
 
-    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None) -> None:
+    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None, mounted_here: bytes | None = None) -> None:
         """Unmount; while files are still open, retry for `wait` seconds.
 
         `lazy_after`: then detach anyway (the volume disappears from the file
@@ -764,6 +788,9 @@ class Container:
         went away meanwhile, is left as it is with its mode, and this raises
         "not-own"; one mounted over the volume, "covered". A volume that went
         away meanwhile is not "busy" (#979 review).
+
+        `mounted_here`: the mount id of the volume the caller has just mounted
+        (own_volume()), for mount()'s clean-up.
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
@@ -774,7 +801,7 @@ class Container:
 
         def own() -> bool:
             """True: the volume is the mount at P. False: it is gone, and nothing is mounted at P."""
-            state = self.own_volume()
+            state = self.own_volume(mounted_here)
             if state == "covered":
                 raise StorageError("covered", "another file system is mounted over the profile's volume")
             if state is None and self.mounted():
