@@ -765,6 +765,21 @@ class ReplyTest(unittest.TestCase):
                 self.assertTrue(wires[url].closed)
                 self.assertEqual(asked, [url])
 
+    def test_a_registry_30x_the_watch_did_not_refuse_names_only_its_status_in_the_image_row(self):
+        # OpenCodeReview round 2 on #987: a 30x with no Location (or a 300) is urllib's HTTPError, whose text is the
+        # server's reason phrase; only the watch's own refusal reaches the row, any other 30x keeps its status alone
+        ref = "docker.io/library/ubuntu:26.10@sha256:" + "a" * 64
+        url = watch.manifest_url(ref)
+        for code, headers in ((302, {}), (300, {"Location": "https://registry.example/x"})):
+            with self.subTest(code=code):
+                asked = []
+                status = (code, "Found https://cdn.example/x?Signature=SECRET")
+                https, plain = self.serve({url: (status, headers, b"")}, asked)
+                with https, plain, self.assertRaises(ValueError) as caught:
+                    watch.registry_digest(ref, watch.Net())
+                self.assertEqual(str(caught.exception), f"{url}: HTTP {code}, no digest")
+                self.assertEqual(asked, [url])
+
     def test_an_amo_redirect_is_judged_by_its_origin_not_its_spelling(self):
         # OpenCodeReview on #916: AMO's own origin with its default port, or its host in capitals, was refused
         block = watch.AMO + "blocklist/block/x/"
