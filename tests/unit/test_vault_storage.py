@@ -738,6 +738,30 @@ class VaultFolderTest(StorageCase):
         finally:
             os.close(reader)
 
+    # -- the #952 review, round 4 --------------------------------------------------------------------------------
+
+    def test_a_protection_left_with_its_vault_folder_refused_is_not_read_as_a_plain_profile(self):
+        # A protection stopped with the profile's files in staging, and P.vault put back as a file or a dangling link:
+        # `nulavio run` asks is_encrypted() first, and it refuses. It never reads the profile as plain and empty, with
+        # the person's files left in staging; only a lock request and the watcher go on (the round-3 test above).
+        for kind in ("file", "dangling-link"):
+            with self.subTest(kind=kind):
+                prof = profile.get(f"plain-{kind}")
+                paths.ensure_private_dir(paths.profiles_root())
+                prof.path.mkdir(mode=0o700)
+                staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+                staging.mkdir(mode=0o700)
+                (staging / "prefs.js").write_text("the only copy")
+                root = storage.Container(prof.path).root
+                if kind == "file":
+                    root.write_text("")
+                else:
+                    os.symlink(self.tmp / "nowhere", root)
+                self.assert_refused(lambda prof=prof: profiles.is_encrypted(prof))
+                self.assert_refused(lambda prof=prof: profiles.container(prof))
+                self.assertEqual((staging / "prefs.js").read_text(), "the only copy")
+                self.assertEqual(list(prof.path.iterdir()), [])
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
