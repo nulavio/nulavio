@@ -310,7 +310,9 @@ def cmd_extensions(args: argparse.Namespace) -> int:
                 _out(f"{'(unpinned)':18} {state['version'] or '?':12} {state['name']}")
         damaged = sorted(ext_id for ext_id, state in installed.items() if state["malformed"])
         for ext_id in damaged:
-            _err(f"extensions.json of profile '{prof.name}': the entry {ext_id} has a name or version that is not text")
+            # Quoted with its control characters escaped: the id comes from a file the browser writes, and a line
+            # break in it would split this message or start one that looks like another (round 3).
+            _err(f"extensions.json of profile '{prof.name}': the entry {ext_id!r} has a name or version that is not text")
         return 1 if damaged else 0
     if args.ext_cmd == "fetch":
         keys = args.keys or list(lock)

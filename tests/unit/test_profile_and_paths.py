@@ -922,6 +922,19 @@ class MalformedInputTest(TempHome):
         self.assertEqual(len(unpinned), 1, out)
         self.assertEqual(unpinned[0].split(), ["(unpinned)", "?", "x@y"])
 
+    def test_a_damaged_entry_whose_id_has_a_line_break_is_reported_on_one_line(self):
+        # The id comes from a file the browser can write: a line break must not split the message, or start a forged one.
+        registry = {
+            "addons": [
+                {"id": "x@y\nnulavio: forged", "type": "extension", "location": "app-profile", "version": 5, "active": True,
+                 "defaultLocale": {"name": "X"}},
+            ]
+        }  # fmt: skip
+        self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
+        code, _out, said = self.cli("extensions", "list", "--profile", "work")
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, "'x@y\\nnulavio: forged'", "not text")
+
     def test_a_well_formed_registry_lists_with_exit_zero(self):
         registry = {"addons": [{"id": "x@y", "type": "extension", "location": "app-profile", "version": "1.2", "active": True}]}
         self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
