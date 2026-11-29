@@ -123,33 +123,60 @@ class Container:
 
         A lock request and the watcher unmount only such a volume (#970), so this must say yes for this profile's
         volume however its path was spelled when it was mounted (_is_own_cipher)."""
+        return self.own_volume() == "visible"
+
+    def own_volume(self) -> str | None:
+        """Where this profile's own volume is at P, by the mount table alone (serves_own_volume()): "visible" (the
+        mount visible at P), "covered" (mounted at P under another file system, or a gocryptfs mount at P that cannot
+        be told apart from it), or None (none of it at P: nothing, or only another file system). A lock never
+        unmounts what covers the volume, and never reads a covered volume as locked (#979 review)."""
         target = str(self.mountpoint.resolve())
-        at_target = []  # (mount id, parent id, type, source), in the table's order
+        at_target = []  # (mount id, parent id, own: True, False or None for unsure), in the table's order
         for line in mountinfo_lines():
             before, _, after = line.partition(b" - ")
             head, fields = before.split(b" "), after.split(b" ")
             if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
-                at_target.append((head[0], head[1], fields[0], unescape_mount_field(fields[1])))
-        covered = {parent for _mount, parent, _type, _source in at_target}
+                own = fields[0] == b"fuse.gocryptfs" and self._is_own_cipher(unescape_mount_field(fields[1]))
+                at_target.append((head[0], head[1], own))
+        covered = {parent for _mount, parent, _own in at_target}
         visible = [row for row in at_target if row[0] not in covered]
-        return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and self._is_own_cipher(visible[-1][3])
+        if visible and visible[-1][2] is True:
+            return "visible"
+        if any(own is not False for _mount, _parent, own in at_target):
+            return "covered"
+        return None
 
-    def _is_own_cipher(self, source: str) -> bool:
-        """Whether a gocryptfs mount's source field names this profile's P.vault/cipher. gocryptfs shows the folder it
-        was given, made absolute but not resolved, with each comma replaced by '_' (a comma would end the fsname
-        mount option): a profile under "a,b" shows as "a_b". Spelled through another path to the folder that holds
-        P.vault (a link in a parent, "..", /home and /var/home), it is the same folder when that holder resolves to
-        P's own. Only the holder is resolved: nothing in P.vault is read or followed."""
-        spellings = {str(self.cipher), str(self.root.parent.resolve() / self.root.name / self.cipher.name)}
-        if source in spellings or source in {spelling.replace(",", "_") for spelling in spellings}:
+    def _cipher_spellings(self) -> set[str]:
+        return {str(self.cipher), str(self._mount_source())}
+
+    def _mount_source(self) -> Path:
+        """The encrypted folder as mount() gives it to gocryptfs: through the resolved folder that holds P.vault, so
+        that the mount table shows one spelling of it, however P was reached (#979 review). P.vault itself is not
+        resolved: check_root() refuses a link there."""
+        return self.root.parent.resolve() / self.root.name / self.cipher.name
+
+    def _is_own_cipher(self, source: str) -> bool | None:
+        """Whether a gocryptfs mount's source field names this profile's P.vault/cipher: True, False, or None when it
+        cannot be told. gocryptfs shows the folder it was given, made absolute but not resolved, with each comma
+        replaced by '_' (a comma would end the fsname mount option): a profile under "a,b" shows as "a_b". That
+        reading is unsure when the folder the field names literally ("a_b/...") exists and is not this one: it may be
+        another volume mounted at P (#979 review). Spelled through another path to the folder that holds P.vault (a
+        link in a parent, "..", /home and /var/home, as mounted by a version before mount() gave the resolved path),
+        it is the same folder when that holder resolves to P's own. Only holders are resolved: nothing in P.vault is
+        read or followed."""
+        spellings = self._cipher_spellings()
+        if source in spellings:
             return True
         shown = Path(source)
-        if shown.name != self.cipher.name or shown.parent.name not in (self.root.name, self.root.name.replace(",", "_")):
-            return False
         try:
+            if source in {spelling.replace(",", "_") for spelling in spellings}:
+                literal = os.path.lexists(source) and shown.parent.parent.resolve() != self.root.parent.resolve()
+                return None if literal else True
+            if shown.name != self.cipher.name or shown.parent.name not in (self.root.name, self.root.name.replace(",", "_")):
+                return False
             return shown.parent.parent.resolve() == self.root.parent.resolve()
         except (OSError, RuntimeError):  # a loop of links (RuntimeError before Python 3.13)
-            return False
+            return None
 
     def load_vault(self) -> Vault:
         self.check_root()
@@ -370,7 +397,7 @@ class Container:
                 if idle_minutes:
                     args += ["-idle", f"{int(idle_minutes)}m"]
                 try:
-                    self._gocryptfs([*args, str(self.cipher), str(self.mountpoint)], storage_password(vault))
+                    self._gocryptfs([*args, str(self._mount_source()), str(self.mountpoint)], storage_password(vault))
                 finally:
                     os.fchmod(bare, LOCKED_MODE)
             finally:
@@ -730,10 +757,13 @@ class Container:
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
 
-        Only this profile's own volume is unmounted (serves_own_volume(), asked
-        before every attempt and before the detach): another file system mounted
-        at P (SSHFS, an automounter), at the start or in place of a volume that
-        went away meanwhile, is left as it is, and so is its mode (#970).
+        Only this profile's own volume is unmounted (own_volume(), asked before
+        every attempt, after `unless`, and before the detach), and nothing else
+        is changed (#970): another file system mounted at P (SSHFS, an
+        automounter, a bind mount), at the start or in place of a volume that
+        went away meanwhile, is left as it is with its mode, and this raises
+        "not-own"; one mounted over the volume, "covered". A volume that went
+        away meanwhile is not "busy" (#979 review).
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
@@ -743,16 +773,19 @@ class Container:
                 raise StorageError("in-use", "an engine took the profile while it was being locked")
 
         def own() -> bool:
-            if self.serves_own_volume():
-                return True
-            if self.mounted():
+            """True: the volume is the mount at P. False: it is gone, and nothing is mounted at P."""
+            state = self.own_volume()
+            if state == "covered":
+                raise StorageError("covered", "another file system is mounted over the profile's volume")
+            if state is None and self.mounted():
                 log.event("vault.unmount-not-own")  # another file system at P: not this profile's to unmount
-            return False
+                raise StorageError("not-own", "another file system is mounted at the profile's folder")
+            return state == "visible"
 
         while self.mounted():
+            check()
             if not own():
                 break
-            check()
             result = subprocess.run([tool, "-u", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
             if result.returncode == 0:
                 break
@@ -764,6 +797,8 @@ class Container:
                     subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
                     if not self.mounted():
                         break
+                if not own():
+                    break
                 raise StorageError("busy", result.stderr.decode(errors="replace").strip()[:200])
             time.sleep(0.3)  # engine helper processes still closing files
         self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
@@ -866,6 +901,8 @@ def _undo(path: Path, staging: Path) -> None:
     container = Container(path)
     if container.mounted():
         container.unmount(lazy_after=True)
+    if container.mounted():  # never delete through another file system mounted at P (#979 review)
+        raise StorageError("busy", "another file system is mounted at the profile's folder")
     shutil.rmtree(container.root, ignore_errors=True)
     if path.exists():
         for dirpath, _dirs, _files in os.walk(path):
