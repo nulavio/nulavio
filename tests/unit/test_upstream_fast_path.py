@@ -1311,7 +1311,10 @@ class AutobuildRunTest(TempDirTest):
         machine = FakeMachine(git_fails=("add", b"fatal: n\343o existe\n"))
         runner = self.runner(self.shipped, machine)
         runner.notifier = notifier
-        with contextlib.redirect_stderr(io.StringIO()) as err:
+        # git's output decodes in UTF-8 here, as on most hosts: under a Latin-1 locale 0xe3 is "ã", not U+FFFD, and the
+        # expected reason below would not hold (OCR round 2 on #998). The notifier's ASCII stays simulated by ascii_run.
+        utf8 = mock.patch.object(autobuild.locale, "getpreferredencoding", return_value="UTF-8")
+        with utf8, contextlib.redirect_stderr(io.StringIO()) as err:
             result, code = runner.once()
         self.assertEqual((code, result["phase"]), (1, "failed"))
         self.assertIn("n\ufffdo existe (step worktree)", result["reason"])
