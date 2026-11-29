@@ -855,9 +855,10 @@ class BumpTest(TempDirTest):
         # The repository's file shape with a fixed pin, so these tests survive every real engine bump.
         self.engine = self.tmp / "engine.json"
         shape = json.loads((ROOT / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))
-        shape.update(firefox="158.0.1", source_sha256=D158)
-        self.engine.write_text(json.dumps(shape, indent=2) + "\n")
-        self.original = self.engine.read_text()
+        # A comment that is not ASCII: bump_engine.py writes it back as UTF-8, so every read here names UTF-8.
+        shape.update(firefox="158.0.1", source_sha256=D158, comment=shape["comment"] + " Pin \u00e9.")
+        self.engine.write_text(json.dumps(shape, indent=2) + "\n", encoding="utf-8")
+        self.original = self.engine.read_text(encoding="utf-8")
 
     def bump(self, version, *, published=True, verify=(D159, SUBKEY), staged=False):
         def answer(value):
@@ -885,10 +886,11 @@ class BumpTest(TempDirTest):
     def test_bump_writes_the_verified_digest_and_keeps_the_file_shape(self):
         result = self.bump("159.0")
         self.assertEqual((result["previous"], result["version"], result["source_sha256"]), ("158.0.1", "159.0", D159))
-        data = json.loads(self.engine.read_text())
+        data = json.loads(self.engine.read_text(encoding="utf-8"))
         self.assertEqual(list(data), ["comment", "firefox", "source_sha256"])
+        self.assertTrue(data["comment"].endswith(" Pin \u00e9."))
         self.assertEqual((data["firefox"], data["source_sha256"]), ("159.0", D159))
-        self.assertTrue(self.engine.read_text().endswith("}\n"))
+        self.assertTrue(self.engine.read_text(encoding="utf-8").endswith("}\n"))
 
     def test_bump_refuses_downgrade_esr_unshipped_and_unverified(self):
         cases = [
@@ -905,7 +907,7 @@ class BumpTest(TempDirTest):
         for version, kwargs, code in cases:
             with self.subTest(version=version, kwargs=kwargs):
                 self.assertEqual(self.code(version, **kwargs), code)
-                self.assertEqual(self.engine.read_text(), self.original)
+                self.assertEqual(self.engine.read_text(encoding="utf-8"), self.original)
         self.assertEqual(self.bump("159.0", published=False, staged=True)["version"], "159.0")
 
     def test_check_detects_a_missing_or_different_digest(self):
