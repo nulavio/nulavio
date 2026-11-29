@@ -166,6 +166,17 @@ class ProfileTest(TempHome):
             [(c.name, c.status, c.detail) for c in doctor.check_seeds(prof)],
             [("work settings", "fail", f"refusing to use symlink: {prof.meta_dir}")],
         )
+        # Also when nothing is at the link's end: a dangling link, or a folder with no settings (#963).
+        empty = self.home / "empty"
+        empty.mkdir()
+        for target in (self.home / "gone", empty):
+            with self.subTest(target=target.name):
+                prof.meta_dir.unlink()
+                prof.meta_dir.symlink_to(target)
+                self.assertEqual(
+                    [(c.name, c.status, c.detail) for c in doctor.check_seeds(prof)],
+                    [("work settings", "fail", f"refusing to use symlink: {prof.meta_dir}")],
+                )
 
     def test_the_preview_theme_is_removed_only_from_the_profiles_own_chrome_folder(self):
         prof, other = self.make(), self.make("other")
