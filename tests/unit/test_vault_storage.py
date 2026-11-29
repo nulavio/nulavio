@@ -1324,6 +1324,31 @@ class VaultFolderTest(StorageCase):
                 self.assertTrue(root.is_dir())
                 self.assertEqual(outcome, expected)
 
+    def test_the_check_for_a_gocryptfs_volume_reads_the_type_of_the_rows_at_the_folder_not_their_source(self):
+        # gocryptfs_mounted() is told by the type field alone. The rows at P are read with their source as the table
+        # writes it: only serves_own_volume() unescapes and decodes a source, to compare it (#996 review, round 3).
+        prof = profile.create("sources")
+        box = storage.Container(prof.path)
+        target = self._mount_field(prof.path)
+        rows = (
+            b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs /else\\040where/cipher rw",
+            b"41 40 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home\\040dir rw",
+        )
+        unescaped, real = [], storage.unescape_mount_field
+
+        def unescape(field):
+            unescaped.append(field)
+            return real(field)
+
+        with self._mount_table(*rows), mock.patch.object(storage, "unescape_mount_field", side_effect=unescape):
+            self.assertTrue(box.gocryptfs_mounted())
+            self.assertEqual(unescaped, [target, target])  # the mount point of each row, never a source
+            self.assertFalse(box.serves_own_volume())  # the visible row is SSHFS: no source is compared
+            unescaped.clear()
+            with self._mount_table(rows[0]):
+                self.assertFalse(box.serves_own_volume())  # visible, but from another cipher folder
+            self.assertEqual(unescaped, [target, b"/else\\040where/cipher"])
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
