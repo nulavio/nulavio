@@ -272,7 +272,7 @@ class SettingsSearchTest(unittest.TestCase):
         self.seen(lambda n: n["privateToo"] is False)
         mojeek = next(row for row in now["choices"] if row["name"] == "Mojeek")
         self.m.chrome(CLICK, [f'#nulavio-search-choose moz-button[data-action="choose"][data-choice="{mojeek["key"]}"]'])
-        # The message comes before the list is read again: wait for both.
+        # The message waits for the list read after the choice (#944): wait for both.
         done = self.seen(
             lambda n: (
                 n["chose"]
