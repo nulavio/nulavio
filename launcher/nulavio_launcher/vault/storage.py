@@ -748,6 +748,10 @@ class Container:
                             self._check_state(vault, volume)
                         except RECORD_ERRORS as exc:  # the volume went away under the handle, or its record is damaged
                             raise StorageError("not-recorded", type(exc).__name__) from None
+                        except StorageError as exc:  # a record or its temporary file not a regular file (#1014)
+                            if exc.code != "storage-failed":
+                                raise
+                            raise StorageError("not-recorded", str(exc)) from None
 
                     try:
                         self._check_state(vault, volume)  # before anything changes: a failure here changed nothing
