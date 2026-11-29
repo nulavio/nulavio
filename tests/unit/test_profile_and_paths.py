@@ -29,17 +29,29 @@ def mode(path: Path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
 
-def as_reported(path: Path) -> str:
-    """A path as doctor reports it: each byte that came as a lone surrogate (PEP 383) is \\xNN on its own, so two
-    bytes that are UTF-8 together read the same under an ASCII file system encoding as the report shows them (#975)."""
+def as_reported(path: str | os.PathLike[str]) -> str:
+    """A path, or a text that holds one, as doctor reports it: each byte that came as a lone surrogate (PEP 383) is
+    \\xNN on its own, so two bytes that are UTF-8 together read the same under an ASCII file system encoding as the
+    report shows them (#975)."""
     return "".join(f"\\x{ord(c) - 0xDC00:02x}" if "\udc80" <= c <= "\udcff" else c for c in os.fspath(path))
+
+
+# The byte that is not UTF-8 in the tests' NULAVIO_HOME, as the report shows it with this run's file system encoding:
+# "\\xff" where it comes as a lone surrogate (UTF-8, ASCII), "ÿ" where it is a character (ISO-8859-1, #986).
+ODD_BYTE = as_reported(os.fsdecode(b"\xff"))
+
+
+def locale_env(home: Path) -> dict[str, str]:
+    """The environment of a test home. The start page's language comes from LC_ALL, then LC_MESSAGES, then LANG
+    (profile.ui_language): with the first two left empty, LANG says it whatever locale the run has (LC_ALL=C, #986)."""
+    return {"NULAVIO_HOME": str(home), "LANG": "pt_BR.UTF-8", "LC_ALL": "", "LC_MESSAGES": ""}
 
 
 class TempHome(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.home = Path(self._tmp.name) / "home"
-        self._env = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.home), "LANG": "pt_BR.UTF-8"})
+        self._env = mock.patch.dict(os.environ, locale_env(self.home))
         self._env.start()
         self.old_umask = os.umask(0o022)  # hostile default: code must not rely on umask
 
@@ -171,7 +183,7 @@ class ProfileTest(TempHome):
         # doctor goes on, and says what stops `run` (#947).
         self.assertEqual(
             [(c.name, c.status, c.detail) for c in doctor.check_seeds(prof)],
-            [("work settings", "fail", f"refusing to use symlink: {prof.meta_dir}")],
+            [("work settings", "fail", f"refusing to use symlink: {as_reported(prof.meta_dir)}")],
         )
         # Also when nothing is at the link's end: a dangling link, or a folder with no settings (#963).
         empty = self.home / "empty"
@@ -182,7 +194,7 @@ class ProfileTest(TempHome):
                 prof.meta_dir.symlink_to(target)
                 self.assertEqual(
                     [(c.name, c.status, c.detail) for c in doctor.check_seeds(prof)],
-                    [("work settings", "fail", f"refusing to use symlink: {prof.meta_dir}")],
+                    [("work settings", "fail", f"refusing to use symlink: {as_reported(prof.meta_dir)}")],
                 )
 
     def test_the_preview_theme_is_removed_only_from_the_profiles_own_chrome_folder(self):
@@ -453,7 +465,7 @@ class ProfileTest(TempHome):
     def test_start_page_escapes_values_and_has_no_scripts(self):
         prof = self.make()
         profile.prepare_for_launch(prof, {"engine": "<script>alert(1)</script>", "filter": "uBlock Origin 1.75.0"})
-        page = (prof.startpage_dir / "index.html").read_text()
+        page = (prof.startpage_dir / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("<script", page)
         self.assertIn("&lt;script&gt;", page)
         self.assertIn("default-src 'none'", page)
@@ -508,7 +520,7 @@ class ProfileTest(TempHome):
         # load). Wait for the state the test is about.
         cmdline = Path(f"/proc/{engine.pid}/cmdline")
         deadline = time.monotonic() + 10
-        while str(prof.path) not in cmdline.read_bytes().decode(errors="replace").split("\0"):
+        while str(prof.path) not in os.fsdecode(cmdline.read_bytes()).split("\0"):  # as running_pid reads it
             self.assertLess(time.monotonic(), deadline, "the stand-in engine never showed its command line")
             time.sleep(0.01)
         lock = prof.path / "lock"
@@ -529,7 +541,7 @@ class ProfileTest(TempHome):
                                      ("Mozilla Firefox 140.5.0esr", False, "A"), ("Nulavio 160.0-0.3", True, "F")):  # fmt: skip
             with self.subTest(engine=engine):
                 profile.prepare_for_launch(prof, {"engine": engine})
-                page = (prof.startpage_dir / "index.html").read_text()
+                page = (prof.startpage_dir / "index.html").read_text(encoding="utf-8")
                 # The Nulavio build carries patches: nothing on its page calls the engine unmodified, and a
                 # release is not called a development build. Distribution Firefox is unmodified, and says so.
                 self.assertEqual(any(word in page for word in unmodified), not patched, page)
@@ -538,7 +550,7 @@ class ProfileTest(TempHome):
                 # The add-ons shortcut is the engine's own (159 moved it from Ctrl+Shift+A to Ctrl+Shift+F).
                 self.assertIn(f"<kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>{key}</kbd></span></li>\n        </ul>", page)
                 self.assertNotIn("{{", page)
-        strings = json.loads((profile.paths.repo_root() / "browser" / "startpage" / "strings.json").read_text())
+        strings = json.loads((profile.paths.repo_root() / "browser" / "startpage" / "strings.json").read_text(encoding="utf-8"))
         for language, values in strings.items():
             with self.subTest(language=language):
                 self.assertFalse(any(word in values["T_ENGINE_NOTE_NULAVIO"] for word in development))
@@ -729,7 +741,7 @@ class DryRunCommandTest(TempHome):
         super().setUp()
         self.home = Path(self._tmp.name) / "a home" / "with spaces"
         self._env.stop()
-        self._env = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.home), "LANG": "pt_BR.UTF-8"})
+        self._env = mock.patch.dict(os.environ, locale_env(self.home))
         self._env.start()
         self.prof = profile.create("work")
         self.prof.path.joinpath("prefs.js").write_text("")
@@ -1065,13 +1077,19 @@ class MalformedInputTest(TempHome):
     def test_a_malformed_extension_list_never_hides_a_writable_host(self):
         hosts = self.home / "native-messaging-hosts"
         hosts.mkdir(parents=True)
-        host = self.home / "host"
-        host.write_text("#!/bin/sh\n")
-        os.chmod(host, 0o777)
+        real = self.home / "host"
+        real.write_text("#!/bin/sh\n")
+        os.chmod(real, 0o777)
+        # A manifest is UTF-8 JSON, so the host it names is text, which an ASCII file system encoding cannot turn
+        # back into a path under a temporary folder named with 'é' (#986). The manifest names the same file through
+        # a descriptor of it: a path in ASCII whatever the folder is called, and the file's own mode.
+        descriptor = os.open(real, os.O_RDONLY)
+        self.addCleanup(os.close, descriptor)
+        host = Path(f"/proc/self/fd/{descriptor}")
         for listed in ('"abc"', "[1]", '["\\ud800"]'):
             with self.subTest(listed=listed):
                 manifest = hosts / "h.json"
-                manifest.write_text(f'{{"name": "h", "path": "{host}", "allowed_extensions": {listed}}}')
+                manifest.write_text(f'{{"name": "h", "path": "{host}", "allowed_extensions": {listed}}}', encoding="utf-8")
                 check = doctor._check_manifest(manifest)
                 self.assertEqual((check.status, check.detail), ("fail", f"host {host} is group/world-writable"))
 
@@ -1147,19 +1165,20 @@ class MalformedInputTest(TempHome):
     def test_doctor_reports_settings_it_cannot_open_and_not_missing_ones(self):
         # #947: settings that are there but cannot be read stop `run`, so doctor fails the profile too.
         settings = self.prof.settings_path
+        shown = as_reported(settings)  # as the report shows it under any temporary folder (#986)
         denied = PermissionError(13, "Permission denied", str(settings))
         with mock.patch.object(paths, "read_private_file", side_effect=denied):  # mode 000, as root sees it too
             checks = doctor.check_seeds(self.prof)
         self.assertEqual(
             [(c.area, c.name, c.status, c.detail) for c in checks],
-            [("profile", "work settings", "fail", f"{settings}: Permission denied")],
+            [("profile", "work settings", "fail", f"{shown}: Permission denied")],
         )
         settings.unlink()
         settings.mkdir()  # a folder in its place
         checks = doctor.check_seeds(self.prof)
         self.assertEqual([(c.area, c.name, c.status) for c in checks], [("profile", "work settings", "fail")])
         # Python's file object refuses the folder (EISDIR) before read_private_file's own check would.
-        self.assertIn(checks[0].detail, (f"{settings}: Is a directory", f"not a regular file: {settings}"))
+        self.assertIn(checks[0].detail, (f"{shown}: Is a directory", f"not a regular file: {shown}"))
         settings.rmdir()  # a profile not set up
         self.assertEqual(doctor.check_seeds(self.prof), [])
         # The error of the open is the one reported, with no second look at the path (#963 round 2): settings gone
@@ -1167,14 +1186,14 @@ class MalformedInputTest(TempHome):
         with mock.patch.object(paths, "read_private_file", side_effect=denied):
             checks = doctor.check_seeds(self.prof)
         self.assertEqual(
-            [(c.name, c.status, c.detail) for c in checks], [("work settings", "fail", f"{settings}: Permission denied")]
+            [(c.name, c.status, c.detail) for c in checks], [("work settings", "fail", f"{shown}: Permission denied")]
         )
         self.prof.meta_dir.rmdir()
         self.prof.meta_dir.write_text("")
         self.prof.meta_dir.chmod(0o700)
         self.assertEqual(
             [(c.name, c.status, c.detail) for c in doctor.check_seeds(self.prof)],
-            [("work settings", "fail", f"{settings}: Not a directory")],
+            [("work settings", "fail", f"{shown}: Not a directory")],
         )
         self.prof.meta_dir.unlink()
         shutil.rmtree(self.prof.path)
@@ -1202,7 +1221,7 @@ class MalformedInputTest(TempHome):
                 ("odd settings", "fail", f"refusing to use symlink: {shown}/nulavio"),
             ],
         )
-        self.assertIn("-\\xff/", shown)
+        self.assertIn(f"-{ODD_BYTE}/", shown)
         doctor.to_json(denied + linked).encode("utf-8")  # what `doctor --json` prints
 
     def test_doctor_reports_a_refused_guard_file_under_a_path_that_is_not_utf8(self):
@@ -1215,7 +1234,7 @@ class MalformedInputTest(TempHome):
         shown = as_reported(prof.path)
         self.assertEqual(len(checks), 1, checks)
         self.assertIn(f"{shown}/user.js", checks[0].detail)
-        self.assertIn("-\\xff/", checks[0].detail)
+        self.assertIn(f"-{ODD_BYTE}/", checks[0].detail)
         doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
 
     @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")
@@ -1479,12 +1498,13 @@ class OnePasswordDoctorTest(unittest.TestCase):
         self.app.touch()
         (check,) = doctor.check_1password(Path("/usr/lib64/nulavio/nulavio"))
         self.assertEqual(check.status, "info")
-        self.assertIn(f"sudo install -d -m 0755 {self.allowed.parent} && echo nulavio | sudo tee -a {self.allowed}", check.detail)
+        folder, allowed = shlex.quote(str(self.allowed.parent)), shlex.quote(str(self.allowed))
+        self.assertIn(as_reported(f"sudo install -d -m 0755 {folder} && echo nulavio | sudo tee -a {allowed}"), check.detail)
         self.assertFalse(self.allowed.exists(), "doctor wrote 1Password's file")
         self.allowed.parent.mkdir(parents=True)
         self.allowed.write_text("librewolf\n", encoding="utf-8")
         (check,) = doctor.check_1password(Path("/usr/lib64/nulavio/nulavio"))
-        self.assertIn(f"`echo nulavio | sudo tee -a {self.allowed}`", check.detail)
+        self.assertIn(as_reported(f"`echo nulavio | sudo tee -a {allowed}`"), check.detail)
         self.allowed.write_text("librewolf\nnulavio\n", encoding="utf-8")
         (check,) = doctor.check_1password(Path("/usr/lib64/nulavio/nulavio"))
         self.assertEqual(check.status, "ok")
@@ -1497,7 +1517,8 @@ class OnePasswordDoctorTest(unittest.TestCase):
         self.allowed.parent.mkdir(parents=True)
         self.allowed.write_text("librewolf", encoding="utf-8")
         (check,) = doctor.check_1password(Path("/usr/lib64/nulavio/nulavio"))
-        self.assertIn(f"`printf '\\n%s\\n' nulavio | sudo tee -a {self.allowed}`", check.detail)
+        allowed = shlex.quote(str(self.allowed))
+        self.assertIn(as_reported(f"`printf '\\n%s\\n' nulavio | sudo tee -a {allowed}`"), check.detail)
         self.allowed.write_bytes(b"librewolf\n\xff\n")
         (check,) = doctor.check_1password(Path("/usr/lib64/nulavio/nulavio"))
         self.assertEqual(check.status, "warn")
