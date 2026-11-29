@@ -113,6 +113,25 @@ class Container:
     def mounted(self) -> bool:
         return str(self.mountpoint.resolve()) in mounted_paths()
 
+    def serves_own_volume(self) -> bool:
+        """Whether the profile's directory is mounted by gocryptfs from this profile's own P.vault/cipher, by the
+        mount table's fields alone: nothing in P.vault is read or resolved. mounted() says only that something is
+        mounted there (SSHFS, say); with P.vault refused, that is not enough to watch it and unmount it (#964 review,
+        round 2). gocryptfs keeps the encrypted directory's path as given, so the parent may be named resolved too.
+        Only the mount visible at P counts: one mounted over the volume there (SSHFS on top) has the volume's row as its
+        parent, and that hidden row is not enough (round 3)."""
+        target = str(self.mountpoint.resolve())
+        sources = {str(self.cipher), str(self.root.parent.resolve() / self.root.name / self.cipher.name)}
+        at_target = []  # (mount id, parent id, type, source), in the table's order
+        for line in mountinfo_lines():
+            before, _, after = line.partition(b" - ")
+            head, fields = before.split(b" "), after.split(b" ")
+            if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
+                at_target.append((head[0], head[1], fields[0], unescape_mount_field(fields[1])))
+        covered = {parent for _mount, parent, _type, _source in at_target}
+        visible = [row for row in at_target if row[0] not in covered]
+        return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and visible[-1][3] in sources
+
     def load_vault(self) -> Vault:
         self.check_root()
         return Vault.load(self.vault_path)

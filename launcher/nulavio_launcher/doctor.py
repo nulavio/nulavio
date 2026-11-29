@@ -448,7 +448,7 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
     try:
         states = profile.seed_states(prof, settings)
     except (paths.UnsafePathError, OSError, ValueError):
-        return []  # prefs.js or the baseline cannot be read: no default to compare, as before #947
+        return []  # prefs.js, the baseline or the seed history cannot be read: nothing to compare; check_guard says why
     checks = []
     for name, (state, want) in sorted(states.items()):
         if state == "follows":
@@ -460,6 +460,41 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
                 f" effect here. To use it, set this value in about:config: {prefs.format_value(want)}"
             )
             checks.append(Check("defaults", f"{prof.name}: {name}", "warn", detail))
+    return checks
+
+
+def check_guard(prof: profile.Profile) -> list[Check]:
+    """The Guard's findings on the prefs the engine loads. An open profile: its files as they are. A stopped one:
+    what its next launch loads, since that launch appends to prefs.js and replaces user.js (#782); a user.js line
+    there now, which that launch removes, does not count."""
+    rules = guard.load_rules()  # outside the try below: a Guard configuration error is not this profile's
+    try:
+        if prof.running_pid() is not None:
+            findings = guard.audit(prof.path, rules)
+        else:
+            # The next launch refuses a user.js that is not the person's own regular file before replacing it.
+            try:
+                paths.read_private_file(prof.path / "user.js")
+            except FileNotFoundError:
+                pass
+            try:
+                settings = prof.load_settings()
+            except profile.ProfileError:
+                # None (a locked protected profile, one not set up) or malformed, which check_seeds reports. The
+                # launch that gets past them still replaces user.js. Settings that are a link or that the launcher
+                # cannot open stop that launch: the handler below says so (review 2 of #962).
+                settings = None
+            findings = guard.audit(prof.path, rules, effective=profile.next_launch_prefs(prof, settings))
+    except (paths.UnsafePathError, profile.ProfileError, prefs.PrefFileError, OSError) as exc:
+        # Such as another user's file the launcher cannot open (PermissionError), or a pending pref whose name
+        # prefs.js cannot hold: `run` stops on the same error.
+        return [Check("guard", prof.name, "fail", _printable(f"{exc}; `nulavio run` refuses to start this profile"))]
+    checks = []
+    for finding in findings:
+        status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
+        # With repr, as the launch's audit prints it: a value that is not text, such as an escaped lone surrogate,
+        # cannot be printed as it is (review 2 of #962).
+        checks.append(Check("guard", f"{prof.name}: {finding.pref}", status, f"{finding.message} (value: {finding.actual!r})"))
     return checks
 
 
@@ -477,9 +512,7 @@ def check_profiles() -> list[Check]:
             )
         )
         checks += check_seeds(prof)
-        for finding in guard.audit(prof.path):
-            status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
-            checks.append(Check("guard", f"{prof.name}: {finding.pref}", status, f"{finding.message} (value: {finding.actual})"))
+        checks += check_guard(prof)
         locked = {e.id: e for e in extensions.load_lock().values()}
         for ext in extensions.installed_in_profile(prof.path):
             origin = "pinned in lock" if ext["id"] in locked else "installed by the user or another program"
