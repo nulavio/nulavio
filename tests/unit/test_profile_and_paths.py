@@ -28,6 +28,12 @@ def mode(path: Path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
 
+def as_reported(path: Path) -> str:
+    """A path as doctor reports it: each byte that came as a lone surrogate (PEP 383) is \\xNN on its own, so two
+    bytes that are UTF-8 together read the same under an ASCII file system encoding as the report shows them (#975)."""
+    return "".join(f"\\x{ord(c) - 0xDC00:02x}" if "\udc80" <= c <= "\udcff" else c for c in os.fspath(path))
+
+
 class TempHome(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1129,7 +1135,7 @@ class MalformedInputTest(TempHome):
             shutil.rmtree(prof.meta_dir)
             prof.meta_dir.symlink_to(self.home)
             linked = doctor.check_seeds(prof)
-        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        shown = as_reported(prof.path)
         self.assertEqual(
             [(c.name, c.status, c.detail) for c in denied + linked],
             [
@@ -1147,7 +1153,7 @@ class MalformedInputTest(TempHome):
             prof = profile.create("odd")
             prof.path.joinpath("user.js").symlink_to(self.home / "elsewhere.js")
             checks = [c for c in doctor.check_guard(prof) if c.status == "fail"]
-        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        shown = as_reported(prof.path)
         self.assertEqual(len(checks), 1, checks)
         self.assertIn(f"{shown}/user.js", checks[0].detail)
         self.assertIn("-\\xff/", checks[0].detail)
@@ -1190,7 +1196,7 @@ class MalformedInputTest(TempHome):
                     stub.return_value = []
                 code, as_json, said = self.cli("doctor", "--json")
                 text_code, as_text, text_said = self.cli("doctor")
-        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        shown = as_reported(prof.path)
         self.assertIn("-\\xff/", shown)
         self.assertEqual((code, text_code, said, text_said), (1, 1, "", ""))
         as_json.encode("utf-8")  # what a UTF-8 stdout takes
@@ -1198,7 +1204,7 @@ class MalformedInputTest(TempHome):
         details = {(c["area"], c["name"]): c["detail"] for c in json.loads(as_json)}
         self.assertEqual(details[("profile", "odd permissions")], f"{shown}: mode 0755 broader than 0700")
         self.assertEqual(details[("profile", "odd settings")], f"unreadable Nulavio settings in {shown}/nulavio/settings.json")
-        hosts_shown = os.fsencode(hosts).decode("utf-8", "backslashreplace")
+        hosts_shown = as_reported(hosts)
         self.assertEqual(details[("native-messaging", "odd.host")], f"{host} (allowed: none) [{hosts_shown}]")
         self.assertRegex(details[("native-messaging", "\\xff.json")], "^unreadable manifest: ")
         for (area, name), detail in details.items():
