@@ -1735,7 +1735,9 @@ class VaultFolderTest(StorageCase):
         # through profiles.container() (a lock request, the watcher, `nulavio run`, the chooser, an unlock) asked only
         # whether something was mounted at P: it unmounted that file system, deleted P and put the profile back there.
         # The undo now goes by the mount table's type: another file system at P, alone or over a gocryptfs volume, is
-        # refused and left mounted, and the staged files, P and P.vault stay as they are.
+        # refused and left mounted, and the staged files, P and P.vault stay as they are. So is a second gocryptfs
+        # volume over the first (round 2): only one of the two can be the protection's, and once the top one is
+        # unmounted P's clean-up would delete files through the one under it.
         calls = {
             "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
             "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
@@ -1745,11 +1747,14 @@ class VaultFolderTest(StorageCase):
         number = 0
         for key_file in (False, True):
             for call_name, call in calls.items():
-                for mounts in ("alone", "over the volume"):
+                for mounts in ("alone", "over the volume", "a second volume over the volume"):
                     number += 1
                     prof, staging = self._interrupted_protection(f"cut-{number}", key_file=key_file)
                     root = storage.Container(prof.path).root
-                    rows = self._other_mounts(prof)[mounts]
+                    second = self._gocryptfs_row(prof, mount_id=b"41", parent=b"40")
+                    rows = {**self._other_mounts(prof), "a second volume over the volume": [self._gocryptfs_row(prof), second]}[
+                        mounts
+                    ]
                     with (
                         self.subTest(call_name, mounts=mounts, key_file=key_file),
                         self._mount_table(*rows) as fusermount,
