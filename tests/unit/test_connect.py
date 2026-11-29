@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -18,7 +17,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "build"))
@@ -181,18 +179,21 @@ class DiscoveryTest(unittest.TestCase):
         services.mkdir()
         marker = self.tmp / "started"
         # Reading a property of an absent name would start it; discovery must ask first.
+        # No TMPDIR byte reaches the service file or the XML config (#956): the bus decodes Exec's escapes (a
+        # backslash, a space) and reads both files as UTF-8 (a Latin-1 locale writes another encoding). The service
+        # folder is named relative to the config file, and Exec names the marker relative to the bus's working
+        # folder, which the services it starts inherit; the positive control below fails if either stops holding.
         for name in ("org.freedesktop.secrets", "org.freedesktop.portal.Desktop"):
-            # Exec is split as a shell would (a TMPDIR with a space in it, #956): quote the marker.
-            exec_line = f"/usr/bin/touch {shlex.quote(str(marker))}"
-            (services / f"{name}.service").write_text(f"[D-BUS Service]\nName={name}\nExec={exec_line}\n")
+            (services / f"{name}.service").write_text(f"[D-BUS Service]\nName={name}\nExec=/usr/bin/touch {marker.name}\n")
         sock = self.tmp / "run" / "bus"
         sock.unlink(missing_ok=True)
-        servicedir = f"<servicedir>{escape(str(services))}</servicedir>"  # XML: a TMPDIR may hold & or <
+        servicedir = f"<servicedir>{services.name}</servicedir>"
         config = (self.tmp / "dbus.conf").read_text().replace("</busconfig>", f"{servicedir}</busconfig>")
         (self.tmp / "dbus.conf").write_text(config)
         self.processes = [
             subprocess.Popen(
                 ["dbus-daemon", f"--config-file={self.tmp / 'dbus.conf'}", "--nofork", "--nopidfile"],
+                cwd=self.tmp,
                 env=self.env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

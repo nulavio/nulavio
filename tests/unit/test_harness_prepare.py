@@ -11,9 +11,7 @@ is not allowed there, so `dbus-daemon` never listened and the `GeckoProfileSessi
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -36,7 +34,9 @@ class PrepareTest(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.session = object.__new__(harness.Session)  # no engine is started: nulavio() is replaced below
         self.session.home = self.tmp / "home"
-        self.session.downloads = self.tmp / "down loads"
+        # A fixed folder, not under TMPDIR: the overlay check reads one line, and a line feed in TMPDIR would split it.
+        # It holds what the JS string must escape (a quote, a backslash) and a space; prepare() never creates it.
+        self.session.downloads = Path('/nonexistent/down "loads"\\x')
         self.session.profile_name = "contrast"
         self.session.setup_args = ()
         self.session.run_args = ("--confined",)
@@ -59,12 +59,9 @@ class PrepareTest(unittest.TestCase):
         got, calls = self.prepare(command)
         self.assertEqual(got, command)
         self.assertEqual(calls[1], ("run", "--dry-run", "--profile", "contrast", "--confined"))
-        # The overlay still reaches the profile, with the download folder whole (read back from its JS string,
-        # which escapes a quote or a backslash that TMPDIR may hold, and keeps a tab as it is: strict=False).
+        # The overlay still reaches the profile, with the download folder whole and escaped for its JS string.
         overlay = (self.session.profile_dir / "user.js").read_text(encoding="utf-8")
-        written = re.search(r'^user_pref\("browser\.download\.dir", (".*")\);$', overlay, re.MULTILINE)
-        self.assertIsNotNone(written, overlay)
-        self.assertEqual(json.loads(written.group(1), strict=False), str(self.session.downloads))
+        self.assertIn('user_pref("browser.download.dir", "/nonexistent/down \\"loads\\"\\\\x");\n', overlay)
 
     def test_engine_command_reads_quotes_as_a_shell_would(self):
         self.assertEqual(harness.engine_command("/e --profile '/t/a b' 'it'\"'\"'s'\n"), ["/e", "--profile", "/t/a b", "it's"])
