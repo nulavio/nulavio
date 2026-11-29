@@ -39,7 +39,8 @@ def bwrap_runs() -> bool:
 
 class WrapTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="nv-confine-"))
+        # Resolved: a $TMPDIR through a link would add a hidden link of its own to every walk (#961 round 1).
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-confine-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.tmp / "home"
         self.profile = self.home / ".local/share/nulavio/data/profiles/p"
