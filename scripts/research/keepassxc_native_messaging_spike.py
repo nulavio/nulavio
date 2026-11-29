@@ -510,11 +510,15 @@ def saved_browser_keys(db: Path) -> list[str] | str:
     """KeePassXC's side of the association: the names of the browser keys in the database file it saved (#815).
 
     Read with keepassxc-cli from the file on disk, not from the running KeePassXC; only the names are returned,
-    never the keys. A string says why they could not be read.
+    never the keys. A string says why they could not be read. It is evidence only: an export that hangs or cannot
+    start is said, never raised, so it cannot fail a step that has proved what it proves (round 5 of #1012).
     """
     if not db.exists():
         return "no database file"
-    out = run(["keepassxc-cli", "export", "-q", "-f", "xml", str(db)], stdin=f"{DB_PASSWORD}\n")
+    try:
+        out = run(["keepassxc-cli", "export", "-q", "-f", "xml", str(db)], stdin=f"{DB_PASSWORD}\n")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"export failed: {exc!r}"[:200]
     if out.returncode != 0:
         return f"export failed with status {out.returncode}"
     return re.findall(rf"<Key>{BROWSER_KEY_PREFIX}([^<]*)</Key>", out.stdout)

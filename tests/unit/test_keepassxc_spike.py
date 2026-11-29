@@ -716,6 +716,19 @@ class RoundFourTest(unittest.TestCase):
             db.write_bytes(b"")
             self.assertEqual(spike.saved_browser_keys(db), "export failed with status 1")
 
+    def test_an_export_that_hangs_or_cannot_start_is_said_and_does_not_end_the_step(self):
+        # The export is evidence only, and `main` runs none: before the association (diagnostics) and after the
+        # autofill it must not fail a step `main` passes (round 5 of #1012).
+        for error in (subprocess.TimeoutExpired(["keepassxc-cli"], 60), FileNotFoundError("keepassxc-cli")):
+            hangs = mock.patch.object(spike, "run", mock.Mock(side_effect=error))
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as tmp, hangs:
+                work = Path(tmp)
+                (work / "spike.kdbx").write_bytes(b"")
+                said = spike.saved_browser_keys(work / "spike.kdbx")
+                self.assertIsInstance(said, str)
+                self.assertTrue(said.startswith("export failed: "), said)
+                self.assertEqual(spike.diagnostics(work, work)["saved_browser_keys"], said)
+
 
 class ReconnectLoopTest(unittest.TestCase):
     """main()'s loop after the association sends the Reload button's reconnect in the lost-port state only, at most 4
