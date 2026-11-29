@@ -885,9 +885,11 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
         # the volume failed, removed the folder that held the only copy of the profile's files.
         if staging.exists():
             raise StorageError("exists", str(staging))
+        # Before the key file is looked for or written there (#841): one put back 0644 is made 0700 first, or the
+        # look for the key file fails (#952 review, round 2).
+        Container(path).check_root()
         if Container(path).vault_path.exists():
             raise StorageError("exists", str(Container(path).vault_path))  # a key file here is not this vault's to replace
-        Container(path).check_root()  # before the key file is written there (#841)
         if not path.is_dir():
             raise StorageError("missing", str(path))  # the caller checks that no engine is using it
         with _signals_as_exceptions():
@@ -948,6 +950,7 @@ def _tree_size(root: Path) -> int:
 
 def rekey_space(box: Container) -> dict:
     """What a new key needs: the volume's size (a second copy exists while it runs) and the free space."""
+    box.check_root()  # never another profile's through a link (#952 review, round 2)
     size = _tree_size(box.cipher)
     free = shutil.disk_usage(box.root).free
     return {"size": size, "free": free, "enough": free >= size + REKEY_MARGIN}
@@ -1113,17 +1116,26 @@ def recover_rekey(path: Path) -> str | None:
     """Finish or undo a new key that was interrupted (a crash, SIGKILL, power loss). "finished": the copy
     was whole, and the new volume and key file are now in place. "undone": it was not, and the profile is as
     it was before, its unlock methods included. None: nothing to do, one is running now, the profile's volume
-    is still mounted, or what an undone one left could not be removed yet."""
+    is still mounted, what an undone one left could not be removed yet, or the state lock cannot be had (a lock
+    file or a P.vault refused, a file system that does not lock): left for the next time, since every call that
+    needs the volume and the key file to match (mount, a change to the unlock methods, a new key) settles it first
+    under that lock or fails. A lock or the watcher then still closes an open profile (#952 review, round 2)."""
     box = Container(Path(path))
     if not (box.root / REKEY).exists():
         return None
-    try:
-        with box._state_lock(wait=0):
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(box._state_lock(wait=0))
+        except StorageError as exc:
+            if exc.code != "busy":  # busy: a new key is being made now
+                log.event("vault.rekey-not-settled", code=exc.code)
+            return None
+        try:
             return box._settle_new_key()
-    except StorageError as exc:
-        if exc.code == "busy":
-            return None  # a new key is being made now, or a volume is still mounted: left for the next time
-        raise
+        except StorageError as exc:
+            if exc.code == "busy":
+                return None  # the profile's volume is still mounted: left for the next time
+            raise
 
 
 def rekey(box: Container, old: Vault, carry) -> Vault:

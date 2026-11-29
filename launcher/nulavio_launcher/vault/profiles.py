@@ -39,7 +39,11 @@ RECOVERED = {
 
 
 def container(prof: profile.Profile) -> Container:
-    # Every launcher path that touches a protected profile comes here first.
+    # Every launcher path that touches a protected profile comes here first. P.vault put back with a broader mode
+    # (0644: nothing in it can be looked up by name) is made 0700 before anything in it is looked for; a refusal
+    # (a link, not a folder, another user's) is left to the calls below that read or lock (#952 review, round 2).
+    with contextlib.suppress(storage.StorageError):
+        Container(prof.path).check_root()
     outcome = recover_interrupted(prof.path)
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)

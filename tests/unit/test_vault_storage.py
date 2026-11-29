@@ -594,6 +594,66 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
         self.assertEqual(sorted(os.listdir(aside)), before)  # nothing logged through the link
 
+    # -- the #952 review, round 2 --------------------------------------------------------------------------------
+
+    def test_a_refused_state_lock_still_lets_a_profile_with_new_key_leftovers_lock(self):
+        # What an undone new key could not remove yet sits in rekey/, and the state lock cannot be had (a hard link
+        # put back from a backup): the lock request and the watcher still close the open profile.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        left = box.root / storage.REKEY / "new"
+        left.mkdir(parents=True)
+        (left / "left-behind").write_text("x")
+        lock = box.root / "state.lock"
+        outside = self.tmp / "outside"
+        outside.write_text("someone else's file")
+        for after_exit in (False, True):
+            with self.subTest(after_exit=after_exit):
+                lock.unlink(missing_ok=True)
+                profiles.unlock(prof, password=PASSWORD).lock()
+                self.assertTrue(box.mounted())
+                lock.unlink()
+                os.link(outside, lock)
+                profiles.lock(prof, after_exit=after_exit)
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(prof.path), 0o500)
+                self.assertTrue((left / "left-behind").exists())  # left for a recovery under a lock that can be had
+        lock.unlink()
+        (left / "left-behind").unlink()
+        self.assertEqual(storage.recover_rekey(prof.path), "undone")
+
+    @unittest.skipIf(os.geteuid() == 0, "root looks into every folder")
+    def test_a_vault_folder_put_back_without_search_permission_is_repaired_before_its_files_are_looked_up(self):
+        # 0644 on a folder: nothing in it can be reached by name until it is made 0700. Python 3.14 reports such
+        # files as missing (the profile as not protected), earlier versions raise PermissionError.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.chmod(box.root, 0o644)
+        self.assertTrue(profiles.status(prof)["encrypted"])
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+        # Protecting an existing profile whose empty P.vault was put back so.
+        plain = self.tmp / "old"
+        plain.mkdir()
+        (plain / "prefs.js").write_text(MARKER)
+        fresh = storage.Container(plain)
+        fresh.root.mkdir()
+        os.chmod(fresh.root, 0o644)
+        vault = Vault.create(fresh.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        storage.encrypt_existing(plain, vault)
+        self.assertEqual(os.stat(fresh.root).st_mode & 0o7777, 0o700)
+        self.assertTrue(fresh.exists())
+
+    def test_the_new_key_check_is_refused_through_a_link(self):
+        # Through a link to another profile's folder, "what a new key needs" would be that profile's.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")
+        box_a = storage.Container(prof_a.path)
+        os.rename(box_a.root, self.tmp / "a.vault-aside")
+        os.symlink(storage.Container(prof_b.path).root, box_a.root)
+        self.assert_refused(lambda: vault_cli.api_request({"op": "rekey-check", "path": str(prof_a.path)}))
+        self.assert_refused(lambda: storage.rekey_space(box_a))
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
