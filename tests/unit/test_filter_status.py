@@ -460,12 +460,17 @@ const runToolbar = (global, states, step = 100) => {
   const win = { performance: { now: () => clock }, setInterval: f => ticks.push(f) };
   globalThis.Services = { wm: { getMostRecentWindow: () => win } };
   globalThis.ChromeUtils = { importESModule: () => ({ ExtensionParent: { apiManager: { global } } }) };
-  const policy = { active: true, extension: {} };
+  // A state {restart: data} is a new start of the add-on: a new extension object, whose button gives that data.
+  let n = 0, extension = {};
+  const policy = { active: true, get extension() { return extension; } };
   globalThis.WebExtensionPolicy = { getByID: () => policy };
-  let n = 0;
-  global.state = () => states[Math.min(n, states.length - 1)];
+  global.state = () => {
+    const s = states[Math.min(n, states.length - 1)];
+    return s?.restart ? s.restart : s;
+  };
+  const restarts = new Set(states.flatMap((s, i) => (s?.restart ? [i] : [])));
   new Function(toolbar)("uBlock0@raymondhill.net", 41.5);
-  for (n = 1; n < 4; n++) { clock += step; ticks[0](); }
+  for (n = 1; n < 4; n++) { clock += step; if (restarts.has(n)) extension = {}; ticks[0](); }
   return win.nulavioFilterTrace;
 };
 const button = data => ({ browserActionFor() { return { action: { getContextData: () => data() } }; } });
@@ -483,6 +488,7 @@ out.changes_fine = buttonOf([loading, loading, own], 100.4);
 out.unreadable_between = buttonOf([loading, "throw", own]);
 out.recovered = buttonOf([own, "throw", own]);
 out.opened_own = buttonOf([own]);
+out.restart_after_unreadable = buttonOf([own, "throw", { restart: loading }, own]);
 
 // The line: set up with what the page shows, then each step moves the clock and runs the page's timers, or changes the
 // line and calls the page's observer (which a page calls after the script that changed it).
@@ -562,6 +568,16 @@ class MeasurementTraceTest(unittest.TestCase):
         trace = self.out["recovered"]
         self.assertEqual([(e["icon"], e["after"]) for e in trace], [("own", None), ("unreadable", 0), ("own", None)])
         self.assertIsNone(trace_clock.placed(trace, [2.0, 2.1])[-1]["at"][0])
+
+    def test_a_new_start_comes_after_the_sample_before_even_one_that_could_not_read_the_button(self):
+        # OpenCodeReview round 1 on #1008: the sample at 0.1 could not read the button but still saw start 1, so
+        # start 2 began after it, not after the last readable sample (0). The line said "active" between the two.
+        trace = self.out["restart_after_unreadable"]
+        got = [(e["start"], e["icon"], e["after"]) for e in trace]
+        self.assertEqual(got, [(1, "own", None), (1, "unreadable", 0), (2, "loading", 0.1), (2, "own", 0.2)])
+        line = [{"level": "ok", "after": 1.0, "at": [2.03, 2.07]}]
+        c = trace_clock.line_vs_toolbar(line, trace_clock.placed(trace, [2.0, 2.0]))
+        self.assertEqual((c["start"], c["running"], c["same_start"], c["starts"]), (1, [1, 1], True, 2))
 
     def test_an_icon_already_shown_when_the_trace_began_has_no_sample_before(self):
         self.assertEqual([(e["icon"], e["after"]) for e in self.out["opened_own"]], [("own", None)])
