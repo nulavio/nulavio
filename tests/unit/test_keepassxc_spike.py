@@ -465,7 +465,8 @@ class RoundTwoReviewTest(unittest.TestCase):
         line = next(line.strip() for line in text.splitlines() if "mkdir" in line and "artifacts/keepassxc" in line)
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "runner-folder"
-            target.mkdir(mode=0o755)
+            target.mkdir()
+            target.chmod(0o755)  # whatever the umask the suite runs under
             (Path(tmp) / "artifacts").mkdir()
             (Path(tmp) / "artifacts" / "keepassxc").symlink_to(target)
             done = subprocess.run(["sh", "-c", line], cwd=tmp, capture_output=True, text=True, check=False)
