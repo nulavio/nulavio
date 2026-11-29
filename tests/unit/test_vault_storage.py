@@ -1775,6 +1775,77 @@ class VaultFolderTest(StorageCase):
         self.assertFalse(box.mounted())
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
+    # -- #1003: settling an interrupted protection with another file system at P -------------------------------------
+
+    def _interrupted_protection(self, name: str, *, key_file: bool) -> tuple[profile.Profile, Path]:
+        """A protection stopped after the profile's files moved to P.plaintext-migrating: with no P.vault yet, or
+        with its key file and no volume (a stop between the two, #411). P is there again, as the folder the user
+        mounts another file system on."""
+        prof = profile.create(name)
+        (prof.path / "bookmarks.txt").write_text(MARKER)
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        os.rename(prof.path, staging)
+        prof.path.mkdir(mode=0o700)
+        if key_file:
+            box = storage.Container(prof.path)
+            box.root.mkdir(mode=0o700)
+            vault = Vault.create(box.vault_path)
+            vault.add_password(PASSWORD, FAST)
+            vault.save()
+        return prof, staging
+
+    def test_settling_an_interrupted_protection_leaves_another_file_system_at_the_profiles_folder(self):
+        # The protection stopped with the files in staging, and the user mounted SSHFS at a new folder P. The next call
+        # through profiles.container() (a lock request, the watcher, `nulavio run`, the chooser, an unlock) asked only
+        # whether something was mounted at P: it unmounted that file system, deleted P and put the profile back there.
+        # The undo now goes by the mount table's type: another file system at P, alone or over a gocryptfs volume, is
+        # refused and left mounted, and the staged files, P and P.vault stay as they are. So is a second gocryptfs
+        # volume over the first (round 2): only one of the two can be the protection's, and once the top one is
+        # unmounted P's clean-up would delete files through the one under it.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        number = 0
+        for key_file in (False, True):
+            for call_name, call in calls.items():
+                for mounts in ("alone", "over the volume", "a second volume over the volume"):
+                    number += 1
+                    prof, staging = self._interrupted_protection(f"cut-{number}", key_file=key_file)
+                    root = storage.Container(prof.path).root
+                    second = self._gocryptfs_row(prof, mount_id=b"41", parent=b"40")
+                    rows = {**self._other_mounts(prof), "a second volume over the volume": [self._gocryptfs_row(prof), second]}[
+                        mounts
+                    ]
+                    with (
+                        self.subTest(call_name, mounts=mounts, key_file=key_file),
+                        self._mount_table(*rows) as fusermount,
+                    ):
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            call(prof)
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertIn("another file system", str(ctx.exception))
+                        self.assertEqual(fusermount, [])
+                        self.assertEqual(storage.mountinfo_lines(), rows)
+                        self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                        self.assertTrue(prof.path.is_dir())
+                        self.assertEqual(root.is_dir(), key_file)
+                        self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
+
+    def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
+        # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
+        # profile put back, as before (with a real volume: InterruptedMigrationTest.test_a_killed_copy_is_undone_...).
+        prof, staging = self._interrupted_protection("killed-copy", key_file=True)
+        with self._mount_table(self._gocryptfs_row(prof)) as fusermount:
+            self.assertEqual(storage.recover_interrupted(prof.path), "undone")
+            self.assertEqual(fusermount, [["-u", str(prof.path)]])
+            self.assertEqual(storage.mountinfo_lines(), [])
+        self.assertFalse(staging.exists())
+        self.assertFalse(storage.Container(prof.path).root.exists())
+        self.assertEqual((prof.path / "bookmarks.txt").read_text(), MARKER)
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a

@@ -920,8 +920,23 @@ def _mark_complete(root: Path) -> None:
 
 
 def _undo(path: Path, staging: Path) -> None:
+    """Put the profile back from staging: the new volume unmounted, P.vault and P removed, staging renamed to P.
+
+    Only a gocryptfs volume alone at P is unmounted, by the mount table's type field alone (#1003): it is taken for
+    the one the protection mounted there, and its source is not read, so a lone gocryptfs volume of another
+    encrypted folder mounted at P after the stop is unmounted too, as on main (telling them apart by source: #801).
+    Another file system at P (the user's SSHFS mounted at a new folder P after the stop,
+    alone or over a volume), or a second gocryptfs volume over the first (round 2), is not the protection's to
+    unmount: the profile cannot be put back while P is taken, so this refuses ("storage-failed") and leaves those
+    mounts, P, P.vault and the staged files as they are. Unmounting the top one of two would leave P's clean-up
+    deleting files through the one under it."""
     container = Container(path)
-    if container.mounted():
+    kinds = [kind for _mount, _parent, kind, _source in container._mounts_at_mountpoint()]  # one read (#1011 review)
+    if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
+        raise StorageError(
+            "storage-failed", "another file system is mounted at the profile's folder: the interrupted protection is not undone"
+        )
+    if kinds:
         container.unmount(lazy_after=True)
     shutil.rmtree(container.root, ignore_errors=True)
     if path.exists():
