@@ -6049,11 +6049,13 @@ class DisconnectTest(Home):
         process.stdin.write(json.dumps(req(2, "ping")).encode() + b"\n")
         process.stdin.close()
         try:
-            _, err = process.communicate(timeout=5)
+            process.wait(timeout=5)  # not communicate(): Python 3.12's flushes the stdin closed above
         except subprocess.TimeoutExpired:
             process.kill()
-            process.communicate()
+            process.wait()
             self.fail("the process still runs with its stdout not read")
+        with process.stderr:
+            err = process.stderr.read()
         self.assertEqual(process.returncode, 0, err)
         self.assertIn(b"ended", err)
 
