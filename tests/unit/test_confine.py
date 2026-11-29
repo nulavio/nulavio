@@ -265,6 +265,62 @@ class WrapTest(unittest.TestCase):
         self.assertEqual(self.binds(args)[1:], [(profile, profile), (real, real)])
         self.assertFalse([d for d in self.destinations(args) if d.startswith(str(srv))], "the link is there inside")
 
+    def test_a_home_link_inside_the_resolved_home_gets_downloads_and_settings_where_the_browser_looks(self):
+        # OpenCodeReview round 2 on #950: HOME=/data/u/alias with alias -> /data/u. The resolved home is hidden, so
+        # that link is not there inside either: Downloads and the settings are put back at $HOME too.
+        linked = self.home / "alias"
+        linked.symlink_to(self.home)
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        home = self.home.resolve()
+        real = str(home / "Transfers")
+        self.assertIn((real, str(linked / "Transfers")), self.binds(args))
+        self.assertIn(("--ro-bind", str(home / ".config/user-dirs.dirs"), str(linked / ".config/user-dirs.dirs")),
+                      self.triples(args))  # fmt: skip
+
+    def test_a_home_link_in_a_runtime_folder_put_back_whole_starts_as_before(self):
+        # OpenCodeReview round 2 on #950: a link in KeePassXC's runtime folder, which is put back read-only whole, is
+        # there inside, so the resolved home is enough (as on main), and Downloads is not refused as a path into it.
+        keepassxc = self.runtime / "app/org.keepassxc.KeePassXC"
+        keepassxc.mkdir(parents=True)
+        linked = keepassxc / "home"
+        linked.symlink_to(self.home)
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        downloads, profile = str(self.home.resolve() / "Downloads"), str(self.profile.resolve())
+        self.assertEqual(self.binds(args)[1:], [(profile, profile), (downloads, downloads)])
+        self.assertFalse([d for d in self.destinations(args) if d.startswith(str(linked) + "/")])
+
+    def test_the_desktops_downloads_setting_is_read_once(self):
+        # OpenCodeReview round 2 on #950: with a visible home link, a second read of user-dirs.dirs could pick a
+        # folder changed in between, never made, and bubblewrap would refuse its bind. One read for both.
+        if self.tmp.resolve().is_relative_to("/home"):
+            self.skipTest("the temporary folder is in /home, which confined mode always hides")
+        srv = self.tmp / "srv"
+        srv.mkdir()
+        linked = srv / "u"
+        linked.symlink_to(self.home)
+        settings = self.home / ".config/user-dirs.dirs"
+        settings.write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        read = confine.download_dir
+
+        def changed_after_reading(home):
+            folder = read(home)
+            settings.write_text('XDG_DOWNLOAD_DIR="$HOME/Later"\n')  # the desktop changes it meanwhile
+            return folder
+
+        shown = tuple(f for f in confine.EMPTY_DIRS if not self.tmp.resolve().is_relative_to(Path(f).resolve()))
+        with (
+            mock.patch.object(confine, "EMPTY_DIRS", shown),
+            mock.patch.object(confine, "download_dir", side_effect=changed_after_reading),
+        ):
+            args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                                binary="/usr/bin/bwrap")  # fmt: skip
+        real = str(self.home.resolve() / "Transfers")
+        self.assertEqual(self.binds(args)[-1], (real, real))
+        self.assertTrue(all(Path(source).exists() for source, _ in self.binds(args)))
+
     def test_a_data_folder_through_a_link_is_put_back_at_the_profile_path_the_engine_is_given(self):
         disk = self.tmp / "disk/nulavio"
         (disk / "data/profiles/p").mkdir(parents=True)

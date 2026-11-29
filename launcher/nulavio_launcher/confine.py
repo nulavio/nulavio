@@ -192,7 +192,7 @@ def _inside_hidden(path: Path, hidden: list[Path]) -> bool:
 
 
 def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writable: list[Path] = (),
-                name: str = "") -> Path | None:  # fmt: skip
+                name: str = "", ends_in: list[Path] | None = None) -> Path | None:  # fmt: skip
     """Where a folder must also be bound so that `path` reaches it inside, or None when its resolved path does.
 
     A path with no link in it is the same inside, so its resolved path, bound at itself, is enough (even inside a
@@ -204,8 +204,9 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
     - the first other link met in a hidden folder ends the walk, and the path from there on is returned (bubblewrap
       makes plain folders for it in the empty one).
     Refused: a path with a link that goes into a folder put back read-only (`read_only`, such as ~/.fonts), a link and
-    then '..', and a walk that does not end in a folder bound writable. What the browser finds there inside is not
-    the folder, and putting it back would mean emulating more of bubblewrap's mounts than this checks.
+    then '..', and a walk that does not end in a folder bound writable (or in one of `ends_in`, when given: the
+    resolved home for $HOME, which is hidden, so a link inside it is not followed). What the browser finds there
+    inside is not the folder, and putting it back would mean emulating more of bubblewrap's mounts than this checks.
     """
     folder = f"the {name} folder {path}" if name else str(path)
     if not path.is_absolute():
@@ -261,7 +262,7 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
         if target.is_absolute():
             current = Path("/")
         pending.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
-    if not any(current.is_relative_to(f) for f in writable):
+    if not any(current.is_relative_to(f) for f in (writable if ends_in is None else ends_in)):
         raise ConfineError(
             f"not starting: inside confinement {folder} would lead to {current}, not to the folder put back writable, "
             "so the browser could not keep files there. Give the folder's own path (no link), or run without "
@@ -327,12 +328,15 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
         args += ["--ro-bind", str(path.resolve()), str(path)]
         read_only.append(path)
     # Also at $HOME as given, when it goes through a link in a hidden folder (#722): that link is not there inside,
-    # so the settings are put back in the plain folder bubblewrap makes at its place.
-    home_seen = seen_inside(given_home, emptied, (), [home], "home") if given_home != home else None
-    if home_seen is None and given_home != home:
+    # so the settings are put back in the plain folder bubblewrap makes at its place. The runtime folders put back so
+    # far are there inside as on the host; the resolved home is where the walk must end, but it is hidden, so a link
+    # inside it (HOME=/data/u/alias, alias -> /data/u) is not there either.
+    home_seen = seen_inside(given_home, emptied, (), list(read_only), "home", [home]) if given_home != home else None
+    if home_seen is None and given_home != home and downloads.is_relative_to(given_home):
         # That link is still there inside, so the resolved path is enough, as before #722 (and a plain Downloads in a
-        # read-only put-back is bound at itself, not refused as a path through a link into it). Same folder, made above.
-        downloads = download_dir(home)
+        # read-only put-back is bound at itself, not refused as a path through a link into it). The same folder as the
+        # one made above: the desktop's setting is read once.
+        downloads = home / downloads.relative_to(given_home)
     for relative in READ_ONLY_HOME:
         path = home / relative
         if path.exists():
