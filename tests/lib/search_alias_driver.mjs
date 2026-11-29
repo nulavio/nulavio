@@ -209,6 +209,11 @@ out.replacedThenCleared = { fresh: fresh.alias, released: (await released()).sor
 // An engine as Settings names it after a choice (review of #927): as the list has it now, not as a row read before.
 const was = NulavioSearch.namedOf(ddg.id);
 ddg.url = "https://moved.example/?q={searchTerms}";
-out.namedOf = { was, now: NulavioSearch.namedOf(ddg.id), gone: NulavioSearch.namedOf("user-none") };
+const now = NulavioSearch.namedOf(ddg.id);
+// Removed from the engine's own configuration, an engine is only hidden: it is not named, as `list()` leaves it out (#944).
+ddg.hidden = true;
+const hiddenNamed = NulavioSearch.namedOf(ddg.id);
+ddg.hidden = false;
+out.namedOf = { was, now, gone: NulavioSearch.namedOf("user-none"), hidden: hiddenNamed, back: NulavioSearch.namedOf(ddg.id) };
 
 process.stdout.write(JSON.stringify(out));
