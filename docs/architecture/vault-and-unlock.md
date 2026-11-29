@@ -120,6 +120,8 @@ stateDiagram-v2
 
 A required method is never replaced by a weaker one silently: when the phone is unavailable, the user chooses another configured method; a policy "password + phone" has no single-method fallback except the recovery code.
 
+A lock (`nulavio vault lock`, the helper's `lock`, the end of a supervised run, the watcher) fails closed for a protected profile: whatever is mounted at its folder `P` is unmounted and the folder left read-only (0500), so an open profile is never left decrypted. A plain profile, one with no `P.vault`, has nothing to lock: the request answers `not-encrypted` and the watcher stops, unmounting nothing and changing no mode, so a file system of the user's mounted at `P` (SSHFS, say) stays mounted (#970).
+
 ## Defaults
 
 | Default | Recommended | Optional |

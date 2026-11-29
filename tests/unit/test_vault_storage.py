@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1158,6 +1159,79 @@ class VaultFolderTest(StorageCase):
         ):
             self.assertEqual(vault_cli.api_request(request), {"watching": True})
             spawn.assert_called_once()
+
+    # -- #970: a lock request on a plain profile --------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _mount_table(self, *rows: bytes):
+        """A faked mount table holding `rows`, and a fusermount that unmounts by taking every row away. Yields the
+        list of fusermount command lines run; any other command runs as it is."""
+        table, calls, real = list(rows), [], subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name.startswith("fusermount"):
+                calls.append([str(a) for a in argv[1:]])
+                table.clear()
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            return real(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+        ):
+            yield calls
+
+    def _sshfs_row(self, prof: profile.Profile) -> bytes:
+        return b"36 35 0:99 / " + os.fsencode(str(prof.path.resolve())) + b" rw,nosuid - fuse.sshfs host:/home rw"
+
+    def test_a_lock_request_on_a_plain_profile_leaves_another_file_system_mounted_at_its_folder(self):
+        # A plain profile (no P.vault) whose folder is the root of the user's SSHFS mount: a lock request ran
+        # `fusermount3 -u P`, unmounting that file system, and then made the folder under it 0500.
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+        for number, (name, request) in enumerate(requests.items()):
+            prof = profile.create(f"plain-{number}")
+            mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+            with self.subTest(name), self._mount_table(self._sshfs_row(prof)) as fusermount:
+                try:
+                    request(prof)
+                    code = None
+                except VaultError as exc:
+                    code = exc.code
+                self.assertEqual(fusermount, [])
+                self.assertTrue(storage.Container(prof.path).mounted())
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+                self.assertEqual(code, "not-encrypted")  # said, not taken for a lock
+
+    def test_the_watcher_on_a_plain_profile_leaves_another_file_system_mounted_at_its_folder(self):
+        # `nulavio vault autolock` on a plain profile with the user's SSHFS mounted at P: nobody opens it within the
+        # grace, and the watcher unmounted that file system as an unused volume.
+        prof = profile.create("plain")
+        mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+        with self._mount_table(self._sshfs_row(prof)) as fusermount:
+            outcome = profiles.autolock(prof, grace=0, poll=0.01)
+            self.assertEqual(fusermount, [])
+            self.assertTrue(storage.Container(prof.path).mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+        self.assertEqual(outcome, "not-encrypted")
+
+    def test_a_lock_request_on_a_protected_profile_still_unmounts_what_is_mounted_at_its_folder(self):
+        # Protected profiles stay fail-closed (#970): whatever is mounted at P is unmounted, with P.vault in order
+        # or refused (a link that leads nowhere), so that an open profile is never left decrypted.
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                prof, _ = self.encrypted_profile(f"work-{int(refused)}")
+                if refused:
+                    root = storage.Container(prof.path).root
+                    os.rename(root, root.with_name(root.name + ".aside"))
+                    os.symlink(self.tmp / "nowhere", root)
+                with self._mount_table(self._sshfs_row(prof)) as fusermount:
+                    profiles.lock(prof)
+                    self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                    self.assertFalse(storage.Container(prof.path).mounted())
 
 
 class OverlappingUnlockTest(StorageCase):
