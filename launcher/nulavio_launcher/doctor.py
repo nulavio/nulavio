@@ -437,6 +437,35 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
     return checks
 
 
+def check_guard(prof: profile.Profile) -> list[Check]:
+    """The Guard's findings on the prefs the engine loads. An open profile: its files as they are. A stopped one:
+    what its next launch loads, since that launch appends to prefs.js and replaces user.js (#782); a user.js line
+    there now, which that launch removes, does not count."""
+    try:
+        if prof.running_pid() is not None:
+            findings = guard.audit(prof.path)
+        else:
+            # The next launch refuses a user.js that is not the person's own regular file before replacing it.
+            try:
+                paths.read_private_file(prof.path / "user.js")
+            except FileNotFoundError:
+                pass
+            try:
+                settings = prof.load_settings()
+            except (profile.ProfileError, paths.UnsafePathError, OSError, ValueError):
+                # None (a locked protected profile, one not set up) or malformed, which check_seeds reports. The
+                # launch that gets past them still replaces user.js.
+                settings = None
+            findings = guard.audit(prof.path, effective=profile.next_launch_prefs(prof, settings))
+    except paths.UnsafePathError as exc:
+        return [Check("guard", prof.name, "fail", f"{exc}; `nulavio run` refuses to start this profile")]
+    checks = []
+    for finding in findings:
+        status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
+        checks.append(Check("guard", f"{prof.name}: {finding.pref}", status, f"{finding.message} (value: {finding.actual})"))
+    return checks
+
+
 def check_profiles() -> list[Check]:
     checks = []
     for prof in profile.list_profiles():
@@ -451,9 +480,7 @@ def check_profiles() -> list[Check]:
             )
         )
         checks += check_seeds(prof)
-        for finding in guard.audit(prof.path):
-            status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
-            checks.append(Check("guard", f"{prof.name}: {finding.pref}", status, f"{finding.message} (value: {finding.actual})"))
+        checks += check_guard(prof)
         locked = {e.id: e for e in extensions.load_lock().values()}
         for ext in extensions.installed_in_profile(prof.path):
             origin = "pinned in lock" if ext["id"] in locked else "installed by the user or another program"

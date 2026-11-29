@@ -391,6 +391,34 @@ def default_moved(settings: dict[str, Any], name: str, want: prefs.PrefValue) ->
     return recorded.removeprefix(KEPT) != _digest(want)
 
 
+def _appended_prefs(
+    settings: dict[str, Any], states: dict[str, tuple[str, prefs.PrefValue]]
+) -> list[tuple[str, prefs.PrefValue]]:
+    """What prepare_for_launch() appends to prefs.js, in order: the seed prefs that are new or follow the baseline,
+    then the pending prefs."""
+    seeds = [(name, want) for name, (state, want) in states.items() if state in ("new", "follows")]
+    return seeds + list(settings.get("pending_prefs", {}).items())
+
+
+def _enforced_prefs(profile: Profile) -> list[tuple[str, prefs.PrefValue]]:
+    """The prefs prepare_for_launch() writes to user.js, which it replaces whole: the baseline's enforced ones."""
+    variables = _variables(profile)
+    return [(p.name, prefs.substitute(p.value, variables)) for p in baseline_prefs() if p.mode == "enforce"]
+
+
+def next_launch_prefs(profile: Profile, settings: dict[str, Any] | None) -> dict[str, Any]:
+    """The prefs the engine loads at the profile's next launch, without writing anything (#782): prefs.js with
+    what prepare_for_launch() appends to it, and the user.js it writes over that, not the user.js there now.
+
+    `settings`: the profile's, or None when they cannot be read; then only user.js is the one of the next launch.
+    """
+    values = prefs.read_user_prefs(profile.path / "prefs.js")
+    if settings is not None:
+        values.update(_appended_prefs(settings, seed_states(profile, settings)))
+    values.update(_enforced_prefs(profile))
+    return values
+
+
 def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     """Apply pending seed prefs, render user.js and the start page.
 
@@ -402,22 +430,19 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     """
     profile.require_not_running()
     settings = profile.load_settings()
-    variables = _variables(profile)
     seeded: dict[str, str] = settings.setdefault("seeded", {})
     states = seed_states(profile, settings)
     # For each seed pref: the digest of what the launcher last wrote or found, or KEPT for the person's value.
     first_look = "seeded_values" not in settings
     changed_before = seed_history()
     written: dict[str, str] = settings.setdefault("seeded_values", {})
-    to_write: list[tuple[str, prefs.PrefValue]] = []
+    to_write = _appended_prefs(settings, states)
     followed = []
     for name, (state, want) in states.items():
-        if state in ("new", "follows"):
-            to_write.append((name, want))
-            if state == "new":
-                seeded[name] = settings.get("baseline_version", BASELINE_VERSION)
-            else:
-                followed.append(name)
+        if state == "new":
+            seeded[name] = settings.get("baseline_version", BASELINE_VERSION)
+        elif state == "follows":
+            followed.append(name)
         if state != "kept":
             # Also for a missing value: it is looked at again when the baseline changes.
             written[name] = _digest(want)
@@ -429,15 +454,12 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
             written[name] = KEPT + ("" if unknown else written.get(name, _digest(want)))
     if followed:
         log.event("prefs.followed_baseline", profile=profile.name, prefs=sorted(followed))
-    for name, value in settings.get("pending_prefs", {}).items():
-        to_write.append((name, value))
     if to_write:
         _append_prefs_js(profile, to_write)
     settings["pending_prefs"] = {}
 
-    enforced = [(p.name, prefs.substitute(p.value, variables)) for p in baseline_prefs() if p.mode == "enforce"]
     _remove_preview_theme(profile)
-    paths.write_private_file(profile.path / "user.js", prefs.render(enforced, USER_JS_HEADER))
+    paths.write_private_file(profile.path / "user.js", prefs.render(_enforced_prefs(profile), USER_JS_HEADER))
     render_startpage(profile, settings, context)
     profile.save_settings(settings)
     return [name for name, _ in to_write]

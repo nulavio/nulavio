@@ -699,6 +699,77 @@ class GuardAtLaunchTest(TempHome):
         self.assertIn("marionette.port", said)
 
 
+class DoctorGuardTest(TempHome):
+    """#782: `nulavio doctor` rates a stopped profile's prefs as its next launch loads them, not a user.js line that
+    launch removes; it writes nothing."""
+
+    WEAK = GuardAtLaunchTest.WEAK
+    PROTECTIVE = GuardAtLaunchTest.PROTECTIVE
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.prof.path.joinpath("prefs.js").write_text(self.WEAK)
+        self.prof.path.joinpath("user.js").write_text(self.PROTECTIVE)
+
+    def guard_checks(self) -> list[tuple[str, str]]:
+        return [(c.name, c.status) for c in doctor.check_profiles() if c.area == "guard"]
+
+    def files(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(self.prof.path.iterdir()) if p.is_file()}
+
+    def test_a_protective_user_js_line_the_next_launch_removes_does_not_hide_a_weakened_value(self):
+        before = self.files()
+        self.assertIn(("work: security.sandbox.content.level", "fail"), self.guard_checks())
+        self.assertEqual(self.files(), before, "doctor wrote to the profile")
+
+    def test_a_pref_the_next_launch_appends_to_prefs_js_is_rated(self):
+        self.prof.path.joinpath("prefs.js").write_text("")
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"xpinstall.signatures.required": False}
+        self.prof.save_settings(settings)
+        self.assertIn(("work: xpinstall.signatures.required", "fail"), self.guard_checks())
+        self.assertEqual(self.prof.load_settings()["pending_prefs"], {"xpinstall.signatures.required": False})
+
+    def test_doctor_rates_what_the_launch_audit_rates(self):
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"xpinstall.signatures.required": False, "browser.startup.page": 1}
+        self.prof.save_settings(settings)
+        said = {name.removeprefix("work: "): status for name, status in self.guard_checks()}
+        profile.prepare_for_launch(self.prof, {"engine": "test"})
+        status = {"critical": "fail", "warning": "warn", "info": "info"}
+        self.assertEqual(said, {f.pref: status[f.severity] for f in guard.audit(self.prof.path)})
+        self.assertIn("security.sandbox.content.level", said)
+
+    def test_an_open_profile_is_rated_as_it_is(self):
+        # Its engine loaded user.js when it started; the protective line is in effect until it closes.
+        os.symlink(f"127.0.0.1:+{os.getpid()}", self.prof.path / "lock")
+        self.assertNotIn(("work: security.sandbox.content.level", "fail"), self.guard_checks())
+        self.prof.path.joinpath("user.js").write_text(self.WEAK)
+        self.assertIn(("work: security.sandbox.content.level", "fail"), self.guard_checks())
+
+    def test_settings_that_cannot_be_read_still_leave_user_js_out(self):
+        paths.write_private_file(self.prof.settings_path, "null")
+        self.assertIn(("work: security.sandbox.content.level", "fail"), self.guard_checks())
+
+    def test_a_file_the_next_launch_refuses_is_reported_not_a_traceback(self):
+        elsewhere = self.home / "elsewhere.js"
+        elsewhere.write_text(self.PROTECTIVE)
+        for name in ("user.js", "prefs.js"):
+            with self.subTest(name):
+                target = self.prof.path / name
+                saved = target.read_bytes()
+                target.unlink()
+                os.symlink(elsewhere, target)
+                try:
+                    checks = [c for c in doctor.check_profiles() if c.area == "guard"]
+                finally:
+                    target.unlink()
+                    target.write_bytes(saved)
+                self.assertEqual([(c.name, c.status) for c in checks], [("work", "fail")])
+                self.assertIn("symlink", checks[0].detail)
+
+
 class MalformedInputTest(TempHome):
     """#675: a malformed URL, settings.json, extensions.json or native-messaging manifest gives a message, not a
     traceback."""
