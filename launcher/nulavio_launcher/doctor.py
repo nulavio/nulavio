@@ -26,13 +26,19 @@ NATIVE_MANIFEST_DIRS = [
 ]
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _escape_surrogate(match: re.Match[str]) -> str:
+    point = ord(match.group())
+    return f"\\x{point - 0xDC00:02x}" if 0xDC80 <= point <= 0xDCFF else f"\\u{point:04x}"
+
+
 def _printable(text: str) -> str:
     """Text a UTF-8 report can carry. A byte of a path that is not UTF-8 comes from the system as a lone surrogate
-    (PEP 383), which UTF-8 output refuses: it is shown as \\xNN, any other lone surrogate as \\uNNNN (#963)."""
-    try:
-        return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
-    except UnicodeEncodeError:
-        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    (PEP 383), which UTF-8 output refuses: it is shown as \\xNN, any other lone surrogate as \\uNNNN (#963). Each
+    one on its own, so two never join into a character and one reads the same whatever else the text holds (#975)."""
+    return _SURROGATE.sub(_escape_surrogate, text)
 
 
 @dataclass

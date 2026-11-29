@@ -1165,8 +1165,9 @@ class MalformedInputTest(TempHome):
             paths.write_private_file(prof.settings_path, b"{not json")
             hosts = home / "hosts"
             hosts.mkdir()
-            host = self.home / "host"  # a manifest is JSON, so the host it names is text
-            host.write_text("")
+            # A manifest is JSON, so the host it names is text: the root folder is a path that is UTF-8 whatever the
+            # temporary folder is called, and that is not group/world-writable (review 1 of #975).
+            host = Path("/")
             hosts.joinpath("odd.host.json").write_text(json.dumps({"name": "odd.host", "path": str(host)}))
             hosts.joinpath(os.fsdecode(b"\xff.json")).write_text("{not json")  # named by its file name
             system = ("check_engine", "check_platform", "check_media", "check_secrets", "check_1password")
@@ -1192,6 +1193,14 @@ class MalformedInputTest(TempHome):
         for (area, name), detail in details.items():
             self.assertNotRegex(detail, "[\ud800-\udfff]", (area, name))
             self.assertIn(f"{name}: {detail}", as_text)
+
+    def test_doctor_escapes_each_lone_surrogate_on_its_own(self):
+        # Review 1 of #975: two escaped bytes that are UTF-8 together (as a rule's text in guard-rules.json may hold)
+        # stay two bytes, and one reads the same whatever else the text holds.
+        check = doctor.Check("guard", "\udcc3\udca9", "info", "\udcff \ud800 é")
+        self.assertEqual((check.name, check.detail), ("\\xc3\\xa9", "\\xff \\ud800 é"))
+        self.assertEqual(doctor.Check("guard", "x", "info", "\udcff").detail, "\\xff")
+        self.assertEqual(doctor.Check("guard", "x", "info", check.detail).detail, check.detail)  # idempotent
 
     def test_an_explicit_null_extension_name_or_version_is_reported(self):
         # #947: a key that is there with null is damaged, like a number; a key that is not there is not.
