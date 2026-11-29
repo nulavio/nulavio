@@ -64,8 +64,9 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 
 
 def one_line(rev: str) -> str:
-    """`rev` for a message, on one line: `HEAD^{/<regex>}` may hold a line break and still name a commit (#948)."""
-    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in rev)
+    """`rev` for a message, on one line: `HEAD^{/<regex>}` may hold a line break and still name a commit (#948).
+    A backslash is doubled too, so a line break and a backslash before an `n` never look the same."""
+    return "".join(c if c.isprintable() and c != "\\" else repr(c)[1:-1] for c in rev)
 
 
 def version(text: str, where: str) -> tuple[int, str]:

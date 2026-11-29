@@ -51,7 +51,8 @@ class CompanionVersionTest(unittest.TestCase):
 
     def commit(self, message: str) -> None:
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", message)
+        # Stored as given, whatever the user's commit.cleanup: the regex refs below match these messages (#948).
+        self.git("commit", "-q", "--cleanup=verbatim", "-m", message)
 
     def check(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-I", str(SCRIPT), "--repo", str(self.repo), *args],
@@ -219,14 +220,22 @@ class CompanionVersionTest(unittest.TestCase):
         self.write("android/app/build.gradle.kts", "android {}\n")
         self.commit("no version\n\nat all")
         unversioned = "HEAD^{/no version\n\nat all}"
-        for ref, error in ((moved, "cannot read android/app/build.gradle.kts at "), (unversioned, "no versionCode")):
+        # OpenCodeReview round 2: a backslash and an `n` (git's regex reads `\n` as `n`) also names a commit, and must
+        # not be shown as the line break above: the backslash is doubled.
+        backslash = "HEAD^{/no versio\\n}"
+        cases = (
+            (moved, "cannot read android/app/build.gradle.kts at ", "HEAD^{/Gradle file\\n\\nwhy}"),
+            (unversioned, "no versionCode", "HEAD^{/no version\\n\\nat all}"),
+            (backslash, "no versionCode", "HEAD^{/no versio\\\\n}"),
+        )
+        for ref, error, shown in cases:
             with self.subTest(ref=ref):
                 run = self.check(f"--ref={ref}")
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertNotIn("Traceback", run.stderr)
                 self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
                 self.assertIn(error, run.stderr)
-                self.assertIn(ref.replace("\n", "\\n"), run.stderr)
+                self.assertIn(f" at {shown}", run.stderr)
 
     def test_a_gradle_file_missing_at_the_release_tag_is_refused_in_one_line_not_a_traceback(self):
         # #932: the tag compared with has no Gradle file at that path (moved, then moved back).
