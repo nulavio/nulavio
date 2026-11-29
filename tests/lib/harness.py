@@ -775,14 +775,7 @@ class Session:
                 shutil.copy2(xpi, target / xpi.name)
 
     def nulavio(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        done = subprocess.run(
-            [str(ROOT / "bin" / "nulavio"), *args],
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
+        done = run_captured([str(ROOT / "bin" / "nulavio"), *args], env=self.env, timeout=300)
         if check and done.returncode != 0:
             raise NulavioCallFailed(args, done)
         return done
@@ -804,11 +797,17 @@ class Session:
 
     @staticmethod
     def _js(value) -> str:
+        """A value for a `user_pref` line. A string goes in double quotes with a backslash, a quote and every control
+        character escaped (the prefs parser reads `\\n`, `\\r` and `\\uNNNN`), so a path under a TMPDIR that holds
+        a line feed or a carriage return stays on its line and comes back whole (#1006). NUL has no escape there."""
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, int):
             return str(value)
-        return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+        text = str(value)
+        if "\0" in text:
+            raise ValueError("a pref string cannot hold NUL")
+        return '"' + text.translate(_JS_ESCAPES) + '"'
 
     def start(self) -> Marionette:
         command = self.prepare()
@@ -861,6 +860,38 @@ class Session:
 
     def engine_pid(self) -> int:
         return int(self.client.chrome("return Services.appinfo.processID;"))
+
+
+# The escapes `Session._js` writes: a backslash and a double quote, and each control character, of which the prefs
+# parser reads `\n` and `\r` by name and the rest as `\uNNNN`. U+2028 and U+2029 too, so no line reader breaks the line.
+_JS_ESCAPES = {
+    **{c: f"\\u{c:04x}" for c in (*range(1, 0x20), 0x7F, 0x2028, 0x2029)},
+    ord("\\"): "\\\\",
+    ord('"'): '\\"',
+    ord("\n"): "\\n",
+    ord("\r"): "\\r",
+}
+
+
+def run_captured(
+    argv: list[str], *, env: dict[str, str], timeout: float, input: str | None = None, check: bool = False
+) -> subprocess.CompletedProcess:
+    """Run `argv` and return what it wrote as text, read as bytes and decoded as a path is (`os.fsdecode`). With
+    `text=True` the output goes through universal newlines, which turn a carriage return into a line feed, so an
+    argument of `nulavio run --dry-run` that holds one (from TMPDIR or NULAVIO_ENGINE) came back as a different
+    path (#1006). `input`, if given, is sent encoded the same way."""
+    done = subprocess.run(
+        argv,
+        env=env,
+        input=None if input is None else os.fsencode(input),
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    out, err = os.fsdecode(done.stdout), os.fsdecode(done.stderr)
+    if check and done.returncode != 0:
+        raise subprocess.CalledProcessError(done.returncode, done.args, out, err)
+    return subprocess.CompletedProcess(done.args, done.returncode, out, err)
 
 
 def engine_command(dry_run_stdout: str) -> list[str]:

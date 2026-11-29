@@ -368,9 +368,9 @@ class TemporaryFromTheLauncherTest(unittest.TestCase):
         self.root = self.session.home / "runtime" / "temporary"
 
     def run_nulavio(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [str(ROOT / "bin" / "nulavio"), *args], env=self.session.env, capture_output=True, text=True, timeout=120, check=True
-        )
+        # As bytes, not text=True: universal newlines would turn a carriage return in the profile's path (from
+        # TMPDIR) into a line feed (#1006).
+        return harness.run_captured([str(ROOT / "bin" / "nulavio"), *args], env=self.session.env, timeout=120, check=True)
 
     def test_dry_run_prepares_a_temporary_profile_and_leaves_nothing(self):
         dry = self.run_nulavio("run", "--temporary", "--no-ublock", "--dry-run")
