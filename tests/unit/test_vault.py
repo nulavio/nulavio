@@ -996,6 +996,155 @@ class UpgradeTest(VaultTestCase):
         vault.unlock_password(self.secrets["password"])
         self.assertTrue(vault.unlocked)
 
+    def test_an_envelope_with_fields_of_the_wrong_kind_is_refused_as_unreadable(self):
+        # #972: a key file put back by hand or damaged, whose envelope has an unknown method or an id that is not a
+        # string, loaded, and `vault status` then ended in a KeyError or TypeError instead of the Vault's message.
+        damages = {
+            "unknown method": ("method", "fingerprint"),
+            "method a list": ("method", ["password"]),
+            "id a list": ("id", ["a", "b"]),
+            "id a number": ("id", 7),
+            "nonce null": ("nonce", None),
+            "ct a number": ("ct", 3),
+            "created a list": ("created", []),
+            "data a list": ("data", []),
+            "label a number": ("label", 1),
+        }
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        for name, (field, value) in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                meta["envelopes"][1][field] = value
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(json.dumps(meta))
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                # A good copy beside it is used, as for any damaged key file.
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.protection_states(), ["password_protected"])
+                self.assertIsNone(kept.pending_recovery_code())
+
+    def test_a_pending_replacement_with_an_id_that_is_not_a_string_is_not_pending(self):
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.replace_recovery_code(FAST)
+        vault.meta["pending_recovery"]["new"] = [vault.meta["pending_recovery"]["new"]]
+        self.assertIsNone(vault.pending_recovery_code())
+
+    def test_a_damaged_replacement_record_reads_as_damaged_not_as_no_replacement(self):
+        # #972 review: read as "no replacement", the new code (shown to nobody, maybe) would be listed and counted as
+        # a way in, and removing the old one allowed. The key file is damaged: a good copy is used, or "unreadable".
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.replace_recovery_code(FAST)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        damages = {
+            "new a list": ("new", [good["pending_recovery"]["new"]]),
+            "old a string": ("old", "x"),
+            "old ids numbers": ("old", [1]),
+            # Round 2: Nulavio never writes null there (it takes the record away), so a null is damage too.
+            "the record null": (None, None),
+        }
+        for name, (field, value) in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                if field is None:
+                    meta["pending_recovery"] = value
+                else:
+                    meta["pending_recovery"][field] = value
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(json.dumps(meta))
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.pending_recovery_code(), good["pending_recovery"])
+
+    def test_a_damaged_key_file_never_falls_back_to_an_older_backup(self):
+        # #972 review: versions up to 160.0-0.1 kept the previous file as the .bak, with methods since removed. A
+        # vault.json that now reads as damaged (a label that is a number) must not bring that copy back as current.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        older = vault.path.read_text()
+        vault.remove(vault.envelopes("recovery-code")[0].id)
+        vault.save()
+        meta = json.loads(vault.path.read_text())
+        meta["envelopes"][0]["label"] = 1
+        vault.path.write_text(json.dumps(meta))
+        backup = vault.path.with_suffix(".json.bak")
+        backup.write_text(older)
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        self.assertTrue(backup.exists())  # left for the person, as any damaged key file's copy
+
+    def test_a_damaged_key_file_never_falls_back_to_another_profiles_copy(self):
+        # #972 review, round 3: with another profile's key file put back as the .bak, a vault.json that now reads as
+        # damaged (a label that is a number) showed that profile's methods under this one's name. On `main` the label
+        # alone did not make the loader switch files. A damaged vault.json that still names its profile keeps a copy
+        # of that profile only.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        other, _, _ = self.new_vault("other.json", recovery=True)
+        for _ in range(3):
+            other.save()  # a newer generation than this profile's: no generation check turns it away
+        backup = vault.path.with_suffix(".json.bak")
+        good = json.loads(vault.path.read_text())
+        damages = {
+            "a label that is a number": lambda e: e.update(label=1),
+            "an envelope without its id": lambda e: e.pop("id"),
+        }
+        for name, damage in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                damage(meta["envelopes"][0])
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(other.path.read_text())
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                # Its own good copy is still used.
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.profile_id, vault.profile_id)
+
+    def test_a_generation_that_reads_as_infinity_is_an_unknown_generation(self):
+        # #972 review, round 2: JSON 1e309 decodes as infinity, and int() of it raised OverflowError, which no caller
+        # catches: `nulavio vault status` stopped before the healthy profiles. It is a generation nobody can compare.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+
+        def damaged(generation: str) -> str:
+            meta = json.loads(json.dumps(good))
+            meta["envelopes"][0]["label"] = 1
+            meta["generation"] = "GEN"
+            return json.dumps(meta).replace('"GEN"', generation)
+
+        with self.subTest("the damaged vault.json's"):
+            # Unknown, as when vault.json does not parse: its good copy is used.
+            vault.path.write_text(damaged("1e309"))
+            backup.write_text(json.dumps(good))
+            self.assertTrue(Vault.load(vault.path).from_backup)
+        with self.subTest("the copy's"):
+            # Not newer than the damaged vault.json, so never shown as the profile's methods.
+            vault.path.write_text(damaged(str(good["generation"])))
+            backup.write_text(json.dumps(good).replace(f'"generation": {good["generation"]}', '"generation": 1e309'))
+            self.assertIn("1e309", backup.read_text())
+            with self.assertRaises(VaultError) as ctx:
+                Vault.load(vault.path)
+            self.assertEqual(ctx.exception.code, "unreadable")
+
     def test_real_password_parameters(self):
         vault = Vault.create(self.dir / "defaults.json")
         env = vault.add_password(PASSWORD)

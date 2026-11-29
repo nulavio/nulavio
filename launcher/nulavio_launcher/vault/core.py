@@ -141,6 +141,19 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _envelope_well_formed(e: Any) -> bool:
+    """Each field the launcher reads, of the kind `Envelope` holds: a key file put back by hand or damaged whose
+    envelope has an unknown method or an id that is not a string reads as damaged, never as a KeyError or
+    TypeError later in `vault status` (#972)."""
+    return (
+        isinstance(e, dict)
+        and all(isinstance(e.get(name), str) for name in ("id", "method", "nonce", "ct", "created"))
+        and e["method"] in METHOD_STATES
+        and isinstance(e.get("data", {}), dict)
+        and isinstance(e.get("label", ""), str)
+    )
+
+
 def _well_formed(meta: dict) -> bool:
     try:
         return (
@@ -148,10 +161,30 @@ def _well_formed(meta: dict) -> bool:
             and isinstance(meta["dek_check"], str)
             and isinstance(meta.get("policy", {}), dict)
             and isinstance(meta["envelopes"], list)
-            and all(isinstance(e, dict) and {"id", "method", "nonce", "ct", "created"} <= e.keys() for e in meta["envelopes"])
+            and all(_envelope_well_formed(e) for e in meta["envelopes"])
+            and ("pending_recovery" not in meta or _pending_well_formed(meta["pending_recovery"]))
         )
     except (KeyError, TypeError):
         return False
+
+
+def _pending_well_formed(pending: Any) -> bool:
+    """A replacement record as `replace_recovery_code` writes it: one whose `new` is a list, or a null record (Nulavio
+    takes the record away, never writes null), is damaged, never "no replacement", which would count a code nobody
+    saw as a way in (#972 review, rounds 1 and 2)."""
+    return (
+        isinstance(pending, dict)
+        and isinstance(pending.get("new"), str)
+        and isinstance(pending.get("old"), list)
+        and all(isinstance(i, str) for i in pending["old"])
+    )
+
+
+def _generation(meta: dict) -> int | None:
+    try:
+        return int(meta.get("generation", 0))
+    except (ValueError, TypeError, OverflowError):  # OverflowError: JSON 1e309 reads as infinity (#972 review)
+        return None
 
 
 def _drop_stale_backup(path: Path, meta: dict) -> None:
@@ -212,6 +245,8 @@ class Vault:
 
         A newer format is refused, never "downgraded" to the backup.
         """
+        damaged = None  # the generation of a vault.json that reads but is damaged
+        owner = None  # and the profile it names, when it names one
         for candidate in (path, path.with_suffix(path.suffix + ".bak")):
             try:
                 meta = json.loads(candidate.read_text(encoding="utf-8"))
@@ -222,6 +257,16 @@ class Vault:
             if meta.get("version") != VERSION or meta.get("suite") != SUITE:
                 raise VaultError("unsupported-version", f"{meta.get('version')}/{meta.get('suite')}")
             if not _well_formed(meta):
+                if candidate == path:
+                    damaged = _generation(meta)
+                    owner = meta.get("profile_id") if isinstance(meta.get("profile_id"), str) else None
+                continue
+            # Another profile's key file put back as the copy is never shown as this profile's methods (#972 review).
+            if candidate != path and owner is not None and meta["profile_id"] != owner:
+                continue
+            # A .bak older than that vault.json is the previous file kept by versions up to 160.0-0.1, with methods
+            # since removed or replaced (audit V2): never shown as the profile's methods (#972 review).
+            if candidate != path and damaged is not None and (_generation(meta) or 0) < damaged:
                 continue
             vault = cls(path, meta)
             vault.from_backup = candidate != path
@@ -427,7 +472,8 @@ class Vault:
         """{"new": id, "old": [ids]} while a replacement waits for its new code to be confirmed."""
         pending = self.meta.get("pending_recovery")
         ids = {e["id"] for e in self.meta["envelopes"]}
-        if isinstance(pending, dict) and pending.get("new") in ids and isinstance(pending.get("old"), list):
+        new = pending.get("new") if isinstance(pending, dict) else None
+        if isinstance(new, str) and new in ids and isinstance(pending.get("old"), list):  # a list is no id (#972)
             return pending
         return None
 
