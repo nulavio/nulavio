@@ -158,7 +158,8 @@ def _zram_in_memory(node: str) -> bool:
     under a zram name. The device must have no backing device (`backing_dev` "none" or empty): with one, zram writes
     idle or incompressible pages to that partition. A zram device takes a backing device only before it is set up,
     so this does not change while it is swap. A `backing_dev` that is missing (a kernel without writeback) or cannot
-    be read is not known to be none."""
+    be read is not known to be none. The node is read as it is now at that name: a node an administrator mounts over
+    the name after `swapon` is not told apart (root is out of scope, residual risks)."""
     zram_major = _zram_major()
     if zram_major is None:
         return False
