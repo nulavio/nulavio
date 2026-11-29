@@ -190,6 +190,30 @@ def _inside_hidden(path: Path, hidden: list[Path]) -> bool:
     return any(path != folder and path.is_relative_to(folder) for folder in folders)
 
 
+def _hidden_link(path: Path, hidden: list[Path]) -> bool:
+    """Whether following the absolute `path` as the kernel would meets a link in a hidden folder (not there inside)."""
+    pending, current, links = list(reversed(path.parts[1:])), Path("/"), 0
+    while pending:
+        part = pending.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        if not candidate.is_symlink():
+            current = candidate
+            continue
+        links += 1
+        if _inside_hidden(candidate, hidden) or links > 40:
+            return True
+        target = Path(os.readlink(candidate))
+        if target.is_absolute():
+            current = Path("/")
+        pending.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+    return False
+
+
 def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writable: list[Path] = (),
                 name: str = "") -> Path | None:  # fmt: skip
     """Where a folder must also be bound so that `path` reaches it inside, or None when its resolved path does.
@@ -384,11 +408,12 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     args += ["--chdir", str(home), "--new-session"]
     if supervised:
         args.append("--die-with-parent")
-    # The engine starts at its resolved path, in the engine's folder put back above: a link to it in a hidden folder
-    # (~/.local/bin/nulavio-engine to a build unpacked elsewhere) is not there inside, and bubblewrap could not find
-    # it (#717). A command that does not lead into the engine's folder is left as it is.
+    # The engine starts at its resolved path, in the engine's folder put back above, when a link on the way to it is
+    # in a hidden folder (~/.local/bin/nulavio-engine to a build unpacked elsewhere): that link is not there inside,
+    # and bubblewrap could not find it (#717). A command that still reaches it inside (/bin/sh, /bin a link), or that
+    # does not lead into the engine's folder, is left as it is.
     if command and Path(command[0]).is_absolute():
         engine = Path(command[0]).resolve()
-        if engine.is_relative_to(engine_dir):
+        if engine.is_relative_to(engine_dir) and _hidden_link(Path(command[0]), emptied):
             command = [str(engine), *command[1:]]
     return [*args, "--", *command]

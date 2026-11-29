@@ -465,6 +465,16 @@ class WrapTest(unittest.TestCase):
         self.assertEqual(args[args.index("--") + 1 :],
                          [str((self.engine / "nulavio").resolve()), "--profile", str(self.profile)])  # fmt: skip
 
+    def test_an_engine_reached_through_a_link_that_is_there_inside_keeps_its_name(self):
+        # #717 review: /bin/sh (/bin a link to usr/bin, outside any hidden folder) still reaches the program inside, so
+        # it starts under the name it was given, not as the shell it resolves to (bash run as sh keeps its POSIX mode).
+        if not Path("/bin").is_symlink() or not Path("/bin/sh").resolve().is_relative_to(Path("/usr/bin").resolve()):
+            self.skipTest("/bin is not a link to /usr/bin here")
+        (self.home / "p").mkdir()
+        args = confine.wrap(["/bin/sh", "-c", "true"], profile_dir=self.home / "p", engine_dir=Path("/usr/bin"),
+                            home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
+        self.assertEqual(args[args.index("--") + 1 :], ["/bin/sh", "-c", "true"])
+
     def test_a_link_then_dots_names_the_folder_and_the_way_out(self):
         # A4: ~/Downloads -> disk, then '..' in what follows the link.
         (self.tmp / "disk/x").mkdir(parents=True)
@@ -872,20 +882,19 @@ class RealBubblewrapTest(unittest.TestCase):
         self.assertFalse((engine / "written").exists())
 
     def test_an_engine_reached_through_a_link_in_the_home_folder_starts(self):
-        # #717 with real bubblewrap: the engine is started through ~/.local/bin/nulavio-engine, a link to a build in
-        # a folder of its own. Before the fix bubblewrap could not find the link inside and the start failed.
+        # #717 with real bubblewrap: the engine is started through ~/.local/bin/nulavio-engine, a link to the engine in
+        # a folder outside the home folder. Before the fix bubblewrap could not find the link inside and the start failed.
         tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-")).resolve()
         self.addCleanup(shutil.rmtree, tmp, True)
         home = tmp / "home"
-        profile, engine = home / ".local/share/nulavio/data/profiles/p", home / "opt/nulavio"
-        for folder in (profile, engine, home / ".local/bin"):
+        # The engine here is this Python, outside the temporary folder: that one may be mounted noexec.
+        profile = home / ".local/share/nulavio/data/profiles/p"
+        for folder in (profile, home / ".local/bin"):
             folder.mkdir(parents=True)
-        (engine / "nulavio").write_text("#!/bin/sh\necho engine-started\n")
-        (engine / "nulavio").chmod(0o700)
         link = home / ".local/bin/nulavio-engine"
-        link.symlink_to(engine / "nulavio")
-        args = confine.wrap([str(link)], profile_dir=profile, engine_dir=link.resolve().parent, home=home,
-                            binary=confine.bwrap())  # fmt: skip
+        link.symlink_to(Path(sys.executable).resolve())
+        args = confine.wrap([str(link), "-I", "-c", "print('engine-started')"], profile_dir=profile,
+                            engine_dir=link.resolve().parent, home=home, binary=confine.bwrap())  # fmt: skip
         run = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.split(), ["engine-started"])
