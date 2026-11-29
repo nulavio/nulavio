@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import struct
@@ -5615,7 +5616,7 @@ class DisconnectTest(Home):
     def test_the_desktop_dialog_closes_when_the_call_is_cancelled(self):
         fake = self.home / "kdialog"
         pid_file = self.home / "kdialog.pid"
-        fake.write_text(f'#!/bin/sh\necho $$ > "{pid_file}"\nexec sleep 30\n')
+        fake.write_text(f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file))}\nexec sleep 30\n")
         fake.chmod(0o700)
         agent, _ = registry.add("k", "other", "restricted")
         cancel = threading.Event()
