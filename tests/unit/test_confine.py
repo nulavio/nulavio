@@ -6,6 +6,7 @@ import ctypes
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,16 @@ def listen(path: Path) -> socket.socket:
     """A listening Unix socket at `path`, closed when the test ends."""
     path.parent.mkdir(parents=True, exist_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
+    # Bound through a descriptor of its folder: a resolved $TMPDIR can make the whole path longer than AF_UNIX takes,
+    # and binding from the folder as the working directory would depend on the one the suite runs in (#961).
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        server.bind(f"/proc/self/fd/{folder}/{path.name}")
+    except BaseException:
+        server.close()
+        raise
+    finally:
+        os.close(folder)
     server.listen(4)
     return server
 
@@ -39,7 +49,8 @@ def bwrap_runs() -> bool:
 
 class WrapTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="nv-confine-"))
+        # Resolved: a $TMPDIR through a link would add a hidden link of its own to every walk (#961 round 1).
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-confine-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.tmp / "home"
         self.profile = self.home / ".local/share/nulavio/data/profiles/p"
@@ -68,6 +79,25 @@ class WrapTest(unittest.TestCase):
 
     def pairs(self, args: list[str], option: str) -> list[str]:
         return [args[i + 1] for i, a in enumerate(args[: args.index("--")]) if a == option]
+
+    def test_a_socket_fixture_deeper_than_af_unix_allows_is_still_made(self):
+        # #961 round 2: the resolved temporary root can be long; the fixture's sockets must not depend on it.
+        deep = self.runtime / ("d" * 120)
+        self.socket(deep / "wayland-7")
+        self.assertGreater(len(str(deep / "wayland-7")), 108)
+        self.assertTrue(stat.S_ISSOCK((deep / "wayland-7").stat().st_mode))
+
+    def test_a_socket_fixture_does_not_depend_on_the_working_directory(self):
+        # #961 round 3: the suite may run from a folder that is gone by then; the fixture's path is absolute.
+        here = os.open(".", os.O_RDONLY | os.O_DIRECTORY)  # not getcwd(): the folder may already be gone
+        self.addCleanup(os.close, here)
+        self.addCleanup(os.fchdir, here)
+        gone = self.tmp / "gone"
+        gone.mkdir()
+        os.chdir(gone)
+        gone.rmdir()
+        self.socket(self.runtime / "wayland-8")
+        self.assertTrue(stat.S_ISSOCK((self.runtime / "wayland-8").stat().st_mode))
 
     def test_home_is_hidden_and_only_profile_and_downloads_are_writable(self):
         args = self.wrap()
@@ -309,6 +339,24 @@ class WrapTest(unittest.TestCase):
         self.assertEqual(self.binds(args)[1:], [(profile, profile), (downloads, downloads)])
         self.assertFalse([d for d in self.destinations(args) if d.startswith(str(linked) + "/")])
 
+    def test_a_home_walk_that_ends_under_the_resolved_home_is_refused_naming_the_path(self):
+        # #960 (OpenCodeReview round 3 on #950): ~/.fonts -> /data/fonts, /data/fonts/alias -> ../u and
+        # HOME=/data/u/.fonts/alias. The host resolves $HOME to /data/u; inside, ~/.fonts is put back at /data/u/.fonts,
+        # so ../u leads to /data/u/u, which the hidden home does not have: no settings and no Downloads there.
+        fonts = self.tmp / "fonts"
+        fonts.mkdir()
+        (self.home / ".fonts").symlink_to(fonts)
+        (fonts / "alias").symlink_to(Path("..") / self.home.name)
+        linked = self.home / ".fonts/alias"
+        home = self.home.resolve()
+        self.assertEqual(linked.resolve(), home)
+        with self.assertRaises(confine.ConfineError) as refused:
+            confine.wrap(["/engine/nulavio"], profile_dir=self.profile.resolve(), engine_dir=self.engine, home=linked,
+                         binary="/usr/bin/bwrap")  # fmt: skip
+        message = str(refused.exception)
+        self.assertIn(f"the home folder {linked} would lead to {home / home.name}, not to {home},", message)
+        self.assertIn("or run without --confined", message)
+
     def test_a_home_link_in_the_profile_starts_as_before(self):
         # Independent check of round 2 on #950: the profile is put back writable, so a link in it is there inside and
         # the resolved home is enough, as on main (HOME=<profile>/h, h -> /data/u).
@@ -484,6 +532,20 @@ class WrapTest(unittest.TestCase):
                 self.assertEqual(self.binds(args)[1:], [(str((disk / "x/p").resolve()),) * 2,
                                                         (str((disk / "x/p").resolve()), str(home / "link/p")),
                                                         (str(real),) * 2, *extra])  # fmt: skip
+
+    def test_a_plain_downloads_in_a_profile_bound_at_a_hidden_links_path_is_reached_inside_that_bind(self):
+        # #960: unlike $HOME, the walk for Downloads may end anywhere under a folder bound writable. With ~/link ->
+        # disk/x, the profile at ~/link/p is bound at ~/link/p too, so a plain $HOME/link/p/dl is the real disk/x/p/dl
+        # inside that bind: no bind of its own there, and not refused.
+        disk = self.tmp / "disk"
+        (disk / "x/p/dl").mkdir(parents=True)
+        (self.home / "link").symlink_to(disk / "x")
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/link/p/dl"\n')
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.home / "link/p", engine_dir=self.engine,
+                            home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
+        profile, real = str((disk / "x/p").resolve()), str((disk / "x/p/dl").resolve())
+        self.assertEqual(self.binds(args)[1:], [(profile, profile), (profile, str(self.home.resolve() / "link/p")),
+                                                (real, real)])  # fmt: skip
 
     def test_a_downloads_folder_through_a_read_only_put_back_is_refused_with_what_to_do(self):
         # ~/.fonts is a link and is put back read-only, so ~/.fonts/Downloads is there inside but not writable. Binding

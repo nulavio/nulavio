@@ -12,6 +12,7 @@ So are Downloads and the read-only settings when the home folder itself is
 such a link (`/home/u` linked to another disk): the browser uses $HOME as
 given, not the folder it leads to (#722).
 Refused instead: a path with a link that goes into a folder put back read-only (a linked ~/.fonts holding Downloads),
+a $HOME that leads inside to a folder under the resolved home rather than to it (#960),
 a profile or Downloads folder that is / or would cover a folder hidden or put back (the home folder, a Downloads
 folder above the profiles, a `~/Downloads` link to the home folder or above it), a Downloads folder that holds the
 engine's folder, and an engine's folder that is / or would cover a folder hidden or put back (the engine straight in
@@ -205,7 +206,7 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
     - the first other link met in a hidden folder ends the walk, and the path from there on is returned (bubblewrap
       makes plain folders for it in the empty one).
     Refused: a path with a link that goes into a folder put back read-only (`read_only`, such as ~/.fonts), a link and
-    then '..', and a walk that does not end in a folder bound writable (or in one of `ends_in`, when given: the
+    then '..', and a walk that does not end in a folder bound writable (or at one of `ends_in` itself, when given: the
     resolved home for $HOME, which is hidden, so a link inside it is not followed). What the browser finds there
     inside is not the folder, and putting it back would mean emulating more of bubblewrap's mounts than this checks.
     """
@@ -263,11 +264,20 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
         if target.is_absolute():
             current = Path("/")
         pending.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
-    if not any(current.is_relative_to(f) for f in (writable if ends_in is None else ends_in)):
+    if ends_in is not None:
+        # $HOME: only the resolved home itself, where the settings and Downloads are put back. A folder under it is
+        # not there inside (the home is hidden), so the browser would look for them in a missing folder (#960).
+        reached = current in ends_in
+        expected = " or ".join(str(f) for f in ends_in)
+    else:
+        # The profile and Downloads: anywhere under a folder bound writable, which shows the host's folder there, so
+        # what the browser keeps lands on disk (a plain Downloads in a profile bound at a hidden link's path, #960).
+        reached = any(current.is_relative_to(f) for f in writable)
+        expected = "the folder put back writable"
+    if not reached:
         raise ConfineError(
-            f"not starting: inside confinement {folder} would lead to {current}, not to the folder put back writable, "
-            "so the browser could not keep files there. Give the folder's own path (no link), or run without "
-            "--confined"
+            f"not starting: inside confinement {folder} would lead to {current}, not to {expected}, so the browser "
+            "could not keep files there. Give the folder's own path (no link), or run without --confined"
         )
     return None
 
