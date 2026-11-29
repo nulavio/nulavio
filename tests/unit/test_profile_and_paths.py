@@ -161,7 +161,22 @@ class ProfileTest(TempHome):
         with self.assertRaises(paths.UnsafePathError):
             profile.prepare_for_launch(prof, {"engine": "Engine 1", "filter": ""})
         self.assertEqual(other.settings_path.read_bytes(), other_settings)
-        self.assertEqual(doctor.check_seeds(prof), [], "doctor goes on; its profile check reports the profile")
+        # doctor goes on, and says what stops `run` (#947).
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in doctor.check_seeds(prof)],
+            [("work settings", "fail", f"refusing to use symlink: {prof.meta_dir}")],
+        )
+        # Also when nothing is at the link's end: a dangling link, or a folder with no settings (#963).
+        empty = self.home / "empty"
+        empty.mkdir()
+        for target in (self.home / "gone", empty):
+            with self.subTest(target=target.name):
+                prof.meta_dir.unlink()
+                prof.meta_dir.symlink_to(target)
+                self.assertEqual(
+                    [(c.name, c.status, c.detail) for c in doctor.check_seeds(prof)],
+                    [("work settings", "fail", f"refusing to use symlink: {prof.meta_dir}")],
+                )
 
     def test_the_preview_theme_is_removed_only_from_the_profiles_own_chrome_folder(self):
         prof, other = self.make(), self.make("other")
@@ -699,6 +714,175 @@ class GuardAtLaunchTest(TempHome):
         self.assertIn("marionette.port", said)
 
 
+class DoctorGuardTest(TempHome):
+    """#782: `nulavio doctor` rates a stopped profile's prefs as its next launch loads them, not a user.js line that
+    launch removes; it writes nothing."""
+
+    WEAK = GuardAtLaunchTest.WEAK
+    PROTECTIVE = GuardAtLaunchTest.PROTECTIVE
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.prof.path.joinpath("prefs.js").write_text(self.WEAK)
+        self.prof.path.joinpath("user.js").write_text(self.PROTECTIVE)
+
+    def guard_checks(self) -> list[tuple[str, str]]:
+        return [(c.name, c.status) for c in doctor.check_profiles() if c.area == "guard"]
+
+    def files(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(self.prof.path.iterdir()) if p.is_file()}
+
+    def test_a_protective_user_js_line_the_next_launch_removes_does_not_hide_a_weakened_value(self):
+        before = self.files()
+        self.assertIn(("work: security.sandbox.content.level", "fail"), self.guard_checks())
+        self.assertEqual(self.files(), before, "doctor wrote to the profile")
+
+    def test_a_pref_the_next_launch_appends_to_prefs_js_is_rated(self):
+        self.prof.path.joinpath("prefs.js").write_text("")
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"xpinstall.signatures.required": False}
+        self.prof.save_settings(settings)
+        self.assertIn(("work: xpinstall.signatures.required", "fail"), self.guard_checks())
+        self.assertEqual(self.prof.load_settings()["pending_prefs"], {"xpinstall.signatures.required": False})
+
+    def test_doctor_rates_what_the_launch_audit_rates(self):
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"xpinstall.signatures.required": False, "browser.startup.page": 1}
+        self.prof.save_settings(settings)
+        said = {name.removeprefix("work: "): status for name, status in self.guard_checks()}
+        profile.prepare_for_launch(self.prof, {"engine": "test"})
+        status = {"critical": "fail", "warning": "warn", "info": "info"}
+        self.assertEqual(said, {f.pref: status[f.severity] for f in guard.audit(self.prof.path)})
+        self.assertIn("security.sandbox.content.level", said)
+
+    def test_an_open_profile_is_rated_as_it_is(self):
+        # Its engine loaded user.js when it started; the protective line is in effect until it closes.
+        os.symlink(f"127.0.0.1:+{os.getpid()}", self.prof.path / "lock")
+        self.assertNotIn(("work: security.sandbox.content.level", "fail"), self.guard_checks())
+        self.prof.path.joinpath("user.js").write_text(self.WEAK)
+        self.assertIn(("work: security.sandbox.content.level", "fail"), self.guard_checks())
+
+    def test_settings_that_cannot_be_read_still_leave_user_js_out(self):
+        paths.write_private_file(self.prof.settings_path, "null")
+        self.assertIn(("work: security.sandbox.content.level", "fail"), self.guard_checks())
+
+    def test_a_file_the_next_launch_refuses_is_reported_not_a_traceback(self):
+        elsewhere = self.home / "elsewhere.js"
+        elsewhere.write_text(self.PROTECTIVE)
+        for name in ("user.js", "prefs.js"):
+            with self.subTest(name):
+                target = self.prof.path / name
+                saved = target.read_bytes()
+                target.unlink()
+                os.symlink(elsewhere, target)
+                try:
+                    checks = [c for c in doctor.check_profiles() if c.area == "guard"]
+                finally:
+                    target.unlink()
+                    target.write_bytes(saved)
+                self.assertEqual([(c.name, c.status) for c in checks], [("work", "fail")])
+                self.assertIn("symlink", checks[0].detail)
+
+    # Review of #962: what stops the next launch is one `fail` for the profile, not a traceback or a clean report.
+
+    def assert_refused(self, words: str) -> None:
+        checks = [c for c in doctor.check_profiles() if c.area == "guard"]
+        self.assertEqual([(c.name, c.status) for c in checks], [("work", "fail")])
+        self.assertIn(words, checks[0].detail)
+
+    def test_a_seeded_pref_whose_value_is_not_text_is_reported(self):
+        # JSON lets prefs.js hold an escaped lone surrogate; the launch stops on its digest (UnicodeEncodeError).
+        settings = self.prof.load_settings()
+        settings["seeded"] = {"app.normandy.enabled": "1"}
+        self.prof.save_settings(settings)
+        self.prof.path.joinpath("prefs.js").write_text(self.WEAK + 'user_pref("app.normandy.enabled", "\\ud800");\n')
+        self.assert_refused("UTF-8")
+        with self.assertRaises(UnicodeEncodeError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    @unittest.skipIf(os.getuid() == 0, "root opens a file of mode 0000")
+    def test_a_file_the_launcher_cannot_open_is_reported(self):
+        # As another user's file of mode 0600 is: os.open fails before its owner is looked at.
+        for name in ("user.js", "prefs.js"):
+            with self.subTest(name):
+                target = self.prof.path / name
+                target.chmod(0)
+                try:
+                    self.assert_refused("Permission denied")
+                finally:
+                    target.chmod(0o600)
+
+    def test_prefs_js_the_next_launch_cannot_append_to_is_reported(self):
+        # A fresh profile has seed prefs to append; the launch decodes prefs.js strictly before it appends.
+        self.prof.path.joinpath("prefs.js").write_bytes(self.WEAK.encode() + b"// \xff\n")
+        self.assert_refused("not valid UTF-8")
+        with self.assertRaises(profile.ProfileError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    def test_a_pending_pref_prefs_js_cannot_hold_is_reported(self):
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"browser.startup page": 1}
+        self.prof.save_settings(settings)
+        self.assert_refused("invalid pref name")
+        with self.assertRaises(prefs.PrefFileError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    def test_a_value_is_rated_as_the_launch_writes_and_reads_it(self):
+        # A line separator in a string value: the launch audit reads the line written for it in two parts and skips
+        # it, so the seed value before it stays the one rated. Doctor rates the same.
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"browser.contentblocking.category": "custom\u2028"}
+        self.prof.save_settings(settings)
+        said = {name.removeprefix("work: "): status for name, status in self.guard_checks()}
+        profile.prepare_for_launch(self.prof, {"engine": "test"})
+        status = {"critical": "fail", "warning": "warn", "info": "info"}
+        self.assertEqual(said, {f.pref: status[f.severity] for f in guard.audit(self.prof.path)})
+
+    # Review 2 of #962.
+
+    def test_settings_the_next_launch_refuses_are_reported(self):
+        saved = self.prof.settings_path.read_bytes()
+        elsewhere = self.home / "elsewhere.json"
+        elsewhere.write_bytes(saved)
+        self.prof.settings_path.unlink()
+        os.symlink(elsewhere, self.prof.settings_path)
+        self.assert_refused("symlink")
+        with self.assertRaises(paths.UnsafePathError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    @unittest.skipIf(os.getuid() == 0, "root opens a file of mode 0000")
+    def test_settings_the_launcher_cannot_open_are_reported(self):
+        self.prof.settings_path.chmod(0)
+        try:
+            self.assert_refused("Permission denied")
+            with self.assertRaises(PermissionError):
+                profile.prepare_for_launch(self.prof, {"engine": "test"})
+        finally:
+            self.prof.settings_path.chmod(0o600)
+
+    def test_a_value_that_is_not_text_is_reported_escaped(self):
+        # A pref outside the seed list, so the launch gets as far as its audit, which prints the value with repr.
+        self.prof.path.joinpath("prefs.js").write_text(self.WEAK + 'user_pref("marionette.port", "\\ud800");\n')
+        checks = [c for c in doctor.check_profiles() if c.area == "guard" and c.name == "work: marionette.port"]
+        self.assertEqual([c.status for c in checks], ["fail"])
+        self.assertIn("'\\ud800'", checks[0].detail)
+        doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
+
+    # Review 3 of #962.
+
+    def test_a_malformed_seed_history_is_reported_not_a_traceback(self):
+        # The next launch reads seed-history.json to know which seed prefs to append; doctor now reads it too.
+        config = self.home / "config"
+        shutil.copytree(paths.config_dir(), config)
+        for name, body in (("not JSON", b"{not json"), ("not UTF-8", b'{"earlier": {}} \xff')):
+            with self.subTest(name), mock.patch.object(paths, "config_dir", return_value=config):
+                config.joinpath("prefs", "seed-history.json").write_bytes(body)
+                self.assert_refused("seed-history.json")
+                with self.assertRaises(prefs.PrefFileError):  # `run` says so and exits 1 (cli.main)
+                    profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+
 class MalformedInputTest(TempHome):
     """#675: a malformed URL, settings.json, extensions.json or native-messaging manifest gives a message, not a
     traceback."""
@@ -894,6 +1078,146 @@ class MalformedInputTest(TempHome):
         self.assertIn("'pending_prefs'", checks[0].detail)
         self.prof.settings_path.unlink()  # a profile not set up, or a locked protected one
         self.assertEqual(doctor.check_seeds(self.prof), [])
+
+    def test_doctor_reports_settings_it_cannot_open_and_not_missing_ones(self):
+        # #947: settings that are there but cannot be read stop `run`, so doctor fails the profile too.
+        settings = self.prof.settings_path
+        denied = PermissionError(13, "Permission denied", str(settings))
+        with mock.patch.object(paths, "read_private_file", side_effect=denied):  # mode 000, as root sees it too
+            checks = doctor.check_seeds(self.prof)
+        self.assertEqual(
+            [(c.area, c.name, c.status, c.detail) for c in checks],
+            [("profile", "work settings", "fail", f"{settings}: Permission denied")],
+        )
+        settings.unlink()
+        settings.mkdir()  # a folder in its place
+        checks = doctor.check_seeds(self.prof)
+        self.assertEqual([(c.area, c.name, c.status) for c in checks], [("profile", "work settings", "fail")])
+        # Python's file object refuses the folder (EISDIR) before read_private_file's own check would.
+        self.assertIn(checks[0].detail, (f"{settings}: Is a directory", f"not a regular file: {settings}"))
+        settings.rmdir()  # a profile not set up
+        self.assertEqual(doctor.check_seeds(self.prof), [])
+        # The error of the open is the one reported, with no second look at the path (#963 round 2): settings gone
+        # since, or a regular file in place of the nulavio/ folder, which `run` refuses (ENOTDIR).
+        with mock.patch.object(paths, "read_private_file", side_effect=denied):
+            checks = doctor.check_seeds(self.prof)
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in checks], [("work settings", "fail", f"{settings}: Permission denied")]
+        )
+        self.prof.meta_dir.rmdir()
+        self.prof.meta_dir.write_text("")
+        self.prof.meta_dir.chmod(0o700)
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in doctor.check_seeds(self.prof)],
+            [("work settings", "fail", f"{settings}: Not a directory")],
+        )
+        self.prof.meta_dir.unlink()
+        shutil.rmtree(self.prof.path)
+        self.prof.path.mkdir(mode=0o500)  # a locked protected profile: its empty, read-only mount point
+        try:
+            self.assertEqual(doctor.check_seeds(self.prof), [])
+        finally:
+            os.chmod(self.prof.path, 0o700)
+
+    def test_doctor_reports_settings_it_cannot_open_under_a_path_that_is_not_utf8(self):
+        # #963 round 3: a byte that is not UTF-8 in NULAVIO_HOME comes as a lone surrogate; the report stays UTF-8.
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": os.fsdecode(bytes(self.home) + b"-\xff")}):
+            prof = profile.create("odd")
+            denied_error = PermissionError(13, "Permission denied", str(prof.settings_path))
+            with mock.patch.object(paths, "read_private_file", side_effect=denied_error):
+                denied = doctor.check_seeds(prof)
+            shutil.rmtree(prof.meta_dir)
+            prof.meta_dir.symlink_to(self.home)
+            linked = doctor.check_seeds(prof)
+        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in denied + linked],
+            [
+                ("odd settings", "fail", f"{shown}/nulavio/settings.json: Permission denied"),
+                ("odd settings", "fail", f"refusing to use symlink: {shown}/nulavio"),
+            ],
+        )
+        self.assertIn("-\\xff/", shown)
+        doctor.to_json(denied + linked).encode("utf-8")  # what `doctor --json` prints
+
+    def test_doctor_reports_a_refused_guard_file_under_a_path_that_is_not_utf8(self):
+        # #962 round 3: the Guard's refusal names the path; with a byte that is not UTF-8 in NULAVIO_HOME the
+        # report stays UTF-8, as `main` gave a clean refusal there and not a traceback.
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": os.fsdecode(bytes(self.home) + b"-\xff")}):
+            prof = profile.create("odd")
+            prof.path.joinpath("user.js").symlink_to(self.home / "elsewhere.js")
+            checks = [c for c in doctor.check_guard(prof) if c.status == "fail"]
+        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        self.assertEqual(len(checks), 1, checks)
+        self.assertIn(f"{shown}/user.js", checks[0].detail)
+        self.assertIn("-\\xff/", checks[0].detail)
+        doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
+
+    def test_an_explicit_null_extension_name_or_version_is_reported(self):
+        # #947: a key that is there with null is damaged, like a number; a key that is not there is not.
+        for entry in ({"version": None, "defaultLocale": {"name": "X"}}, {"version": "1", "defaultLocale": {"name": None}}):
+            with self.subTest(entry=entry):
+                registry = {"addons": [{"id": "x@y", "type": "extension", "location": "app-profile", "active": True, **entry}]}
+                self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
+                code, out, said = self.cli("extensions", "list", "--profile", "work")
+                self.assertEqual(code, 1, said)
+                self.assertOneLineError(said, "extensions.json", "x@y", "not text")
+        registry = {"addons": [{"id": "x@y", "type": "extension", "location": "app-profile", "defaultLocale": {}}]}
+        self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
+        code, out, said = self.cli("extensions", "list", "--profile", "work")
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn(["(unpinned)", "?", "x@y"], [line.split() for line in out.splitlines()])
+
+    def test_a_missing_host_does_not_hide_a_malformed_extension_list(self):
+        # #947: reinstalling the host does not make this manifest usable, so its own list is named too.
+        manifest = self.home / "h.json"
+        bad_list = "unreadable manifest: 'allowed_extensions' is not a list of strings"
+        for listed in ("null", '"abc"', "[1]"):
+            with self.subTest(listed=listed):
+                manifest.write_text(f'{{"name": "h", "path": "/nonexistent/host", "allowed_extensions": {listed}}}')
+                check = doctor._check_manifest(manifest)
+                self.assertEqual((check.status, check.detail), ("warn", f"host binary missing: /nonexistent/host; {bad_list}"))
+                with mock.patch.object(doctor.os, "stat", side_effect=PermissionError(13, "Permission denied")):
+                    check = doctor._check_manifest(manifest)
+                self.assertEqual(
+                    (check.status, check.detail),
+                    ("warn", f"host binary cannot be inspected: /nonexistent/host: Permission denied; {bad_list}"),
+                )
+
+    def test_profile_list_names_a_settings_folder_link_into_a_folder_it_cannot_enter(self):
+        # #947: on Python 3.11 to 3.13, Path.is_symlink() and Path.exists() raise PermissionError for a path through
+        # a link into a folder this user cannot enter; 3.14 says False. Those versions are reproduced here, for root
+        # too, who enters every folder.
+        profile.create("other")
+        meta = profile.get("other").meta_dir
+        shutil.rmtree(meta)
+        locked = self.home / "locked"
+        locked.mkdir(mode=0o700)
+        meta.symlink_to(locked)
+        real_is_symlink, real_exists = Path.is_symlink, Path.exists
+
+        def through_link(path: Path) -> None:
+            if meta in path.parents:
+                raise PermissionError(13, "Permission denied", str(path))
+
+        def is_symlink(path: Path) -> bool:
+            through_link(path)
+            return real_is_symlink(path)
+
+        def exists(path: Path, *args, **kwargs) -> bool:
+            through_link(path)
+            return real_exists(path, *args, **kwargs)
+
+        os.chmod(locked, 0)
+        try:
+            with mock.patch.object(Path, "is_symlink", is_symlink), mock.patch.object(Path, "exists", exists):
+                code, out, said = self.cli("profile", "list")
+        finally:
+            os.chmod(locked, 0o700)
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, f"refusing to use symlink: {meta}")
+        self.assertNotIn("settings.json", said)
+        self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
     def test_json_nested_deeper_than_the_decoder_goes_is_unreadable(self):
         deep = "[" * 200000 + "]" * 200000

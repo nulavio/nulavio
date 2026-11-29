@@ -280,8 +280,10 @@ def cmd_profile(args: argparse.Namespace) -> int:
         for prof in profile.list_profiles():
             try:
                 # A link, the settings file or its folder, is read too, so that it is refused, even one that leads nowhere.
-                link = prof.settings_path.is_symlink() or prof.meta_dir.is_symlink()
-                settings = prof.load_settings() if prof.exists() or link else {}
+                # The folder first, and before anything through it: on Python 3.11 to 3.13 a look through a link into
+                # a folder this user cannot enter raises PermissionError, which would name the file, not the link (#947).
+                link = prof.meta_dir.is_symlink() or prof.settings_path.is_symlink()
+                settings = prof.load_settings() if link or prof.exists() else {}
             except (profile.ProfileError, paths.UnsafePathError, OSError) as exc:
                 # One damaged profile is reported, and the others are still listed (#675).
                 _err(str(exc))
