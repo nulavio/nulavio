@@ -6,7 +6,8 @@ and the engine's own content sandbox is as strong as without confinement; from o
 process runs under seccomp, and a running profile is not reopened "confined"
 through the running instance. With the Downloads and data folders reached
 through symlinks, the confined browser uses the real profile and a download
-lands in the real folder (#711).
+lands in the real folder (#711); so it does with the home folder itself a
+symlink in a hidden folder, which also keeps the desktop's settings (#722).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -209,6 +211,68 @@ class ConfinedThroughLinksTest(unittest.TestCase):
             self.m.set_context("content")
         self.assertEqual(folder, str(self.user / "Downloads"))
         self.assertEqual((self.disk / "Downloads/confined-download.txt").read_text(), "confined")
+
+
+@unittest.skipUnless(harness.engine_available() and bwrap_works(), "needs a Gecko engine and a working bubblewrap")
+class ConfinedLinkedHomeTest(unittest.TestCase):
+    """$HOME itself a link in a folder hidden inside (/home/u linked to another disk, #722).
+
+    The link is made in /tmp, which confined mode always hides, whatever $TMPDIR is. The desktop's setting names a
+    Downloads folder that is not the default one, so it is only found if the settings are there at $HOME.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # Class cleanups, not tearDownClass: they also run when the start fails (the engine stopped, both folders gone).
+        cls.session = session = harness.Session(profile="confined-home", run_args=("--confined",))
+        cls.addClassCleanup(session.cleanup)
+        cls.user = session.tmp / "user"
+        (cls.user / ".config").mkdir(parents=True)
+        (cls.user / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        # In /tmp, which confined mode hides, as /home with the users in it would be.
+        cls.users = Path(tempfile.mkdtemp(prefix="nulavio-itest-users-", dir="/tmp"))
+        cls.addClassCleanup(shutil.rmtree, cls.users, True)
+        cls.home = cls.users / "u"
+        cls.home.symlink_to(cls.user)
+        (cls.user / ".local/share").mkdir(parents=True)
+        if session.home.exists():  # the harness's seeded cache
+            shutil.move(session.home, cls.user / ".local/share/nulavio")
+        session.home = cls.home / ".local/share/nulavio"  # the data folder, reached through the home link
+        session.env.update(HOME=str(cls.home), NULAVIO_HOME=str(session.home))
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+            session.env.pop(name, None)  # the engine finds the Downloads folder from this home's settings
+        cls.m = session.start()
+
+    def test_01_the_settings_are_read_at_home(self):
+        self.m.set_context("chrome")
+        try:
+            seen = self.m.execute(
+                "return IOUtils.readUTF8(PathUtils.join(Services.dirsvc.get('Home', Ci.nsIFile).path,"
+                " '.config', 'user-dirs.dirs')).catch(e => 'missing: ' + e);"
+            )
+        finally:
+            self.m.set_context("content")
+        self.assertIn("Transfers", seen)
+
+    def test_02_a_download_lands_in_the_real_downloads_folder(self):
+        script = (
+            "const done = arguments[arguments.length - 1];"
+            "(async () => {"
+            'const {Downloads} = ChromeUtils.importESModule("resource://gre/modules/Downloads.sys.mjs");'
+            "const dir = await Downloads.getSystemDownloadsDirectory();"
+            "const target = PathUtils.join(dir, 'confined-download.txt');"
+            "const download = await Downloads.createDownload({source: 'data:text/plain,confined', target});"
+            "await download.start();"
+            "return dir;"
+            "})().then(done, e => done({error: String(e)}));"
+        )
+        self.m.set_context("chrome")
+        try:
+            folder = self.m.execute_async(script, [])
+        finally:
+            self.m.set_context("content")
+        self.assertEqual(folder, str(self.home / "Transfers"))
+        self.assertEqual((self.user / "Transfers/confined-download.txt").read_text(), "confined")
 
 
 if __name__ == "__main__":
