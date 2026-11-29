@@ -1256,6 +1256,18 @@ class AutobuildRunTest(TempDirTest):
         result, code = self.runner(self.shipped, FakeMachine(git_fails=("add", b"")), retry=True).once()
         self.assertTrue(result["reason"].endswith(" main failed: exit 128 (step worktree)"), result["reason"])
 
+    def test_a_work_path_with_a_line_break_does_not_split_gits_failure(self):
+        # OCR round 3 on #998: the git call in the reason names the --work path, which may hold a line break. The
+        # reason escapes it, so it stays on one line; git still gets the real path.
+        runner = self.runner(self.shipped, machine := FakeMachine(git_fails=("add", b"fatal: invalid reference: main\n")))
+        runner.work = self.tmp / "a\nb"
+        result, code = runner.once()
+        tree = runner.work / "worktrees" / "firefox-159.0"
+        self.assertIn(str(tree), next(call[0] for call in machine.calls if "add" in call[0]))
+        said = f"git worktree add --detach {self.tmp}/a\\nb/worktrees/firefox-159.0 main failed: fatal: invalid reference: main"
+        self.assertEqual((code, result["reason"]), (1, f"{said} (step worktree)"))
+        self.assertEqual(autobuild.one_line("a\r\nb\x0bc\u2028d"), "a\\r\\nb\\x0bc\\u2028d")
+
     def test_git_messages_python_cannot_decode_are_reported_in_one_line_not_a_traceback(self):
         # #989, as #957: git writes its messages in the locale's charset ("não existe" in Latin-1), which need not be
         # the one Python decodes with (UTF-8 mode here). `--prune` runs with its git calls replaced, in subprocess.run
@@ -1288,8 +1300,10 @@ class AutobuildRunTest(TempDirTest):
         self.assertNotIn("Traceback", run.stderr)
         self.assertEqual(run.stderr, "")
         self.assertEqual(len(run.stdout.splitlines()), 1, run.stdout)
-        # The script resolves --work; TMPDIR may point through a symlink (OCR round 1 on #998).
-        said = f"git worktree remove --force {old.resolve()} failed: fatal: n\ufffdo existe; hint: outra linha"
+        # The script resolves --work; TMPDIR may point through a symlink (OCR round 1 on #998). The child, in UTF-8
+        # mode, spells the path's bytes in UTF-8, which need not be this process's spelling (OCR round 3 on #998).
+        shown = os.fsencode(old.resolve()).decode("utf-8", "surrogateescape")
+        said = f"git worktree remove --force {shown} failed: fatal: n\ufffdo existe; hint: outra linha"
         self.assertEqual(json.loads(run.stdout), {"action": "prune", "error": said, "exit_code": 1})
         self.assertTrue(old.is_dir())  # nothing removed behind git's back
 

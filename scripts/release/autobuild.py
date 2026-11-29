@@ -62,6 +62,7 @@ READY = ("ready-to-release", "ready-to-sign")
 NEXT = "Review the worktree's diff (the pin and the networking check's record), open the pull request, then run release.yml."
 UNAVAILABLE_NOTICE_AFTER = _dt.timedelta(hours=6)
 MAX_NOTIFIED = 200
+LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"  # what str.splitlines splits on
 DEFAULT_MIN_FREE_GIB = 30.0
 
 
@@ -438,7 +439,7 @@ class Autobuild:
         encoding = locale.getpreferredencoding(False)
         if result.returncode != 0:
             said = message(as_text(result.stderr or b"", encoding, "replace")) or f"exit {result.returncode}"
-            raise Failure(1, f"git {' '.join(args)} failed: {said[:300]}", "worktree")
+            raise Failure(1, f"git {one_line(' '.join(args))} failed: {said[:300]}", "worktree")
         return as_text(result.stdout or b"", encoding, "strict")
 
     def build(self, version: str, digest: str, now: _dt.datetime, record: dict) -> None:
@@ -605,6 +606,12 @@ class Autobuild:
 def as_text(data: bytes, encoding: str, errors: str) -> str:
     """`data` decoded with universal newlines, as `text=True` does."""
     return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def one_line(text: str) -> str:
+    """`text` with the line breaks `str.splitlines` splits on escaped (`\\n`), for a path in a one-line message: a
+    --work path may hold one (OCR round 3 on #998)."""
+    return "".join(ch.encode("unicode_escape").decode("ascii") if ch in LINE_BREAKS else ch for ch in text)
 
 
 def message(stderr: str) -> str:
