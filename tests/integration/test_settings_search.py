@@ -514,6 +514,116 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertIsNone(now["choseError"], now)
         self.assertNotIn(f"engine-{own}", [row["key"] for row in now["choices"]])
 
+    def chosen_while_held(self, key: str, after: str, args, suggest: bool = False) -> dict:
+        """#944: chooses the row `key` ("Usar") while every read of the list is held, from the click until the test
+        lets it go with `release()`, and while `after` (as in `chosen_then`) changes the list as another window would,
+        before the choice returns. The list the page holds is then still the one read before the choice: nothing may be
+        said from it. Gives the page as it is while the reads are held."""
+        patch = (
+            S
+            + "const choose = S.choose.bind(S); const state = S.state.bind(S); const args = arguments[0];"
+            + "let release; const held = new Promise(r => { release = r; }); S.releaseForTest = release;"
+            + "S.choose = async choice => { S.state = async () => { await held; return state(); };"
+            + " const id = await choose(choice); "
+            + after
+            + " S.choiceMadeForTest = id; return id; };"
+        )
+        self.m.chrome(patch, [args])
+        self.addCleanup(self.m.chrome, S + "S.releaseForTest(); delete S.choose; delete S.state; delete S.choiceMadeForTest;")
+        self.open()
+        self.seen(lambda n: any(row["key"] == key for row in n["choices"]))
+        if suggest:
+            self.m.chrome(CLICK, ["#nulavio-search-choose-suggest"])
+            self.seen(lambda n: n["suggest"] is True)
+        button = f'#nulavio-search-choose moz-button[data-action="choose"][data-choice="{key}"]'
+        self.assertTrue(self.m.chrome(CLICK, [button]))
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(S + "return S.choiceMadeForTest ?? null;"), 10))
+        # The time the success bar would take to show, with the list read before the choice.
+        self.assertFalse(harness.wait_until(lambda: self.m.chrome(PAGE)["chose"], 3))
+        return self.m.chrome(PAGE)
+
+    def release(self) -> None:
+        self.m.chrome(S + "S.releaseForTest();")
+
+    def ddg_in_use(self) -> str:
+        """DuckDuckGo, an engine of the engine's own configuration, made the search of both kinds of window."""
+        ddg = self.m.chrome(S + "return S.choose({ provider: 'duckduckgo' });")
+        self.assertIsInstance(ddg, str, ddg)
+        both = S + "return S.list().then(list => list.filter(e => e.isDefault && e.isDefaultPrivate).map(e => e.id));"
+        self.assertEqual(self.m.chrome(both), [ddg])
+        return ddg
+
+    def test_10_a_choice_is_said_only_from_the_list_read_after_it(self):
+        """#944: the engine chosen was already the search in the list read before the choice, and another window made
+        another engine the search before the choice returned. Until the list is read again, that older list still says
+        the chosen engine is the search: the message waits for the read after the choice, and that read says otherwise."""
+        ddg = self.ddg_in_use()
+        back = self.m.chrome(S + "return S.list().then(list => list.find(e => !e.isDefault).id);")
+        held = self.chosen_while_held(
+            "provider-duckduckgo", "await S.setDefault(args); await S.setDefault(args, { private: true });", back
+        )
+        self.assertIsNone(held["chose"], held)
+        self.assertIsNone(held["choseError"], held)
+        self.release()
+        now = self.seen(
+            lambda n: not next(r for r in n["choices"] if r["key"] == "provider-duckduckgo")["says"].startswith("Em uso")
+        )
+        self.assertFalse(harness.wait_until(lambda: self.m.chrome(PAGE)["chose"], 3), now)
+        self.assertEqual(self.m.chrome(S + "return S.list().then(list => list.find(e => e.isDefault).id);"), back)
+        self.assertNotEqual(back, ddg)
+
+    def own_suggesting(self) -> str:
+        own = self.m.chrome(
+            S + "return S.addCustom({name: 'Busca Sugerida', url: arguments[0], suggestUrl: arguments[1]});",
+            ["https://sugerida.example/?q=%s", "https://sugerida.example/s?q=%s"],
+        )
+        self.assertIsInstance(own, str, own)
+        return own
+
+    def suggestions_off_before_the_choice_returns(self, off: str) -> None:
+        own = self.own_suggesting()
+        held = self.chosen_while_held(f"engine-{own}", off, None, suggest=True)
+        self.assertIsNone(held["chose"], held)
+        self.release()
+        done = self.seen(lambda n: n["chose"])
+        # The engine is the search, so that is said; what is typed goes nowhere, so no host is named.
+        self.assertEqual(
+            done["chose"],
+            "\u2068Busca Sugerida\u2069 (sugerida.example) é a pesquisa deste perfil nas janelas normais e nas privadas.",
+        )
+        self.assertIsNone(done["choseError"], done)
+
+    def test_11_consent_withdrawn_before_the_choice_returns_is_not_said_to_be_on(self):
+        """#944: the box was ticked, and the engine's consent was switched off in another window before the choice
+        returned. The message says the engine is the search, not that typed text goes to its host."""
+        self.suggestions_off_before_the_choice_returns("await S.setSuggestOptIn(id, false);")
+        self.assertEqual(self.state()["optIn"], [])
+        self.assertFalse(self.state()["master"])
+
+    def test_12_suggestions_switched_off_before_the_choice_returns_are_not_said_to_be_on(self):
+        """#944: the box was ticked, and the suggestions setting itself was switched off in another window (the
+        engine's own "Show search suggestions") before the choice returned: the consent stays, nothing is sent."""
+        self.suggestions_off_before_the_choice_returns('Services.prefs.setBoolPref("browser.search.suggest.enabled", false);')
+        self.assertFalse(self.state()["master"])
+        self.assertEqual(len(self.state()["optIn"]), 1)
+
+    def test_13_an_engine_of_the_configuration_removed_while_it_is_chosen_is_not_named(self):
+        """#944: removing an engine of the engine's own configuration only hides it, and the engine's service still
+        gives it by its id. Removed before the choice returned, while the list read before the choice still has it as
+        the search, it is not named: the module does not give it, and the list read after the choice has it gone."""
+        ddg = self.ddg_in_use()
+        kind = S + "return S.list().then(list => list.find(e => e.id === arguments[0])?.kind ?? null);"
+        self.assertEqual(self.m.chrome(kind, [ddg]), "builtin", "removing it would not only hide it")
+        held = self.chosen_while_held("provider-duckduckgo", "await S.remove(id);", None)
+        self.assertIsNone(held["chose"], held)
+        self.assertIsNone(held["choseError"], held)
+        self.release()
+        gone = "Ainda não está neste perfil: entra quando você escolher."
+        now = self.seen(lambda n: gone in next(r for r in n["choices"] if r["key"] == "provider-duckduckgo")["says"])
+        self.assertFalse(harness.wait_until(lambda: self.m.chrome(PAGE)["chose"], 3), now)
+        self.assertIsNone(self.m.chrome(S + "return S.namedOf(arguments[0]);", [ddg]))
+        self.assertNotIn(ddg, [e["id"] for e in self.state()["engines"]])
+
 
 if __name__ == "__main__":
     unittest.main()
