@@ -142,12 +142,15 @@ def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code:
 
 
 def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, after_exit: bool = False) -> None:
-    """End the profile's engine instance (only with force) and unmount.
+    """End the profile's engine instance (only with force) and unmount. A plain profile (no P.vault) has nothing
+    to lock: this raises "not-encrypted" and unmounts nothing, whatever is mounted at its folder (#970).
 
     `after_exit`: the engine has just exited (supervised run); give its helper
     processes time to close files, then detach the volume regardless.
     """
     box = container(prof, closing=True)
+    if _plain(box):
+        raise VaultError("not-encrypted", f"profile '{prof.name}' is not protected: there is nothing to lock")
     if not box.mounted():
         return
     pid = prof.running_pid()
@@ -169,6 +172,32 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     else:
         box.unmount()
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
+
+
+def _plain(box: Container) -> bool:
+    """Whether the profile has no P.vault at all: a plain profile, which has nothing to lock. Whatever is mounted at
+    its folder then is the user's own file system (SSHFS, say), and a lock request or the watcher leaves it mounted
+    and the folder's mode as it is (#970). Only a P.vault that is not there makes a profile plain: one that is there
+    in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock as
+    before: the top mount at P is unmounted. Nor does a gocryptfs volume mounted at P, visible or covered: a P.vault
+    renamed or deleted while the profile is open leaves its decrypted volume there, and the lock runs as before (#970
+    review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
+    in P.vault is looked at. P.vault is looked up again after the mount table shows no volume: one put back while a
+    watcher unmounted the volume meanwhile is a protected profile, now locked, not a plain one (#996 review)."""
+    try:
+        os.lstat(box.root)
+    except FileNotFoundError:
+        if box.gocryptfs_mounted():
+            return False
+        try:
+            os.lstat(box.root)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return False
 
 
 def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float) -> str:
@@ -387,6 +416,8 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     between two looks ends the wait too (#277). Returns what happened, for the log.
     """
     box = container(prof, closing=True)
+    if _plain(box):
+        return "not-encrypted"  # nothing of this profile's to lock: another file system mounted at P stays (#970)
     deadline = time.monotonic() + grace
     seen = _LockSeen(prof.path)
     reason = "closed"
