@@ -225,11 +225,13 @@ class PasswordsTest(unittest.TestCase):
         self.assertEqual(self.warning_params(), {"url": self.fake + "/", "in": "frame"})
         shown = self.m.execute(
             "return { address: document.getElementById('address').textContent,"
-            " text: document.querySelector('main').textContent, onward: document.getElementById('continue').checkVisibility() };"
+            " text: document.querySelector('main').textContent, onward: document.getElementById('continue').checkVisibility(),"
+            " why: !document.getElementById('why-continue').hidden };"
         )
         self.assertEqual(shown["address"], self.fake + "/")
         self.assertIn(REAL, shown["text"])
         self.assertTrue(shown["onward"])
+        self.assertTrue(shown["why"])
         forget = f"{PASSWORDS}.NulavioPasswords.removeConfirmed(args[0], args[1]); return true;"
         self.addCleanup(chrome_async, self.m, forget, [FAKE, REAL])  # test_02 and test_06 expect no pair before them
         self.m.execute("document.getElementById('continue').click();")
@@ -266,20 +268,22 @@ class PasswordsTest(unittest.TestCase):
         query = urllib.parse.urlencode({"url": self.fake + "/", "in": "frame"})
         warning = self.base + "passwords/lookalike.html?" + query
         shown = "const seen = s => document.querySelector(s).checkVisibility();"
-        shown += "return { real: seen('#go-real'), onward: seen('#continue'), note: seen('#continue-note') };"
+        # The reason "you can continue" sits in a closed <details>, so it is never visible as such: its own flag (#862).
+        shown += "return { real: seen('#go-real'), onward: seen('#continue'), note: seen('#continue-note'),"
+        shown += " why: !document.getElementById('why-continue').hidden };"
         ready = "return document.body.dataset.state === 'ready';"
         # Opened by hand after a page of this tab (as another extension could): not the engine's warning for that
         # page, so it does not go back either.
         self.m.navigate(self.real + "/page/before")
         self.m.navigate(warning)
         self.assertTrue(harness.wait_until(lambda: self.m.execute(ready), 10))
-        self.assertEqual(self.m.execute(shown), {"real": True, "onward": False, "note": False})
+        self.assertEqual(self.m.execute(shown), {"real": True, "onward": False, "note": False, "why": False})
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
         self.m.switch_to(self.m.new_tab())
         try:
             self.m.navigate(warning)
             self.assertTrue(harness.wait_until(lambda: self.m.execute(ready), 10))
-            self.assertEqual(self.m.execute(shown), {"real": True, "onward": False, "note": False})
+            self.assertEqual(self.m.execute(shown), {"real": True, "onward": False, "note": False, "why": False})
             # Another page after it, then back to the warning and a reload: the tab's history has 2 entries, the
             # warning still has none before it.
             self.m.navigate(self.real + "/page/after")
@@ -288,11 +292,38 @@ class PasswordsTest(unittest.TestCase):
             self.m.send("WebDriver:Refresh")
             self.assertTrue(harness.wait_until(lambda: self.m.execute(ready), 10))
             self.assertEqual(self.m.execute("return history.length;"), 2)
-            self.assertEqual(self.m.execute(shown), {"real": True, "onward": False, "note": False})
+            self.assertEqual(self.m.execute(shown), {"real": True, "onward": False, "note": False, "why": False})
             self.assertEqual(chrome_async(self.m, f"return {PASSWORDS}.NulavioPasswords.listConfirmed();"), [])
         finally:
             self.m.send("WebDriver:CloseWindow")
             self.m.switch_to(main)
+
+    def test_01ib_when_continue_finds_no_way_back_the_reason_no_longer_says_you_can_continue(self):
+        """#862: "continue" refused with `no-way-back` (the tab left the warning while the saved logins were read) hides
+        the button, its note and the reason that says the person can continue; only the real site is left. The
+        refusal is the module's own error, set up here: the race it stands for is not reproducible on demand."""
+        url = self.focus_password(self.fake)
+        self.assertTrue(url.startswith(self.base + "passwords/lookalike.html"), url)
+        self.warning_ready()
+        shown = "const seen = s => document.querySelector(s).checkVisibility();"
+        shown += "return { real: seen('#go-real'), onward: seen('#continue'), note: seen('#continue-note'),"
+        shown += " why: !document.getElementById('why-continue').hidden };"
+        self.assertEqual(self.m.execute(shown), {"real": True, "onward": True, "note": True, "why": True})
+        refuse = (
+            f"const p = {PASSWORDS}.NulavioPasswords;"
+            "p.dismissFor = async () => { throw Object.assign(new Error('no-way-back'), { code: 'no-way-back' }); };"
+            "return true;"
+        )
+        self.addCleanup(chrome_async, self.m, f"delete {PASSWORDS}.NulavioPasswords.dismissFor; return true;")
+        chrome_async(self.m, refuse)
+        self.m.execute("document.getElementById('continue').click();")
+        failed = harness.wait_until(
+            lambda: self.m.execute("return document.getElementById('status').dataset.level;") == "error", 10
+        )
+        self.assertTrue(failed, "no error shown")
+        self.assertTrue(self.m.current_url().startswith(self.base + "passwords/lookalike.html"))
+        self.assertEqual(self.m.execute(shown), {"real": True, "onward": False, "note": False, "why": False})
+        self.assertEqual(chrome_async(self.m, f"return {PASSWORDS}.NulavioPasswords.listConfirmed();"), [])
 
     def test_01j_a_lookalike_address_longer_than_the_pages_api_takes_still_shows_the_warning(self):
         """The passwords API takes strings of 8192 characters at most; the page asks it by the site's origin."""
@@ -372,6 +403,8 @@ class PasswordsTest(unittest.TestCase):
             self.assertTrue(failed, "no error shown")
             self.assertTrue(self.m.current_url().startswith(self.base + "passwords/lookalike.html"))
             self.assertIn("Nada foi alterado", self.m.execute("return document.getElementById('status').textContent;"))
+            # Not `no-way-back`: "continue" is offered again, and so is the reason that says so (#862).
+            self.assertFalse(self.m.execute("return document.getElementById('why-continue').hidden;"))
         finally:
             chrome_async(self.m, f"delete {PASSWORDS}.NulavioPasswords.dismiss; return true;")
         # #762: the saved login is removed while the warning is open. The pair shown is no longer found, so nothing is
