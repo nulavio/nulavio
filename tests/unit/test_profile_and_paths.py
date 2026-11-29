@@ -928,6 +928,21 @@ class MalformedInputTest(TempHome):
         self.assertIn(checks[0].detail, (f"{settings}: Is a directory", f"not a regular file: {settings}"))
         settings.rmdir()  # a profile not set up
         self.assertEqual(doctor.check_seeds(self.prof), [])
+        # The error of the open is the one reported, with no second look at the path (#963 round 2): settings gone
+        # since, or a regular file in place of the nulavio/ folder, which `run` refuses (ENOTDIR).
+        with mock.patch.object(paths, "read_private_file", side_effect=denied):
+            checks = doctor.check_seeds(self.prof)
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in checks], [("work settings", "fail", f"{settings}: Permission denied")]
+        )
+        self.prof.meta_dir.rmdir()
+        self.prof.meta_dir.write_text("")
+        self.prof.meta_dir.chmod(0o700)
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in doctor.check_seeds(self.prof)],
+            [("work settings", "fail", f"{settings}: Not a directory")],
+        )
+        self.prof.meta_dir.unlink()
         shutil.rmtree(self.prof.path)
         self.prof.path.mkdir(mode=0o500)  # a locked protected profile: its empty, read-only mount point
         try:

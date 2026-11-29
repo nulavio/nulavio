@@ -419,18 +419,6 @@ def check_1password(engine_path: Path | None = None) -> list[Check]:
     ]
 
 
-def _settings_there(prof: profile.Profile) -> bool:
-    """Whether the profile has a settings entry, readable or not. One under a folder this user cannot enter may be
-    there: only "no such file" says it is not."""
-    try:
-        os.lstat(prof.settings_path)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        return True
-    return True
-
-
 def check_seeds(prof: profile.Profile) -> list[Check]:
     """A default of Nulavio whose value changed since this profile got it (#384): on its way, or kept as the
     person's. A choice is only named when the default moved after it was made; any other choice is just a choice."""
@@ -443,9 +431,8 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
         # A link or another user's entry was found without following it (#947); nothing is looked up past it (#963).
         return [Check("profile", f"{prof.name} settings", "fail", str(exc))]
     except OSError as exc:
-        # Settings that are there but cannot be read (mode 000, a folder in their place) stop `run` too (#947).
-        if not _settings_there(prof):
-            return []  # none to read: a locked protected profile, or one not set up
+        # Settings that cannot be read (mode 000, a folder in their place, a file in place of nulavio/) stop `run`
+        # too (#947). Missing ones came as ProfileError above; the path is not looked at again (#963).
         # The path that failed, if the error names one (a folder in place of the file is named by its descriptor).
         where = exc.filename if isinstance(exc.filename, str) else prof.settings_path
         return [Check("profile", f"{prof.name} settings", "fail", f"{where}: {exc.strerror or exc}")]
