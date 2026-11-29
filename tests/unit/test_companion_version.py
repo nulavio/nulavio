@@ -28,6 +28,10 @@ class CompanionVersionTest(unittest.TestCase):
     def setUp(self):
         self.repo = Path(tempfile.mkdtemp(prefix="nulavio-companion-version-"))
         self.addCleanup(shutil.rmtree, self.repo, True)
+        # No hook of the user's (core.hooksPath, init.templateDir) runs on these commits: one that rewrites a message
+        # would break the regex refs below (#948).
+        self.no_hooks = Path(tempfile.mkdtemp(prefix="nulavio-companion-version-hooks-"))
+        self.addCleanup(shutil.rmtree, self.no_hooks, True)
         self.git("init", "-q", "-b", "main")
         self.write("android/app/src/main/java/App.java", "class App {}\n")
         self.write("android/AGENTS.md", "notes\n")
@@ -39,7 +43,8 @@ class CompanionVersionTest(unittest.TestCase):
         self.git("tag", "v160.0-0.5")
 
     def git(self, *args: str) -> str:
-        command = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args]
+        command = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                   "-c", f"core.hooksPath={self.no_hooks}", *args]  # fmt: skip
         return subprocess.run(command, capture_output=True, text=True, check=True).stdout
 
     def write(self, path: str, text: str) -> None:
@@ -51,7 +56,8 @@ class CompanionVersionTest(unittest.TestCase):
 
     def commit(self, message: str) -> None:
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", message)
+        # Stored as given, whatever the user's commit.cleanup: the regex refs below match these messages (#948).
+        self.git("commit", "-q", "--cleanup=verbatim", "-m", message)
 
     def check(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-I", str(SCRIPT), "--repo", str(self.repo), *args],
@@ -192,6 +198,64 @@ class CompanionVersionTest(unittest.TestCase):
                 run = self.check("--changed-since", base, f"--ref={ref}")
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertIn("is not a commit in this clone", run.stderr)
+
+    def test_a_gradle_file_missing_at_the_commit_is_refused_in_one_line_not_a_traceback(self):
+        # #932: a pull request that moves the Gradle file; `git show` fails (exit 128) and its message is the error.
+        base = self.git("rev-parse", "HEAD").strip()
+        self.git("mv", "android/app/build.gradle.kts", "android/app/build.gradle")
+        self.commit("move the Gradle file")
+        head = self.git("rev-parse", "HEAD").strip()
+        for args in ((), ("--changed-since", base)):
+            with self.subTest(args=args):
+                run = self.check(*args)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+                self.assertIn("cannot read android/app/build.gradle.kts at HEAD", run.stderr)
+                # git's own message (in the runner's language) names the path and the commit, after ours.
+                self.assertEqual(run.stderr.count("android/app/build.gradle.kts"), 2, run.stderr)
+                self.assertIn(head, run.stderr)
+
+    def test_a_ref_with_a_line_break_is_shown_escaped_and_the_refusal_stays_one_line(self):
+        # OpenCodeReview on #948: `HEAD^{/<regex>}` may hold a newline and still name a commit; the error showed it
+        # raw, over two lines. Shown escaped, git still resolves the ref as given.
+        self.git("mv", "android/app/build.gradle.kts", "android/app/build.gradle")
+        self.commit("move the Gradle file\n\nwhy")
+        moved = "HEAD^{/Gradle file\n\nwhy}"
+        self.write("android/app/build.gradle.kts", "android {}\n")
+        self.commit("no version\n\nat all")
+        unversioned = "HEAD^{/no version\n\nat all}"
+        # OpenCodeReview round 2: a backslash and an `n` (git's regex reads `\n` as `n`) also names a commit, and must
+        # not be shown as the line break above: the backslash is doubled.
+        backslash = "HEAD^{/no versio\\n}"
+        cases = (
+            (moved, "cannot read android/app/build.gradle.kts at ", "HEAD^{/Gradle file\\n\\nwhy}"),
+            (unversioned, "no versionCode", "HEAD^{/no version\\n\\nat all}"),
+            (backslash, "no versionCode", "HEAD^{/no versio\\\\n}"),
+        )
+        for ref, error, shown in cases:
+            with self.subTest(ref=ref):
+                run = self.check(f"--ref={ref}")
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+                self.assertIn(error, run.stderr)
+                self.assertIn(f" at {shown}", run.stderr)
+
+    def test_a_gradle_file_missing_at_the_release_tag_is_refused_in_one_line_not_a_traceback(self):
+        # #932: the tag compared with has no Gradle file at that path (moved, then moved back).
+        self.git("mv", "android/app/build.gradle.kts", "android/app/build.gradle")
+        self.commit("move the Gradle file")
+        self.git("tag", "v160.0-0.6")
+        self.git("mv", "android/app/build.gradle", "android/app/build.gradle.kts")
+        self.commit("move it back")
+        run = self.check()
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+        self.assertIn("cannot read android/app/build.gradle.kts at v160.0-0.6", run.stderr)
+        self.assertEqual(run.stderr.count("android/app/build.gradle.kts"), 2, run.stderr)  # ours and git's
+        self.assertEqual(run.stderr.count("v160.0-0.6"), 2, run.stderr)
 
     def test_a_shallow_clone_is_refused_on_a_pull_request_too(self):
         base = self.git("rev-parse", "HEAD").strip()
