@@ -202,6 +202,10 @@ class WaitUntilStoredTest(unittest.TestCase):
         result = self.wait([[], ["laptop"], ["laptop", spike.KEY_NAME]])
         self.assertEqual(result, {"stored": True, "keys": ["laptop", spike.KEY_NAME]})
 
+    def test_a_key_under_no_database_hash_is_not_this_association(self):
+        result = self.wait([[f"{spike.KEY_NAME} (under no database hash)"]])
+        self.assertFalse(result["stored"])
+
     def test_another_key_is_not_this_association(self):
         result = self.wait([["laptop"]])
         self.assertEqual(result, {"stored": False, "keys": ["laptop"]})

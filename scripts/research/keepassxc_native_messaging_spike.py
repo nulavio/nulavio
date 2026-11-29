@@ -194,13 +194,14 @@ const resolve = arguments[arguments.length - 1];
   const ext = ExtensionParent.GlobalManager.getExtension(arguments[0]);
   const db = await ExtensionStorageIDB.open(ExtensionStorageIDB.getStoragePrincipal(ext));
   const ring = (await db.get("keyRing")).keyRing || {};
-  return Object.values(ring).map(k => k.id);
+  // A key kept under no database hash is not this database's: the extension lost the hash while it associated.
+  return Object.entries(ring).map(([hash, k]) => hash ? k.id : `${k.id} (under no database hash)`);
 })().then(resolve, e => resolve(["error: " + e]));
 """
 
 
 def stored_keys(m) -> list[str]:
-    """The names of the keys KeePassXC-Browser has stored, one per database it is associated with."""
+    """The names of the keys KeePassXC-Browser has stored, one per database hash it is associated with."""
     m.set_context("chrome")
     try:
         return m.execute_async(STORED_KEYS, [EXT_ID]) or []
