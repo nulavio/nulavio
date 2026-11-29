@@ -824,6 +824,36 @@ class DoctorGuardTest(TempHome):
         status = {"critical": "fail", "warning": "warn", "info": "info"}
         self.assertEqual(said, {f.pref: status[f.severity] for f in guard.audit(self.prof.path)})
 
+    # Review 2 of #962.
+
+    def test_settings_the_next_launch_refuses_are_reported(self):
+        saved = self.prof.settings_path.read_bytes()
+        elsewhere = self.home / "elsewhere.json"
+        elsewhere.write_bytes(saved)
+        self.prof.settings_path.unlink()
+        os.symlink(elsewhere, self.prof.settings_path)
+        self.assert_refused("symlink")
+        with self.assertRaises(paths.UnsafePathError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    @unittest.skipIf(os.getuid() == 0, "root opens a file of mode 0000")
+    def test_settings_the_launcher_cannot_open_are_reported(self):
+        self.prof.settings_path.chmod(0)
+        try:
+            self.assert_refused("Permission denied")
+            with self.assertRaises(PermissionError):
+                profile.prepare_for_launch(self.prof, {"engine": "test"})
+        finally:
+            self.prof.settings_path.chmod(0o600)
+
+    def test_a_value_that_is_not_text_is_reported_escaped(self):
+        # A pref outside the seed list, so the launch gets as far as its audit, which prints the value with repr.
+        self.prof.path.joinpath("prefs.js").write_text(self.WEAK + 'user_pref("marionette.port", "\\ud800");\n')
+        checks = [c for c in doctor.check_profiles() if c.area == "guard" and c.name == "work: marionette.port"]
+        self.assertEqual([c.status for c in checks], ["fail"])
+        self.assertIn("'\\ud800'", checks[0].detail)
+        doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
+
 
 class MalformedInputTest(TempHome):
     """#675: a malformed URL, settings.json, extensions.json or native-messaging manifest gives a message, not a

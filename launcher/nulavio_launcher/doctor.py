@@ -422,7 +422,7 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
         # Settings that are there but malformed stop `run`: doctor says so. A profile with none is not a problem here.
         return [Check("profile", f"{prof.name} settings", "fail", str(exc))] if prof.exists() else []
     except (paths.UnsafePathError, OSError, ValueError):
-        return []  # no settings to read (a locked protected profile, one not set up, or one refused: check_profiles)
+        return []  # no settings to read (a locked protected profile, one not set up, or one refused: check_guard)
     checks = []
     for name, (state, want) in sorted(states.items()):
         if state == "follows":
@@ -453,9 +453,10 @@ def check_guard(prof: profile.Profile) -> list[Check]:
                 pass
             try:
                 settings = prof.load_settings()
-            except (profile.ProfileError, paths.UnsafePathError, OSError, ValueError):
+            except profile.ProfileError:
                 # None (a locked protected profile, one not set up) or malformed, which check_seeds reports. The
-                # launch that gets past them still replaces user.js.
+                # launch that gets past them still replaces user.js. Settings that are a link or that the launcher
+                # cannot open stop that launch: the handler below says so (review 2 of #962).
                 settings = None
             findings = guard.audit(prof.path, rules, effective=profile.next_launch_prefs(prof, settings))
     except (paths.UnsafePathError, profile.ProfileError, prefs.PrefFileError, OSError) as exc:
@@ -465,7 +466,9 @@ def check_guard(prof: profile.Profile) -> list[Check]:
     checks = []
     for finding in findings:
         status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
-        checks.append(Check("guard", f"{prof.name}: {finding.pref}", status, f"{finding.message} (value: {finding.actual})"))
+        # With repr, as the launch's audit prints it: a value that is not text, such as an escaped lone surrogate,
+        # cannot be printed as it is (review 2 of #962).
+        checks.append(Check("guard", f"{prof.name}: {finding.pref}", status, f"{finding.message} (value: {finding.actual!r})"))
     return checks
 
 
