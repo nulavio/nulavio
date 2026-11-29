@@ -18,6 +18,7 @@ import harness
 PROFILES = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioProfiles.sys.mjs").NulavioProfiles'
 ROUTING = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioRouting.sys.mjs").NulavioRouting'
 SEARCH = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs").NulavioSearch'
+UBLOCK = "uBlock0@raymondhill.net"
 
 STATE = """
 const who = document.getElementById('here-who');
@@ -422,6 +423,56 @@ return { shown: !row.hidden && row.checkVisibility(), checked: input.checked, di
                 self.assertIn(f"\u2068{name}\u2069 ({host})", seen[engine])
         self.assertNotEqual(seen[one].replace("\u200b", ""), seen[two].replace("\u200b", ""))
         self.shoot("search-host")
+
+    # As the person does in about:addons: uBlock Origin is installed by the policy as normal_installed, so it can be
+    # disabled; the test puts it back on (#945).
+    UBLOCK_ON = (
+        'const {AddonManager} = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");'
+        "const a = await AddonManager.getAddonByID(args[0]); if (!a) return null;"
+        "await (args[1] ? a.enable() : a.disable()); return a.isActive;"
+    )
+    FILTER = """
+const line = document.querySelector('#status [data-status=filter]');
+const row = document.querySelector('#firstrun-facts [data-fact=filter]');
+return {
+  line: line.textContent, level: line.dataset.level ?? null,
+  row: row && {text: row.textContent, level: row.dataset.level, mark: getComputedStyle(row, '::before').backgroundColor},
+  said: document.getElementById('firstrun-filter-now').textContent,
+  summary: document.getElementById('here-summary').dataset.level ?? null,
+};
+"""
+
+    def filter_until(self, done, timeout: float) -> dict:
+        found = harness.wait_until(lambda: (lambda now: now if done(now) else None)(self.m.execute(self.FILTER)), timeout)
+        self.assertTrue(found, self.m.execute(self.FILTER))
+        return found
+
+    def test_10_the_welcome_row_follows_a_content_filter_turned_off(self):
+        """#945: the welcome lists the content filter once it filters. Disabled from another window while the welcome
+        is shown, the row says so with the warning mark, as the line and the summary do; on again, it says active."""
+        name = self.message("statusFilter")
+        self.open()
+        # Installed by the policy on this profile's first start; it may still be loading its lists (#898).
+        self.filter_until(lambda now: now["level"] == "ok", 120)
+        self.first_run()
+        self.open()
+        self.wait_card("firstrun-welcome")
+        on = self.m.execute(self.FILTER)
+        self.assertEqual(on["row"] and on["row"]["level"], "ok", on)
+        self.assertEqual(on["row"]["text"], f"{name}: {on['line']}")
+        self.addCleanup(lambda: harness.wait_until(lambda: self.chrome_async(self.UBLOCK_ON, UBLOCK, True), 30))
+        self.assertIs(self.chrome_async(self.UBLOCK_ON, UBLOCK, False), False)
+        disabled = self.message("filterDisabled")
+        off = self.filter_until(lambda now: now["line"] == disabled, 15)
+        self.assertEqual((off["level"], off["summary"]), ("warn", "warn"), off)
+        self.assertEqual((off["row"]["text"], off["row"]["level"]), (f"{name}: {disabled}", "warn"), off)
+        self.assertNotEqual(off["row"]["mark"], on["row"]["mark"], "the warning mark, not the positive one")
+        self.assertEqual(off["said"], f"{name}: {disabled}")
+        self.shoot("firstrun-welcome-filter-off")
+        self.assertIs(self.chrome_async(self.UBLOCK_ON, UBLOCK, True), True)
+        back = self.filter_until(lambda now: now["level"] == "ok", 60)
+        self.assertEqual((back["row"]["text"], back["row"]["level"]), (f"{name}: {back['line']}", "ok"), back)
+        self.assertEqual(back["row"]["mark"], on["row"]["mark"])
 
 
 if __name__ == "__main__":

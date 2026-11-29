@@ -26,6 +26,11 @@ function show(key, text, level = "ok") {
   for (const copy of document.querySelectorAll(`[data-copy="${key}"]`)) {
     copy.textContent = text;
   }
+  // A row that names the fact (the first run's welcome) follows it, words and mark together (#945).
+  for (const row of document.querySelectorAll(`[data-fact="${key}"]`)) {
+    row.textContent = `${el.previousElementSibling.textContent}: ${text}`;
+    row.dataset.level = level;
+  }
 }
 
 async function setting(api) {
@@ -83,12 +88,17 @@ function showFilter(ublock, ready) {
    a slow page read cannot put "loading" back over "active". A change after the first reading (the poll, an
    install, the first run reading again) is said once in the polite status line beside the details, and the summary
    follows it once every fact has been read (a summary before would say unread facts are on); the first reading is
-   not said (SPA-23). The first run's "Tudo pronto" has its own status line: the details' card is hidden meanwhile. */
+   not said (SPA-23). The first run's "Tudo pronto" has its own status line: the details' card is hidden meanwhile.
+   A reading for an add-on event (`newer`) drops every reading that started before it, also one that ends first:
+   that one may have seen uBlock Origin before it was disabled or removed (#945). */
 let factsRead = false;
 let filterReads = 0;
 let filterShown = 0;
-async function readFilter() {
+async function readFilter(newer = false) {
   const read = ++filterReads;
+  if (newer) {
+    filterShown = read;
+  }
   const [ublock, ready] = await Promise.all([extension(UBLOCK_ID), filtering()]);
   if (read < filterShown) {
     return;
@@ -97,13 +107,17 @@ async function readFilter() {
   const line = document.querySelector('[data-status="filter"]');
   const before = line.dataset.level ? line.textContent : null;
   showFilter(ublock, ready);
-  if (before !== null && line.textContent !== before) {
+  if (line.textContent === before) {
+    return;
+  }
+  if (before !== null) {
     for (const id of ["filter-now", "firstrun-filter-now"]) {
       document.getElementById(id).textContent = `${line.previousElementSibling.textContent}: ${line.textContent}`;
     }
-    if (factsRead) {
-      summarise();
-    }
+  }
+  // Also the first line shown, when the page's first reading was dropped for an event's (#945).
+  if (factsRead) {
+    summarise();
   }
 }
 
@@ -111,7 +125,7 @@ async function readFilter() {
 for (const event of ["onInstalled", "onEnabled", "onDisabled", "onUninstalled"]) {
   browser.management[event]?.addListener(info => {
     if (info?.id === UBLOCK_ID) {
-      readFilter();
+      readFilter(true);
     }
   });
 }
@@ -799,9 +813,10 @@ async function firstRun() {
   document.getElementById("firstrun-facts").replaceChildren(
     // Tracking protection and HTTPS-Only are settings, read at once: listed as they are, also when one is off.
     // The content filter is installed in the first seconds of a new profile: listed here only once it is there,
-    // and reported where it is checked again ("Tudo pronto" and the new tab) while it is not.
+    // and reported where it is checked again ("Tudo pronto" and the new tab) while it is not. A listed row follows
+    // its fact (show()): a filter disabled or removed while the welcome is shown is not left "active" (#945).
     ...["tracking", "https", "filter"].filter(key => key !== "filter" || fact(key).dataset.level === "ok")
-      .map(key => h("li", { "data-level": fact(key).dataset.level, text: factLine(key) })),
+      .map(key => h("li", { "data-level": fact(key).dataset.level, "data-fact": key, text: factLine(key) })),
     h("li", { "data-level": "ok", text: t("firstrunNothingSent") })
   );
   // The band as it is in this window, drawn small: this profile, and its state in the band's own words.
