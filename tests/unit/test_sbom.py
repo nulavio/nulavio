@@ -312,7 +312,7 @@ class SerialTest(unittest.TestCase):
     a release make name the revision they were made from, with the serial derived from it, as before."""
 
     def test_two_inventories_never_share_a_serial(self):
-        lock = json.loads(sbom.LOCK.read_text())
+        lock = json.loads(sbom.LOCK.read_text(encoding="utf-8"))
         bumped = json.loads(json.dumps(lock))
         bumped["extensions"][0]["version"] += ".1"
         rehashed = json.loads(json.dumps(lock))
@@ -337,6 +337,16 @@ class SerialTest(unittest.TestCase):
             run("--committed"),
             "regenerate it: python3 -I scripts/release/sbom.py --committed > sbom/nulavio-preview.cdx.json",
         )
+
+    def test_the_preview_does_not_depend_on_the_locale(self):
+        """The lock holds names beyond ASCII (1Password's en dash). Read in the locale's encoding, a Latin-1
+        locale changed the committed copy and its serial (OpenCodeReview, round 2): every text read is UTF-8."""
+        strict = [sys.executable, "-I", "-X", "warn_default_encoding", "-W", "error::EncodingWarning", str(SCRIPT)]
+        for args in ((), ("--committed",)):
+            with self.subTest(args=args):
+                result = subprocess.run([*strict, *args], capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), run(*args))
 
     def test_ci_and_release_sboms_still_name_their_revision(self):
         """Unchanged by #920: what CI attaches and a release publishes say where they come from."""
@@ -394,7 +404,7 @@ class ExtensionLockTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.lock = json.loads(sbom.LOCK.read_text())["extensions"]
+        cls.lock = json.loads(sbom.LOCK.read_text(encoding="utf-8"))["extensions"]
 
     def test_the_committed_sbom_names_the_locked_extensions(self):
         committed = json.loads((ROOT / "sbom" / "nulavio-preview.cdx.json").read_text())
@@ -406,7 +416,7 @@ class ExtensionLockTest(unittest.TestCase):
 
     def test_licenses_md_names_the_locked_extensions(self):
         rows = {}
-        for line in (ROOT / "LICENSES.md").read_text().splitlines():
+        for line in (ROOT / "LICENSES.md").read_text(encoding="utf-8").splitlines():
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
             if line.startswith("|") and len(cells) >= 2:
                 rows[cells[0]] = cells[1]

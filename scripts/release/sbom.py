@@ -150,7 +150,7 @@ def content_serial(bom: dict) -> str:
 def git_revision() -> str | None:
     try:
         return subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", check=True
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -356,7 +356,7 @@ def main() -> int:
         return 0
     if args.gradle_dependencies or args.apk:
         parser.error("--gradle-dependencies and --apk need --companion")
-    lock = json.loads(LOCK.read_text())
+    lock = json.loads(LOCK.read_text(encoding="utf-8"))
     content_filter = json.loads((LOCK.parent / "content-filter.json").read_text(encoding="utf-8"))
     components = [
         {
