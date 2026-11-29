@@ -1140,6 +1140,19 @@ class MalformedInputTest(TempHome):
         self.assertIn("-\\xff/", shown)
         doctor.to_json(denied + linked).encode("utf-8")  # what `doctor --json` prints
 
+    def test_doctor_reports_a_refused_guard_file_under_a_path_that_is_not_utf8(self):
+        # #962 round 3: the Guard's refusal names the path; with a byte that is not UTF-8 in NULAVIO_HOME the
+        # report stays UTF-8, as `main` gave a clean refusal there and not a traceback.
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": os.fsdecode(bytes(self.home) + b"-\xff")}):
+            prof = profile.create("odd")
+            prof.path.joinpath("user.js").symlink_to(self.home / "elsewhere.js")
+            checks = [c for c in doctor.check_guard(prof) if c.status == "fail"]
+        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        self.assertEqual(len(checks), 1, checks)
+        self.assertIn(f"{shown}/user.js", checks[0].detail)
+        self.assertIn("-\\xff/", checks[0].detail)
+        doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
+
     def test_an_explicit_null_extension_name_or_version_is_reported(self):
         # #947: a key that is there with null is damaged, like a number; a key that is not there is not.
         for entry in ({"version": None, "defaultLocale": {"name": "X"}}, {"version": "1", "defaultLocale": {"name": None}}):

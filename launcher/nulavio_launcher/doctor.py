@@ -488,7 +488,7 @@ def check_guard(prof: profile.Profile) -> list[Check]:
     except (paths.UnsafePathError, profile.ProfileError, prefs.PrefFileError, OSError) as exc:
         # Such as another user's file the launcher cannot open (PermissionError), or a pending pref whose name
         # prefs.js cannot hold: `run` stops on the same error.
-        return [Check("guard", prof.name, "fail", f"{exc}; `nulavio run` refuses to start this profile")]
+        return [Check("guard", prof.name, "fail", _printable(f"{exc}; `nulavio run` refuses to start this profile"))]
     checks = []
     for finding in findings:
         status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
