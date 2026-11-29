@@ -9,7 +9,9 @@ encrypted profile is in tests/integration/test_vault_profiles.py.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -761,6 +763,147 @@ class VaultFolderTest(StorageCase):
                 self.assert_refused(lambda prof=prof: profiles.container(prof))
                 self.assertEqual((staging / "prefs.js").read_text(), "the only copy")
                 self.assertEqual(list(prof.path.iterdir()), [])
+
+    # -- #954: a P.vault that is a link or not a folder ----------------------------------------------------------
+
+    def _broken_vault_folder(self, prof: profile.Profile, kind: str) -> None:
+        root = storage.Container(prof.path).root
+        if kind == "file":
+            root.write_text("{}")
+        else:
+            os.symlink(self.tmp / "nowhere", root)
+
+    def test_a_vault_folder_that_is_a_dangling_link_or_a_file_is_refused_not_read_as_a_plain_profile(self):
+        # A broken restore, not a profile that is not protected: status, is_encrypted and `nulavio run` refuse it with
+        # the Vault's message, and nothing is written into P. A profile with no P.vault at all stays a plain one, and
+        # the other profiles are still listed.
+        env = self.fake_engine()
+        self.stop_file.touch()  # the stand-in engine, were it started, would write into P and exit at once
+        other = profile.create("other")
+        self.encrypted_profile("locked")
+        for kind in ("dangling-link", "file"):
+            with self.subTest(kind=kind):
+                prof = profile.get(f"broken-{kind}")
+                prof.path.mkdir(mode=0o700)
+                (prof.path / "prefs.js").write_text("the person's own")
+                self._broken_vault_folder(prof, kind)
+                before = sorted(p.name for p in prof.path.iterdir())
+                self.assert_refused(lambda prof=prof: profiles.status(prof))
+                self.assert_refused(lambda prof=prof: profiles.is_encrypted(prof))
+                run = self.nulavio("run", "--profile", prof.name, env=env)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn(vault_cli.MESSAGES["storage-failed"], run.stderr)
+                self.assertEqual(sorted(p.name for p in prof.path.iterdir()), before)  # no user.js, no engine
+                self.assertEqual((prof.path / "prefs.js").read_text(), "the person's own")
+                self.assertFalse((self.tmp / "nowhere").exists())
+                # The helper's answer says so too.
+                answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof.path)}))
+                self.assertEqual(json.loads(answer.stdout), {"error": "storage-failed"}, answer.stderr)
+        self.assertFalse(profiles.status(other)["encrypted"])
+        self.assertFalse(profiles.is_encrypted(other))
+        listed = self.nulavio("vault", "status", "--json")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        items = {item["profile"]: item for item in json.loads(listed.stdout)}
+        self.assertEqual(items["broken-dangling-link"], {"profile": "broken-dangling-link", "error": "storage-failed"})
+        self.assertEqual(items["broken-file"], {"profile": "broken-file", "error": "storage-failed"})
+        self.assertFalse(items["other"]["encrypted"])
+        self.assertTrue(items["locked"]["encrypted"] and items["locked"]["locked"])
+        text = self.nulavio("vault", "status")
+        self.assertRegex(text.stdout, r"(?m)^other +not encrypted$")
+        self.assertRegex(text.stdout, r"(?m)^locked +locked ")
+        self.assertIn(vault_cli.MESSAGES["storage-failed"], text.stdout)
+        names = self.nulavio("profile", "list")
+        for name in ("other", "locked", "broken-dangling-link", "broken-file"):
+            self.assertRegex(names.stdout, rf"(?m)^{name} ")
+
+    @staticmethod
+    def _exists_as_on_python_3_12(path: Path, *, follow_symlinks: bool = True) -> bool:
+        """Path.exists() before Python 3.14: an error other than "not there" (EACCES) is raised, not read as False."""
+        try:
+            path.stat(follow_symlinks=follow_symlinks)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+                return False
+            raise
+        except ValueError:
+            return False
+        return True
+
+    @unittest.skipIf(os.geteuid() == 0, "root looks into every folder")
+    def test_a_lock_still_closes_an_open_profile_whose_vault_folder_is_a_link_to_a_folder_it_cannot_search(self):
+        # The round-3 point of #952 kept on #954: with P.vault refused, an interrupted new key is not looked for
+        # through it (on Python 3.11 to 3.13 the look raised PermissionError there and the lock stopped, the profile
+        # left open); the lock request and the watcher unmount it.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        aside = self.tmp / "work.vault-aside"
+        unsearchable = self.tmp / "unsearchable"
+        unsearchable.mkdir(mode=0o600)
+        for after_exit in (False, True):
+            with self.subTest(after_exit=after_exit):
+                profiles.unlock(prof, password=PASSWORD).lock()
+                self.assertTrue(box.mounted())
+                os.rename(box.root, aside)
+                os.symlink(unsearchable, box.root)
+                try:
+                    with mock.patch.object(Path, "exists", self._exists_as_on_python_3_12):
+                        with self.assertRaises(PermissionError):  # what main met in recover_rekey()
+                            (box.root / storage.REKEY).exists()
+                        profiles.lock(prof, after_exit=after_exit)
+                    self.assertFalse(box.mounted())
+                    self.assertEqual(mode(prof.path), 0o500)
+                finally:
+                    box.root.unlink()
+                    os.rename(aside, box.root)
+
+    def test_the_lock_on_exit_watcher_is_still_started_for_an_open_profile_whose_vault_folder_is_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        aside = self.tmp / "work.vault-aside"
+        os.rename(box.root, aside)
+        os.symlink(self.tmp / "nowhere", box.root)
+        request = {"op": "lock-on-exit", "path": str(prof.path)}
+        with mock.patch.object(vault_cli, "spawn_autolock") as spawn:
+            self.assert_refused(lambda: vault_cli.api_request(request))  # closed: refused, nothing watched
+            spawn.assert_not_called()
+            box.root.unlink()
+            os.rename(aside, box.root)
+            profiles.unlock(prof, password=PASSWORD).lock()
+            os.rename(box.root, aside)
+            os.symlink(self.tmp / "nowhere", box.root)
+            self.assertEqual(vault_cli.api_request(request), {"watching": True})  # open: closed once its engine exits
+            spawn.assert_called_once()
+        profiles.lock(prof)
+        self.assertFalse(box.mounted())
+
+    def test_a_protection_that_fails_leaves_no_computer_login_entry(self):
+        # The round-3 point of #952 kept on #954: the keyring entry was stored before the protection was refused, and
+        # stayed there on every try.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        root = storage.Container(prof.path).root
+        with mock.patch.object(vault_cli, "keyring", return_value=keyring):
+            for kind in ("dangling-link", "file"):
+                with self.subTest(kind=kind):
+                    self._broken_vault_folder(prof, kind)
+                    request = {"op": "encrypt", "path": str(prof.path), "password": PASSWORD, "keyring": True}
+                    self.assert_refused(lambda request=request: vault_cli.api_request(request))
+                    self.assertEqual(keyring.items, {})
+                    root.unlink()
+            # Any other failure of the protection takes the entry back too, for the helper and `nulavio vault encrypt`.
+            failing = mock.patch.object(vault_cli, "encrypt_existing", side_effect=storage.StorageError("storage-failed"))
+            with failing, self.assertRaises(storage.StorageError):
+                vault_cli.api_request({"op": "encrypt", "path": str(prof.path), "keyring": True})
+            self.assertEqual(keyring.items, {})
+            args = argparse.Namespace(name="work", path=None, no_password=True, keyring=True, password_stdin=False)
+            with failing, self.assertRaises(storage.StorageError):
+                vault_cli._encrypt(args)
+            self.assertEqual(keyring.items, {})
+            # And one that succeeds keeps it: the profile opens with it.
+            vault_cli.api_request({"op": "encrypt", "path": str(prof.path), "keyring": True})
+            self.assertEqual(len(keyring.items), 1)
+            profiles.unlock(prof, keyring=keyring).lock()
+            profiles.lock(prof)
 
 
 class OverlappingUnlockTest(StorageCase):

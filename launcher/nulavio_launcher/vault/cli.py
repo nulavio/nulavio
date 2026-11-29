@@ -220,23 +220,41 @@ def _encrypt(args) -> int:
     if not args.no_password and password is None:
         _err("no terminal to ask for a password; use --password-stdin")
         return 1
-    box = Container(prof.path)
-    vault = Vault.create(box.vault_path)
-    try:
-        if password:
-            vault.add_password(password)
-        if args.keyring:
-            add_os_keyring(vault, keyring(), label="computer login")
-        if not vault.envelopes():
-            raise VaultError("no-method", "choose a password, the OS keyring, or both")
-        code = vault.add_recovery_code()
-        encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
-    finally:
-        vault.lock()
+    code = _protect(prof, password, with_keyring=args.keyring)
     print(f"Profile '{prof.name}' is now encrypted and locked.")
     print("The old unencrypted files were deleted; on SSDs and in backups, fragments may remain.")
     print(f"\nRecovery code (shown once):\n\n    {code}\n")
     return 0
+
+
+def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool) -> str:
+    """Protect an existing profile (`nulavio vault encrypt`, the helper's `encrypt`); returns the recovery code.
+    The caller has asked is_encrypted() first, which refuses a P.vault that is a link or not a folder before any
+    keyring entry is made (#954). A computer-login entry made here is taken back when the profile did not end up
+    protected: no key file is there after the failure (encrypt_existing() removes its own when it undoes)."""
+    box = Container(prof.path)
+    vault = Vault.create(box.vault_path)
+    made = None
+    try:
+        if password:
+            vault.add_password(password)
+        if with_keyring:
+            store = keyring()
+            made = add_os_keyring(vault, store, label="computer login")
+        if not vault.envelopes():
+            raise VaultError("no-method", "choose a password, the OS keyring, or both")
+        code = vault.add_recovery_code()
+        encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
+    except BaseException:
+        if made is not None and not os.path.lexists(box.vault_path):
+            try:
+                store.clear(made.data["attributes"])
+            except (VaultError, OSError) as exc:
+                log_event("vault.keyring-left", code=getattr(exc, "code", type(exc).__name__))
+        raise
+    finally:
+        vault.lock()
+    return code
 
 
 def _unlock(args) -> int:
@@ -269,12 +287,24 @@ def _lock(args) -> int:
 
 
 def _status(args) -> int:
-    targets = [target(args)] if (args.name or args.path) else profile.list_profiles()
-    items = [profiles.status(t) for t in targets]
+    if args.name or args.path:
+        items = [profiles.status(target(args))]
+    else:
+        items = []
+        for prof in profile.list_profiles():
+            try:
+                items.append(profiles.status(prof))
+            except StorageError as exc:
+                # One whose P.vault is refused is said, and the others are still listed (#954).
+                items.append({"profile": prof.name, "error": exc.code})
+    refused = any("error" in item for item in items)
     if args.json:
         print(json.dumps(items, indent=2))
-        return 0
+        return 1 if refused else 0
     for item in items:
+        if "error" in item:
+            print(f"{item['profile']:16} {MESSAGES.get(item['error'], item['error'])}")
+            continue
         if not item["encrypted"]:
             print(f"{item['profile']:16} not encrypted")
             continue
@@ -285,7 +315,7 @@ def _status(args) -> int:
         if key.get("last_removal"):  # what a removal left behind, and what ends it (ADR 0015)
             print(f"{'':16} a method was removed or replaced on {key['last_removal'][:10]}; a copy of the key file from before")
             print(f"{'':16} still opens the files with it until the profile gets a new key: nulavio vault rekey")
-    return 0
+    return 1 if refused else 0
 
 
 def _change(args) -> int:
@@ -532,7 +562,15 @@ def api_request(request: dict) -> dict:
         # "Bloquear agora" for the profile that is open in this browser (UX4): the Shell quits the
         # browser next; this watcher locks the volume once the engine is gone, even if none was
         # started at unlock. A second watcher finds it already locked and stops.
-        if not profiles.is_encrypted(prof):
+        try:
+            encrypted = profiles.is_encrypted(prof)
+        except StorageError:
+            # P.vault refused (#954): an open profile is still closed once its engine is gone, as a lock request
+            # closes it; a closed one is refused.
+            if not profiles.container(prof, closing=True).mounted():
+                raise
+            encrypted = True
+        if not encrypted:
             raise VaultError("not-encrypted")
         spawn_autolock(prof)
         return {"watching": True}
@@ -568,20 +606,8 @@ def api_request(request: dict) -> dict:
             raise VaultError("exists")
         if prof.running_pid():
             raise profile.ProfileInUse("in-use")
-        box = Container(prof.path)
-        vault = Vault.create(box.vault_path)
-        try:
-            if request.get("password"):
-                vault.add_password(str(request["password"]))
-            if request.get("keyring"):
-                add_os_keyring(vault, keyring(), label="computer login")
-            if not vault.envelopes():
-                raise VaultError("no-method")
-            code = vault.add_recovery_code()
-            encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
-        finally:
-            vault.lock()
-        return {"recovery_code": code}
+        password = str(request["password"]) if request.get("password") else None
+        return {"recovery_code": _protect(prof, password, with_keyring=bool(request.get("keyring")))}
     if op == "rekey-check":
         # What a new key would need, before anything is asked (ADR 0015).
         box = profiles.container(prof)

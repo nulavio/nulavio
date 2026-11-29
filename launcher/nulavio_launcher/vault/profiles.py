@@ -39,11 +39,20 @@ RECOVERED = {
 
 
 def container(prof: profile.Profile, *, closing: bool = False) -> Container:
-    # Every launcher path that touches a protected profile comes here first. P.vault put back with a broader mode
-    # (0644: nothing in it can be looked up by name) is made 0700 before anything in it is looked for; a refusal
-    # (a link, not a folder, another user's) is left to the calls below that read or lock (#952 review, round 2).
-    with contextlib.suppress(storage.StorageError):
+    # Every launcher path that touches a protected profile comes here first, and P.vault is checked before anything
+    # in it is looked for. Put back with a broader mode (0644: nothing in it can be looked up by name), it is made
+    # 0700. A link (one that leads nowhere too), not a folder or another user's is refused ("storage-failed"): a
+    # broken restore, never a profile that is not protected, whose files `nulavio run` would write (#954). A missing
+    # one is a plain profile. Only `closing` (a lock request, the watcher) goes on past a refusal, so that an open
+    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then.
+    refused = False
+    try:
         Container(prof.path).check_root()
+    except storage.UnsafeVaultPath as exc:
+        if not closing:
+            raise
+        log.event("vault.folder-refused", profile=prof.name, code=exc.code)
+        refused = True
     try:
         outcome = recover_interrupted(prof.path)
     except storage.UnsafeVaultPath as exc:
@@ -58,7 +67,9 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
         print("nulavio: " + RECOVERED[outcome].format(name=prof.name), file=sys.stderr)  # never stdout: a helper's protocol
-    outcome = recover_rekey(prof.path)
+    # An interrupted new key is settled under the state lock, which a refused P.vault never gives: left for later,
+    # unlooked-for, since the look would go through the link and can fail there (EACCES on Python 3.11 to 3.13).
+    outcome = None if refused else recover_rekey(prof.path)
     if outcome:
         log.event("vault.rekey-recovered", profile=prof.name, outcome=outcome)
     box = Container(prof.path)
