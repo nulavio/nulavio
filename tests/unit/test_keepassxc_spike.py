@@ -1,4 +1,5 @@
-"""The KeePassXC native-messaging step presses Connect again when the association dialog does not come (#498)."""
+"""The KeePassXC native-messaging step presses Connect again when the association dialog does not come (#498), and
+waits for the extension to store its key before it opens the popup again (#815)."""
 
 from __future__ import annotations
 
@@ -16,6 +17,15 @@ NOT_CONFIGURED = {"text": "Not configured", "buttons": [{"id": "c", "text": "Con
 
 
 def instant_wait(predicate, timeout=0.0, interval=0.0):
+    return predicate()
+
+
+def polling_wait(predicate, timeout=0.0, interval=0.0):
+    """harness.wait_until without the clock: up to ten reads."""
+    for _ in range(10):
+        value = predicate()
+        if value:
+            return value
     return predicate()
 
 
@@ -132,6 +142,74 @@ class WatcherTest(unittest.TestCase):
         ):
             watcher.run()
         self.assertEqual(len(watcher.actions), 1)
+
+    def test_dialog_that_stays_open_is_reported(self):
+        watcher = spike.DialogWatcher({})
+        reads = []
+
+        def windows():
+            reads.append(1)
+            if len(reads) > 3:
+                watcher.stop.set()
+            return {"7": "KeePassXC - Association"}
+
+        watcher.windows = windows
+        with (
+            mock.patch.object(spike, "run", lambda cmd, **kw: None),
+            mock.patch.object(spike.time, "sleep", lambda s: None),
+            mock.patch.object(spike.harness, "wait_until", instant_wait),
+        ):
+            watcher.run()
+        self.assertEqual(watcher.actions, ["association dialog 'KeePassXC - Association': named key and confirmed, stayed open"])
+        self.assertTrue(any("still open" in line for line in watcher.timeline), watcher.timeline)
+
+    def test_dialog_is_pictured_after_the_name_and_before_it_is_confirmed(self):
+        watcher = spike.DialogWatcher({})
+        order = []
+        rounds = iter([{"7": "KeePassXC - New key association request"}, {}])
+
+        def windows():
+            try:
+                return next(rounds)
+            except StopIteration:
+                watcher.stop.set()
+                return {}
+
+        watcher.windows = windows
+        watcher.screenshot = lambda label: order.append(f"screenshot {label}")
+        with (
+            mock.patch.object(spike, "run", lambda cmd, **kw: order.append(f"{cmd[1]} {cmd[-1]}")),
+            mock.patch.object(spike.time, "sleep", lambda s: None),
+        ):
+            watcher.run()
+        self.assertEqual(order, ["windowfocus 7", f"type {spike.KEY_NAME}", "screenshot association-dialog", "key Return"])
+        self.assertEqual(
+            watcher.actions, ["association dialog 'KeePassXC - New key association request': named key and confirmed"]
+        )
+
+
+class WaitUntilStoredTest(unittest.TestCase):
+    def wait(self, reads):
+        reads = list(reads)
+
+        def read_keys():
+            return reads.pop(0) if len(reads) > 1 else reads[0]
+
+        with mock.patch.object(spike.harness, "wait_until", polling_wait):
+            return spike.wait_until_stored(read_keys)
+
+    def test_the_named_key_ends_the_wait(self):
+        result = self.wait([[], ["laptop"], ["laptop", spike.KEY_NAME]])
+        self.assertEqual(result, {"stored": True, "keys": ["laptop", spike.KEY_NAME]})
+
+    def test_another_key_is_not_this_association(self):
+        result = self.wait([["laptop"]])
+        self.assertEqual(result, {"stored": False, "keys": ["laptop"]})
+
+
+class ScreenshotTest(unittest.TestCase):
+    def test_no_display_gives_no_picture(self):
+        self.assertIsNone(spike.x_screenshot(":815-no-such-display"))
 
 
 if __name__ == "__main__":

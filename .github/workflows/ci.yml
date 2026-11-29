@@ -213,9 +213,12 @@ jobs:
             sh -c 'cp -r /src "$HOME/nulavio" && cd "$HOME/nulavio" && python3 -I tests/run.py integration'
       - name: KeePassXC native messaging end to end (throwaway database)
         if: matrix.image == 'fedora-itest'
+        # Its report, popup captures and the X screen at the dialog and at a failure go up with the artifacts (#815).
         run: |
-          docker run --rm --security-opt seccomp=unconfined -v "$GITHUB_WORKSPACE":/src:ro "nulavio-$IMAGE" \
-            sh -c 'cp -r /src "$HOME/nulavio" && cd "$HOME/nulavio" && python3 -I scripts/research/keepassxc_native_messaging_spike.py'
+          mkdir -p artifacts/keepassxc && chmod 777 artifacts/keepassxc
+          docker run --rm --security-opt seccomp=unconfined -v "$GITHUB_WORKSPACE":/src:ro \
+            -v "$GITHUB_WORKSPACE/artifacts/keepassxc":/artifacts "nulavio-$IMAGE" \
+            sh -c 'cp -r /src "$HOME/nulavio" && cd "$HOME/nulavio" && python3 -I scripts/research/keepassxc_native_messaging_spike.py --artifacts /artifacts'
       - name: Verify Mozilla release signature for the tested engine version
         run: |
           version=$(docker run --rm "nulavio-$IMAGE" sh -c 'firefox --version 2>/dev/null' | awk '{print $3}')

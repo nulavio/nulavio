@@ -16,10 +16,13 @@ Steps:
  4. a Nulavio profile created by the launcher with provider "keepassxc" and
     the pinned official KeePassXC-Browser extension;
  5. popup state before association, association dialog answered by xdotool
-    (simulating the user clicking "Save and allow access"), popup state after;
+    (simulating the user clicking "Save and allow access"), the key the extension
+    stores for it, popup state after;
  6. autofill of the fixture login page.
 
-Only throwaway data is used. The report is printed as JSON.
+Only throwaway data is used. The report is printed as JSON, and saved with the
+popup captures and pictures of the X screen (the dialog, and the screen at a
+failure) in --artifacts.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ DB_PASSWORD = "nulavio-spike-db-only"  # throwaway database, never a real secret
 ENTRY_USER = "alice.fixture"
 ENTRY_PASSWORD = "Fixture-Only-9b1d"  # noqa: S105
 EXT_ID = "keepassxc-browser@keepassxc.org"
+KEY_NAME = "nulavio-spike"  # the name typed into KeePassXC's association dialog
 
 EXT_INFO = """
 const {ExtensionParent} = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
@@ -73,6 +77,25 @@ class DialogWatcher(threading.Thread):
         self.titles: set[str] = set()  # every title a window had, for the report: a window can be renamed after it opens
         self.actions: list[str] = []
         self.stop = threading.Event()
+        self.gone: set[str] = set()
+        self.started = time.monotonic()
+        self.timeline: list[str] = []  # when each window opened, was renamed or closed, and what was done (#815)
+        self.screenshot = None  # callable(label): a picture of the X screen for the report, set by main()
+
+    def note(self, text: str) -> None:
+        self.timeline.append(f"{time.monotonic() - self.started:6.1f}s {text}")
+
+    def confirm(self, wid: str, keys: list[str], label: str) -> bool:
+        """Presses `keys` in the dialog and waits for it to close: a dialog still open did not take them."""
+        run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
+        for key in keys[:-1]:
+            run(["xdotool", "type", "--window", wid, "--delay", "40", key], env=self.env)
+        if self.screenshot:
+            self.screenshot(label)  # what the dialog holds just before it is confirmed
+        run(["xdotool", "key", "--window", wid, keys[-1]], env=self.env)
+        closed = bool(harness.wait_until(lambda: wid not in self.windows(), timeout=15, interval=0.3))
+        self.note(f"window {wid} {'closed' if closed else 'still open 15 s after it was confirmed'}")
+        return closed
 
     def windows(self) -> dict[str, str]:
         out = run(["xdotool", "search", "--onlyvisible", "--name", "."], env=self.env).stdout.split()
@@ -83,11 +106,16 @@ class DialogWatcher(threading.Thread):
 
     def run(self) -> None:
         while not self.stop.is_set():
-            for wid, name in self.windows().items():
+            current = self.windows()
+            for wid in [w for w in self.seen if w not in current and w not in self.gone]:
+                self.gone.add(wid)
+                self.note(f"window {wid} gone")
+            for wid, name in current.items():
                 # A dialog can open under a generic title and get its own a moment later (slow runners), so a window
                 # is looked at again whenever its title changes, and answered once.
                 if self.seen.get(wid) == name:
                     continue
+                self.note(f"window {wid} '{name}'")
                 self.seen[wid] = name
                 self.titles.add(name)
                 lowered = name.lower()
@@ -96,16 +124,15 @@ class DialogWatcher(threading.Thread):
                 if "association" in lowered or "associate" in lowered:
                     self.answered.add(wid)
                     time.sleep(0.8)
-                    run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
-                    run(["xdotool", "type", "--window", wid, "--delay", "40", "nulavio-spike"], env=self.env)
-                    run(["xdotool", "key", "--window", wid, "Return"], env=self.env)
-                    self.actions.append(f"association dialog '{name}': named key and confirmed")
+                    closed = self.confirm(wid, [KEY_NAME, "Return"], "association-dialog")
+                    self.actions.append(
+                        f"association dialog '{name}': named key and confirmed" + ("" if closed else ", stayed open")
+                    )
                 elif "access" in lowered or "request" in lowered:
                     self.answered.add(wid)
                     time.sleep(0.8)
-                    run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
-                    run(["xdotool", "key", "--window", wid, "Return"], env=self.env)
-                    self.actions.append(f"access dialog '{name}': pressed default button")
+                    closed = self.confirm(wid, ["Return"], "access-dialog")
+                    self.actions.append(f"access dialog '{name}': pressed default button" + ("" if closed else ", stayed open"))
             time.sleep(0.4)
 
 
@@ -157,6 +184,49 @@ def settle_popup(open_popup, press_reload, close_popup, max_reloads: int = 4, pa
         close_popup()
 
 
+# The keys KeePassXC-Browser keeps, read from its storage in the parent process: reading them sends nothing to
+# KeePassXC, unlike opening the popup (#815).
+STORED_KEYS = """
+const resolve = arguments[arguments.length - 1];
+(async () => {
+  const {ExtensionParent} = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
+  const {ExtensionStorageIDB} = ChromeUtils.importESModule("resource://gre/modules/ExtensionStorageIDB.sys.mjs");
+  const ext = ExtensionParent.GlobalManager.getExtension(arguments[0]);
+  const db = await ExtensionStorageIDB.open(ExtensionStorageIDB.getStoragePrincipal(ext));
+  const ring = (await db.get("keyRing")).keyRing || {};
+  return Object.values(ring).map(k => k.id);
+})().then(resolve, e => resolve(["error: " + e]));
+"""
+
+
+def stored_keys(m) -> list[str]:
+    """The names of the keys KeePassXC-Browser has stored, one per database it is associated with."""
+    m.set_context("chrome")
+    try:
+        return m.execute_async(STORED_KEYS, [EXT_ID]) or []
+    except Exception as exc:  # the report says why the keys could not be read; the later steps still decide
+        return [f"error: {exc}"[:200]]
+    finally:
+        m.set_context("content")
+
+
+def wait_until_stored(read_keys, timeout: float = 30.0) -> dict:
+    """Waits for the extension to store the key named in KeePassXC's dialog: that is when the association is done.
+
+    The popup is opened again only then, so it does not ask KeePassXC for its status while KeePassXC is still
+    storing the key and saving the database. The keys found go in the report: a run that fails after this tells an
+    association that was never stored (KeePassXC refused it, or the extension did not keep it) from a connection
+    lost afterwards (#815). `read_keys()` returns the stored key names.
+    """
+    keys: list[str] = []
+
+    def stored():
+        keys[:] = read_keys()
+        return KEY_NAME in keys
+
+    return {"stored": bool(harness.wait_until(stored, timeout=timeout, interval=0.5)), "keys": keys}
+
+
 POPUP_STATE = (
     "return {text: (document.body.innerText || '').trim().slice(0, 400),"
     " buttons: [...document.querySelectorAll('button')].filter(b => b.offsetParent !== null)"
@@ -182,6 +252,53 @@ def popup_state(m, url: str, label: str, artifacts: Path, settle: float = 30.0) 
     state = harness.wait_until(answered, timeout=settle, interval=0.5) or m.execute(POPUP_STATE)
     (artifacts / f"keepassxc-popup-{label}.png").write_bytes(m.screenshot_png())
     return {"handle": handle, **state}
+
+
+def x_screenshot(display: str) -> bytes | None:
+    """A PNG of the X screen, read with libX11 (xdotool's own library), or None when it cannot be read."""
+    import ctypes
+    import struct
+    import zlib
+
+    class XImage(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_int) for n in ("width", "height", "xoffset", "format")] + [("data", ctypes.c_void_p)]
+        _fields_ += [(n, ctypes.c_int) for n in ("byte_order", "unit", "bit_order", "pad", "depth", "bytes_per_line", "bpp")]
+
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        return None
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XGetImage.restype = ctypes.POINTER(XImage)
+    x11.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
+    x11.XGetImage.argtypes += [ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    dpy = x11.XOpenDisplay(display.encode())
+    if not dpy:
+        return None
+    try:
+        image = x11.XGetImage(dpy, x11.XDefaultRootWindow(dpy), 0, 0, 1280, 800, 0xFFFFFFFF, 2)  # 2: ZPixmap
+        if not image or image.contents.bpp != 32:
+            return None
+        img = image.contents
+        raw = ctypes.string_at(img.data, img.bytes_per_line * img.height)
+    finally:
+        x11.XCloseDisplay(dpy)
+    rows = bytearray()
+    for y in range(img.height):
+        line = raw[y * img.bytes_per_line : y * img.bytes_per_line + img.width * 4]
+        rgb = bytearray(img.width * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = line[2::4], line[1::4], line[0::4]  # BGRX to RGB
+        rows += b"\x00" + rgb
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", img.width, img.height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
 
 
 def find_sockets(roots: list[Path]) -> list[Path]:
@@ -303,6 +420,18 @@ def main() -> int:
             kpx.stdin.close()
             procs.append(kpx)
             watcher = DialogWatcher(env)
+
+            def screenshot(label):
+                try:
+                    png = x_screenshot(env["DISPLAY"])
+                except Exception as exc:  # a picture for the report: its failure must not stop the step
+                    png = None
+                    watcher.note(f"screenshot {label} failed: {exc!r}")
+                if png:
+                    (args.artifacts / f"x-{label}.png").write_bytes(png)
+                    watcher.note(f"screenshot x-{label}.png")
+
+            watcher.screenshot = screenshot
             main_window = harness.wait_until(lambda: any("KeePassXC" in n for n in watcher.windows().values()), timeout=30)
             report["steps"]["keepassxc_running"] = bool(main_window)
             # The browser server is up once its socket accepts connections. Starting the
@@ -365,20 +494,32 @@ def main() -> int:
                 report["steps"]["association"] = connect_until_dialog(open_popup, press_connect, lambda: len(watcher.actions))
                 # Reloads pressed while retrying Connect count too: the report shows every recovery step.
                 report["steps"]["popup_reloads"] = reloads
+            # The association is done when the extension has stored the key named in the dialog. The popup that
+            # pressed Connect stays open until then, as it would in front of a person (#815).
+            watcher.note("waiting for the extension to store the key")
+            report["steps"]["association_stored"] = wait_until_stored(lambda: stored_keys(m))
+            watcher.note(f"stored keys: {report['steps']['association_stored']['keys']}")
             # The popup tab is closed, as a person would: with it open, the tab opened next is a background one
             # (the harness switches without focus) and its login page is not filled (#498).
             close_popup()
-            # The association is finished when a newly opened popup says so; a login page loaded
-            # before that is not filled.
+            # A newly opened popup asks KeePassXC for its status, and the extension gives each answer 500 ms. On a
+            # slow runner one can miss it even with the key stored; the extension then says "Cannot connect" with a
+            # Reload button, and stays so until Reload is pressed (#815, seen in 3 of 10 runs at half a CPU). It is
+            # pressed, as before the association, and counted in the report; the popup must still say "connected"
+            # and the login page must still be filled. A login page loaded before the popup says "connected" is not
+            # filled.
+            reloads = 0
             deadline = time.monotonic() + 60
             while True:
-                after = popup_state(m, info["popup"], "after", args.artifacts)
-                m.send("WebDriver:CloseWindow")
-                m.switch_to(m.window_handles()[0])
+                after = settle_popup(lambda: popup_state(m, info["popup"], "after", args.artifacts), reload_status, close_popup)
+                reloads += after.pop("reloads")
+                watcher.note(f"popup after: {after['text'][:60]!r}")
+                close_popup()
                 if "is connected" in after["text"] or time.monotonic() > deadline:
                     break
                 time.sleep(2)
             report["steps"]["popup_after_association"] = {k: after[k] for k in ("text", "buttons")}
+            report["steps"]["popup_reloads_after_association"] = reloads
 
             # 6. autofill on the fixture page (enable "auto-fill single entry" in the extension's own options)
             if info.get("options"):
@@ -421,10 +562,18 @@ def main() -> int:
             }
             (args.artifacts / "keepassxc-autofill.png").write_bytes(m.screenshot_png())
         finally:
+            failed = "autofill" not in report["steps"] or not all(report["steps"]["autofill"].values())
+            if failed:
+                # Read while KeePassXC, the proxy and the browser still run: after they are stopped below, the
+                # sockets are gone whatever happened (#815).
+                report["diagnostics_at_failure"] = diagnostics(runtime, work)
+                if watcher is not None and watcher.screenshot:
+                    watcher.screenshot("at-failure")
             if watcher is not None:
                 watcher.stop.set()
                 report["keepassxc_windows_seen"] = sorted(watcher.titles)
                 report["dialog_actions"] = watcher.actions
+                report["timeline"] = watcher.timeline
             if session is not None:
                 session.cleanup()
             for proc in reversed(procs):
@@ -433,8 +582,6 @@ def main() -> int:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-            if "autofill" not in report["steps"] or not all(report["steps"]["autofill"].values()):
-                report["diagnostics_at_end"] = diagnostics(runtime, work)
             shutil.rmtree(work, ignore_errors=True)
             if not report["xdg_runtime_dir_preset"]:
                 shutil.rmtree(runtime, ignore_errors=True)
