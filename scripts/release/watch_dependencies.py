@@ -369,6 +369,8 @@ class Net:
             with self._open(url, headers=headers, method="HEAD") as response:
                 return response.status, {k.lower(): v for k, v in response.headers.items()}
         except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:  # a redirect not followed (refused, say): its reason reaches the row (#987)
+                raise
             return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}
 
 

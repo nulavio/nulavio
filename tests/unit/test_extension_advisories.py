@@ -747,6 +747,24 @@ class ReplyTest(unittest.TestCase):
                     self.assertTrue(wires[url].closed)
                     self.assertEqual(asked, [url])
 
+    def test_a_registry_redirect_that_is_refused_keeps_its_reason_in_the_image_row(self):
+        # OpenCodeReview round 1 on #987: Net.head turned the refusal into "HTTP 302, no digest"
+        ref = "docker.io/library/ubuntu:26.10@sha256:" + "a" * 64
+        url = watch.manifest_url(ref)
+        for target, where in (
+            ("https://[SECRET/x?Signature=SECRET", "an address that cannot be read"),
+            ("http://x.example/", "http://x.example"),
+        ):
+            with self.subTest(target=target):
+                asked, wires = [], {}
+                https, plain = self.serve({url: (302, {"Location": target}, b"")}, asked, wires=wires)
+                with https, plain, self.assertRaises(urllib.error.HTTPError) as caught:
+                    watch.registry_digest(ref, watch.Net())
+                self.assertIn(f"refusing a redirect to {where} (only https://)", str(caught.exception))
+                self.assertNotIn("SECRET", str(caught.exception))
+                self.assertTrue(wires[url].closed)
+                self.assertEqual(asked, [url])
+
     def test_an_amo_redirect_is_judged_by_its_origin_not_its_spelling(self):
         # OpenCodeReview on #916: AMO's own origin with its default port, or its host in capitals, was refused
         block = watch.AMO + "blocklist/block/x/"
