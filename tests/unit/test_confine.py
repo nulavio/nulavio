@@ -1410,9 +1410,9 @@ class RealBubblewrapTest(unittest.TestCase):
 class RealBubblewrapFixtureTest(unittest.TestCase):
     """The fixture helper itself, which runs without bubblewrap."""
 
-    def test_a_fixture_folder_is_removed_even_when_resolving_it_fails(self):
-        # OpenCodeReview round 2 on #997: on Python 3.11 and 3.12, resolve() raises on a link loop. The folder is
-        # already made by then, so its removal is registered first.
+    def test_no_fixture_folder_is_left_when_resolving_tmpdir_fails(self):
+        # OpenCodeReview rounds 2 and 3 on #997: on Python 3.11 and 3.12, resolve() raises on a link loop. $TMPDIR
+        # is resolved before mkdtemp() now, so a failed resolve leaves no folder behind to remove.
         parent = Path(tempfile.mkdtemp(prefix="nv-confine-fixture-", dir=Path(tempfile.gettempdir()).resolve()))
         self.addCleanup(shutil.rmtree, parent, True)
         case = RealBubblewrapTest("test_a_confined_program_reaches_no_session_socket_and_no_other_profile")
