@@ -11,6 +11,9 @@ is not allowed there, so `dbus-daemon` never listened and the `GeckoProfileSessi
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -56,8 +59,12 @@ class PrepareTest(unittest.TestCase):
         got, calls = self.prepare(command)
         self.assertEqual(got, command)
         self.assertEqual(calls[1], ("run", "--dry-run", "--profile", "contrast", "--confined"))
-        # The overlay still reaches the profile, with the download folder whole.
-        self.assertIn(str(self.session.downloads), (self.session.profile_dir / "user.js").read_text())
+        # The overlay still reaches the profile, with the download folder whole (read back from its JS string,
+        # which escapes a quote or a backslash that TMPDIR may hold).
+        overlay = (self.session.profile_dir / "user.js").read_text(encoding="utf-8")
+        written = re.search(r'^user_pref\("browser\.download\.dir", (".*")\);$', overlay, re.MULTILINE)
+        self.assertIsNotNone(written, overlay)
+        self.assertEqual(json.loads(written.group(1)), str(self.session.downloads))
 
     def test_engine_command_reads_quotes_as_a_shell_would(self):
         self.assertEqual(harness.engine_command("/e --profile '/t/a b' 'it'\"'\"'s'\n"), ["/e", "--profile", "/t/a b", "it's"])
@@ -74,7 +81,12 @@ class PrivateBusAddressTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("dbus-daemon") and shutil.which("dbus-send"), "needs dbus-daemon and dbus-send")
     def test_a_bus_under_a_folder_with_a_space_starts_and_answers(self):
-        tmp = tempfile.TemporaryDirectory(prefix="nulavio bus ")
+        # A Unix socket path holds at most 107 bytes on Linux: under TMPDIR if it leaves room, else under /tmp.
+        tail = len("/nulavio bus ") + 8 + len("/run dir/bus")
+        base = next((b for b in (tempfile.gettempdir(), "/tmp") if len(os.fsencode(b)) + tail <= 107 and os.path.isdir(b)), None)
+        if base is None:
+            self.skipTest("no temporary folder short enough for a Unix socket path")
+        tmp = tempfile.TemporaryDirectory(prefix="nulavio bus ", dir=base)
         self.addCleanup(tmp.cleanup)
         run = Path(tmp.name) / "run dir"
         run.mkdir(mode=0o700)
@@ -88,12 +100,18 @@ class PrivateBusAddressTest(unittest.TestCase):
         self.addCleanup(daemon.wait, 10)
         self.addCleanup(daemon.terminate)
         self.assertTrue(harness.wait_until(socket.exists, timeout=10), "the private bus did not listen")
-        asked = subprocess.run(
-            ["dbus-send", f"--bus={harness.dbus_address(socket)}", "--print-reply", "--dest=org.freedesktop.DBus",
-             "/org/freedesktop/DBus", "org.freedesktop.DBus.GetId"],
-            capture_output=True, text=True, timeout=30, check=False,
-        )  # fmt: skip
-        self.assertEqual(asked.returncode, 0, asked.stderr)
+        asked = []
+
+        def answers() -> bool:
+            # The socket file exists from bind(); a connection is refused until listen(), so ask until it answers.
+            asked.append(subprocess.run(
+                ["dbus-send", f"--bus={harness.dbus_address(socket)}", "--print-reply", "--dest=org.freedesktop.DBus",
+                 "/org/freedesktop/DBus", "org.freedesktop.DBus.GetId"],
+                capture_output=True, text=True, timeout=30, check=False,
+            ))  # fmt: skip
+            return asked[-1].returncode == 0
+
+        self.assertTrue(harness.wait_until(answers, timeout=10), asked[-1].stderr)
 
 
 if __name__ == "__main__":

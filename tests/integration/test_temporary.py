@@ -374,10 +374,13 @@ class TemporaryFromTheLauncherTest(unittest.TestCase):
 
     def test_dry_run_prepares_a_temporary_profile_and_leaves_nothing(self):
         dry = self.run_nulavio("run", "--temporary", "--no-ublock", "--dry-run")
-        command = harness.engine_command(dry.stdout.strip().splitlines()[-1])
+        # The notice comes first, then the command; the rest is read whole, since a quoted argument may hold a
+        # character that splitlines() breaks at (U+2028).
+        notice, _, rest = dry.stdout.partition("\n")
+        self.assertIn("Temporary profile, kept", notice)
+        command = harness.engine_command(rest)
         profile_dir = Path(command[command.index("--profile") + 1])
         self.assertEqual(profile_dir.parent, self.root)
-        self.assertIn("Temporary profile, kept", dry.stdout)
         self.assertEqual(list(self.root.glob("tmp-*")), [])  # even a dry run leaves nothing behind
 
     # The launcher never starts the engine headless (it drops MOZ_HEADLESS), so a

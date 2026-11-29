@@ -750,15 +750,23 @@ class DryRunCommandTest(TempHome):
     def test_each_argument_reads_back_whole(self):
         url = "https://example.org/a b?x=1&y='2'"
         printed = self.dry_run(url)
-        self.assertEqual(len(printed.splitlines()), 1, printed)
+        # One line: count "\n" only, since splitlines() also breaks at characters a TMPDIR may hold (U+2028).
+        self.assertEqual((printed.count("\n"), printed[-1:]), (1, "\n"), printed)
         self.assertEqual(shlex.split(printed), engine_mod.build_command(self.eng, self.prof.path, url=url))
         command = shlex.split(printed)
         self.assertEqual(command[0], str(self.eng.path))
         self.assertEqual(command[command.index("--profile") + 1], str(self.prof.path))
 
     def test_a_command_with_nothing_to_quote_reads_as_before(self):
+        # The home must be a path with nothing to quote, whatever TMPDIR holds: under TMPDIR if its name has
+        # nothing to quote, else under /tmp.
+        base = next((b for b in (tempfile.gettempdir(), "/tmp") if shlex.quote(b) == b and os.path.isdir(b)), None)
+        if base is None:
+            self.skipTest("no temporary folder whose path has nothing to quote")
+        plain = tempfile.TemporaryDirectory(prefix="nulavio-plain-", dir=base)
+        self.addCleanup(plain.cleanup)
         self.eng = engine_mod.Engine(path=Path("/opt/nulavio/nulavio"), version="160.0.1", vendor="Nulavio")
-        with mock.patch.dict(os.environ, {"NULAVIO_HOME": str(Path(self._tmp.name) / "plain")}):
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": str(Path(plain.name) / "plain")}):
             prof = profile.create("work")
             prof.path.joinpath("prefs.js").write_text("")
             printed = self.dry_run()
