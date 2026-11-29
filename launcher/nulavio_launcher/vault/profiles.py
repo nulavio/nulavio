@@ -178,10 +178,11 @@ def _plain(box: Container) -> bool:
     """Whether the profile has no P.vault at all: a plain profile, which has nothing to lock. Whatever is mounted at
     its folder then is the user's own file system (SSHFS, say), and a lock request or the watcher leaves it mounted
     and the folder's mode as it is (#970). Only a P.vault that is not there makes a profile plain: one that is there
-    in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock
-    fail-closed, and whatever is mounted at P is unmounted as before. Nor does a gocryptfs volume mounted at P, visible
-    or covered: a P.vault renamed or deleted while the profile is open leaves its decrypted volume there, and the lock
-    unmounts it as before (#970 review). Only the mount table's type field says so; nothing in P.vault is looked at."""
+    in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock as
+    before: the top mount at P is unmounted. Nor does a gocryptfs volume mounted at P, visible or covered: a P.vault
+    renamed or deleted while the profile is open leaves its decrypted volume there, and the lock runs as before (#970
+    review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
+    in P.vault is looked at."""
     try:
         os.lstat(box.root)
     except FileNotFoundError:

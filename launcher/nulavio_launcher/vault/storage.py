@@ -130,7 +130,7 @@ class Container:
         """Whether a gocryptfs volume is mounted at the profile's directory, visible there or covered by another file
         system mounted over it, by the mount table's type field alone: its source is not looked at, nothing in P.vault
         is read. A profile whose P.vault is gone (renamed or deleted while the profile is open) still has its
-        decrypted volume mounted there, and a lock unmounts it (#970 review)."""
+        decrypted volume mounted there, and a lock runs as for any protected profile (#970 review)."""
         return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in self._mounts_at_mountpoint())
 
     def _mounts_at_mountpoint(self) -> list[tuple[bytes, bytes, bytes, str]]:

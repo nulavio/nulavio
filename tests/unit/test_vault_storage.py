@@ -1164,14 +1164,18 @@ class VaultFolderTest(StorageCase):
 
     @contextlib.contextmanager
     def _mount_table(self, *rows: bytes):
-        """A faked mount table holding `rows`, and a fusermount that unmounts by taking every row away. Yields the
-        list of fusermount command lines run; any other command runs as it is."""
+        """A faked mount table holding `rows`, and a fusermount that unmounts as the real one does: only the top mount
+        at its target, the last row there, goes. Yields the list of fusermount command lines run; any other command
+        runs as it is."""
         table, calls, real = list(rows), [], subprocess.run
 
         def run(argv, *args, **kwargs):
             if Path(argv[0]).name.startswith("fusermount"):
                 calls.append([str(a) for a in argv[1:]])
-                table.clear()
+                target = os.fsencode(str(Path(argv[-1]).resolve()))
+                at_target = [i for i, row in enumerate(table) if row.split(b" ")[4] == target]
+                if at_target:
+                    del table[at_target[-1]]
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
             return real(argv, *args, **kwargs)
 
@@ -1219,8 +1223,8 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(outcome, "not-encrypted")
 
     def test_a_lock_request_on_a_protected_profile_still_unmounts_what_is_mounted_at_its_folder(self):
-        # Protected profiles stay fail-closed (#970): whatever is mounted at P is unmounted, with P.vault in order
-        # or refused (a link that leads nowhere), so that an open profile is never left decrypted.
+        # Protected profiles are locked as on main (#970): what is mounted at P is unmounted, with P.vault in order
+        # or refused (a link that leads nowhere).
         for refused in (False, True):
             with self.subTest(refused=refused):
                 prof, _ = self.encrypted_profile(f"work-{int(refused)}")
@@ -1236,8 +1240,9 @@ class VaultFolderTest(StorageCase):
     def test_a_lock_request_on_an_open_profile_whose_vault_folder_is_gone_still_unmounts_its_volume(self):
         # The profile is open (its gocryptfs volume mounted at P) and P.vault is renamed away: with no P.vault, the
         # profile read as plain, and a lock request answered not-encrypted and left the decrypted volume mounted,
-        # where main unmounted it (#970 review). A gocryptfs volume at P, visible or covered by another file system
-        # mounted over it, keeps the lock fail-closed; only its type is looked at, not its source.
+        # where main unmounted it (#970 review). A gocryptfs volume at P, by its type alone, keeps the lock as on
+        # main. Covered by another file system mounted over it, the lock still runs, but as on main it unmounts only
+        # the top mount (one `fusermount3 -u P`) and the volume stays mounted under it (#1001).
         requests = {
             "nulavio vault lock": lambda prof: profiles.lock(prof),
             "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
@@ -1257,8 +1262,11 @@ class VaultFolderTest(StorageCase):
                     with self._mount_table(*rows) as fusermount:
                         outcome = request(prof)
                         self.assertNotEqual(outcome, "not-encrypted")
-                        self.assertIn(["-u", str(prof.path)], fusermount)
-                        self.assertFalse(storage.Container(prof.path).mounted())
+                        self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                        if covered:  # as on main: only the top mount goes, the volume's row is still there
+                            self.assertEqual(storage.mountinfo_lines(), rows[:1])
+                        else:
+                            self.assertFalse(storage.Container(prof.path).mounted())
 
 
 class OverlappingUnlockTest(StorageCase):
