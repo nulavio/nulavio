@@ -237,8 +237,7 @@ def status(prof: profile.Profile) -> dict:
     # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
     # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
     # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.
-    mounted = box.gocryptfs_mounted()
-    other = box.other_mounted()
+    mounted, other = box.mount_kinds()  # one read of the mount table: never two flags from two moments (#1011 review)
     running = bool(mounted and prof.running_pid())
     pending = vault.pending_recovery_code()
     unconfirmed = pending["new"] if pending else None  # a new recovery code not typed back yet (#187)

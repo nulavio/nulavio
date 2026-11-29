@@ -1478,6 +1478,72 @@ class VaultFolderTest(StorageCase):
         box.unmount()
         self.assertFalse(box.mounted())
 
+    def test_status_reads_the_mount_table_once(self):
+        # `locked` and `other_mount` came from two reads of the mount table: a volume locked and SSHFS mounted at P
+        # between them gave `locked: false` with `other_mount: true`, a covered volume that was never there
+        # (#1011 review, round 1). Both come from one read now: the first one here.
+        prof, _ = self.encrypted_profile()
+        reads = iter([[(b"40", b"35", b"fuse.gocryptfs", b"cipher")]])
+        with mock.patch.object(
+            storage.Container,
+            "_mounts_at_mountpoint",
+            autospec=True,
+            side_effect=lambda _box: next(reads, [(b"36", b"35", b"fuse.sshfs", b"host:/home")]),
+        ):
+            state = profiles.status(prof)
+        self.assertEqual((state["locked"], state.get("other_mount", False)), (False, False))
+
+    def test_an_unlock_of_an_open_profile_checks_the_folder_it_holds_against_the_mount_table(self):
+        # The shortcut read the mount table and then opened P for the generation check: a file system mounted over the
+        # volume in between was the one checked, and with an old key file (no `recorded`) the record was written on
+        # it (#1011 review, round 1). The handle is taken first, then the table read: a cover put there before the
+        # handle is seen, and one put there after it is not what the handle reaches.
+        box, vault = self.new_container()
+        box.mount(vault)
+        self.addCleanup(lambda: box.mounted() and box.unmount())
+        vault.lock()
+        again = box.load_vault()
+        again.unlock_password(PASSWORD)
+        self.addCleanup(again.lock)
+        cover = b"999 998 0:99 / " + self._mount_field(box.mountpoint) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        covered, real_open, real_lines = [], os.open, storage.mountinfo_lines
+
+        def opening(path, flags, *args, **kwargs):  # the cover comes as P is opened for the check
+            if os.fspath(path) == os.fspath(box.mountpoint) and flags & os.O_DIRECTORY and not flags & os.O_PATH:
+                covered.append(True)
+            return real_open(path, flags, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage.os, "open", side_effect=opening),
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: real_lines() + [cover] * bool(covered)),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            box.mount(again)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("another file system", str(ctx.exception))
+        self.assertTrue(box.gocryptfs_mounted())  # the cover is not the profile's: nothing is unmounted
+
+    def test_an_unlock_refuses_a_record_nested_too_deep_to_read(self):
+        # A record nested too deep made the JSON decoder raise RecursionError, which no storage error mapped: the
+        # helper ended without its JSON answer. It is a damaged record now (`storage-failed`), for a fresh unlock as
+        # for one of an open profile (#1011 review, round 1), and the volume is unmounted.
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, vault = self.new_container(f"deep-{number}")
+                box.mount(vault)
+                box.state_path.write_text("[" * 100_000 + "]" * 100_000)
+                if not already_open:
+                    box.unmount()
+                vault.lock()
+                again = box.load_vault()
+                again.unlock_password(PASSWORD)
+                self.addCleanup(again.lock)
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(again)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "RecursionError"))
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(box.mountpoint), 0o500)
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a

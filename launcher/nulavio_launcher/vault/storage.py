@@ -43,8 +43,9 @@ from .core import Vault, VaultError, kdf
 
 LOCKED_MODE = 0o500
 # What reading or writing the record inside the volume can raise besides a StorageError: the
-# volume gone, or a record that is not what this program wrote.
-RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError)
+# volume gone, or a record that is not what this program wrote (one nested too deep for the JSON
+# decoder too, #1011 review).
+RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError, RecursionError)
 STATE_DIR = ".nulavio-vault"
 TIMEOUT = 60
 # How long the end of an unmount waits for the state lock before it leaves the bare folder to the holder: longer than
@@ -133,12 +134,15 @@ class Container:
         decrypted volume mounted there, and a lock runs as for any protected profile (#970 review)."""
         return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in self._mounts_at_mountpoint())
 
-    def other_mounted(self) -> bool:
-        """Whether a file system other than gocryptfs (SSHFS, a bind mount, a tmpfs) is mounted at the profile's
-        directory, alone or over or under a volume there, by the mount table's type field alone, as
-        gocryptfs_mounted(). Such a mount is never read as the profile's open volume: `status` does not say unlocked
-        for it alone, `nulavio run` starts no engine on it, and an unlock does not say the profile is open (#984)."""
-        return any(kind != b"fuse.gocryptfs" for _mount, _parent, kind, _source in self._mounts_at_mountpoint())
+    def mount_kinds(self) -> tuple[bool, bool]:
+        """From one read of the mount table, by its type field alone: (whether a gocryptfs volume is mounted at the
+        profile's directory, as gocryptfs_mounted(); whether a file system other than gocryptfs is, such as SSHFS, a
+        bind mount or a tmpfs, alone or over or under a volume there). One read, so the two never describe mounts
+        that were not there together (#1011 review). Another file system is never read as the profile's open volume:
+        `status` does not say unlocked for it alone, `nulavio run` starts no engine on it, and an unlock does not say
+        the profile is open (#984)."""
+        kinds = [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint()]
+        return b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
 
     def _mounts_at_mountpoint(self) -> list[tuple[bytes, bytes, bytes, bytes]]:
         """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
@@ -398,12 +402,28 @@ class Container:
         the volume's record. A volume whose check fails is refused too, and unmounted as a fresh unlock unmounts one,
         but never detached: an engine that has files open in it keeps them, and the volume stays mounted then (an
         unlock in an earlier version may have left a refused volume mounted under a cover, U-T21). `new_volume` is
-        never assumed here: a volume mounted by another request had its record written by that request."""
-        if self.other_mounted() or not self.gocryptfs_mounted():
-            raise StorageError("storage-failed", "another file system is mounted at the profile's folder")
-        self._refuse_changed(vault)
+        never assumed here: a volume mounted by another request had its record written by that request.
+
+        The handle on P is taken before the mount table is read (#1011 review): a file system mounted over the
+        volume before the handle is seen and refused, and one mounted after it is not what the handle reaches, so
+        the check reads and writes the record in the volume or not at all."""
         try:
-            self._check_state(vault)
+            volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as exc:
+            raise StorageError("storage-failed", type(exc).__name__) from None
+        try:
+            gocryptfs, other = self.mount_kinds()
+            if other or not gocryptfs:
+                raise StorageError("storage-failed", "another file system is mounted at the profile's folder")
+            self._refuse_changed(vault)
+        except BaseException:
+            os.close(volume)
+            raise
+        try:
+            try:
+                self._check_state(vault, volume)
+            finally:
+                os.close(volume)  # before the unmount below: a handle held on the volume would keep it busy
         except BaseException as exc:
             with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
                 self.unmount(wait=2.0)
