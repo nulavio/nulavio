@@ -52,9 +52,14 @@ def _matches(op: str, actual: Any, expected: Any) -> bool:
     return actual < expected if op == "lt" else actual > expected
 
 
-def audit(profile_dir: Path, rules: list[dict[str, Any]] | None = None) -> list[Finding]:
+def audit(
+    profile_dir: Path, rules: list[dict[str, Any]] | None = None, *, effective: dict[str, Any] | None = None
+) -> list[Finding]:
+    """Rate the profile's prefs: prefs.js with user.js over it, as they are on disk, or `effective` when given
+    (what the next launch loads: `profile.next_launch_prefs`, #782)."""
     rules = rules if rules is not None else load_rules()
-    effective = prefs.effective_user_prefs(profile_dir)
+    if effective is None:
+        effective = prefs.effective_user_prefs(profile_dir)
     findings = []
     for rule in rules:
         name = rule["pref"]

@@ -306,11 +306,17 @@ def _variables(profile: Profile) -> dict[str, str]:
 
 
 def seed_history() -> dict[str, list[prefs.PrefValue]]:
-    """Earlier values the baseline shipped for a seed pref whose value changed (seed-history.json)."""
+    """Earlier values the baseline shipped for a seed pref whose value changed (seed-history.json).
+
+    PrefFileError, naming the file, when it is not UTF-8 JSON: `run` says so (cli.main), and `doctor`, which reads it
+    for the next launch, reports it for the profile instead of stopping (review 3 of #962)."""
+    path = paths.config_dir() / "prefs" / "seed-history.json"
     try:
-        data = json.loads((paths.config_dir() / "prefs" / "seed-history.json").read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    except (ValueError, RecursionError) as exc:  # not UTF-8, or not JSON; RecursionError: nested too deep
+        raise prefs.PrefFileError(f"{path}: not valid JSON ({exc})") from None
     return data.get("earlier", {})
 
 
@@ -391,6 +397,43 @@ def default_moved(settings: dict[str, Any], name: str, want: prefs.PrefValue) ->
     return recorded.removeprefix(KEPT) != _digest(want)
 
 
+def _appended_prefs(
+    settings: dict[str, Any], states: dict[str, tuple[str, prefs.PrefValue]]
+) -> list[tuple[str, prefs.PrefValue]]:
+    """What prepare_for_launch() appends to prefs.js, in order: the seed prefs that are new or follow the baseline,
+    then the pending prefs."""
+    seeds = [(name, want) for name, (state, want) in states.items() if state in ("new", "follows")]
+    return seeds + list(settings.get("pending_prefs", {}).items())
+
+
+def _enforced_prefs(profile: Profile) -> list[tuple[str, prefs.PrefValue]]:
+    """The prefs prepare_for_launch() writes to user.js, which it replaces whole: the baseline's enforced ones."""
+    variables = _variables(profile)
+    return [(p.name, prefs.substitute(p.value, variables)) for p in baseline_prefs() if p.mode == "enforce"]
+
+
+def next_launch_prefs(profile: Profile, settings: dict[str, Any] | None) -> dict[str, Any]:
+    """The prefs the engine loads at the profile's next launch, without writing anything (#782): prefs.js with
+    what prepare_for_launch() appends to it, and the user.js it writes over that, not the user.js there now.
+
+    `settings`: the profile's, or None when they cannot be read; then only user.js is the one of the next launch.
+    Both files are rendered as that launch writes them and read back as the launch's audit reads them (review of
+    #962). ProfileError or PrefFileError: what stops that launch before it writes them.
+    """
+    target = profile.path / "prefs.js"
+    try:
+        appended = _appended_prefs(settings, seed_states(profile, settings)) if settings is not None else []
+    except UnicodeEncodeError:
+        # A value in prefs.js that is not text, such as an escaped lone surrogate: the launch stops on its digest.
+        raise ProfileError(f"{target} has a value that cannot be written as UTF-8") from None
+    if appended:
+        values = prefs.parse_user_prefs(_appended_text(_read_prefs_js(target), appended))
+    else:
+        values = prefs.read_user_prefs(target)
+    values.update(prefs.parse_user_prefs(prefs.render(_enforced_prefs(profile), USER_JS_HEADER)))
+    return values
+
+
 def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     """Apply pending seed prefs, render user.js and the start page.
 
@@ -402,22 +445,19 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     """
     profile.require_not_running()
     settings = profile.load_settings()
-    variables = _variables(profile)
     seeded: dict[str, str] = settings.setdefault("seeded", {})
     states = seed_states(profile, settings)
     # For each seed pref: the digest of what the launcher last wrote or found, or KEPT for the person's value.
     first_look = "seeded_values" not in settings
     changed_before = seed_history()
     written: dict[str, str] = settings.setdefault("seeded_values", {})
-    to_write: list[tuple[str, prefs.PrefValue]] = []
+    to_write = _appended_prefs(settings, states)
     followed = []
     for name, (state, want) in states.items():
-        if state in ("new", "follows"):
-            to_write.append((name, want))
-            if state == "new":
-                seeded[name] = settings.get("baseline_version", BASELINE_VERSION)
-            else:
-                followed.append(name)
+        if state == "new":
+            seeded[name] = settings.get("baseline_version", BASELINE_VERSION)
+        elif state == "follows":
+            followed.append(name)
         if state != "kept":
             # Also for a missing value: it is looked at again when the baseline changes.
             written[name] = _digest(want)
@@ -429,15 +469,12 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
             written[name] = KEPT + ("" if unknown else written.get(name, _digest(want)))
     if followed:
         log.event("prefs.followed_baseline", profile=profile.name, prefs=sorted(followed))
-    for name, value in settings.get("pending_prefs", {}).items():
-        to_write.append((name, value))
     if to_write:
         _append_prefs_js(profile, to_write)
     settings["pending_prefs"] = {}
 
-    enforced = [(p.name, prefs.substitute(p.value, variables)) for p in baseline_prefs() if p.mode == "enforce"]
     _remove_preview_theme(profile)
-    paths.write_private_file(profile.path / "user.js", prefs.render(enforced, USER_JS_HEADER))
+    paths.write_private_file(profile.path / "user.js", prefs.render(_enforced_prefs(profile), USER_JS_HEADER))
     render_startpage(profile, settings, context)
     profile.save_settings(settings)
     return [name for name, _ in to_write]
@@ -501,20 +538,29 @@ def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.
     # Checked again under the lock, which may have been waited for behind the AI Bridge: a profile an engine
     # opened meanwhile is that engine's (review 2 of #826).
     profile.require_not_running()
+    paths.write_private_file(target, _appended_text(_read_prefs_js(target), items))
+
+
+def _read_prefs_js(target: Path) -> str:
+    """prefs.js as the launcher appends to it."""
     try:
         # Never through a symlink or from a FIFO: the browser writes this folder, and this runs outside its
         # confinement.
-        existing = paths.read_private_file(target).decode("utf-8")
+        return paths.read_private_file(target).decode("utf-8")
     except FileNotFoundError:
-        existing = ""
+        return ""
     except UnicodeDecodeError:
         raise ProfileError(f"{target} is not valid UTF-8; the launcher does not append to it") from None
+
+
+def _appended_text(existing: str, items: list[tuple[str, prefs.PrefValue]]) -> str:
+    """prefs.js with `items` appended to it, as the launcher writes them."""
     stamp = _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds")
     block = [f"// Nulavio launcher: applied {len(items)} pref(s) at {stamp}"]
     block += [prefs.format_pref(name, value) for name, value in items]
     if existing and not existing.endswith("\n"):
         existing += "\n"
-    paths.write_private_file(target, existing + "\n".join(block) + "\n")
+    return existing + "\n".join(block) + "\n"
 
 
 PREVIEW_THEME_MARKER = "Nulavio Preview chrome theme (Track A, userChrome.css)"
