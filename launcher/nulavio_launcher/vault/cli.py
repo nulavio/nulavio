@@ -231,7 +231,8 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
     """Protect an existing profile (`nulavio vault encrypt`, the helper's `encrypt`); returns the recovery code.
     The caller has asked is_encrypted() first, which refuses a P.vault that is a link or not a folder before any
     keyring entry is made (#954). A computer-login entry made here is taken back when the profile did not end up
-    protected: no key file is there after the failure (encrypt_existing() removes its own when it undoes)."""
+    protected: the key file there after the failure, if any, is not this one's (encrypt_existing() removes its own
+    when it undoes)."""
     box = Container(prof.path)
     vault = Vault.create(box.vault_path)
     made = None
@@ -246,7 +247,7 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
         code = vault.add_recovery_code()
         encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
     except BaseException:
-        if made is not None and not os.path.lexists(box.vault_path):
+        if made is not None and not _key_file_is(box, vault):
             try:
                 store.clear(made.data["attributes"])
             except (VaultError, OSError) as exc:
@@ -255,6 +256,19 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
     finally:
         vault.lock()
     return code
+
+
+def _key_file_is(box: Container, vault: Vault) -> bool:
+    """Whether the key file at P.vault is `vault`'s. After a failed protection, none there, or the one of another
+    request that won the migration lock ("exists"), means this one's computer-login entry opens nothing (#964
+    review). One that cannot be read counts as this one's: its entry is kept."""
+    if not os.path.lexists(box.vault_path):
+        return False
+    try:
+        meta = json.loads(box.vault_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not isinstance(meta, dict) or meta.get("profile_id") == vault.profile_id
 
 
 def _unlock(args) -> int:
@@ -294,8 +308,9 @@ def _status(args) -> int:
         for prof in profile.list_profiles():
             try:
                 items.append(profiles.status(prof))
-            except StorageError as exc:
-                # One whose P.vault is refused is said, and the others are still listed (#954).
+            except VaultError as exc:
+                # One whose P.vault is refused or whose key file cannot be read is said, and the others are still
+                # listed (#954, #964 review).
                 items.append({"profile": prof.name, "error": exc.code})
     refused = any("error" in item for item in items)
     if args.json:

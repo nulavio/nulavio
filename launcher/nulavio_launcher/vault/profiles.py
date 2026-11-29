@@ -45,14 +45,16 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
     # broken restore, never a profile that is not protected, whose files `nulavio run` would write (#954). A missing
     # one is a plain profile. Only `closing` (a lock request, the watcher) goes on past a refusal, so that an open
     # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then.
-    refused = False
     try:
         Container(prof.path).check_root()
     except storage.UnsafeVaultPath as exc:
         if not closing:
             raise
         log.event("vault.folder-refused", profile=prof.name, code=exc.code)
-        refused = True
+        # Nothing is settled or repaired through it (an interrupted protection or new key, the bare folder's mode,
+        # a maintenance mount): each would look through the link, and a failure there would stop the lock before
+        # the unmount. The unmount makes the bare folder read-only itself (#964 review).
+        return Container(prof.path)
     try:
         outcome = recover_interrupted(prof.path)
     except storage.UnsafeVaultPath as exc:
@@ -67,9 +69,7 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
         print("nulavio: " + RECOVERED[outcome].format(name=prof.name), file=sys.stderr)  # never stdout: a helper's protocol
-    # An interrupted new key is settled under the state lock, which a refused P.vault never gives: left for later,
-    # unlooked-for, since the look would go through the link and can fail there (EACCES on Python 3.11 to 3.13).
-    outcome = None if refused else recover_rekey(prof.path)
+    outcome = recover_rekey(prof.path)
     if outcome:
         log.event("vault.rekey-recovered", profile=prof.name, outcome=outcome)
     box = Container(prof.path)
