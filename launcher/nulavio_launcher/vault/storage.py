@@ -113,6 +113,26 @@ class Container:
     def mounted(self) -> bool:
         return str(self.mountpoint.resolve()) in mounted_paths()
 
+    def serves_own_volume(self) -> bool:
+        """Whether the profile's directory is mounted by gocryptfs from this profile's own P.vault/cipher, by the
+        mount table's fields alone: nothing in P.vault is read or resolved. mounted() says only that something is
+        mounted there (SSHFS, say); with P.vault refused, that is not enough to watch it and unmount it (#964 review,
+        round 2). gocryptfs keeps the encrypted directory's path as given, so the parent may be named resolved too."""
+        target = str(self.mountpoint.resolve())
+        sources = {str(self.cipher), str(self.root.parent.resolve() / self.root.name / self.cipher.name)}
+        for line in mountinfo_lines():
+            before, _, after = line.partition(b" - ")
+            head, fields = before.split(b" "), after.split(b" ")
+            if (
+                len(head) > 4
+                and len(fields) > 1
+                and fields[0] == b"fuse.gocryptfs"
+                and unescape_mount_field(head[4]) == target
+                and unescape_mount_field(fields[1]) in sources
+            ):
+                return True
+        return False
+
     def load_vault(self) -> Vault:
         self.check_root()
         return Vault.load(self.vault_path)

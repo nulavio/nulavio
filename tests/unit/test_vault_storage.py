@@ -998,6 +998,104 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(code, 1)
         self.assertIn(vault_cli.MESSAGES["storage-failed"], stderr.getvalue())
 
+    # -- #964 review, round 2 --------------------------------------------------------------------------------------
+
+    def test_a_protection_refused_before_its_key_file_takes_back_its_entry_without_looking_through_p_vault(self):
+        # P.vault made a link while the keyring was asked: the protection refuses it before any key file is written,
+        # and the taking back must not read through it (a FIFO there blocked it before the entry was cleared).
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        box = storage.Container(prof.path)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        os.mkfifo(elsewhere / "vault.json", 0o600)
+        real = storage.encrypt_existing
+
+        def swapped_first(path, vault):
+            os.symlink(elsewhere, box.root)
+            return real(path, vault)
+
+        errors: list[BaseException] = []
+
+        def protect() -> None:
+            try:
+                vault_cli._protect(prof, None, with_keyring=True)
+            except BaseException as exc:  # checked below
+                errors.append(exc)
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=swapped_first),
+        ):
+            worker = threading.Thread(target=protect, daemon=True)
+            worker.start()
+            worker.join(10)
+            blocked = worker.is_alive()
+            if blocked:  # let the read through the link end, so the thread does not outlive the test
+                os.close(os.open(elsewhere / "vault.json", os.O_WRONLY | os.O_NONBLOCK))
+                worker.join(10)
+        self.assertFalse(blocked, "the taking back read the key file through the refused P.vault")
+        self.assertEqual([getattr(e, "code", None) for e in errors], ["storage-failed"])
+        self.assertEqual(keyring.items, {})
+
+    def test_a_protection_that_fails_once_its_key_file_is_saved_keeps_the_entry_its_backup_still_holds(self):
+        # The profile is protected and the failure came after (removing the plaintext copy, say). The key file reads
+        # as an object without a profile id, its .bak is whole: the profile still opens with the computer login.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        box = storage.Container(prof.path)
+        real = storage.encrypt_existing
+
+        def fails_after(path, vault):
+            real(path, vault)
+            box.vault_path.write_text("{}")
+            raise OSError(errno.EIO, "the plaintext copy could not be removed")
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=fails_after),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(len(keyring.items), 1)
+        profiles.unlock(prof, keyring=keyring).lock()
+        profiles.lock(prof)
+
+    def test_lock_on_exit_with_the_vault_folder_refused_watches_no_other_file_system_mounted_at_p(self):
+        # A plain profile whose folder is the root of another FUSE mount (SSHFS), with a dangling P.vault beside it:
+        # the watcher would unmount that file system once the browser exits. Only this profile's volume is watched.
+        prof = profile.create("plain")
+        root = storage.Container(prof.path).root
+        os.symlink(self.tmp / "nowhere", root)
+        sshfs = b"36 35 0:99 / " + os.fsencode(str(prof.path.resolve())) + b" rw,nosuid - fuse.sshfs host:/home rw\n"
+        request = {"op": "lock-on-exit", "path": str(prof.path)}
+        with (
+            mock.patch.object(storage, "mountinfo_lines", return_value=sshfs.split(b"\n")),
+            mock.patch.object(vault_cli, "spawn_autolock") as spawn,
+        ):
+            self.assertTrue(storage.Container(prof.path).mounted())
+            self.assert_refused(lambda: vault_cli.api_request(request))
+            spawn.assert_not_called()
+
+    def test_vault_status_lists_the_others_when_settling_a_protection_fails_with_a_file_system_error(self):
+        # An interrupted protection's copy beside a protected profile, with a folder where its lock file goes:
+        # settling it raises IsADirectoryError, which stopped the whole listing.
+        self.encrypted_profile("locked")
+        stuck, _ = self.encrypted_profile("stuck")
+        staging = stuck.path.with_name(stuck.path.name + ".plaintext-migrating")
+        lock_file = stuck.path.with_name(stuck.path.name + ".migrating.lock")
+        staging.mkdir(mode=0o700)
+        lock_file.mkdir(mode=0o700)
+        listed = self.nulavio("vault", "status", "--json")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        items = {item["profile"]: item for item in json.loads(listed.stdout)}
+        self.assertEqual(items["stuck"], {"profile": "stuck", "error": "storage-failed"})
+        self.assertTrue(items["locked"]["encrypted"] and items["locked"]["locked"])
+        text = self.nulavio("vault", "status")
+        self.assertEqual(text.returncode, 1, text.stderr)
+        self.assertRegex(text.stdout, r"(?m)^locked +locked ")
+        self.assertIn(vault_cli.MESSAGES["storage-failed"], text.stdout)
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a

@@ -231,8 +231,7 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
     """Protect an existing profile (`nulavio vault encrypt`, the helper's `encrypt`); returns the recovery code.
     The caller has asked is_encrypted() first, which refuses a P.vault that is a link or not a folder before any
     keyring entry is made (#954). A computer-login entry made here is taken back when the profile did not end up
-    protected: the key file there after the failure, if any, is not this one's (encrypt_existing() removes its own
-    when it undoes)."""
+    protected (_entry_unused())."""
     box = Container(prof.path)
     vault = Vault.create(box.vault_path)
     made = None
@@ -247,7 +246,7 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
         code = vault.add_recovery_code()
         encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
     except BaseException:
-        if made is not None and not _key_file_is(box, vault):
+        if made is not None and _entry_unused(box, vault):
             try:
                 store.clear(made.data["attributes"])
             except (VaultError, OSError) as exc:
@@ -258,17 +257,19 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
     return code
 
 
-def _key_file_is(box: Container, vault: Vault) -> bool:
-    """Whether the key file at P.vault is `vault`'s. After a failed protection, none there, or the one of another
-    request that won the migration lock ("exists"), means this one's computer-login entry opens nothing (#964
-    review). One that cannot be read counts as this one's: its entry is kept."""
-    if not os.path.lexists(box.vault_path):
-        return False
-    try:
-        meta = json.loads(box.vault_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+def _entry_unused(box: Container, vault: Vault) -> bool:
+    """Whether a protection that failed left nothing its computer-login entry opens (#964 review, rounds 1 and 2).
+    Its key file never saved (refused, another request's key file there, no method): nothing, and nothing on disk is
+    looked at. Saved: encrypt_existing() removes it when it undoes, so the entry goes only when neither vault.json nor
+    its .bak is there, looked for without reading them and only once P.vault itself is checked. A refused P.vault, or
+    a key file there in any form, keeps the entry: the profile may be protected and open with it."""
+    if "generation" not in vault.meta:  # set by save() before its first write
         return True
-    return not isinstance(meta, dict) or meta.get("profile_id") == vault.profile_id
+    try:
+        box.check_root()
+    except StorageError:
+        return False
+    return not any(os.path.lexists(p) for p in (box.vault_path, box.vault_path.with_suffix(".json.bak")))
 
 
 def _unlock(args) -> int:
@@ -312,6 +313,8 @@ def _status(args) -> int:
                 # One whose P.vault is refused or whose key file cannot be read is said, and the others are still
                 # listed (#954, #964 review).
                 items.append({"profile": prof.name, "error": exc.code})
+            except OSError:  # settling an interrupted protection or new key met the file system (#964 review, round 2)
+                items.append({"profile": prof.name, "error": "storage-failed"})
     refused = any("error" in item for item in items)
     if args.json:
         print(json.dumps(items, indent=2))
@@ -581,8 +584,8 @@ def api_request(request: dict) -> dict:
             encrypted = profiles.is_encrypted(prof)
         except StorageError:
             # P.vault refused (#954): an open profile is still closed once its engine is gone, as a lock request
-            # closes it; a closed one is refused.
-            if not profiles.container(prof, closing=True).mounted():
+            # closes it; a closed one is refused, and so is another file system mounted at P (#964 review, round 2).
+            if not profiles.container(prof, closing=True).serves_own_volume():
                 raise
             encrypted = True
         if not encrypted:
