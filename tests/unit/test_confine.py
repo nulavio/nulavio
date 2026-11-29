@@ -1024,10 +1024,11 @@ class RealBubblewrapTest(unittest.TestCase):
         for variable in ("WAYLAND_DISPLAY", "DISPLAY", "NULAVIO_HOME"):
             os.environ.pop(variable, None)
 
-    def mkdtemp(self, **where) -> Path:
-        """A fixture folder, removed after the test. Resolved, as WrapTest's root (#961): a $TMPDIR through a link
-        would add a hidden link of its own to every walk, and the refusals name the resolved paths (#967)."""
-        folder = Path(tempfile.mkdtemp(**where)).resolve()
+    def mkdtemp(self, prefix: str) -> Path:
+        """A fixture folder in $TMPDIR, removed after the test. Resolved, as WrapTest's root (#961): a $TMPDIR through
+        a link would add a hidden link of its own to every walk, and the refusals name the resolved paths (#967).
+        Only these: the runtime and /dev/shm folders keep the path the test is about (OpenCodeReview round 1 on #997)."""
+        folder = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
         self.addCleanup(shutil.rmtree, folder, True)
         return folder
 
@@ -1038,7 +1039,9 @@ class RealBubblewrapTest(unittest.TestCase):
         base = next((Path(p) for p in runtime if p.startswith("/") and os.access(p, os.W_OK)), Path("/dev/shm"))
         if not base.is_dir():
             self.skipTest("no runtime folder and no /dev/shm here")
-        run = self.mkdtemp(prefix="nv-confine-", dir=base)
+        # Not resolved: through a short link to a long folder, the resolved socket paths can be too long to connect.
+        run = Path(tempfile.mkdtemp(prefix="nv-confine-", dir=base))
+        self.addCleanup(shutil.rmtree, run, True)
         sockets = {name: listen(run / name) for name in ("wayland-7", "pipewire-0", "bus", "systemd/private",
                                                          "ssh-agent.socket")}  # fmt: skip
         for server in sockets.values():
@@ -1066,7 +1069,9 @@ class RealBubblewrapTest(unittest.TestCase):
     def test_the_host_shared_memory_folder_is_not_shared(self):
         if not Path("/dev/shm").is_dir():
             self.skipTest("no /dev/shm here")
-        marker = self.mkdtemp(prefix="nv-confine-", dir="/dev/shm")
+        # Not resolved: where /dev/shm is a link, its target is another folder that the probe would look at.
+        marker = Path(tempfile.mkdtemp(prefix="nv-confine-", dir="/dev/shm"))
+        self.addCleanup(shutil.rmtree, marker, True)
         home = self.mkdtemp(prefix="nv-confine-home-")
         (home / "p").mkdir()
         written = Path(f"{marker}.inside")
@@ -1238,7 +1243,9 @@ class RealBubblewrapTest(unittest.TestCase):
                     profile = home / ".local/share/nulavio/data/profiles/p"
                     profile.mkdir(parents=True)
                 (profile / "Downloads").symlink_to(disk / "Downloads")
-                (home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{profile}/Downloads"\n')
+                # $HOME, as the desktop writes it: the resolved fixture path may hold a quote or a line break.
+                (home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="$HOME/{profile.relative_to(home)}/Downloads"\n')
+                self.assertEqual(confine.download_dir(home), profile / "Downloads")
                 write = [sys.executable, "-I", "-c", WRITE, "profile", str(profile), "downloads",
                          str(profile / "Downloads")]  # fmt: skip
                 args = confine.wrap(write, profile_dir=profile, engine_dir=Path(sys.executable).resolve().parent,
@@ -1384,8 +1391,10 @@ class RealBubblewrapTest(unittest.TestCase):
                     (home / "Downloads").symlink_to(home / "middle")
                 else:
                     value = profile if layout == "the profile" else profile / "dl"
-                    (home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{value}"\n')
+                    (home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="$HOME/{value.relative_to(home)}"\n')
                 downloads = confine.download_dir(home)
+                intended = {"the profile": profile, "inside the profile": profile / "dl"}.get(layout, home / "Downloads")
+                self.assertEqual(downloads, intended, "the setting is the one the layout is about")
                 write = [sys.executable, "-I", "-c", WRITE, "profile", str(profile), "downloads", str(downloads)]
                 args = confine.wrap(write, profile_dir=profile, engine_dir=Path(sys.executable).resolve().parent,
                                     home=home, binary=confine.bwrap())  # fmt: skip
