@@ -419,6 +419,15 @@ def check_1password(engine_path: Path | None = None) -> list[Check]:
     ]
 
 
+def _printable(text: str) -> str:
+    """Text a UTF-8 report can carry. A byte of a path that is not UTF-8 comes from the system as a lone surrogate
+    (PEP 383), which UTF-8 output refuses: it is shown as \\xNN, any other lone surrogate as \\uNNNN (#963)."""
+    try:
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def check_seeds(prof: profile.Profile) -> list[Check]:
     """A default of Nulavio whose value changed since this profile got it (#384): on its way, or kept as the
     person's. A choice is only named when the default moved after it was made; any other choice is just a choice."""
@@ -429,13 +438,13 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
         return [Check("profile", f"{prof.name} settings", "fail", str(exc))] if prof.exists() else []
     except paths.UnsafePathError as exc:
         # A link or another user's entry was found without following it (#947); nothing is looked up past it (#963).
-        return [Check("profile", f"{prof.name} settings", "fail", str(exc))]
+        return [Check("profile", f"{prof.name} settings", "fail", _printable(str(exc)))]
     except OSError as exc:
         # Settings that cannot be read (mode 000, a folder in their place, a file in place of nulavio/) stop `run`
         # too (#947). Missing ones came as ProfileError above; the path is not looked at again (#963).
         # The path that failed, if the error names one (a folder in place of the file is named by its descriptor).
         where = exc.filename if isinstance(exc.filename, str) else prof.settings_path
-        return [Check("profile", f"{prof.name} settings", "fail", f"{where}: {exc.strerror or exc}")]
+        return [Check("profile", f"{prof.name} settings", "fail", _printable(f"{where}: {exc.strerror or exc}"))]
     try:
         states = profile.seed_states(prof, settings)
     except (paths.UnsafePathError, OSError, ValueError):

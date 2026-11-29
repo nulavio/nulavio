@@ -950,6 +950,27 @@ class MalformedInputTest(TempHome):
         finally:
             os.chmod(self.prof.path, 0o700)
 
+    def test_doctor_reports_settings_it_cannot_open_under_a_path_that_is_not_utf8(self):
+        # #963 round 3: a byte that is not UTF-8 in NULAVIO_HOME comes as a lone surrogate; the report stays UTF-8.
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": os.fsdecode(bytes(self.home) + b"-\xff")}):
+            prof = profile.create("odd")
+            denied_error = PermissionError(13, "Permission denied", str(prof.settings_path))
+            with mock.patch.object(paths, "read_private_file", side_effect=denied_error):
+                denied = doctor.check_seeds(prof)
+            shutil.rmtree(prof.meta_dir)
+            prof.meta_dir.symlink_to(self.home)
+            linked = doctor.check_seeds(prof)
+        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in denied + linked],
+            [
+                ("odd settings", "fail", f"{shown}/nulavio/settings.json: Permission denied"),
+                ("odd settings", "fail", f"refusing to use symlink: {shown}/nulavio"),
+            ],
+        )
+        self.assertIn("-\\xff/", shown)
+        doctor.to_json(denied + linked).encode("utf-8")  # what `doctor --json` prints
+
     def test_an_explicit_null_extension_name_or_version_is_reported(self):
         # #947: a key that is there with null is damaged, like a number; a key that is not there is not.
         for entry in ({"version": None, "defaultLocale": {"name": "X"}}, {"version": "1", "defaultLocale": {"name": None}}):
