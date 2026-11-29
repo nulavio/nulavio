@@ -42,6 +42,7 @@ import dataclasses
 import datetime as _dt
 import fcntl
 import json
+import locale
 import os
 import re
 import shutil
@@ -429,10 +430,15 @@ class Autobuild:
     # -- the build --
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
-        result = self.run(["git", "-C", str(cwd or self.repo), *args], check=False, capture_output=True, text=True)
+        """git's stdout, decoded as `text=True` would, strictly (a commit id). On a failure, a Failure with git's message
+        on one line, its undecodable bytes replaced: git writes it in the locale's charset, which need not be the one
+        Python decodes with (UTF-8 mode under a Latin-1 locale), and it only goes into the error (#989, as #957)."""
+        result = self.run(["git", "-C", str(cwd or self.repo), *args], check=False, capture_output=True)
+        encoding = locale.getpreferredencoding(False)
         if result.returncode != 0:
-            raise Failure(1, f"git {' '.join(args)} failed: {(result.stderr or '').strip()[:300]}", "worktree")
-        return result.stdout
+            said = message(as_text(result.stderr or b"", encoding, "replace")) or f"exit {result.returncode}"
+            raise Failure(1, f"git {' '.join(args)} failed: {said[:300]}", "worktree")
+        return as_text(result.stdout or b"", encoding, "strict")
 
     def build(self, version: str, digest: str, now: _dt.datetime, record: dict) -> None:
         """Worktree, verified bump, pre-check, its result. Fills `record`; raises Failure."""
@@ -595,6 +601,16 @@ class Autobuild:
         return removed
 
 
+def as_text(data: bytes, encoding: str, errors: str) -> str:
+    """`data` decoded with universal newlines, as `text=True` does."""
+    return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def message(stderr: str) -> str:
+    """A tool's message for an error, its lines joined on one line."""
+    return "; ".join(line.strip() for line in stderr.splitlines() if line.strip())
+
+
 def failed_step(report: Path) -> str | None:
     """The step rehearse_release.sh marked as failed in rehearsal.md."""
     try:
@@ -658,7 +674,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.prune:
             pinned, _ = watch_upstream.load_engine(runner.repo / "browser" / "build" / "engine.json")
-            print(json.dumps({"action": "prune", "removed": runner.prune(pinned)}))
+            try:
+                removed = runner.prune(pinned)
+            except Failure as exc:  # git's message in the one JSON object, not a traceback (#989)
+                print(json.dumps({"action": "prune", "error": str(exc), "exit_code": exc.code}))
+                return exc.code
+            print(json.dumps({"action": "prune", "removed": removed}))
             return 0
         result, code = runner.once()
     finally:

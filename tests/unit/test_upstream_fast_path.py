@@ -1097,8 +1097,9 @@ class FakeMachine:
     """Stands in for git, bump_engine.py, systemd-inhibit and rehearse_release.sh."""
 
     def __init__(self, *, bump_rc=0, bump_digest=D159, rehearse_rc=0, manifest_digest=D159, rehearse_error=None,
-                 networking="passed", leaves_manifest=False):  # fmt: skip
+                 networking="passed", leaves_manifest=False, git_fails=None):  # fmt: skip
         self.calls: list = []
+        self.git_fails = git_fails  # (subcommand, git's stderr as bytes)
         self.bump_rc, self.bump_digest, self.manifest_digest = bump_rc, bump_digest, manifest_digest
         self.networking, self.leaves_manifest = networking, leaves_manifest
         self.rehearse_rc, self.rehearse_error = rehearse_rc, rehearse_error
@@ -1106,13 +1107,17 @@ class FakeMachine:
     def __call__(self, command, **kwargs):
         self.calls.append((list(map(str, command)), kwargs))
         done = subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command[0] == "git":
+        if command[0] == "git":  # Autobuild.git() reads bytes
+            done.stdout, done.stderr = b"", b""
+            if self.git_fails and self.git_fails[0] in command:
+                done.returncode, done.stderr = 128, self.git_fails[1]
+                return done
             if "remove" in command:
                 shutil.rmtree(command[-1], ignore_errors=True)
             if "add" in command:
                 Path(command[command.index("--detach") + 1]).mkdir(parents=True)
             if "rev-parse" in command:
-                done.stdout = "0123abcd\n"
+                done.stdout = b"0123abcd\n"
             return done
         if any(str(part).endswith("bump_engine.py") for part in command):
             done.returncode, done.stdout = self.bump_rc, json.dumps({"source_sha256": self.bump_digest})
@@ -1240,6 +1245,52 @@ class AutobuildRunTest(TempDirTest):
                     self.assertEqual(state["builds"]["159.0"]["phase"], "failed")
         self.assertEqual(state["builds"]["159.0"]["failed_step"], "autobuild")
         self.assertEqual(autobuild.failed_step(Path("/nonexistent")), None)
+
+    def test_a_git_failure_is_reported_with_gits_message_on_one_line(self):
+        machine = FakeMachine(git_fails=("add", b"fatal: invalid reference: main\nhint: second line\n"))
+        result, code = self.runner(self.shipped, machine).once()
+        tree = self.tmp / "work" / "worktrees" / "firefox-159.0"
+        said = f"git worktree add --detach {tree} main failed: fatal: invalid reference: main; hint: second line"
+        self.assertEqual((code, result["phase"], result["reason"]), (1, "failed", f"{said} (step worktree)"))
+        self.assertFalse(any(any(p.endswith("bump_engine.py") for p in call[0]) for call in machine.calls))
+        result, code = self.runner(self.shipped, FakeMachine(git_fails=("add", b"")), retry=True).once()
+        self.assertTrue(result["reason"].endswith(" main failed: exit 128 (step worktree)"), result["reason"])
+
+    def test_git_messages_python_cannot_decode_are_reported_in_one_line_not_a_traceback(self):
+        # #989, as #957: git writes its messages in the locale's charset ("não existe" in Latin-1), which need not be
+        # the one Python decodes with (UTF-8 mode here). `--prune` runs with its git calls replaced, in subprocess.run
+        # with the script's own arguments, by a /bin/sh that fails with such a message: the one JSON object names the
+        # git call and git's message, with the bytes replaced. Nothing is put on PATH or run from the temporary
+        # folder, which may be mounted noexec or have a colon in its name (OCR on #988).
+        fails = r"printf 'fatal: n\343o existe\nhint: outra linha\n' >&2; exit 128"
+        wrapper = (
+            "import runpy, subprocess, sys\n"
+            "real = subprocess.run\n"
+            "def run(command, *args, **kwargs):\n"
+            "    if command[:1] == ['git']:\n"
+            f"        command = ['/bin/sh', '-c', {fails!r}]\n"
+            "    return real(command, *args, **kwargs)\n"
+            "subprocess.run = run\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        repo, work = self.tmp / "repo", self.tmp / "work"
+        (repo / "browser" / "build").mkdir(parents=True)
+        shutil.copy(ROOT / "browser" / "build" / "engine.json", repo / "browser" / "build" / "engine.json")
+        old = work / "worktrees" / "firefox-100.0"
+        old.mkdir(parents=True)
+        script = ROOT / "scripts" / "release" / "autobuild.py"
+        command = [sys.executable, "-I", "-X", "utf8", "-c", wrapper, str(script), "--prune", "--repo", str(repo)]
+        command += ["--work", str(work), "--state", str(self.tmp / "state" / "autobuild.json")]
+        env = child_env({**os.environ, "XDG_RUNTIME_DIR": str(self.tmp / "run")})
+        run = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, check=False)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertEqual(run.stderr, "")
+        self.assertEqual(len(run.stdout.splitlines()), 1, run.stdout)
+        said = f"git worktree remove --force {old} failed: fatal: n\ufffdo existe; hint: outra linha"
+        self.assertEqual(json.loads(run.stdout), {"action": "prune", "error": said, "exit_code": 1})
+        self.assertTrue(old.is_dir())  # nothing removed behind git's back
 
     def test_rehearsal_failure_names_the_step_and_is_not_retried_alone(self):
         result, code = self.runner(self.shipped, FakeMachine(rehearse_rc=1)).once()
