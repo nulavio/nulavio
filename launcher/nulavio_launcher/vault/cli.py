@@ -552,6 +552,7 @@ def api_request(request: dict) -> dict:
             raise VaultError("unlocked", "lock the profile first")
         if any(prof.path.iterdir()):
             raise VaultError("mountpoint-not-empty")
+        box.check_root()  # never through a P.vault that is a link to another folder (#841)
         for dirpath, _dirs, _files in os.walk(box.root):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(box.root)

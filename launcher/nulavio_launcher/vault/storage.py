@@ -22,19 +22,21 @@ DEK, takes a checked copy of the files and then the first one's place.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import signal
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
 
-from .. import log
+from .. import log, paths
 from . import sodium
 from .core import Vault, VaultError, kdf
 
@@ -51,6 +53,12 @@ UNMOUNT_LOCK_WAIT = 2.0
 
 class StorageError(VaultError):
     pass
+
+
+class UnsafeVaultPath(StorageError, paths.UnsafePathError):
+    """P.vault, or a file in it, that the Vault would follow to another folder or share with another file (I9, #841).
+    A StorageError ("storage-failed") for the helper's answer and `nulavio vault`; a paths.UnsafePathError for the
+    callers that refuse those already (the phone request, `nulavio` itself)."""
 
 
 def tools_available() -> bool:
@@ -119,7 +127,37 @@ class Container:
         return str(self.mountpoint.resolve()) in mounted_paths()
 
     def load_vault(self) -> Vault:
+        self.check_root()
         return Vault.load(self.vault_path)
+
+    def check_root(self) -> None:
+        """P.vault itself, before anything in it is read, locked, mounted or written (#841, I9): a folder of this
+        user's, not a link, and at most 0700. A broader mode (a backup put back by hand) is made 0700 first, through
+        the handle on the folder that was checked. The one check for every caller: the key file is read
+        (load_vault), the state lock taken (_state_lock: mount, a change to the unlock methods, a new key) and the
+        phone request's record written (phone_session._request_lock) only after it. Missing, there is nothing to
+        check: what was to be opened in it is not found. Otherwise UnsafeVaultPath ("storage-failed").
+
+        What it does not do: hold the folder for the caller, who goes on by its path. Only a process of the user's
+        could put a link there in between, and that is out of the threat model (TB6)."""
+        try:
+            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return
+        except OSError as exc:  # ELOOP: a link; ENOTDIR: not a folder; EACCES: not one this user can look into
+            reason = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+            raise UnsafeVaultPath("storage-failed", f"{self.root.name}: {reason}") from None
+        try:
+            st = os.fstat(fd)
+            if st.st_uid != os.getuid():
+                raise UnsafeVaultPath("storage-failed", f"{self.root.name}: not owned by the current user")
+            if stat.S_IMODE(st.st_mode) & ~paths.PRIVATE_DIR_MODE:
+                os.fchmod(fd, paths.PRIVATE_DIR_MODE)
+                log.event("vault.folder-mode-restored")
+        except OSError as exc:
+            raise UnsafeVaultPath("storage-failed", f"{self.root.name}: {type(exc).__name__}") from None
+        finally:
+            os.close(fd)
 
     def secure_if_locked(self) -> None:
         """Make the mount point read-only again when the volume is not mounted.
@@ -240,6 +278,7 @@ class Container:
 
     def init(self, vault: Vault) -> None:
         """Create the encrypted volume for a vault (new, empty profile)."""
+        self.check_root()
         if self.cipher.exists() or (self.mountpoint.exists() and any(self.mountpoint.iterdir())):
             raise StorageError("exists", str(self.mountpoint))
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -404,12 +443,23 @@ class Container:
     def _state_lock(self, wait: float = 120.0):
         """One process at a time checks and writes the generation, or changes the unlock methods:
         two that each started from the same key file would otherwise both save "the next"
-        generation, and the second would bring back what the first removed."""
+        generation, and the second would bring back what the first removed.
+
+        P.vault is checked first (check_root), and the lock file must be a regular file of this user's with no
+        other name: one put back with a broader mode is made 0600, as the phone request's lock is (#841, I9)."""
+        self.check_root()
         try:
-            fd = os.open(self.root / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fd = os.open(self.root / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         except OSError as exc:  # something else sits where the lock file goes: nothing is opened on that
             raise StorageError("storage-failed", f"state lock: {type(exc).__name__}") from None
         try:
+            st = os.fstat(fd)
+            # Not a FIFO, not someone else's file, and not a hard link: its mode is changed below, and that would
+            # change the other file's as well.
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise UnsafeVaultPath("storage-failed", "state lock: not a private regular file")
+            if stat.S_IMODE(st.st_mode) & ~paths.PRIVATE_FILE_MODE:
+                os.fchmod(fd, paths.PRIVATE_FILE_MODE)
             deadline = time.monotonic() + wait
             while True:
                 try:
@@ -645,7 +695,8 @@ class Container:
         self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
 
     def destroy(self) -> None:
-        """Delete the profile and its container (unmounted first)."""
+        """Delete the profile and its container (unmounted first). Never through a P.vault that is a link (#841)."""
+        self.check_root()
         if self.mounted():
             self.unmount()
         for top in (self.mountpoint, self.root):
@@ -800,6 +851,7 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
             raise StorageError("exists", str(staging))
         if Container(path).vault_path.exists():
             raise StorageError("exists", str(Container(path).vault_path))  # a key file here is not this vault's to replace
+        Container(path).check_root()  # before the key file is written there (#841)
         if not path.is_dir():
             raise StorageError("missing", str(path))  # the caller checks that no engine is using it
         with _signals_as_exceptions():

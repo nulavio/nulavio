@@ -33,9 +33,9 @@ if not (sodium.available() and storage.tools_available()):  # pragma: no cover -
         raise RuntimeError("gocryptfs, FUSE and libsodium are required for the storage tests")
     raise unittest.SkipTest("needs gocryptfs, FUSE (/dev/fuse) and libsodium")
 
-from nulavio_launcher import profile  # noqa: E402
+from nulavio_launcher import paths, profile  # noqa: E402
 from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
-from nulavio_launcher.vault import core, profiles  # noqa: E402
+from nulavio_launcher.vault import core, phone_session, profiles  # noqa: E402
 from nulavio_launcher.vault.core import Vault, VaultError  # noqa: E402
 from nulavio_launcher.vault.providers import Keyring  # noqa: E402
 
@@ -387,6 +387,117 @@ class ContainerTest(StorageCase):
 
 def mode(path: Path) -> int:
     return os.stat(path).st_mode & 0o777
+
+
+class VaultFolderTest(StorageCase):
+    """P.vault is checked before anything in it is read, locked, mounted or written: a folder of this user's, not a
+    link, at most 0700; and the state lock is a private regular file with no other name (#841, I9)."""
+
+    def assert_refused(self, call):
+        with self.assertRaises(storage.StorageError) as ctx:
+            call()
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIsInstance(ctx.exception, paths.UnsafePathError)  # what `nulavio` and the phone request refuse
+
+    def test_a_vault_folder_that_is_a_link_to_another_profiles_is_refused(self):
+        # Both profiles take the same password: before the check, an unlock of a opened b's volume at a's folder.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")
+        box_a, box_b = storage.Container(prof_a.path), storage.Container(prof_b.path)
+        os.rename(box_a.root, self.tmp / "a.vault-aside")
+        os.symlink(box_b.root, box_a.root)
+        lock_b = os.stat(box_b.root / "state.lock")
+        self.assert_refused(box_a.load_vault)
+        self.assert_refused(lambda: profiles.unlock(prof_a, password=PASSWORD))
+        self.assertFalse(box_a.mounted())
+        self.assertFalse(box_b.mounted())
+        self.assertEqual(os.stat(prof_a.path).st_mode & 0o777, 0o500)
+
+        def take_state_lock():
+            with box_a._state_lock(wait=0):
+                self.fail("the state lock was had through the link")
+
+        self.assert_refused(take_state_lock)
+        # The phone request's record and its lock are not written through the link either.
+        with self.assertRaises(paths.UnsafePathError):
+            phone_session.claim_request(box_a, "a-session")
+        self.assertFalse(phone_session.is_replaced(box_a, "a-session"))
+        self.assertFalse(phone_session.is_current_request(box_a, "a-session"))
+        self.assertFalse((box_b.root / phone_session.REQUEST_RECORD).exists())
+        self.assertFalse((box_b.root / f"{phone_session.REQUEST_RECORD}.lock").exists())
+        self.assertEqual(os.stat(box_b.root / "state.lock"), lock_b)  # b's own files as they were
+        # The helper's answer and `nulavio vault` say so, with nothing opened.
+        answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "unlock", "path": str(prof_a.path),
+                                                               "method": "password", "secret": PASSWORD}))  # fmt: skip
+        self.assertEqual(json.loads(answer.stdout), {"error": "storage-failed"}, answer.stderr)
+        self.assertNotEqual(self.nulavio("vault", "status", "a").returncode, 0)
+        self.assertFalse(box_b.mounted())
+        profiles.unlock(prof_b, password=PASSWORD).lock()  # b itself opens as before
+        profiles.lock(prof_b)
+
+    def test_a_vault_folder_that_is_not_a_folder_is_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.rename(box.root, self.tmp / "work.vault-aside")
+        for kind in ("dangling link", "file"):
+            with self.subTest(kind):
+                if kind == "file":
+                    box.root.unlink()
+                    box.root.write_text("{}")
+                else:
+                    os.symlink(self.tmp / "nowhere", box.root)
+                self.assert_refused(box.load_vault)
+
+                def take_state_lock():
+                    with box._state_lock(wait=0):
+                        self.fail("the state lock was had")
+
+                self.assert_refused(take_state_lock)
+                self.assertFalse((self.tmp / "nowhere").exists())  # nothing made through the link
+
+    def test_a_vault_folder_of_another_user_is_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        with mock.patch("os.getuid", return_value=os.getuid() + 1):
+            self.assert_refused(box.load_vault)
+
+    def test_a_vault_folder_with_a_broader_mode_is_made_private_before_use(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.chmod(box.root, 0o755)  # a backup put back by hand
+        box.load_vault()
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+        os.chmod(box.root, 0o2750)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+        profiles.lock(prof)
+
+    def test_the_state_lock_is_made_private_and_one_shared_with_another_file_is_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        lock = box.root / "state.lock"
+        os.chmod(lock, 0o644)  # put back from a backup with a broader mode
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertEqual(os.stat(lock).st_mode & 0o7777, 0o600)
+        profiles.lock(prof)
+        # One with another name (a hard link) is refused, and the other file keeps its mode.
+        outside = self.tmp / "outside"
+        outside.write_text("someone else's file")
+        os.chmod(outside, 0o644)
+        lock.unlink()
+        os.link(outside, lock)
+        self.assert_refused(lambda: profiles.unlock(prof, password=PASSWORD))
+        self.assertFalse(box.mounted())
+        self.assertEqual(os.stat(outside).st_mode & 0o7777, 0o644)
+        # Nor a FIFO.
+        lock.unlink()
+        os.mkfifo(lock, 0o600)
+        self.assert_refused(lambda: profiles.unlock(prof, password=PASSWORD))
+        self.assertFalse(box.mounted())
+        lock.unlink()
+        profiles.unlock(prof, password=PASSWORD).lock()  # a new one is made, private
+        self.assertEqual(os.stat(lock).st_mode & 0o7777, 0o600)
+        profiles.lock(prof)
 
 
 class OverlappingUnlockTest(StorageCase):
