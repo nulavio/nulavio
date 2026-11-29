@@ -309,6 +309,24 @@ class WrapTest(unittest.TestCase):
         self.assertEqual(self.binds(args)[1:], [(profile, profile), (downloads, downloads)])
         self.assertFalse([d for d in self.destinations(args) if d.startswith(str(linked) + "/")])
 
+    def test_a_home_walk_that_ends_under_the_resolved_home_is_refused_naming_the_path(self):
+        # #960 (OpenCodeReview round 3 on #950): ~/.fonts -> /data/fonts, /data/fonts/alias -> ../u and
+        # HOME=/data/u/.fonts/alias. The host resolves $HOME to /data/u; inside, ~/.fonts is put back at /data/u/.fonts,
+        # so ../u leads to /data/u/u, which the hidden home does not have: no settings and no Downloads there.
+        fonts = self.tmp / "fonts"
+        fonts.mkdir()
+        (self.home / ".fonts").symlink_to(fonts)
+        (fonts / "alias").symlink_to(Path("..") / self.home.name)
+        linked = self.home / ".fonts/alias"
+        home = self.home.resolve()
+        self.assertEqual(linked.resolve(), home)
+        with self.assertRaises(confine.ConfineError) as refused:
+            confine.wrap(["/engine/nulavio"], profile_dir=self.profile.resolve(), engine_dir=self.engine, home=linked,
+                         binary="/usr/bin/bwrap")  # fmt: skip
+        message = str(refused.exception)
+        self.assertIn(f"the home folder {linked} would lead to {home / home.name}, not to {home},", message)
+        self.assertIn("or run without --confined", message)
+
     def test_a_home_link_in_the_profile_starts_as_before(self):
         # Independent check of round 2 on #950: the profile is put back writable, so a link in it is there inside and
         # the resolved home is enough, as on main (HOME=<profile>/h, h -> /data/u).
@@ -484,6 +502,20 @@ class WrapTest(unittest.TestCase):
                 self.assertEqual(self.binds(args)[1:], [(str((disk / "x/p").resolve()),) * 2,
                                                         (str((disk / "x/p").resolve()), str(home / "link/p")),
                                                         (str(real),) * 2, *extra])  # fmt: skip
+
+    def test_a_plain_downloads_in_a_profile_bound_at_a_hidden_links_path_is_reached_inside_that_bind(self):
+        # #960: unlike $HOME, the walk for Downloads may end anywhere under a folder bound writable. With ~/link ->
+        # disk/x, the profile at ~/link/p is bound at ~/link/p too, so a plain $HOME/link/p/dl is the real disk/x/p/dl
+        # inside that bind: no bind of its own there, and not refused.
+        disk = self.tmp / "disk"
+        (disk / "x/p/dl").mkdir(parents=True)
+        (self.home / "link").symlink_to(disk / "x")
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/link/p/dl"\n')
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.home / "link/p", engine_dir=self.engine,
+                            home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
+        profile, real = str((disk / "x/p").resolve()), str((disk / "x/p/dl").resolve())
+        self.assertEqual(self.binds(args)[1:], [(profile, profile), (profile, str(self.home.resolve() / "link/p")),
+                                                (real, real)])  # fmt: skip
 
     def test_a_downloads_folder_through_a_read_only_put_back_is_refused_with_what_to_do(self):
         # ~/.fonts is a link and is put back read-only, so ~/.fonts/Downloads is there inside but not writable. Binding
