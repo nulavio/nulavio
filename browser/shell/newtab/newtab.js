@@ -88,9 +88,9 @@ function showFilter(ublock, ready) {
    a slow page read cannot put "loading" back over "active". A change after the first reading (the poll, an
    install, the first run reading again) is said once in the polite status line beside the details, and the summary
    follows it once every fact has been read (a summary before would say unread facts are on); the first reading is
-   not said (SPA-23). The first run's "Tudo pronto" has its own status line: the details' card is hidden meanwhile.
-   A reading for an add-on event (`newer`) drops every reading that started before it, also one that ends first:
-   that one may have seen uBlock Origin before it was disabled or removed (#945). */
+   not said (SPA-23). The first run's welcome and "Tudo pronto" have their own status lines: the details' card is
+   hidden meanwhile. A reading for an add-on event (`newer`) drops every reading that started before it, also one
+   that ends first: that one may have seen uBlock Origin before it was disabled or removed (#945). */
 let factsRead = false;
 let filterReads = 0;
 let filterShown = 0;
@@ -111,7 +111,7 @@ async function readFilter(newer = false) {
     return;
   }
   if (before !== null) {
-    for (const id of ["filter-now", "firstrun-filter-now"]) {
+    for (const id of ["filter-now", "firstrun-welcome-filter-now", "firstrun-filter-now"]) {
       document.getElementById(id).textContent = `${line.previousElementSibling.textContent}: ${line.textContent}`;
     }
   }
@@ -159,6 +159,11 @@ async function refresh() {
 let warned = [];
 function summarise() {
   const facts = [...document.querySelectorAll("#status [data-status]")].filter(dd => !dd.closest("[hidden]"));
+  // A fact not shown yet (the filter's line while an add-on event's reading is pending, #945) keeps the summary
+  // pending: a summary without it would say it is on. The reading that shows it summarises again.
+  if (facts.some(dd => !dd.dataset.level)) {
+    return;
+  }
   const named = level => facts.filter(dd => dd.dataset.level === level).map(dd => dd.previousElementSibling.textContent);
   const [warn, unknown] = [named("warn"), named("unknown")];
   const summary = document.getElementById("here-summary");

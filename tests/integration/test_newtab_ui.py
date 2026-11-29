@@ -7,6 +7,7 @@ e ajuda". Nothing on the page is a live region at load. Captures go to the test 
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 import unittest
@@ -442,6 +443,16 @@ return {
 };
 """
 
+    UBLOCK_THERE = (
+        'const {AddonManager} = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");'
+        "return Boolean(await AddonManager.getAddonByID(args[0]));"
+    )
+
+    def ublock_back_on(self) -> None:
+        # Only an exact `true` (active again) ends the wait; an error object or a timeout fails the cleanup (#977).
+        back = harness.wait_until(lambda: self.chrome_async(self.UBLOCK_ON, UBLOCK, True) is True, 30)
+        self.assertIs(back, True, "uBlock Origin was not enabled again: later tests would run unfiltered")
+
     def filter_until(self, done, timeout: float) -> dict:
         found = harness.wait_until(lambda: (lambda now: now if done(now) else None)(self.m.execute(self.FILTER)), timeout)
         self.assertTrue(found, self.m.execute(self.FILTER))
@@ -452,7 +463,14 @@ return {
         is shown, the row says so with the warning mark, as the line and the summary do; on again, it says active."""
         name = self.message("statusFilter")
         self.open()
-        # Installed by the policy on this profile's first start; it may still be loading its lists (#898).
+        # Installed by the policy on this profile's first start from addons.mozilla.org: without the network it is
+        # not, a skip unless the run requires the network (as test_content_filter.py does). Once it is there, it
+        # must come to filter: it may still be loading its lists (#898).
+        if not harness.wait_until(lambda: self.chrome_async(self.UBLOCK_THERE, UBLOCK) is True, 120, 1.0):
+            message = "uBlock Origin was not installed by the policy in two minutes (no network?)"
+            if os.environ.get("NULAVIO_REQUIRE_NETWORK") == "1":
+                self.fail(message)
+            self.skipTest(message)
         self.filter_until(lambda now: now["level"] == "ok", 120)
         self.first_run()
         self.open()
@@ -460,7 +478,7 @@ return {
         on = self.m.execute(self.FILTER)
         self.assertEqual(on["row"] and on["row"]["level"], "ok", on)
         self.assertEqual(on["row"]["text"], f"{name}: {on['line']}")
-        self.addCleanup(lambda: harness.wait_until(lambda: self.chrome_async(self.UBLOCK_ON, UBLOCK, True), 30))
+        self.addCleanup(self.ublock_back_on)
         self.assertIs(self.chrome_async(self.UBLOCK_ON, UBLOCK, False), False)
         disabled = self.message("filterDisabled")
         off = self.filter_until(lambda now: now["line"] == disabled, 15)

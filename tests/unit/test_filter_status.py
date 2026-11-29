@@ -47,7 +47,8 @@ const code = [cut("function show(", "async function setting("), cut("let filterA
 const el = (text = "", name = null) =>
   ({ textContent: text, dataset: {}, closest: () => null, previousElementSibling: name && { textContent: name } });
 const rows = { gpc: el("…", "GPC"), filter: el("…", "Content filter"), tracking: el("…", "Tracking protection") };
-const byId = { "filter-now": el(), "firstrun-filter-now": el(), "here-summary": el(), "here-details": { open: false } };
+const byId = { "filter-now": el(), "firstrun-welcome-filter-now": el(), "firstrun-filter-now": el(), "here-summary": el(),
+  "here-details": { open: false } };
 const copy = el();
 // The welcome's row, as firstRun() draws it once the line says "active".
 const welcome = el("Content filter: filterActive 1.77.4");
@@ -70,7 +71,8 @@ const page = new Function("document", "t", "extension", "filtering", "setTimeout
 const ublock = { enabled: true, version: "1.77.4" };
 const settle = () => new Promise(r => setTimeout(r, 0));
 const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].textContent, copy: copy.textContent,
-  said_firstrun: byId["firstrun-filter-now"].textContent, open: byId["here-details"].open,
+  said_firstrun: byId["firstrun-filter-now"].textContent, said_welcome: byId["firstrun-welcome-filter-now"].textContent,
+  open: byId["here-details"].open,
   summary: byId["here-summary"].textContent, row: welcome.textContent, row_level: welcome.dataset.level });
 const out = {};
 """
@@ -167,7 +169,7 @@ console.log(JSON.stringify(out));
 """
 )
 # The event comes before the page's first reading ends: that reading is dropped, so the line is first shown by the
-# event's, after refresh() has summarised without it; the summary follows it then.
+# event's, after refresh() has read the other facts; the summary stays pending until then (OpenCodeReview on #977).
 EVENT_FIRST = (
     SETUP
     + r"""
@@ -268,6 +270,8 @@ class FilterLineBehaviourTest(unittest.TestCase):
         disabled = self.out["disabled"]
         self.assertEqual(disabled["line"], "filterDisabled")
         self.assertEqual(disabled["said"], "Content filter: filterDisabled")
+        # The welcome's row changes while the details' card is hidden: its own status line says it (#977).
+        self.assertEqual(disabled["said_welcome"], "Content filter: filterDisabled")
         self.assertEqual(disabled["summary"], "protectionsAttention Content filter")
         self.assertEqual(self.out["uninstalled"]["line"], "filterMissing")
         self.assertEqual(self.out["again"]["line"], "filterActive 1.77.4")
@@ -283,7 +287,7 @@ class FilterLineBehaviourTest(unittest.TestCase):
 
     def test_a_first_line_shown_by_an_event_s_reading_is_summarised(self):
         self.assertEqual(self.out["first_dropped"]["line"], "…", "the first reading started before the event")
-        self.assertEqual(self.out["first_dropped"]["summary"], "protectionsOn")
+        self.assertEqual(self.out["first_dropped"]["summary"], "", "a fact not shown yet keeps the summary pending")
         shown = self.out["first_shown"]
         self.assertEqual(shown["line"], "filterDisabled")
         self.assertEqual(shown["said"], "", "the first line shown is not a change (SPA-23)")
@@ -340,6 +344,26 @@ class FilterLineTest(unittest.TestCase):
         html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
         done = html.split('id="firstrun-done"')[1].split("</section>")[0]
         self.assertIn('<p class="visually-hidden" id="firstrun-filter-now" role="status"></p>', done)
+
+    def test_the_welcome_has_its_own_polite_status_line(self):
+        # The welcome's filter row follows the line (#945) while the details' card is display: none: its change is
+        # said in the welcome's own status line, empty at load (OpenCodeReview on #977).
+        html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
+        welcome = html.split('id="firstrun-welcome"')[1].split("</section>")[0]
+        self.assertIn('<p class="visually-hidden" id="firstrun-welcome-filter-now" role="status"></p>', welcome)
+
+    def test_the_welcome_row_check_skips_without_the_network_and_restores_the_filter(self):
+        # tests/integration/test_newtab_ui.py test_10 (OpenCodeReview on #977): without addons.mozilla.org the policy
+        # cannot install uBlock Origin, a skip unless the run requires the network; its cleanup must enable it again.
+        source = (ROOT / "tests" / "integration" / "test_newtab_ui.py").read_text(encoding="utf-8")
+        test = source.split("def test_10_")[1].split("\n    def ")[0]
+        self.assertIn('os.environ.get("NULAVIO_REQUIRE_NETWORK") == "1"', test)
+        self.assertIn("self.skipTest(", test)
+        self.assertLess(test.index("self.skipTest("), test.index("self.filter_until("))
+        self.assertIn("self.addCleanup(self.ublock_back_on)", test)
+        back = source.split("def ublock_back_on(")[1].split("\n    def ")[0]
+        self.assertIn("is True", back)
+        self.assertIn("self.assertIs(", back)
 
     def test_the_shell_api_gives_the_new_tab_the_module_s_reading(self):
         schema = json.loads((SHELL / "experiments" / "privacy" / "schema.json").read_text(encoding="utf-8"))[0]
