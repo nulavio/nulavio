@@ -1027,10 +1027,11 @@ class RealBubblewrapTest(unittest.TestCase):
     def mkdtemp(self, prefix: str) -> Path:
         """A fixture folder in $TMPDIR, removed after the test. Resolved, as WrapTest's root (#961): a $TMPDIR through
         a link would add a hidden link of its own to every walk, and the refusals name the resolved paths (#967).
-        Only these: the runtime and /dev/shm folders keep the path the test is about (OpenCodeReview round 1 on #997)."""
-        folder = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+        Only these: the runtime and /dev/shm folders keep the path the test is about (OpenCodeReview round 1 on #997).
+        Its removal is registered before resolve(), which can raise (OpenCodeReview round 2 on #997)."""
+        folder = Path(tempfile.mkdtemp(prefix=prefix))
         self.addCleanup(shutil.rmtree, folder, True)
-        return folder
+        return folder.resolve()
 
     def test_a_confined_program_reaches_no_session_socket_and_no_other_profile(self):
         # The fixture stands in for the session's runtime folder. It is made inside the real one where there is
@@ -1402,6 +1403,26 @@ class RealBubblewrapTest(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(run.stdout.split(), ["profile-ok", "downloads-ok"])
                 self.assertTrue((downloads.resolve() / "written").exists())
+
+
+class RealBubblewrapFixtureTest(unittest.TestCase):
+    """The fixture helper itself, which runs without bubblewrap."""
+
+    def test_a_fixture_folder_is_removed_even_when_resolving_it_fails(self):
+        # OpenCodeReview round 2 on #997: on Python 3.11 and 3.12, resolve() raises on a link loop. The folder is
+        # already made by then, so its removal is registered first.
+        parent = Path(tempfile.mkdtemp(prefix="nv-confine-fixture-")).resolve()
+        self.addCleanup(shutil.rmtree, parent, True)
+        case = RealBubblewrapTest("test_a_confined_program_reaches_no_session_socket_and_no_other_profile")
+        with (
+            mock.patch.object(tempfile, "tempdir", str(parent)),
+            mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")),
+            self.assertRaises(RuntimeError),
+        ):
+            case.mkdtemp("nv-confine-real-")
+        self.assertEqual(len(list(parent.iterdir())), 1, "the folder was made before resolve() failed")
+        case.doCleanups()
+        self.assertEqual(list(parent.iterdir()), [], "the folder is removed after the test")
 
 
 if __name__ == "__main__":
