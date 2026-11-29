@@ -76,7 +76,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     _out(f"  Passwords  {providers[args.provider]['label']}")
     if eng.builtin_theme:
         _out("  Theme      Nulavio Horizon, built into this engine")
-    _out("  Network    nothing is sent to Nulavio; there is no Nulavio server\n")
+    _out("  Network    no telemetry; on its own, the browser contacts no Nulavio server\n")
     if not _confirm("Create this profile?", args.yes):
         return 1
     prof = profile.create(args.profile, provider=args.provider)
