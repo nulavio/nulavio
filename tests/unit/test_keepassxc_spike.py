@@ -717,5 +717,143 @@ class RoundFourTest(unittest.TestCase):
             self.assertEqual(spike.saved_browser_keys(db), "export failed with status 1")
 
 
+class ReconnectLoopTest(unittest.TestCase):
+    """main()'s loop after the association sends the Reload button's reconnect in the lost-port state only, at most 4
+    times and none after the 60 s deadline (#815). The whole step runs with fakes; it stops at the login page."""
+
+    run_main = RoundOneReviewTest.run_main
+    LOST = RoundFourTest.state(None, error="Cannot connect to KeePassXC. Check that browser integration is enabled.")
+
+    def run_loop(self, state, step=2.0, connected_after=None):
+        """main() with `state` as the extension's view after the association and a clock that `sleep` moves by `step`
+        seconds; the popup says "is connected" once `connected_after` reconnects were sent. Returns (sent, report)."""
+        clock = [0.0]
+        sent = []
+
+        def sleep(seconds):
+            clock[0] += step
+
+        class Server:
+            port = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def url(self, path):
+                return "http://127.0.0.1:1/login"
+
+        class Marionette:
+            def chrome(self, script, args=None):
+                return {"popup": "moz-extension://x/popup.html", "options": None}
+
+            def send(self, *args):
+                pass
+
+            def switch_to(self, handle):
+                pass
+
+            def window_handles(self):
+                return ["main"]
+
+            def execute_async(self, script, args=None):
+                sent.append(script)
+
+            def navigate(self, url):
+                raise LookupError("stop at the login page")
+
+        class Session:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self):
+                return Marionette()
+
+            def cleanup(self):
+                pass
+
+        class Watcher:
+            screenshot = None
+
+            def __init__(self, env):
+                pass
+
+            def windows(self):
+                return {"1": "spike.kdbx - KeePassXC"}
+
+            def start(self):
+                pass
+
+            def note(self, text):
+                pass
+
+            def dialogs_taken(self):
+                return 0
+
+        connected = {"text": "KeePassXC-Browser is connected ... nulavio-spike", "buttons": []}
+        openings = []
+
+        def settle(open_popup, press_reload, close_popup, deadline=None, **kw):
+            openings.append(deadline)
+            if len(openings) == 1 or (connected_after is not None and len(sent) >= connected_after):
+                return {**connected, "reloads": 0}  # the popup before the association, or after the recovery
+            return {**NOT_CONFIGURED, "reloads": 0}
+
+        def done(cmd, stdin="", env=None):
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        fake_time = type("FakeTime", (), {"monotonic": staticmethod(lambda: clock[0]), "sleep": staticmethod(sleep)})
+        FakeProcess.stopped = []
+        extra = [
+            lambda tmp: mock.patch.object(spike, "run", done),
+            lambda tmp: mock.patch.object(spike.subprocess, "Popen", FakeProcess),
+            lambda tmp: mock.patch.object(spike.harness, "Session", Session),
+            lambda tmp: mock.patch.object(spike.harness, "wait_until", instant_wait),
+            lambda tmp: mock.patch.object(spike, "DialogWatcher", Watcher),
+            lambda tmp: mock.patch.object(spike, "stop_watcher", lambda w: {}),
+            lambda tmp: mock.patch.object(spike, "find_sockets", lambda roots: [Path("s")]),
+            lambda tmp: mock.patch.object(spike, "can_connect", lambda path: True),
+            lambda tmp: mock.patch.object(spike, "settle_popup", settle),
+            lambda tmp: mock.patch.object(spike, "extension_state", lambda m: dict(state)),
+            lambda tmp: mock.patch.object(spike, "wait_until_stored", lambda read: {"stored": True, "keys": [spike.KEY_NAME]}),
+            lambda tmp: mock.patch.object(spike, "save_x_screenshot", lambda *a: None),
+            lambda tmp: mock.patch.object(spike, "time", fake_time),
+        ]
+        error, report = self.run_main(server=Server, extra=extra, diagnostics=lambda runtime, work: {})
+        self.assertIsInstance(error, LookupError)  # the loop ended and the step went on to the login page
+        self.assertGreater(len(openings), 1)
+        return sent, report
+
+    def test_a_lost_port_is_reconnected_at_most_4_times(self):
+        sent, report = self.run_loop(self.LOST)
+        self.assertEqual(sent, [spike.RECONNECT] * 4)
+        self.assertEqual(report["steps"]["reconnects_after_association"], 4)
+        self.assertEqual(report["not_configured_cause"], spike.not_configured_cause(self.LOST))
+
+    def test_no_reconnect_is_sent_after_the_deadline(self):
+        sent, report = self.run_loop(self.LOST, step=25.0)  # openings 25 s apart: the 4th is past the 60 s deadline
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(report["steps"]["reconnects_after_association"], 3)
+
+    def test_the_loop_ends_when_the_reconnect_brings_the_popup_back(self):
+        sent, report = self.run_loop(self.LOST, connected_after=1)
+        self.assertEqual(sent, [spike.RECONNECT])
+        self.assertEqual(report["steps"]["reconnects_after_association"], 1)
+        self.assertIn("is connected", report["steps"]["popup_after_association"]["text"])
+
+    def test_any_other_not_configured_is_never_reconnected(self):
+        for state in (
+            RoundFourTest.state(None, error="KeePassXC association failed, try again."),
+            RoundFourTest.state(None, configured=False, error=self.LOST["error"]),
+            {**self.LOST, "database_closed": True},
+        ):
+            with self.subTest(state=state):
+                sent, report = self.run_loop(state)
+                self.assertEqual(sent, [])
+                self.assertEqual(report["steps"]["reconnects_after_association"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
