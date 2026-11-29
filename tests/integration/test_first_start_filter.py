@@ -29,6 +29,14 @@ before its end, failed or skipped, still writes what it measured, with `complete
 the network, addons.mozilla.org and the machine, and the residual-risk entry gives what the runs measured. What
 uBlock Origin hides inside a page (by element, not by request) is not measured here.
 
+Two traces come from the browser's own clocks: the new tab's line and uBlock Origin's toolbar button. Each takes its
+clock's zero when its script runs, somewhere between the test sending the Marionette command and its answer, so each
+of their times is a span on the test's clock, `at: [earliest, latest]`, from the reading before it that still saw the
+state before (`after`) to its own (tests/lib/trace_clock.py: `placed`). An entry no reading came before has no
+earliest (null): the state was already there when its trace began. The record keeps each trace's `*_base` span. A time
+the test took itself, a fixture request or a probe, is a point. `order` compares two times and says "unordered" when
+they are closer than their spans: that is how the record is read, and `line_vs_toolbar` uses it.
+
 It needs the network, as a first start does: without it uBlock Origin is never installed, and the module is skipped
 and says so, or fails where the run requires the network (NULAVIO_REQUIRE_NETWORK=1).
 """
@@ -44,6 +52,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from trace_clock import ceil2, floor2, line_vs_toolbar, placed
 
 UBLOCK = "uBlock0@raymondhill.net"
 READY_WITHIN = 180  # seconds after the engine process started: a new tab is filtered by then
@@ -71,54 +80,75 @@ FILTER = """return ChromeUtils.importESModule("resource://builtin-addons/nulavio
 NEWTAB = "return WebExtensionPolicy.getByID('shell@nulavio.net').getURL('newtab/newtab.html');"
 LINE = """const dd = document.querySelector('#status [data-status=filter]');
 return dd?.dataset.level ? {level: dd.dataset.level, text: dd.textContent} : null;"""
-# The same line in a tab left open, each change with its time (arguments[0]: the test's clock when this runs, then
-# the page's monotonic clock), and what the page said in its polite status line (#filter-now) when the watch began and
-# by the end. Set up in one call that does not wait, so the probes after it start at once; read with LINE_TRACE.
+# The same line in a tab left open, each change with `t`, its seconds after this script ran on the page's monotonic
+# clock, and `after`, the reading before it, which still saw the line as it was (null for a line that already had a
+# level when the watch began). The page's observer is called after the script that changed the line has run, so its
+# time is only the latest; the line is also read every 100 ms (a background tab's timers may run less often) so that
+# `after` is close. The test places them on its own clock (`placed`). Also what the page said in its polite status line
+# (#filter-now) when the watch began and by the end. Set up in one call that does not wait, so the probes after it
+# start at once; read with LINE_TRACE.
 LINE_WATCH = """
-const [since] = arguments, base = performance.now();
-const at = () => Math.round((since + (performance.now() - base) / 1000) * 100) / 100;
+const base = performance.now();
 window.nulavioSaidAtWatch = document.getElementById('filter-now')?.textContent ?? null;
 const dd = document.querySelector('#status [data-status=filter]');
 const seen = (window.nulavioLineTrace = []);
+let previous = null;
 const note = () => {
+  const t = (performance.now() - base) / 1000;
   const last = seen[seen.length - 1];
   if (dd.dataset.level && (!last || last.level !== dd.dataset.level || last.text !== dd.textContent)) {
-    seen.push({at: at(), level: dd.dataset.level, text: dd.textContent});
+    seen.push({t, after: previous, level: dd.dataset.level, text: dd.textContent});
   }
+  previous = t;
 };
 note();
+setInterval(note, 100);
 new MutationObserver(note).observe(dd, {attributes: true, childList: true, characterData: true, subtree: true});
 """
 LINE_TRACE = """return {trace: window.nulavioLineTrace ?? null, said_at_watch: window.nulavioSaidAtWatch ?? null,
   announced: document.getElementById('filter-now')?.textContent ?? null};"""
-# uBlock Origin's toolbar button, every 100 ms from Marionette's first answer, each change with its time since the
-# engine started (arguments[1]: the test's clock when this runs, then the window's monotonic clock) (#898): "loading"
-# from the start of its background, "own" once its request listener took over, and its badge "!" when a request went
-# out while it had no listener (vAPI.Net in its js/vapi-background.js). A new `start` is a new start of the add-on. A
-# button that throws when read is "unreadable", with the error, and the trace goes on (the Shell then keeps the add-on
-# manager's word). Read-only; it shows what NulavioPrivacy.filterReady() reads.
+# uBlock Origin's toolbar button, every 100 ms from Marionette's first answer, each change with `t`, its seconds after
+# this script ran on the window's monotonic clock, and `after`, the last sample before it that could read the button
+# (null when none could: the first, or only "unreadable" ones before; null too when it reads again what that sample
+# read, after "unreadable" ones, since the button did not change), so the change came after it (#898). The test
+# places them on its own clock (`placed`). "loading" from the start of its background, "own" once its request listener
+# took over, and its badge "!" when a request went out while it had no listener (vAPI.Net in its
+# js/vapi-background.js). A new `start` is a new start of the add-on. The Shell keeps the add-on manager's word where it
+# cannot read the button (ublockReady() in NulavioPrivacy.sys.mjs returns null), so the trace says "unreadable", with
+# the error and going on, both for a button that throws when read and for an engine without the browserAction API
+# ("no browserActionFor"); "none" is the Shell's false: no add-on yet (`start` 0: the Shell reads it as not active
+# before it looks at the API), or a readable API that gives no button yet.
+# Read-only; it shows what NulavioPrivacy.filterReady() reads.
 TRACE_START = """
 const win = Services.wm.getMostRecentWindow("navigator:browser");
 const { ExtensionParent } = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
-const [id, since] = arguments, base = win.performance.now();
+const [id] = arguments, base = win.performance.now();
 const trace = (win.nulavioFilterTrace = []);
-let last = "", seen = null, starts = 0;
+let last = "", seen = null, starts = 0, previous = null, readable = "";
 const look = () => {
+  const t = (win.performance.now() - base) / 1000;
   const policy = WebExtensionPolicy.getByID(id);
   const ext = policy?.extension ?? null;
   if (ext && ext !== seen) { seen = ext; starts++; }
   let data = null, error = null;
-  try {
-    data = ext ? ExtensionParent.apiManager.global.browserActionFor?.(ext)?.action?.getContextData(null) : null;
-  } catch (e) {
-    error = String(e);
+  if (ext) {
+    try {
+      const browserActionFor = ExtensionParent.apiManager.global.browserActionFor;
+      if (typeof browserActionFor !== "function") {
+        error = "no browserActionFor";
+      } else {
+        data = browserActionFor(ext)?.action?.getContextData(null) ?? null;
+      }
+    } catch (e) {
+      error = String(e);
+    }
   }
   const loading = data && JSON.stringify(data.icon ?? null).includes("-loading.");
   const icon = error ? "unreadable" : !data ? "none" : !Object.hasOwn(data, "icon") ? "manifest" : loading ? "loading" : "own";
   const now = {active: Boolean(policy?.active), icon, badge: data ? data.badgeText : null, start: starts, ...(error && {error})};
   const key = JSON.stringify(now);
-  const at = Math.round((since + (win.performance.now() - base) / 1000) * 100) / 100;
-  if (key !== last) { last = key; trace.push({at, ...now}); }
+  if (key !== last) { last = key; trace.push({t, after: key === readable ? null : previous, ...now}); }
+  if (!error) { previous = t; readable = key; }
 };
 look();
 win.nulavioFilterTraceTimer = win.setInterval(look, 100);
@@ -174,9 +204,21 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         self.m.set_context("chrome")
         try:
             self.record["ublock_at_first_answer"] = {"at": self.now(), **self.m.execute_async(FIRST_ANSWER, [UBLOCK])}
-            self.m.execute(TRACE_START, [UBLOCK, self.now()])
+            self.toolbar_base = self.bracket(lambda: self.m.execute(TRACE_START, [UBLOCK]))
+            self.record["ublock_trace_base"] = self.toolbar_base
         finally:
             self.m.set_context("content")
+
+    def bracket(self, call) -> list[float]:
+        """Run a Marionette call whose script takes a browser clock's zero, and return when it ran on the test's clock:
+        [earliest, latest], from before the command was sent to after its answer came."""
+        before = self.elapsed()
+        call()
+        return [floor2(before), ceil2(self.elapsed())]
+
+    def toolbar_trace(self) -> object:
+        """The toolbar trace, placed; as the browser gave it if TRACE_START's answer never came (no `toolbar_base`)."""
+        return placed(self.m.chrome(TRACE_READ), getattr(self, "toolbar_base", None))
 
     def elapsed(self, moment: float | None = None) -> float:
         return (time.monotonic() if moment is None else moment) - self.zero
@@ -303,7 +345,7 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         if "ublock_trace" not in self.record and getattr(self, "m", None) is not None:
             # A case that stopped early keeps uBlock Origin's toolbar trace too, if Marionette can still read it.
             try:
-                self.record["ublock_trace"] = self.m.chrome(TRACE_READ)
+                self.record["ublock_trace"] = self.toolbar_trace()
             except Exception as e:  # the record is kept whatever the browser can still say
                 self.record["ublock_trace"] = {"unreadable": str(e)}
         self.saved = f"first-start-filter-{case}-{time.strftime('%Y%m%dT%H%M%S')}.json"
@@ -312,7 +354,9 @@ class FirstStartFilterWindowTest(unittest.TestCase):
             print(f"\nfirst-start-filter {case}: stopped before the end, partial record {self.saved}", file=sys.stderr)
 
     def finish(self) -> None:
-        self.record["ublock_trace"] = self.m.chrome(TRACE_READ)
+        self.record["ublock_trace"] = self.toolbar_trace()
+        # The tab left open against the toolbar: two browser clocks, so "unordered" when closer than their spans (#946).
+        self.record["line_vs_toolbar"] = line_vs_toolbar(self.record.get("status_tab_line"), self.record["ublock_trace"])
         self.record["engine"] = self.m.chrome("return Services.appinfo.version + ' ' + Services.appinfo.appBuildID;")
         self.record["complete"] = True
         self.save()
@@ -327,6 +371,8 @@ class FirstStartFilterWindowTest(unittest.TestCase):
             f" last new tab leaked@{r['last_new_tab_leaked_at']}s, new tab filtered@{r['new_tab_filtered_at']}s,"
             f" early page after ready {[word(e) for e in r['early_page_after_ready']]},"
             f" new address {word(r['early_tab_new_address'])}, reload {word(r['early_tab_reload'])};"
+            f" the tab left open said 'active' {r['line_vs_toolbar']['line_active_is']} the own icon"
+            f" (line {r['line_vs_toolbar']['line_active_at']}, toolbar {r['line_vs_toolbar']['own_icon_at']});"
             f" new tabs after ready leaked {sum(p['leaked'] for p in r['new_tabs_after_ready'])}"
             f"/{len(r['new_tabs_after_ready'])}; uBlock Origin {r.get('ublock_version')}, engine {r['engine']}; {name}",
             file=sys.stderr,
@@ -352,7 +398,8 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         self.status_tab = self.m.new_tab()
         self.m.switch_to(self.status_tab)
         self.m.navigate(self.m.chrome(NEWTAB))
-        self.m.execute(LINE_WATCH, [self.now()])
+        self.line_base = self.bracket(lambda: self.m.execute(LINE_WATCH))
+        self.record["status_tab_line_base"] = self.line_base
         self.m.switch_to(self.early)
 
     def read_status_tab(self) -> None:
@@ -362,8 +409,8 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         turned = harness.wait_until(lambda: (lambda x: x if x and x["level"] == "ok" else None)(self.m.execute(LINE)), timeout=5)
         self.record["status_tab_after_ready"] = {"at": self.now(), **(turned or self.m.execute(LINE) or {})}
         line = self.m.execute(LINE_TRACE)
-        self.record["status_tab_line"] = line["trace"]
-        self.record["status_tab_opened"] = (line["trace"] or [None])[0]
+        self.record["status_tab_line"] = placed(line["trace"], self.line_base)
+        self.record["status_tab_opened"] = (self.record["status_tab_line"] or [None])[0]
         self.record["status_tab_announced"] = line["announced"]
         self.record["status_tab_said_at_watch"] = line["said_at_watch"]
         self.m.switch_to(self.early)
