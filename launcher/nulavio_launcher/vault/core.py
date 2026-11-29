@@ -162,6 +162,9 @@ def _well_formed(meta: dict) -> bool:
             and isinstance(meta.get("policy", {}), dict)
             and isinstance(meta["envelopes"], list)
             and all(_envelope_well_formed(e) for e in meta["envelopes"])
+            # Two envelopes with one id: removing one takes both away, and an unlock by id tries only the first (#1022).
+            and len({e["id"] for e in meta["envelopes"]}) == len(meta["envelopes"])
+            and _generation(meta) is not None
             and ("pending_recovery" not in meta or _pending_well_formed(meta["pending_recovery"]))
         )
     except (KeyError, TypeError):
@@ -181,10 +184,14 @@ def _pending_well_formed(pending: Any) -> bool:
 
 
 def _generation(meta: dict) -> int | None:
-    try:
-        return int(meta.get("generation", 0))
-    except (ValueError, TypeError, OverflowError):  # OverflowError: JSON 1e309 reads as infinity (#972 review)
-        return None
+    """The counter `save()` writes: a whole number, 0 when there is none yet. Any other value (a fraction, a string,
+    a bool, a negative number, or JSON 1e309, which reads as infinity) is no counter Nulavio wrote, so it is unknown,
+    never rounded to one: a key file with it is damaged, and a damaged vault.json with it has no generation to
+    compare a copy with (#1022, from the #972 review)."""
+    value = meta.get("generation", 0)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
 
 
 def _drop_stale_backup(path: Path, meta: dict) -> None:
