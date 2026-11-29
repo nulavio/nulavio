@@ -78,6 +78,10 @@ INDEX_TYPES = ", ".join([
 ])  # fmt: skip
 
 
+class RedirectRefused(urllib.error.HTTPError):
+    """The watch's own refusal of a redirect: its text names no path, query, user or reason phrase of the reply."""
+
+
 class Redirects(urllib.request.HTTPRedirectHandler):
     """Follows a redirect only to https, and one from addons.mozilla.org only to addons.mozilla.org.
 
@@ -91,7 +95,11 @@ class Redirects(urllib.request.HTTPRedirectHandler):
         # judged before urllib's own scheme check, whose HTTPError names the whole address (a data: URL's, say)
         location = headers["location"] if "location" in headers else headers.get("uri")  # as urllib picks it
         if location is not None:
-            self.refuse_off_origin(req, fp, code, headers, urllib.parse.urljoin(req.full_url, location))
+            try:
+                newurl = urllib.parse.urljoin(req.full_url, location)
+            except ValueError:  # an unclosed [host, say: refused below, so the reply is closed, not left open (#933)
+                newurl = ""  # no scheme: refuse_off_origin always refuses it as an address that cannot be read
+            self.refuse_off_origin(req, fp, code, headers, newurl)
         return super().http_error_302(req, fp, code, msg, headers)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
@@ -114,7 +122,7 @@ class Redirects(urllib.request.HTTPRedirectHandler):
             where = f"{scheme}://{host}"
         else:
             where = f"a {scheme}: address"
-        raise urllib.error.HTTPError(req.full_url, code, f"refusing a redirect to {where} (only {allowed})", headers, None)
+        raise RedirectRefused(req.full_url, code, f"refusing a redirect to {where} (only {allowed})", headers, None)
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self.refuse_off_origin(req, fp, code, headers, newurl)  # again, on the address urllib quoted and joined
@@ -364,6 +372,8 @@ class Net:
         try:
             with self._open(url, headers=headers, method="HEAD") as response:
                 return response.status, {k.lower(): v for k, v in response.headers.items()}
+        except RedirectRefused:  # its reason reaches the row (#987); urllib's own 30x is the server's text: status only
+            raise
         except urllib.error.HTTPError as exc:
             return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}
 
