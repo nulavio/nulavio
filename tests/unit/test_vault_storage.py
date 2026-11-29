@@ -1463,6 +1463,7 @@ class OwnVolumeOnlyTest(StorageCase):
         box, vault = self.unsure_own_volume()
         box.mount(vault)
         vault.lock()
+        storage._MOUNTED_IN_PROCESS.clear()  # the watcher runs in a process of its own (spawn_autolock)
         prof = profile.Profile(name="work", path=box.mountpoint)
         with (
             mock.patch.object(profiles, "_LockSeen", _GoneEngine),
