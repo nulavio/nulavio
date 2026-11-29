@@ -455,7 +455,7 @@ TRACES = r"""
 const [toolbar, line] = [process.argv[1], process.argv[2]];
 const out = {};
 let clock = 5000;
-const runToolbar = (global, states) => {
+const runToolbar = (global, states, step = 100) => {
   const ticks = [];
   const win = { performance: { now: () => clock }, setInterval: f => ticks.push(f) };
   globalThis.Services = { wm: { getMostRecentWindow: () => win } };
@@ -465,13 +465,13 @@ const runToolbar = (global, states) => {
   let n = 0;
   global.state = () => states[Math.min(n, states.length - 1)];
   new Function(toolbar)("uBlock0@raymondhill.net", 41.5);
-  for (n = 1; n < 4; n++) { clock += 100; ticks[0](); }
+  for (n = 1; n < 4; n++) { clock += step; ticks[0](); }
   return win.nulavioFilterTrace;
 };
 const button = data => ({ browserActionFor() { return { action: { getContextData: () => data() } }; } });
-const buttonOf = states => {
+const buttonOf = (states, step) => {
   const g = button(() => { const s = g.state(); if (s === "throw") throw new Error("busy"); return s; });
-  return runToolbar(g, states);
+  return runToolbar(g, states, step);
 };
 out.missing_api = runToolbar({}, [null]);
 out.no_button = runToolbar({ browserActionFor: () => undefined }, [null]);
@@ -479,6 +479,7 @@ out.throws = runToolbar({ browserActionFor() { throw new Error("gone"); } }, [nu
 const loading = { icon: { 16: "moz-extension://u/img/icon_16-loading.png" }, badgeText: "" };
 const own = { icon: { 16: "moz-extension://u/img/icon_16.png" }, badgeText: "" };
 out.changes = buttonOf([loading, loading, own]);
+out.changes_fine = buttonOf([loading, loading, own], 100.4);
 out.unreadable_between = buttonOf([loading, "throw", own]);
 out.opened_own = buttonOf([own]);
 
@@ -542,6 +543,12 @@ class MeasurementTraceTest(unittest.TestCase):
         trace = self.out["changes"]
         self.assertEqual([(e["icon"], e["t"], e["after"]) for e in trace], [("loading", 0, None), ("own", 0.2, 0.1)])
         self.assertNotIn("at", trace[0], "the test places the trace on its own clock")
+
+    def test_the_toolbar_trace_keeps_its_times_unrounded(self):
+        # OpenCodeReview on #1000: rounding in the browser could shrink the span; placed() rounds outward.
+        own = self.out["changes_fine"][-1]
+        self.assertAlmostEqual(own["t"], 0.2008, places=6)
+        self.assertAlmostEqual(own["after"], 0.1004, places=6)
 
     def test_an_unreadable_sample_does_not_say_when_the_icon_changed(self):
         # OpenCodeReview on #1000: the own icon may have come before the sample that could not read the button.
