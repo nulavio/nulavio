@@ -328,10 +328,13 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
         args += ["--ro-bind", str(path.resolve()), str(path)]
         read_only.append(path)
     # Also at $HOME as given, when it goes through a link in a hidden folder (#722): that link is not there inside,
-    # so the settings are put back in the plain folder bubblewrap makes at its place. The runtime folders put back so
-    # far are there inside as on the host; the resolved home is where the walk must end, but it is hidden, so a link
-    # inside it (HOME=/data/u/alias, alias -> /data/u) is not there either.
-    home_seen = seen_inside(given_home, emptied, (), list(read_only), "home", [home]) if given_home != home else None
+    # so the settings are put back in the plain folder bubblewrap makes at its place. The folders put back from the
+    # host are there inside as on the host, so a link in them is followed: the runtime folders put back so far, the
+    # read-only settings and the profile put back below (a home link in ~/.fonts or in the profile, as on main). The
+    # resolved home is where the walk must end, but it is hidden, so a link inside it (HOME=/data/u/alias,
+    # alias -> /data/u) is not there either.
+    shown = [*read_only, *(home / f for f in READ_ONLY_HOME if (home / f).exists()), profile_dir.resolve()]
+    home_seen = seen_inside(given_home, emptied, (), shown, "home", [home]) if given_home != home else None
     if home_seen is None and given_home != home and downloads.is_relative_to(given_home):
         # That link is still there inside, so the resolved path is enough, as before #722 (and a plain Downloads in a
         # read-only put-back is bound at itself, not refused as a path through a link into it). The same folder as the
