@@ -26,12 +26,32 @@ NATIVE_MANIFEST_DIRS = [
 ]
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _escape_surrogate(match: re.Match[str]) -> str:
+    point = ord(match.group())
+    return f"\\x{point - 0xDC00:02x}" if 0xDC80 <= point <= 0xDCFF else f"\\u{point:04x}"
+
+
+def _printable(text: str) -> str:
+    """Text a UTF-8 report can carry. A byte of a path that is not UTF-8 comes from the system as a lone surrogate
+    (PEP 383), which UTF-8 output refuses: it is shown as \\xNN, any other lone surrogate as \\uNNNN (#963). Each
+    one on its own, so two never join into a character and one reads the same whatever else the text holds (#975)."""
+    return _SURROGATE.sub(_escape_surrogate, text)
+
+
 @dataclass
 class Check:
     area: str
     name: str
     status: str  # ok | warn | fail | info
     detail: str
+
+    def __post_init__(self) -> None:
+        # Every check's name and detail, from a path, an exception or a file, as both outputs print them (#971).
+        self.name = _printable(self.name)
+        self.detail = _printable(self.detail)
 
 
 def _run(cmd: list[str], timeout: float = 5.0) -> str:
@@ -419,15 +439,6 @@ def check_1password(engine_path: Path | None = None) -> list[Check]:
     ]
 
 
-def _printable(text: str) -> str:
-    """Text a UTF-8 report can carry. A byte of a path that is not UTF-8 comes from the system as a lone surrogate
-    (PEP 383), which UTF-8 output refuses: it is shown as \\xNN, any other lone surrogate as \\uNNNN (#963)."""
-    try:
-        return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
-    except UnicodeEncodeError:
-        return text.encode("utf-8", "backslashreplace").decode("utf-8")
-
-
 def check_seeds(prof: profile.Profile) -> list[Check]:
     """A default of Nulavio whose value changed since this profile got it (#384): on its way, or kept as the
     person's. A choice is only named when the default moved after it was made; any other choice is just a choice."""
@@ -438,13 +449,13 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
         return [Check("profile", f"{prof.name} settings", "fail", str(exc))] if prof.exists() else []
     except paths.UnsafePathError as exc:
         # A link or another user's entry was found without following it (#947); nothing is looked up past it (#963).
-        return [Check("profile", f"{prof.name} settings", "fail", _printable(str(exc)))]
+        return [Check("profile", f"{prof.name} settings", "fail", str(exc))]
     except OSError as exc:
         # Settings that cannot be read (mode 000, a folder in their place, a file in place of nulavio/) stop `run`
         # too (#947). Missing ones came as ProfileError above; the path is not looked at again (#963).
         # The path that failed, if the error names one (a folder in place of the file is named by its descriptor).
         where = exc.filename if isinstance(exc.filename, str) else prof.settings_path
-        return [Check("profile", f"{prof.name} settings", "fail", _printable(f"{where}: {exc.strerror or exc}"))]
+        return [Check("profile", f"{prof.name} settings", "fail", f"{where}: {exc.strerror or exc}")]
     try:
         states = profile.seed_states(prof, settings)
     except (paths.UnsafePathError, OSError, ValueError):
@@ -488,7 +499,7 @@ def check_guard(prof: profile.Profile) -> list[Check]:
     except (paths.UnsafePathError, profile.ProfileError, prefs.PrefFileError, OSError) as exc:
         # Such as another user's file the launcher cannot open (PermissionError), or a pending pref whose name
         # prefs.js cannot hold: `run` stops on the same error.
-        return [Check("guard", prof.name, "fail", _printable(f"{exc}; `nulavio run` refuses to start this profile"))]
+        return [Check("guard", prof.name, "fail", f"{exc}; `nulavio run` refuses to start this profile")]
     checks = []
     for finding in findings:
         status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
