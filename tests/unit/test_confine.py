@@ -199,6 +199,15 @@ class WrapTest(unittest.TestCase):
         options = args[: args.index("--")]
         return [(a, options[i + 1], options[i + 2]) for i, a in enumerate(options) if a.endswith("bind")]
 
+    def visible_folder(self) -> tuple[Path, tuple[str, ...]]:
+        # A folder that stays visible inside, and EMPTY_DIRS without the one holding it. Never in /home, which confined
+        # mode always hides, wherever $TMPDIR is (no skip, I12).
+        parent = Path("/tmp") if self.tmp.resolve().is_relative_to("/home") else self.tmp
+        folder = Path(tempfile.mkdtemp(prefix="nv-confine-srv-", dir=parent))
+        self.addCleanup(shutil.rmtree, folder, True)
+        shown = tuple(f for f in confine.EMPTY_DIRS if not folder.resolve().is_relative_to(Path(f).resolve()))
+        return folder, shown
+
     def binds(self, args: list[str]) -> list[tuple[str, str]]:
         options = args[: args.index("--")]
         return [(options[i + 1], options[i + 2]) for i, a in enumerate(options) if a == "--bind"]
@@ -247,15 +256,11 @@ class WrapTest(unittest.TestCase):
         # OpenCodeReview on #950: $HOME a link outside the hidden folders (/srv/u -> /data/u) is still there inside,
         # so the resolved path is enough, as before #722. A plain ~/.fonts/Downloads is bound writable at itself over
         # the read-only ~/.fonts, and not refused as a path through a link into it.
-        if self.tmp.resolve().is_relative_to("/home"):
-            self.skipTest("the temporary folder is in /home, which confined mode always hides")
-        srv = self.tmp / "srv"
-        srv.mkdir()
+        srv, shown = self.visible_folder()
         linked = srv / "u"
         linked.symlink_to(self.home)
         (self.home / ".fonts/Downloads").mkdir(parents=True)
         (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/.fonts/Downloads"\n')
-        shown = tuple(f for f in confine.EMPTY_DIRS if not self.tmp.resolve().is_relative_to(Path(f).resolve()))
         with mock.patch.object(confine, "EMPTY_DIRS", shown):  # the folder holding `srv` stays visible inside
             args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
                                 binary="/usr/bin/bwrap")  # fmt: skip
@@ -295,10 +300,7 @@ class WrapTest(unittest.TestCase):
     def test_the_desktops_downloads_setting_is_read_once(self):
         # OpenCodeReview round 2 on #950: with a visible home link, a second read of user-dirs.dirs could pick a
         # folder changed in between, never made, and bubblewrap would refuse its bind. One read for both.
-        if self.tmp.resolve().is_relative_to("/home"):
-            self.skipTest("the temporary folder is in /home, which confined mode always hides")
-        srv = self.tmp / "srv"
-        srv.mkdir()
+        srv, shown = self.visible_folder()
         linked = srv / "u"
         linked.symlink_to(self.home)
         settings = self.home / ".config/user-dirs.dirs"
@@ -310,7 +312,6 @@ class WrapTest(unittest.TestCase):
             settings.write_text('XDG_DOWNLOAD_DIR="$HOME/Later"\n')  # the desktop changes it meanwhile
             return folder
 
-        shown = tuple(f for f in confine.EMPTY_DIRS if not self.tmp.resolve().is_relative_to(Path(f).resolve()))
         with (
             mock.patch.object(confine, "EMPTY_DIRS", shown),
             mock.patch.object(confine, "download_dir", side_effect=changed_after_reading),
