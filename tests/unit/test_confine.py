@@ -89,7 +89,9 @@ class WrapTest(unittest.TestCase):
 
     def test_a_socket_fixture_does_not_depend_on_the_working_directory(self):
         # #961 round 3: the suite may run from a folder that is gone by then; the fixture's path is absolute.
-        self.addCleanup(os.chdir, os.getcwd())
+        here = os.open(".", os.O_RDONLY | os.O_DIRECTORY)  # not getcwd(): the folder may already be gone
+        self.addCleanup(os.close, here)
+        self.addCleanup(os.fchdir, here)
         gone = self.tmp / "gone"
         gone.mkdir()
         os.chdir(gone)
