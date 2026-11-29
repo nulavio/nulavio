@@ -63,6 +63,11 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=check)
 
 
+def one_line(rev: str) -> str:
+    """`rev` for a message, on one line: `HEAD^{/<regex>}` may hold a line break and still name a commit (#948)."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in rev)
+
+
 def version(text: str, where: str) -> tuple[int, str]:
     code = re.search(r"^\s*versionCode\s*=\s*([0-9]+)\s*$", text, re.M)
     name = re.search(r'^\s*versionName\s*=\s*"([0-9]+(?:\.[0-9]+)+)"\s*$', text, re.M)
@@ -119,8 +124,8 @@ def check(repo: Path, ref: str = "HEAD", since: str | None = None) -> str:
     # Both resolved first: `--ref=` would make the range `BASE...`, which git reads as `BASE...HEAD`.
     head = commit(repo, ref, "ref")
     if since is not None and not apk_changed(repo, f"{commit(repo, since, 'base')}...{head}"):
-        return f"android/ did not change since {since}: no new Companion version needed"
-    now = version(gradle(repo, head, ref), ref)
+        return f"android/ did not change since {one_line(since)}: no new Companion version needed"
+    now = version(gradle(repo, head, one_line(ref)), one_line(ref))
     tag = previous_release(repo, head)
     if tag is None:
         return f"no earlier release shipped the Companion: it is {now[1]} ({now[0]})"

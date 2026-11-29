@@ -210,6 +210,24 @@ class CompanionVersionTest(unittest.TestCase):
                 self.assertEqual(run.stderr.count("android/app/build.gradle.kts"), 2, run.stderr)
                 self.assertIn(head, run.stderr)
 
+    def test_a_ref_with_a_line_break_is_shown_escaped_and_the_refusal_stays_one_line(self):
+        # OpenCodeReview on #948: `HEAD^{/<regex>}` may hold a newline and still name a commit; the error showed it
+        # raw, over two lines. Shown escaped, git still resolves the ref as given.
+        self.git("mv", "android/app/build.gradle.kts", "android/app/build.gradle")
+        self.commit("move the Gradle file\n\nwhy")
+        moved = "HEAD^{/Gradle file\n\nwhy}"
+        self.write("android/app/build.gradle.kts", "android {}\n")
+        self.commit("no version\n\nat all")
+        unversioned = "HEAD^{/no version\n\nat all}"
+        for ref, error in ((moved, "cannot read android/app/build.gradle.kts at "), (unversioned, "no versionCode")):
+            with self.subTest(ref=ref):
+                run = self.check(f"--ref={ref}")
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+                self.assertIn(error, run.stderr)
+                self.assertIn(ref.replace("\n", "\\n"), run.stderr)
+
     def test_a_gradle_file_missing_at_the_release_tag_is_refused_in_one_line_not_a_traceback(self):
         # #932: the tag compared with has no Gradle file at that path (moved, then moved back).
         self.git("mv", "android/app/build.gradle.kts", "android/app/build.gradle")
