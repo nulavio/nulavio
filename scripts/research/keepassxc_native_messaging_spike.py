@@ -16,17 +16,21 @@ Steps:
  4. a Nulavio profile created by the launcher with provider "keepassxc" and
     the pinned official KeePassXC-Browser extension;
  5. popup state before association, association dialog answered by xdotool
-    (simulating the user clicking "Save and allow access"), popup state after;
+    (simulating the user clicking "Save and allow access"), the key the extension
+    stores for it, popup state after;
  6. autofill of the fixture login page.
 
-Only throwaway data is used. The report is printed as JSON.
+Only throwaway data is used. The report is printed as JSON, and saved with the
+popup captures and, at a failure, a picture of the X screen in --artifacts.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +49,8 @@ DB_PASSWORD = "nulavio-spike-db-only"  # throwaway database, never a real secret
 ENTRY_USER = "alice.fixture"
 ENTRY_PASSWORD = "Fixture-Only-9b1d"  # noqa: S105
 EXT_ID = "keepassxc-browser@keepassxc.org"
+KEY_NAME = "nulavio-spike"  # the name typed into KeePassXC's association dialog
+BROWSER_KEY_PREFIX = "KPXC_BROWSER_"  # KeePassXC keeps each browser key in the database's custom data under this
 
 EXT_INFO = """
 const {ExtensionParent} = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
@@ -73,21 +79,79 @@ class DialogWatcher(threading.Thread):
         self.titles: set[str] = set()  # every title a window had, for the report: a window can be renamed after it opens
         self.actions: list[str] = []
         self.stop = threading.Event()
+        self.gone: set[str] = set()
+        self.started = time.monotonic()
+        self.timeline: list[str] = []  # when each window opened, was renamed or closed, and what was done (#815)
+        self.screenshot = None  # callable(label): a picture of the X screen at a failure, set by main()
 
-    def windows(self) -> dict[str, str]:
-        out = run(["xdotool", "search", "--onlyvisible", "--name", "."], env=self.env).stdout.split()
+    def note(self, text: str) -> None:
+        self.timeline.append(f"{time.monotonic() - self.started:6.1f}s {text}")
+
+    def dialogs_taken(self) -> int:
+        """How many dialogs the watcher has started to answer. It counts a dialog as soon as the watcher takes it, not
+        once it has closed: the Connect loop must not open another popup while a dialog is being confirmed (#815)."""
+        return len(self.answered)
+
+    def confirm(self, wid: str, keys: list[str]) -> str:
+        """Presses `keys` in the dialog and waits for it to close: a dialog still open did not take them. Returns
+        "closed", "stayed open", or "outcome unknown" when the X display could not be asked.
+
+        Nothing else runs between the name and Return: the main thread waits for the stored key from the moment the
+        dialog is taken, so a picture of the screen here would spend that wait's time (round 3 of #1012)."""
+        run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
+        for key in keys[:-1]:
+            run(["xdotool", "type", "--window", wid, "--delay", "40", key], env=self.env)
+        run(["xdotool", "key", "--window", wid, keys[-1]], env=self.env)
+
+        def closed():
+            current = self.query()
+            return current is not None and wid not in current
+
+        if harness.wait_until(closed, timeout=15, interval=0.3):
+            outcome = "closed"
+        else:
+            # One more look decides, by what it shows: the dialog may have closed just after the wait's last poll.
+            final = self.query()
+            outcome = "outcome unknown" if final is None else "closed" if wid not in final else "stayed open"
+        said = {
+            "stayed open": "still open 15 s after it was confirmed",
+            "outcome unknown": "outcome unknown: the X display could not be asked",
+        }
+        self.note(f"window {wid} {said.get(outcome, outcome)}")
+        return outcome
+
+    def query(self) -> dict[str, str] | None:
+        """The visible windows and their titles, or None when xdotool could not ask the X display (it says why on
+        stderr; a search that only finds nothing says nothing): that is not a window that closed."""
+        search = run(["xdotool", "search", "--onlyvisible", "--name", "."], env=self.env)
+        if search.returncode != 0 and search.stderr.strip():
+            return None
         names = {}
-        for wid in out:
+        for wid in search.stdout.split():
             names[wid] = run(["xdotool", "getwindowname", wid], env=self.env).stdout.strip()
         return names
 
+    def windows(self) -> dict[str, str]:
+        return self.query() or {}
+
     def run(self) -> None:
         while not self.stop.is_set():
-            for wid, name in self.windows().items():
+            current = self.query()
+            if current is None:
+                time.sleep(0.4)
+                continue
+            for wid in [w for w in self.seen if w not in current and w not in self.gone]:
+                self.gone.add(wid)
+                self.note(f"window {wid} gone")
+            for wid in [w for w in current if w in self.gone]:
+                self.gone.discard(wid)  # the same window shown again: its next disappearance is noted too
+                self.note(f"window {wid} back as '{current[wid]}'")
+            for wid, name in current.items():
                 # A dialog can open under a generic title and get its own a moment later (slow runners), so a window
                 # is looked at again whenever its title changes, and answered once.
                 if self.seen.get(wid) == name:
                     continue
+                self.note(f"window {wid} '{name}'")
                 self.seen[wid] = name
                 self.titles.add(name)
                 lowered = name.lower()
@@ -96,16 +160,17 @@ class DialogWatcher(threading.Thread):
                 if "association" in lowered or "associate" in lowered:
                     self.answered.add(wid)
                     time.sleep(0.8)
-                    run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
-                    run(["xdotool", "type", "--window", wid, "--delay", "40", "nulavio-spike"], env=self.env)
-                    run(["xdotool", "key", "--window", wid, "Return"], env=self.env)
-                    self.actions.append(f"association dialog '{name}': named key and confirmed")
+                    outcome = self.confirm(wid, [KEY_NAME, "Return"])
+                    self.actions.append(
+                        f"association dialog '{name}': named key and confirmed" + ("" if outcome == "closed" else f", {outcome}")
+                    )
                 elif "access" in lowered or "request" in lowered:
                     self.answered.add(wid)
                     time.sleep(0.8)
-                    run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
-                    run(["xdotool", "key", "--window", wid, "Return"], env=self.env)
-                    self.actions.append(f"access dialog '{name}': pressed default button")
+                    outcome = self.confirm(wid, ["Return"])
+                    self.actions.append(
+                        f"access dialog '{name}': pressed default button" + ("" if outcome == "closed" else f", {outcome}")
+                    )
             time.sleep(0.4)
 
 
@@ -117,16 +182,28 @@ def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: 
     waited for, not slept for, and when it does not come the popup is opened again and the button pressed again,
     as a person would. `open_popup()` returns the popup's state, `click_connect(state)` presses Connect (False
     when the popup has no such button) and `dialogs_answered()` is how many dialogs the watcher has answered so
-    far. It is a count, and each attempt compares it with its own start: a dialog answered before (or by an
-    earlier attempt that was only slow) must not satisfy a later press.
+    far. It is a count: a dialog answered before the first attempt does not satisfy any press. A dialog that an
+    earlier press brought only after its wait ends the loop before another popup is opened and before Connect is
+    pressed again, so neither a status request nor a second association runs while it is confirmed (#815).
     """
     log: list[str] = []
     first_count = dialogs_answered()
+
+    def late(attempt: int, when: str):
+        if dialogs_answered() > first_count:
+            log.append(f"attempt {attempt}: a dialog came after the last wait, {when}")
+            return {"answered": True, "attempts": attempt - 1, "log": log}  # an earlier press brought it
+        return None
+
     for attempt in range(1, attempts + 1):
+        if attempt > 1 and (done := late(attempt, "before the popup")):
+            return done
         state = open_popup()
         if "is connected" in state["text"]:
             log.append(f"attempt {attempt}: already connected")
             return {"answered": dialogs_answered() > first_count, "attempts": attempt, "log": log}
+        if attempt > 1 and (done := late(attempt, "before Connect")):
+            return done
         before_press = dialogs_answered()
         if not click_connect(state):
             log.append(f"attempt {attempt}: no Connect button, popup says {state['text'][:80]!r}")
@@ -138,23 +215,166 @@ def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: 
     return {"answered": False, "attempts": attempts, "log": log}
 
 
-def settle_popup(open_popup, press_reload, close_popup, max_reloads: int = 4, pause: float = 4.0) -> dict:
+def settle_popup(
+    open_popup, press_reload, close_popup, max_reloads: int = 4, pause: float = 4.0, deadline: float | None = None
+) -> dict:
     """Opens the popup and, while it says "Cannot connect" with a Reload button, presses Reload and opens it again.
 
     A press of Connect that got lost leaves the popup in that state too (#498), so the retry in
-    `connect_until_dialog` needs it as much as the first opening. Returns the popup's state plus `reloads`.
+    `connect_until_dialog` needs it as much as the first opening. No Reload is pressed once `deadline` (a
+    time.monotonic() value) has passed: the popup is returned as it is. Returns the popup's state plus `reloads`.
     """
     reloads = 0
     while True:
         state = open_popup()
         has_connect = any("connect" in b["text"].lower() for b in state["buttons"])
         reload_button = next((b for b in state["buttons"] if b["id"] == "reload-status-button"), None)
-        if has_connect or "is connected" in state["text"] or not reload_button or reloads >= max_reloads:
+        late = deadline is not None and time.monotonic() >= deadline
+        if has_connect or "is connected" in state["text"] or not reload_button or reloads >= max_reloads or late:
             return {**state, "reloads": reloads}
         press_reload(reload_button["id"])
         reloads += 1
         time.sleep(pause)
         close_popup()
+
+
+# The keys KeePassXC-Browser keeps, read from its storage in the parent process: reading them sends nothing to
+# KeePassXC, unlike opening the popup (#815).
+STORED_KEYS = """
+const resolve = arguments[arguments.length - 1];
+(async () => {
+  const {ExtensionParent} = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
+  const {ExtensionStorageIDB} = ChromeUtils.importESModule("resource://gre/modules/ExtensionStorageIDB.sys.mjs");
+  const ext = ExtensionParent.GlobalManager.getExtension(arguments[0]);
+  let db = null;
+  try {
+    db = await ExtensionStorageIDB.open(ExtensionStorageIDB.getStoragePrincipal(ext));
+    const ring = (await db.get("keyRing")).keyRing || {};
+    // A key kept under no database hash is not this database's: the extension lost the hash while it associated.
+    return Object.entries(ring).map(([hash, k]) => hash ? k.id : `${k.id} (under no database hash)`);
+  } finally {
+    db?.close?.();  // one connection per read, closed as NulavioPrivacy's reader closes its own
+  }
+})().then(resolve, e => resolve(["error: " + e]));
+"""
+
+
+def stored_keys(m) -> list[str]:
+    """The names of the keys KeePassXC-Browser has stored, one per database hash it is associated with."""
+    m.set_context("chrome")
+    try:
+        return m.execute_async(STORED_KEYS, [EXT_ID]) or []
+    except Exception as exc:  # the report says why the keys could not be read; the later steps still decide
+        return [f"error: {exc}"[:200]]
+    finally:
+        m.set_context("content")
+
+
+def wait_until_stored(read_keys, timeout: float = 30.0) -> dict:
+    """Waits for the extension to store the key named in KeePassXC's dialog: that is when the association is done.
+
+    The popup is opened again only then, so it does not ask KeePassXC for its status while KeePassXC is still
+    storing the key and saving the database. The keys found go in the report: a run that fails after this tells an
+    association that was never stored (KeePassXC refused it, or the extension did not keep it) from a connection
+    lost afterwards (#815). `read_keys()` returns the stored key names.
+    """
+    keys: list[str] = []
+
+    def stored():
+        keys[:] = read_keys()
+        return KEY_NAME in keys
+
+    return {"stored": bool(harness.wait_until(stored, timeout=timeout, interval=0.5)), "keys": keys}
+
+
+# What KeePassXC-Browser's background holds, asked from its own popup page with messages that send nothing to
+# KeePassXC and change nothing: "get_status" as the content scripts' internal poll (no test-associate, no badge),
+# the database hash it uses and the size of its in-memory key ring. Only the first 12 characters of a database
+# hash are kept (#815).
+EXTENSION_STATE = """
+const resolve = arguments[arguments.length - 1];
+(async () => {
+  const w = window.wrappedJSObject || window;
+  const ask = (msg) => w.browser.runtime.sendMessage(w.JSON.parse(JSON.stringify(msg)));
+  const s = JSON.parse(w.JSON.stringify(await ask({action: "get_status", args: [true]}) || {}));
+  const hash = String(await ask({action: "check_database_hash"}) || "");
+  const db = JSON.parse(w.JSON.stringify(await ask({action: "get_connected_database"}) || {}));
+  const stored = JSON.parse(w.JSON.stringify(await w.browser.storage.local.get("keyRing") || {}));
+  return {
+    keepassxc_available: !!s.keePassXCAvailable, database_closed: !!s.databaseClosed, configured: !!s.configured,
+    associated: !!s.associated, key_unrecognized: !!s.encryptionKeyUnrecognized, error: s.error || null,
+    identifier: s.identifier || null, database_hash: hash.slice(0, 12), keys_in_memory: db.count ?? null,
+    stored_hashes: Object.keys(stored.keyRing || {}).map(h => h.slice(0, 12)),
+  };
+})().then(resolve, e => resolve({error_reading: String(e)}));
+"""
+
+
+def extension_state(m) -> dict:
+    """KeePassXC-Browser's own view of the connection, read from the popup tab that is open; for the report."""
+    try:
+        return m.execute_async(EXTENSION_STATE) or {}
+    except Exception as exc:  # evidence only: a read that fails is noted, the step goes on
+        return {"error_reading": f"{exc}"[:200]}
+
+
+# The message KeePassXC-Browser 1.10.4.1 gives a request it sends nothing for because its port is marked lost
+# (`kpErrors.TIMEOUT_OR_NOT_CONNECTED`, `_locales/en/messages.json` errorMessageTimeout).
+NOT_CONNECTED = "Cannot connect to KeePassXC"
+
+# What the extension's own Reload button sends (popups/popup.js, #reload-status-button): `keepass.reconnect()` opens
+# the native port again, exchanges keys and tests the association.
+RECONNECT = """
+const resolve = arguments[arguments.length - 1];
+const w = window.wrappedJSObject || window;
+w.browser.runtime.sendMessage(w.JSON.parse('{"action": "reconnect"}')).then(() => resolve(true), e => resolve(String(e)));
+"""
+
+
+def lost_connection(state: dict) -> bool:
+    """True when KeePassXC-Browser has marked its native port lost while it still shows KeePassXC available.
+
+    In 1.10.4.1 a status request that misses its 500 ms sets `isConnected = false` together with
+    `isKeePassXCAvailable = false` and `isDatabaseClosed = true` (background/keepass.js, getDatabaseHash). A second
+    request sent just before that, and answered just after, sets the last two back (KeePassXC available, database
+    open) but not `isConnected`. From then on getDatabaseHash returns "" without asking KeePassXC, with the
+    not-connected error, so every status test fails and the popup, seeing KeePassXC available and the database open,
+    says "not configured" with a Connect button and no Reload. Only `keepass.reconnect()` sets `isConnected` again.
+    That state reads: available, database open, a key for this database in memory (`configured`, the internal poll
+    does not test the association) and the not-connected error (#815, CI run 46302163779).
+    """
+    return bool(
+        state.get("keepassxc_available")
+        and not state.get("database_closed")
+        and state.get("configured")
+        and str(state.get("error") or "").startswith(NOT_CONNECTED)
+    )
+
+
+def not_configured_cause(state: dict) -> str:
+    """Why KeePassXC-Browser's popup says "not configured" with the key stored, in the terms of its own code (#815).
+
+    The popup holds no state of its own: each opening asks the background for its status ("get_status"), and the
+    background tests the association with KeePassXC every time (`kpxcEvent.onGetStatus` -> `keepass.testAssociation`),
+    so opening it again is already the extension's own refresh. "Not configured" comes from that test returning false
+    while KeePassXC answers and its database is open; `state` (from `extension_state`) tells which part failed:
+    - the key ring in memory has no key for the database hash it uses ("No saved databases found."), either because
+      it lacks a key that storage holds, or because the hash differs from the one the key was stored under;
+    - or the key is there and the test itself failed: `error` is the extension's message for it, "KeePassXC
+      association failed, try again." when KeePassXC no longer accepts the stored key.
+    """
+    if "error_reading" in state:
+        return f"extension state unreadable: {state['error_reading']}"
+    stored, current = state.get("stored_hashes") or [], state.get("database_hash", "")
+    if not state.get("configured"):
+        if not stored:
+            return "no key stored"
+        if current in stored:
+            return "the key ring in memory lacks the key storage holds for this database"
+        return "the database hash differs from the one the key was stored under"
+    if lost_connection(state):
+        return "the extension marked its connection lost while it shows KeePassXC available"
+    return f"the stored key failed the association test: {state.get('error') or 'no error given'}"
 
 
 POPUP_STATE = (
@@ -182,6 +402,58 @@ def popup_state(m, url: str, label: str, artifacts: Path, settle: float = 30.0) 
     state = harness.wait_until(answered, timeout=settle, interval=0.5) or m.execute(POPUP_STATE)
     (artifacts / f"keepassxc-popup-{label}.png").write_bytes(m.screenshot_png())
     return {"handle": handle, **state}
+
+
+def x_screenshot(display: str) -> bytes | None:
+    """A PNG of the X screen, read with libX11 (xdotool's own library), or None when it cannot be read."""
+    import ctypes
+    import struct
+    import zlib
+
+    class XImage(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_int) for n in ("width", "height", "xoffset", "format")] + [("data", ctypes.c_void_p)]
+        _fields_ += [(n, ctypes.c_int) for n in ("byte_order", "unit", "bit_order", "pad", "depth", "bytes_per_line", "bpp")]
+
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        return None
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XGetImage.restype = ctypes.POINTER(XImage)
+    x11.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
+    x11.XGetImage.argtypes += [ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+    x11.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    dpy = x11.XOpenDisplay(display.encode())
+    if not dpy:
+        return None
+    image = None
+    try:
+        image = x11.XGetImage(dpy, x11.XDefaultRootWindow(dpy), 0, 0, 1280, 800, 0xFFFFFFFF, 2)  # 2: ZPixmap
+        if not image or image.contents.bpp != 32:
+            return None
+        img = image.contents
+        width, height, stride = img.width, img.height, img.bytes_per_line
+        raw = ctypes.string_at(img.data, stride * height)
+    finally:
+        if image:
+            x11.XDestroyImage(image)  # the image and its pixels belong to Xlib (about 4 MiB a picture)
+        x11.XCloseDisplay(dpy)
+    rows = bytearray()
+    for y in range(height):
+        line = raw[y * stride : y * stride + width * 4]
+        rgb = bytearray(width * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = line[2::4], line[1::4], line[0::4]  # BGRX to RGB
+        rows += b"\x00" + rgb
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
 
 
 def find_sockets(roots: list[Path]) -> list[Path]:
@@ -230,13 +502,112 @@ def diagnostics(runtime: Path, work: Path) -> dict:
         "proxy_pids": proxies,
         "keepassxc_log": tail(work / "keepassxc.log"),
         "engine_log": tail(work / "engine.log", "keepassxc|proxy|native|qlocalsocket|qstandardpaths"),
+        "saved_browser_keys": saved_browser_keys(work / "spike.kdbx"),
     }
+
+
+def saved_browser_keys(db: Path) -> list[str] | str:
+    """KeePassXC's side of the association: the names of the browser keys in the database file it saved (#815).
+
+    Read with keepassxc-cli from the file on disk, not from the running KeePassXC; only the names are returned,
+    never the keys. A string says why they could not be read. It is evidence only: an export that hangs or cannot
+    start is said, never raised, so it cannot fail a step that has proved what it proves (round 5 of #1012).
+    """
+    if not db.exists():
+        return "no database file"
+    try:
+        out = run(["keepassxc-cli", "export", "-q", "-f", "xml", str(db)], stdin=f"{DB_PASSWORD}\n")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"export failed: {exc!r}"[:200]
+    if out.returncode != 0:
+        return f"export failed with status {out.returncode}"
+    return re.findall(rf"<Key>{BROWSER_KEY_PREFIX}([^<]*)</Key>", out.stdout)
+
+
+NO_PICTURE = 3  # the exit status of the capture process when the X display could not be read
+
+
+def capture_x_screen(display: str, path: Path) -> int:
+    """The capture process: writes a picture of the X screen at `path`. Returns 0, or NO_PICTURE."""
+    png = x_screenshot(display)
+    if not png:
+        return NO_PICTURE
+    path.write_bytes(png)
+    return 0
+
+
+def screenshot_command(display: str, path: Path) -> list[str]:
+    return [sys.executable, "-I", str(Path(__file__).resolve()), "--x-screenshot", display, str(path)]
+
+
+def save_x_screenshot(display: str, path: Path, note) -> None:
+    """Saves a picture of the X screen at `path` for the report. It is evidence only: neither reading the screen nor
+    writing the file may stop the step (a full or read-only artifacts folder), so a failure is noted instead.
+
+    The picture is taken in a process of its own: libX11 ends the process whose connection to the X server breaks,
+    and an X server that stops during a capture must not end the step before its report is written (#815)."""
+    try:
+        done = subprocess.run(screenshot_command(display, path), capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        note(f"screenshot {path.name} failed: {exc!r}"[:200])
+        return
+    if done.returncode == 0:
+        note(f"screenshot {path.name}")
+    elif done.returncode == NO_PICTURE:
+        note(f"screenshot {path.name} unavailable: the X display could not be read")
+    else:
+        said = (done.stderr.strip().splitlines() or [""])[-1]
+        note(f"screenshot {path.name} failed: exit status {done.returncode} {said}"[:200])
+
+
+def stop_watcher(watcher: DialogWatcher, timeout: float = 20) -> dict:
+    """Stops the watcher and waits for a dialog it is confirming (at most its 15 s wait), before the X server is
+    stopped: the report then has that dialog's outcome, not a window that vanished with the display. A watcher
+    still busy after `timeout` (an xdotool command that hangs) is reported as such: its timeline is not final."""
+    watcher.stop.set()
+    if watcher.is_alive():
+        watcher.join(timeout=timeout)
+    running = watcher.is_alive()
+    if running:
+        watcher.note(f"watcher still running {timeout:.0f} s after it was told to stop: the timeline ends unfinished")
+    return {
+        "keepassxc_windows_seen": sorted(watcher.titles),
+        "dialog_actions": list(watcher.actions),
+        "timeline": list(watcher.timeline),
+        "watcher_running_at_teardown": running,
+    }
+
+
+def stop_process(proc: subprocess.Popen) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def passed(steps: dict) -> bool:
+    """What the step proves, all of it: the extension stored the key named in KeePassXC's dialog, a popup opened
+    afterwards says it is connected under that key, and the fixture login page was filled from KeePassXC."""
+    after = steps.get("popup_after_association", {}).get("text", "")
+    autofill = steps.get("autofill", {})
+    return bool(
+        steps.get("association_stored", {}).get("stored")
+        and "is connected" in after
+        and KEY_NAME in after
+        and autofill.get("username_filled")
+        and autofill.get("password_filled")
+    )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--artifacts", type=Path, default=Path(tempfile.gettempdir()) / "kpx-artifacts")
+    parser.add_argument("--x-screenshot", nargs=2, metavar=("DISPLAY", "PATH"), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.x_screenshot:  # the capture process of save_x_screenshot
+        return capture_x_screen(args.x_screenshot[0], Path(args.x_screenshot[1]))
     args.artifacts.mkdir(parents=True, exist_ok=True)
     report: dict = {"steps": {}}
     work = Path(tempfile.mkdtemp(prefix="nulavio-kpx-"))
@@ -251,8 +622,11 @@ def main() -> int:
     procs: list[subprocess.Popen] = []
     session = None
     watcher = None
-    with harness.FixtureServer() as server:
+    completed = False  # the last step was reached; an exception on the way is a failure too
+    teardown_errors: list[BaseException] = []
+    with contextlib.ExitStack() as stack:
         try:
+            server = stack.enter_context(harness.FixtureServer())  # a server that cannot start is reported too
             login_url = server.url("/login")
             # 1. throwaway database
             db = work / "spike.kdbx"
@@ -303,6 +677,8 @@ def main() -> int:
             kpx.stdin.close()
             procs.append(kpx)
             watcher = DialogWatcher(env)
+
+            watcher.screenshot = lambda label: save_x_screenshot(env["DISPLAY"], args.artifacts / f"x-{label}.png", watcher.note)
             main_window = harness.wait_until(lambda: any("KeePassXC" in n for n in watcher.windows().values()), timeout=30)
             report["steps"]["keepassxc_running"] = bool(main_window)
             # The browser server is up once its socket accepts connections. Starting the
@@ -339,6 +715,7 @@ def main() -> int:
             connect = next((b for b in before["buttons"] if "connect" in b["text"].lower()), None)
             report["steps"]["popup_reloads"] = reloads
             report["steps"]["popup_before_association"] = {k: before[k] for k in ("text", "buttons")}
+            report["extension_state_before"] = extension_state(m)
             report["diagnostics_before_association"] = diagnostics(runtime, work)
 
             def reopen():
@@ -362,23 +739,51 @@ def main() -> int:
             if connect or "is connected" not in before["text"]:
                 # KeePassXC asks for the key's name in a dialog of its own (the watcher answers it).
                 # The popup stays open until then, as it would in front of a person.
-                report["steps"]["association"] = connect_until_dialog(open_popup, press_connect, lambda: len(watcher.actions))
+                report["steps"]["association"] = connect_until_dialog(open_popup, press_connect, watcher.dialogs_taken)
                 # Reloads pressed while retrying Connect count too: the report shows every recovery step.
                 report["steps"]["popup_reloads"] = reloads
+            # The association is done when the extension has stored the key named in the dialog. The popup that
+            # pressed Connect stays open until then, as it would in front of a person (#815).
+            watcher.note("waiting for the extension to store the key")
+            report["steps"]["association_stored"] = wait_until_stored(lambda: stored_keys(m))
+            watcher.note(f"stored keys: {report['steps']['association_stored']['keys']}")
             # The popup tab is closed, as a person would: with it open, the tab opened next is a background one
             # (the harness switches without focus) and its login page is not filled (#498).
             close_popup()
-            # The association is finished when a newly opened popup says so; a login page loaded
-            # before that is not filled.
+            # A newly opened popup asks KeePassXC for its status, and the extension gives each answer 500 ms. On a
+            # slow runner one can miss it even with the key stored; the extension then says "Cannot connect" with a
+            # Reload button, and stays so until Reload is pressed (#815, seen in 3 of 10 runs at half a CPU). It is
+            # pressed, as before the association, and counted in the report; the popup must still say "connected"
+            # and the login page must still be filled. A login page loaded before the popup says "connected" is not
+            # filled.
+            reloads = reconnects = 0
             deadline = time.monotonic() + 60
             while True:
-                after = popup_state(m, info["popup"], "after", args.artifacts)
-                m.send("WebDriver:CloseWindow")
-                m.switch_to(m.window_handles()[0])
+                after = settle_popup(
+                    lambda: popup_state(m, info["popup"], "after", args.artifacts), reload_status, close_popup, deadline=deadline
+                )
+                reloads += after.pop("reloads")
+                watcher.note(f"popup after: {after['text'][:60]!r}")
+                states = report.setdefault("extension_state_after", [])
+                if (state := extension_state(m)) not in states[-1:]:
+                    states.append(state)  # each change of the extension's own view, in order
+                # "Not configured" while the extension has marked its connection lost (see `lost_connection`): its
+                # popup shows no Reload button then, so the step sends what that button sends, as for "Cannot
+                # connect", bounded and counted. Any other "not configured" is left as it is and fails the step.
+                lost = "is connected" not in after["text"] and lost_connection(state)
+                if lost and reconnects < 4 and time.monotonic() <= deadline:
+                    m.execute_async(RECONNECT)
+                    reconnects += 1
+                    watcher.note("reconnect sent: the extension had marked its connection lost")
+                close_popup()
                 if "is connected" in after["text"] or time.monotonic() > deadline:
                     break
                 time.sleep(2)
             report["steps"]["popup_after_association"] = {k: after[k] for k in ("text", "buttons")}
+            report["steps"]["popup_reloads_after_association"] = reloads
+            report["steps"]["reconnects_after_association"] = reconnects
+            if "is connected" not in after["text"] and report["extension_state_after"]:
+                report["not_configured_cause"] = not_configured_cause(report["extension_state_after"][-1])
 
             # 6. autofill on the fixture page (enable "auto-fill single entry" in the extension's own options)
             if info.get("options"):
@@ -420,28 +825,50 @@ def main() -> int:
                 "password_filled": bool(filled) and filled["pass"] == ENTRY_PASSWORD,
             }
             (args.artifacts / "keepassxc-autofill.png").write_bytes(m.screenshot_png())
+            # KeePassXC's side of the association, from the file it saved: compared with the extension's (#815).
+            report["keepassxc_saved_keys_at_end"] = saved_browser_keys(db)
+            completed = True
+        except BaseException as exc:  # recorded in the report, then raised as it was
+            report["error"] = repr(exc)[:300]
+            raise
         finally:
-            if watcher is not None:
-                watcher.stop.set()
-                report["keepassxc_windows_seen"] = sorted(watcher.titles)
-                report["dialog_actions"] = watcher.actions
-            if session is not None:
-                session.cleanup()
-            for proc in reversed(procs):
-                proc.terminate()
+
+            def attempt(step, *args) -> None:
+                """One teardown step: one that fails is noted and the others still run (#815)."""
                 try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            if "autofill" not in report["steps"] or not all(report["steps"]["autofill"].values()):
-                report["diagnostics_at_end"] = diagnostics(runtime, work)
+                    step(*args)
+                except Exception as exc:
+                    teardown_errors.append(exc)
+                    report.setdefault("teardown_errors", []).append(repr(exc)[:200])
+
+            if not completed or not passed(report["steps"]):
+                # Read while KeePassXC, the proxy and the browser still run: after they are stopped below, the
+                # sockets are gone whatever happened (#815). A probe that fails is noted and the teardown goes on.
+                try:
+                    report["diagnostics_at_failure"] = diagnostics(runtime, work)
+                except Exception as exc:
+                    report["diagnostics_at_failure"] = {"error": repr(exc)[:200]}
+                if watcher is not None and watcher.screenshot:
+                    watcher.screenshot("at-failure")
+            if watcher is not None:
+                attempt(lambda: report.update(stop_watcher(watcher)))
+            if session is not None:
+                attempt(session.cleanup)
+            for proc in reversed(procs):
+                attempt(stop_process, proc)
             shutil.rmtree(work, ignore_errors=True)
             if not report["xdg_runtime_dir_preset"]:
                 shutil.rmtree(runtime, ignore_errors=True)
-    (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    ok = report["steps"].get("autofill", {})
-    return 0 if ok.get("username_filled") and ok.get("password_filled") else 1
+            # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file that
+            # cannot be written is said in the log, which shows the report either way.
+            try:
+                (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+            except OSError as exc:
+                report["report_write_error"] = repr(exc)[:200]
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+    if teardown_errors:  # after a failure of the step itself, that failure is the one raised above
+        raise teardown_errors[0]
+    return 0 if passed(report["steps"]) else 1
 
 
 if __name__ == "__main__":
