@@ -111,12 +111,12 @@ class PasswordExtensionSmokeTest(unittest.TestCase):
         through, not retried: the reads after the wait are not guarded, so a popup that never settles still fails,
         with Marionette's error. An extension can close or replace that tab (its own onboarding after installation),
         which discards the browsing context the test reads: that is retried once, and a second time fails with the
-        reason (#503)."""
+        reason (#503). The stopped counts of a discarded tab are kept: they are part of what the popup went through."""
         discarded = []
+        stopped: list[str] = []
         for _ in range(2):
             handle = self.m.new_tab()
             self.m.switch_to(handle)
-            stopped: list[str] = []
             try:
                 self.m.navigate(popup)
                 harness.wait_until(lambda stopped=stopped: self.drawn(stopped), timeout=15)
@@ -132,7 +132,10 @@ class PasswordExtensionSmokeTest(unittest.TestCase):
                     self.m.switch_to(handle)
                     self.m.send("WebDriver:CloseWindow")
                 self.m.switch_to(self.m.window_handles()[0])
-        self.fail(f"the popup's tab was discarded twice (the extension closed or replaced it): {discarded}")
+        self.fail(
+            f"the popup's tab was discarded twice (the extension closed or replaced it): {discarded};"
+            f" counts stopped meanwhile: {len(stopped)}"
+        )
 
     def check_provider(self, key: str) -> dict:
         entry = self.lock[key]
