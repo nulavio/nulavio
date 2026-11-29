@@ -136,7 +136,7 @@ class LinkTest(unittest.TestCase):
         fake = tmp / "busctl"
         fake.write_text(
             "#!/bin/sh\n"
-            f'python3 -c \'import json,sys; json.dump(sys.argv[1:], open("{log}", "w"))\' "$@"\n'
+            f'python3 -c \'import json,sys; json.dump(sys.argv[2:], open(sys.argv[1], "w"))\' {shlex.quote(str(log))} "$@"\n'
             'echo \'{"type":"iissssisqaayu","data":[2,0,"n","_nulavio-nv1._tcp","local","phone.local",0,'
             '"192.168.1.23",40123,[],13]}\'\n'
         )
