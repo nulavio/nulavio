@@ -56,9 +56,8 @@ class EncryptedLauncherProfileTest(unittest.TestCase):
         self.box = storage.Container(self.profile_dir)
 
     def nulavio(self, *args, stdin: str = "") -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [str(ROOT / "bin" / "nulavio"), *args], env=self.env, input=stdin, capture_output=True, text=True, timeout=300
-        )
+        # As bytes, not text=True, so a carriage return in the engine's path from the dry run comes back whole (#1006).
+        return harness.run_captured([str(ROOT / "bin" / "nulavio"), *args], env=self.env, input=stdin, timeout=300)
 
     def test_profile_data_is_unreadable_when_locked(self):
         created = self.nulavio("vault", "create", "work", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
