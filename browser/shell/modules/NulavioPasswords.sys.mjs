@@ -327,8 +327,9 @@ class Passwords {
     try {
       const list = JSON.parse(raw);
       // Only entries of the form dismiss() writes, two sites with one space between them: anything else (the pref
-      // edited by hand: not text, one site, a third field, an empty field) is not a pair, confirms nothing and is
-      // skipped rather than read, so the pairs around it still count.
+      // edited by hand: not text, one site, a third field, an empty field, a tab or other whitespace in a field or as
+      // the separator) is not a pair, confirms nothing and is skipped rather than read, so the pairs around it still
+      // count; Settings does not list it and the next write (Continue, Remove) leaves it out.
       return Array.isArray(list) ? list.filter(isPairEntry) : [];
     } catch {
       return [];
@@ -576,13 +577,13 @@ class Passwords {
   }
 }
 
-/** Whether an entry of the stored list has the form pairEntry() gives: text with exactly two fields, neither empty. */
+/** Two fields without whitespace (ECMAScript's \s and Unicode's White_Space, which adds U+0085) and one space. */
+const PAIR_ENTRY = /^[^\s\p{White_Space}]+ [^\s\p{White_Space}]+$/u;
+
+/** Whether an entry of the stored list has the form pairEntry() gives: text with exactly two fields, neither empty nor
+   holding any whitespace (a tab, a line break, a no-break or ideographic space...), one ASCII space between them. */
 function isPairEntry(entry) {
-  if (typeof entry !== "string") {
-    return false;
-  }
-  const fields = entry.split(" ");
-  return fields.length === 2 && fields.every(Boolean);
+  return typeof entry === "string" && PAIR_ENTRY.test(entry);
 }
 
 /** A stored pair: both sites in the engine's ASCII form, as checkLogin() compares them. */
