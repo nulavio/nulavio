@@ -1096,6 +1096,69 @@ class VaultFolderTest(StorageCase):
         self.assertRegex(text.stdout, r"(?m)^locked +locked ")
         self.assertIn(vault_cli.MESSAGES["storage-failed"], text.stdout)
 
+    # -- #964 review, round 3 --------------------------------------------------------------------------------------
+
+    def test_a_protection_that_fails_once_saved_keeps_the_entry_when_its_key_file_cannot_be_looked_up(self):
+        # The profile is protected and the failure came after; then looking up vault.json and its .bak fails (EIO).
+        # os.path.lexists() read that as "not there" and took back the only entry the profile opens with.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        box = storage.Container(prof.path)
+        real, real_lstat = storage.encrypt_existing, os.lstat
+        unreadable = {str(box.vault_path), str(box.vault_path.with_suffix(".json.bak"))}
+
+        def lstat(path, *args, **kwargs):
+            if os.fspath(path) in unreadable:
+                raise OSError(errno.EIO, "input/output error")
+            return real_lstat(path, *args, **kwargs)
+
+        failing_lookup = mock.patch.object(os, "lstat", side_effect=lstat)
+        self.addCleanup(failing_lookup.stop)
+
+        def fails_after(path, vault):
+            real(path, vault)
+            failing_lookup.start()
+            raise OSError(errno.EIO, "the plaintext copy could not be removed")
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=fails_after),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        failing_lookup.stop()
+        self.assertEqual(len(keyring.items), 1)
+        profiles.unlock(prof, keyring=keyring).lock()
+        profiles.lock(prof)
+
+    def _own_volume_row(self, prof: profile.Profile, mount_id: bytes, parent: bytes) -> bytes:
+        box = storage.Container(prof.path)
+        target, source = os.fsencode(str(prof.path.resolve())), os.fsencode(str(box.cipher))
+        return mount_id + b" " + parent + b" 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs " + source + b" rw"
+
+    def test_lock_on_exit_with_the_vault_folder_refused_watches_no_file_system_mounted_over_its_volume(self):
+        # The profile's own volume is mounted at P and another FUSE mount (SSHFS) covers it there: both rows are in
+        # the mount table at P. The hidden gocryptfs row made serves_own_volume() say yes, and the watcher would
+        # unmount the covering file system. Only the mount visible at P is looked at.
+        prof = profile.create("work")
+        os.symlink(self.tmp / "nowhere", storage.Container(prof.path).root)
+        own = self._own_volume_row(prof, b"40", b"35")
+        sshfs = b"41 40 0:99 / " + os.fsencode(str(prof.path.resolve())) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        request = {"op": "lock-on-exit", "path": str(prof.path)}
+        with (
+            mock.patch.object(storage, "mountinfo_lines", return_value=[own, sshfs]),
+            mock.patch.object(vault_cli, "spawn_autolock") as spawn,
+        ):
+            self.assertFalse(storage.Container(prof.path).serves_own_volume())
+            self.assert_refused(lambda: vault_cli.api_request(request))
+            spawn.assert_not_called()
+        with (  # the volume alone at P is still watched
+            mock.patch.object(storage, "mountinfo_lines", return_value=[own]),
+            mock.patch.object(vault_cli, "spawn_autolock") as spawn,
+        ):
+            self.assertEqual(vault_cli.api_request(request), {"watching": True})
+            spawn.assert_called_once()
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a

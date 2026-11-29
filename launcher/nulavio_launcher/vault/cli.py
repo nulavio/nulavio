@@ -262,14 +262,23 @@ def _entry_unused(box: Container, vault: Vault) -> bool:
     Its key file never saved (refused, another request's key file there, no method): nothing, and nothing on disk is
     looked at. Saved: encrypt_existing() removes it when it undoes, so the entry goes only when neither vault.json nor
     its .bak is there, looked for without reading them and only once P.vault itself is checked. A refused P.vault, or
-    a key file there in any form, keeps the entry: the profile may be protected and open with it."""
+    a key file there in any form, keeps the entry: the profile may be protected and open with it. So does a look-up
+    that fails for any other reason than "not there" (EIO, say): os.path.lexists() read that as absent (round 3)."""
     if "generation" not in vault.meta:  # set by save() before its first write
         return True
     try:
         box.check_root()
     except StorageError:
         return False
-    return not any(os.path.lexists(p) for p in (box.vault_path, box.vault_path.with_suffix(".json.bak")))
+    for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
+        try:
+            os.lstat(saved)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
 
 
 def _unlock(args) -> int:
