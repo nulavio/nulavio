@@ -374,7 +374,7 @@ class TemporaryFromTheLauncherTest(unittest.TestCase):
 
     def test_dry_run_prepares_a_temporary_profile_and_leaves_nothing(self):
         dry = self.run_nulavio("run", "--temporary", "--no-ublock", "--dry-run")
-        command = dry.stdout.strip().splitlines()[-1].split()
+        command = harness.engine_command(dry.stdout.strip().splitlines()[-1])
         profile_dir = Path(command[command.index("--profile") + 1])
         self.assertEqual(profile_dir.parent, self.root)
         self.assertIn("Temporary profile, kept", dry.stdout)

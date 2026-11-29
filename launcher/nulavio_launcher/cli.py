@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -251,7 +252,9 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False) -> int:
         # The engine forwards the request to the instance already using this profile.
         log.event("launch.forward", profile=prof.name, private=args.private, url_given=bool(args.url))
     if args.dry_run:
-        _out(" ".join(command))
+        # Quoted for a POSIX shell: a path with a space in it reads back as one argument, in a shell or with
+        # shlex.split (the integration harness, #956). A command with nothing to quote reads as it did.
+        _out(shlex.join(command))
         return 0
     if supervise:
         # The volume must stay mounted exactly as long as the engine runs.
@@ -494,7 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--private", action="store_true", help="open a private window")
     p.add_argument("--allow-weakened", action="store_true", help="start even if Guard reports critical findings")
     p.add_argument("--engine-output", action="store_true", help="keep engine stdout/stderr (may include page console noise)")
-    p.add_argument("--dry-run", action="store_true", help="prepare the profile and print the engine command")
+    p.add_argument("--dry-run", action="store_true", help="prepare the profile and print the engine command, shell-quoted")
     p.add_argument("--password-stdin", action="store_true", help="encrypted profile: read its password from stdin")
     p.add_argument("--temporary", action="store_true", help="a new profile, deleted when Nulavio closes (ignores --profile)")
     p.add_argument(

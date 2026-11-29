@@ -25,6 +25,7 @@ from __future__ import annotations
 import http.server
 import os
 import shutil
+import shlex
 import signal
 import struct
 import subprocess
@@ -793,7 +794,7 @@ class Session:
     def prepare(self) -> list[str]:
         self.nulavio("setup", "--yes", "--profile", self.profile_name, *self.setup_args)
         dry = self.nulavio("run", "--dry-run", "--profile", self.profile_name, *self.run_args)
-        command = dry.stdout.strip().split()
+        command = engine_command(dry.stdout)
         prefs = dict(TEST_PREFS)
         prefs["browser.download.dir"] = str(self.downloads)
         lines = [f'user_pref("{k}", {self._js(v)});' for k, v in prefs.items()]
@@ -860,6 +861,13 @@ class Session:
 
     def engine_pid(self) -> int:
         return int(self.client.chrome("return Services.appinfo.processID;"))
+
+
+def engine_command(dry_run_stdout: str) -> list[str]:
+    """The engine command that `nulavio run --dry-run` printed, as an argument list. The launcher quotes it for a
+    POSIX shell (`shlex.join`), so a path with a space in it, under a TMPDIR that has one, stays one argument
+    (#956)."""
+    return shlex.split(dry_run_stdout)
 
 
 class NulavioCallFailed(AssertionError):
