@@ -139,25 +139,33 @@ class Container:
         check: what was to be opened in it is not found. Otherwise UnsafeVaultPath ("storage-failed").
 
         What it does not do: hold the folder for the caller, who goes on by its path. Only a process of the user's
-        could put a link there in between, and that is out of the threat model (TB6)."""
+        could put a link there in between, and that is out of the threat model (TB6).
+
+        A path handle (O_PATH), its mode changed through /proc as _lock_bare_mountpoint does: it needs no read
+        permission on the folder, which a look-up of the key file by name does not need either (#952 review)."""
         try:
-            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(self.root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except FileNotFoundError:
             return
-        except OSError as exc:  # ELOOP: a link; ENOTDIR: not a folder; EACCES: not one this user can look into
+        except OSError as exc:  # ENOTDIR: a link or not a folder; EACCES: not one this user can reach
             reason = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
             raise UnsafeVaultPath("storage-failed", f"{self.root.name}: {reason}") from None
         try:
             st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise UnsafeVaultPath("storage-failed", f"{self.root.name}: not a folder")
             if st.st_uid != os.getuid():
                 raise UnsafeVaultPath("storage-failed", f"{self.root.name}: not owned by the current user")
+            restored = False
             if stat.S_IMODE(st.st_mode) & ~paths.PRIVATE_DIR_MODE:
-                os.fchmod(fd, paths.PRIVATE_DIR_MODE)
-                log.event("vault.folder-mode-restored")
+                os.chmod(f"/proc/self/fd/{fd}", paths.PRIVATE_DIR_MODE)
+                restored = True
         except OSError as exc:
             raise UnsafeVaultPath("storage-failed", f"{self.root.name}: {type(exc).__name__}") from None
         finally:
             os.close(fd)
+        if restored:
+            log.event("vault.folder-mode-restored")
 
     def secure_if_locked(self) -> None:
         """Make the mount point read-only again when the volume is not mounted.
@@ -448,18 +456,16 @@ class Container:
         P.vault is checked first (check_root), and the lock file must be a regular file of this user's with no
         other name: one put back with a broader mode is made 0600, as the phone request's lock is (#841, I9)."""
         self.check_root()
+        lock = self.root / "state.lock"
+        # An existing one is checked and made 0600 through a path handle first, before it is opened for writing:
+        # one put back read-only (0444) is repaired like one put back 0644, not refused (#952 review).
+        self._private_lock_file(lock, must_exist=False)
         try:
-            fd = os.open(self.root / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         except OSError as exc:  # something else sits where the lock file goes: nothing is opened on that
             raise StorageError("storage-failed", f"state lock: {type(exc).__name__}") from None
         try:
-            st = os.fstat(fd)
-            # Not a FIFO, not someone else's file, and not a hard link: its mode is changed below, and that would
-            # change the other file's as well.
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
-                raise UnsafeVaultPath("storage-failed", "state lock: not a private regular file")
-            if stat.S_IMODE(st.st_mode) & ~paths.PRIVATE_FILE_MODE:
-                os.fchmod(fd, paths.PRIVATE_FILE_MODE)
+            self._private_lock_file(fd)  # the file opened: also one made or put there since the look above
             deadline = time.monotonic() + wait
             while True:
                 try:
@@ -479,6 +485,33 @@ class Container:
                 self._lock_bare_if_locked()  # before the lock goes: a call that found it held left the folder to this
         finally:
             os.close(fd)  # releases the lock, also when the process dies
+
+    @staticmethod
+    def _private_lock_file(lock: Path | int, *, must_exist: bool = True) -> None:
+        """The state lock (a path, or an open handle on it) is a regular file of this user's with no other name, and
+        0600: not a FIFO, not someone else's file, and not a hard link, since its mode is changed here and that
+        would change the other file's as well. A broader mode is made 0600. Otherwise UnsafeVaultPath, and any
+        error of the look or the repair a StorageError ("storage-failed"): what the callers that go on without the
+        lock expect (#952 review)."""
+        try:
+            fd = lock if isinstance(lock, int) else os.open(lock, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            if must_exist:
+                raise StorageError("storage-failed", "state lock: FileNotFoundError") from None
+            return
+        except OSError as exc:
+            raise StorageError("storage-failed", f"state lock: {type(exc).__name__}") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise UnsafeVaultPath("storage-failed", "state lock: not a private regular file")
+            if stat.S_IMODE(st.st_mode) & ~paths.PRIVATE_FILE_MODE:
+                os.chmod(f"/proc/self/fd/{fd}", paths.PRIVATE_FILE_MODE)
+        except OSError as exc:
+            raise StorageError("storage-failed", f"state lock: {type(exc).__name__}") from None
+        finally:
+            if not isinstance(lock, int):
+                os.close(fd)
 
     def _check_state(self, vault: Vault, volume_fd: int | None = None, *, new_volume: bool = False) -> None:
         """Compare the generation recorded inside the volume with the vault's, then record the
@@ -816,6 +849,9 @@ def recover_interrupted(path: Path) -> str | None:
     try:
         if not staging.exists():
             return None
+        # P.vault before its marker is believed (#952 review): through a link to another profile's folder, that
+        # profile's marker would delete this profile's only copy of its files. Refused, the copy stays as it is.
+        Container(path).check_root()
         marker = Container(path).root / MIGRATED
         if marker.exists():
             shutil.rmtree(staging)

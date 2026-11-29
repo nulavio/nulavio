@@ -84,5 +84,5 @@ def event(action: str, **fields: Any) -> None:
         fd = os.open(target, flags, paths.PRIVATE_FILE_MODE)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-    except OSError:
+    except (OSError, paths.UnsafePathError):  # a state folder that is a link, say: refused, and nothing is logged
         pass

@@ -499,6 +499,101 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(os.stat(lock).st_mode & 0o7777, 0o600)
         profiles.lock(prof)
 
+    # -- the #952 review, round 1 --------------------------------------------------------------------------------
+
+    def test_an_interrupted_migration_is_not_settled_through_a_link(self):
+        # A profile whose protection stopped before its copy was whole, with its P.vault a link to another
+        # profile's folder where a finished copy's marker sits: that marker is not this profile's.
+        prof_b, _ = self.encrypted_profile("b")
+        box_b = storage.Container(prof_b.path)
+        (box_b.root / storage.MIGRATED).write_text("")
+        path_a = prof_b.path.with_name("a")
+        staging = path_a.with_name("a.plaintext-migrating")
+        staging.mkdir(mode=0o700)
+        (staging / "prefs.js").write_text("the only copy of a's files")
+        os.symlink(box_b.root, storage.Container(path_a).root)
+        self.assert_refused(lambda: storage.recover_interrupted(path_a))
+        self.assertEqual((staging / "prefs.js").read_text(), "the only copy of a's files")
+        self.assertTrue((box_b.root / storage.MIGRATED).exists())
+
+    def _failing_repair(self, name: str):
+        """os.chmod and os.fchmod that refuse to change `name` (a file system or a policy that does), and only it."""
+        real_chmod, real_fchmod = os.chmod, os.fchmod
+
+        def target(handle) -> str:
+            return os.readlink(f"/proc/self/fd/{handle}") if isinstance(handle, int) else os.path.realpath(handle)
+
+        def chmod(where, *args, **kwargs):
+            if target(where).endswith(name):
+                raise PermissionError("not here")
+            return real_chmod(where, *args, **kwargs)
+
+        def fchmod(fd, *args, **kwargs):
+            if target(fd).endswith(name):
+                raise PermissionError("not here")
+            return real_fchmod(fd, *args, **kwargs)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(storage.os, "chmod", chmod))
+        stack.enter_context(mock.patch.object(storage.os, "fchmod", fchmod))
+        return stack
+
+    def test_a_state_lock_that_cannot_be_made_private_still_lets_the_profile_lock(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.chmod(box.root / "state.lock", 0o644)
+        with self._failing_repair("state.lock"):
+
+            def take_state_lock():
+                with box._state_lock(wait=0):
+                    self.fail("the state lock was had")
+
+            with self.assertRaises(storage.StorageError) as ctx:
+                take_state_lock()
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            # A bare folder left writable is made read-only again without the lock.
+            os.chmod(prof.path, 0o700)
+            box._lock_bare_unless_busy()
+            self.assertEqual(mode(prof.path), 0o500)
+        # An open profile whose engine has gone is locked without the lock, not left open.
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertTrue(box.mounted())
+        with self._failing_repair("state.lock"):
+            self.assertEqual(profiles._unmount_unless_taken(box, prof, wait=5.0), "locked")
+        self.assertFalse(box.mounted())
+        self.assertEqual(mode(prof.path), 0o500)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every folder")
+    def test_a_vault_folder_the_user_cannot_list_is_repaired_not_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.chmod(box.root, 0o350)  # put back by hand: its files reached by name, not listed
+        box.load_vault()
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_a_read_only_state_lock_is_made_private_not_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        lock = box.root / "state.lock"
+        os.chmod(lock, 0o444)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertEqual(os.stat(lock).st_mode & 0o7777, 0o600)
+        profiles.lock(prof)
+
+    def test_a_refused_log_folder_does_not_undo_a_repair(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        state = paths.state_home()
+        aside = self.tmp / "state-aside"
+        os.rename(state, aside)
+        os.symlink(aside, state)  # the launcher's own state folder a link: logging refuses it
+        before = sorted(os.listdir(aside))
+        os.chmod(box.root, 0o755)
+        box.load_vault()
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+        self.assertEqual(sorted(os.listdir(aside)), before)  # nothing logged through the link
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
