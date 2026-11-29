@@ -91,7 +91,11 @@ class Redirects(urllib.request.HTTPRedirectHandler):
         # judged before urllib's own scheme check, whose HTTPError names the whole address (a data: URL's, say)
         location = headers["location"] if "location" in headers else headers.get("uri")  # as urllib picks it
         if location is not None:
-            self.refuse_off_origin(req, fp, code, headers, urllib.parse.urljoin(req.full_url, location))
+            try:
+                newurl = urllib.parse.urljoin(req.full_url, location)
+            except ValueError:  # an unclosed [host, say: refused below, so the reply is closed, not left open (#933)
+                newurl = ""  # no scheme: refuse_off_origin always refuses it as an address that cannot be read
+            self.refuse_off_origin(req, fp, code, headers, newurl)
         return super().http_error_302(req, fp, code, msg, headers)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302

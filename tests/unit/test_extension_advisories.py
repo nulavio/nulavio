@@ -734,6 +734,19 @@ class ReplyTest(unittest.TestCase):
         self.assertTrue(wires[block].closed)
         self.assertEqual(asked, [block])
 
+    def test_a_redirect_whose_address_cannot_be_read_is_refused_and_closes_its_reply(self):
+        # OpenCodeReview on #916 (#933): urljoin's ValueError left the reply open, its socket held by the traceback
+        for url in (watch.AMO + "blocklist/block/x/", watch.OSV + "vulns/X"):
+            for target in ("https://[::1/x", "https://[SECRET/x?Signature=SECRET"):  # an unclosed bracketed host
+                with self.subTest(url=url, target=target):
+                    wires = {}
+                    result, asked = self.fetch({url: (302, {"Location": target}, b"moved")}, url, wires=wires)
+                    self.assertIsInstance(result, urllib.error.HTTPError)
+                    self.assertIn("refusing a redirect to an address that cannot be read (only", str(result))
+                    self.assertNotIn("SECRET", str(result))
+                    self.assertTrue(wires[url].closed)
+                    self.assertEqual(asked, [url])
+
     def test_an_amo_redirect_is_judged_by_its_origin_not_its_spelling(self):
         # OpenCodeReview on #916: AMO's own origin with its default port, or its host in capitals, was refused
         block = watch.AMO + "blocklist/block/x/"
