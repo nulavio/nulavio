@@ -141,6 +141,9 @@ def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code:
     return vault
 
 
+_NOT_OWN = "a volume the profile's own cannot be told from is mounted at its folder"
+
+
 def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, after_exit: bool = False) -> None:
     """End the profile's engine instance (only with force) and unmount.
 
@@ -151,13 +154,14 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     mounted there, SSHFS, say), this does nothing (#970). With another file system mounted over it, nothing is
     unmounted and this raises "covered": the profile is not locked (#979 review). A gocryptfs volume at P that the mount
     table does not show as its own (another one, or its own with its source spelled through a parent renamed since it
-    was opened) is left as it is too, and this raises "not-own" rather than say "locked" (#979 review, round 2).
+    was opened) is left as it is too, and this raises "not-own" rather than say "locked" (#979 review, round 2), also
+    when the volume reads so only between two unmount attempts (round 3).
     """
     box = container(prof, closing=True)
     state = box.own_volume()
     if state is None:
         if box.unrecognised_volume():
-            raise storage.StorageError("not-own", "a volume the profile's own cannot be told from is mounted at its folder")
+            raise storage.StorageError("not-own", _NOT_OWN)
         return
     if state == "covered":
         raise storage.StorageError("covered", "another file system is mounted over the profile's volume")
@@ -181,11 +185,13 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
             raise storage.StorageError("covered", "another file system is mounted over the profile's volume")
         if outcome == "gone":
             return
+        if outcome == "not-own":
+            raise storage.StorageError("not-own", _NOT_OWN)
     else:
         try:
             box.unmount()
         except storage.StorageError as exc:
-            if exc.code == "not-own":
+            if exc.code == "not-own" and not box.unrecognised_volume():
                 return  # the volume went away meanwhile; what took its place at P is left as it is
             raise
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
@@ -195,8 +201,10 @@ def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float)
     """Lock a profile whose engine has gone, unless one takes it meanwhile: "locked", "taken" (an engine took the
     profile before the volume could go: it stays mounted, and the caller follows that engine or says so),
     "busy" (the state lock could not be had: a change, or an agent's engine starting, holds it), "covered" (another
-    file system is mounted over the volume: nothing is unmounted) or "gone" (the volume went away meanwhile: nothing
-    is left at P, or another file system took its place there, which is left as it is: #979 review, rounds 1 and 2).
+    file system is mounted over the volume: nothing is unmounted), "gone" (the volume went away meanwhile: nothing
+    is left at P, or another file system took its place there, which is left as it is: #979 review, rounds 1 and 2)
+    or "not-own" (a gocryptfs volume at P that the mount table does not show as this profile's own: left as it is,
+    round 3).
 
     Under the profile's state lock, which an agent's engine start holds too (ai/workspace.py, ProfileTarget):
     such a start either comes before this, and its engine is then seen here, or after it, and finds the profile
@@ -222,7 +230,7 @@ def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float)
             if exc.code == "covered":
                 return "covered"
             if exc.code == "not-own":
-                return "gone"
+                return "not-own" if box.unrecognised_volume() else "gone"
             raise
     return "locked"
 
@@ -421,6 +429,10 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     as unlocked (status(): open without an engine), as it is, until a lock
     request closes it (#979 review, round 2). Asked before an engine is waited
     for too: what covers the volume may show another profile's engine lock.
+    A gocryptfs volume at P that the mount table does not show as this
+    profile's own (one opened before a parent folder was renamed, say) is left
+    as it is, as lock() leaves it: the watcher stops ("not-own") and logs it,
+    never "already-locked" (round 3).
     """
     box = container(prof, closing=True)
     deadline = time.monotonic() + grace
@@ -430,6 +442,9 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     def stopped() -> str | None:
         state = box.own_volume()
         if state is None:
+            if box.unrecognised_volume():
+                log.event("vault.autolock-not-own", profile=prof.name, reason=reason)
+                return "not-own"
             return "already-locked"
         if state == "covered":
             log.event("vault.autolock-covered", profile=prof.name, reason=reason)
@@ -463,6 +478,9 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
             return reason
         if outcome == "gone":
             return "already-locked"
+        if outcome == "not-own":
+            log.event("vault.autolock-not-own", profile=prof.name, reason=reason)
+            return "not-own"
         if outcome == "covered":
             log.event("vault.autolock-covered", profile=prof.name, reason=reason)
             return "covered"

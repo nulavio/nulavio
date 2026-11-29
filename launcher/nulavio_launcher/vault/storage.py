@@ -85,6 +85,12 @@ def mounted_paths() -> set[str]:
     return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in mountinfo_lines()) if len(fields) > 4}
 
 
+# The mount id of each volume this process mounted, by its folder (resolved), until this process sees it go: a Container
+# made later in the same process (a supervised run's lock once its engine exits, an unlock helper's lock when its watcher
+# cannot start) tells that volume apart by it, as the Container that mounted it does (#979 review, round 3).
+_MOUNTED_IN_PROCESS: dict[str, bytes] = {}
+
+
 class Container:
     def __init__(self, mountpoint: Path):
         self.mountpoint = Path(mountpoint)
@@ -137,8 +143,9 @@ class Container:
 
         `mounted_here`: the mount id of the volume this process has just mounted (mount(), _visible_mount_id()). A
         gocryptfs mount with that id whose source is unsure is this profile's own: the source alone cannot tell it
-        apart, the id can (#979 review, round 2)."""
-        at_target = self._mounts_at_target(mounted_here)
+        apart, the id can (#979 review, round 2). By default, the one this process mounted at P and has not seen go
+        (_known_mount_id(): round 3)."""
+        at_target = self._mounts_at_target(mounted_here if mounted_here is not None else self._known_mount_id())
         covered = {parent for _mount, parent, _own in at_target}
         visible = [row for row in at_target if row[0] not in covered]
         if visible and visible[-1][2] is True:
@@ -153,6 +160,24 @@ class Container:
             (mount, parent, True if own is None and mounted_here is not None and mount == mounted_here else own)
             for mount, parent, own, _gocryptfs in self._rows_at_target()
         ]
+
+    def _known_mount_id(self) -> bytes | None:
+        """The mount id of the volume this object, or another one in this process, mounted at P and has not seen go."""
+        if self._mounted_here is not None:
+            return self._mounted_here
+        try:
+            return _MOUNTED_IN_PROCESS.get(str(self.mountpoint.resolve()))
+        except (OSError, RuntimeError):
+            return None
+
+    def _remember_mount_id(self, mounted_here: bytes | None) -> None:
+        self._mounted_here = mounted_here
+        with contextlib.suppress(OSError, RuntimeError):
+            target = str(self.mountpoint.resolve())
+            if mounted_here is None:
+                _MOUNTED_IN_PROCESS.pop(target, None)
+            else:
+                _MOUNTED_IN_PROCESS[target] = mounted_here
 
     def unrecognised_volume(self) -> bool:
         """Whether a gocryptfs volume is mounted at P that the mount table does not show as this profile's own: another
@@ -216,10 +241,10 @@ class Container:
                     return False
                 if shown.parent.name == self.root.name:
                     return True
-            literal = os.path.lexists(source) and (
-                shown.parent.name != self.root.name or shown.parent.parent.resolve() != own_holder
-            )
-            return None if literal else True
+            # The holder and the vault folder's name first: a source that names this profile's own P.vault is not looked
+            # up, as that would go through P.vault (#979 review, round 3).
+            other = shown.parent.name != self.root.name or shown.parent.parent.resolve() != own_holder
+            return None if other and os.path.lexists(source) else True
         except (OSError, RuntimeError):  # a loop of links (RuntimeError before Python 3.13)
             return None
 
@@ -457,7 +482,7 @@ class Container:
                 mounted_here = self._visible_mount_id()
                 self._check_state(vault, new_volume=self.new_volume)
                 self.new_volume = False
-                self._mounted_here = mounted_here
+                self._remember_mount_id(mounted_here)
             except BaseException as exc:
                 # Whatever went wrong with the check (a rollback, a damaged record, an I/O error):
                 # a volume whose generation was not checked does not stay open, also when a file
@@ -822,7 +847,7 @@ class Container:
 
         `mounted_here`: the mount id of the volume the caller has just mounted
         (own_volume()), for mount()'s clean-up; by default, the one this
-        object's mount() mounted.
+        object's mount(), or another one in this process, mounted.
 
         Returns whether this call took the volume away: False when it was gone
         before (also between two attempts), so that the watcher does not log a
@@ -831,7 +856,7 @@ class Container:
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
         if mounted_here is None:
-            mounted_here = self._mounted_here
+            mounted_here = self._known_mount_id()
         removed = False
 
         def check() -> None:
@@ -870,7 +895,7 @@ class Container:
                 raise StorageError("busy", result.stderr.decode(errors="replace").strip()[:200])
             time.sleep(0.3)  # engine helper processes still closing files
         if removed or not self.mounted():
-            self._mounted_here = None
+            self._remember_mount_id(None)
         self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
         return removed
 

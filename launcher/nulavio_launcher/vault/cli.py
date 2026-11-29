@@ -34,8 +34,8 @@ MESSAGES = {
     "record-missing": "the record inside the profile that its key file belongs with is missing; nothing was opened. "
     "Restore the profile's encrypted files (its .vault folder: cipher/ with vault.json) together from a backup",
     "busy": "files in the profile are still in use",
-    "covered": "another file system is mounted over the profile's folder; nothing was unmounted or locked. "
-    "Unmount that file system, then try again",
+    "covered": "another file system is mounted over the profile's folder, or the volume mounted there cannot be told "
+    "apart from another one; nothing was unmounted or locked. If you mounted something there, unmount it, then try again",
     "not-own": "another file system is mounted at the profile's folder, or a volume that cannot be told to be this "
     "profile's own; it was left as it is",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",

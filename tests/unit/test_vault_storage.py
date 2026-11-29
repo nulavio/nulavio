@@ -1620,6 +1620,114 @@ class OwnVolumeOnlyTest(StorageCase):
         self.assertEqual(len(calls), 1)
         self.assertNotIn("vault.autolock", [call.args[0] for call in event.call_args_list])
 
+    # -- OpenCodeReview, round 3 (#979) ------------------------------------------------------------------------------
+
+    def test_the_process_that_opened_a_volume_whose_source_is_unsure_also_locks_it(self):
+        # A supervised run, or an unlock helper whose watcher cannot start, unlocks and then locks through a new
+        # Container: only the Container that mounted the volume knew its mount id, so the lock said "covered" and the
+        # volume stayed open after the engine exited (on main, the lock unmounted it).
+        box, vault = self.unsure_own_volume()
+        box.mount(vault)  # its first mount writes the volume's record
+        vault.lock()
+        box.unmount()
+        prof = profile.Profile(name="work", path=box.mountpoint)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        profiles.lock(prof, after_exit=True)
+        self.assertFalse(box.mounted())
+        self.assertEqual(os.stat(box.mountpoint).st_mode & 0o777, 0o500)
+
+        request = {"op": "unlock", "path": str(prof.path), "method": "password", "secret": PASSWORD}
+        with mock.patch.object(vault_cli, "spawn_autolock", side_effect=OSError("no watcher")), self.assertRaises(OSError):
+            vault_cli.api_request(request)
+        self.assertFalse(box.mounted())
+
+    def renamed_row(self, prof: profile.Profile) -> bytes:
+        """The profile's volume as the mount table shows it once a parent folder of the open profile was renamed."""
+        return self.own_row(prof.path, source=str(self.tmp / "renamed" / (prof.path.name + ".vault") / "cipher"))
+
+    def test_the_watcher_says_so_when_it_cannot_recognise_the_volume_at_its_folder(self):
+        # lock() says "not-own" for such a volume; the watcher stopped with "already-locked", and nothing in the log,
+        # leaving the volume open after the browser closed.
+        prof, _ = self.encrypted_profile()
+        calls, run = self.fusermount()
+        with (
+            run,
+            mock.patch.object(storage, "mountinfo_lines", return_value=[self.renamed_row(prof)]),
+            mock.patch.object(profiles, "_LockSeen", _GoneEngine),
+            mock.patch.object(profiles.time, "sleep", side_effect=AssertionError("the watcher looked again")),
+            mock.patch.object(profiles.log, "event") as event,
+        ):
+            self.assertEqual(profiles.autolock(prof, grace=60, poll=0), "not-own")
+        self.assertEqual(calls, [])
+        event.assert_any_call("vault.autolock-not-own", profile=prof.name, reason="closed")
+
+    def test_a_lock_does_not_say_locked_when_its_volume_reads_as_another_between_attempts(self):
+        # The first attempt finds the volume busy, and before the next one its source no longer reads as this
+        # profile's (a parent folder renamed): "not-own" was taken for a volume gone meanwhile, and the lock request,
+        # the lock after exit and the watcher all said the profile was locked, with the volume still mounted.
+        prof, _ = self.encrypted_profile()
+        table = []
+
+        def busy_then_renamed(_argv):
+            table[:] = [self.renamed_row(prof)]
+            return 1
+
+        attempts = {
+            "request": lambda: profiles.lock(prof),
+            "after exit": lambda: profiles.lock(prof, after_exit=True),
+            "helper": lambda: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+        for name, attempt in attempts.items():
+            with self.subTest(name):
+                table[:] = [self.own_row(prof.path)]
+                calls, run = self.fusermount(busy_then_renamed)
+                with (
+                    run,
+                    mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)),
+                    mock.patch.object(storage.time, "sleep"),
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    attempt()
+                self.assertEqual(ctx.exception.code, "not-own")
+                self.assertEqual(len(calls), 1)
+        table[:] = [self.own_row(prof.path)]
+        calls, run = self.fusermount(busy_then_renamed)
+        with (
+            run,
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)),
+            mock.patch.object(profiles, "_LockSeen", _GoneEngine),
+            mock.patch.object(storage.time, "sleep"),
+            mock.patch.object(profiles.log, "event") as event,
+        ):
+            self.assertEqual(profiles.autolock(prof, grace=60, poll=0), "not-own")
+        event.assert_any_call("vault.autolock-not-own", profile=prof.name, reason="closed")
+
+    def test_a_source_through_a_look_alike_link_to_its_own_folder_is_read_without_a_look_inside_its_vault_folder(self):
+        # A profile under "a,b" with "a_b" a link to "a,b": the source "a_b/work.vault/cipher" names this profile's own
+        # folder. Its literal path was looked up, through P.vault (a link, once refused: I9), though the answer did
+        # not depend on it.
+        (self.tmp / "a,b").mkdir()
+        (self.tmp / "a_b").symlink_to(self.tmp / "a,b")
+        path = self.tmp / "a,b" / "work"
+        path.mkdir()
+        row = self.own_row(path, source=str(self.tmp / "a_b" / "work.vault" / "cipher"))
+        with (
+            mock.patch.object(storage, "mountinfo_lines", return_value=[row]),
+            mock.patch.object(storage.os.path, "lexists", side_effect=AssertionError("looked up through P.vault")),
+        ):
+            self.assertTrue(storage.Container(path).serves_own_volume())
+
+    def test_a_volume_mounted_through_another_path_by_an_earlier_version_is_still_its_own(self):
+        # An earlier version gave gocryptfs the path the profile was reached by ("link/work.vault/cipher"); mount() now
+        # gives it the resolved one, so only a mount-table row in the earlier spelling tests this.
+        (self.tmp / "real").mkdir()
+        (self.tmp / "link").symlink_to(self.tmp / "real")
+        path = self.tmp / "real" / "work"
+        path.mkdir()
+        row = self.own_row(path, source=str(self.tmp / "link" / "work.vault" / "cipher"))
+        with mock.patch.object(storage, "mountinfo_lines", return_value=[row]):
+            self.assertEqual(storage.Container(path).own_volume(), "visible")
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
