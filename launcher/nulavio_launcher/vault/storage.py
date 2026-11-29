@@ -74,7 +74,7 @@ def storage_password(vault: Vault) -> str:
 
 
 def mounted_paths() -> set[str]:
-    return {unescape_mount_field(fields[4]) for fields in (line.split(" ") for line in mountinfo_lines()) if len(fields) > 4}
+    return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in mountinfo_lines()) if len(fields) > 4}
 
 
 class Container:
@@ -944,9 +944,9 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
         if box.mounted():
             return True
         for line in mountinfo_lines():
-            _, _, after = line.partition(" - ")
-            fields = after.split(" ")
-            if len(fields) > 1 and fields[0].startswith("fuse") and unescape_mount_field(fields[1]) in sources:
+            _, _, after = line.partition(b" - ")
+            fields = after.split(b" ")
+            if len(fields) > 1 and fields[0].startswith(b"fuse") and unescape_mount_field(fields[1]) in sources:
                 return True
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():

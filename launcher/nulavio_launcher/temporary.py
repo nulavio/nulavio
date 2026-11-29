@@ -89,21 +89,22 @@ def root() -> Path:
 def filesystem_type(path: Path, mountinfo: str | None = None) -> str | None:
     """Type of the filesystem holding `path` (longest matching mount point).
 
-    The mount table is read and split as the Vault reads it (`paths.mountinfo_lines`): decoded as paths are, so
-    another mount's name that is not UTF-8 does not stop a temporary profile, and split on " " only, so a name
-    with other white space (a non-breaking space) is not cut there (#942)."""
-    lines = paths.mountinfo_lines() if mountinfo is None else mountinfo.split("\n")
+    The mount table is read and split as the Vault reads it (`paths.mountinfo_lines`): as bytes, split on " "
+    only, so a name with other white space (a non-breaking space) is not cut there, and each name unescaped, then
+    decoded as paths are, so another mount's name that is not UTF-8 does not stop a temporary profile (#942). A
+    caller's own table (`mountinfo`) is encoded as paths are first."""
+    lines = paths.mountinfo_lines() if mountinfo is None else os.fsencode(mountinfo).split(b"\n")
     target = os.path.realpath(path)
     best, best_type = "", None
     for line in lines:
-        before, sep, after = line.partition(" - ")
-        fields = before.split(" ")
+        before, sep, after = line.partition(b" - ")
+        fields = before.split(b" ")
         if not sep or len(fields) < 5 or not after:
             continue
         mount_point = paths.unescape_mount_field(fields[4])
         inside = target == mount_point or target.startswith(mount_point.rstrip("/") + "/")
         if inside and len(mount_point) >= len(best):
-            best, best_type = mount_point, after.split(" ")[0]
+            best, best_type = mount_point, os.fsdecode(after.split(b" ")[0])
     return best_type
 
 

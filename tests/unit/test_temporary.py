@@ -84,8 +84,38 @@ class StorageDetectionTest(unittest.TestCase):
             self.assertEqual(temporary.filesystem_type(Path(os.fsdecode(nbsp) + "/p")), "ext4")
             self.assertEqual(temporary.filesystem_type(Path("/home/u/.cache/nulavio")), "btrfs")
 
+    def test_an_escaped_byte_inside_a_multibyte_character_is_unescaped_before_decoding(self):
+        # In a filesystem encoding whose second byte of a character may be a backslash (GBK, Big5, Shift-JIS: 83 5c),
+        # the kernel escapes that byte as \134. Decoding the row first took the escape's backslash into the character
+        # and left "134" in the name, so the disk below read as the runtime directory's tmpfs, "kept in memory". The
+        # field is unescaped as bytes, then decoded (#951 review, round 2).
+        def fsdecode(value):
+            return value.decode("gbk", "surrogateescape") if isinstance(value, bytes) else value
+
+        table = (
+            b"29 22 0:89 / /run/user/1000 rw,nosuid,nodev - tmpfs tmpfs rw,mode=700\n"
+            b"41 29 0:51 / /run/user/1000/\x83\\134 rw,relatime - ext4 /dev/sdc1 rw\n"
+        )
+        real_bytes = Path.read_bytes
+
+        def read_bytes(path):
+            return table if str(path) == "/proc/self/mountinfo" else real_bytes(path)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch("os.fsdecode", fsdecode),
+            mock.patch("os.path.realpath", side_effect=lambda p: str(p)),
+        ):
+            self.assertEqual(temporary.filesystem_type(Path(fsdecode(b"/run/user/1000/\x83\\") + "/p")), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/p")), "tmpfs")
+
     def test_a_non_breaking_space_in_a_mount_point_name_does_not_split_it(self):
         # The same table as text, as a caller passes it: only the space the kernel escapes separates fields (#942).
+        # The text is encoded as paths are, so the name must be one this filesystem encoding can hold (not in GBK).
+        try:
+            os.fsencode("\xa0")
+        except UnicodeEncodeError:
+            self.skipTest("the filesystem encoding has no non-breaking space")
         table = MOUNTINFO + "42 29 0:52 / /run/user/1000/a\xa0b rw,relatime - ext4 /dev/sdc1 rw\n"
         with mock.patch("os.path.realpath", side_effect=lambda p: str(p)):
             self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/a\xa0b/p"), table), "ext4")
