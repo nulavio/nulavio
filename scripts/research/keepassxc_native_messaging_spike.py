@@ -285,6 +285,37 @@ def wait_until_stored(read_keys, timeout: float = 30.0) -> dict:
     return {"stored": bool(harness.wait_until(stored, timeout=timeout, interval=0.5)), "keys": keys}
 
 
+# What KeePassXC-Browser's background holds, asked from its own popup page with messages that send nothing to
+# KeePassXC and change nothing: "get_status" as the content scripts' internal poll (no test-associate, no badge),
+# the database hash it uses and the size of its in-memory key ring. Only the first 12 characters of a database
+# hash are kept (#815).
+EXTENSION_STATE = """
+const resolve = arguments[arguments.length - 1];
+(async () => {
+  const w = window.wrappedJSObject || window;
+  const ask = (msg) => w.browser.runtime.sendMessage(w.JSON.parse(JSON.stringify(msg)));
+  const s = JSON.parse(w.JSON.stringify(await ask({action: "get_status", args: [true]}) || {}));
+  const hash = String(await ask({action: "check_database_hash"}) || "");
+  const db = JSON.parse(w.JSON.stringify(await ask({action: "get_connected_database"}) || {}));
+  const stored = JSON.parse(w.JSON.stringify(await w.browser.storage.local.get("keyRing") || {}));
+  return {
+    keepassxc_available: !!s.keePassXCAvailable, database_closed: !!s.databaseClosed, configured: !!s.configured,
+    associated: !!s.associated, key_unrecognized: !!s.encryptionKeyUnrecognized, error: s.error || null,
+    identifier: s.identifier || null, database_hash: hash.slice(0, 12), keys_in_memory: db.count ?? null,
+    stored_hashes: Object.keys(stored.keyRing || {}).map(h => h.slice(0, 12)),
+  };
+})().then(resolve, e => resolve({error_reading: String(e)}));
+"""
+
+
+def extension_state(m) -> dict:
+    """KeePassXC-Browser's own view of the connection, read from the popup tab that is open; for the report."""
+    try:
+        return m.execute_async(EXTENSION_STATE) or {}
+    except Exception as exc:  # evidence only: a read that fails is noted, the step goes on
+        return {"error_reading": f"{exc}"[:200]}
+
+
 POPUP_STATE = (
     "return {text: (document.body.innerText || '').trim().slice(0, 400),"
     " buttons: [...document.querySelectorAll('button')].filter(b => b.offsetParent !== null)"
@@ -604,6 +635,7 @@ def main() -> int:
             connect = next((b for b in before["buttons"] if "connect" in b["text"].lower()), None)
             report["steps"]["popup_reloads"] = reloads
             report["steps"]["popup_before_association"] = {k: before[k] for k in ("text", "buttons")}
+            report["extension_state_before"] = extension_state(m)
             report["diagnostics_before_association"] = diagnostics(runtime, work)
 
             def reopen():
@@ -652,6 +684,9 @@ def main() -> int:
                 )
                 reloads += after.pop("reloads")
                 watcher.note(f"popup after: {after['text'][:60]!r}")
+                states = report.setdefault("extension_state_after", [])
+                if (state := extension_state(m)) not in states[-1:]:
+                    states.append(state)  # each change of the extension's own view, in order
                 close_popup()
                 if "is connected" in after["text"] or time.monotonic() > deadline:
                     break
