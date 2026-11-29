@@ -1437,11 +1437,31 @@ class PasswordsTest(unittest.TestCase):
         html = (SHELL / "passwords" / "lookalike.html").read_text(encoding="utf-8")
         self.assertIn('<li id="why-continue" hidden></li>', html)
         shown = page.index('why.textContent = t(inPrivate ? "lookalikeWhy3Private" : "lookalikeWhy3");')
-        self.assertGreater(page.index("why.hidden = false;"), shown)
+        self.assertGreater(page.index("button.hidden = note.hidden = why.hidden = !onward;"), shown)
         schema = json.loads((SHELL / "experiments" / "passwords" / "schema.json").read_text(encoding="utf-8"))[0]
         params = {f["name"]: [p["name"] for p in f["parameters"]] for f in schema["functions"]}
         self.assertEqual(params["dismiss"], ["url", "site", "similar", "back"])
         self.assertEqual((params["check"], params["canGoBack"]), (["url"], []))
+
+    def test_the_warning_says_you_can_continue_only_when_continue_is_offered(self):
+        """#862: the third reason under "Why am I seeing this?" says, in both languages, that the person can continue.
+        It is hidden with the button and its note: at load when there is no page to go back to, and when "continue"
+        fails with `no-way-back`. Other failures keep all three, since the button is offered again."""
+        page = (SHELL / "passwords" / "lookalike.js").read_text(encoding="utf-8")
+        for locale in ("en", "pt_BR"):
+            messages = json.loads((SHELL / "_locales" / locale / "messages.json").read_text(encoding="utf-8"))
+            for key in ("lookalikeWhy3", "lookalikeWhy3Private"):
+                with self.subTest(locale=locale, key=key):
+                    self.assertIn("continu", messages[key]["message"].lower())
+                    self.assertIn(f'"{key}"', page)
+        self.assertEqual(
+            re.findall(r"^\s*(button\.hidden = [^;]+);$", page, re.M),
+            [
+                "button.hidden = note.hidden = why.hidden = !onward",
+                'button.hidden = note.hidden = why.hidden = e?.message === "no-way-back"',
+            ],
+        )
+        self.assertNotIn("why.hidden = false", page)
 
 
 class LayoutModuleTest(unittest.TestCase):
