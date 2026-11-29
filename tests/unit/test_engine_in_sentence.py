@@ -173,7 +173,18 @@ class CallersNameTheHostTest(unittest.TestCase):
         # An engine gone by then is not said to be the search (review of #927, round 2), and the bar stays only while
         # the list read again after the choice has the engine chosen as the default at the hosts the bar names.
         self.assertRegex(said.group(1), r"if \(!chosen\) \{[^}]*lastChoice = null;\s*return \"\";")
-        self.assertIn("() => Boolean(chooseBench.state.said) && choiceHolds()", panes)
+        # #944: shown only once a read of the list that started after the choice returned has landed (the workbench is
+        # not settled before the words are set), and the suggestions sentence only while that read has the engine's
+        # consent and the suggestions setting on.
+        self.assertIn("choiceSaid, () => Boolean(chooseBench.state.said) && chooseBench.settled() && choiceHolds()", panes)
+        act = re.search(r"\n      const act = async \(action, said = \"\", during = \"\"\) => \{(.*?)\n      \};", panes, re.S)
+        self.assertIsNotNone(act)
+        self.assertRegex(act.group(1), r"finally \{[^}]*settled = false;\s*list\.refresh\(\);\s*show\(outcome\);")
+        self.assertNotIn("show({ busy: false", act.group(1), "the words are shown before the workbench is unsettled")
+        spoken = re.search(r"const choiceSaid = \(\) => \{(.*?)\n    \};", panes, re.S)
+        self.assertIsNotNone(spoken)
+        self.assertIn("lastChoice?.suggestHost && chosenNow()?.suggestOptIn && search.state.value?.suggestions", spoken.group(1))
+        self.assertNotIn("engineSuggestOn", said.group(1), "the suggestions sentence is said from the list before the read")
         holds = re.search(r"const choiceHolds = \(\) => \{(.*?)\n    \};", panes, re.S)
         self.assertIsNotNone(holds)
         for part in (
