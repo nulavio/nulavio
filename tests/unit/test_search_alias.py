@@ -143,6 +143,10 @@ class ReservedAliasTest(unittest.TestCase):
         self.assertEqual(named["was"], {"id": named["was"]["id"], "name": "Duck", "host": "duck.example", "provider": None})
         self.assertEqual(named["now"], {**named["was"], "host": "moved.example"})
         self.assertIsNone(named["gone"])
+        # #944: an engine removed from the engine's own configuration is only hidden; it is not named either, and is
+        # named again once it is back.
+        self.assertIsNone(named["hidden"])
+        self.assertEqual(named["back"], named["now"])
 
 
 if __name__ == "__main__":
