@@ -26,6 +26,7 @@ import datetime as _dt
 import fcntl
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -113,9 +114,15 @@ def swap_on_disk(swaps: str | None = None) -> bool:
             swaps = os.fsdecode(Path("/proc/swaps").read_bytes())  # a swap file's name need not be UTF-8 (#942)
         except OSError:
             return True  # unknown: do not claim memory only
-    for line in swaps.splitlines()[1:]:
-        name = line.split()[0] if line.split() else ""
-        if name and not name.startswith("/dev/zram"):
+    for line in swaps.split("\n")[1:]:
+        # Columns are separated by spaces and tabs only (a name may hold other white space); a name's own spaces
+        # and tabs are escaped. Only a zram device is in memory: a swap file is on the disk that holds it, whatever
+        # its path starts with (#951 review, round 1).
+        fields = [field for field in re.split(r"[ \t]+", line) if field]
+        if not fields:
+            continue
+        kind = fields[1] if len(fields) > 1 else ""
+        if kind != "partition" or not re.fullmatch(r"/dev/zram[0-9]+", fields[0]):
             return True
     return False
 

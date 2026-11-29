@@ -59,11 +59,12 @@ class StorageDetectionTest(unittest.TestCase):
         # UnicodeDecodeError, and a name with a non-breaking space was split there, so the disk's type was misread
         # (here as the runtime directory's tmpfs, "kept in memory"). The mount table is read as paths are, and its
         # fields are split on the spaces the kernel escapes only, as the Vault reads it (#942).
+        nbsp = "/run/user/1000/a\xa0b".encode()  # a name written in UTF-8, read back as paths are (os.fsdecode)
         table = (
             b"22 1 259:3 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw\n"
             b"29 22 0:89 / /run/user/1000 rw,nosuid,nodev - tmpfs tmpfs rw,mode=700\n"
             b"40 22 0:50 / /mnt/disk\xe9 rw,relatime - ext4 /dev/sdb1 rw\n"
-            + "41 29 0:51 / /run/user/1000/a\xa0b rw,relatime - ext4 /dev/sdc1 rw\n".encode()
+            b"41 29 0:51 / " + nbsp + b" rw,relatime - ext4 /dev/sdc1 rw\n"
         )
         real_bytes, real_text = Path.read_bytes, Path.read_text
 
@@ -80,7 +81,7 @@ class StorageDetectionTest(unittest.TestCase):
         ):
             self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/nulavio/t")), "tmpfs")
             self.assertEqual(temporary.filesystem_type(Path(os.fsdecode(b"/mnt/disk\xe9/p"))), "ext4")
-            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/a\xa0b/p")), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path(os.fsdecode(nbsp) + "/p")), "ext4")
             self.assertEqual(temporary.filesystem_type(Path("/home/u/.cache/nulavio")), "btrfs")
 
     def test_a_non_breaking_space_in_a_mount_point_name_does_not_split_it(self):
@@ -96,6 +97,16 @@ class StorageDetectionTest(unittest.TestCase):
         self.assertFalse(temporary.swap_on_disk(header + "/dev/zram0 partition 8388604 0 100\n"))
         self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0 partition 1 0 100\n/swapfile file 1 0 -2\n"))
         self.assertTrue(temporary.swap_on_disk(header + "/dev/nvme0n1p2 partition 1 0 -2\n"))
+
+    def test_only_a_zram_device_is_swap_in_memory(self):
+        # A swap file is on whatever disk holds it, whatever its path starts with: only a zram partition is in
+        # memory (#951 review, round 1). /proc/swaps separates its columns with spaces and tabs only.
+        header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+        self.assertFalse(temporary.swap_on_disk(header + "/dev/zram0\t\tpartition\t8388604\t0\t100\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram-disk/swapfile file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0/swapfile file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0\xa0partition file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram1p1 partition 1 0 -2\n"))
 
     def test_a_swap_file_named_in_another_encoding_is_swap_on_disk(self):
         # /proc/swaps lists a swap file by its name, which need not be UTF-8: read as paths are, it is a swap on
