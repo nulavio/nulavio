@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1158,6 +1159,195 @@ class VaultFolderTest(StorageCase):
         ):
             self.assertEqual(vault_cli.api_request(request), {"watching": True})
             spawn.assert_called_once()
+
+    # -- #970: a lock request on a plain profile --------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _mount_table(self, *rows: bytes):
+        """A faked mount table holding `rows`, and a fusermount that unmounts as the real one does: only the top mount
+        at its target, the last row there, goes. Yields the list of fusermount command lines run; any other command
+        runs as it is."""
+        table, calls, real = list(rows), [], subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name.startswith("fusermount"):
+                calls.append([str(a) for a in argv[1:]])
+                target = str(Path(argv[-1]).resolve())
+                at_target = [i for i, row in enumerate(table) if storage.unescape_mount_field(row.split(b" ")[4]) == target]
+                if at_target:
+                    del table[at_target[-1]]
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            return real(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+        ):
+            yield calls
+
+    @staticmethod
+    def _mount_field(path: Path) -> bytes:
+        """A path as the kernel writes it in the mount table: a space, tab, newline or backslash as an octal escape, so
+        that a TMPDIR with a space in it still makes rows the real parser reads (#996 review)."""
+        field = os.fsencode(str(path.resolve()))
+        for byte, escape in ((b"\\", b"\\134"), (b" ", b"\\040"), (b"\t", b"\\011"), (b"\n", b"\\012")):
+            field = field.replace(byte, escape)
+        return field
+
+    def _sshfs_row(self, prof: profile.Profile) -> bytes:
+        return b"36 35 0:99 / " + self._mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+
+    def test_the_faked_mount_table_reads_and_unmounts_a_folder_whose_path_has_a_space(self):
+        # The #970 tests' rows are written as the kernel writes them, and their fusermount finds them again by the
+        # unescaped path: with a space in TMPDIR the rows had the raw path, which the parser split at the space, and
+        # every test below then checked nothing that was mounted (#996 review).
+        prof = profile.create("spaced")
+        spaced = prof.path.with_name("a spaced\\folder")
+        os.rename(prof.path, spaced)
+        box = storage.Container(spaced)
+        with self._mount_table(b"36 35 0:99 / " + self._mount_field(spaced) + b" rw - fuse.sshfs host:/home rw") as calls:
+            self.assertTrue(box.mounted())
+            subprocess.run(["fusermount3", "-u", str(spaced)], check=False)
+            self.assertEqual(calls, [["-u", str(spaced)]])
+            self.assertFalse(box.mounted())
+
+    def test_a_lock_request_on_a_plain_profile_leaves_another_file_system_mounted_at_its_folder(self):
+        # A plain profile (no P.vault) whose folder is the root of the user's SSHFS mount: a lock request ran
+        # `fusermount3 -u P`, unmounting that file system, and then made the folder under it 0500.
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+        for number, (name, request) in enumerate(requests.items()):
+            prof = profile.create(f"plain-{number}")
+            mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+            with self.subTest(name), self._mount_table(self._sshfs_row(prof)) as fusermount:
+                try:
+                    request(prof)
+                    code = None
+                except VaultError as exc:
+                    code = exc.code
+                self.assertEqual(fusermount, [])
+                self.assertTrue(storage.Container(prof.path).mounted())
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+                self.assertEqual(code, "not-encrypted")  # said, not taken for a lock
+
+    def test_the_watcher_on_a_plain_profile_leaves_another_file_system_mounted_at_its_folder(self):
+        # `nulavio vault autolock` on a plain profile with the user's SSHFS mounted at P: nobody opens it within the
+        # grace, and the watcher unmounted that file system as an unused volume.
+        prof = profile.create("plain")
+        mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+        with self._mount_table(self._sshfs_row(prof)) as fusermount:
+            outcome = profiles.autolock(prof, grace=0, poll=0.01)
+            self.assertEqual(fusermount, [])
+            self.assertTrue(storage.Container(prof.path).mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+        self.assertEqual(outcome, "not-encrypted")
+
+    def test_a_lock_request_on_a_protected_profile_still_unmounts_what_is_mounted_at_its_folder(self):
+        # Protected profiles are locked as on main (#970): what is mounted at P is unmounted, with P.vault in order
+        # or refused (a link that leads nowhere).
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                prof, _ = self.encrypted_profile(f"work-{int(refused)}")
+                if refused:
+                    root = storage.Container(prof.path).root
+                    os.rename(root, root.with_name(root.name + ".aside"))
+                    os.symlink(self.tmp / "nowhere", root)
+                with self._mount_table(self._sshfs_row(prof)) as fusermount:
+                    profiles.lock(prof)
+                    self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                    self.assertFalse(storage.Container(prof.path).mounted())
+
+    def test_a_lock_request_on_an_open_profile_whose_vault_folder_is_gone_still_unmounts_its_volume(self):
+        # The profile is open (its gocryptfs volume mounted at P) and P.vault is renamed away: with no P.vault, the
+        # profile read as plain, and a lock request answered not-encrypted and left the decrypted volume mounted,
+        # where main unmounted it (#970 review). A gocryptfs volume at P, by its type alone, keeps the lock as on
+        # main. Covered by another file system mounted over it, the lock still runs, but as on main it unmounts only
+        # the top mount (one `fusermount3 -u P`) and the volume stays mounted under it (#1001).
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        for covered in (False, True):
+            for number, (name, request) in enumerate(requests.items()):
+                with self.subTest(name, covered=covered):
+                    prof, _ = self.encrypted_profile(f"open-{int(covered)}-{number}")
+                    root = storage.Container(prof.path).root
+                    os.rename(root, root.with_name(root.name + ".aside"))
+                    target = self._mount_field(prof.path)
+                    rows = [b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+                    if covered:
+                        rows.append(b"41 40 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home rw")
+                    with self._mount_table(*rows) as fusermount:
+                        outcome = request(prof)
+                        self.assertNotEqual(outcome, "not-encrypted")
+                        self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                        if covered:  # as on main: only the top mount goes, the volume's row is still there
+                            self.assertEqual(storage.mountinfo_lines(), rows[:1])
+                        else:
+                            self.assertFalse(storage.Container(prof.path).mounted())
+
+    def test_a_lock_request_while_the_vault_folder_comes_back_and_the_volume_goes_is_not_a_plain_profile(self):
+        # An open profile whose P.vault was moved aside: a lock request finds no P.vault, and before it reads the
+        # mount table the user puts P.vault back and a watcher unmounts the volume. The profile was protected
+        # throughout and is now locked: the request answers as on main (nothing left to unmount), not
+        # not-encrypted (#996 review, round 2). P.vault is looked up again after the mount table says nothing.
+        requests = {
+            "nulavio vault lock": (lambda prof: profiles.lock(prof), None),
+            "the end of a supervised run": (lambda prof: profiles.lock(prof, after_exit=True), None),
+            "the helper's lock": (lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}), {"locked": True}),
+            "the watcher": (lambda prof: profiles.autolock(prof, grace=0, poll=0.01), "already-locked"),
+        }
+        for number, (name, (request, expected)) in enumerate(requests.items()):
+            with self.subTest(name):
+                prof, _ = self.encrypted_profile(f"back-{number}")
+                root = storage.Container(prof.path).root
+                aside = root.with_name(root.name + ".aside")
+                os.rename(root, aside)
+
+                def mount_table(aside=aside, root=root):
+                    # Read after the lookup that found no P.vault: by then P.vault is back and the watcher has
+                    # unmounted the volume, so the table has no row at P.
+                    if aside.exists():
+                        os.rename(aside, root)
+                    return []
+
+                with mock.patch.object(storage, "mountinfo_lines", side_effect=mount_table):
+                    try:
+                        outcome = request(prof)
+                    except VaultError as exc:
+                        outcome = exc.code
+                self.assertTrue(root.is_dir())
+                self.assertEqual(outcome, expected)
+
+    def test_the_check_for_a_gocryptfs_volume_reads_the_type_of_the_rows_at_the_folder_not_their_source(self):
+        # gocryptfs_mounted() is told by the type field alone. The rows at P are read with their source as the table
+        # writes it: only serves_own_volume() unescapes and decodes a source, to compare it (#996 review, round 3).
+        prof = profile.create("sources")
+        box = storage.Container(prof.path)
+        target = self._mount_field(prof.path)
+        rows = (
+            b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs /else\\040where/cipher rw",
+            b"41 40 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home\\040dir rw",
+        )
+        unescaped, real = [], storage.unescape_mount_field
+
+        def unescape(field):
+            unescaped.append(field)
+            return real(field)
+
+        with self._mount_table(*rows), mock.patch.object(storage, "unescape_mount_field", side_effect=unescape):
+            self.assertTrue(box.gocryptfs_mounted())
+            self.assertEqual(unescaped, [target, target])  # the mount point of each row, never a source
+            self.assertFalse(box.serves_own_volume())  # the visible row is SSHFS: no source is compared
+            unescaped.clear()
+            with self._mount_table(rows[0]):
+                self.assertFalse(box.serves_own_volume())  # visible, but from another cipher folder
+            self.assertEqual(unescaped, [target, b"/else\\040where/cipher"])
 
 
 class OverlappingUnlockTest(StorageCase):

@@ -120,17 +120,31 @@ class Container:
         round 2). gocryptfs keeps the encrypted directory's path as given, so the parent may be named resolved too.
         Only the mount visible at P counts: one mounted over the volume there (SSHFS on top) has the volume's row as its
         parent, and that hidden row is not enough (round 3)."""
-        target = str(self.mountpoint.resolve())
         sources = {str(self.cipher), str(self.root.parent.resolve() / self.root.name / self.cipher.name)}
-        at_target = []  # (mount id, parent id, type, source), in the table's order
+        at_target = self._mounts_at_mountpoint()
+        covered = {parent for _mount, parent, _type, _source in at_target}
+        visible = [row for row in at_target if row[0] not in covered]
+        return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and unescape_mount_field(visible[-1][3]) in sources
+
+    def gocryptfs_mounted(self) -> bool:
+        """Whether a gocryptfs volume is mounted at the profile's directory, visible there or covered by another file
+        system mounted over it, by the mount table's type field alone: its source is not looked at, nothing in P.vault
+        is read. A profile whose P.vault is gone (renamed or deleted while the profile is open) still has its
+        decrypted volume mounted there, and a lock runs as for any protected profile (#970 review)."""
+        return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in self._mounts_at_mountpoint())
+
+    def _mounts_at_mountpoint(self) -> list[tuple[bytes, bytes, bytes, bytes]]:
+        """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
+        source is the table's field as it is, neither unescaped nor decoded: only serves_own_volume() compares it, and
+        gocryptfs_mounted() reads the type alone (#996 review, round 3)."""
+        target = str(self.mountpoint.resolve())
+        at_target = []
         for line in mountinfo_lines():
             before, _, after = line.partition(b" - ")
             head, fields = before.split(b" "), after.split(b" ")
             if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
-                at_target.append((head[0], head[1], fields[0], unescape_mount_field(fields[1])))
-        covered = {parent for _mount, parent, _type, _source in at_target}
-        visible = [row for row in at_target if row[0] not in covered]
-        return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and visible[-1][3] in sources
+                at_target.append((head[0], head[1], fields[0], fields[1]))
+        return at_target
 
     def load_vault(self) -> Vault:
         self.check_root()
