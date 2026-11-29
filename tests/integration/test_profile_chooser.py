@@ -17,6 +17,7 @@ import ctypes
 import ctypes.util
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from vault_interrupt import INTERRUPTED_MIGRATION
 
 from nulavio_launcher import profile
 from nulavio_launcher.vault import sodium, storage
@@ -502,6 +504,80 @@ class ProfileChooserTest(unittest.TestCase):
         finally:
             self.call("Services.env.set('NULAVIO_AI_WORKSPACE', ''); return true;")
             self.close_chooser()
+
+    def test_02f_a_profile_whose_protection_was_interrupted_is_settled_before_it_starts(self):
+        """#1023. The chooser asked the Vault helper's `status` (which settles an interrupted protection) only for a profile
+        it read as locked. A protection stopped after its files went to `P.plaintext-migrating` and before `P.vault` was
+        written read as plain, and the engine started on P; a launcher killed during the copy left the volume mounted at
+        P, the profile read as unlocked, and the engine started on the half-copied volume. Both are settled first now,
+        and a protection that is still running is refused with a notice. The stops are made by the launcher tests'
+        script (tests/lib/vault_interrupt.py), with this package's launcher."""
+        profile_id = self.call("return P.create({name: 'Migrando'});")
+        path = self.profile_path(profile_id)
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        box = storage.Container(path)
+        script = self.session.tmp / "vault-interrupt.py"
+        script.write_text(INTERRUPTED_MIGRATION)
+        files = [f"file{i}.txt" for i in range(10)]
+        launcher = Path(storage.__file__).resolve().parents[2]
+
+        def interrupt(how: str) -> None:
+            for name in files:
+                (path / name).write_text(f"kept {name}")
+            done = subprocess.run(
+                [sys.executable, "-I", str(script), str(launcher), str(path), how, PASSWORD],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+            self.assertTrue(staging.is_dir())
+
+        def settled() -> None:
+            self.assertFalse(staging.exists(), "the interrupted protection was left as it was")
+            self.assertEqual(box.mount_kinds(), (False, False))
+            self.assertFalse(box.root.exists())
+            self.assertTrue(set(files) <= {p.name for p in path.iterdir()}, sorted(p.name for p in path.iterdir()))
+
+        allowed = "return S().nulavio.beforeLaunch(D(), await SPS.getProfile(args[0]));"
+        self.open_chooser()
+        # Window 1: no P, no P.vault; the profile reads as plain. beforeLaunch settles it, then lets the launch go on.
+        interrupt("kill-after-rename")
+        self.assertFalse(path.exists())
+        self.assertFalse(box.root.exists())
+        self.assertIs(self.call(allowed, profile_id), True)
+        settled()
+        self.assertIsNone(self.dialog())
+        self.assertEqual(self.instances(path), [])
+        # Window 2: the volume mounted at P with its record visible; the profile reads as unlocked.
+        interrupt("kill-mid-copy")
+        self.assertEqual(box.mount_kinds(), (True, False))
+        self.assertTrue((path / storage.STATE_DIR / "state.json").exists())
+        # While a protection holds its lock (as the run that copies does), `status` settles nothing: refused, said.
+        fd = storage._migration_lock(path, wait=False)
+        self.assertIsNotNone(fd)
+        try:
+            self.call("card(args[0]).click(); return true;", profile_id)
+            self.assertTrue(harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30), "nothing was said")
+            notice = self.dialog()
+            self.assertEqual((notice["headline"], notice["status"]), (self.word("migrating-headline"), self.word("migrating")))
+            self.assertFalse(notice["password"] or notice["recovery"])
+            self.shoot("09-protection-unfinished")
+            self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
+            self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
+            time.sleep(2)
+            self.assertEqual(self.instances(path), [], "started on the half-copied volume")
+            self.assertTrue(staging.is_dir())
+            self.assertEqual(box.mount_kinds(), (True, False))
+        finally:
+            storage._release(path, fd)
+        # Free again: chosen, it is settled (the volume unmounted, the files back at P) and only then started there.
+        self.call("card(args[0]).click(); return true;", profile_id)
+        self.assertTrue(harness.wait_until(lambda: self.instances(path), timeout=90), "the profile did not start")
+        settled()
+        self.assertTrue(harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take P")
+        self.stop_instance(path)
+        self.assertFalse(staging.exists())
 
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it

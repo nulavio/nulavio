@@ -39,3 +39,5 @@ nulavio-chooser-locked-again = The profile locked again while this was waiting. 
 nulavio-chooser-must-choose = Every profile has a password: Nulavio shows this window every time it starts.
 nulavio-chooser-agent-headline = An agent uses this window
 nulavio-chooser-agent-window = Open other profiles from one of your own windows. Nothing was changed.
+nulavio-chooser-migrating-headline = Protecting this profile is not finished
+nulavio-chooser-migrating = Its files are still set aside: a protection is running, or one was stopped and could not be settled now. It is not started until that is done. Try again in a moment, or run “nulavio vault status” in a terminal.

@@ -130,6 +130,39 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-agent-headline", "password": False}], case)
                 self.assertEqual(case["logged"], ["Nulavio chooser: launch agent-window"], case)
 
+    def test_an_unlocked_profile_with_nothing_staged_starts_without_the_vault_s_tools(self):
+        case = self.cases["unlocked"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+
+    def test_an_interrupted_protection_is_settled_by_the_helper_before_the_profile_starts(self):
+        """#1023: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
+        written) or as unlocked (a launcher killed during the copy, its volume still mounted at P) went straight to the
+        engine. The helper's `status` settles the protection first; once undone, the profile is read again and starts."""
+        for name in ("staged_plain_undone", "staged_unlocked_undone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["helper"], ["status"], case)
+                self.assertFalse(case["staged"], case)
+                self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+
+    def test_an_interrupted_protection_the_helper_does_not_settle_is_never_started(self):
+        """Left as it was (another run holds the protection's lock), refused (another file system at P) or with the
+        Vault's tools missing: a notice, and no engine on P or on the half-copied volume."""
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        expected = {
+            "staged_plain_running": migrating,
+            "staged_unlocked_running": migrating,
+            "staged_plain_refused": migrating,
+            "staged_unlocked_refused": migrating,
+            "staged_tools_missing": [{"headline": "nulavio-chooser-unavailable-headline", "password": False}],
+        }
+        for name, dialogs in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["helper"], ["status"], case)
+                self.assertEqual((case["answer"], case["dialogs"]), (False, dialogs), case)
+                self.assertTrue(case["staged"], case)
+
 
 @requires_node
 class AgentEngineProfilePagesTest(unittest.TestCase):

@@ -41,6 +41,7 @@ from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import core, phone_session, profiles  # noqa: E402
 from nulavio_launcher.vault.core import Vault, VaultError  # noqa: E402
 from nulavio_launcher.vault.providers import Keyring  # noqa: E402
+from vault_interrupt import INTERRUPTED_MIGRATION  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 FAST = {"ops": 1, "mem": 8 * 1024 * 1024}
@@ -2293,46 +2294,6 @@ class OverlappingUnlockTest(StorageCase):
         self.assertEqual(mode(box.mountpoint), 0o500)
 
 
-INTERRUPTED_MIGRATION = """
-import os, shutil, signal, sys
-sys.path.insert(0, sys.argv[1])
-from pathlib import Path
-from nulavio_launcher.vault import storage
-from nulavio_launcher.vault.core import Vault
-path, how, password = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
-vault = Vault.create(storage.Container(path).vault_path)
-vault.add_password(password, {"ops": 1, "mem": 8 * 1024 * 1024})
-copied = []
-real_copy, real_rmtree, real_rename, real_init = shutil.copy2, shutil.rmtree, os.rename, storage.Container.init
-def rename(source, target, *args, **kwargs):
-    if how == "kill-before-rename" and str(target).endswith(".plaintext-migrating"):
-        os.kill(os.getpid(), signal.SIGKILL)
-    return real_rename(source, target, *args, **kwargs)
-def init(self, vault):
-    if how == "kill-before-volume":  # the key file is saved, the volume is not made yet (#411)
-        os.kill(os.getpid(), signal.SIGKILL)
-    return real_init(self, vault)
-os.rename, storage.Container.init = rename, init
-if len(sys.argv) > 5:  # two runs at once: say "ready", then wait for the parent's word
-    import time
-    go = Path(sys.argv[5])
-    go.with_name(f"{go.name}.{os.getpid()}").write_text("")
-    while not go.exists():
-        time.sleep(0.01)
-def copy(*args, **kwargs):
-    copied.append(args[0])
-    if len(copied) == 3 and how in ("kill-mid-copy", "term-mid-copy"):
-        os.kill(os.getpid(), signal.SIGKILL if how == "kill-mid-copy" else signal.SIGTERM)
-    return real_copy(*args, **kwargs)
-def rmtree(target, *args, **kwargs):
-    if how == "kill-after-copy" and str(target).endswith(".plaintext-migrating"):
-        os.kill(os.getpid(), signal.SIGKILL)
-    return real_rmtree(target, *args, **kwargs)
-shutil.copy2, shutil.rmtree = copy, rmtree
-storage.encrypt_existing(path, vault)
-"""
-
-
 class InterruptedMigrationTest(StorageCase):
     # Audit V5: an interrupted migration left the whole profile in the clear next to it,
     # marked as protected, and nothing ever looked at it again.
@@ -2447,6 +2408,57 @@ class InterruptedMigrationTest(StorageCase):
         )
         box.unmount()
         vault.lock()
+
+    def chooser_status(self, path: Path) -> dict:
+        """What the engine's chooser asks the Vault helper before it starts a profile with a staged protection (#1023)."""
+        with contextlib.redirect_stderr(io.StringIO()):
+            return vault_cli.api_request({"op": "status", "path": str(path)})
+
+    def test_the_chooser_s_status_settles_a_protection_stopped_before_its_key_file(self):
+        """#1023, window 1: the files moved to staging, no P and no P.vault, so the chooser read the profile as plain and
+        started the engine on P. Its `status` call puts the profile back first, and the profile then reads as plain."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        box = storage.Container(path)
+        self.assertTrue(self.staging(path).exists())
+        self.assertFalse(path.exists())
+        self.assertFalse(box.root.exists())
+        self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_the_chooser_s_status_settles_a_protection_killed_during_its_copy(self):
+        """#1023, window 2: a launcher killed during the copy leaves its volume mounted at P with the volume's record
+        visible, so the chooser read the profile as unlocked and started the engine on the half-copied volume. Its
+        `status` call unmounts it and puts the profile back first."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        box = storage.Container(path)
+        self.assertTrue(self.staging(path).exists())
+        self.assertTrue(box.vault_path.exists())
+        self.assertEqual(box.mount_kinds(), (True, False))  # the chooser's two reads: mounted, and state.json there
+        self.assertTrue((path / storage.STATE_DIR / "state.json").exists())
+        self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(box.mount_kinds(), (False, False))
+        self.assertFalse(box.root.exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_the_chooser_s_status_leaves_a_protection_that_is_still_running(self):
+        """With the protection's lock held by the run that is copying, `status` settles nothing and the staged files stay:
+        the chooser then refuses, since it finds them still there (browser/shell/chooser/chooser.mjs)."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        fd = storage._migration_lock(path, wait=False)  # as the copying run holds it
+        self.assertIsNotNone(fd)
+        try:
+            answer = self.chooser_status(path)
+        finally:
+            storage._release(path, fd)
+        self.assertEqual((answer["encrypted"], answer["locked"]), (True, False), answer)
+        self.assertTrue(self.staging(path).exists())
+        self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})  # settled once it is free
+        self.assertFalse(self.staging(path).exists())
 
     def test_a_stop_before_the_files_are_moved_leaves_no_key_file(self):
         path = self.plain_profile()
