@@ -24,16 +24,16 @@ def listen(path: Path) -> socket.socket:
     """A listening Unix socket at `path`, closed when the test ends."""
     path.parent.mkdir(parents=True, exist_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    # Bound by its name from its folder: a resolved $TMPDIR can make the whole path longer than AF_UNIX takes (#961).
-    cwd = os.getcwd()
+    # Bound through a descriptor of its folder: a resolved $TMPDIR can make the whole path longer than AF_UNIX takes,
+    # and binding from the folder as the working directory would depend on the one the suite runs in (#961).
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.chdir(path.parent)
-        server.bind(path.name)
+        server.bind(f"/proc/self/fd/{folder}/{path.name}")
     except BaseException:
         server.close()
         raise
     finally:
-        os.chdir(cwd)
+        os.close(folder)
     server.listen(4)
     return server
 
@@ -86,6 +86,16 @@ class WrapTest(unittest.TestCase):
         self.socket(deep / "wayland-7")
         self.assertGreater(len(str(deep / "wayland-7")), 108)
         self.assertTrue(stat.S_ISSOCK((deep / "wayland-7").stat().st_mode))
+
+    def test_a_socket_fixture_does_not_depend_on_the_working_directory(self):
+        # #961 round 3: the suite may run from a folder that is gone by then; the fixture's path is absolute.
+        self.addCleanup(os.chdir, os.getcwd())
+        gone = self.tmp / "gone"
+        gone.mkdir()
+        os.chdir(gone)
+        gone.rmdir()
+        self.socket(self.runtime / "wayland-8")
+        self.assertTrue(stat.S_ISSOCK((self.runtime / "wayland-8").stat().st_mode))
 
     def test_home_is_hidden_and_only_profile_and_downloads_are_writable(self):
         args = self.wrap()
