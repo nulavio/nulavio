@@ -35,7 +35,8 @@ of their times is a span on the test's clock, `at: [earliest, latest]`, from the
 state before (`after`) to its own (tests/lib/trace_clock.py: `placed`). An entry no reading came before has no
 earliest (null): the state was already there when its trace began. The record keeps each trace's `*_base` span. A time
 the test took itself, a fixture request or a probe, is a point. `order` compares two times and says "unordered" when
-they are closer than their spans: that is how the record is read, and `line_vs_toolbar` uses it.
+they are closer than their spans: that is how the record is read, and `line_vs_toolbar` uses it, setting each
+"active" of the line against the own icon of the start of uBlock Origin running then, which it names.
 
 It needs the network, as a first start does: without it uBlock Origin is never installed, and the module is skipped
 and says so, or fails where the run requires the network (NULAVIO_REQUIRE_NETWORK=1).
@@ -52,7 +53,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
-from trace_clock import ceil2, floor2, line_vs_toolbar, placed
+from trace_clock import ceil2, floor2, line_vs_toolbar, placed, said_active
 
 UBLOCK = "uBlock0@raymondhill.net"
 READY_WITHIN = 180  # seconds after the engine process started: a new tab is filtered by then
@@ -110,26 +111,28 @@ LINE_TRACE = """return {trace: window.nulavioLineTrace ?? null, said_at_watch: w
 # uBlock Origin's toolbar button, every 100 ms from Marionette's first answer, each change with `t`, its seconds after
 # this script ran on the window's monotonic clock, and `after`, the last sample before it that could read the button
 # (null when none could: the first, or only "unreadable" ones before; null too when it reads again what that sample
-# read, after "unreadable" ones, since the button did not change), so the change came after it (#898). The test
-# places them on its own clock (`placed`). "loading" from the start of its background, "own" once its request listener
-# took over, and its badge "!" when a request went out while it had no listener (vAPI.Net in its
-# js/vapi-background.js). A new `start` is a new start of the add-on. The Shell keeps the add-on manager's word where it
-# cannot read the button (ublockReady() in NulavioPrivacy.sys.mjs returns null), so the trace says "unreadable", with
-# the error and going on, both for a button that throws when read and for an engine without the browserAction API
-# ("no browserActionFor"); "none" is the Shell's false: no add-on yet (`start` 0: the Shell reads it as not active
-# before it looks at the API), or a readable API that gives no button yet.
+# read, after "unreadable" ones, since the button did not change), so the change came after it (#898); from a new start
+# on, at least the sample just before it, readable or not, since that one still saw the start before (OpenCodeReview
+# rounds 1 and 2 on #1008). The test places them on its own clock (`placed`). "loading" from the start of its
+# background, "own" once its request listener took over, and its badge "!" when a request went out while it had no
+# listener (vAPI.Net in its js/vapi-background.js). A new `start` is a new start of the add-on. The Shell keeps the
+# add-on manager's word where it cannot read the button (ublockReady() in NulavioPrivacy.sys.mjs returns null), so the
+# trace says "unreadable", with the error and going on, both for a button that throws when read and for an engine
+# without the browserAction API ("no browserActionFor"); "none" is the Shell's false: no add-on yet (`start` 0: the
+# Shell reads it as not active before it looks at the API), or a readable API that gives no button yet.
 # Read-only; it shows what NulavioPrivacy.filterReady() reads.
 TRACE_START = """
 const win = Services.wm.getMostRecentWindow("navigator:browser");
 const { ExtensionParent } = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
 const [id] = arguments, base = win.performance.now();
 const trace = (win.nulavioFilterTrace = []);
-let last = "", seen = null, starts = 0, previous = null, readable = "";
+let last = "", seen = null, starts = 0, previous = null, readable = "", sampled = null;
 const look = () => {
   const t = (win.performance.now() - base) / 1000;
   const policy = WebExtensionPolicy.getByID(id);
   const ext = policy?.extension ?? null;
-  if (ext && ext !== seen) { seen = ext; starts++; }
+  const began = Boolean(ext && ext !== seen);
+  if (began) { seen = ext; starts++; previous = sampled; }
   let data = null, error = null;
   if (ext) {
     try {
@@ -149,6 +152,7 @@ const look = () => {
   const key = JSON.stringify(now);
   if (key !== last) { last = key; trace.push({t, after: key === readable ? null : previous, ...now}); }
   if (!error) { previous = t; readable = key; }
+  sampled = t;
 };
 look();
 win.nulavioFilterTraceTimer = win.setInterval(look, 100);
@@ -365,14 +369,18 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         def word(entry: dict) -> str:
             return f"LEAKED@{entry['leaked_at']}s" if entry["leaked"] else f"blocked@{entry['requested']}s"
 
+        def said(c: dict) -> str:
+            # Which start the own icon came from, and whether the line said it in that one (#1007), or that it never did.
+            return said_active(c, r.get("status_tab_line"))
+
         print(
             f"\nfirst-start-filter {case}: first page asked@{r['first_page']['asked']}s {word(r['first_page'])},"
             f" uBlock Origin at the first answer {r['ublock_at_first_answer']}, active@{r['ublock_active_at']}s,"
             f" last new tab leaked@{r['last_new_tab_leaked_at']}s, new tab filtered@{r['new_tab_filtered_at']}s,"
             f" early page after ready {[word(e) for e in r['early_page_after_ready']]},"
             f" new address {word(r['early_tab_new_address'])}, reload {word(r['early_tab_reload'])};"
-            f" the tab left open said 'active' {r['line_vs_toolbar']['line_active_is']} the own icon"
-            f" (line {r['line_vs_toolbar']['line_active_at']}, toolbar {r['line_vs_toolbar']['own_icon_at']});"
+            f" the tab left open {said(r['line_vs_toolbar'])}, last {said(r['line_vs_toolbar']['last'])}"
+            f" ({r['line_vs_toolbar']['starts']} starts in the toolbar trace);"
             f" new tabs after ready leaked {sum(p['leaked'] for p in r['new_tabs_after_ready'])}"
             f"/{len(r['new_tabs_after_ready'])}; uBlock Origin {r.get('ublock_version')}, engine {r['engine']}; {name}",
             file=sys.stderr,
