@@ -1291,6 +1291,39 @@ class VaultFolderTest(StorageCase):
                         else:
                             self.assertFalse(storage.Container(prof.path).mounted())
 
+    def test_a_lock_request_while_the_vault_folder_comes_back_and_the_volume_goes_is_not_a_plain_profile(self):
+        # An open profile whose P.vault was moved aside: a lock request finds no P.vault, and before it reads the
+        # mount table the user puts P.vault back and a watcher unmounts the volume. The profile was protected
+        # throughout and is now locked: the request answers as on main (nothing left to unmount), not
+        # not-encrypted (#996 review, round 2). P.vault is looked up again after the mount table says nothing.
+        requests = {
+            "nulavio vault lock": (lambda prof: profiles.lock(prof), None),
+            "the end of a supervised run": (lambda prof: profiles.lock(prof, after_exit=True), None),
+            "the helper's lock": (lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}), {"locked": True}),
+            "the watcher": (lambda prof: profiles.autolock(prof, grace=0, poll=0.01), "already-locked"),
+        }
+        for number, (name, (request, expected)) in enumerate(requests.items()):
+            with self.subTest(name):
+                prof, _ = self.encrypted_profile(f"back-{number}")
+                root = storage.Container(prof.path).root
+                aside = root.with_name(root.name + ".aside")
+                os.rename(root, aside)
+
+                def mount_table(aside=aside, root=root):
+                    # Read after the lookup that found no P.vault: by then P.vault is back and the watcher has
+                    # unmounted the volume, so the table has no row at P.
+                    if aside.exists():
+                        os.rename(aside, root)
+                    return []
+
+                with mock.patch.object(storage, "mountinfo_lines", side_effect=mount_table):
+                    try:
+                        outcome = request(prof)
+                    except VaultError as exc:
+                        outcome = exc.code
+                self.assertTrue(root.is_dir())
+                self.assertEqual(outcome, expected)
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a

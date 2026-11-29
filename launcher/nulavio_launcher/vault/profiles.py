@@ -182,11 +182,19 @@ def _plain(box: Container) -> bool:
     before: the top mount at P is unmounted. Nor does a gocryptfs volume mounted at P, visible or covered: a P.vault
     renamed or deleted while the profile is open leaves its decrypted volume there, and the lock runs as before (#970
     review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
-    in P.vault is looked at."""
+    in P.vault is looked at. P.vault is looked up again after the mount table shows no volume: one put back while a
+    watcher unmounted the volume meanwhile is a protected profile, now locked, not a plain one (#996 review)."""
     try:
         os.lstat(box.root)
     except FileNotFoundError:
-        return not box.gocryptfs_mounted()
+        if box.gocryptfs_mounted():
+            return False
+        try:
+            os.lstat(box.root)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
     except OSError:
         pass
     return False
