@@ -287,22 +287,22 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
         if candidate in writable:
             current = candidate  # a mount point: a folder inside, whatever the host has at that path
             continue
+        hidden_here = _inside_hidden(candidate, hidden) and not any(candidate.is_relative_to(f) for f in writable)
+        if hidden_here and any(f.is_relative_to(candidate) for f in writable):
+            current = candidate  # a folder bubblewrap made on the way to an earlier bind: the host's is not read
+            continue
         target = _link_target(candidate, folder)  # a link replaced meanwhile is walked as what is there now (#955)
-        if _inside_hidden(candidate, hidden) and not any(candidate.is_relative_to(f) for f in writable):
-            if any(f.is_relative_to(candidate) for f in writable):
-                current = candidate  # a folder bubblewrap made on the way to an earlier bind
-                continue
-            # A link, or anything in such a made folder (`current` then still goes through the link outside).
-            if target is not None or _resolved(current, folder) != current:
-                rest = list(reversed(pending))
-                if ".." in rest:
-                    raise ConfineError(
-                        f"not starting: {folder} goes through a link and then '..', which confined mode does not "
-                        "follow. Give the folder's own path (no link), or run without --confined"
-                    )
-                seen = candidate.joinpath(*rest)
-                through_read_only(seen)  # the rest may go into a put-back (~/.local/share linked, then fonts/...)
-                return seen
+        # A hidden link, or anything in such a made folder (`current` then still goes through the link outside).
+        if hidden_here and (target is not None or _resolved(current, folder) != current):
+            rest = list(reversed(pending))
+            if ".." in rest:
+                raise ConfineError(
+                    f"not starting: {folder} goes through a link and then '..', which confined mode does not "
+                    "follow. Give the folder's own path (no link), or run without --confined"
+                )
+            seen = candidate.joinpath(*rest)
+            through_read_only(seen)  # the rest may go into a put-back (~/.local/share linked, then fonts/...)
+            return seen
         if target is None:
             current = candidate
             continue

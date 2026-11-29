@@ -831,6 +831,24 @@ class WrapTest(unittest.TestCase):
         self.assertIn("Permission denied", message)
         self.assertNotIn("\n", message)
 
+    def test_a_hidden_link_on_the_way_to_an_earlier_bind_is_not_read_while_it_is_walked(self):
+        # #976 round 2: ~/link is a plain folder bubblewrap makes on the way to the profile bound at ~/link/p, so the
+        # walk does not read the host's link there, as on main: an error from that read does not refuse the start.
+        disk = self.tmp / "disk"
+        (disk / "x/p/dl").mkdir(parents=True)
+        (self.home / "link").symlink_to(disk / "x")
+        readlink = os.readlink
+
+        def unreadable(path, *args, **kwargs):
+            if isinstance(path, Path) and path == self.home / "link":
+                raise OSError(5, "Input/output error", str(path))
+            return readlink(path, *args, **kwargs)
+
+        writable = [(disk / "x/p").resolve(), self.home / "link/p"]
+        with mock.patch.object(confine.os, "readlink", side_effect=unreadable):
+            found = confine.seen_inside(self.home / "link/p/dl", [self.home], [], writable, "Downloads")
+        self.assertIsNone(found)  # reached inside the profile bound at ~/link/p
+
     def test_a_symlink_loop_or_a_replaced_link_met_while_resolving_is_refused_with_a_message(self):
         # #955: Python 3.11 and 3.12 raise RuntimeError from Path.resolve() on a symlink loop (later versions return),
         # and resolving raises OSError when a link is replaced by a folder as it is read. A concurrent install or move
