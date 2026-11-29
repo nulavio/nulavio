@@ -545,20 +545,24 @@
           return false;
         }
         show({ busy: true, error: "", said: during }); // `during`: what is happening, for an action that takes a while
+        let outcome;
         try {
           const answer = await action();
-          show({ busy: false, said: typeof said === "function" ? said(answer) : said });
+          outcome = { busy: false, said: typeof said === "function" ? said(answer) : said };
           return true;
         } catch (e) {
           if (!e?.code) {
             console.error(e);
           }
           const code = String(e?.code ?? "unexpected").replace(/[^a-z_-]/gi, "").replaceAll("-", "_");
-          show({ busy: false, error: msg(`err_${code}`) || msg("err_unexpected") });
+          outcome = { busy: false, error: msg(`err_${code}`) || msg("err_unexpected") };
           return false;
         } finally {
+          // Not settled before the words are shown (#944): until the read started here lands, the list held is the
+          // one read before the action, and a bar that speaks from the list waits for `settled()`.
           settled = false;
           list.refresh();
+          show(outcome);
         }
       };
       added.cleanups.push(
@@ -588,7 +592,9 @@
         });
         return { id, control: "moz-message-bar" };
       };
-      return { state, show, watch, act, bar };
+      // Whether the list held was read after the last action returned (a read that started before it is dropped
+      // by `source`), so a bar that speaks from the list does not speak from an older one.
+      return { state, show, watch, act, bar, settled: () => settled };
     };
     // The profiles' own: the row being edited and its unsaved values, and the new profile being typed.
     const profileBench = workbench({ editing: null, draft: null, original: null, fresh: { name: "", template: "", suggested: "", search: "" } }, profileList);
@@ -1606,23 +1612,30 @@
     // for private windows too unless the box says otherwise, and sends typed text to it only when that box is on.
     // A provider with accounts says whether this profile is signed in (the presence of its session cookie). --
     const chooseBench = workbench({ privateToo: true, suggest: false }, search);
-    // The last choice the success bar speaks of. The bar is shown only while the list Settings holds still has it so
+    // The last choice the success bar speaks of. The bar is shown only once the list was read after the choice
+    // returned (#944: the one read before it may be older than the choice), and only while that list still has it so
     // (review of #927): the engine chosen is the default for the windows the bar names, at the hosts it names. An engine
-    // removed or changed in another window is not reported as the search once the list is read again. Until that read
-    // lands, the list checked is the one read before the choice, and the suggestions sentence does not check the opt-in
-    // or the suggestions setting (#944).
+    // removed or changed in another window is not reported as the search.
     let lastChoice = null;
+    const chosenNow = () => enginesNow().find(each => each.id === lastChoice?.id) ?? null;
     const choiceHolds = () => {
       if (!lastChoice) {
         return true;
       }
-      const engine = enginesNow().find(each => each.id === lastChoice.id);
+      const engine = chosenNow();
       return Boolean(
         engine?.isDefault &&
           (!lastChoice.privateToo || engine.isDefaultPrivate) &&
           (engine.host ?? null) === lastChoice.host &&
           (lastChoice.suggestHost === null || engine.suggestHost === lastChoice.suggestHost)
       );
+    };
+    // The suggestions sentence, only while that list has the engine's consent and the suggestions setting on (#944):
+    // switched off in another window, nothing typed goes to the host, whatever was chosen. The rest of the words stay.
+    const choiceSaid = () => {
+      const said = chooseBench.state.said;
+      const suggesting = Boolean(lastChoice?.suggestHost && chosenNow()?.suggestOptIn && search.state.value?.suggestions);
+      return suggesting ? `${said} ${msg("engineSuggestOn", lastChoice.suggestHost)}` : said;
     };
     const chooseSetup = (emitChange, stops) => {
       stops.push(search.listen(emitChange));
@@ -1774,9 +1787,9 @@
             return "";
           }
           const done = msg(privateToo ? "chooseDoneBoth" : "chooseDone", row.provider ? rowInSentence(row) : named(chosen));
-          const host = suggest ? shell.NulavioSearch.suggestHostOf(id) : null;
-          lastChoice = { id, host: chosen.host ?? null, privateToo, suggestHost: host };
-          return host ? `${done} ${msg("engineSuggestOn", host)}` : done;
+          // The host that receives what is typed is said by the bar (`choiceSaid`), from the list read after this.
+          lastChoice = { id, host: chosen.host ?? null, privateToo, suggestHost: suggest ? shell.NulavioSearch.suggestHostOf(id) : null };
+          return done;
         };
         chooseBench.act(() => shell.NulavioSearch.choose({ ...target, privateToo, suggest, ...shown }), said);
         // Consent is given for one provider at a time: the box is clear again for the next choice.
@@ -1804,7 +1817,7 @@
     }
     const chooseBars = [
       chooseBench.bar("nulavio-search-choose-error", "error", () => chooseBench.state.error, () => Boolean(chooseBench.state.error)),
-      chooseBench.bar("nulavio-search-choose-said", "success", () => chooseBench.state.said, () => Boolean(chooseBench.state.said) && choiceHolds()),
+      chooseBench.bar("nulavio-search-choose-said", "success", choiceSaid, () => Boolean(chooseBench.state.said) && chooseBench.settled() && choiceHolds()),
     ];
     // An instance of the person's own, or a site's own description: an address typed here, added by the module's rules.
     const addByAddress = (name, add, words) => {
