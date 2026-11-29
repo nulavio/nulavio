@@ -1615,6 +1615,7 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual(ctx.exception.code, "storage-failed")
                 self.assertFalse(box.mounted())
 
+    @unittest.skipIf(os.geteuid() == 0, "root opens every folder")
     def test_an_open_profile_whose_folder_cannot_be_opened_is_refused_and_unmounted(self):
         # The shortcut could not take its handle on P (cipher/, whose mode the volume's top folder takes, made
         # unreadable): it refused, but left the volume mounted, unchecked, for the next request to find (#1011 review,
