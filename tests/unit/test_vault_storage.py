@@ -1160,6 +1160,131 @@ class VaultFolderTest(StorageCase):
             spawn.assert_called_once()
 
 
+class OwnVolumeOnlyTest(StorageCase):
+    """A lock request and the watcher unmount only the profile's own gocryptfs volume, never another file system
+    mounted at its folder P (#970): before every unmount attempt and before the detach, the mount visible at P must
+    be gocryptfs serving this profile's P.vault/cipher (Container.serves_own_volume())."""
+
+    def sshfs_row(self, prof_path: Path, mount_id: bytes = b"36", parent: bytes = b"35") -> bytes:
+        target = os.fsencode(str(prof_path.resolve()))
+        return mount_id + b" " + parent + b" 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home rw"
+
+    def own_row(self, prof_path: Path) -> bytes:
+        box = storage.Container(prof_path)
+        target, source = os.fsencode(str(prof_path.resolve())), os.fsencode(str(box.cipher))
+        return b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs " + source + b" rw"
+
+    def fusermount(self, outcome=lambda argv: 0):
+        """subprocess.run in place, for fusermount only: records its calls, answers `outcome(argv)`."""
+        calls, real = [], subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if argv and Path(argv[0]).name.startswith("fusermount"):
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, outcome(argv), b"", b"")
+            return real(argv, *args, **kwargs)
+
+        return calls, mock.patch.object(storage.subprocess, "run", side_effect=run)
+
+    def test_a_lock_request_leaves_another_file_system_mounted_at_a_plain_profiles_folder(self):
+        # A plain profile whose folder is the root of the user's SSHFS mount: a lock request ran `fusermount3 -u P`
+        # on it and made the folder under it 0500.
+        prof = profile.create("plain")
+        mode = os.stat(prof.path).st_mode & 0o777
+        calls, run = self.fusermount()
+        with run, mock.patch.object(storage, "mountinfo_lines", return_value=[self.sshfs_row(prof.path)]):
+            self.assertTrue(storage.Container(prof.path).mounted())
+            profiles.lock(prof)
+            self.assertEqual(vault_cli.api_request({"op": "lock", "path": str(prof.path)}), {"locked": True})
+        self.assertEqual(calls, [])
+        self.assertEqual(os.stat(prof.path).st_mode & 0o777, mode)
+
+    def test_the_watcher_leaves_a_file_system_mounted_in_its_volumes_place(self):
+        # The watcher starts on the open volume; while it waits, gocryptfs goes and the user's automounter mounts
+        # another FUSE file system at P. The watcher asked only whether something is mounted there, and unmounted it.
+        prof, _ = self.encrypted_profile()
+        table = [self.own_row(prof.path)]
+
+        class EngineCameAndWent:  # the engine took the profile and exited between two looks, and P was replaced
+            def __init__(seen, _folder):
+                pass
+
+            def __call__(seen):
+                table[:] = [self.sshfs_row(prof.path)]
+                return True
+
+            def close(seen):
+                pass
+
+        calls, run = self.fusermount()
+        with (
+            run,
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)),
+            mock.patch.object(profiles, "_LockSeen", EngineCameAndWent),
+        ):
+            self.assertTrue(storage.Container(prof.path).serves_own_volume())  # what the watcher starts on
+            self.assertEqual(profiles.autolock(prof, grace=60, poll=0), "already-locked")
+        self.assertEqual(calls, [])
+
+    def test_an_unmount_stops_when_another_file_system_takes_the_volumes_place_between_attempts(self):
+        # The first attempt finds the volume busy; before the next one (here: the detach) another file system is
+        # mounted at P in its place. Neither another attempt nor the detach reaches it.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        table = [self.own_row(prof.path)]
+
+        def busy_then_replaced(_argv):
+            table[:] = [self.sshfs_row(prof.path)]
+            return 1
+
+        calls, run = self.fusermount(busy_then_replaced)
+        with run, mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)):
+            box.unmount(wait=0, lazy_after=True)
+        self.assertEqual(calls, [[calls[0][0], "-u", str(prof.path)]])
+
+    def test_an_unmount_leaves_a_file_system_mounted_over_the_volume(self):
+        # The volume is mounted at P and SSHFS covers it there: the visible mount is not this profile's volume.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        rows = [self.own_row(prof.path), self.sshfs_row(prof.path, b"41", b"40")]
+        calls, run = self.fusermount()
+        with run, mock.patch.object(storage, "mountinfo_lines", return_value=rows):
+            profiles.lock(prof)
+            box.unmount(wait=0, lazy_after=True)
+            with self.assertRaises(storage.StorageError) as ctx:  # never deleted through that file system
+                box.destroy()
+            self.assertEqual(ctx.exception.code, "busy")
+        self.assertEqual(calls, [])
+        self.assertTrue(box.vault_path.exists())
+
+    def test_a_volume_under_a_folder_named_with_a_comma_is_still_its_own(self):
+        # gocryptfs shows its encrypted folder with each comma replaced by '_' (the comma would end the fsname mount
+        # option): "a,b/work.vault/cipher" reads "a_b/work.vault/cipher" in the mount table. Taken for another file
+        # system, the profile could not be locked.
+        (self.tmp / "a,b").mkdir()
+        box, vault = self.new_container("a,b/work")
+        box.mount(vault)
+        vault.lock()
+        self.assertTrue(box.serves_own_volume())
+        profiles.lock(profile.Profile(name="work", path=box.mountpoint))
+        self.assertFalse(box.mounted())
+        self.assertEqual(os.stat(box.mountpoint).st_mode & 0o777, 0o500)
+
+    def test_a_volume_opened_through_another_path_to_its_folder_is_still_its_own(self):
+        # Opened through a link in a parent folder (/home and /var/home on an image-based system, say), locked
+        # through the folder itself: gocryptfs shows the path it was given, not resolved.
+        (self.tmp / "real").mkdir()
+        (self.tmp / "link").symlink_to(self.tmp / "real")
+        box, vault = self.new_container("link/work")
+        box.mount(vault)
+        vault.lock()
+        real = profile.Profile(name="work", path=self.tmp / "real" / "work")
+        self.assertTrue(storage.Container(real.path).serves_own_volume())
+        profiles.lock(real)
+        self.assertFalse(box.mounted())
+        self.assertEqual(os.stat(real.path).st_mode & 0o777, 0o500)
+
+
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
     password unlock, `nulavio vault unlock` beside the browser. gocryptfs keeps the mode of the volume's root as the

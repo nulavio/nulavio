@@ -146,9 +146,12 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
 
     `after_exit`: the engine has just exited (supervised run); give its helper
     processes time to close files, then detach the volume regardless.
+
+    Only this profile's own volume is closed: with nothing of it mounted at P (a plain profile, or another file system
+    mounted there, SSHFS, say), this does nothing (#970).
     """
     box = container(prof, closing=True)
-    if not box.mounted():
+    if not box.serves_own_volume():
         return
     pid = prof.running_pid()
     if pid:
@@ -385,6 +388,9 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     Waits up to `grace` seconds for an engine to take the profile, then until
     it exits, then unmounts. An engine that took the lock and was gone again
     between two looks ends the wait too (#277). Returns what happened, for the log.
+    The watcher stops ("already-locked") once the profile's own volume is no longer
+    the mount at P: gone, or replaced by another file system, which it never
+    unmounts (#970).
     """
     box = container(prof, closing=True)
     deadline = time.monotonic() + grace
@@ -392,7 +398,7 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     reason = "closed"
     try:
         while not prof.running_pid():
-            if not box.mounted():
+            if not box.serves_own_volume():
                 return "already-locked"
             if seen():
                 break  # an engine came and went between two looks: it is gone, so lock now
@@ -404,10 +410,10 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
         seen.close()
     while True:
         while prof.running_pid():
-            if not box.mounted():
+            if not box.serves_own_volume():
                 return "already-locked"
             time.sleep(poll)
-        if not box.mounted():
+        if not box.serves_own_volume():
             return "already-locked"
         # The engine is gone; its helpers may still be closing files. An engine that takes the profile while it is
         # being locked is followed like the first one, and the profile is locked once that one is gone too.
