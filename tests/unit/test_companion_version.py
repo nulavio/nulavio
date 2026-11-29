@@ -28,6 +28,10 @@ class CompanionVersionTest(unittest.TestCase):
     def setUp(self):
         self.repo = Path(tempfile.mkdtemp(prefix="nulavio-companion-version-"))
         self.addCleanup(shutil.rmtree, self.repo, True)
+        # No hook of the user's (core.hooksPath, init.templateDir) runs on these commits: one that rewrites a message
+        # would break the regex refs below (#948).
+        self.no_hooks = Path(tempfile.mkdtemp(prefix="nulavio-companion-version-hooks-"))
+        self.addCleanup(shutil.rmtree, self.no_hooks, True)
         self.git("init", "-q", "-b", "main")
         self.write("android/app/src/main/java/App.java", "class App {}\n")
         self.write("android/AGENTS.md", "notes\n")
@@ -39,7 +43,8 @@ class CompanionVersionTest(unittest.TestCase):
         self.git("tag", "v160.0-0.5")
 
     def git(self, *args: str) -> str:
-        command = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args]
+        command = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                   "-c", f"core.hooksPath={self.no_hooks}", *args]  # fmt: skip
         return subprocess.run(command, capture_output=True, text=True, check=True).stdout
 
     def write(self, path: str, text: str) -> None:
