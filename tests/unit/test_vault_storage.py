@@ -637,9 +637,9 @@ class VaultFolderTest(StorageCase):
         (plain / "prefs.js").write_text(MARKER)
         fresh = storage.Container(plain)
         fresh.root.mkdir()
-        os.chmod(fresh.root, 0o644)
         vault = Vault.create(fresh.vault_path)
         vault.add_password(PASSWORD, FAST)
+        os.chmod(fresh.root, 0o644)  # after Vault.create, whose own look for the key file would meet it first
         storage.encrypt_existing(plain, vault)
         self.assertEqual(os.stat(fresh.root).st_mode & 0o7777, 0o700)
         self.assertTrue(fresh.exists())
