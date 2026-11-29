@@ -148,12 +148,12 @@ def content_serial(bom: dict) -> str:
 
 
 def git_revision() -> str | None:
+    # Bytes: git writes its messages in the locale's encoding (Latin-1, say), and only the revision on stdout is read.
     try:
-        return subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", check=True
-        ).stdout.strip()
+        result = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, check=True)
     except (OSError, subprocess.CalledProcessError):
         return None
+    return result.stdout.decode("ascii", errors="replace").strip()
 
 
 def gradle_node(item: str) -> str:

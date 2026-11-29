@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -347,6 +348,22 @@ class SerialTest(unittest.TestCase):
                 result = subprocess.run([*strict, *args], capture_output=True, text=True, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), run(*args))
+
+    def test_git_messages_in_the_locale_do_not_stop_it(self):
+        """Git writes its messages in the locale's encoding: "não é um repositório git" in Latin-1 from an
+        exported tree. Decoding them as UTF-8 stopped the SBOM (OpenCodeReview, round 3): only the revision
+        on stdout is read."""
+        latin1 = r"printf 'fatal: n\343o \351 um reposit\363rio git\n' >&2"
+        for name, body, expected in (
+            ("no repository", f"{latin1}\nexit 128\n", None),
+            ("a warning", f"{latin1}\necho {'a' * 40}\n", "a" * 40),
+        ):
+            with self.subTest(git=name), tempfile.TemporaryDirectory() as tmp:
+                git = Path(tmp) / "git"
+                git.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+                git.chmod(0o700)
+                with mock.patch.dict(os.environ, {"PATH": f"{tmp}{os.pathsep}{os.environ.get('PATH', '')}"}):
+                    self.assertEqual(sbom.git_revision(), expected)
 
     def test_ci_and_release_sboms_still_name_their_revision(self):
         """Unchanged by #920: what CI attaches and a release publishes say where they come from."""
