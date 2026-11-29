@@ -618,10 +618,14 @@ class Container:
                 # durable by the next unlock, as the message for it says (round 3).
                 os.fsync(state_dir)
                 return
-            # Its own name: the profile's mount and a maintenance mount are two views of one directory.
+            # Its own name: the profile's mount and a maintenance mount are two views of one directory. Something that
+            # is not a regular file at that name is refused at once, never waited on with the state lock held (#1014):
+            # a FIFO with no reader fails to open (ENXIO), one with a reader is refused once open.
             tmp = f"state.{os.getpid()}.tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | flags, 0o600, dir_fd=state_dir)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK | flags, 0o600, dir_fd=state_dir)
             try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise StorageError("storage-failed", "the record's temporary file is not a regular file")
                 os.write(fd, json.dumps(record).encode())
                 os.fsync(fd)
             finally:
@@ -744,6 +748,10 @@ class Container:
                             self._check_state(vault, volume)
                         except RECORD_ERRORS as exc:  # the volume went away under the handle, or its record is damaged
                             raise StorageError("not-recorded", type(exc).__name__) from None
+                        except StorageError as exc:  # a record or its temporary file not a regular file (#1014)
+                            if exc.code != "storage-failed":
+                                raise
+                            raise StorageError("not-recorded", str(exc)) from None
 
                     try:
                         self._check_state(vault, volume)  # before anything changes: a failure here changed nothing
