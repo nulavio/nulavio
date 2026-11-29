@@ -73,19 +73,18 @@ class DiscoveryTest(unittest.TestCase):
         self.home = self.tmp / "home"
         (self.tmp / "run").mkdir(mode=0o700)
         (self.home / ".config").mkdir(parents=True)  # exists in every real account; xdg-mime writes there
-        bus = f"unix:path={self.tmp / 'run' / 'bus'}"
         self.env = {
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_DATA_HOME": str(self.home / ".local" / "share"),
             "XDG_RUNTIME_DIR": str(self.tmp / "run"),
             "PATH": "/usr/bin:/bin",
-            "DBUS_SESSION_BUS_ADDRESS": bus,
             "NULAVIO_HOME": str(self.tmp / "nulavio"),
         }
         sys.path.insert(0, str(ROOT / "tests" / "lib"))
-        from harness import private_bus_config
+        from harness import dbus_address, private_bus_config
 
+        self.env["DBUS_SESSION_BUS_ADDRESS"] = dbus_address(self.tmp / "run" / "bus")
         (self.tmp / "dbus.conf").write_text(private_bus_config(self.tmp / "run" / "bus"))
         self.processes = [
             subprocess.Popen(

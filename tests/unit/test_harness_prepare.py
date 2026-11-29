@@ -4,11 +4,15 @@
 whitespace, so under a TMPDIR with a space in it the profile path, and each bind operand of `--confined`, became
 several arguments and every integration class failed in setUpClass. The launcher now prints the command quoted for a
 POSIX shell (`shlex.join`); these check that the harness reads it with `shlex.split`.
+
+The private D-Bus session bus failed the same way: its socket path went into a D-Bus address unescaped, and a space
+is not allowed there, so `dbus-daemon` never listened and the `GeckoProfileSession` classes failed in setUpClass.
 """
 
 from __future__ import annotations
 
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,6 +62,38 @@ class PrepareTest(unittest.TestCase):
     def test_engine_command_reads_quotes_as_a_shell_would(self):
         self.assertEqual(harness.engine_command("/e --profile '/t/a b' 'it'\"'\"'s'\n"), ["/e", "--profile", "/t/a b", "it's"])
         self.assertEqual(harness.engine_command("/e --profile /t/plain\n"), ["/e", "--profile", "/t/plain"])
+
+
+class PrivateBusAddressTest(unittest.TestCase):
+    def test_a_path_is_escaped_as_a_dbus_address_value(self):
+        # D-Bus addresses allow only [-0-9A-Za-z_/.\*] unescaped; any other byte is %XX (the specification's
+        # "Server Addresses"), so the address survives in the XML config and in DBUS_SESSION_BUS_ADDRESS.
+        self.assertEqual(harness.dbus_address(Path("/t/a-b_c.d/bus")), "unix:path=/t/a-b_c.d/bus")
+        self.assertEqual(harness.dbus_address(Path("/t/a b/~x,y;z=é&<")), "unix:path=/t/a%20b/%7ex%2cy%3bz%3d%c3%a9%26%3c")
+        self.assertIn("<listen>unix:path=/t/a%20b/bus</listen>", harness.private_bus_config(Path("/t/a b/bus")))
+
+    @unittest.skipUnless(shutil.which("dbus-daemon") and shutil.which("dbus-send"), "needs dbus-daemon and dbus-send")
+    def test_a_bus_under_a_folder_with_a_space_starts_and_answers(self):
+        tmp = tempfile.TemporaryDirectory(prefix="nulavio bus ")
+        self.addCleanup(tmp.cleanup)
+        run = Path(tmp.name) / "run dir"
+        run.mkdir(mode=0o700)
+        socket = run / "bus"
+        (run / "dbus.conf").write_text(harness.private_bus_config(socket))
+        daemon = subprocess.Popen(
+            ["dbus-daemon", f"--config-file={run / 'dbus.conf'}", "--nofork", "--nopidfile"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(daemon.wait, 10)
+        self.addCleanup(daemon.terminate)
+        self.assertTrue(harness.wait_until(socket.exists, timeout=10), "the private bus did not listen")
+        asked = subprocess.run(
+            ["dbus-send", f"--bus={harness.dbus_address(socket)}", "--print-reply", "--dest=org.freedesktop.DBus",
+             "/org/freedesktop/DBus", "org.freedesktop.DBus.GetId"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )  # fmt: skip
+        self.assertEqual(asked.returncode, 0, asked.stderr)
 
 
 if __name__ == "__main__":
