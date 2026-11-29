@@ -101,10 +101,11 @@ class PrepareTest(unittest.TestCase):
 
     def assert_comes_back_whole(self, char: str, in_dry_run: bool = True) -> None:
         """`char` in the download folder, and with `in_dry_run` in the profile path and the engine path too (real
-        paths, so `char` must be one the filesystem encoding can write)."""
+        paths, so `char` must be one the filesystem encoding can write). The download folder is not under TMPDIR:
+        prepare() never creates it, and under an ASCII filesystem encoding a TMPDIR with a byte that is not ASCII
+        comes back with surrogates, which the UTF-8 overlay cannot hold (OpenCodeReview round 3 on #1009)."""
         tag = char if in_dry_run else ""
-        session = self.session_in(f"nulavio harness{tag}prepare ")
-        session.downloads = self.tmp / f"down{char}loads"
+        session = self.session_in(f"nulavio harness{tag}prepare ", Path(f"/nonexistent/down{char}loads"))
         profile = str(session.profile_dir)
         self.assertIn(tag, profile)
         command = ["/usr/bin/bwrap", "--bind", profile, profile, "--", f"/opt/a{tag}b/nulavio", "--profile", profile]
