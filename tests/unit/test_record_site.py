@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import struct
 import subprocess
 import sys
@@ -515,7 +516,8 @@ class OutsideTheSuiteTest(unittest.TestCase):
             bin_dir.mkdir()
             (install / "nulavio").write_text("#!/bin/sh\n", encoding="utf-8")
             (install / "nulavio").chmod(0o755)
-            (bin_dir / "podman").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{tmp}/podman.args"\n', encoding="utf-8")
+            log = shlex.quote(str(Path(tmp) / "podman.args"))
+            (bin_dir / "podman").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {log}\n', encoding="utf-8")
             (bin_dir / "podman").chmod(0o755)
             path = f"{bin_dir}:{os.environ['PATH']}"
             done, kept = self.wrapper(tmp, "./-install dir", cwd=Path(tmp), path=path)

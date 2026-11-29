@@ -1642,6 +1642,48 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual(ctx.exception.code, "storage-failed")
                 self.assertFalse(box.mounted())
 
+    def test_an_unlock_refuses_a_temporary_record_file_that_is_not_a_regular_file_without_waiting_on_it(self):
+        # The record is written through state.<pid>.tmp, which was opened to write without O_NONBLOCK: a FIFO at that
+        # name made the open wait for a reader that never came, with the state lock held (#1014). It is refused at
+        # once now, on a fresh unlock and on one of an open profile; one with a reader is refused once open, and
+        # nothing is written into it.
+        class Hung(BaseException):
+            pass
+
+        def hung(_signum, _frame):
+            raise Hung
+
+        previous = signal.signal(signal.SIGALRM, hung)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        for number, (already_open, with_reader) in enumerate(((False, False), (True, False), (True, True))):
+            with self.subTest(already_open=already_open, with_reader=with_reader):
+                box, again = self._reopened(f"tmp-fifo-{number}")
+                record = json.loads(box.state_path.read_text())
+                behind = json.dumps({**record, "generation": record["generation"] - 1})
+                box.state_path.write_text(behind)  # behind, so the check writes the record again
+                tmp = box.state_path.with_name(f"state.{os.getpid()}.tmp")
+                os.mkfifo(tmp, 0o600)
+                reader = None
+                if with_reader:
+                    reader = os.open(tmp, os.O_RDONLY | os.O_NONBLOCK)
+                    self.addCleanup(os.close, reader)
+                if not already_open:
+                    box.unmount()
+                signal.alarm(10)
+                try:
+                    with self.assertRaises(storage.StorageError) as ctx:
+                        box.mount(again)
+                finally:
+                    signal.alarm(0)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                if reader is None:
+                    self.assertFalse(box.mounted())
+                else:
+                    # Held open by the reader, the volume stays mounted (the shortcut never detaches one).
+                    self.assertEqual(str(ctx.exception), "the record's temporary file is not a regular file")
+                    self.assertEqual(os.read(reader, 64), b"")  # no writer left and nothing written into the FIFO
+                    self.assertEqual(box.state_path.read_text(), behind)
+
     @unittest.skipIf(os.geteuid() == 0, "root opens every folder")
     def test_an_open_profile_whose_folder_cannot_be_opened_is_refused_and_unmounted(self):
         # The shortcut could not take its handle on P (cipher/, whose mode the volume's top folder takes, made
@@ -3234,6 +3276,46 @@ class HelperApiTest(StorageCase):
         )
         profiles.lock(prof)
 
+    def test_a_saved_change_whose_temporary_record_file_is_not_a_regular_file_is_not_recorded(self):
+        # After the save, a FIFO at state.<pid>.tmp (#1014) leaves the change without its record: "not-recorded", what
+        # the callback says for any record it cannot write, with a reader on the FIFO or without one (#1019 review).
+        class Hung(BaseException):
+            pass
+
+        def hung(_signum, _frame):
+            raise Hung
+
+        previous = signal.signal(signal.SIGALRM, hung)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.addCleanup(profiles.lock, prof)
+        tmp = box.state_path.with_name(f"state.{os.getpid()}.tmp")
+        for number, with_reader in enumerate((False, True)):
+            with self.subTest(with_reader=with_reader):
+                vault = box.load_vault()
+                vault.unlock_password(PASSWORD)
+                self.addCleanup(vault.lock)
+                with box.recording(vault) as record:
+                    vault.add_password(f"another password {number}", FAST)
+                    vault.save()
+                    os.mkfifo(tmp, 0o600)
+                    self.addCleanup(tmp.unlink, missing_ok=True)
+                    reader = os.open(tmp, os.O_RDONLY | os.O_NONBLOCK) if with_reader else None
+                    if reader is not None:
+                        self.addCleanup(os.close, reader)
+                    signal.alarm(10)
+                    try:
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            record()
+                    finally:
+                        signal.alarm(0)
+                    tmp.unlink()
+                self.assertEqual(ctx.exception.code, "not-recorded")
+                if reader is not None:
+                    self.assertEqual(os.read(reader, 64), b"")  # nothing written into the FIFO
+
     def test_a_change_that_was_saved_is_reported_even_when_its_record_failed(self):
         # The new recovery code exists only in the answer: it must arrive once the key file is saved.
         prof, old_code = self.encrypted_profile()
@@ -3764,8 +3846,8 @@ class HelperApiTest(StorageCase):
     def short_lived_engine(self, path: Path, *, killed: bool) -> None:
         """An engine that takes the lock and is gone again within a tenth of a second: killed (the lock
         stays behind) or quitting (it removes the lock), between two looks of the watcher (#277)."""
-        script = f'ln -s "127.0.0.1:+$$" "{path}/lock"; sleep 0.1; ' + ("kill -9 $$" if killed else f'rm -f "{path}/lock"')
-        subprocess.run(["/bin/sh", "-c", script], check=False, timeout=10)
+        script = 'ln -s "127.0.0.1:+$$" "$1/lock"; sleep 0.1; ' + ("kill -9 $$" if killed else 'rm -f "$1/lock"')
+        subprocess.run(["/bin/sh", "-c", script, "sh", str(path)], check=False, timeout=10)  # the path as $1 (#1004)
 
     def watch(self, path: Path, name: str, grace: float = 30.0) -> tuple[list, threading.Thread]:
         """The watcher, started and past its first look before the engine comes. It looks every 5 s, so an
