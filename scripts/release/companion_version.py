@@ -41,6 +41,7 @@ backstop (#922).
 from __future__ import annotations
 
 import argparse
+import locale
 import re
 import subprocess
 import sys
@@ -60,7 +61,21 @@ class VersionError(RuntimeError):
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=check)
+    """git's output as text: stdout decoded as `text=True` would, strictly (the Gradle file, ids, tags), and stderr
+    with its undecodable bytes replaced. git writes its messages in the locale's charset, which need not be the one
+    Python decodes with (UTF-8 mode under a Latin-1 locale), and they only go into a refusal (#957)."""
+    run = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+    encoding = locale.getpreferredencoding(False)
+    done = subprocess.CompletedProcess(run.args, run.returncode, text(run.stdout, encoding, "strict"),
+                                       text(run.stderr, encoding, "replace"))  # fmt: skip
+    if check:
+        done.check_returncode()
+    return done
+
+
+def text(data: bytes, encoding: str, errors: str) -> str:
+    """`data` decoded with universal newlines, as `text=True` does."""
+    return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def one_line(rev: str) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -256,6 +257,33 @@ class CompanionVersionTest(unittest.TestCase):
         self.assertIn("cannot read android/app/build.gradle.kts at v160.0-0.6", run.stderr)
         self.assertEqual(run.stderr.count("android/app/build.gradle.kts"), 2, run.stderr)  # ours and git's
         self.assertEqual(run.stderr.count("v160.0-0.6"), 2, run.stderr)
+
+    def test_git_messages_python_cannot_decode_are_refused_in_one_line_not_a_traceback(self):
+        # #957: git writes its messages in the locale's charset ("não existe" in Latin-1), which need not be the one
+        # Python decodes with (UTF-8 mode here). A git that fails `show` and `diff` with such a message, and runs the
+        # real git for the rest: the refusal names what failed and git's message, with the bytes replaced.
+        real = shutil.which("git")
+        self.assertIsNotNone(real)
+        stub = Path(tempfile.mkdtemp(prefix="nulavio-companion-version-git-"))
+        self.addCleanup(shutil.rmtree, stub, True)
+        latin1 = r"printf 'fatal: n\343o existe\n' >&2"
+        loop = 'for arg in "$@"; do case "$arg" in show|diff) ' + latin1 + "; exit 128;; esac; done"
+        (stub / "git").write_text(f'#!/bin/sh\n{loop}\nexec "{real}" "$@"\n', encoding="utf-8")
+        (stub / "git").chmod(0o700)
+        env = {**os.environ, "PATH": f"{stub}{os.pathsep}{os.environ.get('PATH', '')}"}
+        base = self.git("rev-parse", "HEAD").strip()
+        cases = (
+            ((), "cannot read android/app/build.gradle.kts at HEAD: fatal: n\ufffdo existe"),
+            (("--changed-since", base), f"git diff failed for {base}...{base}: fatal: n\ufffdo existe"),
+        )
+        for args, error in cases:
+            with self.subTest(args=args):
+                run = subprocess.run([sys.executable, "-I", "-X", "utf8", str(SCRIPT), "--repo", str(self.repo), *args],
+                                     capture_output=True, text=True, encoding="utf-8", env=env, check=False)  # fmt: skip
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+                self.assertEqual(run.stderr, f"companion_version: {error}\n")
 
     def test_a_shallow_clone_is_refused_on_a_pull_request_too(self):
         base = self.git("rev-parse", "HEAD").strip()
