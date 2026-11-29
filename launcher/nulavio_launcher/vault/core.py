@@ -162,9 +162,28 @@ def _well_formed(meta: dict) -> bool:
             and isinstance(meta.get("policy", {}), dict)
             and isinstance(meta["envelopes"], list)
             and all(_envelope_well_formed(e) for e in meta["envelopes"])
+            and _pending_well_formed(meta.get("pending_recovery"))
         )
     except (KeyError, TypeError):
         return False
+
+
+def _pending_well_formed(pending: Any) -> bool:
+    """None, or a replacement record as `replace_recovery_code` writes it: one whose `new` is a list is damaged, never
+    "no replacement", which would count a code nobody saw as a way in (#972 review)."""
+    return pending is None or (
+        isinstance(pending, dict)
+        and isinstance(pending.get("new"), str)
+        and isinstance(pending.get("old"), list)
+        and all(isinstance(i, str) for i in pending["old"])
+    )
+
+
+def _generation(meta: dict) -> int | None:
+    try:
+        return int(meta.get("generation", 0))
+    except (ValueError, TypeError):
+        return None
 
 
 def _drop_stale_backup(path: Path, meta: dict) -> None:
@@ -225,6 +244,7 @@ class Vault:
 
         A newer format is refused, never "downgraded" to the backup.
         """
+        damaged = None  # the generation of a vault.json that reads but is damaged
         for candidate in (path, path.with_suffix(path.suffix + ".bak")):
             try:
                 meta = json.loads(candidate.read_text(encoding="utf-8"))
@@ -235,6 +255,12 @@ class Vault:
             if meta.get("version") != VERSION or meta.get("suite") != SUITE:
                 raise VaultError("unsupported-version", f"{meta.get('version')}/{meta.get('suite')}")
             if not _well_formed(meta):
+                if candidate == path:
+                    damaged = _generation(meta)
+                continue
+            # A .bak older than that vault.json is the previous file kept by versions up to 160.0-0.1, with methods
+            # since removed or replaced (audit V2): never shown as the profile's methods (#972 review).
+            if candidate != path and damaged is not None and (_generation(meta) or 0) < damaged:
                 continue
             vault = cls(path, meta)
             vault.from_backup = candidate != path

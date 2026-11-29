@@ -1034,7 +1034,52 @@ class UpgradeTest(VaultTestCase):
         vault, _, _ = self.new_vault(recovery=True)
         vault.replace_recovery_code(FAST)
         vault.meta["pending_recovery"]["new"] = [vault.meta["pending_recovery"]["new"]]
-        self.assertIsNone(self.reopen(vault).pending_recovery_code())
+        self.assertIsNone(vault.pending_recovery_code())
+
+    def test_a_damaged_replacement_record_reads_as_damaged_not_as_no_replacement(self):
+        # #972 review: read as "no replacement", the new code (shown to nobody, maybe) would be listed and counted as
+        # a way in, and removing the old one allowed. The key file is damaged: a good copy is used, or "unreadable".
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.replace_recovery_code(FAST)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        damages = {
+            "new a list": ("new", [good["pending_recovery"]["new"]]),
+            "old a string": ("old", "x"),
+            "old ids numbers": ("old", [1]),
+        }
+        for name, (field, value) in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                meta["pending_recovery"][field] = value
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(json.dumps(meta))
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.pending_recovery_code(), good["pending_recovery"])
+
+    def test_a_damaged_key_file_never_falls_back_to_an_older_backup(self):
+        # #972 review: versions up to 160.0-0.1 kept the previous file as the .bak, with methods since removed. A
+        # vault.json that now reads as damaged (a label that is a number) must not bring that copy back as current.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        older = vault.path.read_text()
+        vault.remove(vault.envelopes("recovery-code")[0].id)
+        vault.save()
+        meta = json.loads(vault.path.read_text())
+        meta["envelopes"][0]["label"] = 1
+        vault.path.write_text(json.dumps(meta))
+        backup = vault.path.with_suffix(".json.bak")
+        backup.write_text(older)
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        self.assertTrue(backup.exists())  # left for the person, as any damaged key file's copy
 
     def test_real_password_parameters(self):
         vault = Vault.create(self.dir / "defaults.json")
