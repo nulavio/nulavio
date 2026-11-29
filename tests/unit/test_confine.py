@@ -877,6 +877,47 @@ class WrapTest(unittest.TestCase):
             confine.seen_inside(self.home / "Downloads", [self.home], [], [disk.resolve()], "Downloads")
         self.assertIn(str(self.home), str(refused.exception))
 
+    def test_a_real_symlink_loop_is_refused_on_every_python_version(self):
+        # #976 round 1: from Python 3.13 a non-strict resolve() returns a looping path without raising, so a loop in
+        # the engine's folder gave a bubblewrap command with a bind that cannot be made, and seen_inside() took a
+        # looping path for one with no link in it. A real loop now ends with a ConfineError on every version.
+        loop = self.tmp / "loop"
+        loop.symlink_to(loop)
+        with self.assertRaises(confine.ConfineError) as refused:
+            confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=loop, home=self.home,
+                         binary="/usr/bin/bwrap")  # fmt: skip
+        self.assertIn(f"the engine's folder {loop}", str(refused.exception))
+        with self.assertRaises(confine.ConfineError) as refused:
+            confine.seen_inside(loop / "Downloads", [self.home], [], [], "Downloads")
+        self.assertIn(f"the Downloads folder {loop / 'Downloads'}", str(refused.exception))
+        # A missing part is still resolved as before: a Downloads folder not made yet, a link to an unplugged disk.
+        (self.tmp / "unplugged-link").symlink_to(self.tmp / "unplugged/Downloads")
+        self.assertEqual(confine._resolved(self.tmp / "unplugged-link"), self.tmp / "unplugged/Downloads")
+        self.assertEqual(confine._resolved(self.home / "Desktop/new"), self.home / "Desktop/new")
+
+    def test_the_new_refusals_stay_on_one_line_when_a_path_has_a_line_break(self):
+        # #976 round 1: the path is part of the message, and the CLI prints the message as it is.
+        odd = self.tmp / "a\nb"
+        odd.mkdir()
+        (odd / "loop").symlink_to(odd / "loop")
+        with self.assertRaises(confine.ConfineError) as refused:
+            confine.seen_inside(odd / "loop", [self.home], [], [], "Downloads")
+        self.assertNotIn("\n", str(refused.exception))
+        self.assertIn("a\\nb/loop", str(refused.exception))
+        readlink = os.readlink
+
+        def unreadable(path, *args, **kwargs):
+            if isinstance(path, Path) and path == odd / "link":
+                raise PermissionError(13, "Permission denied", str(path))
+            return readlink(path, *args, **kwargs)
+
+        (odd / "link").symlink_to(self.tmp)
+        with mock.patch.object(confine.os, "readlink", side_effect=unreadable), \
+             self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
+            confine.seen_inside(odd / "link", [self.tmp / "elsewhere"], [], [self.tmp], "Downloads")
+        self.assertNotIn("\n", str(refused.exception))
+        self.assertIn("a\\nb/link", str(refused.exception))
+
     def test_a_downloads_link_to_a_missing_folder_or_a_missing_profile_is_refused(self):
         (self.home / "Downloads").symlink_to(self.tmp / "unplugged-disk/Downloads")
         with self.assertRaises(confine.ConfineError) as refused:

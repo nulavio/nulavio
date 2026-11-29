@@ -188,21 +188,33 @@ def nulavio_dirs() -> list[Path]:
     return found
 
 
+def _one_line(text: object) -> str:
+    """`text` with line breaks and other unprintable characters escaped, so that a refusal stays one line (#976)."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in str(text))
+
+
 def _resolved(path: Path, folder: str = "") -> Path:
     """`path` with every link resolved, or a ConfineError naming it when that cannot be done (#955).
 
     A link replaced by a folder while it is followed (a concurrent install or move) makes resolving fail with OSError,
-    and a symbolic link loop makes Path.resolve() raise RuntimeError on Python 3.11 and 3.12 (later versions return).
-    Either way confined mode cannot tell what the path leads to, so the start is refused with a message, not a
+    and a symbolic link loop makes Path.resolve() raise RuntimeError on Python 3.11 and 3.12. Later versions return
+    the looping path from a non-strict resolve(), so it is resolved strictly first (a loop is then OSError ELOOP
+    there), and non-strictly, as before, on any other error (a Downloads folder not made yet, a link to an unplugged
+    disk). Either way confined mode cannot tell what the path leads to, so the start is refused with a message, not a
     traceback.
     """
     try:
-        return path.resolve()
+        try:
+            return path.resolve(strict=True)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise
+            return path.resolve()
     except (OSError, RuntimeError) as exc:
         detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
         raise ConfineError(
-            f"not starting: confined mode could not follow the links in {folder or path} ({detail}): a link there "
-            "loops, or changed while it was read. Fix the link, or try again, or run without --confined"
+            f"not starting: confined mode could not follow the links in {_one_line(folder or path)} ({detail}): a "
+            "link there loops, or changed while it was read. Fix the link, or try again, or run without --confined"
         ) from None
 
 
@@ -218,8 +230,8 @@ def _link_target(candidate: Path, folder: str) -> Path | None:
         if exc.errno in (errno.EINVAL, errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
             return None
         raise ConfineError(
-            f"not starting: confined mode could not read {candidate} in {folder} ({exc.strerror}). Make it readable, "
-            "or run without --confined"
+            f"not starting: confined mode could not read {_one_line(candidate)} in {_one_line(folder)} "
+            f"({exc.strerror}). Make it readable, or run without --confined"
         ) from None
 
 
