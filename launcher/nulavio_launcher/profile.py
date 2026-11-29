@@ -59,7 +59,8 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
     try:
         if Path(os.readlink(f"/proc/{pid}/exe")).name in ENGINE_NAMES:
             return False
-        if str(profile_dir) in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0"):
+        # Read as paths are: a profile directory whose name is not UTF-8 keeps its bytes (#942).
+        if str(profile_dir) in os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).split("\0"):
             return False
     except OSError:
         return False

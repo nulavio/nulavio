@@ -450,6 +450,29 @@ class ProfileTest(TempHome):
         os.utime(lock, (made, made), follow_symlinks=False)
         self.assertIsNone(prof.running_pid())
 
+    def test_a_wrapper_on_a_profile_named_in_another_encoding_is_not_a_reused_pid(self):
+        # A process started after the lock whose executable is not the engine's (a wrapper) but that runs on this
+        # profile is the profile's, not a later one that got its number. Its command line is read as paths are: a
+        # profile directory whose name is not UTF-8 lost its bytes to replacement characters, never matched, and
+        # was taken for gone (#942).
+        base = Path(self._tmp.name)
+        odd = Path(os.fsdecode(os.fsencode(str(base)) + b"/caf\xe9"))
+        lock = base / "lock"
+        lock.write_text("")
+        cmdline = b"\0".join([b"/usr/bin/wrapper", b"--profile", os.fsencode(str(odd))]) + b"\0"
+        real = Path.read_bytes
+
+        def read_bytes(path):
+            return cmdline if str(path) == "/proc/4242/cmdline" else real(path)
+
+        with (
+            mock.patch.object(profile, "_started_after", return_value=True),
+            mock.patch.object(os, "readlink", return_value="/usr/bin/wrapper"),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+        ):
+            self.assertFalse(profile._reused_pid(4242, lock, odd))
+            self.assertTrue(profile._reused_pid(4242, lock, base / "other"))
+
     def test_a_clock_step_does_not_make_a_live_engine_look_gone(self):
         # Review of #44: a wall-clock step moved the computed start time past the lock's
         # mtime, and autolock would have unmounted a profile in use.

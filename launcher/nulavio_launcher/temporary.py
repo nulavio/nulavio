@@ -85,29 +85,24 @@ def root() -> Path:
     return paths.ensure_private_dir(base)
 
 
-def _unescape(field: str) -> str:
-    # /proc/self/mountinfo escapes space, tab, newline and backslash as octal.
-    return field.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
-
-
 def filesystem_type(path: Path, mountinfo: str | None = None) -> str | None:
-    """Type of the filesystem holding `path` (longest matching mount point)."""
-    if mountinfo is None:
-        try:
-            mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
-        except OSError:
-            return None
+    """Type of the filesystem holding `path` (longest matching mount point).
+
+    The mount table is read and split as the Vault reads it (`paths.mountinfo_lines`): decoded as paths are, so
+    another mount's name that is not UTF-8 does not stop a temporary profile, and split on " " only, so a name
+    with other white space (a non-breaking space) is not cut there (#942)."""
+    lines = paths.mountinfo_lines() if mountinfo is None else mountinfo.split("\n")
     target = os.path.realpath(path)
     best, best_type = "", None
-    for line in mountinfo.splitlines():
+    for line in lines:
         before, sep, after = line.partition(" - ")
-        fields = before.split()
+        fields = before.split(" ")
         if not sep or len(fields) < 5 or not after:
             continue
-        mount_point = _unescape(fields[4])
+        mount_point = paths.unescape_mount_field(fields[4])
         inside = target == mount_point or target.startswith(mount_point.rstrip("/") + "/")
         if inside and len(mount_point) >= len(best):
-            best, best_type = mount_point, after.split()[0]
+            best, best_type = mount_point, after.split(" ")[0]
     return best_type
 
 
@@ -115,7 +110,7 @@ def swap_on_disk(swaps: str | None = None) -> bool:
     """True if a swap area other than compressed RAM (zram) is active."""
     if swaps is None:
         try:
-            swaps = Path("/proc/swaps").read_text(encoding="utf-8")
+            swaps = os.fsdecode(Path("/proc/swaps").read_bytes())  # a swap file's name need not be UTF-8 (#942)
         except OSError:
             return True  # unknown: do not claim memory only
     for line in swaps.splitlines()[1:]:

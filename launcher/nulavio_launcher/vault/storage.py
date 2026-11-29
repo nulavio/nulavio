@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 
 from .. import log
+from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
 from .core import Vault, VaultError, kdf
 
@@ -72,22 +73,8 @@ def storage_password(vault: Vault) -> str:
         sodium.memzero(key)
 
 
-def _unescape(field: str) -> str:
-    return field.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
-
-
-def _mountinfo_lines() -> list[str]:
-    """/proc/self/mountinfo, one line per mount, decoded as paths are (os.fsdecode): a mount point whose name is not
-    valid in that encoding (another disk's, a user's) neither raises nor hides the profile's (#926 review, round 2).
-    Its fields are split on " " only: the kernel escapes that one, not other white space a name may hold."""
-    try:
-        return os.fsdecode(Path("/proc/self/mountinfo").read_bytes()).split("\n")
-    except OSError:
-        return []
-
-
 def mounted_paths() -> set[str]:
-    return {_unescape(fields[4]) for fields in (line.split(" ") for line in _mountinfo_lines()) if len(fields) > 4}
+    return {unescape_mount_field(fields[4]) for fields in (line.split(" ") for line in mountinfo_lines()) if len(fields) > 4}
 
 
 class Container:
@@ -956,10 +943,10 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
     def now() -> bool:
         if box.mounted():
             return True
-        for line in _mountinfo_lines():
+        for line in mountinfo_lines():
             _, _, after = line.partition(" - ")
             fields = after.split(" ")
-            if len(fields) > 1 and fields[0].startswith("fuse") and _unescape(fields[1]) in sources:
+            if len(fields) > 1 and fields[0].startswith("fuse") and unescape_mount_field(fields[1]) in sources:
                 return True
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():

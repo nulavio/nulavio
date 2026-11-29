@@ -87,6 +87,22 @@ def assets_dir() -> Path:
     return repo_root() / "docs" / "brand" / "assets"
 
 
+def mountinfo_lines() -> list[str]:
+    """/proc/self/mountinfo, one line per mount, decoded as paths are (os.fsdecode): a mount point whose name is not
+    valid in that encoding (another disk's, a user's) neither raises nor hides the one asked about (#926 review,
+    round 2; #942). Split its fields on " " only: the kernel escapes that one, not other white space a name may
+    hold, and :func:`unescape_mount_field` turns a field back into the name. Empty when it cannot be read."""
+    try:
+        return os.fsdecode(Path("/proc/self/mountinfo").read_bytes()).split("\n")
+    except OSError:
+        return []
+
+
+def unescape_mount_field(field: str) -> str:
+    """A path field of /proc/self/mountinfo, which escapes space, tab, newline and backslash as octal."""
+    return field.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+
+
 def ensure_private_dir(path: Path) -> Path:
     """Create ``path`` (and missing parents) with mode 0700.
 
