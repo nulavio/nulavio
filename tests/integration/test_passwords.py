@@ -8,6 +8,7 @@ from addons.mozilla.org runs only with NULAVIO_NETWORK_TESTS=1.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -573,6 +574,32 @@ class PasswordsTest(unittest.TestCase):
         self.m.send("WebDriver:CloseWindow")
         self.m.switch_to(main)
         self.assertFalse(self.m.chrome(pref))
+
+    def test_06c_an_entry_edited_by_hand_with_a_tab_or_other_whitespace_confirms_nothing(self):
+        """#899: the pair with a tab or other whitespace in it (about:config): on the engine's own IDN service, the
+        warning stays and Settings lists nothing. The unit suite (test_lookalike_logins.py) covers Continue and Remove."""
+        entries = [
+            f"{FAKE} {REAL}\t",
+            f"{FAKE}\t{REAL}",
+            f"{FAKE}\t {REAL}",
+            f"{FAKE} \t",
+            f"\t {REAL}",
+            f"{FAKE} {REAL}\u00a0",
+            f"{FAKE}\u3000 {REAL}",
+        ]
+        self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref({PASSWORDS}.PREF_DISMISSED);")
+        chrome_async(
+            self.m, f"Services.prefs.setStringPref({PASSWORDS}.PREF_DISMISSED, args[0]); return true;", [json.dumps(entries)]
+        )
+        self.assertEqual(chrome_async(self.m, f"return {PASSWORDS}.NulavioPasswords.listConfirmed();"), [])
+        self.focus_password(self.fake)
+        self.assertTrue(
+            harness.wait_until(self.on_warning, 10), f"an entry with whitespace confirmed the pair: {self.m.current_url()}"
+        )
+        settings_page.open_pane(self.m, "passwordsAutofill")
+        none = settings_page.wait_rows(self.m, "nulavio-confirmed-sites", len, "moz-box-item.nulavio-confirmed-none")
+        self.assertEqual(none[0]["label"], "Nenhum site confirmado.")
+        self.assertEqual(settings_page.rows(self.m, "nulavio-confirmed-sites", "moz-box-item.nulavio-confirmed"), [])
 
     def test_07_a_primary_password_not_entered_is_not_asked_for_and_is_waited_for(self):
         """#708: reading the saved logins decrypts them, which asks for a Primary Password not yet entered, and
