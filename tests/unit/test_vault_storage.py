@@ -3737,8 +3737,8 @@ class HelperApiTest(StorageCase):
     def short_lived_engine(self, path: Path, *, killed: bool) -> None:
         """An engine that takes the lock and is gone again within a tenth of a second: killed (the lock
         stays behind) or quitting (it removes the lock), between two looks of the watcher (#277)."""
-        script = f'ln -s "127.0.0.1:+$$" "{path}/lock"; sleep 0.1; ' + ("kill -9 $$" if killed else f'rm -f "{path}/lock"')
-        subprocess.run(["/bin/sh", "-c", script], check=False, timeout=10)
+        script = 'ln -s "127.0.0.1:+$$" "$1/lock"; sleep 0.1; ' + ("kill -9 $$" if killed else 'rm -f "$1/lock"')
+        subprocess.run(["/bin/sh", "-c", script, "sh", str(path)], check=False, timeout=10)  # the path as $1 (#1004)
 
     def watch(self, path: Path, name: str, grace: float = 30.0) -> tuple[list, threading.Thread]:
         """The watcher, started and past its first look before the engine comes. It looks every 5 s, so an
