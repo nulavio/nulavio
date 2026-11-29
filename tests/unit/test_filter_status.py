@@ -38,7 +38,7 @@ BASE = "moz-extension://5d1c2a9e/img/"
 
 # The new tab's own functions for the line (show, showFilter, readFilter, summarise), cut from newtab.js and run on a
 # small stand-in for its page: readings that end out of order, a person who closed the details, the first run's copy
-# of the line, and what the polite status line says (OpenCodeReview on #939).
+# of the line, its welcome row, and what the polite status line says (OpenCodeReview on #939, #945).
 SETUP = r"""
 const source = process.argv[1];
 const cut = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));
@@ -47,12 +47,17 @@ const code = [cut("function show(", "async function setting("), cut("let filterA
 const el = (text = "", name = null) =>
   ({ textContent: text, dataset: {}, closest: () => null, previousElementSibling: name && { textContent: name } });
 const rows = { gpc: el("…", "GPC"), filter: el("…", "Content filter"), tracking: el("…", "Tracking protection") };
-const byId = { "filter-now": el(), "firstrun-filter-now": el(), "here-summary": el(), "here-details": { open: false } };
+const byId = { "filter-now": el(), "firstrun-welcome-filter-now": el(), "firstrun-filter-now": el(), "here-summary": el(),
+  "here-details": { open: false } };
 const copy = el();
+// The welcome's row, as firstRun() draws it once the line says "active".
+const welcome = el("Content filter: filterActive 1.77.4");
+welcome.dataset.level = "ok";
+const lists = { "#status [data-status]": Object.values(rows), '[data-copy="filter"]': [copy], '[data-fact="filter"]': [welcome] };
 const document = {
   getElementById: id => byId[id],
   querySelector: sel => rows[/data-status="(\w+)"/.exec(sel)[1]],
-  querySelectorAll: sel => (sel === "#status [data-status]" ? Object.values(rows) : sel === '[data-copy="filter"]' ? [copy] : []),
+  querySelectorAll: sel => lists[sel] ?? [],
 };
 // Each reading takes the next answer; a case decides when each answer comes, so in which order readings end.
 const pending = [];
@@ -66,8 +71,9 @@ const page = new Function("document", "t", "extension", "filtering", "setTimeout
 const ublock = { enabled: true, version: "1.77.4" };
 const settle = () => new Promise(r => setTimeout(r, 0));
 const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].textContent, copy: copy.textContent,
-  said_firstrun: byId["firstrun-filter-now"].textContent, open: byId["here-details"].open,
-  summary: byId["here-summary"].textContent });
+  said_firstrun: byId["firstrun-filter-now"].textContent, said_welcome: byId["firstrun-welcome-filter-now"].textContent,
+  open: byId["here-details"].open,
+  summary: byId["here-summary"].textContent, row: welcome.textContent, row_level: welcome.dataset.level });
 const out = {};
 """
 PAGE = (
@@ -124,6 +130,87 @@ out.facts = state();
 console.log(JSON.stringify(out));
 """
 )
+# uBlock Origin is disabled while a reading that saw it on is still pending (the poll while it loads its lists): the
+# add-on event's reading drops it, also when it ends first; then it is removed, and enabled again (#945).
+EVENT = (
+    SETUP
+    + r"""
+const off = { enabled: false, version: "1.77.4" };
+let reading = page.readFilter();
+pending.shift()({ ublock, ready: false });
+await reading;
+page.show("gpc", "on", "ok");
+page.show("tracking", "on", "ok");
+page.factsRead();
+page.summarise();
+out.loading = state();
+
+const poll = page.readFilter();
+const disabled = page.readFilter(true); // management.onDisabled
+const [answerPoll, answerDisabled] = pending.splice(0);
+answerPoll({ ublock, ready: true }); // sampled before the disable, ends first
+await poll;
+await settle();
+out.old_ended = state();
+answerDisabled({ ublock: off, ready: true });
+await disabled;
+out.disabled = state();
+
+reading = page.readFilter(true); // management.onUninstalled
+pending.shift()({ ublock: null, ready: null });
+await reading;
+out.uninstalled = state();
+
+reading = page.readFilter(true); // management.onInstalled, then it filters
+pending.shift()({ ublock, ready: true });
+await reading;
+out.again = state();
+console.log(JSON.stringify(out));
+"""
+)
+# The event comes before the page's first reading ends: that reading is dropped, so the line is first shown by the
+# event's. The page's reading ends only once that line is shown, so refresh(), the summary, the ready mark and the
+# first run's welcome wait for it; the summary stays pending until then (OpenCodeReview rounds 1 and 2 on #977).
+EVENT_FIRST = (
+    SETUP
+    + r"""
+const first = page.readFilter();
+let firstEnded = false;
+first.then(() => { firstEnded = true; });
+const disabled = page.readFilter(true);
+const [answerFirst, answerDisabled] = pending.splice(0);
+answerFirst({ ublock, ready: true });
+await settle();
+page.show("gpc", "on", "ok");
+page.show("tracking", "on", "ok");
+page.summarise();
+out.first_dropped = { ...state(), ended: firstEnded };
+answerDisabled({ ublock: { enabled: false, version: "1.77.4" }, ready: true });
+await first; // what refresh() waits for
+out.first_ended = state();
+page.factsRead();
+page.summarise();
+await disabled;
+out.first_shown = state();
+console.log(JSON.stringify(out));
+"""
+)
+# The welcome was drawn without the filter's row (uBlock Origin still loading its lists): when the line changes, the
+# welcome's status line says nothing, as it lists no such fact; the other status lines say it (OpenCodeReview on #977).
+NO_ROW = (
+    SETUP
+    + r"""
+lists['[data-fact="filter"]'] = [];
+let reading = page.readFilter();
+pending.shift()({ ublock, ready: false });
+await reading;
+reading = page.readFilter();
+pending.shift()({ ublock, ready: true });
+await reading;
+out.no_row = state();
+console.log(JSON.stringify(out));
+"""
+)
 
 
 def icon(flavour: str) -> dict:
@@ -169,7 +256,7 @@ class FilterLineBehaviourTest(unittest.TestCase):
     def setUpClass(cls):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         cls.out = {}
-        for script in (PAGE, EARLY):
+        for script in (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW):
             done = subprocess.run(["node", "--input-type=module", "-e", script, newtab],
                                   capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
             cls.out.update(json.loads(done.stdout))
@@ -199,6 +286,46 @@ class FilterLineBehaviourTest(unittest.TestCase):
         self.assertEqual(early["summary"], "", "a summary before the other facts are read would say they are on")
         self.assertEqual(self.out["facts"]["summary"], "protectionsAttention GPC")
 
+    def test_a_reading_from_before_a_disable_never_shows_active(self):
+        loading = self.out["loading"]
+        self.assertEqual(self.out["old_ended"], loading, "the old reading ended after the event: not shown or said")
+        disabled = self.out["disabled"]
+        self.assertEqual(disabled["line"], "filterDisabled")
+        self.assertEqual(disabled["said"], "Content filter: filterDisabled")
+        # The welcome's row changes while the details' card is hidden: its own status line says it (#977).
+        self.assertEqual(disabled["said_welcome"], "Content filter: filterDisabled")
+        self.assertEqual(disabled["summary"], "protectionsAttention Content filter")
+        self.assertEqual(self.out["uninstalled"]["line"], "filterMissing")
+        self.assertEqual(self.out["again"]["line"], "filterActive 1.77.4")
+        self.assertEqual(self.out["again"]["summary"], "protectionsOn")
+
+    def test_the_welcome_row_follows_the_line_words_and_mark(self):
+        for name, line, level in (
+            ("disabled", "filterDisabled", "warn"),
+            ("uninstalled", "filterMissing", "warn"),
+            ("again", "filterActive 1.77.4", "ok"),
+        ):
+            self.assertEqual((self.out[name]["row"], self.out[name]["row_level"]), (f"Content filter: {line}", level))
+
+    def test_a_first_line_shown_by_an_event_s_reading_is_summarised(self):
+        self.assertEqual(self.out["first_dropped"]["line"], "…", "the first reading started before the event")
+        self.assertEqual(self.out["first_dropped"]["summary"], "", "a fact not shown yet keeps the summary pending")
+        # refresh() (so the ready mark and the welcome) waits for the line the event's reading shows (#977 round 2).
+        self.assertFalse(self.out["first_dropped"]["ended"], "the dropped reading ended before any line was shown")
+        self.assertEqual(self.out["first_ended"]["line"], "filterDisabled")
+        shown = self.out["first_shown"]
+        self.assertEqual(shown["line"], "filterDisabled")
+        self.assertEqual(shown["said"], "", "the first line shown is not a change (SPA-23)")
+        self.assertEqual(shown["summary"], "protectionsAttention Content filter")
+        self.assertTrue(shown["open"])
+
+    def test_a_welcome_without_the_filter_row_does_not_say_its_change(self):
+        no_row = self.out["no_row"]
+        self.assertEqual(no_row["line"], "filterActive 1.77.4")
+        self.assertEqual(no_row["said"], "Content filter: filterActive 1.77.4")
+        self.assertEqual(no_row["said_firstrun"], "Content filter: filterActive 1.77.4")
+        self.assertEqual(no_row["said_welcome"], "", "the welcome lists no filter row: it does not announce one")
+
     def test_details_the_person_closed_stay_closed_until_something_new_needs_attention(self):
         self.assertFalse(self.out["after_slow"]["open"], "GPC was already named: the details stay closed")
         self.assertTrue(self.out["new_warning"]["open"], "tracking protection is new: the details open")
@@ -219,7 +346,7 @@ class FilterLineTest(unittest.TestCase):
             ],
         )
         self.assertIn("setTimeout(", line)  # read again until it filters: a tab left open does not keep "loading"
-        self.assertIn("filtering()", newtab.split("async function readFilter()")[1].split("showFilter(")[0])
+        self.assertIn("filtering()", newtab.split("async function readFilter(")[1].split("showFilter(")[0])
         self.assertIn("readFilter()", newtab.split("async function refresh()")[1].split("Promise.all(PROVIDERS")[0])
 
     def test_a_tab_open_before_the_install_reads_the_line_again(self):
@@ -228,7 +355,12 @@ class FilterLineTest(unittest.TestCase):
         for event in ("onInstalled", "onEnabled", "onDisabled", "onUninstalled"):
             self.assertIn(f'"{event}"', listen)
         self.assertIn("info?.id === UBLOCK_ID", listen)
-        self.assertIn("readFilter()", listen)
+        self.assertIn("readFilter(true)", listen, "an add-on event drops the readings that started before it (#945)")
+
+    def test_the_welcome_row_names_its_fact(self):
+        newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
+        facts = newtab.split('getElementById("firstrun-facts").replaceChildren(')[1].split("firstrunNothingSent")[0]
+        self.assertIn('"data-fact": key', facts)
 
     def test_the_polite_status_line_is_outside_the_details(self):
         html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
@@ -244,6 +376,33 @@ class FilterLineTest(unittest.TestCase):
         html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
         done = html.split('id="firstrun-done"')[1].split("</section>")[0]
         self.assertIn('<p class="visually-hidden" id="firstrun-filter-now" role="status"></p>', done)
+
+    def test_the_welcome_has_its_own_polite_status_line(self):
+        # The welcome's filter row follows the line (#945) while the details' card is display: none: its change is
+        # said in the welcome's own status line, empty at load (OpenCodeReview on #977).
+        html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
+        welcome = html.split('id="firstrun-welcome"')[1].split("</section>")[0]
+        self.assertIn('<p class="visually-hidden" id="firstrun-welcome-filter-now" role="status"></p>', welcome)
+
+    def test_the_welcome_row_check_skips_without_the_network_and_restores_the_filter(self):
+        # tests/integration/test_newtab_ui.py test_10 (OpenCodeReview on #977): without addons.mozilla.org the policy
+        # cannot install uBlock Origin, a skip unless the run requires the network; its cleanup must enable it again.
+        source = (ROOT / "tests" / "integration" / "test_newtab_ui.py").read_text(encoding="utf-8")
+        test = source.split("def test_10_")[1].split("\n    def ")[0]
+        self.assertIn('os.environ.get("NULAVIO_REQUIRE_NETWORK") == "1"', test)
+        self.assertIn("self.skipTest(", test)
+        self.assertLess(test.index("self.skipTest("), test.index("self.filter_until("))
+        self.assertIn("self.addCleanup(self.ublock_back_on)", test)
+        back = source.split("def ublock_back_on(")[1].split("\n    def ")[0]
+        self.assertIn("is True", back)
+        self.assertIn("self.assertIs(", back)
+        # A probe that fails is a failure with its error, never "not installed" and a skip (round 2).
+        self.assertIn("harness.wait_until(self.ublock_there,", test)
+        there = source.split("def ublock_there(")[1].split("\n    def ")[0]
+        self.assertIn('"error" in', there)
+        self.assertIn("self.fail(", there)
+        # The Shell's messages are read on the Shell page: run alone, the tab may not be on it yet (round 2).
+        self.assertLess(test.index("self.open()"), test.index('self.message("statusFilter")'))
 
     def test_the_shell_api_gives_the_new_tab_the_module_s_reading(self):
         schema = json.loads((SHELL / "experiments" / "privacy" / "schema.json").read_text(encoding="utf-8"))[0]
