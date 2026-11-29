@@ -343,7 +343,8 @@ def desktop_notify(notice: Notice, *, run=subprocess.run, which=shutil.which) ->
                 timeout=15,
                 capture_output=True,
             )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:  # ValueError: an argument the filesystem
+        # encoding cannot hold (U+FFFD from git's message, "…") or a NUL; the notice is already on stderr (#998)
         print(f"nulavio-autobuild: desktop notification failed: {exc}", file=sys.stderr)
 
 

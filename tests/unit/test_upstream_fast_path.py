@@ -1288,9 +1288,38 @@ class AutobuildRunTest(TempDirTest):
         self.assertNotIn("Traceback", run.stderr)
         self.assertEqual(run.stderr, "")
         self.assertEqual(len(run.stdout.splitlines()), 1, run.stdout)
-        said = f"git worktree remove --force {old} failed: fatal: n\ufffdo existe; hint: outra linha"
+        # The script resolves --work; TMPDIR may point through a symlink (OCR round 1 on #998).
+        said = f"git worktree remove --force {old.resolve()} failed: fatal: n\ufffdo existe; hint: outra linha"
         self.assertEqual(json.loads(run.stdout), {"action": "prune", "error": said, "exit_code": 1})
         self.assertTrue(old.is_dir())  # nothing removed behind git's back
+
+    def test_a_notifier_that_cannot_encode_the_message_does_not_stop_the_run(self):
+        # OCR round 1 on #998: git's message, its undecodable bytes replaced by U+FFFD, goes into the failure notice. A
+        # process's arguments are encoded in the filesystem encoding (ASCII with LC_ALL=C and -X utf8=0), so
+        # subprocess.run raises UnicodeEncodeError before notify-send starts. The run still records the failure.
+        def ascii_run(command, **kwargs):
+            for part in command:
+                str(part).encode("ascii")  # as os.fsencode does under an ASCII locale
+            sent.append(command[-2])  # the title
+            return subprocess.CompletedProcess(command, 0)
+
+        sent: list = []
+
+        def notifier(notice):
+            autobuild.desktop_notify(notice, run=ascii_run, which=lambda name: f"/usr/bin/{name}")
+
+        machine = FakeMachine(git_fails=("add", b"fatal: n\343o existe\n"))
+        runner = self.runner(self.shipped, machine)
+        runner.notifier = notifier
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            result, code = runner.once()
+        self.assertEqual((code, result["phase"]), (1, "failed"))
+        self.assertIn("n\ufffdo existe (step worktree)", result["reason"])
+        self.assertIn("desktop notification failed", err.getvalue())
+        self.assertIn("Nulavio: Building Firefox 159.0", sent)  # the ASCII notices went out
+        self.assertFalse([title for title in sent if "FAILED" in title], sent)  # the failure's could not
+        state = json.loads((self.tmp / "state" / "autobuild.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["builds"]["159.0"]["phase"], "failed")
 
     def test_rehearsal_failure_names_the_step_and_is_not_retried_alone(self):
         result, code = self.runner(self.shipped, FakeMachine(rehearse_rc=1)).once()
