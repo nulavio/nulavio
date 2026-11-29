@@ -795,6 +795,88 @@ class WrapTest(unittest.TestCase):
         found = confine.seen_inside(self.tmp / "var-link/tmp/x", [self.tmp / "var-link/tmp"])
         self.assertEqual(found, (self.tmp / "realvar").resolve() / "tmp/x")
 
+    def test_a_link_replaced_by_a_folder_while_it_is_walked_is_walked_as_that_folder(self):
+        # #955: an install or a move may replace a link with a folder between two looks at it. is_symlink() is patched
+        # to give the first look (still a link) for a path that is a folder by the time it is read: readlink() then
+        # raised OSError (EINVAL) out of the walk. Each link is now read once, so the folder is walked as it is now.
+        disk = self.tmp / "disk/Downloads"
+        disk.mkdir(parents=True)
+        (self.tmp / "moved").mkdir()
+        (self.tmp / "moved/Downloads").symlink_to(disk)
+        replaced = self.tmp / "moved"
+        is_symlink = Path.is_symlink
+        with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=lambda p: p == replaced or is_symlink(p)):
+            found = confine.seen_inside(replaced / "Downloads", [self.home.resolve()], [], [disk.resolve()], "Downloads")
+        self.assertIsNone(found)  # the link in it is followed to the folder bound writable
+
+    def test_a_link_that_cannot_be_read_while_it_is_walked_is_refused_with_a_message(self):
+        # #955: an error other than "not a link" from the one read of a link stops the start with a ConfineError that
+        # names the path, never an OSError.
+        disk = self.tmp / "disk/Downloads"
+        disk.mkdir(parents=True)
+        (self.home / "Downloads").symlink_to(disk)
+        readlink = os.readlink
+
+        def unreadable(path, *args, **kwargs):
+            # Only the walk's own read (a Path): os.path.realpath() reads with a str and takes an error as "no link".
+            if isinstance(path, Path) and path == self.home / "Downloads":
+                raise PermissionError(13, "Permission denied", str(path))
+            return readlink(path, *args, **kwargs)
+
+        with mock.patch.object(confine.os, "readlink", side_effect=unreadable), \
+             self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
+            confine.seen_inside(self.home / "Downloads", [self.tmp / "elsewhere"], [], [disk.resolve()], "Downloads")
+        message = str(refused.exception)
+        self.assertIn(str(self.home / "Downloads"), message)
+        self.assertIn("Permission denied", message)
+        self.assertNotIn("\n", message)
+
+    def test_a_symlink_loop_or_a_replaced_link_met_while_resolving_is_refused_with_a_message(self):
+        # #955: Python 3.11 and 3.12 raise RuntimeError from Path.resolve() on a symlink loop (later versions return),
+        # and resolving raises OSError when a link is replaced by a folder as it is read. A concurrent install or move
+        # can do either after the paths were checked. Simulated by patching Path.resolve(): wrap() and seen_inside()
+        # end with a one-line ConfineError that names the path, never a traceback.
+        (self.home / "Downloads").mkdir()
+        loop = [
+            ("the home folder", self.home),
+            ("the profile folder", self.profile),
+            ("the Downloads folder", self.home / "Downloads"),
+            ("the engine's folder", self.engine),
+            ("a hidden folder", self.runtime),
+        ]
+        resolve = Path.resolve
+        for case, target in loop:
+            for error in (RuntimeError(f"Symlink loop from {str(target)!r}"), OSError(22, "Invalid argument")):
+                with self.subTest(case, error=type(error).__name__):
+
+                    def failing(path, *args, target=target, error=error, **kwargs):
+                        if path == target:
+                            raise error
+                        return resolve(path, *args, **kwargs)
+
+                    with mock.patch.object(Path, "resolve", autospec=True, side_effect=failing), \
+                         self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
+                        self.wrap()
+                    message = str(refused.exception)
+                    self.assertIn(str(target), message)
+                    self.assertTrue(message.startswith("not starting: "), message)
+                    self.assertNotIn("\n", message)
+        # In seen_inside()'s own walk: the hidden folder a link is in loops when it is resolved.
+        (self.home / "Downloads").rmdir()
+        disk = self.tmp / "disk/Downloads"
+        disk.mkdir(parents=True)
+        (self.home / "Downloads").symlink_to(disk)
+
+        def looping(path, *args, **kwargs):
+            if path == self.home:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=looping), \
+             self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
+            confine.seen_inside(self.home / "Downloads", [self.home], [], [disk.resolve()], "Downloads")
+        self.assertIn(str(self.home), str(refused.exception))
+
     def test_a_downloads_link_to_a_missing_folder_or_a_missing_profile_is_refused(self):
         (self.home / "Downloads").symlink_to(self.tmp / "unplugged-disk/Downloads")
         with self.assertRaises(confine.ConfineError) as refused:

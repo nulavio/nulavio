@@ -52,6 +52,7 @@ engine's own sandbox (SEC-19).
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import shutil
@@ -147,7 +148,7 @@ def download_dir(home: Path | None = None) -> Path:
     match = re.search(r'^XDG_DOWNLOAD_DIR="([^"\n]+)"', text, re.M)
     value = match.group(1).replace("$HOME", str(home)) if match else ""
     folder = Path(value) if value.startswith("/") else home / "Downloads"
-    if folder.resolve() == home.resolve():
+    if _resolved(folder) == _resolved(home):
         folder = home / "Downloads"  # some desktops point Downloads at $HOME: never expose all of it
     return folder
 
@@ -156,8 +157,8 @@ def runtime_dirs() -> list[Path]:
     """The user's runtime folders: $XDG_RUNTIME_DIR and /run/user/<uid>, when they exist."""
     found: list[Path] = []
     for value in (os.environ.get("XDG_RUNTIME_DIR", ""), f"/run/user/{os.getuid()}"):
-        if value.startswith("/") and Path(value).is_dir() and Path(value).resolve() not in found:
-            found.append(Path(value).resolve())
+        if value.startswith("/") and Path(value).is_dir() and _resolved(Path(value)) not in found:
+            found.append(_resolved(Path(value)))
     return found
 
 
@@ -182,14 +183,49 @@ def nulavio_dirs() -> list[Path]:
     """Nulavio's own folders (profiles, Vault, AI Bridge settings, temporary profiles), wherever they are."""
     found: list[Path] = []
     for folder in (paths.data_home(), paths.state_home(), paths.cache_home(), paths.runtime_home()):
-        if folder is not None and folder.is_dir() and folder.resolve() not in found:
-            found.append(folder.resolve())
+        if folder is not None and folder.is_dir() and _resolved(folder) not in found:
+            found.append(_resolved(folder))
     return found
+
+
+def _resolved(path: Path, folder: str = "") -> Path:
+    """`path` with every link resolved, or a ConfineError naming it when that cannot be done (#955).
+
+    A link replaced by a folder while it is followed (a concurrent install or move) makes resolving fail with OSError,
+    and a symbolic link loop makes Path.resolve() raise RuntimeError on Python 3.11 and 3.12 (later versions return).
+    Either way confined mode cannot tell what the path leads to, so the start is refused with a message, not a
+    traceback.
+    """
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+        raise ConfineError(
+            f"not starting: confined mode could not follow the links in {folder or path} ({detail}): a link there "
+            "loops, or changed while it was read. Fix the link, or try again, or run without --confined"
+        ) from None
+
+
+def _link_target(candidate: Path, folder: str) -> Path | None:
+    """What the link `candidate` points to, read once; None when it is not a link, or no longer one (#955).
+
+    One read, not is_symlink() and then readlink(): a link replaced by a folder between the two would make readlink()
+    raise. The errors is_symlink() takes as "not a link" are taken so here too, and the path is walked as it is now.
+    """
+    try:
+        return Path(os.readlink(candidate))
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+            return None
+        raise ConfineError(
+            f"not starting: confined mode could not read {candidate} in {folder} ({exc.strerror}). Make it readable, "
+            "or run without --confined"
+        ) from None
 
 
 def _inside_hidden(path: Path, hidden: list[Path]) -> bool:
     # `path` has every link resolved; a hidden folder may be written under a linked parent (/var/tmp, /var a link).
-    folders = {form for folder in hidden for form in (folder, folder.resolve())}
+    folders = {form for folder in hidden for form in (folder, _resolved(folder))}
     return any(path != folder and path.is_relative_to(folder) for folder in folders)
 
 
@@ -213,7 +249,7 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
     folder = f"the {name} folder {path}" if name else str(path)
     if not path.is_absolute():
         raise ConfineError(f"not starting: {folder} is not an absolute path")
-    if Path(os.path.realpath(path)) == path:
+    if _resolved(path, folder) == path:
         return None  # no link on the way
 
     def through_read_only(at: Path) -> None:
@@ -239,12 +275,13 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
         if candidate in writable:
             current = candidate  # a mount point: a folder inside, whatever the host has at that path
             continue
+        target = _link_target(candidate, folder)  # a link replaced meanwhile is walked as what is there now (#955)
         if _inside_hidden(candidate, hidden) and not any(candidate.is_relative_to(f) for f in writable):
             if any(f.is_relative_to(candidate) for f in writable):
                 current = candidate  # a folder bubblewrap made on the way to an earlier bind
                 continue
             # A link, or anything in such a made folder (`current` then still goes through the link outside).
-            if candidate.is_symlink() or current.resolve() != current:
+            if target is not None or _resolved(current, folder) != current:
                 rest = list(reversed(pending))
                 if ".." in rest:
                     raise ConfineError(
@@ -254,13 +291,12 @@ def seen_inside(path: Path, hidden: list[Path], read_only: list[Path] = (), writ
                 seen = candidate.joinpath(*rest)
                 through_read_only(seen)  # the rest may go into a put-back (~/.local/share linked, then fonts/...)
                 return seen
-        if not candidate.is_symlink():
+        if target is None:
             current = candidate
             continue
         links += 1
         if links > 40:  # the kernel's own limit
             raise ConfineError(f"not starting: too many levels of symbolic links in {folder}")
-        target = Path(os.readlink(candidate))
         if target.is_absolute():
             current = Path("/")
         pending.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
@@ -289,7 +325,7 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     Everything is hidden first and put back after, so a folder put back is never covered by a later empty one.
     """
     given_home = home or Path.home()  # $HOME as the engine uses it, which may be a link (#722)
-    home = given_home.resolve()
+    home = _resolved(given_home, f"the home folder {given_home}")
     if not given_home.is_absolute():
         given_home = home
     runtime = runtime_dirs()
@@ -336,7 +372,7 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
         sockets += [socket_dir / name for name in RUNTIME_SOCKETS if (socket_dir / name).exists()]
     read_only: list[Path] = []
     for path in sockets:
-        args += ["--ro-bind", str(path.resolve()), str(path)]
+        args += ["--ro-bind", str(_resolved(path)), str(path)]
         read_only.append(path)
     # Also at $HOME as given, when it goes through a link in a hidden folder (#722): that link is not there inside,
     # so the settings are put back in the plain folder bubblewrap makes at its place. The folders put back from the
@@ -349,13 +385,13 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     if given_home != home:
         ahead: list[Path] = []  # where the profile and Downloads are bound below, as far as is known here
         for name, path in (("profile", profile_dir), ("Downloads", downloads)):
-            ahead.append(path.resolve())
+            ahead.append(_resolved(path, f"the {name} folder {path}"))
             if not path.is_relative_to(given_home):  # under $HOME as given, its place inside comes from this walk
                 with contextlib.suppress(ConfineError):  # refused below, with every check of the put-back
                     seen = seen_inside(path, emptied, read_only, list(ahead), name)
                     ahead += [seen] if seen is not None else []
         settings = [home / f for f in READ_ONLY_HOME if (home / f).exists()]
-        shown = [*read_only, *settings, Path(engine_dir).resolve(), *ahead]
+        shown = [*read_only, *settings, _resolved(Path(engine_dir), f"the engine's folder {engine_dir}"), *ahead]
         home_seen = seen_inside(given_home, emptied, (), shown, "home", [home])
     if home_seen is None and given_home != home and downloads.is_relative_to(given_home):
         # That link is still there inside, so the resolved path is enough, as before #722 (and a plain Downloads in a
@@ -377,8 +413,8 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     # back read-only there, it would show the browser what is hidden (#712).
     # A folder hidden under a linked parent (/var/tmp, /var a link) is emptied where the link leads, as the link is
     # still there inside: that place counts too (none of them is under another hidden folder).
-    engine_dir = Path(engine_dir).resolve()
-    linked = [f.resolve() for f in emptied if f.resolve() != f]
+    engine_dir = _resolved(Path(engine_dir), f"the engine's folder {engine_dir}")
+    linked = [_resolved(f) for f in emptied if _resolved(f) != f]
     earlier = [Path("/proc"), Path("/dev"), *nodes, *emptied, *linked, *read_only]
     covered = Path("/") if engine_dir == Path("/") else next((f for f in earlier if f.is_relative_to(engine_dir)), None)
     if covered is not None:
@@ -423,14 +459,14 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
         # Downloads is also where main found it, from the resolved home, as a saved download folder may name it.
         as_main = home / downloads.relative_to(given_home)
         as_main_read_only = [f for f in read_only if f not in copies]  # what main had
-        if Path(os.path.realpath(as_main)) == as_main:
+        if _resolved(as_main, f"the Downloads folder {as_main}") == as_main:
             # No link under the home: at $HOME it is in the copy of the settings as at the resolved home, so a plain
             # ~/.fonts/Downloads is bound over the read-only copy there too, not refused as a path into it.
             folders[1] = ("Downloads", downloads, as_main_read_only)
         else:
             folders.append(("Downloads", as_main, as_main_read_only))  # a Downloads link, followed as on main
     for name, path, through in folders:
-        real = path.resolve()
+        real = _resolved(path, f"the {name} folder {path}")
         put_back(name, path, real, real)
         seen = seen_inside(path, emptied, through, list(bound), name)
         if seen is not None and seen != real:
