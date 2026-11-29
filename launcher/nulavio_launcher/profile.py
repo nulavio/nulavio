@@ -411,11 +411,20 @@ def next_launch_prefs(profile: Profile, settings: dict[str, Any] | None) -> dict
     what prepare_for_launch() appends to it, and the user.js it writes over that, not the user.js there now.
 
     `settings`: the profile's, or None when they cannot be read; then only user.js is the one of the next launch.
+    Both files are rendered as that launch writes them and read back as the launch's audit reads them (review of
+    #962). ProfileError or PrefFileError: what stops that launch before it writes them.
     """
-    values = prefs.read_user_prefs(profile.path / "prefs.js")
-    if settings is not None:
-        values.update(_appended_prefs(settings, seed_states(profile, settings)))
-    values.update(_enforced_prefs(profile))
+    target = profile.path / "prefs.js"
+    try:
+        appended = _appended_prefs(settings, seed_states(profile, settings)) if settings is not None else []
+    except UnicodeEncodeError:
+        # A value in prefs.js that is not text, such as an escaped lone surrogate: the launch stops on its digest.
+        raise ProfileError(f"{target} has a value that cannot be written as UTF-8") from None
+    if appended:
+        values = prefs.parse_user_prefs(_appended_text(_read_prefs_js(target), appended))
+    else:
+        values = prefs.read_user_prefs(target)
+    values.update(prefs.parse_user_prefs(prefs.render(_enforced_prefs(profile), USER_JS_HEADER)))
     return values
 
 
@@ -523,20 +532,29 @@ def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.
     # Checked again under the lock, which may have been waited for behind the AI Bridge: a profile an engine
     # opened meanwhile is that engine's (review 2 of #826).
     profile.require_not_running()
+    paths.write_private_file(target, _appended_text(_read_prefs_js(target), items))
+
+
+def _read_prefs_js(target: Path) -> str:
+    """prefs.js as the launcher appends to it."""
     try:
         # Never through a symlink or from a FIFO: the browser writes this folder, and this runs outside its
         # confinement.
-        existing = paths.read_private_file(target).decode("utf-8")
+        return paths.read_private_file(target).decode("utf-8")
     except FileNotFoundError:
-        existing = ""
+        return ""
     except UnicodeDecodeError:
         raise ProfileError(f"{target} is not valid UTF-8; the launcher does not append to it") from None
+
+
+def _appended_text(existing: str, items: list[tuple[str, prefs.PrefValue]]) -> str:
+    """prefs.js with `items` appended to it, as the launcher writes them."""
     stamp = _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds")
     block = [f"// Nulavio launcher: applied {len(items)} pref(s) at {stamp}"]
     block += [prefs.format_pref(name, value) for name, value in items]
     if existing and not existing.endswith("\n"):
         existing += "\n"
-    paths.write_private_file(target, existing + "\n".join(block) + "\n")
+    return existing + "\n".join(block) + "\n"
 
 
 PREVIEW_THEME_MARKER = "Nulavio Preview chrome theme (Track A, userChrome.css)"

@@ -769,6 +769,61 @@ class DoctorGuardTest(TempHome):
                 self.assertEqual([(c.name, c.status) for c in checks], [("work", "fail")])
                 self.assertIn("symlink", checks[0].detail)
 
+    # Review of #962: what stops the next launch is one `fail` for the profile, not a traceback or a clean report.
+
+    def assert_refused(self, words: str) -> None:
+        checks = [c for c in doctor.check_profiles() if c.area == "guard"]
+        self.assertEqual([(c.name, c.status) for c in checks], [("work", "fail")])
+        self.assertIn(words, checks[0].detail)
+
+    def test_a_seeded_pref_whose_value_is_not_text_is_reported(self):
+        # JSON lets prefs.js hold an escaped lone surrogate; the launch stops on its digest (UnicodeEncodeError).
+        settings = self.prof.load_settings()
+        settings["seeded"] = {"app.normandy.enabled": "1"}
+        self.prof.save_settings(settings)
+        self.prof.path.joinpath("prefs.js").write_text(self.WEAK + 'user_pref("app.normandy.enabled", "\\ud800");\n')
+        self.assert_refused("UTF-8")
+        with self.assertRaises(UnicodeEncodeError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    @unittest.skipIf(os.getuid() == 0, "root opens a file of mode 0000")
+    def test_a_file_the_launcher_cannot_open_is_reported(self):
+        # As another user's file of mode 0600 is: os.open fails before its owner is looked at.
+        for name in ("user.js", "prefs.js"):
+            with self.subTest(name):
+                target = self.prof.path / name
+                target.chmod(0)
+                try:
+                    self.assert_refused("Permission denied")
+                finally:
+                    target.chmod(0o600)
+
+    def test_prefs_js_the_next_launch_cannot_append_to_is_reported(self):
+        # A fresh profile has seed prefs to append; the launch decodes prefs.js strictly before it appends.
+        self.prof.path.joinpath("prefs.js").write_bytes(self.WEAK.encode() + b"// \xff\n")
+        self.assert_refused("not valid UTF-8")
+        with self.assertRaises(profile.ProfileError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    def test_a_pending_pref_prefs_js_cannot_hold_is_reported(self):
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"browser.startup page": 1}
+        self.prof.save_settings(settings)
+        self.assert_refused("invalid pref name")
+        with self.assertRaises(prefs.PrefFileError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    def test_a_value_is_rated_as_the_launch_writes_and_reads_it(self):
+        # A line separator in a string value: the launch audit reads the line written for it in two parts and skips
+        # it, so the seed value before it stays the one rated. Doctor rates the same.
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"browser.contentblocking.category": "custom\u2028"}
+        self.prof.save_settings(settings)
+        said = {name.removeprefix("work: "): status for name, status in self.guard_checks()}
+        profile.prepare_for_launch(self.prof, {"engine": "test"})
+        status = {"critical": "fail", "warning": "warn", "info": "info"}
+        self.assertEqual(said, {f.pref: status[f.severity] for f in guard.audit(self.prof.path)})
+
 
 class MalformedInputTest(TempHome):
     """#675: a malformed URL, settings.json, extensions.json or native-messaging manifest gives a message, not a

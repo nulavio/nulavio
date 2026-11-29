@@ -441,9 +441,10 @@ def check_guard(prof: profile.Profile) -> list[Check]:
     """The Guard's findings on the prefs the engine loads. An open profile: its files as they are. A stopped one:
     what its next launch loads, since that launch appends to prefs.js and replaces user.js (#782); a user.js line
     there now, which that launch removes, does not count."""
+    rules = guard.load_rules()  # outside the try below: a Guard configuration error is not this profile's
     try:
         if prof.running_pid() is not None:
-            findings = guard.audit(prof.path)
+            findings = guard.audit(prof.path, rules)
         else:
             # The next launch refuses a user.js that is not the person's own regular file before replacing it.
             try:
@@ -456,8 +457,10 @@ def check_guard(prof: profile.Profile) -> list[Check]:
                 # None (a locked protected profile, one not set up) or malformed, which check_seeds reports. The
                 # launch that gets past them still replaces user.js.
                 settings = None
-            findings = guard.audit(prof.path, effective=profile.next_launch_prefs(prof, settings))
-    except paths.UnsafePathError as exc:
+            findings = guard.audit(prof.path, rules, effective=profile.next_launch_prefs(prof, settings))
+    except (paths.UnsafePathError, profile.ProfileError, prefs.PrefFileError, OSError) as exc:
+        # Such as another user's file the launcher cannot open (PermissionError), or a pending pref whose name
+        # prefs.js cannot hold: `run` stops on the same error.
         return [Check("guard", prof.name, "fail", f"{exc}; `nulavio run` refuses to start this profile")]
     checks = []
     for finding in findings:
