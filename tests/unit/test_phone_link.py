@@ -136,12 +136,17 @@ class LinkTest(unittest.TestCase):
         fake = tmp / "busctl"
         fake.write_text(
             "#!/bin/sh\n"
-            f'python3 -c \'import json,sys; json.dump(sys.argv[2:], open(sys.argv[1], "w"))\' {shlex.quote(str(log))} "$@"\n'
+            f'python3 -I -c \'import json,sys; json.dump(sys.argv[2:], open(sys.argv[1], "w"))\' {shlex.quote(str(log))} "$@"\n'
             'echo \'{"type":"iissssisqaayu","data":[2,0,"n","_nulavio-nv1._tcp","local","phone.local",0,'
             '"192.168.1.23",40123,[],13]}\'\n'
         )
         fake.chmod(0o700)
-        with mock.patch.dict(os.environ, {"NULAVIO_BUSCTL": str(fake)}):
+        # A json module on PYTHONPATH must not reach the stand-in's Python helper (I4: helpers run with -I).
+        shadow = tmp / "shadow"
+        shadow.mkdir()
+        (shadow / "json.py").write_text("")
+        env = {"NULAVIO_BUSCTL": str(fake), "PYTHONPATH": str(shadow)}
+        with mock.patch.dict(os.environ, env):
             self.assertEqual(link.avahi_resolve("nv1-u-abc"), ("192.168.1.23", 40123))
         argv = json.loads(log.read_text())
         # "--" before the call: the interface index -1 must not be read as an option.
