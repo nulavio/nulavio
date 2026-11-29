@@ -54,8 +54,9 @@ Recommends:     polkit
 %description
 Nulavio is a browser for Linux that keeps your data with you: tracking
 protection in its strict setting, uBlock Origin from the start, HTTPS-Only,
-no telemetry to Nulavio (there is no Nulavio server), separate profiles,
-encrypted profiles at rest, and an AI Bridge whose permissions you decide.
+no telemetry, separate profiles, encrypted profiles at rest, and an AI
+Bridge whose permissions you decide. On its own, the browser contacts no
+Nulavio server.
 
 %prep
 %setup -q -c -T
