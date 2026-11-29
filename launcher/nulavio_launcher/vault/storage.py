@@ -44,8 +44,8 @@ from .core import Vault, VaultError, kdf
 LOCKED_MODE = 0o500
 # What reading or writing the record inside the volume can raise besides a StorageError: the
 # volume gone, or a record that is not what this program wrote (one nested too deep for the JSON
-# decoder too, #1011 review).
-RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError, RecursionError)
+# decoder too, #1011 review, and one whose generation reads as infinity, round 2).
+RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError)
 STATE_DIR = ".nulavio-vault"
 TIMEOUT = 60
 # How long the end of an unmount waits for the state lock before it leaves the bare folder to the holder: longer than
@@ -406,10 +406,14 @@ class Container:
 
         The handle on P is taken before the mount table is read (#1011 review): a file system mounted over the
         volume before the handle is seen and refused, and one mounted after it is not what the handle reaches, so
-        the check reads and writes the record in the volume or not at all."""
+        the check reads and writes the record in the volume or not at all. A volume whose folder cannot be opened
+        is not checked, so it is refused, and unmounted when gocryptfs alone is at P (#1011 review, round 2)."""
         try:
             volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError as exc:
+            if self.mount_kinds() == (True, False):
+                with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
+                    self.unmount(wait=2.0)
             raise StorageError("storage-failed", type(exc).__name__) from None
         try:
             gocryptfs, other = self.mount_kinds()
@@ -602,12 +606,14 @@ class Container:
                 os.mkdir(STATE_DIR, 0o700, dir_fd=volume_fd)
             state_dir = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | flags, dir_fd=volume_fd)
         try:
-            self._refuse_older(vault, state_dir, new_volume=new_volume)
+            record = {"profile_id": vault.profile_id, "generation": generation}
+            if self._refuse_older(vault, state_dir, new_volume=new_volume) == record:
+                return  # in step already: nothing to write, so a full disk does not refuse it (#1011 review, round 2)
             # Its own name: the profile's mount and a maintenance mount are two views of one directory.
             tmp = f"state.{os.getpid()}.tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | flags, 0o600, dir_fd=state_dir)
             try:
-                os.write(fd, json.dumps({"profile_id": vault.profile_id, "generation": generation}).encode())
+                os.write(fd, json.dumps(record).encode())
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -630,22 +636,26 @@ class Container:
             raise StorageError("record-missing", "the profile's record of its key file is missing")
 
     @staticmethod
-    def _refuse_older(vault: Vault, state_dir: int, *, new_volume: bool = False) -> None:
+    def _refuse_older(vault: Vault, state_dir: int, *, new_volume: bool = False) -> object:
         """Read the record in the volume (`state_dir`: an open handle on its directory) and refuse a
         vault that is another profile's, or older than the record, or one whose record is missing
-        (`_refuse_missing`)."""
-        flags = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        (`_refuse_missing`). Returns the record read, None when there is none. A record that is not a regular file
+        (a FIFO) is refused without waiting on it (#1011 review, round 2)."""
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open("state.json", os.O_RDONLY | flags, dir_fd=state_dir)
         except FileNotFoundError:
             Container._refuse_missing(vault, new_volume=new_volume)
-            return
+            return None
         with os.fdopen(fd, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise StorageError("storage-failed", "the record is not a regular file")
             state = json.load(handle)
         if state.get("profile_id") != vault.profile_id:
             raise StorageError("wrong-container")
         if int(state.get("generation", 0)) > int(vault.meta.get("generation", 0)):
             raise StorageError("rollback", "vault.json is older than the profile it protects")
+        return state
 
     def record_generation(self, vault: Vault) -> None:
         """After saving the vault while mounted: keep the mirror in step."""

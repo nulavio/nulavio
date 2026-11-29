@@ -1544,6 +1544,89 @@ class VaultFolderTest(StorageCase):
                 self.assertFalse(box.mounted())
                 self.assertEqual(mode(box.mountpoint), 0o500)
 
+    def _reopened(self, name: str) -> tuple[storage.Container, Vault]:
+        """A real volume mounted once (its record written) and left open, and its key file read again and unlocked:
+        what a second unlock request holds."""
+        box, vault = self.new_container(name)
+        box.mount(vault)
+        self.addCleanup(lambda: box.mounted() and box.unmount())
+        vault.lock()
+        again = box.load_vault()
+        again.unlock_password(PASSWORD)
+        self.addCleanup(again.lock)
+        return box, again
+
+    def test_an_unlock_of_an_open_profile_with_its_record_in_step_writes_nothing(self):
+        # The shortcut's check wrote the record again even when it already said the key file's generation: with the
+        # disk full (here, a folder that takes no new file), the write failed and an open, valid volume was unmounted
+        # (#1011 review, round 2). A record in step is left as it is; one behind is still brought up to date.
+        box, again = self._reopened("in-step")
+        record = box.state_path.read_text()
+        os.chmod(box.state_path.parent, 0o500)
+        self.addCleanup(lambda: box.mounted() and os.chmod(box.state_path.parent, 0o700))
+        box.mount(again)
+        self.assertTrue(box.gocryptfs_mounted())
+        self.assertEqual(box.state_path.read_text(), record)
+        os.chmod(box.state_path.parent, 0o700)
+        behind = json.loads(record)
+        box.state_path.write_text(json.dumps({**behind, "generation": behind["generation"] - 1}))
+        box.mount(again)
+        self.assertEqual(json.loads(box.state_path.read_text()), behind)
+
+    def test_an_unlock_refuses_a_record_whose_generation_is_not_finite(self):
+        # A generation of 1e999 reads as infinity, and int() of it raised OverflowError, which no storage error
+        # mapped: the helper ended without its JSON answer (#1011 review, round 2). It is a damaged record now.
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, again = self._reopened(f"inf-{number}")
+                box.state_path.write_text(json.dumps({"profile_id": again.profile_id}).replace("}", ', "generation": 1e999}'))
+                if not already_open:
+                    box.unmount()
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(again)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "OverflowError"))
+                self.assertFalse(box.mounted())
+
+    def test_an_unlock_refuses_a_record_that_is_not_a_regular_file_without_waiting_on_it(self):
+        # A FIFO where the record goes (state.json's encrypted name given to a FIFO in cipher/): the check opened it to
+        # read, and waited for a writer that never came, with the state lock held (#1011 review, round 2). It is
+        # refused at once now, on a fresh unlock and on one of an open profile.
+        class Hung(BaseException):
+            pass
+
+        def hung(_signum, _frame):
+            raise Hung
+
+        previous = signal.signal(signal.SIGALRM, hung)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, again = self._reopened(f"fifo-{number}")
+                box.state_path.unlink()
+                os.mkfifo(box.state_path, 0o600)
+                if not already_open:
+                    box.unmount()
+                signal.alarm(10)
+                try:
+                    with self.assertRaises(storage.StorageError) as ctx:
+                        box.mount(again)
+                finally:
+                    signal.alarm(0)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertFalse(box.mounted())
+
+    def test_an_open_profile_whose_folder_cannot_be_opened_is_refused_and_unmounted(self):
+        # The shortcut could not take its handle on P (cipher/, whose mode the volume's top folder takes, made
+        # unreadable): it refused, but left the volume mounted, unchecked, for the next request to find (#1011 review,
+        # round 2). An idle gocryptfs volume alone at P is unmounted now, as every other refusal of the shortcut does.
+        box, again = self._reopened("unreadable")
+        self.addCleanup(os.chmod, box.cipher, 0o700)
+        os.chmod(box.cipher, 0)  # the volume's top folder has the mode of the folder it is made from
+        with self.assertRaises(storage.StorageError) as ctx:
+            box.mount(again)
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "PermissionError"))
+        self.assertFalse(box.mounted())
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
