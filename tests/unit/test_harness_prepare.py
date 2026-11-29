@@ -29,8 +29,10 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
+sys.path.insert(0, str(ROOT / "launcher"))
 
 import harness  # noqa: E402
+from nulavio_launcher import prefs  # noqa: E402
 
 # Stands in for bin/nulavio: `run --dry-run` prints the command it is given, quoted as the launcher quotes it
 # (`shlex.join`, then a line feed), and every other call prints nothing.
@@ -87,12 +89,15 @@ class PrepareTest(unittest.TestCase):
 
     def download_dir_in_overlay(self, session: harness.Session) -> str:
         """The download folder, as the engine reads it from the overlay's one `browser.download.dir` line. Read as
-        bytes: read_text() would turn a raw carriage return into a line feed."""
+        bytes: read_text() would turn a raw carriage return into a line feed. The launcher's reader (`str.splitlines`,
+        which also breaks at U+0085, U+2028 and U+2029) must read the same value, or the Guard would miss it."""
         overlay = (session.profile_dir / "user.js").read_bytes().decode()
         self.assertNotIn("\r", overlay, "a raw carriage return in the overlay")
         [line] = [line for line in overlay.split("\n") if line.startswith('user_pref("browser.download.dir", ')]
         self.assertTrue(line.endswith(");"), f"the line does not end where it should: {line!r}")
-        return pref_string(line[len('user_pref("browser.download.dir", ') : -len(");")])
+        value = pref_string(line[len('user_pref("browser.download.dir", ') : -len(");")])
+        self.assertEqual(prefs.parse_user_prefs(overlay).get("browser.download.dir"), value)
+        return value
 
     def assert_comes_back_whole(self, char: str) -> None:
         session = self.session_in(f"nulavio harness{char}prepare ")
@@ -126,13 +131,20 @@ class PrepareTest(unittest.TestCase):
         # _js wrote the line feed raw into the JS string, which split the overlay's line (#1006).
         self.assert_comes_back_whole("\n")
 
+    def test_a_next_line_in_a_path_comes_back_whole(self):
+        # U+0085 (NEL) is a C1 control: written raw, it split the line for the launcher's reader (OpenCodeReview on
+        # #1009).
+        self.assert_comes_back_whole("\x85")
+
     def test_js_escapes_every_control_character(self):
         js = harness.Session._js
         self.assertEqual(js("a\tb\x01c\x1f\x7fd\u2028e\u2029"), '"a\\u0009b\\u0001c\\u001f\\u007fd\\u2028e\\u2029"')
+        self.assertEqual(js("a\x80b\x85c\x9fd\xa0"), '"a\\u0080b\\u0085c\\u009fd\xa0"')  # C1 too; NBSP is not one
         self.assertEqual(harness.Session._js("é ü"), '"é ü"')  # other text is written as it is, in UTF-8
-        every = "".join(chr(c) for c in range(1, 0x80)) + "\u2028\u2029é"
+        every = "".join(chr(c) for c in range(1, 0xA1)) + "\u2028\u2029é"
         written = harness.Session._js(every)
-        self.assertFalse([c for c in written if ord(c) < 0x20 or ord(c) in (0x7F, 0x2028, 0x2029)], written)
+        self.assertFalse([c for c in written if ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 or ord(c) in (0x2028, 0x2029)], written)
+        self.assertEqual(len(written.splitlines()), 1, written)
         self.assertEqual(pref_string(written), every)
         self.assertEqual((harness.Session._js(True), harness.Session._js(False), harness.Session._js(7)), ("true", "false", "7"))
         with self.assertRaises(ValueError):  # the prefs parser has no escape for NUL

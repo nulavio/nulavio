@@ -862,10 +862,11 @@ class Session:
         return int(self.client.chrome("return Services.appinfo.processID;"))
 
 
-# The escapes `Session._js` writes: a backslash and a double quote, and each control character, of which the prefs
-# parser reads `\n` and `\r` by name and the rest as `\uNNNN`. U+2028 and U+2029 too, so no line reader breaks the line.
+# The escapes `Session._js` writes: a backslash and a double quote, and each control character (C0, DEL and C1), of
+# which the prefs parser reads `\n` and `\r` by name and the rest as `\uNNNN`. U+2028 and U+2029 too: with U+0085 they
+# are where `str.splitlines` (the launcher's reader) breaks a line.
 _JS_ESCAPES = {
-    **{c: f"\\u{c:04x}" for c in (*range(1, 0x20), 0x7F, 0x2028, 0x2029)},
+    **{c: f"\\u{c:04x}" for c in (*range(1, 0x20), *range(0x7F, 0xA0), 0x2028, 0x2029)},
     ord("\\"): "\\\\",
     ord('"'): '\\"',
     ord("\n"): "\\n",
