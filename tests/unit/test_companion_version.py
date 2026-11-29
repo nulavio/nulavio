@@ -257,6 +257,38 @@ class CompanionVersionTest(unittest.TestCase):
         self.assertEqual(run.stderr.count("android/app/build.gradle.kts"), 2, run.stderr)  # ours and git's
         self.assertEqual(run.stderr.count("v160.0-0.6"), 2, run.stderr)
 
+    def test_git_messages_python_cannot_decode_are_refused_in_one_line_not_a_traceback(self):
+        # #957: git writes its messages in the locale's charset ("não existe" in Latin-1), which need not be the one
+        # Python decodes with (UTF-8 mode here). The script runs with its `show` and `diff` replaced by a /bin/sh that
+        # fails with such a message, through subprocess.run with the script's own arguments, and with the real git for
+        # the rest: the refusal names what failed and git's message, with the bytes replaced. Nothing is put on PATH
+        # or run from the temporary folder, which may be mounted noexec or have a colon in its name (OCR on #988).
+        fails = r"printf 'fatal: n\343o existe\nhint: outra linha\n' >&2; exit 128"
+        wrapper = (
+            "import runpy, subprocess, sys\n"
+            "real = subprocess.run\n"
+            "def run(command, *args, **kwargs):\n"
+            "    if command[:1] == ['git'] and ('show' in command or 'diff' in command):\n"
+            f"        command = ['/bin/sh', '-c', {fails!r}]\n"
+            "    return real(command, *args, **kwargs)\n"
+            "subprocess.run = run\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        base = self.git("rev-parse", "HEAD").strip()
+        cases = (
+            ((), "cannot read android/app/build.gradle.kts at HEAD: fatal: n\ufffdo existe; hint: outra linha"),
+            (("--changed-since", base), f"git diff failed for {base}...{base}: fatal: n\ufffdo existe; hint: outra linha"),
+        )
+        for args, error in cases:
+            with self.subTest(args=args):
+                command = [sys.executable, "-I", "-X", "utf8", "-c", wrapper, str(SCRIPT), "--repo", str(self.repo), *args]
+                run = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", check=False)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+                self.assertEqual(run.stderr, f"companion_version: {error}\n")
+
     def test_a_shallow_clone_is_refused_on_a_pull_request_too(self):
         base = self.git("rev-parse", "HEAD").strip()
         shallow = Path(tempfile.mkdtemp(prefix="nulavio-companion-shallow-"))

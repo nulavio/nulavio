@@ -473,6 +473,67 @@ const cases = {
     const otherAfter = await passwords.checkLogin(OTHER);
     return result(store, { confirmed, other, listed, answer, otherAfter, kept: JSON.parse(prefs.get(name)) });
   },
+  // Text entries edited by hand with whitespace other than the one ASCII space between the sites (#899): a field that is
+  // only a tab, a tab as the separator, a tab, line break, no-break or ideographic space at the end of a site. None of
+  // them confirms a pair, also when the engine's IDN service would drop that whitespace from a host (stand-in here):
+  // examp1e.example is still warned, Settings does not list them, and neither Continue nor Remove writes them back.
+  dismissed_with_whitespace_fields: async () => {
+    const store = loginManager({ origins: ["https://paypal.example", "https://example.example"] });
+    const passwords = await module(store);
+    const name = "nulavio.passwords.lookalikeDismissed";
+    const bad = [
+      "examp1e.example \t",
+      "\t example.example",
+      "examp1e.example\texample.example x",
+      "examp1e.example\texample.example",
+      "examp1e.example example.example\t",
+      "examp1e.example\t example.example",
+      "examp1e.example example.example\n",
+      "examp1e.example example.example\u00a0",
+      "examp1e.example\u3000 example.example",
+      "examp1e.example example.example\u0085",
+    ];
+    const list = JSON.stringify(["paypa1.example paypal.example", ...bad]);
+    prefs.set(name, list);
+    const confirmed = await check(passwords);
+    const other = await passwords.checkLogin(OTHER);
+    const idn = {
+      convertUTF8toACE: host => host.replace(/[\s\p{White_Space}]/gu, ""),
+      convertACEtoUTF8: host => host,
+      convertToDisplayIDN: host => host,
+    };
+    globalThis.Cc = { "@mozilla.org/network/idn-service;1": { getService: () => idn } };
+    globalThis.Ci = { nsIIDNService: {} };
+    let otherStripped;
+    try {
+      prefs.set(name, JSON.stringify(JSON.parse(list), null, 1)); // the same entries, another text: read them again
+      otherStripped = await passwords.checkLogin(OTHER);
+    } finally {
+      delete globalThis.Cc;
+      delete globalThis.Ci;
+      prefs.set(name, list);
+    }
+    const listed = passwords.listConfirmed();
+    const answer = await passwords.dismissFor(OTHER, { site: "examp1e.example", similar: "example.example" });
+    const otherAfter = await passwords.checkLogin(OTHER);
+    const kept = JSON.parse(prefs.get(name));
+    prefs.set(name, list); // the same entries edited in again, then the only pair removed in Settings
+    const listedAfterRemove = passwords.removeConfirmed("paypa1.example", "paypal.example");
+    const keptAfterRemove = prefs.has(name) ? JSON.parse(prefs.get(name)) : null;
+    const otherAfterRemove = await passwords.checkLogin(OTHER);
+    return result(store, {
+      confirmed,
+      other,
+      otherStripped,
+      listed,
+      answer,
+      otherAfter,
+      kept,
+      listedAfterRemove,
+      keptAfterRemove,
+      otherAfterRemove,
+    });
+  },
   // Continue on pair after pair in a long list: the module adds the new pair to the pairs it keeps instead of going
   // through the whole list again, so one more Continue and the next check cost the same with 20 pairs or with 100.
   dismiss_does_not_reread_the_list: async () => {

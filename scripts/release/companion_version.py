@@ -41,6 +41,7 @@ backstop (#922).
 from __future__ import annotations
 
 import argparse
+import locale
 import re
 import subprocess
 import sys
@@ -60,7 +61,26 @@ class VersionError(RuntimeError):
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=check)
+    """git's output as text: stdout decoded as `text=True` would, strictly (the Gradle file, ids, tags), and stderr
+    with its undecodable bytes replaced. git writes its messages in the locale's charset, which need not be the one
+    Python decodes with (UTF-8 mode under a Latin-1 locale), and they only go into a refusal (#957)."""
+    run = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+    encoding = locale.getpreferredencoding(False)
+    done = subprocess.CompletedProcess(run.args, run.returncode, text(run.stdout, encoding, "strict"),
+                                       text(run.stderr, encoding, "replace"))  # fmt: skip
+    if check:
+        done.check_returncode()
+    return done
+
+
+def text(data: bytes, encoding: str, errors: str) -> str:
+    """`data` decoded with universal newlines, as `text=True` does."""
+    return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def message(stderr: str) -> str:
+    """git's message for a refusal, its lines joined on one line."""
+    return "; ".join(line.strip() for line in stderr.splitlines() if line.strip())
 
 
 def one_line(rev: str) -> str:
@@ -81,8 +101,8 @@ def gradle(repo: Path, rev: str, where: str) -> str:
     """The Gradle file at `rev`, or a VersionError with git's own message (#932): moved or renamed, it is not there."""
     shown = git(repo, "show", f"{rev}:{GRADLE}", check=False)
     if shown.returncode != 0:
-        message = "; ".join(line.strip() for line in shown.stderr.splitlines() if line.strip())
-        raise VersionError(f"cannot read {GRADLE} at {where}: {message or f'git show exited {shown.returncode}'}")
+        said = message(shown.stderr) or f"git show exited {shown.returncode}"
+        raise VersionError(f"cannot read {GRADLE} at {where}: {said}")
     return shown.stdout
 
 
@@ -114,7 +134,7 @@ def apk_changed(repo: Path, *revs: str) -> bool:
     diff = git(repo, "diff", "--quiet", *revs, "--", "android", *IGNORED, check=False)
     if diff.returncode not in (0, 1):
         # An error (no merge base, a missing object) is no answer either way, not a change.
-        raise VersionError(f"git diff failed for {' '.join(revs)}: {diff.stderr.strip()}")
+        raise VersionError(f"git diff failed for {' '.join(revs)}: {message(diff.stderr)}")
     return diff.returncode == 1
 
 
