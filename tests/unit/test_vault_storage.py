@@ -91,6 +91,20 @@ def contains(directory: Path, needle: bytes) -> bool:
     return any(needle in p.read_bytes() for p in directory.rglob("*") if p.is_file())
 
 
+def escape_mount_field(field: bytes) -> bytes:
+    """A name as the kernel writes it in a field of the mount table: a backslash, space, tab or newline as an octal
+    escape, any other byte as it is. A fixture row built from a path under the host's TMPDIR goes through this, or a
+    TMPDIR with a space in it cuts the row's field there (#996 review; #959)."""
+    for byte, escape in ((b"\\", b"\\134"), (b" ", b"\\040"), (b"\t", b"\\011"), (b"\n", b"\\012")):
+        field = field.replace(byte, escape)
+    return field
+
+
+def mount_field(path: Path) -> bytes:
+    """A mount point's field in the mount table: the resolved path, escaped as the kernel does."""
+    return escape_mount_field(os.fsencode(str(path.resolve())))
+
+
 class StorageCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="nv-store-"))
@@ -1090,7 +1104,7 @@ class VaultFolderTest(StorageCase):
         prof = profile.create("plain")
         root = storage.Container(prof.path).root
         os.symlink(self.tmp / "nowhere", root)
-        sshfs = b"36 35 0:99 / " + os.fsencode(str(prof.path.resolve())) + b" rw,nosuid - fuse.sshfs host:/home rw\n"
+        sshfs = b"36 35 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw\n"
         request = {"op": "lock-on-exit", "path": str(prof.path)}
         with (
             mock.patch.object(storage, "mountinfo_lines", return_value=sshfs.split(b"\n")),
@@ -1156,7 +1170,7 @@ class VaultFolderTest(StorageCase):
 
     def _own_volume_row(self, prof: profile.Profile, mount_id: bytes, parent: bytes) -> bytes:
         box = storage.Container(prof.path)
-        target, source = os.fsencode(str(prof.path.resolve())), os.fsencode(str(box.cipher))
+        target, source = mount_field(prof.path), escape_mount_field(os.fsencode(str(box.cipher)))
         return mount_id + b" " + parent + b" 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs " + source + b" rw"
 
     def test_lock_on_exit_with_the_vault_folder_refused_watches_no_file_system_mounted_over_its_volume(self):
@@ -1166,7 +1180,7 @@ class VaultFolderTest(StorageCase):
         prof = profile.create("work")
         os.symlink(self.tmp / "nowhere", storage.Container(prof.path).root)
         own = self._own_volume_row(prof, b"40", b"35")
-        sshfs = b"41 40 0:99 / " + os.fsencode(str(prof.path.resolve())) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        sshfs = b"41 40 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
         request = {"op": "lock-on-exit", "path": str(prof.path)}
         with (
             mock.patch.object(storage, "mountinfo_lines", return_value=[own, sshfs]),
@@ -1207,17 +1221,8 @@ class VaultFolderTest(StorageCase):
         ):
             yield calls
 
-    @staticmethod
-    def _mount_field(path: Path) -> bytes:
-        """A path as the kernel writes it in the mount table: a space, tab, newline or backslash as an octal escape, so
-        that a TMPDIR with a space in it still makes rows the real parser reads (#996 review)."""
-        field = os.fsencode(str(path.resolve()))
-        for byte, escape in ((b"\\", b"\\134"), (b" ", b"\\040"), (b"\t", b"\\011"), (b"\n", b"\\012")):
-            field = field.replace(byte, escape)
-        return field
-
     def _sshfs_row(self, prof: profile.Profile) -> bytes:
-        return b"36 35 0:99 / " + self._mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        return b"36 35 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
 
     def test_the_faked_mount_table_reads_and_unmounts_a_folder_whose_path_has_a_space(self):
         # The #970 tests' rows are written as the kernel writes them, and their fusermount finds them again by the
@@ -1227,7 +1232,7 @@ class VaultFolderTest(StorageCase):
         spaced = prof.path.with_name("a spaced\\folder")
         os.rename(prof.path, spaced)
         box = storage.Container(spaced)
-        with self._mount_table(b"36 35 0:99 / " + self._mount_field(spaced) + b" rw - fuse.sshfs host:/home rw") as calls:
+        with self._mount_table(b"36 35 0:99 / " + mount_field(spaced) + b" rw - fuse.sshfs host:/home rw") as calls:
             self.assertTrue(box.mounted())
             subprocess.run(["fusermount3", "-u", str(spaced)], check=False)
             self.assertEqual(calls, [["-u", str(spaced)]])
@@ -1300,7 +1305,7 @@ class VaultFolderTest(StorageCase):
                     prof, _ = self.encrypted_profile(f"open-{int(covered)}-{number}")
                     root = storage.Container(prof.path).root
                     os.rename(root, root.with_name(root.name + ".aside"))
-                    target = self._mount_field(prof.path)
+                    target = mount_field(prof.path)
                     rows = [b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
                     if covered:
                         rows.append(b"41 40 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home rw")
@@ -1351,7 +1356,7 @@ class VaultFolderTest(StorageCase):
         # writes it: only serves_own_volume() unescapes and decodes a source, to compare it (#996 review, round 3).
         prof = profile.create("sources")
         box = storage.Container(prof.path)
-        target = self._mount_field(prof.path)
+        target = mount_field(prof.path)
         rows = (
             b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs /else\\040where/cipher rw",
             b"41 40 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home\\040dir rw",
@@ -1374,12 +1379,12 @@ class VaultFolderTest(StorageCase):
     # -- #984: status, the run path and an unlock of an open profile go by the mount's type ------------------------
 
     def _gocryptfs_row(self, prof: profile.Profile, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
-        target, cipher = self._mount_field(prof.path), self._mount_field(storage.Container(prof.path).cipher)
+        target, cipher = mount_field(prof.path), mount_field(storage.Container(prof.path).cipher)
         return mount_id + b" " + parent + b" 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs " + cipher + b" rw"
 
     def _other_mounts(self, prof: profile.Profile) -> dict[str, list[bytes]]:
         """Another file system at P: alone, and over the profile's volume there."""
-        over = b"41 40 0:99 / " + self._mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        over = b"41 40 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
         return {"alone": [self._sshfs_row(prof)], "over the volume": [self._gocryptfs_row(prof), over]}
 
     def test_status_reads_another_file_system_at_a_protected_profiles_folder_as_locked(self):
@@ -1527,7 +1532,7 @@ class VaultFolderTest(StorageCase):
         again = box.load_vault()
         again.unlock_password(PASSWORD)
         self.addCleanup(again.lock)
-        cover = b"999 998 0:99 / " + self._mount_field(box.mountpoint) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        cover = b"999 998 0:99 / " + mount_field(box.mountpoint) + b" rw,nosuid - fuse.sshfs host:/home rw"
         covered, real_open, real_lines = [], os.open, storage.mountinfo_lines
 
         def opening(path, flags, *args, **kwargs):  # the cover comes as P is opened for the check
@@ -1994,8 +1999,8 @@ class OverlappingUnlockTest(StorageCase):
         spaced.mkdir()
         table = (
             b"36 35 98:0 / /mnt/disk\xe9 rw,noatime - ext4 /dev/sdb1 rw\n"
-            + b"37 35 98:0 / " + os.fsencode(str(odd)) + b" rw - fuse.gocryptfs /x\xff rw\n"
-            + b"38 35 98:0 / " + os.fsencode(str(spaced)).replace(b" ", b"\\040") + b" rw - fuse.gocryptfs /y rw\n"
+            + b"37 35 98:0 / " + mount_field(odd) + b" rw - fuse.gocryptfs /x\xff rw\n"
+            + b"38 35 98:0 / " + mount_field(spaced) + b" rw - fuse.gocryptfs /y rw\n"
         )  # fmt: skip
         real = Path.read_bytes
 
