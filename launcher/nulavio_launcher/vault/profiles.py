@@ -234,7 +234,10 @@ def status(prof: profile.Profile) -> dict:
     if not box.vault_path.exists():
         return {"profile": prof.name, "encrypted": False}
     vault = box.load_vault()
-    mounted = box.mounted()
+    # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
+    # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
+    # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.
+    mounted, other = box.mount_kinds()  # one read of the mount table: never two flags from two moments (#1011 review)
     running = bool(mounted and prof.running_pid())
     pending = vault.pending_recovery_code()
     unconfirmed = pending["new"] if pending else None  # a new recovery code not typed back yet (#187)
@@ -242,6 +245,7 @@ def status(prof: profile.Profile) -> dict:
         "profile": prof.name, "encrypted": True, "locked": not mounted, "running": running,
         # Unlocked with no engine: left open by `nulavio vault unlock` or by a crash.
         "open_without_engine": mounted and not running,
+        **({"other_mount": True} if other else {}),
         "methods": [{"id": e.id, "method": e.method, "label": e.label, "created": e.created,
                      **({"unconfirmed": True} if e.id == unconfirmed else {})} for e in vault.envelopes()],
         "protection": vault.protection_states(),

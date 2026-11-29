@@ -336,6 +336,8 @@ def _status(args) -> int:
             print(f"{item['profile']:16} not encrypted")
             continue
         state = "locked" if item["locked"] else "OPEN (no engine running)" if item["open_without_engine"] else "unlocked"
+        if item.get("other_mount"):  # #984: another file system at the profile's folder, never read as its volume
+            state += ", other mount"
         methods = ", ".join(m["method"] + (" (new, not confirmed)" if m.get("unconfirmed") else "") for m in item["methods"])
         print(f"{item['profile']:16} {state:26} methods: {methods}   protection: {', '.join(item['protection'])}")
         key = item.get("key") or {}
