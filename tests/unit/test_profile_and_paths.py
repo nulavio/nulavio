@@ -161,7 +161,22 @@ class ProfileTest(TempHome):
         with self.assertRaises(paths.UnsafePathError):
             profile.prepare_for_launch(prof, {"engine": "Engine 1", "filter": ""})
         self.assertEqual(other.settings_path.read_bytes(), other_settings)
-        self.assertEqual(doctor.check_seeds(prof), [], "doctor goes on; its profile check reports the profile")
+        # doctor goes on, and says what stops `run` (#947).
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in doctor.check_seeds(prof)],
+            [("work settings", "fail", f"refusing to use symlink: {prof.meta_dir}")],
+        )
+        # Also when nothing is at the link's end: a dangling link, or a folder with no settings (#963).
+        empty = self.home / "empty"
+        empty.mkdir()
+        for target in (self.home / "gone", empty):
+            with self.subTest(target=target.name):
+                prof.meta_dir.unlink()
+                prof.meta_dir.symlink_to(target)
+                self.assertEqual(
+                    [(c.name, c.status, c.detail) for c in doctor.check_seeds(prof)],
+                    [("work settings", "fail", f"refusing to use symlink: {prof.meta_dir}")],
+                )
 
     def test_the_preview_theme_is_removed_only_from_the_profiles_own_chrome_folder(self):
         prof, other = self.make(), self.make("other")
@@ -894,6 +909,133 @@ class MalformedInputTest(TempHome):
         self.assertIn("'pending_prefs'", checks[0].detail)
         self.prof.settings_path.unlink()  # a profile not set up, or a locked protected one
         self.assertEqual(doctor.check_seeds(self.prof), [])
+
+    def test_doctor_reports_settings_it_cannot_open_and_not_missing_ones(self):
+        # #947: settings that are there but cannot be read stop `run`, so doctor fails the profile too.
+        settings = self.prof.settings_path
+        denied = PermissionError(13, "Permission denied", str(settings))
+        with mock.patch.object(paths, "read_private_file", side_effect=denied):  # mode 000, as root sees it too
+            checks = doctor.check_seeds(self.prof)
+        self.assertEqual(
+            [(c.area, c.name, c.status, c.detail) for c in checks],
+            [("profile", "work settings", "fail", f"{settings}: Permission denied")],
+        )
+        settings.unlink()
+        settings.mkdir()  # a folder in its place
+        checks = doctor.check_seeds(self.prof)
+        self.assertEqual([(c.area, c.name, c.status) for c in checks], [("profile", "work settings", "fail")])
+        # Python's file object refuses the folder (EISDIR) before read_private_file's own check would.
+        self.assertIn(checks[0].detail, (f"{settings}: Is a directory", f"not a regular file: {settings}"))
+        settings.rmdir()  # a profile not set up
+        self.assertEqual(doctor.check_seeds(self.prof), [])
+        # The error of the open is the one reported, with no second look at the path (#963 round 2): settings gone
+        # since, or a regular file in place of the nulavio/ folder, which `run` refuses (ENOTDIR).
+        with mock.patch.object(paths, "read_private_file", side_effect=denied):
+            checks = doctor.check_seeds(self.prof)
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in checks], [("work settings", "fail", f"{settings}: Permission denied")]
+        )
+        self.prof.meta_dir.rmdir()
+        self.prof.meta_dir.write_text("")
+        self.prof.meta_dir.chmod(0o700)
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in doctor.check_seeds(self.prof)],
+            [("work settings", "fail", f"{settings}: Not a directory")],
+        )
+        self.prof.meta_dir.unlink()
+        shutil.rmtree(self.prof.path)
+        self.prof.path.mkdir(mode=0o500)  # a locked protected profile: its empty, read-only mount point
+        try:
+            self.assertEqual(doctor.check_seeds(self.prof), [])
+        finally:
+            os.chmod(self.prof.path, 0o700)
+
+    def test_doctor_reports_settings_it_cannot_open_under_a_path_that_is_not_utf8(self):
+        # #963 round 3: a byte that is not UTF-8 in NULAVIO_HOME comes as a lone surrogate; the report stays UTF-8.
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": os.fsdecode(bytes(self.home) + b"-\xff")}):
+            prof = profile.create("odd")
+            denied_error = PermissionError(13, "Permission denied", str(prof.settings_path))
+            with mock.patch.object(paths, "read_private_file", side_effect=denied_error):
+                denied = doctor.check_seeds(prof)
+            shutil.rmtree(prof.meta_dir)
+            prof.meta_dir.symlink_to(self.home)
+            linked = doctor.check_seeds(prof)
+        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        self.assertEqual(
+            [(c.name, c.status, c.detail) for c in denied + linked],
+            [
+                ("odd settings", "fail", f"{shown}/nulavio/settings.json: Permission denied"),
+                ("odd settings", "fail", f"refusing to use symlink: {shown}/nulavio"),
+            ],
+        )
+        self.assertIn("-\\xff/", shown)
+        doctor.to_json(denied + linked).encode("utf-8")  # what `doctor --json` prints
+
+    def test_an_explicit_null_extension_name_or_version_is_reported(self):
+        # #947: a key that is there with null is damaged, like a number; a key that is not there is not.
+        for entry in ({"version": None, "defaultLocale": {"name": "X"}}, {"version": "1", "defaultLocale": {"name": None}}):
+            with self.subTest(entry=entry):
+                registry = {"addons": [{"id": "x@y", "type": "extension", "location": "app-profile", "active": True, **entry}]}
+                self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
+                code, out, said = self.cli("extensions", "list", "--profile", "work")
+                self.assertEqual(code, 1, said)
+                self.assertOneLineError(said, "extensions.json", "x@y", "not text")
+        registry = {"addons": [{"id": "x@y", "type": "extension", "location": "app-profile", "defaultLocale": {}}]}
+        self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
+        code, out, said = self.cli("extensions", "list", "--profile", "work")
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn(["(unpinned)", "?", "x@y"], [line.split() for line in out.splitlines()])
+
+    def test_a_missing_host_does_not_hide_a_malformed_extension_list(self):
+        # #947: reinstalling the host does not make this manifest usable, so its own list is named too.
+        manifest = self.home / "h.json"
+        bad_list = "unreadable manifest: 'allowed_extensions' is not a list of strings"
+        for listed in ("null", '"abc"', "[1]"):
+            with self.subTest(listed=listed):
+                manifest.write_text(f'{{"name": "h", "path": "/nonexistent/host", "allowed_extensions": {listed}}}')
+                check = doctor._check_manifest(manifest)
+                self.assertEqual((check.status, check.detail), ("warn", f"host binary missing: /nonexistent/host; {bad_list}"))
+                with mock.patch.object(doctor.os, "stat", side_effect=PermissionError(13, "Permission denied")):
+                    check = doctor._check_manifest(manifest)
+                self.assertEqual(
+                    (check.status, check.detail),
+                    ("warn", f"host binary cannot be inspected: /nonexistent/host: Permission denied; {bad_list}"),
+                )
+
+    def test_profile_list_names_a_settings_folder_link_into_a_folder_it_cannot_enter(self):
+        # #947: on Python 3.11 to 3.13, Path.is_symlink() and Path.exists() raise PermissionError for a path through
+        # a link into a folder this user cannot enter; 3.14 says False. Those versions are reproduced here, for root
+        # too, who enters every folder.
+        profile.create("other")
+        meta = profile.get("other").meta_dir
+        shutil.rmtree(meta)
+        locked = self.home / "locked"
+        locked.mkdir(mode=0o700)
+        meta.symlink_to(locked)
+        real_is_symlink, real_exists = Path.is_symlink, Path.exists
+
+        def through_link(path: Path) -> None:
+            if meta in path.parents:
+                raise PermissionError(13, "Permission denied", str(path))
+
+        def is_symlink(path: Path) -> bool:
+            through_link(path)
+            return real_is_symlink(path)
+
+        def exists(path: Path, *args, **kwargs) -> bool:
+            through_link(path)
+            return real_exists(path, *args, **kwargs)
+
+        os.chmod(locked, 0)
+        try:
+            with mock.patch.object(Path, "is_symlink", is_symlink), mock.patch.object(Path, "exists", exists):
+                code, out, said = self.cli("profile", "list")
+        finally:
+            os.chmod(locked, 0o700)
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, f"refusing to use symlink: {meta}")
+        self.assertNotIn("settings.json", said)
+        self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
     def test_json_nested_deeper_than_the_decoder_goes_is_unreadable(self):
         deep = "[" * 200000 + "]" * 200000

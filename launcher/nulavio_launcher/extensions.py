@@ -192,6 +192,10 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
             locale = addon.get("defaultLocale")
             name = locale.get("name") if isinstance(locale, dict) else None
             version = addon.get("version")
+            # A key that is there is damaged unless its value is text: an explicit null too, not only a number (#947).
+            present = ([name] if isinstance(locale, dict) and "name" in locale else []) + (
+                [version] if "version" in addon else []
+            )
             found[addon["id"]] = {
                 "id": addon["id"],
                 "name": name if paths.is_text(name) else addon["id"],
@@ -199,7 +203,7 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
                 # registered yet (#675).
                 "version": version if paths.is_text(version) else None,
                 # A name or version present but not text is a damaged entry: `extensions list` says so and exits 1.
-                "malformed": not all(value is None or paths.is_text(value) for value in (name, version)),
+                "malformed": not all(paths.is_text(value) for value in present),
                 "active": bool(addon.get("active")),
                 "registered": True,
                 # Engines with autoDisableScopes covering the profile (Mozilla's own builds)
