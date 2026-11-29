@@ -1024,6 +1024,17 @@ class RealBubblewrapTest(unittest.TestCase):
         for variable in ("WAYLAND_DISPLAY", "DISPLAY", "NULAVIO_HOME"):
             os.environ.pop(variable, None)
 
+    def mkdtemp(self, prefix: str) -> Path:
+        """A fixture folder in $TMPDIR, removed after the test. Resolved, as WrapTest's root (#961): a $TMPDIR through
+        a link would add a hidden link of its own to every walk, and the refusals name the resolved paths (#967).
+        Only these: the runtime and /dev/shm folders keep the path the test is about (OpenCodeReview round 1 on #997).
+        $TMPDIR is resolved before the folder is made: a resolve() that raises (a link loop, Python 3.11 and 3.12)
+        leaves nothing behind, and the removal names the folder itself, not a path through a link that may change
+        (OpenCodeReview rounds 2 and 3 on #997)."""
+        folder = Path(tempfile.mkdtemp(prefix=prefix, dir=Path(tempfile.gettempdir()).resolve()))
+        self.addCleanup(shutil.rmtree, folder, True)
+        return folder
+
     def test_a_confined_program_reaches_no_session_socket_and_no_other_profile(self):
         # The fixture stands in for the session's runtime folder. It is made inside the real one where there is
         # one, so nothing but the confinement hides it; otherwise in /dev/shm, which is the host's without it.
@@ -1031,6 +1042,7 @@ class RealBubblewrapTest(unittest.TestCase):
         base = next((Path(p) for p in runtime if p.startswith("/") and os.access(p, os.W_OK)), Path("/dev/shm"))
         if not base.is_dir():
             self.skipTest("no runtime folder and no /dev/shm here")
+        # Not resolved: through a short link to a long folder, the resolved socket paths can be too long to connect.
         run = Path(tempfile.mkdtemp(prefix="nv-confine-", dir=base))
         self.addCleanup(shutil.rmtree, run, True)
         sockets = {name: listen(run / name) for name in ("wayland-7", "pipewire-0", "bus", "systemd/private",
@@ -1043,8 +1055,7 @@ class RealBubblewrapTest(unittest.TestCase):
             folder.mkdir(parents=True)
         (other / "cookies.sqlite").write_text("artificial\n")
         os.environ.update(XDG_RUNTIME_DIR=str(run), WAYLAND_DISPLAY="wayland-7", NULAVIO_HOME=str(nulavio))
-        home = Path(tempfile.mkdtemp(prefix="nv-confine-home-"))
-        self.addCleanup(shutil.rmtree, home, True)
+        home = self.mkdtemp(prefix="nv-confine-home-")
         args = confine.wrap([sys.executable, "-I", "-c", CONNECT, *(str(run / n) for n in sockets)],
                             profile_dir=profile, engine_dir=Path(sys.executable).resolve().parent, home=home,
                             binary=confine.bwrap())  # fmt: skip
@@ -1061,10 +1072,10 @@ class RealBubblewrapTest(unittest.TestCase):
     def test_the_host_shared_memory_folder_is_not_shared(self):
         if not Path("/dev/shm").is_dir():
             self.skipTest("no /dev/shm here")
+        # Not resolved: where /dev/shm is a link, its target is another folder that the probe would look at.
         marker = Path(tempfile.mkdtemp(prefix="nv-confine-", dir="/dev/shm"))
         self.addCleanup(shutil.rmtree, marker, True)
-        home = Path(tempfile.mkdtemp(prefix="nv-confine-home-"))
-        self.addCleanup(shutil.rmtree, home, True)
+        home = self.mkdtemp(prefix="nv-confine-home-")
         (home / "p").mkdir()
         written = Path(f"{marker}.inside")
         self.addCleanup(written.unlink, missing_ok=True)
@@ -1077,8 +1088,7 @@ class RealBubblewrapTest(unittest.TestCase):
         self.assertFalse(written.exists(), "a write in /dev/shm reached the host")
 
     def test_a_confined_program_sees_no_host_terminal_input_device_or_ipc_segment(self):
-        home = Path(tempfile.mkdtemp(prefix="nv-confine-home-"))
-        self.addCleanup(shutil.rmtree, home, True)
+        home = self.mkdtemp(prefix="nv-confine-home-")
         (home / "p").mkdir()
         primary, secondary = os.openpty()  # another terminal of the session
         self.addCleanup(os.close, primary)
@@ -1120,8 +1130,7 @@ class RealBubblewrapTest(unittest.TestCase):
         self.assertEqual(probe.returncode, confine.NAMESPACES_REFUSED, probe.stderr)
 
     def test_a_confined_program_sees_only_the_profile_and_downloads(self):
-        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = self.mkdtemp(prefix="nv-confine-real-")
         home, profile = tmp / "home", tmp / "home/.local/share/nulavio/data/profiles/p"
         profile.mkdir(parents=True)
         (home / ".ssh").mkdir()
@@ -1150,8 +1159,7 @@ class RealBubblewrapTest(unittest.TestCase):
     def test_files_written_through_linked_downloads_and_data_folders_land_in_the_real_folders(self):
         # #711: ~/Downloads and ~/.local/share as links to another disk. Without the second bind the writes go to
         # empty in-memory folders and are lost.
-        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = self.mkdtemp(prefix="nv-confine-real-")
         home, disk = tmp / "home", tmp / "disk"
         (disk / "Downloads").mkdir(parents=True)
         (disk / "share/nulavio/data/profiles/p").mkdir(parents=True)
@@ -1170,8 +1178,7 @@ class RealBubblewrapTest(unittest.TestCase):
     def test_a_home_folder_that_is_a_hidden_link_keeps_downloads_and_its_settings(self):
         # #722, as reported: $HOME a link in a hidden folder (`users` stands in for /home). Without the binds at $HOME
         # the download goes to an empty in-memory folder and the desktop's settings are not there.
-        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = self.mkdtemp(prefix="nv-confine-real-")
         real, users = tmp / "realhome", tmp / "users"
         (real / ".config").mkdir(parents=True)
         (real / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
@@ -1199,8 +1206,7 @@ class RealBubblewrapTest(unittest.TestCase):
 
     def test_a_plain_downloads_in_a_read_only_setting_under_a_hidden_home_link_starts_and_writes(self):
         # OpenCodeReview round 3 on #950: the writable Downloads over the read-only copy of ~/.fonts at $HOME.
-        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = self.mkdtemp(prefix="nv-confine-real-")
         real, users = tmp / "realhome", tmp / "users"
         (real / ".config").mkdir(parents=True)
         (real / ".fonts/Downloads").mkdir(parents=True)
@@ -1228,8 +1234,7 @@ class RealBubblewrapTest(unittest.TestCase):
         # Twice: the profile at its own path, and reached through a link in the home folder.
         for linked in (False, True):
             with self.subTest(linked=linked):
-                tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-                self.addCleanup(shutil.rmtree, tmp, True)
+                tmp = self.mkdtemp(prefix="nv-confine-real-")
                 home, disk = tmp / "home", tmp / "disk"
                 (home / ".config").mkdir(parents=True)
                 (disk / "Downloads").mkdir(parents=True)
@@ -1241,7 +1246,9 @@ class RealBubblewrapTest(unittest.TestCase):
                     profile = home / ".local/share/nulavio/data/profiles/p"
                     profile.mkdir(parents=True)
                 (profile / "Downloads").symlink_to(disk / "Downloads")
-                (home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{profile}/Downloads"\n')
+                # $HOME, as the desktop writes it: the resolved fixture path may hold a quote or a line break.
+                (home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="$HOME/{profile.relative_to(home)}/Downloads"\n')
+                self.assertEqual(confine.download_dir(home), profile / "Downloads")
                 write = [sys.executable, "-I", "-c", WRITE, "profile", str(profile), "downloads",
                          str(profile / "Downloads")]  # fmt: skip
                 args = confine.wrap(write, profile_dir=profile, engine_dir=Path(sys.executable).resolve().parent,
@@ -1266,8 +1273,7 @@ class RealBubblewrapTest(unittest.TestCase):
     def linked_home(self, name: str) -> tuple[Path, Path, str]:
         """A home with ~/<name> a link to a folder k levels down, where k '..' lead to the home on the host but to
         / inside (from the put-back's mount point): the layouts the independent review found (#719)."""
-        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = self.mkdtemp(prefix="nv-confine-real-")
         home = tmp / "home"
         k = len(home.parts)  # the home folder's depth, plus one
         folder = home.joinpath("dotfiles", *["gui"] * (k - 2), name.lstrip("."))
@@ -1301,8 +1307,7 @@ class RealBubblewrapTest(unittest.TestCase):
     def test_an_engine_in_the_home_folder_or_above_it_is_refused_not_started(self):
         # #712: with the engine's folder put back read-only at the home folder or above it, a confined program read
         # the hidden home folder's files.
-        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = self.mkdtemp(prefix="nv-confine-real-")
         home = tmp / "home"
         profile = home / ".local/share/nulavio/data/profiles/p"
         for folder in (profile, home / ".config", home / ".ssh"):
@@ -1317,8 +1322,7 @@ class RealBubblewrapTest(unittest.TestCase):
     def test_an_engine_folder_inside_the_home_folder_starts_read_only_and_hides_the_rest(self):
         # What keeps working beside #712: an engine unpacked in a folder of its own in the home folder.
         # Resolved: a $TMPDIR that is a link under /home is not there inside, and the shell gets these paths (OCR on #779).
-        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-")).resolve()
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = self.mkdtemp(prefix="nv-confine-real-")
         home = tmp / "home"
         profile, engine = home / ".local/share/nulavio/data/profiles/p", home / "nulavio"
         for folder in (profile, engine, home / ".config", home / ".ssh"):
@@ -1343,8 +1347,7 @@ class RealBubblewrapTest(unittest.TestCase):
         # there failed the start ("Can't mount on symlink destination") or wrote into the read-only put-back.
         for variant in ("an absolute link", "a relative link", "a plain folder"):
             with self.subTest(variant):
-                tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-                self.addCleanup(shutil.rmtree, tmp, True)
+                tmp = self.mkdtemp(prefix="nv-confine-real-")
                 home, disk = tmp / "home", tmp / "disk"
                 for folder in (home / "nv/data/profiles/p", home / ".config", disk / "share/fonts/rel", disk / "dl"):
                     folder.mkdir(parents=True)
@@ -1361,8 +1364,7 @@ class RealBubblewrapTest(unittest.TestCase):
 
     def test_a_downloads_folder_with_no_link_in_a_read_only_put_back_starts_and_writes(self):
         # A2 with real bubblewrap: ~/.fonts a plain folder, Downloads in it; this works on main and keeps working.
-        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-        self.addCleanup(shutil.rmtree, tmp, True)
+        tmp = self.mkdtemp(prefix="nv-confine-real-")
         home = tmp / "home"
         profile = home / "nv/data/profiles/p"
         for folder in (profile, home / ".config", home / ".fonts/Downloads"):
@@ -1380,8 +1382,7 @@ class RealBubblewrapTest(unittest.TestCase):
         # ~/Downloads as a relative link, as a link to a link, and Downloads as the profile itself or inside it.
         for layout in ("a relative link", "a link to a link", "the profile", "inside the profile"):
             with self.subTest(layout):
-                tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
-                self.addCleanup(shutil.rmtree, tmp, True)
+                tmp = self.mkdtemp(prefix="nv-confine-real-")
                 home, disk = tmp / "home", tmp / "disk"
                 profile = home / ".local/share/nulavio/data/profiles/p"
                 for folder in (profile, home / ".config", disk / "dl"):
@@ -1393,8 +1394,10 @@ class RealBubblewrapTest(unittest.TestCase):
                     (home / "Downloads").symlink_to(home / "middle")
                 else:
                     value = profile if layout == "the profile" else profile / "dl"
-                    (home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{value}"\n')
+                    (home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="$HOME/{value.relative_to(home)}"\n')
                 downloads = confine.download_dir(home)
+                intended = {"the profile": profile, "inside the profile": profile / "dl"}.get(layout, home / "Downloads")
+                self.assertEqual(downloads, intended, "the setting is the one the layout is about")
                 write = [sys.executable, "-I", "-c", WRITE, "profile", str(profile), "downloads", str(downloads)]
                 args = confine.wrap(write, profile_dir=profile, engine_dir=Path(sys.executable).resolve().parent,
                                     home=home, binary=confine.bwrap())  # fmt: skip
@@ -1402,6 +1405,44 @@ class RealBubblewrapTest(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(run.stdout.split(), ["profile-ok", "downloads-ok"])
                 self.assertTrue((downloads.resolve() / "written").exists())
+
+
+class RealBubblewrapFixtureTest(unittest.TestCase):
+    """The fixture helper itself, which runs without bubblewrap."""
+
+    def test_no_fixture_folder_is_left_when_resolving_tmpdir_fails(self):
+        # OpenCodeReview rounds 2 and 3 on #997: on Python 3.11 and 3.12, resolve() raises on a link loop. $TMPDIR
+        # is resolved before mkdtemp() now, so a failed resolve leaves no folder behind to remove.
+        parent = Path(tempfile.mkdtemp(prefix="nv-confine-fixture-", dir=Path(tempfile.gettempdir()).resolve()))
+        self.addCleanup(shutil.rmtree, parent, True)
+        case = RealBubblewrapTest("test_a_confined_program_reaches_no_session_socket_and_no_other_profile")
+        with (
+            mock.patch.object(tempfile, "tempdir", str(parent)),
+            mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")),
+            self.assertRaises(RuntimeError),
+        ):
+            case.mkdtemp("nv-confine-real-")
+        self.assertEqual(list(parent.iterdir()), [], "no folder is made when resolving $TMPDIR fails")
+        case.doCleanups()
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_a_fixture_folder_is_removed_even_when_the_tmpdir_link_is_repointed(self):
+        # OpenCodeReview round 3 on #997: the removal names the folder itself, not a path through the $TMPDIR link,
+        # as the engine-folder test did on main before the helper.
+        parent = Path(tempfile.mkdtemp(prefix="nv-confine-fixture-", dir=Path(tempfile.gettempdir()).resolve()))
+        self.addCleanup(shutil.rmtree, parent, True)
+        (parent / "a").mkdir()
+        (parent / "b").mkdir()
+        link = parent / "tmp"
+        link.symlink_to("a")
+        case = RealBubblewrapTest("test_a_confined_program_reaches_no_session_socket_and_no_other_profile")
+        with mock.patch.object(tempfile, "tempdir", str(link)):
+            folder = case.mkdtemp("nv-confine-real-")
+        self.assertEqual(folder.parent, parent / "a")
+        link.unlink()
+        link.symlink_to("b")
+        case.doCleanups()
+        self.assertEqual(list((parent / "a").iterdir()), [], "the folder is removed after the test")
 
 
 if __name__ == "__main__":
