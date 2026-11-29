@@ -54,12 +54,104 @@ class StorageDetectionTest(unittest.TestCase):
             self.assertEqual(temporary.filesystem_type(Path("/mnt/my disk/p"), MOUNTINFO), "ext4")
             self.assertEqual(temporary.filesystem_type(Path("/tmpfoo/p"), MOUNTINFO), "btrfs")  # not under /tmp
 
+    def test_a_mount_point_name_in_another_encoding_or_with_a_non_breaking_space(self):
+        # Another disk mounted under a name that is not UTF-8 stopped every temporary profile with a
+        # UnicodeDecodeError, and a name with a non-breaking space was split there, so the disk's type was misread
+        # (here as the runtime directory's tmpfs, "kept in memory"). The mount table is read as paths are, and its
+        # fields are split on the spaces the kernel escapes only, as the Vault reads it (#942).
+        nbsp = "/run/user/1000/a\xa0b".encode()  # a name written in UTF-8, read back as paths are (os.fsdecode)
+        table = (
+            b"22 1 259:3 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw\n"
+            b"29 22 0:89 / /run/user/1000 rw,nosuid,nodev - tmpfs tmpfs rw,mode=700\n"
+            b"40 22 0:50 / /mnt/disk\xe9 rw,relatime - ext4 /dev/sdb1 rw\n"
+            b"41 29 0:51 / " + nbsp + b" rw,relatime - ext4 /dev/sdc1 rw\n"
+        )
+        real_bytes, real_text = Path.read_bytes, Path.read_text
+
+        def read_bytes(path):
+            return table if str(path) == "/proc/self/mountinfo" else real_bytes(path)
+
+        def read_text(path, *args, **kwargs):  # as the kernel's file reads in UTF-8
+            return table.decode() if str(path) == "/proc/self/mountinfo" else real_text(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(Path, "read_text", read_text),
+            mock.patch("os.path.realpath", side_effect=lambda p: str(p)),
+        ):
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/nulavio/t")), "tmpfs")
+            self.assertEqual(temporary.filesystem_type(Path(os.fsdecode(b"/mnt/disk\xe9/p"))), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path(os.fsdecode(nbsp) + "/p")), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path("/home/u/.cache/nulavio")), "btrfs")
+
+    def test_an_escaped_byte_inside_a_multibyte_character_is_unescaped_before_decoding(self):
+        # In a filesystem encoding whose second byte of a character may be a backslash (GBK, Big5, Shift-JIS: 83 5c),
+        # the kernel escapes that byte as \134. Decoding the row first took the escape's backslash into the character
+        # and left "134" in the name, so the disk below read as the runtime directory's tmpfs, "kept in memory". The
+        # field is unescaped as bytes, then decoded (#951 review, round 2).
+        def fsdecode(value):
+            return value.decode("gbk", "surrogateescape") if isinstance(value, bytes) else value
+
+        table = (
+            b"29 22 0:89 / /run/user/1000 rw,nosuid,nodev - tmpfs tmpfs rw,mode=700\n"
+            b"41 29 0:51 / /run/user/1000/\x83\\134 rw,relatime - ext4 /dev/sdc1 rw\n"
+        )
+        real_bytes = Path.read_bytes
+
+        def read_bytes(path):
+            return table if str(path) == "/proc/self/mountinfo" else real_bytes(path)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch("os.fsdecode", fsdecode),
+            mock.patch("os.path.realpath", side_effect=lambda p: str(p)),
+        ):
+            self.assertEqual(temporary.filesystem_type(Path(fsdecode(b"/run/user/1000/\x83\\") + "/p")), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/p")), "tmpfs")
+
+    def test_a_non_breaking_space_in_a_mount_point_name_does_not_split_it(self):
+        # The same table as text, as a caller passes it: only the space the kernel escapes separates fields (#942).
+        # The text is encoded as paths are, so the name must be one this filesystem encoding can hold (not in GBK).
+        try:
+            os.fsencode("\xa0")
+        except UnicodeEncodeError:
+            self.skipTest("the filesystem encoding has no non-breaking space")
+        table = MOUNTINFO + "42 29 0:52 / /run/user/1000/a\xa0b rw,relatime - ext4 /dev/sdc1 rw\n"
+        with mock.patch("os.path.realpath", side_effect=lambda p: str(p)):
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/a\xa0b/p"), table), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/a/p"), table), "tmpfs")
+
     def test_swap_on_disk(self):
         header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
         self.assertFalse(temporary.swap_on_disk(header))
         self.assertFalse(temporary.swap_on_disk(header + "/dev/zram0 partition 8388604 0 100\n"))
         self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0 partition 1 0 100\n/swapfile file 1 0 -2\n"))
         self.assertTrue(temporary.swap_on_disk(header + "/dev/nvme0n1p2 partition 1 0 -2\n"))
+
+    def test_only_a_zram_device_is_swap_in_memory(self):
+        # A swap file is on whatever disk holds it, whatever its path starts with: only a zram partition is in
+        # memory (#951 review, round 1). /proc/swaps separates its columns with spaces and tabs only.
+        header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+        self.assertFalse(temporary.swap_on_disk(header + "/dev/zram0\t\tpartition\t8388604\t0\t100\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram-disk/swapfile file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0/swapfile file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0\xa0partition file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram1p1 partition 1 0 -2\n"))
+
+    def test_a_swap_file_named_in_another_encoding_is_swap_on_disk(self):
+        # /proc/swaps lists a swap file by its name, which need not be UTF-8: read as paths are, it is a swap on
+        # disk, not an error that stops the temporary profile (#942).
+        swaps = b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/swap\xe9 file 1 0 -2\n"
+        real_bytes, real_text = Path.read_bytes, Path.read_text
+
+        def read_bytes(path):
+            return swaps if str(path) == "/proc/swaps" else real_bytes(path)
+
+        def read_text(path, *args, **kwargs):  # as the kernel's file reads in UTF-8
+            return swaps.decode() if str(path) == "/proc/swaps" else real_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_bytes", read_bytes), mock.patch.object(Path, "read_text", read_text):
+            self.assertTrue(temporary.swap_on_disk())
 
 
 class TempHome(unittest.TestCase):

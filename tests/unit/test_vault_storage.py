@@ -1043,6 +1043,48 @@ class OverlappingUnlockTest(StorageCase):
             self.assertTrue(storage.Container(spaced).mounted())
             self.assertFalse(storage.Container(self.tmp / "work").mounted())
 
+    def test_an_escaped_byte_inside_a_multibyte_character_is_unescaped_before_decoding(self):
+        # In a filesystem encoding whose second byte of a character may be a backslash (GBK, Big5, Shift-JIS: 83 5c),
+        # the kernel escapes that byte as \134. Decoding the row first took the escape's backslash into the character
+        # and left "134" in the name: a mounted profile and its volume's FUSE source were missed. The fields are
+        # unescaped as bytes, then decoded (#951 review, round 2). The paths are synthetic, under a fixed ASCII
+        # prefix, and resolve to themselves: the host's TMPDIR (an emoji, a space) and its filesystem encoding stay
+        # out of the GBK rows (#951 review, round 3).
+        def fsdecode(value):
+            return value.decode("gbk", "surrogateescape") if isinstance(value, bytes) else value
+
+        def escaped(path):
+            return str(path).encode("gbk", "surrogateescape").replace(b"\\", b"\\134")
+
+        prefix = "/nulavio-synthetic"
+        box = storage.Container(Path(prefix + fsdecode(b"/\x83\\")))
+        moved = storage.Container(Path(prefix + fsdecode(b"/\x83\\x")))
+        table = (
+            b"36 35 98:0 / " + escaped(box.mountpoint) + b" rw - fuse.gocryptfs " + escaped(box.cipher) + b" rw\n"
+            + b"37 35 98:0 / /elsewhere rw - fuse.gocryptfs " + escaped(moved.cipher) + b" rw\n"
+        )  # fmt: skip
+        real_bytes, real_iterdir, real_resolve = Path.read_bytes, Path.iterdir, Path.resolve
+
+        def read_bytes(path):
+            return table if str(path) == "/proc/self/mountinfo" else real_bytes(path)
+
+        def iterdir(path):
+            return iter([]) if str(path) == "/proc" else real_iterdir(path)
+
+        def resolve(path, strict=False):
+            return path if str(path).startswith(prefix + "/") else real_resolve(path, strict)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(Path, "iterdir", iterdir),
+            mock.patch.object(Path, "resolve", resolve),
+            mock.patch("os.fsdecode", fsdecode),
+        ):
+            self.assertIn(str(box.mountpoint), storage.mounted_paths())
+            self.assertTrue(box.mounted())
+            self.assertTrue(storage._volume_in_use(moved))  # its volume served at another mount point
+            self.assertFalse(storage._volume_in_use(storage.Container(Path(prefix) / "other")))
+
     def test_a_detached_volume_under_a_name_in_another_encoding_is_still_in_use(self):
         # A profile chosen by --path under a name that is not UTF-8, its volume detached with a file open (gone from
         # the mount table, still served by gocryptfs), and another disk with such a name: a new key still waits for
