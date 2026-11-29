@@ -60,11 +60,11 @@ class PrepareTest(unittest.TestCase):
         self.assertEqual(got, command)
         self.assertEqual(calls[1], ("run", "--dry-run", "--profile", "contrast", "--confined"))
         # The overlay still reaches the profile, with the download folder whole (read back from its JS string,
-        # which escapes a quote or a backslash that TMPDIR may hold).
+        # which escapes a quote or a backslash that TMPDIR may hold, and keeps a tab as it is: strict=False).
         overlay = (self.session.profile_dir / "user.js").read_text(encoding="utf-8")
         written = re.search(r'^user_pref\("browser\.download\.dir", (".*")\);$', overlay, re.MULTILINE)
         self.assertIsNotNone(written, overlay)
-        self.assertEqual(json.loads(written.group(1)), str(self.session.downloads))
+        self.assertEqual(json.loads(written.group(1), strict=False), str(self.session.downloads))
 
     def test_engine_command_reads_quotes_as_a_shell_would(self):
         self.assertEqual(harness.engine_command("/e --profile '/t/a b' 'it'\"'\"'s'\n"), ["/e", "--profile", "/t/a b", "it's"])
@@ -76,17 +76,25 @@ class PrivateBusAddressTest(unittest.TestCase):
         # D-Bus addresses allow only [-0-9A-Za-z_/.\*] unescaped; any other byte is %XX (the specification's
         # "Server Addresses"), so the address survives in the XML config and in DBUS_SESSION_BUS_ADDRESS.
         self.assertEqual(harness.dbus_address(Path("/t/a-b_c.d/bus")), "unix:path=/t/a-b_c.d/bus")
-        self.assertEqual(harness.dbus_address(Path("/t/a b/~x,y;z=é&<")), "unix:path=/t/a%20b/%7ex%2cy%3bz%3d%c3%a9%26%3c")
+        # From bytes, so the expected escapes hold whatever the filesystem encoding is.
+        odd = Path(os.fsdecode(b"/t/a b/~x,y;z=\xc3\xa9&<"))
+        self.assertEqual(harness.dbus_address(odd), "unix:path=/t/a%20b/%7ex%2cy%3bz%3d%c3%a9%26%3c")
         self.assertIn("<listen>unix:path=/t/a%20b/bus</listen>", harness.private_bus_config(Path("/t/a b/bus")))
 
     @unittest.skipUnless(shutil.which("dbus-daemon") and shutil.which("dbus-send"), "needs dbus-daemon and dbus-send")
     def test_a_bus_under_a_folder_with_a_space_starts_and_answers(self):
-        # A Unix socket path holds at most 107 bytes on Linux: under TMPDIR if it leaves room, else under /tmp.
+        # A Unix socket path holds at most 107 bytes on Linux: under TMPDIR if it leaves room and can be written,
+        # else under /tmp.
         tail = len("/nulavio bus ") + 8 + len("/run dir/bus")
-        base = next((b for b in (tempfile.gettempdir(), "/tmp") if len(os.fsencode(b)) + tail <= 107 and os.path.isdir(b)), None)
-        if base is None:
-            self.skipTest("no temporary folder short enough for a Unix socket path")
-        tmp = tempfile.TemporaryDirectory(prefix="nulavio bus ", dir=base)
+        tmp = None
+        for base in (b for b in (tempfile.gettempdir(), "/tmp") if len(os.fsencode(b)) + tail <= 107):
+            try:
+                tmp = tempfile.TemporaryDirectory(prefix="nulavio bus ", dir=base)
+                break
+            except OSError:
+                continue
+        if tmp is None:
+            self.skipTest("no writable temporary folder short enough for a Unix socket path")
         self.addCleanup(tmp.cleanup)
         run = Path(tmp.name) / "run dir"
         run.mkdir(mode=0o700)
@@ -104,11 +112,15 @@ class PrivateBusAddressTest(unittest.TestCase):
 
         def answers() -> bool:
             # The socket file exists from bind(); a connection is refused until listen(), so ask until it answers.
-            asked.append(subprocess.run(
-                ["dbus-send", f"--bus={harness.dbus_address(socket)}", "--print-reply", "--dest=org.freedesktop.DBus",
-                 "/org/freedesktop/DBus", "org.freedesktop.DBus.GetId"],
-                capture_output=True, text=True, timeout=30, check=False,
-            ))  # fmt: skip
+            # Each ask is short, so a bus that hangs is a failed ask within the wait, not an error after it.
+            try:
+                asked.append(subprocess.run(
+                    ["dbus-send", f"--bus={harness.dbus_address(socket)}", "--print-reply", "--reply-timeout=2000",
+                     "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.GetId"],
+                    capture_output=True, text=True, timeout=3, check=False,
+                ))  # fmt: skip
+            except subprocess.TimeoutExpired as hung:
+                asked.append(subprocess.CompletedProcess(hung.cmd, -1, "", f"dbus-send hung for {hung.timeout} s"))
             return asked[-1].returncode == 0
 
         self.assertTrue(harness.wait_until(answers, timeout=10), asked[-1].stderr)
