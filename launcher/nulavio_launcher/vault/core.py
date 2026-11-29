@@ -162,16 +162,17 @@ def _well_formed(meta: dict) -> bool:
             and isinstance(meta.get("policy", {}), dict)
             and isinstance(meta["envelopes"], list)
             and all(_envelope_well_formed(e) for e in meta["envelopes"])
-            and _pending_well_formed(meta.get("pending_recovery"))
+            and ("pending_recovery" not in meta or _pending_well_formed(meta["pending_recovery"]))
         )
     except (KeyError, TypeError):
         return False
 
 
 def _pending_well_formed(pending: Any) -> bool:
-    """None, or a replacement record as `replace_recovery_code` writes it: one whose `new` is a list is damaged, never
-    "no replacement", which would count a code nobody saw as a way in (#972 review)."""
-    return pending is None or (
+    """A replacement record as `replace_recovery_code` writes it: one whose `new` is a list, or a null record (Nulavio
+    takes the record away, never writes null), is damaged, never "no replacement", which would count a code nobody
+    saw as a way in (#972 review, rounds 1 and 2)."""
+    return (
         isinstance(pending, dict)
         and isinstance(pending.get("new"), str)
         and isinstance(pending.get("old"), list)
@@ -182,7 +183,7 @@ def _pending_well_formed(pending: Any) -> bool:
 def _generation(meta: dict) -> int | None:
     try:
         return int(meta.get("generation", 0))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):  # OverflowError: JSON 1e309 reads as infinity (#972 review)
         return None
 
 

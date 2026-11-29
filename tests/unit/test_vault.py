@@ -1048,11 +1048,16 @@ class UpgradeTest(VaultTestCase):
             "new a list": ("new", [good["pending_recovery"]["new"]]),
             "old a string": ("old", "x"),
             "old ids numbers": ("old", [1]),
+            # Round 2: Nulavio never writes null there (it takes the record away), so a null is damage too.
+            "the record null": (None, None),
         }
         for name, (field, value) in damages.items():
             with self.subTest(name):
                 meta = json.loads(json.dumps(good))
-                meta["pending_recovery"][field] = value
+                if field is None:
+                    meta["pending_recovery"] = value
+                else:
+                    meta["pending_recovery"][field] = value
                 vault.path.write_text(json.dumps(meta))
                 backup.write_text(json.dumps(meta))
                 with self.assertRaises(VaultError) as ctx:
@@ -1080,6 +1085,34 @@ class UpgradeTest(VaultTestCase):
             Vault.load(vault.path)
         self.assertEqual(ctx.exception.code, "unreadable")
         self.assertTrue(backup.exists())  # left for the person, as any damaged key file's copy
+
+    def test_a_generation_that_reads_as_infinity_is_an_unknown_generation(self):
+        # #972 review, round 2: JSON 1e309 decodes as infinity, and int() of it raised OverflowError, which no caller
+        # catches: `nulavio vault status` stopped before the healthy profiles. It is a generation nobody can compare.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+
+        def damaged(generation: str) -> str:
+            meta = json.loads(json.dumps(good))
+            meta["envelopes"][0]["label"] = 1
+            meta["generation"] = "GEN"
+            return json.dumps(meta).replace('"GEN"', generation)
+
+        with self.subTest("the damaged vault.json's"):
+            # Unknown, as when vault.json does not parse: its good copy is used.
+            vault.path.write_text(damaged("1e309"))
+            backup.write_text(json.dumps(good))
+            self.assertTrue(Vault.load(vault.path).from_backup)
+        with self.subTest("the copy's"):
+            # Not newer than the damaged vault.json, so never shown as the profile's methods.
+            vault.path.write_text(damaged(str(good["generation"])))
+            backup.write_text(json.dumps(good).replace(f'"generation": {good["generation"]}', '"generation": 1e309'))
+            self.assertIn("1e309", backup.read_text())
+            with self.assertRaises(VaultError) as ctx:
+                Vault.load(vault.path)
+            self.assertEqual(ctx.exception.code, "unreadable")
 
     def test_real_password_parameters(self):
         vault = Vault.create(self.dir / "defaults.json")
