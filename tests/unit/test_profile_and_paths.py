@@ -854,6 +854,19 @@ class DoctorGuardTest(TempHome):
         self.assertIn("'\\ud800'", checks[0].detail)
         doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
 
+    # Review 3 of #962.
+
+    def test_a_malformed_seed_history_is_reported_not_a_traceback(self):
+        # The next launch reads seed-history.json to know which seed prefs to append; doctor now reads it too.
+        config = self.home / "config"
+        shutil.copytree(paths.config_dir(), config)
+        for name, body in (("not JSON", b"{not json"), ("not UTF-8", b'{"earlier": {}} \xff')):
+            with self.subTest(name), mock.patch.object(paths, "config_dir", return_value=config):
+                config.joinpath("prefs", "seed-history.json").write_bytes(body)
+                self.assert_refused("seed-history.json")
+                with self.assertRaises(prefs.PrefFileError):  # `run` says so and exits 1 (cli.main)
+                    profile.prepare_for_launch(self.prof, {"engine": "test"})
+
 
 class MalformedInputTest(TempHome):
     """#675: a malformed URL, settings.json, extensions.json or native-messaging manifest gives a message, not a

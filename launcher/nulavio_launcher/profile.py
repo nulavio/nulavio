@@ -306,11 +306,17 @@ def _variables(profile: Profile) -> dict[str, str]:
 
 
 def seed_history() -> dict[str, list[prefs.PrefValue]]:
-    """Earlier values the baseline shipped for a seed pref whose value changed (seed-history.json)."""
+    """Earlier values the baseline shipped for a seed pref whose value changed (seed-history.json).
+
+    PrefFileError, naming the file, when it is not UTF-8 JSON: `run` says so (cli.main), and `doctor`, which reads it
+    for the next launch, reports it for the profile instead of stopping (review 3 of #962)."""
+    path = paths.config_dir() / "prefs" / "seed-history.json"
     try:
-        data = json.loads((paths.config_dir() / "prefs" / "seed-history.json").read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    except (ValueError, RecursionError) as exc:  # not UTF-8, or not JSON; RecursionError: nested too deep
+        raise prefs.PrefFileError(f"{path}: not valid JSON ({exc})") from None
     return data.get("earlier", {})
 
 
