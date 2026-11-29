@@ -1490,6 +1490,136 @@ class OwnVolumeOnlyTest(StorageCase):
         self.assertFalse(box.mounted())
         self.assertEqual(os.stat(real.path).st_mode & 0o777, 0o500)
 
+    # -- OpenCodeReview, round 2 (#979) ------------------------------------------------------------------------------
+
+    def test_another_volume_from_a_look_alike_vault_folder_is_not_taken_for_its_own(self):
+        # A profile "work,a" beside the user's own "work_a.vault/cipher", whose volume is mounted at "work,a": both
+        # read "work_a.vault/cipher". Only the folder that holds the vault folders was compared, and it is the same,
+        # so a lock request unmounted the other volume; also with the source spelled through a link to that holder.
+        (self.tmp / "work_a.vault" / "cipher").mkdir(parents=True)
+        (self.tmp / "lnk").symlink_to(self.tmp)
+        prof = profile.Profile(name="work,a", path=self.tmp / "work,a")
+        prof.path.mkdir()
+        for holder in (self.tmp, self.tmp / "lnk"):
+            with self.subTest(holder=holder.name):
+                row = self.own_row(prof.path, source=str(holder / "work_a.vault" / "cipher"))
+                calls, run = self.fusermount()
+                with run, mock.patch.object(storage, "mountinfo_lines", return_value=[row]):
+                    self.assertFalse(storage.Container(prof.path).serves_own_volume())
+                    with self.assertRaises(storage.StorageError) as ctx:
+                        profiles.lock(prof)
+                    self.assertEqual(ctx.exception.code, "covered")
+                self.assertEqual(calls, [])
+
+    def test_the_object_that_mounted_a_volume_whose_source_is_unsure_also_unmounts_it(self):
+        # A profile made or protected under "a,b" beside a literal "a_b/work.vault/cipher": the unmount right after
+        # the mount (profiles.create(), encrypt_existing()) said "covered", and so did the clean-up, leaving the
+        # volume open (and, for a protection, the copy of the files in the clear beside it).
+        box, vault = self.unsure_own_volume()
+        box.mount(vault)
+        vault.lock()
+        box.unmount()
+        self.assertFalse(box.mounted())
+        self.assertEqual(os.stat(box.mountpoint).st_mode & 0o777, 0o500)
+
+        plain = self.tmp / "a,b" / "old"
+        plain.mkdir()
+        (plain / "prefs.js").write_text("x")
+        (self.tmp / "a_b" / "old.vault" / "cipher").mkdir(parents=True)
+        protected = storage.Container(plain)
+        protected.root.mkdir(mode=0o700)
+        vault = Vault.create(protected.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        storage.encrypt_existing(plain, vault)
+        self.assertFalse(protected.mounted())
+        self.assertFalse(plain.with_name("old.plaintext-migrating").exists())
+        self.assertFalse((protected.root / storage.MIGRATED).exists())
+
+    def test_a_bind_mount_of_a_folder_in_the_volume_is_not_taken_for_the_volume(self):
+        # A folder of the open volume bind-mounted at P over it: the same type and source, but the mount's root is that
+        # folder. Taken for the volume, the bind mount was unmounted and the profile said to be locked, still open.
+        prof, _ = self.encrypted_profile()
+        sub = self.own_row(prof.path).replace(b"40 35 0:98 / ", b"41 40 0:98 /sub ")
+        calls, run = self.fusermount()
+        with run, mock.patch.object(storage, "mountinfo_lines", return_value=[self.own_row(prof.path), sub]):
+            with self.assertRaises(storage.StorageError) as ctx:
+                profiles.lock(prof)
+            self.assertEqual(ctx.exception.code, "covered")
+        self.assertEqual(calls, [])
+
+    def test_a_bind_mount_that_takes_the_volumes_place_after_the_unmount_keeps_its_mode(self):
+        # The volume unmounted, and a bind mount from the same disk put at P before the folder was made read-only:
+        # the handle on P had its parent's device, so the bind mount's own folder was made 0500.
+        prof, _ = self.encrypted_profile()
+        os.chmod(prof.path, 0o700)  # stands for the bind mount's folder
+        bind = b"36 35 253:1 /data " + os.fsencode(str(prof.path.resolve())) + b" rw,relatime - ext4 /dev/vda3 rw"
+        table = [self.own_row(prof.path)]
+
+        def unmounted_then_bound(_argv):
+            table[:] = [bind]
+            return 0
+
+        calls, run = self.fusermount(unmounted_then_bound)
+        with run, mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)):
+            profiles.lock(prof)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(os.stat(prof.path).st_mode & 0o777, 0o700)
+
+    def test_a_lock_request_does_not_say_locked_for_a_volume_it_cannot_recognise(self):
+        # A gocryptfs volume at P whose source names a folder that is not this profile's (a parent of the open profile
+        # renamed since, say): nothing is unmounted, and the lock request said "locked" with the volume still open.
+        prof, _ = self.encrypted_profile()
+        row = self.own_row(prof.path, source=str(self.tmp / "renamed" / (prof.path.name + ".vault") / "cipher"))
+        calls, run = self.fusermount()
+        with run, mock.patch.object(storage, "mountinfo_lines", return_value=[row]):
+            for attempt in (
+                lambda: profiles.lock(prof),
+                lambda: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+            ):
+                with self.assertRaises(storage.StorageError) as ctx:
+                    attempt()
+                self.assertEqual(ctx.exception.code, "not-own")
+        self.assertEqual(calls, [])
+
+    def test_the_watcher_does_not_follow_an_engine_seen_through_a_file_system_over_its_volume(self):
+        # SSHFS over the volume shows another profile with a live engine lock: the watcher waited on that engine,
+        # neither stopping on "covered" nor saying so.
+        prof, _ = self.encrypted_profile()
+        rows = [self.own_row(prof.path), self.sshfs_row(prof.path, b"41", b"40")]
+        calls, run = self.fusermount()
+        with (
+            run,
+            mock.patch.object(storage, "mountinfo_lines", return_value=rows),
+            mock.patch.object(profile.Profile, "running_pid", return_value=4242),
+            mock.patch.object(profiles.time, "sleep", side_effect=AssertionError("the watcher waited on that engine")),
+            mock.patch.object(profiles.log, "event") as event,
+        ):
+            self.assertEqual(profiles.autolock(prof, grace=60, poll=0), "covered")
+        self.assertEqual(calls, [])
+        event.assert_any_call("vault.autolock-covered", profile=prof.name, reason="closed")
+
+    def test_the_watcher_does_not_credit_itself_with_a_volume_that_went_away_between_attempts(self):
+        # The first attempt finds the volume busy, and gocryptfs exits before the next one: nothing is left at P, and
+        # the watcher logged that it had locked the profile ("closed") rather than "already-locked".
+        prof, _ = self.encrypted_profile()
+        table = [self.own_row(prof.path)]
+
+        def busy_then_gone(_argv):
+            table[:] = []
+            return 1
+
+        calls, run = self.fusermount(busy_then_gone)
+        with (
+            run,
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)),
+            mock.patch.object(profiles, "_LockSeen", _GoneEngine),
+            mock.patch.object(storage.time, "sleep"),
+            mock.patch.object(profiles.log, "event") as event,
+        ):
+            self.assertEqual(profiles.autolock(prof, grace=60, poll=0), "already-locked")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("vault.autolock", [call.args[0] for call in event.call_args_list])
+
 
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a

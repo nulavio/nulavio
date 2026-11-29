@@ -149,11 +149,15 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
 
     Only this profile's own volume is closed: with nothing of it mounted at P (a plain profile, or another file system
     mounted there, SSHFS, say), this does nothing (#970). With another file system mounted over it, nothing is
-    unmounted and this raises "covered": the profile is not locked (#979 review).
+    unmounted and this raises "covered": the profile is not locked (#979 review). A gocryptfs volume at P that the mount
+    table does not show as its own (another one, or its own with its source spelled through a parent renamed since it
+    was opened) is left as it is too, and this raises "not-own" rather than say "locked" (#979 review, round 2).
     """
     box = container(prof, closing=True)
     state = box.own_volume()
     if state is None:
+        if box.unrecognised_volume():
+            raise storage.StorageError("not-own", "a volume the profile's own cannot be told from is mounted at its folder")
         return
     if state == "covered":
         raise storage.StorageError("covered", "another file system is mounted over the profile's volume")
@@ -191,8 +195,8 @@ def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float)
     """Lock a profile whose engine has gone, unless one takes it meanwhile: "locked", "taken" (an engine took the
     profile before the volume could go: it stays mounted, and the caller follows that engine or says so),
     "busy" (the state lock could not be had: a change, or an agent's engine starting, holds it), "covered" (another
-    file system is mounted over the volume: nothing is unmounted) or "gone" (the volume went away meanwhile, and
-    another file system took its place at P, which is left as it is: #979 review).
+    file system is mounted over the volume: nothing is unmounted) or "gone" (the volume went away meanwhile: nothing
+    is left at P, or another file system took its place there, which is left as it is: #979 review, rounds 1 and 2).
 
     Under the profile's state lock, which an agent's engine start holds too (ai/workspace.py, ProfileTarget):
     such a start either comes before this, and its engine is then seen here, or after it, and finds the profile
@@ -210,7 +214,8 @@ def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float)
         if prof.running_pid():
             return "taken"
         try:
-            box.unmount(wait=wait, lazy_after=True, unless=prof.running_pid)
+            if not box.unmount(wait=wait, lazy_after=True, unless=prof.running_pid):
+                return "gone"
         except storage.StorageError as exc:
             if exc.code == "in-use":
                 return "taken"
@@ -414,16 +419,27 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     is not unmounted: the watcher stops ("covered") and says so in the log,
     rather than wait unseen for what may never change. The profile then reads
     as unlocked (status(): open without an engine), as it is, until a lock
-    request closes it (#979 review, round 2).
+    request closes it (#979 review, round 2). Asked before an engine is waited
+    for too: what covers the volume may show another profile's engine lock.
     """
     box = container(prof, closing=True)
     deadline = time.monotonic() + grace
     seen = _LockSeen(prof.path)
     reason = "closed"
+
+    def stopped() -> str | None:
+        state = box.own_volume()
+        if state is None:
+            return "already-locked"
+        if state == "covered":
+            log.event("vault.autolock-covered", profile=prof.name, reason=reason)
+            return "covered"
+        return None
+
     try:
         while not prof.running_pid():
-            if box.own_volume() is None:
-                return "already-locked"
+            if outcome := stopped():
+                return outcome
             if seen():
                 break  # an engine came and went between two looks: it is gone, so lock now
             if time.monotonic() > deadline:
@@ -434,11 +450,11 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
         seen.close()
     while True:
         while prof.running_pid():
-            if box.own_volume() is None:
-                return "already-locked"
+            if outcome := stopped():
+                return outcome
             time.sleep(poll)
-        if box.own_volume() is None:
-            return "already-locked"
+        if outcome := stopped():
+            return outcome
         # The engine is gone; its helpers may still be closing files. An engine that takes the profile while it is
         # being locked is followed like the first one, and the profile is locked once that one is gone too.
         outcome = _unmount_unless_taken(box, prof, wait=60.0 if reason == "closed" else 15.0)
