@@ -180,20 +180,26 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
     if registry.exists():
         try:
             data = json.loads(paths.read_private_file(registry).decode("utf-8"))
-        except (OSError, ValueError, paths.UnsafePathError):
+        except (OSError, ValueError, RecursionError, paths.UnsafePathError):  # RecursionError: nested too deep
             data = {}
         # A registry, or an entry, of another shape is read as unreadable, like a registry that is not JSON.
         addons = data.get("addons") if isinstance(data, dict) else None
         for addon in addons if isinstance(addons, list) else []:
-            if not isinstance(addon, dict) or not isinstance(addon.get("id"), str):
+            if not isinstance(addon, dict) or not paths.is_text(addon.get("id")):
                 continue
             if addon.get("type") != "extension" or addon.get("location") != "app-profile":
                 continue
             locale = addon.get("defaultLocale")
+            name = locale.get("name") if isinstance(locale, dict) else None
+            version = addon.get("version")
             found[addon["id"]] = {
                 "id": addon["id"],
-                "name": locale.get("name", addon["id"]) if isinstance(locale, dict) else addon["id"],
-                "version": addon.get("version"),
+                "name": name if paths.is_text(name) else addon["id"],
+                # A version of another type, or one that cannot be printed, is unknown, as for an extension not
+                # registered yet (#675).
+                "version": version if paths.is_text(version) else None,
+                # A name or version present but not text is a damaged entry: `extensions list` says so and exits 1.
+                "malformed": not all(value is None or paths.is_text(value) for value in (name, version)),
                 "active": bool(addon.get("active")),
                 "registered": True,
                 # Engines with autoDisableScopes covering the profile (Mozilla's own builds)
@@ -208,6 +214,14 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
                 continue  # language packs are engine resources, not extensions
             found.setdefault(
                 ext_id,
-                {"id": ext_id, "name": ext_id, "version": None, "active": None, "registered": False, "awaiting_approval": False},
+                {
+                    "id": ext_id,
+                    "name": ext_id,
+                    "version": None,
+                    "malformed": False,
+                    "active": None,
+                    "registered": False,
+                    "awaiting_approval": False,
+                },
             )
     return sorted(found.values(), key=lambda item: item["id"])

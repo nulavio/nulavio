@@ -106,7 +106,9 @@ def _filter_context(prof: profile.Profile) -> dict[str, str]:
     ublock = lock["ublock-origin"]
     for ext in extensions.installed_in_profile(prof.path):
         if ext["id"] == ublock.id:
-            return {"filter": f"{ublock.name} {ext['version'] or ublock.version}", "filter_state": extensions.state_of(ext)}
+            # One not registered yet is the pinned file; a registered one whose version is unknown shows no version.
+            version = ext["version"] or ("" if ext["registered"] else ublock.version)
+            return {"filter": f"{ublock.name} {version}".strip(), "filter_state": extensions.state_of(ext)}
     return {"filter": "", "filter_state": "absent"}
 
 
@@ -265,13 +267,21 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False) -> int:
 
 def cmd_profile(args: argparse.Namespace) -> int:
     if args.profile_cmd == "list":
+        damaged = False
         for prof in profile.list_profiles():
-            settings = prof.load_settings() if prof.exists() else {}
+            try:
+                # A link, the settings file or its folder, is read too, so that it is refused, even one that leads nowhere.
+                link = prof.settings_path.is_symlink() or prof.meta_dir.is_symlink()
+                settings = prof.load_settings() if prof.exists() or link else {}
+            except (profile.ProfileError, paths.UnsafePathError, OSError) as exc:
+                # One damaged profile is reported, and the others are still listed (#675).
+                _err(str(exc))
+                settings, damaged = {}, True
             running = prof.running_pid()
             _out(
                 f"{prof.name:16} provider={settings.get('provider', '?'):12} {'running' if running else 'stopped':8} {prof.path}"
             )
-        return 0
+        return 1 if damaged else 0
     prof = profile.get(args.name)
     if args.profile_cmd == "path":
         _out(str(prof.path))
@@ -298,7 +308,12 @@ def cmd_extensions(args: argparse.Namespace) -> int:
         for ext_id, state in installed.items():
             if ext_id not in {e.id for e in lock.values()}:
                 _out(f"{'(unpinned)':18} {state['version'] or '?':12} {state['name']}")
-        return 0
+        damaged = sorted(ext_id for ext_id, state in installed.items() if state["malformed"])
+        for ext_id in damaged:
+            # Quoted with its control characters escaped: the id comes from a file the browser writes, and a line
+            # break in it would split this message or start one that looks like another (round 3).
+            _err(f"extensions.json of profile '{prof.name}': the entry {ext_id!r} has a name or version that is not text")
+        return 1 if damaged else 0
     if args.ext_cmd == "fetch":
         keys = args.keys or list(lock)
         for key in keys:
