@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "build"))
@@ -180,10 +182,13 @@ class DiscoveryTest(unittest.TestCase):
         marker = self.tmp / "started"
         # Reading a property of an absent name would start it; discovery must ask first.
         for name in ("org.freedesktop.secrets", "org.freedesktop.portal.Desktop"):
-            (services / f"{name}.service").write_text(f"[D-BUS Service]\nName={name}\nExec=/usr/bin/touch {marker}\n")
+            # Exec is split as a shell would (a TMPDIR with a space in it, #956): quote the marker.
+            exec_line = f"/usr/bin/touch {shlex.quote(str(marker))}"
+            (services / f"{name}.service").write_text(f"[D-BUS Service]\nName={name}\nExec={exec_line}\n")
         sock = self.tmp / "run" / "bus"
         sock.unlink(missing_ok=True)
-        config = (self.tmp / "dbus.conf").read_text().replace("</busconfig>", f"<servicedir>{services}</servicedir></busconfig>")
+        servicedir = f"<servicedir>{escape(str(services))}</servicedir>"  # XML: a TMPDIR may hold & or <
+        config = (self.tmp / "dbus.conf").read_text().replace("</busconfig>", f"{servicedir}</busconfig>")
         (self.tmp / "dbus.conf").write_text(config)
         self.processes = [
             subprocess.Popen(
@@ -201,6 +206,18 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(found["xdg-portals"]["state"], "unavailable")
         time.sleep(0.5)
         self.assertFalse(marker.exists(), "discovery started an activatable service")
+        # The fixture itself works: asked to start the service, this bus does start it and the marker appears.
+        # Without this, a bus that never came up or an Exec line that misses the marker would pass the test too.
+        # No reply is awaited: `touch` never takes the name, and the bus would wait out its activation timeout.
+        subprocess.run(
+            ["busctl", "--user", "--expect-reply=no", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+             "org.freedesktop.DBus", "StartServiceByName", "su", "org.freedesktop.secrets", "0"],
+            env=self.env, capture_output=True, timeout=30, check=False,
+        )  # fmt: skip
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), "the activation fixture did not start its service")
 
     def test_a_broken_host_is_reported_not_trusted(self):
         hosts = self.home / ".mozilla" / "native-messaging-hosts"
