@@ -223,12 +223,15 @@ class ConfinedLinkedHomeTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # Class cleanups, not tearDownClass: they also run when the start fails (the engine stopped, both folders gone).
         cls.session = session = harness.Session(profile="confined-home", run_args=("--confined",))
+        cls.addClassCleanup(session.cleanup)
         cls.user = session.tmp / "user"
         (cls.user / ".config").mkdir(parents=True)
         (cls.user / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
         # In /tmp, which confined mode hides, as /home with the users in it would be.
         cls.users = Path(tempfile.mkdtemp(prefix="nulavio-itest-users-", dir="/tmp"))
+        cls.addClassCleanup(shutil.rmtree, cls.users, True)
         cls.home = cls.users / "u"
         cls.home.symlink_to(cls.user)
         (cls.user / ".local/share").mkdir(parents=True)
@@ -239,11 +242,6 @@ class ConfinedLinkedHomeTest(unittest.TestCase):
         for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
             session.env.pop(name, None)  # the engine finds the Downloads folder from this home's settings
         cls.m = session.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.session.cleanup()
-        shutil.rmtree(cls.users, ignore_errors=True)
 
     def test_01_the_settings_are_read_at_home(self):
         self.m.set_context("chrome")

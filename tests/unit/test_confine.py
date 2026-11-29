@@ -243,6 +243,28 @@ class WrapTest(unittest.TestCase):
         self.assertNotIn(str(linked / ".mozilla/native-messaging-hosts"), self.destinations(args))
         self.assertEqual(args[args.index("--chdir") + 1], str(home))
 
+    def test_a_home_folder_that_is_a_visible_link_keeps_downloads_in_a_read_only_put_back_as_before(self):
+        # OpenCodeReview on #950: $HOME a link outside the hidden folders (/srv/u -> /data/u) is still there inside,
+        # so the resolved path is enough, as before #722. A plain ~/.fonts/Downloads is bound writable at itself over
+        # the read-only ~/.fonts, and not refused as a path through a link into it.
+        if self.tmp.resolve().is_relative_to("/home"):
+            self.skipTest("the temporary folder is in /home, which confined mode always hides")
+        srv = self.tmp / "srv"
+        srv.mkdir()
+        linked = srv / "u"
+        linked.symlink_to(self.home)
+        (self.home / ".fonts/Downloads").mkdir(parents=True)
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/.fonts/Downloads"\n')
+        shown = tuple(f for f in confine.EMPTY_DIRS if not self.tmp.resolve().is_relative_to(Path(f).resolve()))
+        with mock.patch.object(confine, "EMPTY_DIRS", shown):  # the folder holding `srv` stays visible inside
+            args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                                binary="/usr/bin/bwrap")  # fmt: skip
+        home = self.home.resolve()
+        real, profile = str(home / ".fonts/Downloads"), str(self.profile.resolve())
+        self.assertIn(("--ro-bind", str(home / ".fonts"), str(home / ".fonts")), self.triples(args))
+        self.assertEqual(self.binds(args)[1:], [(profile, profile), (real, real)])
+        self.assertFalse([d for d in self.destinations(args) if d.startswith(str(srv))], "the link is there inside")
+
     def test_a_data_folder_through_a_link_is_put_back_at_the_profile_path_the_engine_is_given(self):
         disk = self.tmp / "disk/nulavio"
         (disk / "data/profiles/p").mkdir(parents=True)
@@ -786,14 +808,16 @@ class RealBubblewrapTest(unittest.TestCase):
         profile = home / ".local/share/nulavio/data/profiles/p"
         profile.mkdir(parents=True)
         settings = home / ".config/user-dirs.dirs"
+        # A fixed script, the paths as its arguments (I4): a temporary folder with a space in it stays one path.
         script = (
-            f"touch {profile}/written && echo profile-ok; touch {home}/Transfers/written && echo downloads-ok;"
-            f"grep -q Transfers {settings} && echo settings-ok; touch {settings} 2>/dev/null || echo settings-read-only;"
-            f"touch {home}/elsewhere 2>/dev/null; true"
+            'touch "$1/written" && echo profile-ok; touch "$2/Transfers/written" && echo downloads-ok;'
+            'grep -q Transfers "$3" && echo settings-ok; touch "$3" 2>/dev/null || echo settings-read-only;'
+            'touch "$2/elsewhere" 2>/dev/null; true'
         )
+        command = ["/bin/sh", "-c", script, "sh", str(profile), str(home), str(settings)]
         with mock.patch.object(confine, "EMPTY_DIRS", (*confine.EMPTY_DIRS, str(users))):
-            args = confine.wrap(["/bin/sh", "-c", script], profile_dir=profile, engine_dir=Path("/usr/bin"),
-                                home=home, binary=confine.bwrap())  # fmt: skip
+            args = confine.wrap(command, profile_dir=profile, engine_dir=Path("/usr/bin"), home=home,
+                                binary=confine.bwrap())  # fmt: skip
         out = subprocess.run(args, capture_output=True, text=True, timeout=30, check=True).stdout.split()
         self.assertEqual(out, ["profile-ok", "downloads-ok", "settings-ok", "settings-read-only"])
         self.assertTrue((real / ".local/share/nulavio/data/profiles/p/written").exists())

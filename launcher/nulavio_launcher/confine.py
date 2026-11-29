@@ -329,6 +329,10 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     # Also at $HOME as given, when it goes through a link in a hidden folder (#722): that link is not there inside,
     # so the settings are put back in the plain folder bubblewrap makes at its place.
     home_seen = seen_inside(given_home, emptied, (), [home], "home") if given_home != home else None
+    if home_seen is None and given_home != home:
+        # That link is still there inside, so the resolved path is enough, as before #722 (and a plain Downloads in a
+        # read-only put-back is bound at itself, not refused as a path through a link into it). Same folder, made above.
+        downloads = download_dir(home)
     for relative in READ_ONLY_HOME:
         path = home / relative
         if path.exists():
