@@ -213,7 +213,7 @@ jobs:
             sh -c 'cp -r /src "$HOME/nulavio" && cd "$HOME/nulavio" && python3 -I tests/run.py integration'
       - name: KeePassXC native messaging end to end (throwaway database)
         if: matrix.image == 'fedora-itest'
-        # Its report, popup captures and the X screen at the dialog and at a failure go up with the artifacts (#815).
+        # Its report, popup captures and the X screen at a failure go up with the artifacts (#815).
         # The folder is made here, without -p: the step before could write in artifacts/, and anything it left at
         # this name (a link to a folder of the runner's included) makes mkdir fail rather than get mounted.
         run: |

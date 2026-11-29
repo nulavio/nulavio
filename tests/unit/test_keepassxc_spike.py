@@ -174,7 +174,10 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(watcher.actions, ["association dialog 'KeePassXC - Association': named key and confirmed, stayed open"])
         self.assertTrue(any("still open" in line for line in watcher.timeline), watcher.timeline)
 
-    def test_dialog_is_pictured_after_the_name_and_before_it_is_confirmed(self):
+    def test_nothing_runs_between_the_name_and_return(self):
+        # Round 3 of #1012: the main thread waits for the stored key from the moment the dialog is taken, so a picture
+        # of the screen taken before Return (up to its 30 s timeout) spent that wait's time. The dialog is confirmed
+        # without one; the screen is still pictured at a failure.
         watcher = spike.DialogWatcher({})
         order = []
         rounds = iter([{"7": "KeePassXC - New key association request"}, {}])
@@ -193,7 +196,7 @@ class WatcherTest(unittest.TestCase):
             mock.patch.object(spike.time, "sleep", lambda s: None),
         ):
             watcher.run()
-        self.assertEqual(order, ["windowfocus 7", f"type {spike.KEY_NAME}", "screenshot association-dialog", "key Return"])
+        self.assertEqual(order, ["windowfocus 7", f"type {spike.KEY_NAME}", "key Return"])
         self.assertEqual(
             watcher.actions, ["association dialog 'KeePassXC - New key association request': named key and confirmed"]
         )
@@ -244,7 +247,7 @@ class RoundOneReviewTest(unittest.TestCase):
                 watcher.stop.set()
                 return {}
 
-        def confirm(wid, keys, label):
+        def confirm(wid, keys):
             seen.append((watcher.dialogs_taken(), len(watcher.actions)))
             return "closed"
 
@@ -343,13 +346,13 @@ class RoundOneReviewTest(unittest.TestCase):
             mock.patch.object(spike, "x_screenshot", lambda display: b"png"),
             self.assertRaises(OSError),
         ):
-            spike.capture_x_screen(":99", Path(tmp) / "missing" / "x-association-dialog.png")
+            spike.capture_x_screen(":99", Path(tmp) / "missing" / "x-at-failure.png")
         notes = []
         failing = [sys.executable, "-c", "import sys; sys.exit('No such file or directory')"]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(spike, "screenshot_command", lambda d, p: failing):
-            spike.save_x_screenshot(":99", Path(tmp) / "missing" / "x-association-dialog.png", notes.append)
+            spike.save_x_screenshot(":99", Path(tmp) / "missing" / "x-at-failure.png", notes.append)
         self.assertEqual(len(notes), 1)
-        self.assertIn("x-association-dialog.png failed", notes[0])
+        self.assertIn("x-at-failure.png failed", notes[0])
 
     def test_stopping_the_watcher_waits_for_the_dialog_it_is_confirming(self):
         watcher = spike.DialogWatcher({})
@@ -357,7 +360,7 @@ class RoundOneReviewTest(unittest.TestCase):
         rounds = iter([{"7": "KeePassXC - New key association request"}])
         watcher.query = lambda: next(rounds, {})
 
-        def confirm(wid, keys, label):
+        def confirm(wid, keys):
             release.wait(5)
             return "closed"
 
@@ -383,7 +386,7 @@ class RoundOneReviewTest(unittest.TestCase):
             mock.patch.object(spike, "run", lambda cmd, **kw: None),
             mock.patch.object(spike.harness, "wait_until", instant_wait),
         ):
-            self.assertEqual(watcher.confirm("7", ["Return"], "access-dialog"), "outcome unknown")
+            self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
         self.assertIn("could not be asked", watcher.timeline[-1])
 
     def test_a_window_shown_again_is_noted_and_its_next_disappearance_too(self):
@@ -587,7 +590,7 @@ class RoundTwoReviewTest(unittest.TestCase):
         rounds = iter([{"7": "KeePassXC - New key association request"}])
         watcher.query = lambda: next(rounds, {})
 
-        def confirm(wid, keys, label):
+        def confirm(wid, keys):
             release.wait(10)
             return "closed"
 
@@ -610,7 +613,7 @@ class RoundTwoReviewTest(unittest.TestCase):
             mock.patch.object(spike, "run", lambda cmd, **kw: None),
             mock.patch.object(spike.harness, "wait_until", instant_wait),
         ):
-            self.assertEqual(watcher.confirm("7", ["Return"], "access-dialog"), "closed")
+            self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
 
 
 if __name__ == "__main__":

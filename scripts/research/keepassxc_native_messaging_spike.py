@@ -21,8 +21,7 @@ Steps:
  6. autofill of the fixture login page.
 
 Only throwaway data is used. The report is printed as JSON, and saved with the
-popup captures and pictures of the X screen (the dialog, and the screen at a
-failure) in --artifacts.
+popup captures and, at a failure, a picture of the X screen in --artifacts.
 """
 
 from __future__ import annotations
@@ -81,7 +80,7 @@ class DialogWatcher(threading.Thread):
         self.gone: set[str] = set()
         self.started = time.monotonic()
         self.timeline: list[str] = []  # when each window opened, was renamed or closed, and what was done (#815)
-        self.screenshot = None  # callable(label): a picture of the X screen for the report, set by main()
+        self.screenshot = None  # callable(label): a picture of the X screen at a failure, set by main()
 
     def note(self, text: str) -> None:
         self.timeline.append(f"{time.monotonic() - self.started:6.1f}s {text}")
@@ -91,14 +90,15 @@ class DialogWatcher(threading.Thread):
         once it has closed: the Connect loop must not open another popup while a dialog is being confirmed (#815)."""
         return len(self.answered)
 
-    def confirm(self, wid: str, keys: list[str], label: str) -> str:
+    def confirm(self, wid: str, keys: list[str]) -> str:
         """Presses `keys` in the dialog and waits for it to close: a dialog still open did not take them. Returns
-        "closed", "stayed open", or "outcome unknown" when the X display could not be asked."""
+        "closed", "stayed open", or "outcome unknown" when the X display could not be asked.
+
+        Nothing else runs between the name and Return: the main thread waits for the stored key from the moment the
+        dialog is taken, so a picture of the screen here would spend that wait's time (round 3 of #1012)."""
         run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
         for key in keys[:-1]:
             run(["xdotool", "type", "--window", wid, "--delay", "40", key], env=self.env)
-        if self.screenshot:
-            self.screenshot(label)  # what the dialog holds just before it is confirmed
         run(["xdotool", "key", "--window", wid, keys[-1]], env=self.env)
 
         def closed():
@@ -158,14 +158,14 @@ class DialogWatcher(threading.Thread):
                 if "association" in lowered or "associate" in lowered:
                     self.answered.add(wid)
                     time.sleep(0.8)
-                    outcome = self.confirm(wid, [KEY_NAME, "Return"], "association-dialog")
+                    outcome = self.confirm(wid, [KEY_NAME, "Return"])
                     self.actions.append(
                         f"association dialog '{name}': named key and confirmed" + ("" if outcome == "closed" else f", {outcome}")
                     )
                 elif "access" in lowered or "request" in lowered:
                     self.answered.add(wid)
                     time.sleep(0.8)
-                    outcome = self.confirm(wid, ["Return"], "access-dialog")
+                    outcome = self.confirm(wid, ["Return"])
                     self.actions.append(
                         f"access dialog '{name}': pressed default button" + ("" if outcome == "closed" else f", {outcome}")
                     )
