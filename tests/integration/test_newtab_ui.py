@@ -448,6 +448,13 @@ return {
         "return Boolean(await AddonManager.getAddonByID(args[0]));"
     )
 
+    def ublock_there(self) -> bool:
+        # A probe that fails (an error object) is a failure with its error, never "not installed" and a skip (#977).
+        there = self.chrome_async(self.UBLOCK_THERE, UBLOCK)
+        if isinstance(there, dict) and "error" in there:
+            self.fail(f"the add-on manager probe failed: {there['error']}")
+        return there is True
+
     def ublock_back_on(self) -> None:
         # Only an exact `true` (active again) ends the wait; an error object or a timeout fails the cleanup (#977).
         back = harness.wait_until(lambda: self.chrome_async(self.UBLOCK_ON, UBLOCK, True) is True, 30)
@@ -461,12 +468,12 @@ return {
     def test_10_the_welcome_row_follows_a_content_filter_turned_off(self):
         """#945: the welcome lists the content filter once it filters. Disabled from another window while the welcome
         is shown, the row says so with the warning mark, as the line and the summary do; on again, it says active."""
-        name = self.message("statusFilter")
         self.open()
+        name = self.message("statusFilter")  # on the Shell page: run alone, the tab may be elsewhere before (#977)
         # Installed by the policy on this profile's first start from addons.mozilla.org: without the network it is
         # not, a skip unless the run requires the network (as test_content_filter.py does). Once it is there, it
         # must come to filter: it may still be loading its lists (#898).
-        if not harness.wait_until(lambda: self.chrome_async(self.UBLOCK_THERE, UBLOCK) is True, 120, 1.0):
+        if not harness.wait_until(self.ublock_there, 120, 1.0):
             message = "uBlock Origin was not installed by the policy in two minutes (no network?)"
             if os.environ.get("NULAVIO_REQUIRE_NETWORK") == "1":
                 self.fail(message)

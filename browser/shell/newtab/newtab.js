@@ -89,11 +89,15 @@ function showFilter(ublock, ready) {
    install, the first run reading again) is said once in the polite status line beside the details, and the summary
    follows it once every fact has been read (a summary before would say unread facts are on); the first reading is
    not said (SPA-23). The first run's welcome and "Tudo pronto" have their own status lines: the details' card is
-   hidden meanwhile. A reading for an add-on event (`newer`) drops every reading that started before it, also one
-   that ends first: that one may have seen uBlock Origin before it was disabled or removed (#945). */
+   hidden meanwhile; the welcome says it only when it lists the filter's row. A reading for an add-on event (`newer`)
+   drops every reading that started before it, also one that ends first: that one may have seen uBlock Origin before
+   it was disabled or removed (#945). A dropped reading ends only once a line is shown, so the page's own reading
+   (refresh(), then the summary, the ready mark and the welcome) never ends with the line unread (#977). */
 let factsRead = false;
 let filterReads = 0;
 let filterShown = 0;
+let lineShown;
+const firstLine = new Promise(resolve => (lineShown = resolve));
 async function readFilter(newer = false) {
   const read = ++filterReads;
   if (newer) {
@@ -101,17 +105,19 @@ async function readFilter(newer = false) {
   }
   const [ublock, ready] = await Promise.all([extension(UBLOCK_ID), filtering()]);
   if (read < filterShown) {
-    return;
+    return firstLine;
   }
   filterShown = read;
   const line = document.querySelector('[data-status="filter"]');
   const before = line.dataset.level ? line.textContent : null;
   showFilter(ublock, ready);
+  lineShown();
   if (line.textContent === before) {
     return;
   }
   if (before !== null) {
-    for (const id of ["filter-now", "firstrun-welcome-filter-now", "firstrun-filter-now"]) {
+    const welcomeRow = document.querySelectorAll('[data-fact="filter"]').length > 0;
+    for (const id of ["filter-now", ...(welcomeRow ? ["firstrun-welcome-filter-now"] : []), "firstrun-filter-now"]) {
       document.getElementById(id).textContent = `${line.previousElementSibling.textContent}: ${line.textContent}`;
     }
   }
