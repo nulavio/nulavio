@@ -82,6 +82,36 @@ class ProfileError(RuntimeError):
     pass
 
 
+# The type of each field of settings.json the launcher reads, when it is there (#675). A field of another type ended a
+# command with a traceback where it was read (start page, seed states, pending prefs).
+SETTINGS_FIELDS: dict[str, tuple[type, str]] = {
+    "provider": (str, "a string"),
+    "locale": (str, "a string"),
+    "baseline_version": (str, "a string"),
+    "seeded": (dict, "an object"),
+    "seeded_values": (dict, "an object"),
+    "pending_prefs": (dict, "an object"),
+}
+
+
+def _settings_problem(data: dict[str, Any]) -> str | None:
+    """What makes a settings object unreadable by the launcher, or None."""
+    # A string must also be writable as UTF-8: it is printed, and written to the start page and prefs.js.
+    for field, (kind, described) in SETTINGS_FIELDS.items():
+        if field in data and not (paths.is_text(data[field]) if kind is str else isinstance(data[field], kind)):
+            return f"'{field}' is not {described}"
+    for field in ("seeded", "seeded_values", "pending_prefs"):
+        if not all(paths.is_text(name) for name in data.get(field, {})):
+            return f"'{field}' has a name that is not a string"
+    for name, value in data.get("seeded_values", {}).items():
+        if not paths.is_text(value):
+            return f"'seeded_values' has a value for {name!r} that is not a string"
+    for name, value in data.get("pending_prefs", {}).items():
+        if not (isinstance(value, (bool, int)) or paths.is_text(value)):
+            return f"'pending_prefs' has a value for {name!r} that is not true, false, a whole number or a string"
+    return None
+
+
 class ProfileInUse(ProfileError):
     pass
 
@@ -108,20 +138,29 @@ class Profile:
         return (self.startpage_dir / "index.html").as_uri()
 
     # -- settings ---------------------------------------------------------
-    def load_settings(self) -> dict[str, Any]:
+    def load_settings(self, *, checked: bool = True) -> dict[str, Any]:
+        """The profile's settings. `checked=False` leaves the type of each field to the caller, which checks them
+        with `check_settings` once it has replaced the fields it repairs."""
         try:
             # The folder too: the browser can write the profile, and a link there could lead to another profile's.
             paths.check_private(self.meta_dir, paths.PRIVATE_DIR_MODE)
             data = json.loads(paths.read_private_file(self.settings_path).decode("utf-8"))
         except FileNotFoundError:
             raise ProfileError(f"profile '{self.name}' has no Nulavio settings; run `nulavio setup`") from None
-        except ValueError:  # not UTF-8, or not JSON
+        except (ValueError, RecursionError):  # not UTF-8, or not JSON; RecursionError: nested deeper than the decoder goes
             raise ProfileError(f"unreadable Nulavio settings in {self.settings_path}") from None
         if not isinstance(data, dict):
             raise ProfileError(f"unreadable Nulavio settings in {self.settings_path}")
         if data.get("schema") != SETTINGS_SCHEMA:
             raise ProfileError(f"unsupported settings schema in {self.settings_path}")
+        if checked:
+            self.check_settings(data)
         return data
+
+    def check_settings(self, data: dict[str, Any]) -> None:
+        problem = _settings_problem(data)
+        if problem:
+            raise ProfileError(f"unreadable Nulavio settings in {self.settings_path}: {problem}")
 
     def save_settings(self, data: dict[str, Any]) -> None:
         paths.ensure_private_dir(self.meta_dir)
@@ -143,10 +182,14 @@ class Profile:
         if not match:
             return None
         pid = int(match.group(1))
+        if pid == 0:
+            return None  # os.kill(0, 0) asks about the launcher's own process group: a damaged lock (#675)
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return None  # stale lock after a crash
+        except OverflowError:
+            return None  # a PID no process can have: a damaged lock (#675)
         except PermissionError:
             return pid
         if _reused_pid(pid, lock, self.path):
@@ -221,10 +264,15 @@ def set_provider(profile: Profile, provider: str, *, _creating: bool = False) ->
         raise ProfileError(f"unknown provider '{provider}' (choose: {', '.join(providers)})")
     if not _creating:
         profile.require_not_running()
-    settings = profile.load_settings()
+    # Setting the provider repairs one of another type (#675); the other fields are still checked.
+    settings = profile.load_settings(checked=False)
     settings["provider"] = provider
-    # Provider prefs are explicit user decisions: queue them even if seeded.
-    settings.setdefault("pending_prefs", {}).update(providers[provider]["prefs"])
+    # Provider prefs are explicit user decisions: queue them even if seeded. They replace the entries this command
+    # owns, so one of those of another type is repaired too; the other fields are checked once they are in.
+    pending = settings.setdefault("pending_prefs", {})
+    if isinstance(pending, dict):
+        pending.update(providers[provider]["prefs"])
+    profile.check_settings(settings)
     profile.save_settings(settings)
     log.event("provider.set", profile=profile.name, provider=provider)
     return providers[provider]
