@@ -71,6 +71,15 @@ def version(text: str, where: str) -> tuple[int, str]:
     return int(code[1]), name[1]
 
 
+def gradle(repo: Path, rev: str, where: str) -> str:
+    """The Gradle file at `rev`, or a VersionError with git's own message (#932): moved or renamed, it is not there."""
+    shown = git(repo, "show", f"{rev}:{GRADLE}", check=False)
+    if shown.returncode != 0:
+        message = "; ".join(line.strip() for line in shown.stderr.splitlines() if line.strip())
+        raise VersionError(f"cannot read {GRADLE} at {where}: {message or f'git show exited {shown.returncode}'}")
+    return shown.stdout
+
+
 def previous_release(repo: Path, ref: str) -> str | None:
     """The newest release tag by version that shipped the APK and is not on `ref`'s commit (a rerun)."""
     head = git(repo, "rev-parse", f"{ref}^{{commit}}").stdout.strip()
@@ -111,11 +120,11 @@ def check(repo: Path, ref: str = "HEAD", since: str | None = None) -> str:
     head = commit(repo, ref, "ref")
     if since is not None and not apk_changed(repo, f"{commit(repo, since, 'base')}...{head}"):
         return f"android/ did not change since {since}: no new Companion version needed"
-    now = version(git(repo, "show", f"{head}:{GRADLE}").stdout, ref)
+    now = version(gradle(repo, head, ref), ref)
     tag = previous_release(repo, head)
     if tag is None:
         return f"no earlier release shipped the Companion: it is {now[1]} ({now[0]})"
-    before = version(git(repo, "show", f"{tag}:{GRADLE}").stdout, tag)
+    before = version(gradle(repo, tag, tag), tag)
     if now[0] < before[0]:
         raise VersionError(f"versionCode went down from {before[0]} ({tag}) to {now[0]}")
     if apk_changed(repo, tag, head) and (now[0] == before[0] or now[1] == before[1]):

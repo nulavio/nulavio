@@ -193,6 +193,38 @@ class CompanionVersionTest(unittest.TestCase):
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertIn("is not a commit in this clone", run.stderr)
 
+    def test_a_gradle_file_missing_at_the_commit_is_refused_in_one_line_not_a_traceback(self):
+        # #932: a pull request that moves the Gradle file; `git show` fails (exit 128) and its message is the error.
+        base = self.git("rev-parse", "HEAD").strip()
+        self.git("mv", "android/app/build.gradle.kts", "android/app/build.gradle")
+        self.commit("move the Gradle file")
+        head = self.git("rev-parse", "HEAD").strip()
+        for args in ((), ("--changed-since", base)):
+            with self.subTest(args=args):
+                run = self.check(*args)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+                self.assertIn("cannot read android/app/build.gradle.kts at HEAD", run.stderr)
+                # git's own message (in the runner's language) names the path and the commit, after ours.
+                self.assertEqual(run.stderr.count("android/app/build.gradle.kts"), 2, run.stderr)
+                self.assertIn(head, run.stderr)
+
+    def test_a_gradle_file_missing_at_the_release_tag_is_refused_in_one_line_not_a_traceback(self):
+        # #932: the tag compared with has no Gradle file at that path (moved, then moved back).
+        self.git("mv", "android/app/build.gradle.kts", "android/app/build.gradle")
+        self.commit("move the Gradle file")
+        self.git("tag", "v160.0-0.6")
+        self.git("mv", "android/app/build.gradle", "android/app/build.gradle.kts")
+        self.commit("move it back")
+        run = self.check()
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertEqual(len(run.stderr.splitlines()), 1, run.stderr)
+        self.assertIn("cannot read android/app/build.gradle.kts at v160.0-0.6", run.stderr)
+        self.assertEqual(run.stderr.count("android/app/build.gradle.kts"), 2, run.stderr)  # ours and git's
+        self.assertEqual(run.stderr.count("v160.0-0.6"), 2, run.stderr)
+
     def test_a_shallow_clone_is_refused_on_a_pull_request_too(self):
         base = self.git("rev-parse", "HEAD").strip()
         shallow = Path(tempfile.mkdtemp(prefix="nulavio-companion-shallow-"))
