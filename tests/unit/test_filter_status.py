@@ -460,12 +460,19 @@ const runToolbar = (global, states, step = 100) => {
   const win = { performance: { now: () => clock }, setInterval: f => ticks.push(f) };
   globalThis.Services = { wm: { getMostRecentWindow: () => win } };
   globalThis.ChromeUtils = { importESModule: () => ({ ExtensionParent: { apiManager: { global } } }) };
-  const policy = { active: true, extension: {} };
+  // A state {restart: data} is a new start of the add-on: a new extension object, whose button gives that data (null
+  // too: no button yet).
+  const restarted = s => s !== null && typeof s === "object" && Object.hasOwn(s, "restart");
+  let n = 0, extension = {};
+  const policy = { active: true, get extension() { return extension; } };
   globalThis.WebExtensionPolicy = { getByID: () => policy };
-  let n = 0;
-  global.state = () => states[Math.min(n, states.length - 1)];
+  global.state = () => {
+    const s = states[Math.min(n, states.length - 1)];
+    return restarted(s) ? s.restart : s;
+  };
+  const restarts = new Set(states.flatMap((s, i) => (restarted(s) ? [i] : [])));
   new Function(toolbar)("uBlock0@raymondhill.net", 41.5);
-  for (n = 1; n < 4; n++) { clock += step; ticks[0](); }
+  for (n = 1; n < 4; n++) { clock += step; if (restarts.has(n)) extension = {}; ticks[0](); }
   return win.nulavioFilterTrace;
 };
 const button = data => ({ browserActionFor() { return { action: { getContextData: () => data() } }; } });
@@ -483,6 +490,9 @@ out.changes_fine = buttonOf([loading, loading, own], 100.4);
 out.unreadable_between = buttonOf([loading, "throw", own]);
 out.recovered = buttonOf([own, "throw", own]);
 out.opened_own = buttonOf([own]);
+out.restart_after_unreadable = buttonOf([own, "throw", { restart: loading }, own]);
+out.restart_unreadable_twice = buttonOf([own, "throw", { restart: "throw" }, own]);
+out.restart_without_data = buttonOf([own, { restart: null }, own]);
 
 // The line: set up with what the page shows, then each step moves the clock and runs the page's timers, or changes the
 // line and calls the page's observer (which a page calls after the script that changed it).
@@ -562,6 +572,29 @@ class MeasurementTraceTest(unittest.TestCase):
         trace = self.out["recovered"]
         self.assertEqual([(e["icon"], e["after"]) for e in trace], [("own", None), ("unreadable", 0), ("own", None)])
         self.assertIsNone(trace_clock.placed(trace, [2.0, 2.1])[-1]["at"][0])
+
+    def test_a_new_start_comes_after_the_sample_before_even_one_that_could_not_read_the_button(self):
+        # OpenCodeReview round 1 on #1008: the sample at 0.1 could not read the button but still saw start 1, so
+        # start 2 began after it, not after the last readable sample (0). The line said "active" between the two.
+        trace = self.out["restart_after_unreadable"]
+        got = [(e["start"], e["icon"], e["after"]) for e in trace]
+        self.assertEqual(got, [(1, "own", None), (1, "unreadable", 0), (2, "loading", 0.1), (2, "own", 0.2)])
+        line = [{"level": "ok", "after": 1.0, "at": [2.03, 2.07]}]
+        c = trace_clock.line_vs_toolbar(line, trace_clock.placed(trace, [2.0, 2.0]))
+        self.assertEqual((c["start"], c["running"], c["same_start"], c["starts"]), (1, [1, 1], True, 2))
+
+    def test_an_icon_after_a_new_start_comes_after_the_sample_before_that_start(self):
+        # OpenCodeReview round 2 on #1008: start 1 read at 0, unreadable at 0.1, start 2 unreadable at 0.2, its own
+        # icon at 0.3. The sample at 0.1 still saw start 1, so start 2's own icon came after it, not after 0.
+        trace = self.out["restart_unreadable_twice"]
+        got = [(e["start"], e["icon"], e["after"]) for e in trace]
+        self.assertEqual(got, [(1, "own", None), (1, "unreadable", 0), (2, "unreadable", 0.1), (2, "own", 0.1)])
+        self.assertGreater(trace_clock.placed(trace, [2.0, 2.0])[-1]["at"][0], 2.05, "not after start 1's reading at 0")
+
+    def test_a_new_start_whose_button_gives_no_data_yet_is_a_new_start(self):
+        # OpenCodeReview round 2 on #1008: the stand-in's {restart: null} is a new start without a button yet.
+        got = [(e["start"], e["icon"], e["after"]) for e in self.out["restart_without_data"]]
+        self.assertEqual(got, [(1, "own", None), (2, "none", 0), (2, "own", 0.1)])
 
     def test_an_icon_already_shown_when_the_trace_began_has_no_sample_before(self):
         self.assertEqual([(e["icon"], e["after"]) for e in self.out["opened_own"]], [("own", None)])
@@ -648,7 +681,7 @@ class MeasurementClockTest(unittest.TestCase):
         self.assertEqual(order([6.0, 6.5], [None, 7.05]), "unordered")
         self.assertEqual(order([None, 6.5], [7.0, 7.1]), "before")
 
-    def test_the_line_against_the_toolbar_uses_the_last_start(self):
+    def test_the_line_against_the_toolbar_uses_the_start_running_then(self):
         line = [{"level": "warn", "after": None, "at": [None, 3.57]}, {"level": "ok", "after": 6.0, "at": [9.4, 10.2]}]
         toolbar = [
             {"start": 1, "icon": "own", "after": None, "at": [None, 2.0]},
@@ -656,8 +689,117 @@ class MeasurementClockTest(unittest.TestCase):
             {"start": 2, "icon": "own", "after": 7.0, "at": [8.9, 9.1]},
         ]
         got = trace_clock.line_vs_toolbar(line, toolbar)
-        self.assertEqual(got, {"line_active_at": [9.4, 10.2], "line_opened_active": False, "own_icon_at": [8.9, 9.1],
-                               "line_active_is": "after"})  # fmt: skip
+        compared = {"own_icon_at": [8.9, 9.1], "line_active_is": "after", "start": 2, "running": [2, 2],
+                    "same_start": True}  # fmt: skip
+        self.assertEqual(got, {"line_active_at": [9.4, 10.2], "line_opened_active": False, **compared,
+                               "last": {"line_active_at": [9.4, 10.2], **compared}, "starts": 2})  # fmt: skip
+
+    def test_an_active_line_from_one_start_is_not_set_against_the_next_start_s_icon(self):
+        # #1007 (OpenCodeReview round 3 on #1000): the line said "active" after the own icon of start 1, then uBlock
+        # Origin started again before the trace was read. Set against start 2's icon it read "before".
+        line = [{"level": "warn", "after": None, "at": [None, 1.0]}, {"level": "ok", "after": 2.5, "at": [2.4, 3.1]}]
+        toolbar = [
+            {"start": 0, "icon": "none", "after": None, "at": [None, 0.9]},
+            {"start": 1, "icon": "loading", "after": 1.0, "at": [0.9, 1.2]},
+            {"start": 1, "icon": "own", "after": 1.8, "at": [1.7, 2.0]},
+            {"start": 2, "icon": "loading", "after": 5.0, "at": [4.9, 5.2]},
+            {"start": 2, "icon": "own", "after": 6.0, "at": [5.9, 6.2]},
+        ]
+        got = trace_clock.line_vs_toolbar(line, toolbar)
+        self.assertEqual((got["line_active_is"], got["own_icon_at"]), ("after", [1.7, 2.0]))
+        self.assertEqual((got["start"], got["running"], got["same_start"], got["starts"]), (1, [1, 1], True, 2))
+        self.assertEqual(got["last"]["start"], 1, "the line never turned again in start 2")
+
+    def test_each_active_of_the_line_names_its_own_start(self):
+        # The line said "active" in start 1, went back to "loading" when uBlock Origin started again, then "active".
+        line = [
+            {"level": "ok", "after": 2.5, "at": [2.4, 3.1]},
+            {"level": "warn", "after": 5.0, "at": [4.9, 5.3]},
+            {"level": "ok", "after": 6.3, "at": [6.2, 6.6]},
+        ]
+        toolbar = [
+            {"start": 1, "icon": "own", "after": 1.8, "at": [1.7, 2.0]},
+            {"start": 2, "icon": "loading", "after": 4.7, "at": [4.6, 4.8]},
+            {"start": 2, "icon": "own", "after": 6.5, "at": [6.4, 6.7]},
+        ]
+        got = trace_clock.line_vs_toolbar(line, toolbar)
+        self.assertEqual((got["start"], got["line_active_is"]), (1, "after"))
+        last = got["last"]
+        self.assertEqual((last["line_active_at"], last["start"], last["own_icon_at"]), ([6.2, 6.6], 2, [6.4, 6.7]))
+        self.assertEqual((last["line_active_is"], last["same_start"]), ("unordered", True))
+
+    def test_a_line_that_said_active_near_a_new_start_says_it_may_be_another(self):
+        # Start 2 began closer to the line's "active" than their spans: it may have been running then.
+        line = [{"level": "ok", "after": 4.8, "at": [4.7, 5.1]}]
+        toolbar = [
+            {"start": 1, "icon": "own", "after": 1.8, "at": [1.7, 2.0]},
+            {"start": 2, "icon": "loading", "after": 4.9, "at": [4.8, 5.0]},
+        ]
+        got = trace_clock.line_vs_toolbar(line, toolbar)
+        self.assertEqual((got["start"], got["running"], got["same_start"]), (1, [1, 2], None))
+        self.assertEqual(got["line_active_is"], "after")
+
+    def test_a_line_that_said_active_before_any_start_is_set_against_the_first(self):
+        # What #898 is about: the line said "active" before uBlock Origin had started at all.
+        line = [{"level": "ok", "after": 0.5, "at": [0.4, 0.8]}]
+        toolbar = [
+            {"start": 0, "icon": "none", "after": None, "at": [None, 0.3]},
+            {"start": 1, "icon": "loading", "after": 1.0, "at": [0.9, 1.2]},
+            {"start": 1, "icon": "own", "after": 1.8, "at": [1.7, 2.0]},
+        ]
+        got = trace_clock.line_vs_toolbar(line, toolbar)
+        self.assertEqual((got["start"], got["running"], got["same_start"]), (1, [0, 0], False))
+        self.assertEqual(got["line_active_is"], "before")
+
+    def test_a_start_without_its_own_icon_or_an_unplaced_trace_compares_nothing(self):
+        line = [{"level": "ok", "after": 2.5, "at": [2.4, 3.1]}]
+        loading = [{"start": 1, "icon": "loading", "after": 1.0, "at": [0.9, 1.2]}]
+        got = trace_clock.line_vs_toolbar(line, loading)
+        self.assertEqual((got["start"], got["own_icon_at"], got["line_active_is"]), (1, None, None))
+        unplaced = [{"start": 1, "icon": "own", "after": 1.0}]  # TRACE_START's answer never came
+        self.assertEqual(trace_clock.line_vs_toolbar(line, unplaced)["start"], None)
+        for toolbar in (None, {"unreadable": "x"}, []):
+            got = trace_clock.line_vs_toolbar(line, toolbar)
+            self.assertEqual((got["start"], got["line_active_is"], got["starts"]), (None, None, 0), toolbar)
+
+    def test_the_stderr_line_says_a_line_that_never_said_active_or_could_not_be_read(self):
+        # OpenCodeReview round 3 on #1008: a line with no "active" reading printed "with no start to set it against
+        # (line None)", though the toolbar trace had a start, and the line's "said 'active'" before it.
+        toolbar = [{"start": 1, "icon": "own", "after": 1.0, "at": [0.9, 1.2]}]
+        loading = [{"level": "loading", "after": None, "at": [None, 2.0]}]
+        never = trace_clock.line_vs_toolbar(loading, toolbar)
+        for c in (never, never["last"]):
+            self.assertEqual(trace_clock.said_active(c, loading), "never said 'active' (own icon of start 1 at [0.9, 1.2])")
+        unread = trace_clock.line_vs_toolbar(None, toolbar)
+        self.assertEqual(trace_clock.said_active(unread, None), "its line could not be read (own icon of start 1 at [0.9, 1.2])")
+        raw = [{"level": "ok", "after": 2.5}]  # LINE_WATCH's answer never came: the line is not placed
+        self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(raw, toolbar), raw),
+                         "said 'active' at a time its trace could not place (own icon of start 1 at [0.9, 1.2])")  # fmt: skip
+        line = [{"level": "ok", "after": 2.5, "at": [2.4, 3.1]}]
+        self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(line, toolbar), line),
+                         "said 'active' after the own icon of start 1 (line [2.4, 3.1], toolbar [0.9, 1.2];"
+                         " running then [1, 1], same start)")  # fmt: skip
+        self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(line, None), line),
+                         "said 'active' with no start to set it against (line [2.4, 3.1])")  # fmt: skip
+        self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(loading, None), loading), "never said 'active'")
+
+    def test_a_line_that_never_said_active_keeps_the_own_icon_of_the_last_start(self):
+        # Round 3 on #1008 dropped what main kept for a line with no "active": the toolbar's own icon of the last
+        # start, in the record (`own_icon_at`) and on the stderr line.
+        loading = [{"level": "loading", "after": None, "at": [None, 2.0]}]
+        toolbar = [
+            {"start": 1, "icon": "own", "after": 1.0, "at": [0.9, 1.2]},
+            {"start": 2, "icon": "loading", "after": 4.0, "at": [3.9, 4.2]},
+            {"start": 2, "icon": "own", "after": 5.0, "at": [4.9, 5.2]},
+        ]
+        got = trace_clock.line_vs_toolbar(loading, toolbar)
+        for c in (got, got["last"]):
+            self.assertEqual((c["own_icon_at"], c["start"]), ([4.9, 5.2], 2), "the last start's own icon, as on main")
+            self.assertEqual((c["line_active_is"], c["running"], c["same_start"]), (None, None, None))
+            self.assertEqual(trace_clock.said_active(c, loading), "never said 'active' (own icon of start 2 at [4.9, 5.2])")
+        no_own = trace_clock.line_vs_toolbar(loading, toolbar[:2])
+        self.assertEqual((no_own["own_icon_at"], no_own["start"]), (None, 2))
+        self.assertEqual(trace_clock.said_active(no_own, loading), "never said 'active' (start 2 showed no own icon)")
 
     def test_the_clock_helpers_load_without_the_harness(self):
         # Importing the integration module finds an engine (its skip asks for the Nulavio build) and sets the harness's

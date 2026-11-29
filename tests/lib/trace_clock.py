@@ -7,8 +7,8 @@ the state before (null when none did: the state was already there when the trace
 not tell, or the last that could already saw it). `placed` turns them into `at`, [earliest, latest] on the test's
 clock, and `order` compares two times.
 
-Arithmetic only: this module imports nothing of the harness and finds or starts no engine, so the unit suite checks it
-(tests/unit/test_filter_status.py) without a browser.
+Arithmetic, and the words the test prints for it (`said_active`), only: this module imports nothing of the harness
+and finds or starts no engine, so the unit suite checks it (tests/unit/test_filter_status.py) without a browser.
 """
 
 from __future__ import annotations
@@ -51,19 +51,79 @@ def order(a: float | list, b: float | list) -> str:
 
 
 def line_vs_toolbar(line: object, toolbar: object) -> dict:
-    """When the tab left open first said "active" against when the toolbar button first showed uBlock Origin's own
-    icon in its last start, both placed. A line that already said "active" when its watch began (`line_opened_active`:
-    no reading before it) gives the watch's start, not a turn; an own icon with no earliest was already there, or came
-    after readings that could not tell."""
-    ok = next((e for e in line if e["level"] == "ok"), None) if isinstance(line, list) else None
-    last = max((e["start"] for e in toolbar), default=0) if isinstance(toolbar, list) else 0
-    own = next((e for e in toolbar if e["start"] == last and e["icon"] == "own"), None) if last else None
+    """When the tab left open said "active" against when the toolbar button showed uBlock Origin's own icon, both
+    placed (#946), each "active" against the start of the add-on that was running then (#1007): the line's first
+    "active" at the top level, its last one in `last`, and `starts`, how many starts the toolbar trace saw. A line that
+    already said "active" when its watch began (`line_opened_active`: no reading before it) gives the watch's start, not
+    a turn; an own icon with no earliest was already there, or came after readings that could not tell."""
+    oks = [e for e in line if e["level"] == "ok"] if isinstance(line, list) else []
+    entries = [e for e in toolbar if e["start"]] if isinstance(toolbar, list) else []
+    first = oks[0] if oks else None
     return {
-        "line_active_at": ok and ok.get("at"),
-        "line_opened_active": ok is not None and ok.get("after") is None,
-        "own_icon_at": own and own.get("at"),
-        "line_active_is": order(ok["at"], own["at"]) if ok and own and "at" in ok and "at" in own else None,
+        "line_active_at": first and first.get("at"),
+        "line_opened_active": first is not None and first.get("after") is None,
+        **against_its_start(first, entries),
+        "last": {"line_active_at": oks[-1].get("at") if oks else None, **against_its_start(oks[-1] if oks else None, entries)},
+        "starts": max((e["start"] for e in entries), default=0),
     }
+
+
+def against_its_start(ok: dict | None, entries: list) -> dict:
+    """One "active" of the line against the first own icon of the start running then. `running` is [earliest, latest]
+    of the starts that could have been: a start runs from its first entry until the next one's, 0 is before the first,
+    and two starts when one began closer to the line's time than their spans. It is compared with the earliest of them,
+    or the first start when the line said it before any surely began: `same_start` is then True when that is surely
+    the start running then, False when surely not (the line said it before uBlock Origin's first start), None when it
+    may not be. A trace that could not be read or placed, or a start without an own icon, compares nothing. With no
+    placed "active" to compare (the line never said it, or could not be read or placed), `start` is the last one and
+    `own_icon_at` its own icon, as before #1007, so the record keeps the toolbar's time (#1008)."""
+    none = {"own_icon_at": None, "line_active_is": None, "start": None, "running": None, "same_start": None}
+    if not entries or any("at" not in e for e in entries):
+        return none
+    if ok is None or "at" not in ok:
+        last = max(e["start"] for e in entries)
+        own = next((e for e in entries if e["start"] == last and e["icon"] == "own"), None)
+        return {**none, "own_icon_at": own and own["at"], "start": last}
+    began: dict[int, list] = {}
+    for e in entries:
+        began.setdefault(e["start"], e["at"])
+    before = [s for s, at in began.items() if order(at, ok["at"]) == "before"]
+    could = [s for s, at in began.items() if order(at, ok["at"]) != "after"]
+    running = [max(before, default=0), max(could, default=0)]
+    start = max(running[0], min(began))
+    own = next((e for e in entries if e["start"] == start and e["icon"] == "own"), None)
+    return {
+        "own_icon_at": own and own["at"],
+        "line_active_is": order(ok["at"], own["at"]) if own else None,
+        "start": start,
+        "running": running,
+        "same_start": running == [start, start] or (False if running == [0, 0] else None),
+    }
+
+
+def said_active(c: dict, line: object) -> str:
+    """The words of the stderr line of test_first_start_filter.py for one "active" of `line_vs_toolbar` (`c`, the
+    top level or `last`), `line` being the tab's placed line trace: a line that never said "active", or could not be
+    read or placed, says so rather than "said 'active'", with the own icon of the last start, which main printed as
+    "toolbar" (OpenCodeReview round 3 on #1008)."""
+    toolbar = (
+        ""
+        if c["start"] is None
+        else f" (start {c['start']} showed no own icon)"
+        if c["own_icon_at"] is None
+        else f" (own icon of start {c['start']} at {c['own_icon_at']})"
+    )
+    if not isinstance(line, list):
+        return "its line could not be read" + toolbar
+    if not any(e.get("level") == "ok" for e in line):
+        return "never said 'active'" + toolbar
+    if c["line_active_at"] is None:
+        return "said 'active' at a time its trace could not place" + toolbar
+    if c["start"] is None:
+        return f"said 'active' with no start to set it against (line {c['line_active_at']})"
+    same = {True: "same start", False: "different starts", None: "maybe different starts"}[c["same_start"]]
+    return (f"said 'active' {c['line_active_is']} the own icon of start {c['start']} (line {c['line_active_at']},"
+            f" toolbar {c['own_icon_at']}; running then {c['running']}, {same})")  # fmt: skip
 
 
 # Both round to the hundredth, never past x: the inner round() keeps float noise (1.1 * 100 is 110.00000000000001,
