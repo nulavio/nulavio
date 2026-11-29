@@ -50,6 +50,13 @@ return {
 };
 """
 
+# How Marionette reports a script that Firefox stopped without an exception (`evalInSandbox`, js/xpconnect/src/
+# Sandbox.cpp: "If we end up without an exception ... NS_ERROR_OUT_OF_MEMORY"). Seen in CI on 2026-11-26 and 28 while
+# the 1Password and Bitwarden popups were setting themselves up (#815): the script that counts the popup's elements
+# was stopped as the document it ran in went away. It means "not drawn yet"; a popup that keeps doing it still fails
+# on the reads after the wait.
+SCRIPT_STOPPED = "NS_ERROR_OUT_OF_MEMORY"
+
 PROVIDERS = ("proton-pass", "keepassxc-browser", "bitwarden", "1password")
 # Extensions that declare no popup in their manifest and set it when they run: the page they set, read from the
 # pinned package (1Password 8.12.46.29: `browser_action` with no `default_popup`, its page `popup/index.html`).
@@ -87,21 +94,35 @@ class PasswordExtensionSmokeTest(unittest.TestCase):
         finally:
             self.m.set_context("content")
 
-    def read_popup(self, popup: str) -> tuple[str, str, int, bytes]:
+    def drawn(self, stopped: list[str]) -> bool:
+        """Whether the popup has drawn more than a few elements. A count that Firefox stopped while the popup set itself
+        up (SCRIPT_STOPPED) is a "not yet", kept in `stopped`; any other error is raised (#815)."""
+        try:
+            return (self.m.execute(BODY_COUNT) or 0) > 5
+        except MarionetteError as error:
+            if SCRIPT_STOPPED not in str(error):
+                raise
+            stopped.append(str(error)[:160])
+            return False
+
+    def read_popup(self, popup: str) -> tuple[str, str, int, bytes, int]:
         """The popup page in a tab of its own: its text, title, element count and a capture, once its framework has
-        drawn something. An extension can close or replace that tab (its own onboarding after installation), which
-        discards the browsing context the test reads: that is retried once, and a second time fails with the reason
-        (#503)."""
+        drawn something, and how many counts Firefox stopped while the popup set itself up. Those are waited
+        through, not retried: the reads after the wait are not guarded, so a popup that never settles still fails,
+        with Marionette's error. An extension can close or replace that tab (its own onboarding after installation),
+        which discards the browsing context the test reads: that is retried once, and a second time fails with the
+        reason (#503)."""
         discarded = []
         for _ in range(2):
             handle = self.m.new_tab()
             self.m.switch_to(handle)
+            stopped: list[str] = []
             try:
                 self.m.navigate(popup)
-                harness.wait_until(lambda: (self.m.execute(BODY_COUNT) or 0) > 5, timeout=15)
+                harness.wait_until(lambda stopped=stopped: self.drawn(stopped), timeout=15)
                 time.sleep(1)  # the framework's first paint is there; let it settle for the capture
                 text = self.m.execute("return (document.body && document.body.innerText || '').trim().slice(0, 240);")
-                return text, self.m.title(), self.m.execute(BODY_COUNT) or 0, self.m.screenshot_png()
+                return text, self.m.title(), self.m.execute(BODY_COUNT) or 0, self.m.screenshot_png(), len(stopped)
             except MarionetteError as error:
                 if "discarded" not in str(error):
                     raise
@@ -127,7 +148,7 @@ class PasswordExtensionSmokeTest(unittest.TestCase):
         self.assertGreaterEqual(info["signedState"], 2, f"{key} is not Mozilla-signed")
         popup = info["popup"] or (info["base"] + RUNTIME_POPUP[key] if key in RUNTIME_POPUP else None)
         self.assertTrue(popup, f"{key} declares no toolbar popup")
-        text, title, elements, shot = self.read_popup(popup)
+        text, title, elements, shot, stopped = self.read_popup(popup)
         (self.artifacts / f"popup-{key}.png").write_bytes(shot)
         result = {
             "version": info["version"],
@@ -137,6 +158,7 @@ class PasswordExtensionSmokeTest(unittest.TestCase):
             "popup_title": title,
             "popup_elements": elements,
             "popup_text_excerpt": text,
+            "popup_counts_stopped": stopped,
             "has_nativeMessaging": "nativeMessaging" in info["permissions"],
         }
         self.evidence[key] = result
