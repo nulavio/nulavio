@@ -1153,6 +1153,46 @@ class MalformedInputTest(TempHome):
         self.assertIn("-\\xff/", checks[0].detail)
         doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
 
+    def test_doctor_prints_every_detail_as_utf8_under_a_path_that_is_not_utf8(self):
+        # #971: a profile folder of mode 0755 (check_profiles), a settings.json that is not JSON (check_seeds) and a
+        # native-messaging folder (a manifest file name, and the folder named in a detail) under NULAVIO_HOME with a
+        # byte that is not UTF-8. `doctor` printed the lone surrogate those paths come with, and UTF-8 output ended in
+        # UnicodeEncodeError, in both forms.
+        home = Path(os.fsdecode(bytes(self.home) + b"-\xff"))
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": str(home)}):
+            prof = profile.create("odd")
+            os.chmod(prof.path, 0o755)
+            paths.write_private_file(prof.settings_path, b"{not json")
+            hosts = home / "hosts"
+            hosts.mkdir()
+            host = self.home / "host"  # a manifest is JSON, so the host it names is text
+            host.write_text("")
+            hosts.joinpath("odd.host.json").write_text(json.dumps({"name": "odd.host", "path": str(host)}))
+            hosts.joinpath(os.fsdecode(b"\xff.json")).write_text("{not json")  # named by its file name
+            system = ("check_engine", "check_platform", "check_media", "check_secrets", "check_1password")
+            with (
+                mock.patch.object(doctor, "NATIVE_MANIFEST_DIRS", [hosts]),
+                mock.patch.multiple(doctor, **{name: mock.DEFAULT for name in system}) as stubs,
+            ):
+                for stub in stubs.values():
+                    stub.return_value = []
+                code, as_json, said = self.cli("doctor", "--json")
+                text_code, as_text, text_said = self.cli("doctor")
+        shown = os.fsencode(prof.path).decode("utf-8", "backslashreplace")
+        self.assertIn("-\\xff/", shown)
+        self.assertEqual((code, text_code, said, text_said), (1, 1, "", ""))
+        as_json.encode("utf-8")  # what a UTF-8 stdout takes
+        as_text.encode("utf-8")
+        details = {(c["area"], c["name"]): c["detail"] for c in json.loads(as_json)}
+        self.assertEqual(details[("profile", "odd permissions")], f"{shown}: mode 0755 broader than 0700")
+        self.assertEqual(details[("profile", "odd settings")], f"unreadable Nulavio settings in {shown}/nulavio/settings.json")
+        hosts_shown = os.fsencode(hosts).decode("utf-8", "backslashreplace")
+        self.assertEqual(details[("native-messaging", "odd.host")], f"{host} (allowed: none) [{hosts_shown}]")
+        self.assertRegex(details[("native-messaging", "\\xff.json")], "^unreadable manifest: ")
+        for (area, name), detail in details.items():
+            self.assertNotRegex(detail, "[\ud800-\udfff]", (area, name))
+            self.assertIn(f"{name}: {detail}", as_text)
+
     def test_an_explicit_null_extension_name_or_version_is_reported(self):
         # #947: a key that is there with null is damaged, like a number; a key that is not there is not.
         for entry in ({"version": None, "defaultLocale": {"name": "X"}}, {"version": "1", "defaultLocale": {"name": None}}):
