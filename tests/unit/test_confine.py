@@ -199,6 +199,15 @@ class WrapTest(unittest.TestCase):
         options = args[: args.index("--")]
         return [(a, options[i + 1], options[i + 2]) for i, a in enumerate(options) if a.endswith("bind")]
 
+    def visible_folder(self) -> tuple[Path, tuple[str, ...]]:
+        # A folder that stays visible inside, and EMPTY_DIRS without the one holding it. Never in /home, which confined
+        # mode always hides, wherever $TMPDIR is (no skip, I12).
+        parent = Path("/tmp") if self.tmp.resolve().is_relative_to("/home") else self.tmp
+        folder = Path(tempfile.mkdtemp(prefix="nv-confine-srv-", dir=parent))
+        self.addCleanup(shutil.rmtree, folder, True)
+        shown = tuple(f for f in confine.EMPTY_DIRS if not folder.resolve().is_relative_to(Path(f).resolve()))
+        return folder, shown
+
     def binds(self, args: list[str]) -> list[tuple[str, str]]:
         options = args[: args.index("--")]
         return [(options[i + 1], options[i + 2]) for i, a in enumerate(options) if a == "--bind"]
@@ -213,6 +222,212 @@ class WrapTest(unittest.TestCase):
         self.assertIn((str(real.resolve()), str(real.resolve())), binds)
         self.assertIn((str(real.resolve()), str(self.home.resolve() / "Downloads")), binds)
         self.assertEqual(len(binds), 4, binds)  # /proc, the profile, Downloads twice: nothing else writable
+
+    def test_a_home_folder_that_is_a_hidden_link_gets_downloads_and_settings_where_the_browser_looks(self):
+        # #722: $HOME a link in a folder hidden inside (/home/u -> /data/u; `users` stands in for /home). The engine
+        # uses $HOME as given, so Downloads (from the desktop's setting, with $HOME as given) and the read-only
+        # settings are put back there too, or it would find an empty in-memory folder.
+        users = self.tmp / "users"
+        users.mkdir()
+        linked = users / "u"
+        linked.symlink_to(self.home)
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        profile = linked / ".local/share/nulavio/data/profiles/p"  # as the launcher finds it from $HOME
+        with mock.patch.object(confine, "EMPTY_DIRS", (*confine.EMPTY_DIRS, str(users))):
+            args = confine.wrap(["/engine/nulavio", "--profile", str(profile)], profile_dir=profile,
+                                engine_dir=self.engine, home=linked, binary="/usr/bin/bwrap")  # fmt: skip
+        home = self.home.resolve()
+        self.assertIn(str(users), self.pairs(args, "--tmpfs"))
+        self.assertTrue((home / "Transfers").is_dir())
+        real_profile, real_downloads = str(self.profile.resolve()), str(home / "Transfers")
+        self.assertEqual(
+            sorted(self.binds(args)),
+            sorted([("/proc", "/proc"), (real_profile, real_profile), (real_profile, str(profile)),
+                    (real_downloads, real_downloads), (real_downloads, str(linked / "Transfers"))]),
+        )  # fmt: skip
+        triples = self.triples(args)
+        for relative in (".config/fontconfig", ".config/user-dirs.dirs"):
+            self.assertIn(("--ro-bind", str(home / relative), str(home / relative)), triples)
+            self.assertIn(("--ro-bind", str(home / relative), str(linked / relative)), triples)
+        self.assertNotIn(str(linked / ".mozilla/native-messaging-hosts"), self.destinations(args))
+        self.assertEqual(args[args.index("--chdir") + 1], str(home))
+
+    def test_a_home_folder_that_is_a_visible_link_keeps_downloads_in_a_read_only_put_back_as_before(self):
+        # OpenCodeReview on #950: $HOME a link outside the hidden folders (/srv/u -> /data/u) is still there inside,
+        # so the resolved path is enough, as before #722. A plain ~/.fonts/Downloads is bound writable at itself over
+        # the read-only ~/.fonts, and not refused as a path through a link into it.
+        srv, shown = self.visible_folder()
+        linked = srv / "u"
+        linked.symlink_to(self.home)
+        (self.home / ".fonts/Downloads").mkdir(parents=True)
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/.fonts/Downloads"\n')
+        with mock.patch.object(confine, "EMPTY_DIRS", shown):  # the folder holding `srv` stays visible inside
+            args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                                binary="/usr/bin/bwrap")  # fmt: skip
+        home = self.home.resolve()
+        real, profile = str(home / ".fonts/Downloads"), str(self.profile.resolve())
+        self.assertIn(("--ro-bind", str(home / ".fonts"), str(home / ".fonts")), self.triples(args))
+        self.assertEqual(self.binds(args)[1:], [(profile, profile), (real, real)])
+        self.assertFalse([d for d in self.destinations(args) if d.startswith(str(srv))], "the link is there inside")
+
+    def test_a_home_link_inside_the_resolved_home_gets_downloads_and_settings_where_the_browser_looks(self):
+        # OpenCodeReview round 2 on #950: HOME=/data/u/alias with alias -> /data/u. The resolved home is hidden, so
+        # that link is not there inside either: Downloads and the settings are put back at $HOME too.
+        linked = self.home / "alias"
+        linked.symlink_to(self.home)
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        home = self.home.resolve()
+        real = str(home / "Transfers")
+        self.assertIn((real, str(linked / "Transfers")), self.binds(args))
+        self.assertIn(("--ro-bind", str(home / ".config/user-dirs.dirs"), str(linked / ".config/user-dirs.dirs")),
+                      self.triples(args))  # fmt: skip
+
+    def test_a_home_link_in_a_runtime_folder_put_back_whole_starts_as_before(self):
+        # OpenCodeReview round 2 on #950: a link in KeePassXC's runtime folder, which is put back read-only whole, is
+        # there inside, so the resolved home is enough (as on main), and Downloads is not refused as a path into it.
+        keepassxc = self.runtime / "app/org.keepassxc.KeePassXC"
+        keepassxc.mkdir(parents=True)
+        linked = keepassxc / "home"
+        linked.symlink_to(self.home)
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        downloads, profile = str(self.home.resolve() / "Downloads"), str(self.profile.resolve())
+        self.assertEqual(self.binds(args)[1:], [(profile, profile), (downloads, downloads)])
+        self.assertFalse([d for d in self.destinations(args) if d.startswith(str(linked) + "/")])
+
+    def test_a_home_link_in_the_read_only_settings_starts_as_before(self):
+        # Independent check of round 2 on #950: ~/.fonts is put back from the host, so a link in it is there inside and
+        # the resolved home is enough, as on main (HOME=/data/u/.fonts/alias, alias -> /data/u).
+        (self.home / ".fonts").mkdir()
+        linked = self.home / ".fonts/alias"
+        linked.symlink_to(self.home)
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        downloads, profile = str(self.home.resolve() / "Downloads"), str(self.profile.resolve())
+        self.assertEqual(self.binds(args)[1:], [(profile, profile), (downloads, downloads)])
+        self.assertFalse([d for d in self.destinations(args) if d.startswith(str(linked) + "/")])
+
+    def test_a_home_link_in_the_profile_starts_as_before(self):
+        # Independent check of round 2 on #950: the profile is put back writable, so a link in it is there inside and
+        # the resolved home is enough, as on main (HOME=<profile>/h, h -> /data/u).
+        linked = self.profile / "h"
+        linked.symlink_to(self.home)
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        downloads, profile = str(self.home.resolve() / "Downloads"), str(self.profile.resolve())
+        self.assertEqual(self.binds(args)[1:], [(profile, profile), (downloads, downloads)])
+        self.assertFalse([d for d in self.destinations(args) if d.startswith(str(linked) + "/")])
+
+    def test_a_visible_home_link_keeps_a_downloads_folder_outside_the_home_at_itself(self):
+        # Independent check of round 2 on #950: XDG_DOWNLOAD_DIR may be an absolute path outside $HOME. With a home
+        # link that is there inside, that folder is bound at itself, not rewritten from the resolved home.
+        srv, shown = self.visible_folder()
+        linked = srv / "u"
+        linked.symlink_to(self.home)
+        elsewhere = srv / "elsewhere-dl"
+        (self.home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{elsewhere}"\n')
+        with mock.patch.object(confine, "EMPTY_DIRS", shown):
+            args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                                binary="/usr/bin/bwrap")  # fmt: skip
+        real = str(elsewhere.resolve())
+        self.assertEqual(self.binds(args)[-1], (real, real))
+
+    def hidden_home_link(self) -> tuple[Path, Path]:
+        # $HOME a link in a folder hidden inside (`users` stands in for /home), as in #722.
+        users = self.tmp / "users"
+        users.mkdir()
+        linked = users / "u"
+        linked.symlink_to(self.home)
+        patcher = mock.patch.object(confine, "EMPTY_DIRS", (*confine.EMPTY_DIRS, str(users)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return users, linked
+
+    def test_a_downloads_link_under_a_hidden_home_link_keeps_its_resolved_home_path_too(self):
+        # OpenCodeReview round 3 on #950: HOME=/home/u -> /data/u and /data/u/Downloads -> /storage/dl. main binds the
+        # folder at /data/u/Downloads (a saved download folder may name it); that bind stays, next to $HOME/Downloads.
+        _, linked = self.hidden_home_link()
+        real = self.tmp / "disk/dl"
+        real.mkdir(parents=True)
+        (self.home / "Downloads").symlink_to(real)
+        args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                            binary="/usr/bin/bwrap")  # fmt: skip
+        binds = self.binds(args)
+        for at in (real.resolve(), self.home.resolve() / "Downloads", linked / "Downloads"):
+            self.assertIn((str(real.resolve()), str(at)), binds)
+
+    def test_a_home_link_in_a_folder_bound_later_starts_as_before(self):
+        # OpenCodeReview round 3 on #950: the engine's folder, the real Downloads folder and the profile at the path
+        # the browser is given are put back from the host, so a home link in them is there inside, as on main.
+        (self.home / ".config/fontconfig").mkdir(parents=True, exist_ok=True)  # a setting that would get a copy
+        engine = self.home / "eng"
+        engine.mkdir()
+        downloads = self.tmp / "dl"
+        downloads.mkdir()
+        (self.tmp / "profiles-disk/p").mkdir(parents=True)
+        (self.tmp / "plink").symlink_to(self.tmp / "profiles-disk")
+        profile = self.tmp / "plink/p"
+        for case, linked, setting in (
+            ("engine", engine / "h", ""),
+            ("Downloads", downloads / "h", f'XDG_DOWNLOAD_DIR="{downloads}"\n'),
+            ("profile seen", profile / "h", ""),
+        ):
+            with self.subTest(case):
+                linked.symlink_to(self.home)
+                (self.home / ".config/user-dirs.dirs").write_text(setting)
+                try:
+                    args = confine.wrap(["/engine/nulavio"], profile_dir=profile, engine_dir=engine, home=linked,
+                                        binary="/usr/bin/bwrap")  # fmt: skip
+                finally:
+                    linked.unlink()  # one home link at a time
+                self.assertFalse([d for d in self.destinations(args) if d.startswith(str(linked) + "/")])
+
+    def test_a_plain_downloads_in_a_read_only_setting_under_a_hidden_home_link_is_bound_at_both_paths(self):
+        # OpenCodeReview round 3 on #950: XDG_DOWNLOAD_DIR="/home/u/.fonts/Downloads" (as given) started on main, with
+        # binds at both paths. It is bound writable over the read-only copy of ~/.fonts at $HOME too, as at the
+        # resolved home, and not refused as a path through a link into it. So is "$HOME/.fonts/Downloads".
+        _, linked = self.hidden_home_link()
+        (self.home / ".fonts/Downloads").mkdir(parents=True)
+        home = self.home.resolve()
+        real = str(home / ".fonts/Downloads")
+        for setting in (f"{linked}/.fonts/Downloads", "$HOME/.fonts/Downloads"):
+            with self.subTest(setting):
+                (self.home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{setting}"\n')
+                args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine,
+                                    home=linked, binary="/usr/bin/bwrap")  # fmt: skip
+                triples = self.triples(args)
+                self.assertIn(("--ro-bind", str(home / ".fonts"), str(linked / ".fonts")), triples)
+                self.assertIn((real, real), self.binds(args))
+                self.assertIn((real, str(linked / ".fonts/Downloads")), self.binds(args))
+                self.assertGreater(triples.index(("--bind", real, str(linked / ".fonts/Downloads"))),
+                                   triples.index(("--ro-bind", str(home / ".fonts"), str(linked / ".fonts"))))  # fmt: skip
+
+    def test_the_desktops_downloads_setting_is_read_once(self):
+        # OpenCodeReview round 2 on #950: with a visible home link, a second read of user-dirs.dirs could pick a
+        # folder changed in between, never made, and bubblewrap would refuse its bind. One read for both.
+        srv, shown = self.visible_folder()
+        linked = srv / "u"
+        linked.symlink_to(self.home)
+        settings = self.home / ".config/user-dirs.dirs"
+        settings.write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        read = confine.download_dir
+
+        def changed_after_reading(home):
+            folder = read(home)
+            settings.write_text('XDG_DOWNLOAD_DIR="$HOME/Later"\n')  # the desktop changes it meanwhile
+            return folder
+
+        with (
+            mock.patch.object(confine, "EMPTY_DIRS", shown),
+            mock.patch.object(confine, "download_dir", side_effect=changed_after_reading),
+        ):
+            args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
+                                binary="/usr/bin/bwrap")  # fmt: skip
+        real = str(self.home.resolve() / "Transfers")
+        self.assertEqual(self.binds(args)[-1], (real, real))
+        self.assertTrue(all(Path(source).exists() for source, _ in self.binds(args)))
 
     def test_a_data_folder_through_a_link_is_put_back_at_the_profile_path_the_engine_is_given(self):
         disk = self.tmp / "disk/nulavio"
@@ -742,6 +957,62 @@ class RealBubblewrapTest(unittest.TestCase):
         self.assertEqual(out, ["profile-ok", "downloads-ok"])
         self.assertTrue((disk / "share/nulavio/data/profiles/p/written").exists())
         self.assertTrue((disk / "Downloads/written").exists())
+
+    def test_a_home_folder_that_is_a_hidden_link_keeps_downloads_and_its_settings(self):
+        # #722, as reported: $HOME a link in a hidden folder (`users` stands in for /home). Without the binds at $HOME
+        # the download goes to an empty in-memory folder and the desktop's settings are not there.
+        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        real, users = tmp / "realhome", tmp / "users"
+        (real / ".config").mkdir(parents=True)
+        (real / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Transfers"\n')
+        users.mkdir()
+        home = users / "u"
+        home.symlink_to(real)
+        profile = home / ".local/share/nulavio/data/profiles/p"
+        profile.mkdir(parents=True)
+        settings = home / ".config/user-dirs.dirs"
+        # A fixed script, the paths as its arguments (I4): a temporary folder with a space in it stays one path.
+        script = (
+            'touch "$1/written" && echo profile-ok; touch "$2/Transfers/written" && echo downloads-ok;'
+            'grep -q Transfers "$3" && echo settings-ok; touch "$3" 2>/dev/null || echo settings-read-only;'
+            'touch "$2/elsewhere" 2>/dev/null; true'
+        )
+        command = ["/bin/sh", "-c", script, "sh", str(profile), str(home), str(settings)]
+        with mock.patch.object(confine, "EMPTY_DIRS", (*confine.EMPTY_DIRS, str(users))):
+            args = confine.wrap(command, profile_dir=profile, engine_dir=Path("/usr/bin"), home=home,
+                                binary=confine.bwrap())  # fmt: skip
+        out = subprocess.run(args, capture_output=True, text=True, timeout=30, check=True).stdout.split()
+        self.assertEqual(out, ["profile-ok", "downloads-ok", "settings-ok", "settings-read-only"])
+        self.assertTrue((real / ".local/share/nulavio/data/profiles/p/written").exists())
+        self.assertTrue((real / "Transfers/written").exists())
+        self.assertFalse((real / "elsewhere").exists(), "a write outside the bound folders reached the disk")
+
+    def test_a_plain_downloads_in_a_read_only_setting_under_a_hidden_home_link_starts_and_writes(self):
+        # OpenCodeReview round 3 on #950: the writable Downloads over the read-only copy of ~/.fonts at $HOME.
+        tmp = Path(tempfile.mkdtemp(prefix="nv-confine-real-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        real, users = tmp / "realhome", tmp / "users"
+        (real / ".config").mkdir(parents=True)
+        (real / ".fonts/Downloads").mkdir(parents=True)
+        (real / ".config/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/.fonts/Downloads"\n')
+        users.mkdir()
+        home = users / "u"
+        home.symlink_to(real)
+        profile = home / ".local/share/nulavio/data/profiles/p"
+        profile.mkdir(parents=True)
+        script = (
+            'touch "$1/.fonts/Downloads/written" && echo downloads-ok;'
+            'touch "$1/.fonts/elsewhere" 2>/dev/null || echo fonts-read-only'
+        )
+        command = ["/bin/sh", "-c", script, "sh", str(home)]
+        with mock.patch.object(confine, "EMPTY_DIRS", (*confine.EMPTY_DIRS, str(users))):
+            args = confine.wrap(command, profile_dir=profile, engine_dir=Path("/usr/bin"), home=home,
+                                binary=confine.bwrap())  # fmt: skip
+        out = subprocess.run(args, capture_output=True, text=True, timeout=30, check=True).stdout.split()
+        self.assertEqual(out, ["downloads-ok", "fonts-read-only"])
+        self.assertTrue((real / ".fonts/Downloads/written").exists())
+        self.assertFalse((real / ".fonts/elsewhere").exists())
 
     def test_a_downloads_link_inside_the_profile_starts_and_writes_to_the_real_folder(self):
         # The profile bind puts the link back; a bind on the link itself would stop the start (bubblewrap refuses it).
