@@ -190,8 +190,12 @@ def _inside_hidden(path: Path, hidden: list[Path]) -> bool:
     return any(path != folder and path.is_relative_to(folder) for folder in folders)
 
 
-def _hidden_link(path: Path, hidden: list[Path]) -> bool:
-    """Whether following the absolute `path` as the kernel would meets a link in a hidden folder (not there inside)."""
+def _hidden_link(path: Path, hidden: list[Path], shown: list[Path] = ()) -> bool:
+    """Whether following the absolute `path` as the kernel would meets a link in a hidden folder (not there inside).
+
+    A link inside a folder put back at its own path (`shown`, such as the engine's folder) is there inside, with
+    the folder. Each link is read once, so one replaced by a folder meanwhile is walked as that folder.
+    """
     pending, current, links = list(reversed(path.parts[1:])), Path("/"), 0
     while pending:
         part = pending.pop()
@@ -201,13 +205,16 @@ def _hidden_link(path: Path, hidden: list[Path]) -> bool:
             current = current.parent
             continue
         candidate = current / part
-        if not candidate.is_symlink():
+        try:
+            target = Path(os.readlink(candidate))
+        except OSError:  # not a link (or no longer one), or not there
             current = candidate
             continue
         links += 1
-        if _inside_hidden(candidate, hidden) or links > 40:
+        if links > 40:
             return True
-        target = Path(os.readlink(candidate))
+        if _inside_hidden(candidate, hidden) and not any(candidate.is_relative_to(f) for f in shown):
+            return True
         if target.is_absolute():
             current = Path("/")
         pending.extend(reversed(target.parts[1:] if target.is_absolute() else target.parts))
@@ -410,10 +417,12 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
         args.append("--die-with-parent")
     # The engine starts at its resolved path, in the engine's folder put back above, when a link on the way to it is
     # in a hidden folder (~/.local/bin/nulavio-engine to a build unpacked elsewhere): that link is not there inside,
-    # and bubblewrap could not find it (#717). A command that still reaches it inside (/bin/sh, /bin a link), or that
-    # does not lead into the engine's folder, is left as it is.
+    # and bubblewrap could not find it (#717). A command that still reaches it inside (/bin/sh, /bin a link; a link in
+    # a folder put back at its own path, such as the engine's), or that does not lead into the engine's folder, is
+    # left as it is.
     if command and Path(command[0]).is_absolute():
         engine = Path(command[0]).resolve()
-        if engine.is_relative_to(engine_dir) and _hidden_link(Path(command[0]), emptied):
+        shown = [f for f in [*read_only, *(at for at, real in bound.items() if at == real)] if f.resolve() == f]
+        if engine.is_relative_to(engine_dir) and _hidden_link(Path(command[0]), emptied, shown):
             command = [str(engine), *command[1:]]
     return [*args, "--", *command]

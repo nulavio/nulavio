@@ -475,6 +475,32 @@ class WrapTest(unittest.TestCase):
                             home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
         self.assertEqual(args[args.index("--") + 1 :], ["/bin/sh", "-c", "true"])
 
+    def test_a_link_inside_the_engine_folder_keeps_its_name_although_that_folder_is_in_the_home_folder(self):
+        # #717 review, round 2: the engine's folder is unpacked in the hidden home folder and put back read-only with
+        # its links, so a link in it (sh to bash) is there inside: the command keeps the name it was given.
+        build = self.home / "opt/nulavio"
+        build.mkdir(parents=True)
+        (build / "bash").write_text("artificial engine\n")
+        (build / "sh").symlink_to("bash")
+        args = confine.wrap([str(build / "sh"), "-c", "true"], profile_dir=self.profile, engine_dir=build,
+                            home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
+        self.assertIn(str(build.resolve()), self.pairs(args, "--ro-bind"))
+        self.assertEqual(args[args.index("--") + 1 :], [str(build / "sh"), "-c", "true"])
+
+    def test_a_link_replaced_by_a_folder_while_it_is_followed_does_not_stop_the_start(self):
+        # #717 review, round 2: an install may replace a link with a folder between two looks at it. Each link is read
+        # once: a path that is no longer a link is walked as a plain folder, with no OSError out of wrap().
+        (self.engine / "nulavio").write_text("artificial engine\n")
+        link = self.home / ".local/bin/nulavio-engine"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.engine / "nulavio")
+        replaced = {Path(*self.tmp.resolve().parts[:2])}  # the first folder on the way, such as /tmp
+        is_symlink = Path.is_symlink
+        with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=lambda p: p in replaced or is_symlink(p)):
+            args = confine.wrap([str(link)], profile_dir=self.profile, engine_dir=self.engine.resolve(),
+                                home=self.home, binary="/usr/bin/bwrap")  # fmt: skip
+        self.assertEqual(args[args.index("--") + 1 :], [str((self.engine / "nulavio").resolve())])
+
     def test_a_link_then_dots_names_the_folder_and_the_way_out(self):
         # A4: ~/Downloads -> disk, then '..' in what follows the link.
         (self.tmp / "disk/x").mkdir(parents=True)
