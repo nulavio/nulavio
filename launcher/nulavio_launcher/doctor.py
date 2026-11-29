@@ -255,7 +255,7 @@ def check_secrets() -> list[Check]:
 def _check_manifest(path: Path) -> Check:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:  # RecursionError: nested deeper than the decoder goes
         return Check("native-messaging", path.name, "warn", f"unreadable manifest: {exc}")
     # The file may be another program's: one of another shape is reported like one that is not JSON (#675). Its text
     # must also be printable: JSON allows a lone surrogate, which UTF-8 output does not.
@@ -268,8 +268,11 @@ def _check_manifest(path: Path) -> Check:
     try:
         # One stat: a host removed after an exists() check is missing too, not an error for the whole report.
         st = os.stat(host) if host.is_absolute() else None
-    except (OSError, ValueError):  # ValueError: a path the kernel cannot take (an embedded NUL)
+    except (FileNotFoundError, NotADirectoryError, ValueError):  # ValueError: a path the kernel cannot take (a NUL)
         st = None
+    except OSError as exc:
+        # One that is there but cannot be read, such as under a folder this user cannot enter, is not missing.
+        return Check("native-messaging", name, "warn", f"host binary cannot be inspected: {host}: {exc.strerror or exc}")
     if st is None:
         return Check("native-messaging", name, "warn", f"host binary missing: {host}")
     # The host is checked before the extension list, so a malformed list never hides a writable host.
@@ -415,7 +418,10 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
     try:
         settings = prof.load_settings()
         states = profile.seed_states(prof, settings)
-    except (profile.ProfileError, paths.UnsafePathError, OSError, ValueError):
+    except profile.ProfileError as exc:
+        # Settings that are there but malformed stop `run`: doctor says so. A profile with none is not a problem here.
+        return [Check("profile", f"{prof.name} settings", "fail", str(exc))] if prof.exists() else []
+    except (paths.UnsafePathError, OSError, ValueError):
         return []  # no settings to read (a locked protected profile, one not set up, or one refused: check_profiles)
     checks = []
     for name, (state, want) in sorted(states.items()):

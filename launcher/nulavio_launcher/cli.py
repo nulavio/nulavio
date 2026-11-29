@@ -270,8 +270,9 @@ def cmd_profile(args: argparse.Namespace) -> int:
         damaged = False
         for prof in profile.list_profiles():
             try:
-                # A link is read too, so that it is refused like any other, even one that leads nowhere.
-                settings = prof.load_settings() if prof.exists() or prof.settings_path.is_symlink() else {}
+                # A link, the settings file or its folder, is read too, so that it is refused, even one that leads nowhere.
+                link = prof.settings_path.is_symlink() or prof.meta_dir.is_symlink()
+                settings = prof.load_settings() if prof.exists() or link else {}
             except (profile.ProfileError, paths.UnsafePathError, OSError) as exc:
                 # One damaged profile is reported, and the others are still listed (#675).
                 _err(str(exc))

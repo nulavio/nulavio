@@ -847,6 +847,66 @@ class MalformedInputTest(TempHome):
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
         self.assertIn("stopped", out.splitlines()[1])
 
+    def test_a_lock_with_pid_zero_is_not_running(self):
+        # os.kill(0, 0) asks about the caller's own process group, which is always there.
+        os.symlink("127.0.0.1:+0", self.prof.path / "lock")
+        self.assertIsNone(self.prof.running_pid())
+
+    def test_provider_set_replaces_a_provider_pref_of_another_type_and_checks_the_others(self):
+        good = json.loads(self.prof.settings_path.read_text())
+        paths.write_private_file(self.prof.settings_path, json.dumps({**good, "pending_prefs": {"signon.rememberSignons": None}}))
+        code, _out, said = self.cli("provider", "set", "builtin", "--profile", "work")
+        self.assertEqual(code, 0, said)
+        self.assertIs(self.prof.load_settings()["pending_prefs"]["signon.rememberSignons"], True)
+        paths.write_private_file(self.prof.settings_path, json.dumps({**good, "pending_prefs": {"browser.startup.page": None}}))
+        code, _out, said = self.cli("provider", "set", "builtin", "--profile", "work")
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, "unreadable Nulavio settings", "'pending_prefs'")
+
+    def test_doctor_reports_malformed_settings_and_not_missing_ones(self):
+        good = json.loads(self.prof.settings_path.read_text())
+        paths.write_private_file(self.prof.settings_path, json.dumps({**good, "pending_prefs": None}))
+        checks = doctor.check_seeds(self.prof)
+        self.assertEqual([(c.area, c.name, c.status) for c in checks], [("profile", "work settings", "fail")])
+        self.assertIn("'pending_prefs'", checks[0].detail)
+        self.prof.settings_path.unlink()  # a profile not set up, or a locked protected one
+        self.assertEqual(doctor.check_seeds(self.prof), [])
+
+    def test_json_nested_deeper_than_the_decoder_goes_is_unreadable(self):
+        deep = "[" * 200000 + "]" * 200000
+        profile.create("other")
+        paths.write_private_file(profile.get("other").settings_path, f'{{"schema": 1, "x": {deep}}}')
+        code, out, said = self.cli("profile", "list")
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, "unreadable Nulavio settings", "other")
+        self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
+        manifest = self.home / "h.json"
+        manifest.write_text(f'{{"name": "h", "path": "/bin/sh", "allowed_extensions": {deep}}}')
+        check = doctor._check_manifest(manifest)
+        self.assertEqual(check.status, "warn")
+        self.assertTrue(check.detail.startswith("unreadable manifest: "), check.detail)
+        self.prof.path.joinpath("extensions.json").write_text(f'{{"addons": {deep}}}')
+        self.assertEqual(extensions.installed_in_profile(self.prof.path), [])
+
+    def test_profile_list_reports_a_settings_folder_link_that_leads_nowhere(self):
+        profile.create("other")
+        meta = profile.get("other").meta_dir
+        meta.rename(self.home / "moved")
+        meta.symlink_to(self.home / "nowhere")
+        code, out, said = self.cli("profile", "list")
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, "symlink", str(meta))
+        self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
+
+    def test_a_host_that_cannot_be_inspected_is_not_called_missing(self):
+        manifest = self.home / "h.json"
+        manifest.write_text('{"name": "h", "path": "/usr/lib/h/host"}')
+        with mock.patch.object(doctor.os, "stat", side_effect=PermissionError(13, "Permission denied")):
+            check = doctor._check_manifest(manifest)
+        self.assertEqual(
+            (check.status, check.detail), ("warn", "host binary cannot be inspected: /usr/lib/h/host: Permission denied")
+        )
+
     def test_an_extension_version_of_another_type_is_listed_as_unknown(self):
         registry = {
             "addons": [

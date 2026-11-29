@@ -147,7 +147,7 @@ class Profile:
             data = json.loads(paths.read_private_file(self.settings_path).decode("utf-8"))
         except FileNotFoundError:
             raise ProfileError(f"profile '{self.name}' has no Nulavio settings; run `nulavio setup`") from None
-        except ValueError:  # not UTF-8, or not JSON
+        except (ValueError, RecursionError):  # not UTF-8, or not JSON; RecursionError: nested deeper than the decoder goes
             raise ProfileError(f"unreadable Nulavio settings in {self.settings_path}") from None
         if not isinstance(data, dict):
             raise ProfileError(f"unreadable Nulavio settings in {self.settings_path}")
@@ -182,6 +182,8 @@ class Profile:
         if not match:
             return None
         pid = int(match.group(1))
+        if pid == 0:
+            return None  # os.kill(0, 0) asks about the launcher's own process group: a damaged lock (#675)
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -265,9 +267,12 @@ def set_provider(profile: Profile, provider: str, *, _creating: bool = False) ->
     # Setting the provider repairs one of another type (#675); the other fields are still checked.
     settings = profile.load_settings(checked=False)
     settings["provider"] = provider
+    # Provider prefs are explicit user decisions: queue them even if seeded. They replace the entries this command
+    # owns, so one of those of another type is repaired too; the other fields are checked once they are in.
+    pending = settings.setdefault("pending_prefs", {})
+    if isinstance(pending, dict):
+        pending.update(providers[provider]["prefs"])
     profile.check_settings(settings)
-    # Provider prefs are explicit user decisions: queue them even if seeded.
-    settings.setdefault("pending_prefs", {}).update(providers[provider]["prefs"])
     profile.save_settings(settings)
     log.event("provider.set", profile=profile.name, provider=provider)
     return providers[provider]

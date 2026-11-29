@@ -180,7 +180,7 @@ def installed_in_profile(profile_dir: Path) -> list[dict]:
     if registry.exists():
         try:
             data = json.loads(paths.read_private_file(registry).decode("utf-8"))
-        except (OSError, ValueError, paths.UnsafePathError):
+        except (OSError, ValueError, RecursionError, paths.UnsafePathError):  # RecursionError: nested too deep
             data = {}
         # A registry, or an entry, of another shape is read as unreadable, like a registry that is not JSON.
         addons = data.get("addons") if isinstance(data, dict) else None
