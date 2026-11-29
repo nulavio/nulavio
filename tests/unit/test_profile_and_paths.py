@@ -1153,6 +1153,7 @@ class MalformedInputTest(TempHome):
         self.assertIn("-\\xff/", checks[0].detail)
         doctor.to_json(checks).encode("utf-8")  # what `doctor --json` prints
 
+    @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")
     def test_doctor_prints_every_detail_as_utf8_under_a_path_that_is_not_utf8(self):
         # #971: a profile folder of mode 0755 (check_profiles), a settings.json that is not JSON (check_seeds) and a
         # native-messaging folder (a manifest file name, and the folder named in a detail) under NULAVIO_HOME with a
@@ -1166,13 +1167,23 @@ class MalformedInputTest(TempHome):
             hosts = home / "hosts"
             hosts.mkdir()
             # A manifest is JSON, so the host it names is text: the root folder is a path that is UTF-8 whatever the
-            # temporary folder is called, and that is not group/world-writable (review 1 of #975).
+            # temporary folder is called (review 1 of #975). Its mode is the system's, so it is read as 0755 here: a
+            # container's root may be writable, which this test is not about (review 2).
             host = Path("/")
+            real_stat = os.stat
+
+            def host_stat(path, *args, **kwargs):
+                st = real_stat(path, *args, **kwargs)
+                if isinstance(path, (str, os.PathLike)) and os.fspath(path) == str(host):
+                    return os.stat_result((stat.S_IFDIR | 0o755, *tuple(st)[1:]))
+                return st
+
             hosts.joinpath("odd.host.json").write_text(json.dumps({"name": "odd.host", "path": str(host)}))
             hosts.joinpath(os.fsdecode(b"\xff.json")).write_text("{not json")  # named by its file name
             system = ("check_engine", "check_platform", "check_media", "check_secrets", "check_1password")
             with (
                 mock.patch.object(doctor, "NATIVE_MANIFEST_DIRS", [hosts]),
+                mock.patch.object(doctor.os, "stat", host_stat),
                 mock.patch.multiple(doctor, **{name: mock.DEFAULT for name in system}) as stubs,
             ):
                 for stub in stubs.values():
