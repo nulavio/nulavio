@@ -25,6 +25,7 @@ from __future__ import annotations
 import http.server
 import os
 import shutil
+import shlex
 import signal
 import struct
 import subprocess
@@ -793,7 +794,7 @@ class Session:
     def prepare(self) -> list[str]:
         self.nulavio("setup", "--yes", "--profile", self.profile_name, *self.setup_args)
         dry = self.nulavio("run", "--dry-run", "--profile", self.profile_name, *self.run_args)
-        command = dry.stdout.strip().split()
+        command = engine_command(dry.stdout)
         prefs = dict(TEST_PREFS)
         prefs["browser.download.dir"] = str(self.downloads)
         lines = [f'user_pref("{k}", {self._js(v)});' for k, v in prefs.items()]
@@ -862,6 +863,13 @@ class Session:
         return int(self.client.chrome("return Services.appinfo.processID;"))
 
 
+def engine_command(dry_run_stdout: str) -> list[str]:
+    """The engine command that `nulavio run --dry-run` printed, as an argument list. The launcher quotes it for a
+    POSIX shell (`shlex.join`), so a path with a space in it, under a TMPDIR that has one, stays one argument
+    (#956)."""
+    return shlex.split(dry_run_stdout)
+
+
 class NulavioCallFailed(AssertionError):
     """A `nulavio` call the harness needed failed. A CalledProcessError hides what the command said;
     this carries its exit status and the end of its stderr (#257), so an intermittent failure in CI
@@ -906,6 +914,17 @@ PROFILE_TEST_PREFS = {
 }
 
 
+_DBUS_UNESCAPED = frozenset(b"-_/.\\*0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def dbus_address(socket: Path) -> str:
+    """The D-Bus address of a Unix socket. Outside ``[-0-9A-Za-z_/.\\*]`` each byte of the path is written ``%XX``, as
+    the D-Bus specification requires; unescaped, a space (from a TMPDIR that has one) made the address invalid and the
+    private bus never listened (#956). Escaped this way it holds no XML markup either."""
+    value = "".join(chr(b) if b in _DBUS_UNESCAPED else f"%{b:02x}" for b in os.fsencode(socket))
+    return f"unix:path={value}"
+
+
 def private_bus_config(socket: Path) -> str:
     """A session bus with no service directories: nothing on it is ever auto-started,
     so a test sees exactly the services it starts itself."""
@@ -913,7 +932,7 @@ def private_bus_config(socket: Path) -> str:
         '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"'
         ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
         "<busconfig><type>session</type>"
-        f"<listen>unix:path={socket}</listen><auth>EXTERNAL</auth>"
+        f"<listen>{dbus_address(socket)}</listen><auth>EXTERNAL</auth>"
         '<policy context="default"><allow send_destination="*" eavesdrop="true"/>'
         '<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>\n'
     )
@@ -976,7 +995,7 @@ class GeckoProfileSession:
         daemon = shutil.which("dbus-daemon")
         if daemon is None:
             return  # remote delivery then falls back to starting the binary (profile lock decides)
-        address = f"unix:path={self.tmp / 'run' / 'bus'}"
+        address = dbus_address(self.tmp / "run" / "bus")
         config = private_bus_config(self.tmp / "run" / "bus")
         (self.tmp / "dbus.conf").write_text(config)
         self.bus = subprocess.Popen(

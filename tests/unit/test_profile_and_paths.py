@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -718,6 +719,64 @@ class GuardAtLaunchTest(TempHome):
         code, said = self.run_cli()
         self.assertEqual(code, 3, said)
         self.assertIn("marionette.port", said)
+
+
+class DryRunCommandTest(TempHome):
+    """#956: `nulavio run --dry-run` prints the engine command quoted for a POSIX shell, so that a path with a space
+    in it reads back as one argument (the integration harness starts the engine from this line)."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self._tmp.name) / "a home" / "with spaces"
+        self._env.stop()
+        self._env = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.home), "LANG": "pt_BR.UTF-8"})
+        self._env.start()
+        self.prof = profile.create("work")
+        self.prof.path.joinpath("prefs.js").write_text("")
+        self.eng = engine_mod.Engine(path=self.home / "engine dir" / "nulavio", version="160.0.1", vendor="Nulavio")
+
+    def dry_run(self, *extra: str) -> str:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(engine_mod, "find_engine", return_value=self.eng),
+            mock.patch.object(engine_mod, "check_supported"),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = cli.main(["run", "--dry-run", "--profile", "work", *extra])
+        self.assertEqual(code, 0, err.getvalue())
+        return out.getvalue()
+
+    def test_each_argument_reads_back_whole(self):
+        url = "https://example.org/a b?x=1&y='2'"
+        printed = self.dry_run(url)
+        # The whole output is the command and its line end: a quoted argument keeps any line feed or U+2028 that
+        # TMPDIR holds, so lines are not counted; the exact form of a plain command is the next test's.
+        self.assertTrue(printed.endswith("\n"), printed)
+        self.assertEqual(shlex.split(printed), engine_mod.build_command(self.eng, self.prof.path, url=url))
+        command = shlex.split(printed)
+        self.assertEqual(command[0], str(self.eng.path))
+        self.assertEqual(command[command.index("--profile") + 1], str(self.prof.path))
+
+    def test_a_command_with_nothing_to_quote_reads_as_before(self):
+        # The home must be a path with nothing to quote, whatever TMPDIR holds: under TMPDIR if its name has
+        # nothing to quote and it can be written, else under /tmp.
+        plain = None
+        for base in (b for b in (tempfile.gettempdir(), "/tmp") if shlex.quote(b) == b):
+            try:
+                plain = tempfile.TemporaryDirectory(prefix="nulavio-plain-", dir=base)
+                break
+            except OSError:
+                continue
+        if plain is None:
+            self.skipTest("no writable temporary folder whose path has nothing to quote")
+        self.addCleanup(plain.cleanup)
+        self.eng = engine_mod.Engine(path=Path("/opt/nulavio/nulavio"), version="160.0.1", vendor="Nulavio")
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": str(Path(plain.name) / "plain")}):
+            prof = profile.create("work")
+            prof.path.joinpath("prefs.js").write_text("")
+            printed = self.dry_run()
+        self.assertEqual(printed, " ".join(engine_mod.build_command(self.eng, prof.path)) + "\n")
 
 
 class DoctorGuardTest(TempHome):

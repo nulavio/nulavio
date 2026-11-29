@@ -64,7 +64,7 @@ class EncryptedLauncherProfileTest(unittest.TestCase):
         created = self.nulavio("vault", "create", "work", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
         self.assertEqual(created.returncode, 0, created.stderr)
         self.assertEqual(self.nulavio("vault", "unlock", "work", "--password-stdin", stdin=PASSWORD + "\n").returncode, 0)
-        command = self.nulavio("run", "--dry-run", "--profile", "work").stdout.strip().split()
+        command = harness.engine_command(self.nulavio("run", "--dry-run", "--profile", "work").stdout)
         prefs = dict(harness.TEST_PREFS)
         with open(self.profile_dir / "user.js", "a", encoding="utf-8") as handle:
             handle.write("".join(f"user_pref({k!r}, {harness.Session._js(v)});\n".replace("'", '"') for k, v in prefs.items()))
