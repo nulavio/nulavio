@@ -1002,18 +1002,25 @@ def main() -> int:
             for proc in reversed(procs):
                 attempt(stop_process, proc)
             # The fixture server is shut down here, before the report is written, so a failure to is in it (#1015, 4).
-            attempt(stack.close)
-            if work is not None:
-                shutil.rmtree(work, ignore_errors=True)
-            if runtime is not None and not report["xdg_runtime_dir_preset"]:
-                shutil.rmtree(runtime, ignore_errors=True)
-            # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file that
-            # cannot be written is said in the log, which shows the report either way.
+            # An interruption there (Ctrl-C) is noted and raised after the report, which `main` wrote before the
+            # server's shutdown (round 3 of #1030).
             try:
-                (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
-            except OSError as exc:
-                report["report_write_error"] = repr(exc)[:200]
-            print(json.dumps(report, indent=2, ensure_ascii=False))
+                attempt(stack.close)
+            except BaseException as exc:
+                report.setdefault("teardown_errors", []).append(repr(exc)[:200])
+                raise
+            finally:
+                if work is not None:
+                    shutil.rmtree(work, ignore_errors=True)
+                if runtime is not None and not report["xdg_runtime_dir_preset"]:
+                    shutil.rmtree(runtime, ignore_errors=True)
+                # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
+                # that cannot be written is said in the log, which shows the report either way.
+                try:
+                    (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+                except OSError as exc:
+                    report["report_write_error"] = repr(exc)[:200]
+                print(json.dumps(report, indent=2, ensure_ascii=False))
     if teardown_errors:  # after a failure of the step itself, that failure is the one raised above
         raise teardown_errors[0]
     return 0 if passed(report["steps"]) else 1

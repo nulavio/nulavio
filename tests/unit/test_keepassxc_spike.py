@@ -292,7 +292,7 @@ class RoundOneReviewTest(unittest.TestCase):
         """main() with a fixture server that fails at once: returns (exception raised, report.json or None).
         `server` replaces that server, `extra` adds patches (callables given the temporary folder) and `prepare(artifacts)`
         runs before main(). With `raises` false, main() must return, and its exit status is returned in place of the
-        exception."""
+        exception; `raises` may also name the exception class main() must raise (a KeyboardInterrupt, say)."""
 
         class Server:
             port = 1
@@ -326,7 +326,7 @@ class RoundOneReviewTest(unittest.TestCase):
             try:
                 with contextlib.redirect_stdout(self.printed):
                     if raises:
-                        with self.assertRaises(Exception) as raised:
+                        with self.assertRaises(Exception if raises is True else raises) as raised:
                             spike.main()
                         outcome = raised.exception
                     else:
@@ -1419,6 +1419,34 @@ class Pr1030RoundTwoTest(unittest.TestCase):
         )
         self.assertIn("reply lost", report["error"])
         self.assertEqual(report["steps"]["popup_reloads_after_association"], 1)
+
+
+class Pr1030RoundThreeTest(unittest.TestCase):
+    """OpenCodeReview's round 3 on #1030: fails on its head ad429c41."""
+
+    run_main = RoundOneReviewTest.run_main
+
+    def test_an_interruption_while_the_fixture_server_shuts_down_still_leaves_the_report(self):
+        # `main` wrote the report before the server's shutdown (the ExitStack's exit); #1030 moved that shutdown
+        # before the report, so a Ctrl-C there must not take the report with it. The interruption is still raised.
+        class Server:
+            port = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                raise KeyboardInterrupt
+
+            def url(self, path):
+                raise RuntimeError("boom")
+
+        error, report = self.run_main(server=Server, raises=KeyboardInterrupt)
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertIsNotNone(report)
+        self.assertIn("boom", report["error"])
+        self.assertIn("KeyboardInterrupt", report["teardown_errors"][-1])
+        self.assertIn("boom", json.loads(self.printed.getvalue())["error"])
 
 
 if __name__ == "__main__":
