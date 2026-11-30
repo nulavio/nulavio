@@ -185,6 +185,13 @@ class Tree(HTMLParser):
         return [n for n in self.root.walk() if tag is None or n.tag == tag]
 
 
+def iter_parents(node: Node):
+    """The node's ancestors, nearest first."""
+    while node.parent is not None:
+        node = node.parent
+        yield node
+
+
 def webp_animation(data: bytes) -> tuple[int, int, int]:
     """(times it plays, frames, total milliseconds) of an animated WebP; plays 0 means for ever."""
     assert data[:4] == b"RIFF" and data[8:12] == b"WEBP", "not a WebP file"
@@ -1118,6 +1125,41 @@ class SiteTest(unittest.TestCase):
             unknown = {n for n in names - known if not re.fullmatch(r"(aria|data)-[a-z]+(-[a-z]+)*", n)}
             with self.subTest(page=page):
                 self.assertEqual(unknown, set())
+
+    def test_the_landing_keeps_lists_wordmarks_and_the_guards_words_for_every_reader(self):
+        """OpenCodeReview round 4 on #890: what a reader of the landing gets beside its look."""
+        manifest = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        c13 = next(line for line in claims.splitlines() if line.startswith("| C13 |")).split(" | ")
+        undo = {
+            "en-US": "You keep each one, or undo it where Guard can.",
+            "pt-BR": "Você mantém cada uma, ou desfaz quando o Guard consegue.",
+        }
+        for page, locale in LANDING.items():
+            tree = self.tree(page)
+            with self.subTest(page=page):
+                # WebKit drops the list role of a list styled without markers: the cards' lists say it themselves.
+                for node in tree.all():
+                    if node.tag in ("ul", "ol") and any("feature" in a.classes() for a in iter_parents(node)):
+                        self.assertEqual(node.attrs.get("role"), "list", node.attrs)
+                # The wordmark is drawn for the dark stages; a light forced-colours palette repaints the stage, not
+                # the picture, so it gets the dark-ink lockup there.
+                for link in (n for n in tree.all("a") if "brand" in n.classes()):
+                    sources = [n for n in link.walk() if n.tag == "source"]
+                    self.assertEqual(
+                        [(s.attrs.get("media"), s.attrs.get("srcset")) for s in sources],
+                        [("(forced-colors: active) and (prefers-color-scheme: light)", "/assets/nulavio-lockup-horizontal.svg")],
+                    )
+                # Guard undoes some changes and only shows others (user.js, a native-messaging manifest): the card
+                # says what the claims sheet says (C13), not that every change can be undone.
+                guard = next(n for n in tree.all("section") if n.attrs.get("id") == "guard")
+                said = " ".join(guard.text().split())
+                self.assertIn(undo[locale], said)
+                self.assertIn(undo[locale][:-1], c13[1] if locale == "en-US" else c13[2])  # C13 goes on: «…: <the list>»
+                self.assertNotRegex(said, r"(?i)decide whether to undo|decide se desfaz")
+                # The cut ends on the review's first finding: its alt text names it, from the capture's own words.
+                img = next(n for n in guard.walk() if n.tag == "img")
+                self.assertIn(manifest["figures"]["fig-5"][locale]["cards"][0], img.attrs["alt"])
 
     def test_the_landing_is_short_and_says_alfa_in_portuguese(self):
         """The maintainer's decisions of 2026-11-28 and 2026-11-30 on the landing (#173), as far as a test can
