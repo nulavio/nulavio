@@ -3084,15 +3084,18 @@ class InterruptedMigrationTest(StorageCase):
 
     def test_anything_but_a_folder_of_the_users_is_not_finished_either(self):
         # With the marker of a complete copy in P.vault, the staged copy is deleted ("finished"): only a folder of the
-        # user's is. Anything else is refused and left, and so is the marker.
+        # user's is. Anything else is refused ("storage-failed") and left, and so is the marker. On main, rmtree failed on
+        # a file or a link with an error that was not the Vault's own (deleting nothing), and a link that leads nowhere
+        # was taken for nothing there.
         for number, kind in enumerate(self.KINDS):
             with self.subTest(kind):
                 path, staging, read, before, context = self._beside(f"marked-{number}", kind)
                 root = storage.Container(path).root
                 root.mkdir(mode=0o700)
                 (root / storage.MIGRATED).write_text("")
-                with context, self.assertRaises(storage.UnsafeStaging):
+                with context, self.assertRaises(storage.StorageError) as ctx:
                     storage.recover_interrupted(path)
+                self.assertEqual(ctx.exception.code, "storage-failed")
                 self.assertTrue((root / storage.MIGRATED).exists())
                 self.assert_kept(path, staging, read, before)
 
