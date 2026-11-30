@@ -154,6 +154,7 @@ class ReleaseNotesTest(unittest.TestCase):
         self.commit("docs: GitHub reads $`@ia`$ and $@ia$ as math, and links a name in the first")
         self.commit("docs: a whole team stays together, @nulavio/team$ and @nulavio/team` too")
         self.commit("docs: a run is one span, @nulavio-@ia and @nulavio/team-@ia-@x, but @x-@ia$ and `@x`@ia")
+        self.commit("docs: a URL keeps its own, https://example.invalid/@ia/a_b and $https://example.invalid/@ia$ (#1088)")
         result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("keep the assistant's `@ia` keyword", result.stdout)
@@ -166,11 +167,44 @@ class ReleaseNotesTest(unittest.TestCase):
         self.assertIn(run, result.stdout)
         span_pattern = re.compile(r"(?<![$\\])`(?:@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)+`(?![$/])")
         spans = [range(span.start(), span.end()) for span in span_pattern.finditer(result.stdout)]
+        # A URL's "@" stays as written in its link destination, an attribute GitHub never reads as a mention.
+        self.assertIn("own, [https://example.invalid/`@ia/a_b`](<https://example.invalid/@ia/a_b>) and $[", result.stdout)
+        self.assertIn("[https://example.invalid/@\u2060ia$](<https://example.invalid/@ia$>) (#1088)", result.stdout)
+        targets = [range(link.start(), link.end()) for link in re.finditer(r"\]\(<[^\s<>]*>\)", result.stdout)]
         for sign in re.finditer(r"@|&#64;|&#x40;", result.stdout, re.IGNORECASE):
             self.assertEqual(sign[0], "@")
             joined = result.stdout[sign.end() : sign.end() + 1] == "\u2060"
             spanned = any(sign.start() in span for span in spans)
-            self.assertTrue(joined or spanned, result.stdout[sign.start() - 20 : sign.end() + 20])
+            target = any(sign.start() in link for link in targets)
+            self.assertTrue(joined or spanned or target, result.stdout[sign.start() - 20 : sign.end() + 20])
+
+    def test_a_bare_url_keeps_its_destination(self):
+        # GitHub links a bare URL by itself, and the escaping of the rest of the subject used to land in it:
+        # "a_b" linked to "a%5C_b" (#1088). An explicit link keeps the URL as the destination and escapes
+        # only its label. Every expected line was rendered through GitHub's markdown API (2026-11-30):
+        # each link went to the same address as the subject's URL on its own, and no line had a mention.
+        subjects = {
+            "fix: see https://example.invalid/a_b/*c*/@ia/x.": "see [https://example.invalid/a\\_b/\\*c\\*/`@ia/x`]"
+            "(<https://example.invalid/a_b/*c*/@ia/x>).",
+            "docs: (https://example.invalid/wiki/A_(b)) and www.example.invalid/a_b, too": "([https://example.invalid/"
+            "wiki/A\\_(b)](<https://example.invalid/wiki/A_(b)>)) and [www.example.invalid/a\\_b](<http://www."
+            "example.invalid/a_b>), too",
+            "docs: https://example.invalid/?a=1&b=2&amp;c then https://example.invalid/a&amp; end": "[https://example"
+            ".invalid/?a=1&amp;b=2&amp;amp;c](<https://example.invalid/?a=1&amp;b=2&amp;amp;c>) then [https://example"
+            ".invalid/a](<https://example.invalid/a>)&amp;amp; end",
+            "docs: a path https://example.invalid/a\\b\\ and [https://example.invalid/x] here": "a path [https://"
+            "example.invalid/a\\\\b\\\\](<https://example.invalid/a\\\\b\\\\>) and \\[[https://example.invalid/x]"
+            "(<https://example.invalid/x>)\\] here",
+            "docs: `https://example.invalid/a_b`, xhttps://example.invalid/a_b and ftp://example.invalid/a_b": "\\`"
+            "[https://example.invalid/a\\_b](<https://example.invalid/a_b>)\\`, xhttps://example.invalid/a\\_b and "
+            "ftp://example.invalid/a\\_b",
+        }
+        for subject in subjects:
+            self.commit(subject)
+        result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for expected in subjects.values():
+            self.assertIn(f"- {expected} ([", result.stdout)
 
     def test_annotated_numeric_boundary_and_side_branch_tag(self):
         self.git("tag", "-a", "v160.0-0.9", "-m", "release", self.target)
