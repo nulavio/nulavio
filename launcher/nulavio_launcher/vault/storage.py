@@ -175,6 +175,11 @@ class Container:
         rows = self._mounts_at_mountpoint(strict_table=strict)
         return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in rows)
 
+    def volume_alone(self) -> bool:
+        """Whether a gocryptfs volume alone is mounted at the profile's directory: one row of the mount table there, of
+        that type, as _protection_volume() takes the protection's own (not a second volume over the first either)."""
+        return [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint()] == [b"fuse.gocryptfs"]
+
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
         """From one read of the mount table, by its type field alone: (whether a gocryptfs volume is mounted at the
         profile's directory, as gocryptfs_mounted(); whether a file system other than gocryptfs is, such as SSHFS, a
@@ -309,13 +314,29 @@ class Container:
         single look cannot wait a grace period, so the folder is made read-only as before."""
         bare = os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev:
-                if profile.Profile(name=self.mountpoint.name, path=self.mountpoint).running_pid():
+            held = os.fstat(bare)
+            if held.st_dev == os.stat(self.mountpoint.parent).st_dev:
+                if self._engine_in_bare(held):
+                    # Its owner keeps what it had, nobody else anything (I9), as the 0500 took away (#1076 review).
+                    if stat.S_IMODE(held.st_mode) & 0o077:
+                        os.chmod(f"/proc/self/fd/{bare}", stat.S_IMODE(held.st_mode) & 0o700)
                     log.event("vault.bare-folder-in-use")
                     return
                 os.chmod(f"/proc/self/fd/{bare}", LOCKED_MODE)  # the handle's folder, also if a volume is mounted on it now
         finally:
             os.close(bare)
+
+    def _engine_in_bare(self, held: os.stat_result) -> bool:
+        """Whether the engine's lock in the bare folder names a live engine. The lock is read by path: when P is no
+        longer the folder `held` describes after that read (something mounted over it, or put in its place), the lock
+        read was not that folder's, and is no engine for it (#1076 review)."""
+        if not profile.Profile(name=self.mountpoint.name, path=self.mountpoint).running_pid():
+            return False
+        try:
+            now = os.stat(self.mountpoint)
+        except OSError:
+            return False
+        return (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino)
 
     def _restore_cipher_mode(self) -> None:
         """P.vault/cipher back to 0700 when it is not. gocryptfs gives the volume's root the mode of that folder, and

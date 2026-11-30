@@ -182,8 +182,12 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
             raise profile.ProfileInUse(f"profile '{prof.name}' did not close in {wait:.0f} s")
     if after_exit:
         engine = _Engine(prof, box, grace=AUTOLOCK_GRACE)
-        outcome = _unmount_unless_taken(box, prof, engine, wait=60.0, strict=True)
+        budget, started = 60.0, time.monotonic()
+        outcome = _unmount_unless_taken(box, prof, engine, wait=budget, strict=True)
         while outcome == "unreadable":  # an engine's lock that cannot be read: one more grace period (#1054)
+            # Then the unmount goes on with what was left of its time for files still held open, not a new 60 s
+            # (#1076 review): the volume stays decrypted for the grace period at most beyond that time.
+            budget = max(0.0, budget - (time.monotonic() - started))
             time.sleep(0.5)
             try:
                 mounted = box.mounted(strict=True)  # strict, as every look of a lock (#1050)
@@ -192,7 +196,8 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
             if not mounted:
                 outcome = "locked"  # locked meanwhile (`nulavio vault lock`): nothing left to do
                 break
-            outcome = _unmount_unless_taken(box, prof, engine, wait=60.0, strict=True)
+            started = time.monotonic()
+            outcome = _unmount_unless_taken(box, prof, engine, wait=budget, strict=True)
         if outcome == "taken":
             raise profile.ProfileInUse(f"profile '{prof.name}' was opened again while it was being locked; it stays unlocked")
         if outcome == "busy":
@@ -243,7 +248,8 @@ class _Engine:
     choice, option 3 on #1054: autolock still locks, and a session on a passing read error has a chance to go on.
 
     The profile's own volume alone at P with its gocryptfs daemon gone reads ENOTCONN: nothing in it can be used any
-    more, so that is no engine, at once, as recover_interrupted() takes it (#1043 review, round 3)."""
+    more, so that is no engine, at once, as recover_interrupted() takes it (#1043 review, round 3). Alone: one row in
+    the mount table at P, so not a second volume over the first either (Container.volume_alone, #1076 review)."""
 
     def __init__(self, prof: profile.Profile, box: Container, *, grace: float):
         self.prof, self.box, self.grace = prof, box, grace
@@ -256,7 +262,7 @@ class _Engine:
         try:
             pid = self.prof.running_pid(strict=True)
         except OSError as exc:
-            if exc.errno == errno.ENOTCONN and self.box.mount_kinds() == (True, False):
+            if exc.errno == errno.ENOTCONN and self.box.volume_alone():
                 return False
             now = time.monotonic()
             if self.since is None:
@@ -512,7 +518,9 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     engine = _Engine(prof, box, grace=grace)
     reason = "closed"
     try:
-        while not engine():
+        # Only a lock read as a live engine ends this wait: one that cannot be read (a passing error, the engine not
+        # there yet) keeps it, its deadline and the watch on the folder (#1076 review).
+        while not (engine() and not engine.deferring):
             if not box.mounted():
                 return "already-locked"
             if seen():
@@ -523,8 +531,11 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             time.sleep(poll)
     finally:
         seen.close()
+    budget = None  # the time for files still held open, kept across a lock that cannot be read (#1076 review)
     while True:
         while engine():
+            if not engine.deferring:
+                reason, budget = "closed", None  # an engine: the profile is closed when it is gone
             if not box.mounted():
                 return "already-locked"
             time.sleep(poll)
@@ -532,11 +543,16 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             return "already-locked"
         # The engine is gone; its helpers may still be closing files. An engine that takes the profile while it is
         # being locked is followed like the first one, and the profile is locked once that one is gone too.
-        outcome = _unmount_unless_taken(box, prof, engine, wait=60.0 if reason == "closed" else 15.0)
+        if budget is None:
+            budget = 60.0 if reason == "closed" else 15.0
+        started = time.monotonic()
+        outcome = _unmount_unless_taken(box, prof, engine, wait=budget)
         if outcome == "locked":
             log.event("vault.autolock", profile=prof.name, reason=reason)
             return reason
         if outcome == "busy":
             time.sleep(poll)  # a change or an agent's engine start holds the profile: look again
+        elif outcome == "unreadable":
+            budget = max(0.0, budget - (time.monotonic() - started))  # after the grace period, what was left of it
         else:
-            reason = "closed"  # "taken" or "unreadable": the profile is closed when that engine is gone
+            reason, budget = "closed", None  # "taken": the profile is closed when that engine is gone
