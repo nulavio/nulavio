@@ -57,17 +57,8 @@ class ProfileChooserTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        try:
-            for path in cls.session.tmp.rglob("*.vault"):
-                mountpoint = path.with_name(path.name[: -len(".vault")])
-                box = storage.Container(mountpoint)
-                if box.mounted():
-                    box.unmount()
-            for dirpath, _d, _f in os.walk(cls.session.tmp):
-                os.chmod(dirpath, 0o700)
-            cls.session.cleanup()
-        except Exception:  # the mounts could not be cleared: the session still goes
-            cls.session.cleanup()
+        # The engines first, those on a volume too, then each volume, then the folder (harness, #1038).
+        cls.session.cleanup()
 
     # -- helpers -------------------------------------------------------------------
 
@@ -134,18 +125,7 @@ class ProfileChooserTest(unittest.TestCase):
         """Sends `sig` to each engine on `path` through a handle on its process (a pidfd), checked to be that engine once
         the handle is held: a PID that another process got after the engine exited is never signalled (#1028 review,
         round 3). One that exits meanwhile is what was wanted."""
-        for pid in self.instances(path):
-            try:
-                handle = os.pidfd_open(pid)
-            except ProcessLookupError:
-                continue
-            try:
-                if pid in self.instances(path):
-                    signal.pidfd_send_signal(handle, sig)
-            except ProcessLookupError:
-                pass
-            finally:
-                os.close(handle)
+        harness.signal_checked(self.instances(path), sig, lambda pid: pid in self.instances(path))
 
     def stop_instance(self, path: Path) -> None:
         self.signal_instances(path, signal.SIGTERM)
@@ -830,16 +810,11 @@ class StartupChooserTest(unittest.TestCase):
                     engine.wait(30)
                 except subprocess.TimeoutExpired:
                     os.killpg(engine.pid, 9)
+        # Each volume only through the session's clean-up, which detaches none while an engine of the session is
+        # left (harness, #1038; #1046 review, round 2).
         try:
-            for path in self.session.tmp.rglob("*.vault"):
-                box = storage.Container(path.with_name(path.name[: -len(".vault")]))
-                harness.wait_until(lambda box=box: not profile.Profile(name="x", path=box.mountpoint).running_pid(), timeout=30)
-                if box.mounted():
-                    box.unmount(wait=30, lazy_after=True)
-            for dirpath, _d, _f in os.walk(self.session.tmp):
-                os.chmod(dirpath, 0o700)
-        finally:
             self.session.cleanup()
+        finally:  # the display goes even when the session's clean-up raises (#1046 review, round 1)
             if self.xvfb is not None:
                 self.xvfb.terminate()
                 self.xvfb.wait(10)
