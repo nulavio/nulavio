@@ -395,6 +395,36 @@ class AssetsTest(unittest.TestCase):
                     self.assertEqual(generated.read_text(), committed.read_text(), "run scripts/brand/build_logo.py")
 
 
+# Why the Ubuntu install block refreshes twice, as the README and the download pages say it (#1084, OCR on #1085). The
+# first refresh covers every source and tolerates a failure: from a stale system index apt may not find or download a
+# dependency, and leaves out without an error a recommended package (gocryptfs, the codec library) that the lists do
+# not name; a later install of nulavio does not add it (OCR round 2 on #1085, checked in containers). The second covers
+# Nulavio's source alone and stops the steps when it fails.
+REFRESH = {
+    "README.md": (
+        "The first `apt-get update` then refreshes every repository, so that apt knows the packages Nulavio needs and"
+        " recommends as they are now (gocryptfs for encrypted profiles, the system's codec library for media): from lists"
+        " that are out of date, apt may not find or download one of them, and it leaves out without an error a"
+        " recommended package they do not name. `|| true` lets the steps go on when a repository fails, such as another"
+        " one whose signing key expired; apt still prints which one failed. The second `apt-get update` refreshes"
+        " Nulavio's repository only, and strictly: `sourcelist` names its file and `sourceparts=-` leaves the others out,"
+        " `List-Cleanup=0` keeps the lists the first one fetched for the others, and `Error-Mode=any` stops the steps"
+        " when Nulavio's index cannot be fetched, instead of installing from the list apt had before."
+    ),
+    "README.pt-BR.md": (
+        "Depois, o primeiro `apt-get update` atualiza todos os repositórios, para o apt conhecer como estão hoje os"
+        " pacotes de que o Nulavio precisa e os que ele recomenda (o gocryptfs, para os perfis criptografados, e a"
+        " biblioteca de codecs do sistema, para mídia): com listas desatualizadas, o apt pode não encontrar ou não"
+        " conseguir baixar um deles, e deixa de fora, sem erro, um pacote recomendado que elas não citam. O `|| true`"
+        " deixa os passos seguirem quando um repositório falha, como outro cuja chave de assinatura expirou; o apt ainda"
+        " mostra qual falhou. O segundo `apt-get update` atualiza só o repositório do Nulavio, e de forma estrita: o"
+        " `sourcelist` aponta o arquivo dele e o `sourceparts=-` deixa os outros de fora, o `List-Cleanup=0` mantém as"
+        " listas que o primeiro baixou dos outros, e o `Error-Mode=any` interrompe os passos quando o índice do Nulavio"
+        " não pode ser baixado, em vez de instalar pela lista que o apt já tinha."
+    ),
+}
+
+
 class DocsTest(unittest.TestCase):
     REQUIRED = (
         "README.md",
@@ -476,10 +506,16 @@ class DocsTest(unittest.TestCase):
                     f"  curl -fsSLO --proto '=https' {release['apt_sources']} &&\n"
                     f"  echo '{digest}  nulavio.sources' | sha256sum --check &&\n"
                     "  sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&\n"
-                    "  sudo apt-get -o APT::Update::Error-Mode=any update &&\n"
+                    "  { sudo apt-get update || true; } &&\n"
+                    "  sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/nulavio.sources -o Dir::Etc::sourceparts=-"
+                    " -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update &&\n"
                     "  sudo apt install nulavio)\n",
                     text,
                 )
+                # Every source first, tolerating a failure, then Nulavio's alone, strictly (#1084, OCR on #1085): the README
+                # says why, and gives no recovery for what the first refresh now prevents (OCR round 2 on #1085).
+                self.assertIn(REFRESH[readme], text)
+                self.assertNotIn("Recommended packages:", text)
                 # A test count goes stale with the next test; the README names none.
                 self.assertNotRegex(text, r"\b\d+ (tests|testes)\b")
 
