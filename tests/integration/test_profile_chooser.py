@@ -251,6 +251,51 @@ class ProfileChooserTest(unittest.TestCase):
         self.stop_instance(path)
         self.assert_locks_again(path)
 
+    def test_01b_an_unlocked_profile_reads_as_unlocked_and_starts_without_its_secret(self):
+        """#1080. The chooser read the mount table with IOUtils.readUTF8, which reads as many bytes as the file's size,
+        and /proc's files have none: no volume was ever seen at a profile's folder. An unlocked protected profile then
+        read as locked, its card said so, and choosing it did not start it."""
+        profile_id = self.create_protected("Aberto")
+        path = self.profile_path(profile_id)
+        helper = "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
+
+        def lock() -> None:
+            if storage.Container(path).mounted():
+                self.call(helper + "await helper({op: 'lock', path: args[1]}); return true;", SHELL, str(path))
+
+        def stop() -> None:
+            if self.instances(path):
+                self.stop_instance(path)
+
+        self.addCleanup(lock)
+        self.addCleanup(stop)  # run first (last in, first out): never locked under its engine
+        # Unlocked as the Vault's unlock page does it, without its watcher: nothing locks it again during the test.
+        unlocked = self.call(
+            helper + "return helper({op: 'unlock', path: args[1], method: 'password', secret: args[2], autolock: false});",
+            SHELL,
+            str(path),
+            PASSWORD,
+        )
+        self.assertEqual(unlocked.get("unlocked"), True, unlocked)
+        self.assertTrue(storage.Container(path).mounted())
+        self.open_chooser()
+        card = self.cards()[str(profile_id)]
+        self.call("card(args[0]).click(); return true;", profile_id)
+        harness.wait_until(lambda: self.instances(path) or (self.dialog() or {}).get("open"), timeout=90)
+        seen = {
+            "lock": card["lock"],
+            "described as locked": card["description"] == self.word("locked"),
+            "dialog": (self.dialog() or {}).get("headline"),
+            "started": bool(self.instances(path)),
+        }
+        # Its card has no lock, and chosen it starts as it is: no unlock step, no notice.
+        self.assertEqual(seen, {"lock": None, "described as locked": False, "dialog": None, "started": True})
+        self.assertTrue(harness.wait_until(lambda: self.call("return !W();"), timeout=10), "the chooser stayed open")
+        self.assertTrue(
+            harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take the profile"
+        )
+        self.stop_instance(path)
+
     def test_02_going_back_starts_nothing_and_the_recovery_code_is_offered(self):
         profile_id = self.create_protected("Trabalho")
         path = self.profile_path(profile_id)
