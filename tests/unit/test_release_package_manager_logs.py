@@ -423,9 +423,20 @@ class StandInsTest(unittest.TestCase):
         self.assertEqual((run.returncode, run.stdout), (0, "ran a b\n"), run.stderr)
 
     def test_a_relative_path_entry_still_links_the_tools(self):
+        """PATH=tools:...: shutil.which gives tools/tail, which the link must not read from the jail."""
+        tmp = Path(tempfile.mkdtemp(prefix="nulavio-pm-logs-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "tools").mkdir()
         real = shutil.which
-        with mock.patch.object(shutil, "which", lambda name: os.path.relpath(real(name))):
-            stubs = Stubs()
+        for tool in ("mktemp", "grep", "tail"):
+            (tmp / "tools" / tool).symlink_to(real(tool))
+        here = os.getcwd()
+        os.chdir(tmp)  # only while the stand-ins are made
+        try:
+            with mock.patch.object(shutil, "which", lambda name: f"tools/{name}"):
+                stubs = Stubs()
+        finally:
+            os.chdir(here)
         self.addCleanup(stubs.close)
         for tool in ("mktemp", "grep", "tail"):
             self.assertTrue((stubs.jail / tool).exists(), tool)
