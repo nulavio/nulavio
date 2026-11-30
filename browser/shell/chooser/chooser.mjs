@@ -121,20 +121,21 @@ async function lockState(path) {
  * (storage.encrypt_existing). Its folder then reads as plain before `P.vault` is written, as unlocked while the copy's
  * volume stays mounted after a killed launcher (#1023), and as unreadable before its key file is: none may be started
  * as it reads. Anything else there is not a protection's: the launcher refuses it ("storage-failed", #1032), and it is
- * not handed to the helper. A link that leads nowhere is an entry there too ("other"), as the launcher reads it with
- * lstat: `exists()` follows links (access(F_OK)), `isSymlink()` does not (lstat), and throws when nothing is there.
+ * not handed to the helper. Read as the launcher reads it, with lstat (`isSymlink()`, which reads the entry itself): a
+ * link that leads nowhere is an entry there too ("other"), and only NS_ERROR_FILE_NOT_FOUND is nothing there. A look-up
+ * that fails otherwise (EIO, a FUSE mount whose daemon is gone) is "other" too, as the launcher refuses it (#1068
+ * review).
  */
 function staging(path) {
   const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
   file.initWithPath(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
-  if (!file.exists()) {
-    try {
-      return file.isSymlink() ? "other" : null;
-    } catch {
-      return null; // nothing there at all
-    }
+  let link;
+  try {
+    link = file.isSymlink();
+  } catch (e) {
+    return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? null : "other";
   }
-  return !file.isSymlink() && file.isDirectory() ? "folder" : "other";
+  return !link && file.isDirectory() ? "folder" : "other";
 }
 
 /**

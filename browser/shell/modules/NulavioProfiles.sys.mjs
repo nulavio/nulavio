@@ -148,18 +148,6 @@ function refuseInAgentEngine() {
 }
 
 /**
- * Whether `file`, which `exists()` (access(F_OK): it follows links) did not find, is a link that leads nowhere:
- * `isSymlink()` reads the entry itself (lstat), and throws when nothing is there at all, which is not one.
- */
-function danglingLink(file) {
-  try {
-    return file.isSymlink();
-  } catch {
-    return false;
-  }
-}
-
-/**
  * The new profile's carried search choice, checked by NulavioSearch. Its refusal of the choice's shape is the
  * chooser's code, whose message speaks of the chooser's list, so it becomes this module's own (#495).
  */
@@ -974,17 +962,21 @@ class NulavioProfilesClass {
    * anything else; the chooser's reading (chooser.mjs, staging). A folder there is the profile's files set aside by a
    * protection that was started and not settled (storage.encrypt_existing): the profile then reads as plain before
    * `P.vault` is written, as unlocked while the copy's volume stays mounted after a killed launcher (#1023), and as
-   * unreadable before its key file is. None may be started as it reads (#1033). A link that leads nowhere is an entry
-   * there too ("other"), as the launcher reads it with lstat (storage._staged_folder, #1032): `exists()` follows links
-   * (access(F_OK)), `isSymlink()` does not (lstat).
+   * unreadable before its key file is. None may be started as it reads (#1033). Read as the launcher reads it, with
+   * lstat (storage._staged_folder, #1032; `isSymlink()` reads the entry itself): a link that leads nowhere is an entry
+   * there too ("other"), and only NS_ERROR_FILE_NOT_FOUND is nothing there. A look-up that fails otherwise (EIO, a FUSE
+   * mount whose daemon is gone) is "other" too, as the launcher refuses it (#1068 review).
    */
   #staging(path) {
     const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
     file.initWithPath(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
-    if (!file.exists()) {
-      return danglingLink(file) ? "other" : null;
+    let link;
+    try {
+      link = file.isSymlink();
+    } catch (e) {
+      return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? null : "other";
     }
-    return !file.isSymlink() && file.isDirectory() ? "folder" : "other";
+    return !link && file.isDirectory() ? "folder" : "other";
   }
 
   /**

@@ -115,6 +115,31 @@ def _staged_folder(staging: Path) -> bool:
     return True
 
 
+def _staged(path: Path, staging: Path) -> bool:
+    """_staged_folder(), read before the migration lock is asked for and again under it (#1068 review, round 1): an
+    entry that is not a protection's is refused even while another run holds the lock, or when the lock itself cannot
+    be taken. A refusal reads the mount table first, by its type field alone (_protection_volume, #1017): with another
+    file system at P it stays "storage-failed" (StorageError), which a lock request does not go on past (#1043 review),
+    as the undo refuses it; UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P."""
+    try:
+        return _staged_folder(staging)
+    except UnsafeStaging:
+        _protection_volume(Container(path))
+        raise
+
+
+def _present(entry: Path) -> bool:
+    """os.path.lexists(), but a look-up that fails for another reason than "not there" (EIO, say) is not taken for
+    nothing there: "storage-failed" (#1068 review, round 1)."""
+    try:
+        os.lstat(entry)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise StorageError("storage-failed", f"{entry} cannot be looked up ({type(exc).__name__})") from None
+    return True
+
+
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
     """P.vault, or a file in it, that the Vault would follow to another folder or share with another file (I9, #841).
     A StorageError ("storage-failed") for the helper's answer and `nulavio vault`; a paths.UnsafePathError for the
@@ -1034,18 +1059,20 @@ def recover_interrupted(path: Path) -> str | None:
 
     Only a real folder of the user's at P.plaintext-migrating is settled, finished or undone (#1032): the undo took a
     file or a link there for the profile's files, deleted P and put that entry in its place. Anything else is refused
-    (UnsafeStaging, "storage-failed"), under the migration lock, and P and the entry are left as they are. Read with
-    lstat: a link that leads nowhere is an entry there too, and the Shell's readers refuse it the same way.
+    (UnsafeStaging, "storage-failed"), before the migration lock is asked for and again under it, and P and the entry
+    are left as they are; with another file system at P, that refusal is the undo's ("storage-failed", _staged). Read
+    with lstat: a link that leads nowhere is an entry there too, and the Shell's readers refuse it the same way. A
+    look-up that fails for another reason than "not there" (EIO) is refused too, never taken for nothing there.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
-    if not os.path.lexists(staging):
+    if not _staged(path, staging):
         return None
     fd = _migration_lock(path, wait=False)
     if fd is None:
-        return None  # another process is migrating it now
+        return None  # another process is migrating it now: what it set aside is a folder of the user's (checked above)
     try:
-        if not _staged_folder(staging):
+        if not _staged(path, staging):
             return None
         # P.vault before its marker is believed (#952 review): through a link to another profile's folder, that
         # profile's marker would delete this profile's only copy of its files. Refused, the copy stays as it is.
@@ -1094,15 +1121,31 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
         # Under the lock: a second run that waited for it must see what the first one made. Checked
         # before, both passed; the second then wrote its key file over the first's and, when making
         # the volume failed, removed the folder that held the only copy of the profile's files.
-        if os.path.lexists(staging):  # a link that leads nowhere too (#1032): the rename below would fail on it
+        # A link that leads nowhere too (#1032): the rename below would fail on it. A look-up that fails (EIO) is not
+        # taken for nothing there: the rename would replace an empty folder there (#1068 review, round 1).
+        if _present(staging):
             raise StorageError("exists", str(staging))
         # Before the key file is looked for or written there (#841): one put back 0644 is made 0700 first, or the
         # look for the key file fails (#952 review, round 2).
         Container(path).check_root()
         if Container(path).vault_path.exists():
             raise StorageError("exists", str(Container(path).vault_path))  # a key file here is not this vault's to replace
-        if not path.is_dir():
-            raise StorageError("missing", str(path))  # the caller checks that no engine is using it
+        # The profile's folder itself, read with lstat (#1068 review, round 1): the rename moves a link, not the folder
+        # it leads to, and keeps another user's folder that user's, and recover_interrupted() refuses either at the
+        # staging path (#1032), where an interruption would leave it. Refused here, before anything is moved.
+        try:
+            source = os.lstat(path)
+        except FileNotFoundError:
+            raise StorageError("missing", str(path)) from None  # the caller checks that no engine is using it
+        except OSError as exc:
+            raise StorageError("storage-failed", f"{path} cannot be looked up ({type(exc).__name__})") from None
+        if stat.S_ISLNK(source.st_mode) or (stat.S_ISDIR(source.st_mode) and source.st_uid != os.getuid()):
+            raise StorageError(
+                "storage-failed",
+                "the profile's folder is a link or another user's: it is not protected in place, and nothing was changed",
+            )
+        if not stat.S_ISDIR(source.st_mode):
+            raise StorageError("missing", str(path))
         with _signals_as_exceptions():
             os.rename(path, staging)
             container = Container(path)
