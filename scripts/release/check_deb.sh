@@ -19,9 +19,11 @@ podman run --rm --security-opt label=disable -v "$here/sysdir_probe.py:/checks/s
     export DEBIAN_FRONTEND=noninteractive
     net=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
     apt_log=$(mktemp)
-    apt_said() { grep -v -E "^(Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
+    apt_said() { grep -v -E "^(\(Reading database|Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
     { apt-get -qq "${net[@]}" update && apt-get -qq "${net[@]}" install -y -o APT::Install-Recommends=true /pkg/nulavio.deb; } \
         >"$apt_log" 2>&1 || { echo "apt install failed:"; apt_said 25; exit 1; }
+    # apt-get update warns and exits 0 when an index cannot be fetched: its warnings stay for the apparmor install below.
+    update_warned=$(grep -E "^W:" "$apt_log" || true)
     echo "installed: $(dpkg-query -W -f="\${Package} \${Version}" nulavio)"
     # What the package recommends is installed with it, as on a desktop: the codec library the engine loads (#377).
     codecs=$(ls /usr/lib/x86_64-linux-gnu/libavcodec.so.* 2>/dev/null | head -1)
@@ -36,7 +38,8 @@ podman run --rm --security-opt label=disable -v "$here/sysdir_probe.py:/checks/s
     su tester -c "timeout 120 nulavio --headless --screenshot /tmp/shot.png file:///tmp/page.html" >/dev/null 2>&1 || true
     [ -s /tmp/shot.png ] && echo "headless start: rendered a page ($(stat -c %s /tmp/shot.png) bytes)" || { echo "headless start failed"; exit 1; }
     # The AppArmor profile (Ubuntu 24.04+ user-namespace restriction): installed, and valid for the parser.
-    apt-get -qq "${net[@]}" install -y apparmor >"$apt_log" 2>&1 || { echo "apt install apparmor failed:"; apt_said 25; exit 1; }
+    apt-get -qq "${net[@]}" install -y apparmor >"$apt_log" 2>&1 \
+        || { echo "apt install apparmor failed:"; [ -z "$update_warned" ] || printf "%s\n" "$update_warned" | tail -n 10; apt_said 25; exit 1; }
     [ -f /etc/apparmor.d/nulavio ] || { echo "AppArmor profile missing"; exit 1; }
     apparmor_parser -Q -K /etc/apparmor.d/nulavio && echo "AppArmor profile: parses (userns for /usr/lib/nulavio/nulavio)"
     mkdir -p /usr/lib/mozilla/native-messaging-hosts   # as a password manager package would

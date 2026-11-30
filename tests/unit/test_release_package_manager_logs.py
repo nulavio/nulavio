@@ -9,15 +9,22 @@ test_kms_signing.sh and build_nulavio.sh (branding).
 Each script that can run here runs for real, with a stand-in `podman` first on PATH. It runs the container's own
 script on this machine, with a PATH that holds only a stand-in `apt-get` or `dnf` (failing the way the real one does
 when the archive or the mirrors cannot be reached) and the few tools the failure path needs, so a script that carried
-on past the failure would stop at its next command instead of touching this machine. build_nulavio.sh fetches the
-Firefox source before its container runs, and check_deb.sh's second install (apparmor) comes after the package is
-installed, so a text test covers those calls.
+on past the failure would stop at its next command instead of touching this machine. A mount (`-v src:dst`) whose
+source is in the test's own temporary folder is applied by rewriting `dst` to `src` in the script; any other stays
+out of reach. check_deb.sh's second install (apparmor) runs with the checks between the two installs cut out (they
+need the installed package), and build_nulavio.sh fetches the Firefox source before its container runs, so a text
+test covers its call.
 
 Mutations each test below must catch (rerun them after a change to the scripts):
 
   1. a package manager's output sent to /dev/null again, or the `tail`/`apt_said` of its log dropped from the failure
   2. `"${net[@]}"` (apt's Acquire::Retries and timeouts, dnf's retries= and timeout=) dropped from a call that fetches
   3. dnf's `retries=` set to 0 (which makes dnf try forever) or above 20, or a timeout above 60 s
+  4. `(Reading database` dropped from `apt_said`'s filter (dpkg's database progress back in the failure output)
+  5. the update's warnings (`update_warned`) dropped from check_deb.sh's apparmor failure
+  6. in this file's stand-ins: a mount not applied (the container PATH reaches the host's /opt/aws/bin), a shebang
+     that holds the interpreter's path, a tool linked by a relative path, a class fixture removed only by
+     tearDownClass, the gpg-agent signer run without gpg-connect-agent or gpgconf
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -32,6 +40,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = ROOT / "scripts" / "release"
@@ -49,13 +58,28 @@ NO_MIRRORS = (
 # Runs the container's script (`bash -euc '<script>'`) here, with only the stand-ins and a few tools on PATH.
 PODMAN = textwrap.dedent(
     """\
-    import json, os, subprocess, sys
+    import json, os, re, subprocess, sys
     args = sys.argv[1:]
     with open(os.environ["STUB_LOG"], "a") as log:
         log.write(json.dumps(["podman", *args]) + "\\n")
     if args[:1] != ["run"] or "-euc" not in args:
         sys.exit(3)
     body = args[args.index("-euc") + 1]
+    # A mount from the test's own folder is applied by rewriting its destination in the script, longest first.
+    root = os.path.realpath(os.environ["STUB_ROOT"]) + os.sep
+    mounts = [args[i + 1].split(":")[:2] for i, arg in enumerate(args[:-1]) if arg == "-v"]
+    for src, dst in sorted(mounts, key=lambda mount: -len(mount[1])):
+        if os.path.realpath(src).startswith(root):
+            body = re.sub(r"(?<![\\w./-])" + re.escape(dst) + r"(?![\\w.-])", lambda _: src, body)
+    # STUB_CUT="<first line>|<last line>": the lines from the first up to, not including, the last are left out.
+    if os.environ.get("STUB_CUT"):
+        first, last = os.environ["STUB_CUT"].split("|")
+        lines = body.split("\\n")
+        start = next((i for i, line in enumerate(lines) if first in line), None)
+        end = next((i for i, line in enumerate(lines) if last in line and start is not None and i > start), None)
+        if start is None or end is None:
+            sys.exit("podman stub: STUB_CUT matches nothing in the script")
+        body = "\\n".join(lines[:start] + lines[end:])
     jail = os.environ["STUB_JAIL"]
     env = {"PATH": jail, "HOME": jail, "TMPDIR": jail, "LANG": "C.UTF-8",
            "STUB_LOG": os.environ["STUB_LOG"], "STUB_FAILS": os.environ.get("STUB_FAILS", "")}
@@ -74,7 +98,8 @@ PODMAN = textwrap.dedent(
 
 # apt-get in a container that cannot reach the Ubuntu archive (#1090), the way apt behaves:
 # "archive": update cannot fetch the indexes, warns and exits 0, then the install cannot resolve the package's
-# dependencies; "download": the indexes come, and a dependency's download times out after dpkg's progress lines.
+# dependencies; "download": the indexes come, and a dependency's download times out after dpkg's progress lines;
+# "apparmor": update warns as in "archive", the package installs from the indexes it has, apparmor cannot be found.
 APT = textwrap.dedent(
     """\
     import json, os, sys
@@ -84,7 +109,7 @@ APT = textwrap.dedent(
     fails = os.environ.get("STUB_FAILS") or "archive"
     timed_out = "Could not connect to archive.ubuntu.com:80 (185.125.190.83), connection timed out"
     if "update" in args:
-        if fails == "archive":
+        if fails in ("archive", "apparmor"):
             for suite in ("devel", "devel-updates", "devel-backports"):
                 print(f"W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/{suite}/InRelease  {timed_out}",
                       file=sys.stderr)
@@ -92,11 +117,19 @@ APT = textwrap.dedent(
                   file=sys.stderr)
         sys.exit(0)
     if "install" in args:
+        if fails == "apparmor":
+            if "apparmor" not in args:
+                print("Setting up nulavio (160.0-0.4) ...")
+                sys.exit(0)
+            print("E: Unable to locate package apparmor", file=sys.stderr)
+            sys.exit(100)
         if fails == "archive":
             print(" nulavio : Depends: libgtk-3-0t64 but it is not installable")
             print("E: Unable to correct problems, you have held broken packages.", file=sys.stderr)
             sys.exit(100)
         for n in range(40):
+            print(f"(Reading database ... {n * 2}%")
+            print(f"(Reading database ... {4300 + n} files and directories currently installed.)")
             print(f"Setting up package-{n} (1.0-1) ...")
         print(f"E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/universe/f/ffmpeg/libavcodec61_7.1-1_amd64.deb"
               f"  {timed_out}", file=sys.stderr)
@@ -111,6 +144,7 @@ DNF = textwrap.dedent(
     import json, os, sys
     with open(os.environ["STUB_LOG"], "a") as log:
         log.write(json.dumps(["dnf", *sys.argv[1:]]) + "\\n")
+        log.write(json.dumps(["dnf-path", os.environ["PATH"]]) + "\\n")
     print({NO_MIRRORS!r}, file=sys.stderr)
     sys.exit(1)
     """
@@ -118,7 +152,11 @@ DNF = textwrap.dedent(
 
 
 def script(path: Path, body: str) -> None:
-    path.write_text(body if body.startswith("#!") else f"#!{PYTHON} -I\n{body}")
+    """The stand-in at `path`: a shell script that runs `body`, kept beside it, with this Python (whose path can
+    hold a space, which a `#!` line cannot)."""
+    code = path.with_name(f"{path.name}.py")
+    code.write_text(body)
+    path.write_text(f'#!/bin/sh\nexec {shlex.quote(PYTHON)} -I {shlex.quote(str(code))} "$@"\n')
     path.chmod(0o755)
 
 
@@ -127,21 +165,26 @@ class Stubs:
 
     def __init__(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="nulavio-pm-logs-"))
-        self.bin = self.tmp / "bin"
-        self.jail = self.tmp / "jail"
-        self.bin.mkdir()
-        self.jail.mkdir()
-        script(self.bin / "podman", PODMAN)
-        script(self.jail / "apt-get", APT)
-        script(self.jail / "dnf", DNF)
-        for tool in ("mktemp", "grep", "tail"):
-            (self.jail / tool).symlink_to(shutil.which(tool))
-        self.log = self.tmp / "calls.log"
+        try:
+            self.bin = self.tmp / "bin"
+            self.jail = self.tmp / "jail"
+            self.bin.mkdir()
+            self.jail.mkdir()
+            script(self.bin / "podman", PODMAN)
+            script(self.jail / "apt-get", APT)
+            script(self.jail / "dnf", DNF)
+            for tool in ("mktemp", "grep", "tail"):
+                # Absolute: a relative PATH entry gives a relative path, which the link would read from the jail.
+                (self.jail / tool).symlink_to(os.path.abspath(shutil.which(tool)))
+            self.log = self.tmp / "calls.log"
+        except BaseException:
+            self.close()
+            raise
 
     def env(self, **extra: str) -> dict[str, str]:
         self.log.write_text("")
         return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
-                "STUB_JAIL": str(self.jail), **extra}  # fmt: skip
+                "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), **extra}  # fmt: skip
 
     def calls(self, tool: str) -> list[list[str]]:
         calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -180,12 +223,9 @@ class CheckDebTest(Retried):
     @classmethod
     def setUpClass(cls):
         cls.stubs = Stubs()
+        cls.addClassCleanup(cls.stubs.close)  # also when the rest of this setup fails
         cls.deb = cls.stubs.tmp / "nulavio_160.0-0.4_amd64.deb"
         cls.deb.write_bytes(b"a .deb, as far as this check goes")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.stubs.close()
 
     def test_apt_failing_in_the_container_fails_the_check_with_its_own_lines(self):  # mutations 1 and 2
         cases = {
@@ -204,11 +244,33 @@ class CheckDebTest(Retried):
                 for line in said:
                     self.assertIn(line, run.stdout)
                 self.assertNotIn("Setting up package-", run.stdout)  # dpkg's progress, left out
+                self.assertNotIn("(Reading database", run.stdout)  # mutation 4
                 self.assertNotIn("installed:", run.stdout)  # stopped at the failure
                 calls = self.stubs.calls("apt-get")
                 self.assertEqual([next(a for a in call if a in ("update", "install")) for call in calls], ["update", "install"])
                 for call in calls:
                     self.assert_apt_retried(call)
+
+    def test_apparmor_failing_says_which_index_update_could_not_fetch(self):  # mutations 1, 2 and 5
+        """apt-get update warns and exits 0; the package installs from the indexes it has; apparmor then cannot be
+        found. The checks between the two installs need the installed package, so they are cut out here."""
+        env = self.stubs.env(NULAVIO_CHECK_DEB_IMAGE=UBUNTU, STUB_FAILS="apparmor",
+                             STUB_CUT='echo "installed: |install -y apparmor')  # fmt: skip
+        run = subprocess.run(["bash", str(RELEASE / "check_deb.sh"), str(self.deb)], env=env, capture_output=True,
+                             text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("apt install apparmor failed:", run.stdout)
+        self.assertIn(f"dists/devel/InRelease  {TIMED_OUT}", run.stdout)  # the update's warning, kept
+        self.assertIn("E: Unable to locate package apparmor", run.stdout)
+        self.assertNotIn("Setting up nulavio", run.stdout)
+        calls = self.stubs.calls("apt-get")
+        self.assertEqual([call[-1] for call in calls][1:], [str(self.deb.resolve()), "apparmor"])
+        for call in calls:
+            self.assert_apt_retried(call)
+
+
+# gpg-agent mode of sign_repo.sh also runs these, and the class cleanup gpgconf.
+AGENT_TOOLS = ("gpg-connect-agent", "gpgconf")
 
 
 @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
@@ -218,9 +280,13 @@ class SignRepoTest(Retried):
     @classmethod
     def setUpClass(cls):
         cls.stubs = Stubs()
+        cls.addClassCleanup(cls.stubs.close)  # also when the rest of this setup fails; runs last
         tmp = cls.stubs.tmp
         cls.home = tmp / "gnupg"
         cls.home.mkdir(mode=0o700)
+        cls.addClassCleanup(cls.stop_agent)  # before the folder goes
+        cls.aws = tmp / "aws"  # what sign_repo.sh mounts at /opt/aws (NULAVIO_TEST_AWS_DIR): no dnf in it
+        (cls.aws / "bin").mkdir(parents=True)
         gpg = ["gpg", "--homedir", str(cls.home), "--batch", "--pinentry-mode", "loopback", "--passphrase", ""]
         subprocess.run([*gpg, "--quick-gen-key", "Throwaway <dnf@example.invalid>", "rsa2048", "sign", "never"],
                        capture_output=True, check=True)  # fmt: skip
@@ -232,18 +298,22 @@ class SignRepoTest(Retried):
         (cls.packages / "nulavio-160.0-0.4.fc44.x86_64.rpm").write_bytes(b"an rpm, as far as this check goes")
 
     @classmethod
-    def tearDownClass(cls):
-        subprocess.run(["gpgconf", "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True, check=False)
-        cls.stubs.close()
+    def stop_agent(cls):
+        if shutil.which("gpgconf"):
+            subprocess.run(["gpgconf", "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
+                           check=False)  # fmt: skip
 
     def test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines(self):  # mutations 1, 2 and 3
         signers = {
             "KMS": {"NULAVIO_KMS_KEY_ID": "alias/test", "NULAVIO_PUBLIC_KEY": str(self.stubs.tmp / "key.asc"),
-                    "NULAVIO_TEST_AWS_DIR": str(self.stubs.tmp)},
+                    "NULAVIO_TEST_AWS_DIR": str(self.aws)},
             "gpg-agent": {"GNUPGHOME": str(self.home)},
         }  # fmt: skip
         for signer, extra in signers.items():
             with self.subTest(signer=signer):
+                missing = [tool for tool in AGENT_TOOLS if not shutil.which(tool)]
+                if signer == "gpg-agent" and missing:
+                    self.skipTest(f"needs {', '.join(missing)}")
                 env = self.stubs.env(**extra)
                 for name in ("NULAVIO_RELEASE_MANIFEST", *(() if signer == "KMS" else ("NULAVIO_KMS_KEY_ID",))):
                     env.pop(name, None)
@@ -260,6 +330,11 @@ class SignRepoTest(Retried):
                 self.assertEqual(len(calls), 1, calls)
                 self.assertIn("install", calls[0])
                 self.assert_dnf_retried(calls[0])
+                # The stand-in dnf ran, and nothing else could have: the container PATH is the test's own folders.
+                [[path]] = self.stubs.calls("dnf-path")
+                root = self.stubs.tmp.resolve()
+                for entry in path.split(":"):
+                    self.assertTrue(Path(entry).resolve().is_relative_to(root), path)
 
 
 @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg")
@@ -331,6 +406,69 @@ class EveryCallTest(Retried):
                     self.assertIn(f'"${tool}_log" 2>&1', statement, statement)
                     said = re.search(r'apt_said \d+|tail -n \d+ "\$dnf_log"', statement)
                     self.assertTrue(said, statement)
+
+
+class StandInsTest(unittest.TestCase):
+    """The stand-ins above work on any developer's machine, and leave nothing behind (mutation 6)."""
+
+    def test_a_python_whose_path_holds_a_space_runs_the_stand_ins(self):
+        tmp = Path(tempfile.mkdtemp(prefix="nulavio-pm-logs-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        python = tmp / "a venv" / "python3"
+        python.parent.mkdir()
+        python.symlink_to(sys.executable)
+        with mock.patch(f"{__name__}.PYTHON", str(python)):
+            script(tmp / "stand-in", "import sys; print('ran', *sys.argv[1:])")
+        run = subprocess.run([str(tmp / "stand-in"), "a b"], capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual((run.returncode, run.stdout), (0, "ran a b\n"), run.stderr)
+
+    def test_a_relative_path_entry_still_links_the_tools(self):
+        real = shutil.which
+        with mock.patch.object(shutil, "which", lambda name: os.path.relpath(real(name))):
+            stubs = Stubs()
+        self.addCleanup(stubs.close)
+        for tool in ("mktemp", "grep", "tail"):
+            self.assertTrue((stubs.jail / tool).exists(), tool)
+
+    def test_a_class_setup_that_fails_leaves_no_fixture(self):
+        class CheckDeb(CheckDebTest):
+            pass
+
+        with mock.patch.object(Path, "write_bytes", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            CheckDeb.setUpClass()
+        CheckDeb.doClassCleanups()
+        self.assertFalse(CheckDeb.stubs.tmp.exists())
+
+    @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg")
+    def test_a_signing_setup_that_fails_after_the_key_leaves_no_fixture_or_agent(self):
+        class SignRepo(SignRepoTest):
+            pass
+
+        real = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if "--list-keys" in command:  # the key is made, its agent started: then the listing fails
+                raise subprocess.CalledProcessError(2, command)
+            return real(command, *args, **kwargs)
+
+        with mock.patch.object(subprocess, "run", run), self.assertRaises(subprocess.CalledProcessError):
+            SignRepo.setUpClass()
+        socket = real(["gpgconf", "--homedir", str(SignRepo.home), "--list-dirs", "agent-socket"], capture_output=True,
+                      text=True, check=True).stdout.strip()  # fmt: skip
+        self.assertTrue(os.path.exists(socket), socket)  # the agent the key generation started
+        SignRepo.doClassCleanups()
+        self.assertFalse(SignRepo.stubs.tmp.exists())
+        self.assertFalse(os.path.exists(socket), socket)
+
+    @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+    def test_the_gpg_agent_signer_is_skipped_without_its_tools(self):
+        real = shutil.which
+        hidden = mock.patch.object(shutil, "which", lambda name: None if name == "gpg-connect-agent" else real(name))
+        result = unittest.TestResult()
+        with hidden:
+            unittest.TestSuite([SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")]).run(result)
+        self.assertEqual((result.errors, result.failures), ([], []))
+        self.assertEqual([reason for _, reason in result.skipped], ["needs gpg-connect-agent"])
 
 
 if __name__ == "__main__":
