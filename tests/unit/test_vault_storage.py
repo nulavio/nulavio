@@ -2619,13 +2619,69 @@ class InterruptedMigrationTest(StorageCase):
             self.assert_left(path, written, mounted=False)
             self.assertIsNone(prof.running_pid())  # unchanged without `strict`: an unreadable lock is still none there
 
+    def test_a_volume_whose_daemon_died_is_undone_as_before(self):
+        """#1043 review, round 3: the protection's volume left mounted at P and its gocryptfs daemon gone, P/lock reads
+        ENOTCONN. That was taken for a lock that cannot be read and the undo refused, until the dead mount was removed
+        by hand; on main the undo detached it. Nothing in such a mount can be used, so it is undone as on main; an
+        ENOTCONN with no volume of the protection's at P still refuses."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
+        daemons = []
+        for entry in Path("/proc").iterdir():
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if entry.name.isdigit() and Path(os.fsdecode(argv[0])).name == "gocryptfs" and os.fsencode(path) in argv:
+                daemons.append(int(entry.name))
+        self.assertEqual(len(daemons), 1, daemons)  # the one the killed run started, for this test's own folder
+        os.kill(daemons[0], signal.SIGKILL)
+
+        def disconnected() -> bool:
+            try:
+                os.readlink(path / "lock")
+            except OSError as exc:
+                return exc.errno == errno.ENOTCONN
+            return False
+
+        wait_for(disconnected)  # the mount stays in the table, and nothing serves it
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
+        prof = profile.Profile(name="work", path=path)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+        other = self.tmp / "plain"  # ENOTCONN with nothing of the protection's mounted at P: refused as any unreadable lock
+        other.mkdir()
+        for index in range(10):
+            (other / f"file{index}.txt").write_text(f"{MARKER} {index}")
+        self.assertEqual(self.interrupt(other, "kill-after-rename").returncode, -signal.SIGKILL)
+        other.mkdir()
+        written = other / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(other)
+        real = os.readlink
+
+        def readlink(target, *args, **kwargs):
+            if Path(target) == lock:
+                raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN), str(target))
+            return real(target, *args, **kwargs)
+
+        with mock.patch.object(os, "readlink", readlink), self.assertRaises(storage.StorageError) as ctx:
+            profiles.is_encrypted(profile.Profile(name="plain", path=other))
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assert_left(other, written, mounted=False)
+
     def test_a_lock_whose_pid_another_process_got_does_not_hold_the_undo_back(self):
         """The engine crashed and a later process that is no engine got its PID (Profile.running_pid, audit V7): the
         lock is stale, and the undo goes on."""
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
         path.mkdir()
-        other = subprocess.Popen(["sleep", "60"])
+        other = subprocess.Popen(["sleep", "infinity"])  # never a zombie before it is looked at (#1043 review, round 3)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
         lock = self.engine_on(path, other.pid)

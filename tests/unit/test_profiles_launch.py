@@ -195,6 +195,19 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         self.assert_nothing_started(case)
         self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
 
+    def test_a_staged_profile_that_reads_as_locked_beside_a_live_lock_gets_no_unlock_page(self):
+        """#1043 review, round 3: a lock naming a live process took the profile for open ("reuse") before the file at
+        the staging path was looked at, and a profile that read as locked or unreadable then got the unlock page, whose
+        `status` reaches the undo that takes that file for the profile's files (#1032). An engine runs on a plain or
+        unlocked profile only: nothing is started or opened, and the refusal is logged."""
+        for name in ("staged_file_open_locked", "staged_plain_open_locked", "staged_plain_open_unreadable"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                # The unreadable one logs the failed read first, as any profile whose lock state cannot be read.
+                self.assertEqual(case["logged"][-1], "Nulavio profiles: interrupted protection migrating", case)
+
 
 @requires_node
 class SwitchToTest(unittest.TestCase):

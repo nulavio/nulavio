@@ -229,6 +229,11 @@ const cases = {
   staged_moved_open_silent: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running", running: false, urls: ["https://example.org/moved"] }),
   staged_plain_open_exits: () => launch({ staged: true, settle: undone, engine: "running", running: false, exitOnSend: true }),
   staged_moved_open_exits_left: () => launch({ staged: true, settle: left, engine: "running", running: false, exitOnSend: true, urls: ["https://example.org/moved"] }),
+  // #1043 review, round 3: a lock that names a live process beside a profile that reads as locked or cannot be read
+  // is no engine on it; no unlock page opens either, whose `status` would reach the undo (#1032).
+  staged_file_open_locked: () => launch({ lock: "locked", staged: "file", engine: "running" }),
+  staged_plain_open_locked: () => launch({ lock: "locked", staged: true, settle: undone, engine: "running" }),
+  staged_plain_open_unreadable: () => launch({ lock: "unreadable", staged: true, settle: undone, engine: "running" }),
   // The profile panel and Settings (switchTo): settled before the lock state is read, and a refusal is an error they
   // show, not "launched" (#1043 review).
   switch_plain: () => launch({}, switchTo),

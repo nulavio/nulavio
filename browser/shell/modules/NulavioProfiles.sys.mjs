@@ -1066,6 +1066,12 @@ class NulavioProfilesClass {
       this.#service.execProcess(["--profile", profile.path, ...args]);
       return true;
     }
+    if (settled === "reuse") {
+      // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,
+      // whose `status` would reach the undo that #settled kept the staged entry from (a file there, #1032; round 3).
+      console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
+      return false;
+    }
     const url = (urls ?? []).find(u => /^https?:/i.test(u)) ?? null;
     await lazy.NulavioVault.openUnlockPage(profile.id, url);
     return true;
