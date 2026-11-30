@@ -35,6 +35,8 @@ const { profileLockState, PLAIN, LOCKED, UNLOCKED } = ChromeUtils.importESModule
   "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs"
 );
 
+const { engineOnProfile } = ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs");
+
 const { NulavioAgentNetwork } = ChromeUtils.importESModule(
   "resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs"
 );
@@ -132,23 +134,11 @@ function staging(path) {
 }
 
 /**
- * Whether an engine has the profile at `path` open now: its lock symlink names a process, "<ip>:+<pid>", that is
- * still there. The same reading as NulavioProfiles' #running (its profile menus), which is private to that module.
- * A lock left by a crash names a process that is gone; anything that cannot be read is taken as not running.
+ * Whether an engine has the profile at `path` open now, from its lock: NulavioEngineLock's reading, the same as
+ * NulavioProfiles' (its profile menus). A lock left by a crash, an engine that exited and was not reaped yet, and a
+ * later process that got the crashed engine's PID are no engine (#1052).
  */
-async function running(path) {
-  try {
-    const lock = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
-    lock.initWithPath(PathUtils.join(path, "lock"));
-    if (!lock.isSymlink()) {
-      return false;
-    }
-    const pid = /:\+(\d+)$/.exec(lock.target)?.[1];
-    return Boolean(pid) && (await IOUtils.exists(`/proc/${pid}`));
-  } catch {
-    return false;
-  }
-}
+const running = engineOnProfile;
 
 /**
  * With every profile behind a password the chooser is the only way in, so "ask at start-up" is not a choice

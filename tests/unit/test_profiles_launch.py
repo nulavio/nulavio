@@ -208,6 +208,41 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 # The unreadable one logs the failed read first, as any profile whose lock state cannot be read.
                 self.assertEqual(case["logged"][-1], "Nulavio profiles: interrupted protection migrating", case)
 
+    def test_a_live_process_that_is_not_the_profile_s_engine_does_not_hold_it_back(self):
+        """#1052: the menus took any live process the lock named for the profile's engine, so a staged profile whose
+        crashed engine's PID went to another process (not an engine, a browser of another profile, a browser's child
+        process) or whose engine was not reaped yet (a zombie) was refused ("migrating") until that process exited.
+        Read as the launcher reads it (NulavioEngineLock), such a lock is no engine: the profile is settled as one left
+        by a crash and started, and one that reads as locked once settled gets its unlock page."""
+        for name in (
+            "staged_plain_reused_pid",
+            "staged_plain_other_profile",
+            "staged_plain_content_process",
+            "staged_plain_zombie",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 1, []), case
+                )
+        case = self.cases["staged_moved_reused_pid"]
+        self.assertEqual((case["helper"], case["staged"], case["logged"]), (["status"], False, []), case)
+        self.assertEqual([args[:2] + args[2:5] for args in case["started"]], [["--profile", "/profiles/other", *EXPLICIT]], case)
+        case = self.cases["staged_locked_reused_pid"]
+        self.assertEqual((case["helper"], case["staged"], case["unlockPages"], case["logged"]), (["status"], False, 1, []), case)
+        self.assert_nothing_started(case)
+
+    def test_a_live_process_that_may_be_the_profile_s_engine_still_holds_it_back(self):
+        """#1052: what may be the profile's engine stays it: a thread-group leader that ended while its other threads
+        run (it shows as a zombie), and an engine started after the lock with no profile in its command line (the
+        engine's start-up chooser starts one so). It does not answer here, so nothing is started beside it."""
+        for name in ("staged_plain_zombie_leader", "staged_plain_unnamed_engine"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+
 
 @requires_node
 class SwitchToTest(unittest.TestCase):
@@ -230,6 +265,18 @@ class SwitchToTest(unittest.TestCase):
         case = self.cases["switch_staged_locked_undone"]
         self.assertEqual((case.get("answer"), case["helper"], case["staged"]), ({"action": "launched"}, ["status"], False), case)
         self.assertEqual(case["launched"], 1, case)
+
+    def test_a_lock_whose_pid_another_process_got_does_not_refuse_the_profile(self):
+        """#1052: a staged profile whose lock names a process that got its crashed engine's PID, or an engine not reaped
+        yet, failed with "migrating" until that process exited. It is settled and launched now."""
+        for name in ("switch_staged_reused_pid", "switch_staged_zombie"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case.get("answer"), case["helper"], case["staged"], case["launched"]),
+                    ({"action": "launched"}, ["status"], False, 1),
+                    case,
+                )
 
     def test_a_refused_launch_is_an_error_the_panel_shows_not_launched(self):
         """#1043 review: when the guard refused a staged profile (a protection running, the helper failing, a file at
@@ -352,6 +399,30 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual(case["helper"], ["status"], case)
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
         self.assertEqual(case["answer"], False, case)  # the person went back
+
+    def test_a_live_process_that_is_not_the_profile_s_engine_is_no_open_profile(self):
+        """#1052: the chooser took any live process its lock named for the profile's engine, and started a staged
+        profile without settling it (on the half-copied files) when that process was not its engine. Read as the
+        launcher reads it (NulavioEngineLock): a process that got the crashed engine's PID (not an engine, an engine of
+        another profile, a browser's child process) or an engine not reaped yet is none, and the profile is settled
+        first. What may be its engine is still reused as it is: a leader whose other threads run, an engine started
+        with no profile in its command line, a wrapper on this profile."""
+        for name in (
+            "staged_plain_reused_pid",
+            "staged_plain_other_profile",
+            "staged_plain_content_process",
+            "staged_plain_zombie",
+            "staged_unlocked_zombie",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
+        for name in ("staged_plain_zombie_leader", "staged_plain_unnamed_engine", "staged_plain_wrapper"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and

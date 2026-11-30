@@ -596,6 +596,60 @@ class ProfileChooserTest(unittest.TestCase):
         self.stop_instance(path)
         self.assertFalse(staging.exists())
 
+    def test_02g_the_shell_reads_an_engine_s_lock_as_the_launcher_does(self):
+        """#1052. The chooser and the profile menus took any live process an engine's lock named for that engine. They
+        read it now as the launcher does (NulavioEngineLock against profile.Profile.running_pid), from the real /proc
+        through the engine's own file APIs: a process started after the lock that is no engine, a browser's child
+        process and an engine not reaped yet are none; the engine that made the lock, and one that names no profile in
+        its command line (this one: `-P <name>`), are."""
+        folder = self.session.tmp / "lock-reading" / "p"
+        folder.mkdir(parents=True)
+        lock = folder / "lock"
+        engine_pid = self.call("return Services.appinfo.processID;")
+
+        def readings(pid: int, made: float) -> tuple[bool, bool]:
+            lock.unlink(missing_ok=True)
+            os.symlink(f"127.0.0.1:+{pid}", lock)
+            os.utime(lock, (made, made), follow_symlinks=False)
+            shell = self.call(
+                f"return ChromeUtils.importESModule('{SHELL}/NulavioEngineLock.sys.mjs').engineOnProfile(args[0]);",
+                str(folder),
+            )
+            return shell, profile.Profile(name="p", path=folder).running_pid() == pid
+
+        before, after = time.time() - 3600, time.time() + 5  # the lock made long after, or just before, the process
+        self.assertEqual(readings(engine_pid, after), (True, True), "the engine that made its lock")
+        self.assertEqual(readings(engine_pid, before), (True, True), "an engine with no profile named stays one")
+
+        def content_process(entry: Path) -> bool:
+            try:
+                exe = Path(os.readlink(entry / "exe")).name
+                argv = (entry / "cmdline").read_bytes().replace(b"\0", b" ").split()
+            except OSError:
+                return False  # gone since it was listed, or not ours
+            return exe in profile.ENGINE_NAMES and b"-contentproc" in argv
+
+        children = [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit() and content_process(entry)]
+        self.assertTrue(children, "the engine runs no content process")
+        self.assertEqual(readings(children[0], before), (False, False), "a browser's child process")
+        other = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.assertTrue(
+            harness.wait_until(
+                lambda: Path(f"/proc/{other.pid}/cmdline").read_bytes().startswith(sys.executable.encode()), timeout=10
+            )
+        )
+        self.assertEqual(readings(other.pid, before), (False, False), "a later process that got the PID")
+        self.assertEqual(readings(other.pid, after), (True, True), "started before the lock: taken for its maker")
+        other.stdin.close()  # it exits, and nobody reaps it until other.wait()
+        self.assertTrue(
+            harness.wait_until(
+                lambda: Path(f"/proc/{other.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z", timeout=10
+            )
+        )
+        self.assertEqual(readings(other.pid, after), (False, False), "exited, not reaped yet")
+
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it
         writes the chosen profile's folders there and closes, and the engine then starts that profile. Marionette
