@@ -56,6 +56,7 @@
 <div><dt>System</dt><dd>Linux: Fedora KDE first, then Ubuntu</dd></div>
 <div><dt>Engine</dt><dd>Gecko, built from Firefox <span class="mono">{{firefox}}</span> source</dd></div>
 <div><dt>Engine patches</dt><dd><span class="mono">{{patches}}</span></dd></div>
+<div><dt>Defaults changed out of the box, each with its reason and its cost written down</dt><dd><span class="mono">{{defaults}}</span></dd></div>
 <div><dt>Licence</dt><dd>MPL-2.0, public repository</dd></div>
 <div><dt>Nulavio servers the browser contacts on its own</dt><dd>None</dd></div>
 </dl>
@@ -98,6 +99,8 @@
 <li><span class="num">9</span><span><a href="#passwords">Passwords</a> <span class="gist">in the manager you already use; Nulavio does not read the vault.</span></span></li>
 <li><span class="num">10</span><span><a href="#limits">What a browser cannot fix</a> <span class="gist">the limits no browser gets past.</span></span></li>
 <li><span class="num">11</span><span><a href="#verify">How to check</a> <span class="gist">what you can check today and what depends on the code being public.</span></span></li>
+<li><span class="num">12</span><span><a href="#comparison">How Nulavio compares</a> <span class="gist">the full table, with Brave, LibreWolf, Mullvad Browser and Tor Browser.</span></span></li>
+<li><span class="num">13</span><span><a href="#captures">How the captures were made</a> <span class="gist">which build the site's pictures come from, what was changed in them, and the recorded scenes.</span></span></li>
 </ol>
 </nav>
 <section id="status" aria-labelledby="status-h">
@@ -1216,6 +1219,131 @@
 <h3><span class="num">11.4</span> Found a mismatch?</h3>
 <p>If a claim on this page does not match the code, the mistake is ours. For now, the only address that receives mail is <a href="mailto:security@nulavio.net" translate="no">security@nulavio.net</a>: use it to report a vulnerability and also to point out a mistake on this page. The security policy is at <a href="/.well-known/security.txt" translate="no">/.well-known/security.txt</a>.</p>
 </div>
+</div>
+</section>
+<section id="comparison" aria-labelledby="comparison-h">
+<h2 id="comparison-h"><span class="num">12</span> How Nulavio compares</h2>
+<p class="opening">These browsers take privacy seriously. The difference is in what each one decides for you, and what it leaves to you.</p>
+<div class="table-scroll" role="region" aria-labelledby="t2-cap" tabindex="0">
+<table class="cmp">
+<caption id="t2-cap"><strong>Table 2.</strong> Nulavio compared with Brave, LibreWolf, Mullvad Browser and Tor Browser, as configured out of the box.</caption>
+<thead><tr><th scope="col"><span class="visually-hidden">Criterion</span></th><th scope="col">Nulavio</th><th scope="col">Brave</th><th scope="col">LibreWolf</th><th scope="col">Mullvad Browser</th><th scope="col">Tor Browser</th></tr></thead>
+<tbody>
+<tr><th scope="row">Engine</th><td>Gecko</td><td>Chromium</td><td>Gecko</td><td>Gecko</td><td>Gecko</td></tr>
+<tr><th scope="row">Ad and tracker blocking out of the box</th><td>Yes: uBlock Origin and Strict protection</td><td>Yes: Shields, its own</td><td>Yes: uBlock Origin</td><td>Yes: uBlock Origin</td><td>Isolates sites; ships no ad blocker</td></tr>
+<tr><th scope="row">Telemetry</th><td>None. On its own, the browser contacts no Nulavio server</td><td>Usage metrics (P3A), which can be turned off</td><td>None</td><td>None</td><td>None</td></tr>
+<tr><th scope="row">Phishing protection (Safe Browsing)</th><td>On</td><td>On</td><td>Off by default</td><td>Off</td><td>Off</td></tr>
+<tr><th scope="row">Profiles encrypted on disk</th><td>Yes: password or system login; phone and FIDO2 key coming soon</td><td>No</td><td>No</td><td>Keeps nothing: clears everything on close</td><td>Keeps nothing: clears everything on close</td></tr>
+<tr><th scope="row">AI agents</th><td>Any MCP client, with autonomy levels and an emergency stop</td><td>Its own assistant (Leo); agent mode in testing</td><td>No AI</td><td>No AI</td><td>No AI</td></tr>
+<tr><th scope="row">Fingerprinting protection</th><td>Canvas and WebGL differ on every site; hides extra fonts and the graphics card</td><td>Randomises readings</td><td>Strong: resistance mode on</td><td>The strongest: everyone looks alike</td><td>The strongest: everyone looks alike</td></tr>
+<tr><th scope="row">Hides your IP address</th><td>No. For that, use Tor Browser</td><td>In private windows with Tor</td><td>No</td><td>Together with a VPN</td><td>Yes, through the Tor network</td></tr>
+</tbody>
+</table>
+</div>
+<p class="scroll-hint" aria-hidden="true">Swipe the table sideways to see them all.</p>
+<p class="note">Comparison made in November 2026 from each project's public documentation, always as configured out of the box. Browsers change; where this has aged, their documentation is right. On fingerprinting, see also <a href="/en/engineering/fingerprinting/">PrivacyTests.org's probes side by side</a>.</p>
+<div class="choose">
+<div>
+<h3>Choose Nulavio if</h3>
+<p>you use Linux and want a browser for the whole day: protected out of the box, with work and personal life kept apart and encrypted, that works with the sites you use and the password manager you already have.</p>
+</div>
+<div>
+<h3>Choose another if</h3>
+<ul>
+<li>you need to hide your IP or get around censorship: <b>Tor Browser</b>.</li>
+<li>you want to vanish in the crowd, identical to every other user: <b>Mullvad Browser</b>.</li>
+<li>you use Windows or macOS: <b>LibreWolf</b> or <b>Brave</b>. On a phone: <b>Brave</b>.</li>
+</ul>
+</div>
+</div>
+</section>
+<section id="captures" aria-labelledby="captures-h">
+<h2 id="captures-h"><span class="num">13</span> How the captures were made</h2>
+<div class="prose">
+<p>The pictures on this site are captures of real Nulavio windows, made by the project's test harness in throwaway profiles, headless, in a test container. The window of Figure 1, which also opens the home page, is from commit {{shot:window-en-US-light.webp}}; the bands and the Guard review, from commit {{shot:band-personal-en-US-light.webp}}. All of them come from build {{buildid}}, Firefox {{shots_firefox}}.</p>
+<p>The pages inside the windows are test pages with original text, served by the capture script on the same computer. In the window of the «Banking» profile the address is bank.example, a name reserved for examples (RFC 2606) that does not exist on the internet: only in that throwaway profile does it lead to the test server, through a proxy script for that one name and a test certificate authority made for the capture, its key deleted right after. HTTPS-Only Mode stays on, with no exception.</p>
+<p>In the window, the script removes only the automation cue the engine draws while tests control it (striped address bar and robot icon). Each picture is one rectangle of a capture, not retouched and never enlarged; on the home page, some are cut by the edge of the page. What each file is (commit, build, what was read from the window and what changed in the profile) is in <code class="ref" translate="no">site/assets/shots/manifest.json</code>, written by <code class="ref" translate="no">scripts/site/capture_site.py</code>.</p>
+<p>The three scenes below were recorded from the same build, before that change: in them the address bar shows the test server by its address on this computer (127.0.0.1 or localhost). Each has its still picture, the whole video with captions and the transcript, and says what was edited after the capture.</p>
+</div>
+<div class="scenes">
+<h3><span class="num">13.1</span> A profile opens in a window of its own</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/profile-opens-en-US-still-narrow.webp" type="image/webp" width="448" height="280">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/profile-opens-en-US-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/profile-opens-en-US-still.webp" width="800" height="500" alt="The Work window, opened by a click on Open in Settings › Profiles: its band reads “Work · No password”, and its one tab shows a page of open support tickets." loading="lazy" decoding="async">
+</picture>
+<details class="whole">
+<summary>See the whole scene<span class="visually-hidden">: a profile opens in a window of its own</span> <span class="meta">{{clip_s:profile-opens}} s, no sound, with captions</span></summary>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/profile-opens-en-US-poster.webp" width="1280" height="800" aria-label="The whole scene: A profile opens in a window of its own">
+<source src="/assets/clips/profile-opens-en-US.webm" type="video/webm">
+<source src="/assets/clips/profile-opens-en-US.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="/assets/clips/profile-opens-en-US.vtt" default>
+</video>
+<p class="transcript">{{clip_said:profile-opens}}</p>
+</details>
+<figcaption>
+<p class="said">Opening “Work” opens a window that is only its own, with the profile's colour and name on the band.</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/profile-opens-en-US-detail.webp" width="384" height="44" alt="" loading="lazy" decoding="async">
+<p>This window's band, from the same frame</p>
+</div>
+<p class="prov">{{clip:profile-opens}}</p>
+<p class="prov edits">{{clip_edits:profile-opens}}</p>
+</figcaption>
+</figure>
+<h3><span class="num">13.2</span> A link goes to the right profile</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/link-routed-en-US-still-narrow.webp" type="image/webp" width="448" height="280">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/link-routed-en-US-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/link-routed-en-US-still.webp" width="800" height="500" alt="The Work window with the team intranet in a new tab, after its address was typed in the Personal profile: the band reads “Work · No password · Opened by your rule · Change”." loading="lazy" decoding="async">
+</picture>
+<details class="whole">
+<summary>See the whole scene<span class="visually-hidden">: a link goes to the right profile</span> <span class="meta">{{clip_s:link-routed}} s, no sound, with captions</span></summary>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/link-routed-en-US-poster.webp" width="1280" height="800" aria-label="The whole scene: A link goes to the right profile">
+<source src="/assets/clips/link-routed-en-US.webm" type="video/webm">
+<source src="/assets/clips/link-routed-en-US.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="/assets/clips/link-routed-en-US.vtt" default>
+</video>
+<p class="transcript">{{clip_said:link-routed}}</p>
+</details>
+<figcaption>
+<p class="said">The link opens in the “Work” window, and the band says your rule did it: “Opened by your rule · Change”.</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/link-routed-en-US-detail.webp" width="384" height="27" alt="" loading="lazy" decoding="async">
+<p>This window's band, from the same frame</p>
+</div>
+<p class="prov">{{clip:link-routed}}</p>
+<p class="prov edits">{{clip_edits:link-routed}}</p>
+</figcaption>
+</figure>
+<h3><span class="num">13.3</span> A protected profile asks for its password, then opens</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/protected-unlocks-en-US-still-narrow.webp" type="image/webp" width="448" height="272">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/protected-unlocks-en-US-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/protected-unlocks-en-US-still.webp" width="800" height="500" alt="The unlock page of the Banking profile, opened from Settings › Profiles: “This profile is locked”, with the password already typed in the Profile password field, before Unlock is clicked." loading="lazy" decoding="async">
+</picture>
+<details class="whole">
+<summary>See the whole scene<span class="visually-hidden">: a protected profile asks for its password, then opens</span> <span class="meta">{{clip_s:protected-unlocks}} s, no sound, with captions</span></summary>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/protected-unlocks-en-US-poster.webp" width="1280" height="800" aria-label="The whole scene: A protected profile asks for its password, then opens">
+<source src="/assets/clips/protected-unlocks-en-US.webm" type="video/webm">
+<source src="/assets/clips/protected-unlocks-en-US.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="/assets/clips/protected-unlocks-en-US.vtt" default>
+</video>
+<p class="transcript">{{clip_said:protected-unlocks}}</p>
+</details>
+<figcaption>
+<p class="said">“Banking” keeps its files encrypted until it is unlocked, in this scene with its password. Only then does its window open, and the band reads “Protected”.</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/protected-unlocks-en-US-detail.webp" width="384" height="44" alt="" loading="lazy" decoding="async">
+<p>After the password: the band of the “Banking” window</p>
+</div>
+<p class="prov">{{clip:protected-unlocks}}</p>
+<p class="prov edits">{{clip_edits:protected-unlocks}}</p>
+</figcaption>
+</figure>
 </div>
 </section>
 <p id="signoff" class="signoff"><picture>

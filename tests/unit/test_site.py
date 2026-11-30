@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import itertools
 import html as html_module
 import inspect
@@ -46,12 +47,20 @@ FORM_LANG = {"pt-BR": "pt-BR", "en-US": "en"}  # the page's locale -> the form's
 WORKER = ROOT / "site" / "_worker.js"
 SAME_SITE = "https://nulavio.net/"
 SHOTS = ROOT / "site" / "assets" / "shots"
-# The landing's recorded scenes (scripts/site/record_site.py): per scene and language a still frame, a loop
-# that plays once, the whole scene as WebM and MP4, and its captions; manifest.json says what each one is.
+# The recorded scenes (scripts/site/record_site.py), on the engineering pages since the landing became short
+# (#173, the maintainer's decision of 2026-11-28): per scene and language a still frame, a loop that plays
+# once, the whole scene as WebM and MP4, and its captions; manifest.json says what each one is.
 CLIPS = ROOT / "site" / "assets" / "clips"
 CSP = (
-    "default-src 'none'; style-src 'self'; img-src 'self'; media-src 'self'; "
+    "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self'; "
     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+FONTS = ROOT / "site" / "assets" / "fonts"
+# What the landing may not show since the redesign (#173): where a capture comes from is on the engineering
+# pages, and so are versions. A commit, a build, a hash, a loopback address, a version of the engine.
+TECHNICAL = re.compile(
+    r"(?i)\bcommit\b|\bbuild\b|buildid|sha-?256|127\.0\.0\.1|localhost|\b1[5-9]\d\.\d|\b20\d{12}\b"
+    r"|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"
 )
 PAGE_LANG = {"pt-BR": "pt-BR", "en-US": "en"}  # the page's locale -> the language its captions are marked with
 # The latest real-site regression run (tests/regression/run_sites.py), behind the landing's compatibility figure.
@@ -274,18 +283,28 @@ class SiteTest(unittest.TestCase):
         for page in PAGES:
             html = (self.out / page).read_text(encoding="utf-8")
             for ref in re.findall(r'(?:src|href|srcset|poster)="(/[^"]*)"', html):
-                target = ref.lstrip("/").partition("#")[0]
+                target, _, fragment = ref.lstrip("/").partition("#")
                 with self.subTest(page=page, ref=ref):
                     if not target or target.endswith("/"):
-                        self.assertIn(f"{target}index.html", self.files)
-                    else:
-                        self.assertIn(target, self.files)
+                        target = f"{target}index.html"
+                    self.assertIn(target, self.files)
+                    if fragment:  # a link to a place in a page names a place that page has
+                        ids = {n.attrs.get("id") for n in self.tree(target).all()}
+                        self.assertIn(fragment, ids, f"{target} has no #{fragment}")
+        # A style sheet's own references (the landing's font) resolve too.
+        for sheet in build_site.STYLESHEETS:
+            css = (self.out / "assets" / sheet).read_text(encoding="utf-8")
+            for ref in re.findall(r'url\("?([^")]+)"?\)', css):
+                with self.subTest(sheet=sheet, ref=ref):
+                    self.assertTrue(ref.startswith("/"), "from this origin, by an absolute path")
+                    self.assertIn(ref.lstrip("/"), self.files)
 
     def test_security_headers(self):
         headers = (self.out / "_headers").read_text(encoding="utf-8")
         csp = re.search(r"Content-Security-Policy: (.+)", headers).group(1)
-        # The whole policy, so that a directive is never added by the way: media-src 'self' is there for the
-        # landing's recorded scenes and is the redesign's one change to it (#173).
+        # The whole policy, so that a directive is never added by the way. The redesign (#173) changed it twice:
+        # media-src 'self' for the recorded scenes, and font-src 'self' for the brand's face on the landing,
+        # one file from this origin (the maintainer's decision of 2026-11-28).
         self.assertEqual(csp, CSP)
         self.assertIn(f'"{CSP}"', WORKER.read_text(encoding="utf-8"), "the link page the worker serves carries the same policy")
         self.assertIn("default-src 'none'", csp)
@@ -547,6 +566,44 @@ class SiteTest(unittest.TestCase):
             with self.subTest(shot=shot.name):
                 self.assertIn(shot.name, entries)
                 self.assertEqual(hashlib.sha256(shot.read_bytes()).hexdigest(), entries[shot.name]["sha256"])
+        # No capture's words or changes name a loopback address where the picture shows a reserved name.
+        for entry in manifest["files"]:
+            if entry.get("host"):
+                self.assertRegex(entry["host"], r"^[a-z]+\.example$")
+                self.assertNotRegex(entry["transcript"], r"127\.0\.0\.1|localhost")
+                self.assertTrue(entry["profile_changes"], "what maps the reserved name is written down")
+        # A cut for the landing is one rectangle of a composed picture, pixel for pixel.
+        cuts = [f for f in manifest["files"] if "cut_of" in f]
+        self.assertTrue(cuts)
+        if importlib.util.find_spec("PIL"):
+            from PIL import Image
+
+            for entry in cuts:
+                parent = entries[entry["cut_of"]]
+                with self.subTest(cut=entry["file"]):
+                    scale, box, origin = entry["scale"], entry["crop_css"], parent["crop_css"] or {"x": 0, "y": 0}
+                    left, top = round((box["x"] - origin["x"]) * scale), round((box["y"] - origin["y"]) * scale)
+                    whole = Image.open(SHOTS / parent["file"]).convert("RGB")
+                    made = Image.open(SHOTS / entry["file"]).convert("RGB")
+                    self.assertEqual((made.width, made.height), (entry["width"], entry["height"]))
+                    self.assertEqual(made.tobytes(), whole.crop((left, top, left + made.width, top + made.height)).tobytes())
+        # The landing shows captures only, each with the size its manifest entry gives, and says nothing of a
+        # loopback address in their words.
+        for page, locale in LANDING.items():
+            tree = self.tree(page)
+            pictures = [
+                n
+                for n in tree.all()
+                if n.tag in ("img", "source") and "/assets/shots/" in (n.attrs.get("src") or n.attrs.get("srcset") or "")
+            ]
+            self.assertGreaterEqual(len(pictures), 8)
+            for node in pictures:
+                name = Path(node.attrs.get("src") or node.attrs["srcset"]).name
+                with self.subTest(page=page, shot=name):
+                    self.assertIn(f"-{locale}-", name)
+                    entry = entries[name]
+                    shown = (round(entry["width"] / entry["scale"]), round(entry["height"] / entry["scale"]))
+                    self.assertEqual((int(node.attrs["width"]), int(node.attrs["height"])), shown)
         for page, locale in DOCUMENT.items():
             tree = self.tree(page)
             onscreen = [" ".join(n.text().split()) for n in tree.all() if "onscreen" in n.classes()]
@@ -602,7 +659,10 @@ class SiteTest(unittest.TestCase):
                 if name.endswith(".vtt"):
                     self.assertTrue(data.startswith(b"WEBVTT"))
         self.assertLess(sum(f["bytes"] for f in listed.values()), 5_000_000, "the recordings as a whole")
-        for page, locale in LANDING.items():
+        for page in LANDING:
+            self.assertEqual(re.findall(r"/assets/clips/", self.read(page)), [], "no recording on the landing")
+            self.assertEqual(self.tree(page).all("video"), [])
+        for page, locale in DOCUMENT.items():
             tree, html = self.tree(page), self.read(page)
             used = set(re.findall(r'/assets/clips/([^"]+)', html))
             scenes = [n for n in tree.all("figure") if "scene" in n.classes()]
@@ -711,7 +771,7 @@ class SiteTest(unittest.TestCase):
                     moving = r"\b(all|transform|translate|rotate|scale|width|height|top|left|right|bottom|margin|padding)\b"
                     self.assertNotRegex(transition, moving)
                 self.assertNotIn("0.01ms", css, "no blanket override: each animation is declared under the opt-in")
-        for page in LANDING:
+        for page in PAGES:
             self.assertNotRegex(self.read(page), r"<video[^>]*\b(autoplay|loop)\b", page)
 
     def test_the_landing_first_view_is_light(self):
@@ -727,10 +787,14 @@ class SiteTest(unittest.TestCase):
                 if img.attrs.get("loading") != "lazy":
                     wanted |= {n.attrs.get("srcset") or n.attrs.get("src") for n in picture.children if isinstance(n, Node)}
             wanted |= {n.attrs["src"] for n in tree.all("img") if n.attrs.get("loading") != "lazy"}
+            # What the style sheets fetch: the brand's face, counted whole although text shows before it arrives.
+            for sheet in sorted(ref for ref in wanted if ref.endswith(".css")):
+                wanted |= set(re.findall(r'url\("?([^")]+)"?\)', (self.out / sheet.lstrip("/")).read_text(encoding="utf-8")))
             total = len(html.encode()) + sum((self.out / ref.lstrip("/")).stat().st_size for ref in wanted)
             with self.subTest(page=page):
                 self.assertLess(total, 1_500_000)
                 self.assertIn("/assets/landing.css", wanted)
+                self.assertIn("/assets/fonts/InterVariable.ttf", wanted)
 
     def test_excerpts_are_generated_from_the_tree(self):
         headers = (ROOT / "site" / "_headers").read_text(encoding="utf-8")
@@ -754,8 +818,9 @@ class SiteTest(unittest.TestCase):
         text_pairs += [("status-warning", bg) for bg in ("bg-canvas", "bg-surface", "bg-sunken")]
         border_pairs = [("border-control", bg) for bg in ("bg-canvas", "bg-surface", "bg-sunken")]
         border_pairs += [("focus", "bg-canvas"), ("focus", "bg-sunken")]
-        # The landing (site/landing.css). Text: buttons, the Nulavio column of the comparison, the
-        # notices, the mock-ups' own chrome. Icons, large type and control edges need 3:1.
+        # The landing and the waitlist pages (site/landing.css, site/waitlist.css). Text: buttons, the notices.
+        # Icons, large type and control edges need 3:1. The band and selected-control pairs are the tokens'
+        # own promise; no page element of the site wears them (see the off-limits families below).
         text_pairs += [("accent-on", "accent-default"), ("text-muted", "bg-surface")]
         tinted = ("accent-tint", "status-warningTint", "bg-raised")
         text_pairs += [(fg, bg) for fg in ("text-primary", "text-secondary") for bg in tinted]
@@ -765,6 +830,14 @@ class SiteTest(unittest.TestCase):
         border_pairs += [("accent-default", bg) for bg in ("bg-canvas", "bg-surface", "bg-sunken", "accent-tint")]
         border_pairs += [("status-warning", "accent-tint"), ("text-muted", "accent-tint"), ("status-critical", "bg-surface")]
         border_pairs += [("control-selected-edge", "bg-sunken"), ("security-temporary-edge", "bg-canvas")]
+        # The landing's dark stages (ambience-from, and ambience-to where the current is brightest): the slogan,
+        # the lead, the mint line and the route tick. Its drawn visuals: the sample profiles' letters on their
+        # identity colours, the agent's ink on a plate, the Guard card's edge.
+        stage = ("ambience-from", "ambience-to")
+        text_pairs += [(fg, bg) for fg in ("text-primary", "text-secondary", "accent-default") for bg in stage]
+        text_pairs += [("identity-on", f"identity-{hue}") for hue in ("lima", "sky", "sand")]
+        text_pairs += [("security-agent-ink", "bg-sunken"), ("focusOnAccent", "accent-default")]
+        border_pairs += [("security-guard-edge", "bg-surface"), ("route-vertical", "ambience-from"), ("focus", "ambience-from")]
         # The fingerprinting comparison's marks (#437): on the table and in the tinted Nulavio column.
         border_pairs += [
             (mark, bg) for mark in ("accent-default", "status-critical", "text-secondary") for bg in ("bg-surface", "accent-tint")
@@ -778,6 +851,12 @@ class SiteTest(unittest.TestCase):
         for sheet in build_site.STYLESHEETS:
             css = (ROOT / "site" / sheet).read_text(encoding="utf-8")
             self.assertNotRegex(css, r"#[0-9A-Fa-f]{3,8}\b|rgb\(|hsl\(", f"{sheet} takes every colour from the tokens")
+        # Nothing the landing draws wears the browser's trusted band or chrome: a page styled like them teaches
+        # the spoofing the product guards against. Those appear only inside real captures.
+        landing = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
+        self.assertNotRegex(landing, r"--nv-color-(band|chrome|control-selected|fullscreen|group)-")
+        # text-muted is too faint for small text on a plate in the light theme (4.2:1): never used there.
+        self.assertLess(ratio(light["--nv-color-text-muted"], light["--nv-color-bg-sunken"]), 4.5)
 
     # -- landing and waitlist -------------------------------------------------------------
 
@@ -785,12 +864,23 @@ class SiteTest(unittest.TestCase):
         prefs = (ROOT / "browser" / "config" / "prefs" / "baseline.js").read_text(encoding="utf-8")
         defaults = len(re.findall(r"^// @why ", prefs, re.M))
         self.assertEqual(build_site.default_count(ROOT), defaults, "every counted default is an annotated one")
-        for page in LANDING:
-            numbers = [n.text().strip() for n in self.tree(page).all("dd")]
+        # On the engineering pages since the landing lost its technical data (#173, 2026-11-28): the count of
+        # changed defaults, the uBlock Origin version the build installs and the engine's Firefox version.
+        for page in DOCUMENT:
+            tree = self.tree(page)
+            numbers = [n.text().strip() for n in tree.all("dd")]
             with self.subTest(page=page):
                 self.assertIn(str(defaults), numbers)
-                self.assertIn(f"uBlock Origin {build_site.ublock_version(ROOT)}", self.read(page))
+                ublock = [n.text() for n in tree.all("p") if "uBlock Origin" in n.text()]
+                self.assertTrue(any(build_site.ublock_version(ROOT) in text for text in ublock), ublock)
                 self.assertIn(f"Firefox {build_site.firefox_version(ROOT)}", self.read(page))
+        for page in LANDING:  # and none of it on the landing, nor where a capture comes from
+            tree = self.tree(page)
+            said = [n.text() for n in tree.all() if n.tag in PROSE]
+            said += [v for n in tree.all() for k, v in n.attrs.items() if k in ("alt", "aria-label", "title", "content")]
+            for text in said:
+                with self.subTest(page=page, text=text[:60]):
+                    self.assertIsNone(TECHNICAL.search(text), text)
 
     def test_link_preview_image_is_ours_and_has_the_declared_size(self):
         for page in (*LANDING, *COMPARISON):
@@ -813,7 +903,7 @@ class SiteTest(unittest.TestCase):
             tree = self.tree(page)
             forms = tree.all("form")
             with self.subTest(page=page):
-                self.assertEqual(len(forms), 2 if page in LANDING else 1)  # the landing asks twice; nothing leaves by address
+                self.assertEqual(len(forms), 1)  # one form a page (the landing's hero links to it); nothing leaves by address
                 labelled = {n.attrs.get("for") for n in tree.all("label")}
                 for form in forms:
                     self.assertEqual((form.attrs.get("action"), form.attrs.get("method")), ("/api/waitlist", "post"))
@@ -845,31 +935,94 @@ class SiteTest(unittest.TestCase):
                 ids = {n.attrs.get("id") for n in tree.all()}
                 self.assertLessEqual({"data", "leave"}, ids, "what is kept and how to leave, linked from the landing")
                 self.assertIn("SHA-256", self.read(page), "what is kept names the fingerprint of the link")
-        css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
+        css = (ROOT / "site" / "waitlist.css").read_text(encoding="utf-8")
         self.assertRegex(css, r"\.notice \{[^}]*display: none", "a message shows only when its fragment is the target")
         self.assertIn(".notice:target", css)
 
     def test_pictures_shown_at_their_real_size_keep_their_pixels_inside_the_hairline(self):
-        # The page sizes every box with its border (border-box); a capture shown at its real size (the bands, a
-        # scene's detail) would lose 2 px of its width to its hairline and be scaled. Their frame goes outside.
-        css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
-        for selector in (".bands img", ".detail .shot"):
-            with self.subTest(selector=selector):
-                rule = re.search(r"(?m)^" + re.escape(selector) + r" \{([^}]*)\}", css)
-                self.assertIsNotNone(rule, selector)
-                self.assertIn("box-sizing: content-box", rule.group(1))
-                self.assertIn("max-width: calc(100% - 2px)", rule.group(1), "and the frame still fits a narrow page")
+        # The pages size every box with its border (border-box); a capture shown at its real size would lose 2 px
+        # of its width to its hairline and be scaled. A scene's detail (on the engineering pages since the scenes
+        # moved there) has its frame outside; the landing's Guard review sits in a box 2 px wider than it is.
+        # The bands of the old landing (".bands img") are gone: the landing's bands have no frame.
+        css = (ROOT / "site" / "site.css").read_text(encoding="utf-8")
+        rule = re.search(r"(?m)^" + re.escape(".detail .shot") + r" \{([^}]*)\}", css)
+        self.assertIsNotNone(rule)
+        self.assertIn("box-sizing: content-box", rule.group(1))
+        self.assertIn("max-width: calc(100% - 2px)", rule.group(1), "and the frame still fits a narrow page")
+        landing = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
+        manifest = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))
+        widths = {f["width"] // f["scale"] for f in manifest["files"] if f["file"].startswith("guard-top-narrow-")}
+        self.assertEqual(len(widths), 1)
+        self.assertIn(f".guard-plate picture {{ display: block; width: {widths.pop() + 2}px; max-width: 100%; }}", landing)
+        self.assertRegex(landing, r"\.guard-plate img \{\s*width: 100%;[^}]*border: 1px solid")
 
-    def test_a_column_beside_text_is_capped_by_the_rows_width(self):
-        # The wide layouts start at a width in rem of the browser's initial size; a reader's own style sheet can
-        # make the page's rem larger than that. A column sized in rem alone then takes the whole row and leaves
-        # the text beside it none: it is capped by a share of the row, which at the default size is wider.
+    def test_no_column_of_the_landing_starves_the_text_beside_it(self):
+        # A reader's own style sheet can make the page's rem larger than the browser's initial size. A column
+        # sized in rem alone then takes the whole row and leaves the text beside it none. The old landing capped
+        # such columns (".hero-grid", ".feature", ".scene": min(<n>rem, <n>%)); those layouts are gone. In the
+        # new one every track is a share of its row (fr), except two kinds that give the room to the text itself:
+        # the hero's text column (the window beside it takes what is left and runs off the page anyway) and the
+        # label columns in em of a row's own text.
         css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
-        for selector in (".hero-grid", ".feature", ".scene"):
-            with self.subTest(selector=selector):
-                tracks = re.findall(r"(?m)^  " + re.escape(selector) + r" \{ grid-template-columns: ([^;]+);", css)
-                self.assertEqual(len(tracks), 1, selector)
-                self.assertRegex(tracks[0], r"^minmax\(0, 1fr\) min\(\d+rem, \d+%\)$")
+        tracks = re.findall(r"grid-template-columns: ([^;]+);", css)
+        self.assertGreater(len(tracks), 10)
+        fixed = [t for t in tracks if re.search(r"\d(rem|px|vw|ch)\b", t)]
+        self.assertEqual(fixed, ["minmax(0, clamp(25.5rem, 34vw, 30rem)) 1fr"])
+        for track in tracks:
+            if track not in fixed:
+                self.assertRegex(track, r"^((repeat\(\d+, )?minmax\(0, \d*fr\)\)?|auto|[\d.]+em)( (minmax\(0, \d+fr\)))*$", track)
+
+    def test_the_landing_is_short_and_says_alfa_in_portuguese(self):
+        """The maintainer's decisions of 2026-11-28 and 2026-11-30 on the landing (#173), as far as a test can
+        read them: its sections and their order, one idea a card, and the Portuguese spelling."""
+        order = ["main", "hero", "hero-h", "features", "protect", "protect-h", "profiles", "profiles-h", "vault", "vault-h",
+                 "guard", "guard-h", "ai", "ai-h", "compare", "compare-h", "faq", "faq-h", "faq-anonymity", "faq-price",
+                 "join", "join-h", "join-email", "join-os"]  # fmt: skip
+        for page in LANDING:
+            tree = self.tree(page)
+            with self.subTest(page=page):
+                self.assertEqual([n.attrs["id"] for n in tree.all() if "id" in n.attrs], order)
+                features = [n for n in tree.all("section") if "feature" in n.classes()]
+                self.assertEqual(len(features), 5)
+                for feature in features:
+                    # A number, a heading, at most one sentence of its own, one visual, the fine line.
+                    self.assertEqual(len([n for n in feature.walk() if n.tag == "h2"]), 1, feature.attrs)
+                    self.assertEqual(len([n for n in feature.walk() if "plate" in n.classes()]), 1, feature.attrs)
+                # The assistant's line left card 05 for the engineering page; the card names agents only.
+                ai = next(n for n in features if n.attrs.get("id") == "ai")
+                self.assertEqual([n for n in ai.walk() if "caption" in n.classes()], [])
+                self.assertNotRegex(ai.text(), r"(?i)\bassistente\b|\bassistant\b")
+                # No strip of links under the hero, and the comparison keeps four rows: the full table is on the
+                # engineering page, which the landing links to.
+                self.assertEqual([n for n in tree.all("nav") if "index" in n.classes()], [])
+                body = next(n for n in tree.all("table")[0].walk() if n.tag == "tbody")
+                self.assertEqual(len([n for n in body.walk() if n.tag == "tr"]), 4)
+        pt = self.read("index.html")
+        self.assertNotRegex(pt, r"(?i)alpha", "the Portuguese page spells it alfa, in its text and in its head")
+        tree = self.tree("index.html")
+        self.assertTrue(next(n for n in tree.all("p") if "eyebrow" in n.classes()).text().startswith("Alfa "))
+        self.assertTrue(next(n for n in tree.all("title")).text().endswith("· Alfa"))
+        self.assertEqual(pt.count("versão alfa"), 3, "the description, and its copies for link previews")
+        self.assertIn("Alfa: mantenha outro navegador instalado.", pt)
+        # The full comparison is where the landing says it is, with the row that left the landing, and so is
+        # how the captures were made.
+        for page, row in (("engenharia/index.html", "Proteção contra impressão digital"),
+                          ("en/engineering/index.html", "Fingerprinting protection")):  # fmt: skip
+            tree = self.tree(page)
+            section = next(n for n in tree.all("section") if n.attrs.get("id") == "comparison")
+            (table,) = [n for n in section.walk() if n.tag == "table"]
+            columns = [n.text().strip() for n in table.walk() if n.tag == "th" and n.attrs.get("scope") == "col"]
+            self.assertEqual(columns[1:], ["Nulavio", "Brave", "LibreWolf", "Mullvad Browser", "Tor Browser"])
+            rows = [n for n in table.walk() if n.tag == "tr" and any(c.tag == "td" for c in n.children if isinstance(c, Node))]
+            self.assertIn(row, [next(c.text() for c in r.children if isinstance(c, Node) and c.tag == "th") for r in rows])
+            for r in rows:
+                cells = [c for c in r.children if isinstance(c, Node) and c.tag == "td"]
+                self.assertEqual(len(cells), 5, r.text())
+                self.assertTrue(all(c.text().strip() for c in cells))
+            self.assertRegex(section.text(), r"(novembro de|November) 20\d\d")
+            captures = next(n for n in tree.all("section") if n.attrs.get("id") == "captures")
+            self.assertRegex(captures.text(), r"ban(co|k)\.example")
+            self.assertIn("RFC 2606", captures.text())
 
     def test_the_link_page_is_one_form_that_posts_to_its_own_address(self):
         """What a sign-up is answered with: the worker serves it with the key in the address (?k=…), and
@@ -900,7 +1053,7 @@ class SiteTest(unittest.TestCase):
                     [n.classes() >= {"notice-on"} for n in shown], [True], "its message does not wait for a fragment"
                 )
                 self.assertIn("mailto:security@nulavio.net", html, "what to do when the link is lost")
-        self.assertRegex((ROOT / "site" / "landing.css").read_text(encoding="utf-8"), r"\.notice-on \{ display: block; \}")
+        self.assertRegex((ROOT / "site" / "waitlist.css").read_text(encoding="utf-8"), r"\.notice-on \{ display: block; \}")
 
     def test_only_the_api_and_the_link_pages_reach_the_worker(self):
         routes = json.loads((self.out / "_routes.json").read_text(encoding="utf-8"))

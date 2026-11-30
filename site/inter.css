@@ -1,0 +1,10 @@
+/* Inter, © The Inter Project Authors, SIL Open Font License 1.1 (assets/fonts/OFL.txt): the brand's face
+   (docs/brand/guidelines.md §5), served from this origin. The file is InterVariable.ttf of Fedora's signed
+   rsms-inter-vf-fonts 4.1 package, unmodified. In its own sheet, so a page takes the face only by linking it. */
+@font-face {
+  font-family: Inter;
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/assets/fonts/InterVariable.ttf") format("truetype");
+}

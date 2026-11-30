@@ -6,9 +6,10 @@
 
 The output is plain files for Cloudflare Pages (direct upload): no build
 tool, no JavaScript in the pages, no third-party resources. The pages are the
-landing (index.html, en/index.html; landing.css), the waitlist pages (lista/,
-en/waitlist/, and the link page under each) and the engineering document
-(engenharia/, en/engineering/; site.css). site/_worker.js is not a page script:
+landing (index.html, en/index.html; landing.css, and inter.css for the brand's face,
+served from assets/fonts/), the waitlist pages (lista/, en/waitlist/, and the link
+page under each; waitlist.css) and the engineering document (engenharia/,
+en/engineering/; site.css). site/_worker.js is not a page script:
 Cloudflare runs it for /api/* and the two link pages only (site/_routes.json),
 to store waitlist sign-ups and to remove one for whoever holds its link.
 
@@ -21,9 +22,9 @@ prefs/baseline.js), {{buildid}} and, per figure, {{onscreen:<id>}},
 by scripts/site/capture_site.py), and the two text excerpts {{e1}} (the real
 output of ``prefs explain``) and {{e2}} (the header lines of site/_headers).
 {{shots_firefox}} is the Firefox version the captures' build reports. The
-landing's recorded scenes (site/assets/clips/, with their own manifest.json, written
-by scripts/site/record_site.py) say what they are the same way, per scene and in the
-page's language: {{clip:<scene>}} is the provenance line (the engine's version, the
+recorded scenes of the engineering pages (site/assets/clips/, with their own
+manifest.json, written by scripts/site/record_site.py) say what they are the same
+way, per scene and in the page's language: {{clip:<scene>}} is the provenance line (the engine's version, the
 build and the start of the WebM's SHA-256), {{clip_s:<scene>}} its length in whole
 seconds, {{clip_said:<scene>}} its transcript, read from the window at capture time, and
 {{clip_edits:<scene>}} what was done to it afterwards (the manifest's edits and this recording's
@@ -93,6 +94,7 @@ ASSETS = {
     "assets/nulavio-symbol-dark-on-light.svg": Path("docs/brand/assets/logo/nulavio-symbol-dark-on-light.svg"),
     "assets/nulavio-lockup-horizontal.svg": Path("docs/brand/assets/logo/nulavio-lockup-horizontal.svg"),
     "assets/nulavio-lockup-horizontal-on-dark.svg": Path("docs/brand/assets/logo/nulavio-lockup-horizontal-on-dark.svg"),
+    "assets/nulavio-tile.svg": Path("docs/brand/assets/logo/nulavio-tile.svg"),
     "assets/favicon.svg": Path("docs/brand/assets/favicon/favicon.svg"),
     "favicon.ico": Path("docs/brand/assets/favicon/favicon.ico"),
 }
@@ -108,7 +110,7 @@ PAGES = {
     "en/engineering/index.html": "en-US",
     "404.html": None,
 }
-STYLESHEETS = ("site.css", "landing.css")  # served from /assets/
+STYLESHEETS = ("site.css", "landing.css", "inter.css", "waitlist.css")  # served from /assets/
 DOWNLOAD_PAGES = {"baixar/index.html": "pt-BR", "en/download/index.html": "en-US"}
 PUBLIC_KEY = Path("site/keys/nulavio-packages.asc")
 REPO_FILE = Path("site/rpm/nulavio.repo")
