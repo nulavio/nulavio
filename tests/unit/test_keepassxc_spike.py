@@ -678,10 +678,7 @@ class RoundTwoReviewTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         looks = iter([{"7": "KeePassXC - Association"}, {}])  # the wait's last poll, then the look after it
         watcher.query = lambda timeout=60: next(looks)
-        with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
-            mock.patch.object(spike.harness, "wait_until", instant_wait),
-        ):
+        with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock():
             self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
 
 
@@ -1559,23 +1556,15 @@ class Issue1034Test(unittest.TestCase):
             clock[0] += timeout
             raise subprocess.TimeoutExpired(cmd, timeout)
 
-        def wait_until(predicate, timeout=15.0, interval=0.25):
-            """harness.wait_until on this clock, with its look after the time."""
-            deadline = clock[0] + timeout
-            while clock[0] < deadline:
-                if value := predicate():
-                    return value
-                clock[0] += interval
-            return predicate()
-
-        with (
-            mock.patch.object(spike, "run", run),
-            mock.patch.object(spike.harness, "wait_until", wait_until),
-            mock.patch.object(spike.time, "monotonic", lambda: clock[0]),
-        ):
+        # confirm() waits on its own clock since round 1 of #1044, and its pauses move this one.
+        with mock.patch.object(spike, "run", run), on_a_clock(clock):
             self.assertEqual(watcher.confirm("7", [spike.KEY_NAME, "Return"]), "outcome unknown")
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
-        self.assertAlmostEqual(searches[-1], spike.LAST_LOOK)  # the look after the wait had its time
+        # The first look ends when the last part of the wait starts, and a look in that part has what is left after
+        # one pause.
+        self.assertEqual(len(searches), 2, searches)
+        self.assertAlmostEqual(searches[0], spike.CONFIRM_WAIT - spike.LAST_LOOK)
+        self.assertAlmostEqual(searches[1], spike.LAST_LOOK - 0.3)
 
     def test_a_search_ended_by_a_signal_could_not_ask_the_display(self):
         # Point 4.
