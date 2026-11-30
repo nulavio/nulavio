@@ -34,6 +34,10 @@ MESSAGES = {
     "record-missing": "the record inside the profile that its key file belongs with is missing; nothing was opened. "
     "Restore the profile's encrypted files (its .vault folder: cipher/ with vault.json) together from a backup",
     "busy": "files in the profile are still in use",
+    # The one "in-use" StorageError that reaches a command (storage.EngineOnProfile, #1033); the helper's answer keeps
+    # the code, which the Shell words as "that profile is open".
+    "in-use": "protecting this profile was interrupted, and Nulavio has it open now: that is not undone while it is "
+    "open, and nothing was changed. Close the profile's windows, then use it again",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
