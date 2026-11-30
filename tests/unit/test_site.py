@@ -972,6 +972,21 @@ class SiteTest(unittest.TestCase):
             if track not in fixed:
                 self.assertRegex(track, r"^((repeat\(\d+, )?minmax\(0, \d*fr\)\)?|auto|[\d.]+em)( (minmax\(0, \d+fr\)))*$", track)
 
+    def test_the_landing_carries_only_attributes_html_knows(self):
+        """A value written where an attribute belongs (a generator's `None` once sat in a <details> tag as an
+        attribute named "none") still parses; only a list of the names the landing may use catches it."""
+        known = {
+            "action", "alt", "autocapitalize", "autocomplete", "charset", "class", "content", "cx", "cy", "fetchpriority",
+            "fill", "fill-opacity", "focusable", "for", "height", "href", "hreflang", "id", "itemid", "itemprop", "itemscope",
+            "itemtype", "lang", "loading", "maxlength", "media", "method", "name", "open", "property", "r", "rel",
+            "required", "role", "scope", "spellcheck", "src", "srcset", "tabindex", "type", "value", "viewbox", "width",
+        }  # fmt: skip
+        for page in LANDING:
+            names = {name for n in self.tree(page).all() for name in n.attrs}
+            unknown = {n for n in names - known if not re.fullmatch(r"(aria|data)-[a-z]+(-[a-z]+)*", n)}
+            with self.subTest(page=page):
+                self.assertEqual(unknown, set())
+
     def test_the_landing_is_short_and_says_alfa_in_portuguese(self):
         """The maintainer's decisions of 2026-11-28 and 2026-11-30 on the landing (#173), as far as a test can
         read them: its sections and their order, one idea a card, and the Portuguese spelling."""
@@ -1006,9 +1021,16 @@ class SiteTest(unittest.TestCase):
         self.assertIn("Alfa: mantenha outro navegador instalado.", pt)
         # The full comparison is where the landing says it is, with the row that left the landing, and so is
         # how the captures were made.
-        for page, row in (("engenharia/index.html", "Proteção contra impressão digital"),
-                          ("en/engineering/index.html", "Fingerprinting protection")):  # fmt: skip
+        for page, row, assistant in (
+            ("engenharia/index.html", "Proteção contra impressão digital",
+             "O assistente usa o serviço de IA que você preferir, até um modelo rodando no seu computador."),
+            ("en/engineering/index.html", "Fingerprinting protection",
+             "The assistant uses the AI service you prefer, even a model running on your own computer."),
+        ):  # fmt: skip
             tree = self.tree(page)
+            # Card 05's assistant line, moved verbatim into the AI section (D11).
+            ai = next(n for n in tree.all("section") if n.attrs.get("id") == "ai")
+            self.assertIn(assistant, [n.text() for n in ai.walk() if n.tag == "p"])
             section = next(n for n in tree.all("section") if n.attrs.get("id") == "comparison")
             (table,) = [n for n in section.walk() if n.tag == "table"]
             columns = [n.text().strip() for n in table.walk() if n.tag == "th" and n.attrs.get("scope") == "col"]

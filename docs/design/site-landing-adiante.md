@@ -27,8 +27,8 @@ Status: 2026-11-30, phase 2 of [#173](https://github.com/nulavio/nulavio/issues/
 | D8 | Card 01's heading is «Já vem protegido.» / "Comes protected." It is never used alone (no link preview, no social card): the approved sentence that qualifies it stays right under it | card 01 |
 | D9 | No strip of links under the hero. The Portuguese page spells it «alfa» | the eyebrow, the title, the description, the closing stage |
 | D10 | The hairline under the slogan stays | `.hero-water::before` |
-| D11 | What left the cards: 03's two sentences that its unlock list repeats, 04's sentence about the engine's defences, 05's line about the assistant. 02's routing sentence stays, as the caption | below, "Text that left the landing" |
-| D14, D15 | The drawn visuals (the lanes, the unlock rails, the reach chart) stay; the Guard review is cut above its first finding | cards 02 to 05 |
+| D11 | What left the cards: 03's two sentences that its unlock list repeats, 04's sentence about the engine's defences, 05's line about the assistant. 02's routing sentence stays, as the caption | 05's line is the first line of the engineering pages' 8.1, verbatim; the rest below, "Text that left the landing" |
+| D14, D15 | The drawn visuals (the lanes, the unlock rails, the reach chart) stay; the Guard review is cut under its last plain line, the same cut as the approved mock-up, so the crop shows the first finding's title («Autoridade certificadora adicionada» / "Certificate authority added") at its bottom edge | cards 02 to 05 |
 | | The hero window was captured again on a reserved `.example` name, with the band in view and a fuller sample page | `scripts/site/capture_site.py`, `site/assets/shots/manifest.json` |
 
 ## The captures
@@ -39,13 +39,13 @@ Every picture on the landing is one unaltered rectangle of a real window's scree
 - **The bands and the Guard review** are the run of 2026-11-27. `guard-top-narrow-*` is the landing's cut of the narrow review, made by `capture_site.py` (`CUTS`).
 - The page's sample statement has a scrollbar colour of its own: without it the headless engine drew a light scrollbar track in the dark theme in two runs. Why is not established (the headless engine, or a product defect), and the dark window is on the engineering page only.
 
-## New copy, for the maintainer's review
+## New copy, approved
 
-Everything else on the landing is approved wording or a line already published on `main`, verbatim. These lines are new, or a published line cut or moved; none says more than the claims sheet (#176) allows.
+The maintainer approved these lines with the rest of the verdict on 2026-11-30 ("pode decidir com o recomendado"). Everything else on the landing is approved wording or a line already published on `main`, verbatim. These lines are new, or a published line cut or moved; none says more than the claims sheet (#176) allows.
 
 | Where | pt-BR | en |
 |---|---|---|
-| Title | «Nulavio: navegador para Linux com privacidade · Alfa» (was «· Alpha»: D9 says everywhere; one word to put back) | unchanged |
+| Title | «Nulavio: navegador para Linux com privacidade · Alfa» (was «· Alpha»: D9 says alfa everywhere) | unchanged |
 | Description | «… Conheça o Nulavio e a versão alfa para Fedora e Ubuntu.» | "… Discover Nulavio and the alpha release for Fedora and Ubuntu." |
 | Header | the navigation's name «Seções» | "Sections" |
 | Hero | the eyebrow «Alfa para Fedora e Ubuntu» (was «Alpha …») | unchanged |
@@ -60,25 +60,26 @@ Everything else on the landing is approved wording or a line already published o
 | Questions | «Quanto custa?»: «Gratuito e de código aberto, sob a MPL-2.0. Sem anúncios e sem conta.» | "Free and open source, under the MPL-2.0. No ads and no account." |
 | Closing stage | the published line without its last sentence; «Alfa: mantenha outro navegador instalado.»; «Ícone do aplicativo Nulavio» | "Alpha: keep another browser installed."; "The Nulavio app icon" |
 | Footer | «As imagens são capturas de janelas reais do Nulavio, abrindo páginas de teste. Como foram feitas →» | "The pictures are captures of real Nulavio windows, showing test pages. How they were made →" |
-| Engineering page | sections 12 and 13: the published comparison and scenes, moved; the paragraphs of 13 and Figure 1's caption are new | the same in English |
+| Engineering page | sections 12 and 13: the published comparison and scenes, moved; the paragraphs of 13 and Figure 1's caption are new; 05's assistant line, moved verbatim, opens 8.1 | the same in English |
 
 ## Text that left the landing
 
-On the engineering pages now: the full comparison (with the fingerprinting row, verbatim), «Escolha o Nulavio se» / «Escolha outro se», the three recorded scenes with their transcripts and what was edited, the count of changed defaults.
+On the engineering pages now: the full comparison (with the fingerprinting row, verbatim), «Escolha o Nulavio se» / «Escolha outro se», the three recorded scenes with their transcripts and what was edited, the count of changed defaults, and 05's line, «O assistente usa o serviço de IA que você preferir, até um modelo rodando no seu computador.» / "The assistant uses the AI service you prefer, even a model running on your own computer.", which opens 8.1 (D11).
 
 Not placed anywhere yet, kept here verbatim for the engineering page:
 
-- 05: «O assistente usa o serviço de IA que você preferir, até um modelo rodando no seu computador.» / "The assistant uses the AI service you prefer, even a model running on your own computer."
 - 04: «Recusa abrir um perfil com as defesas do motor desligadas.» / "Refuses to open a profile whose engine defences were switched off."
 - 03: «Para abrir, use a senha do perfil ou o login do sistema. Em breve, também a biometria do celular, com o Nulavio Companion, e uma chave de segurança FIDO2.» / "To open it, use the profile's password or your system login. Coming soon: your phone's biometrics, with Nulavio Companion, and a FIDO2 security key." (the unlock list on the card says the same four things)
 - «Também vem de fábrica» / "Also built in" (passwords, search suggestions, DNS, downloads, Linux, open source) and the questions about availability, the engine, extensions, other systems and the waitlist's data: as published on `main` before this change (`git show 1c34163a:site/index.html`); the waitlist page still says what the list keeps.
 
-Open, for the maintainer:
+Settled under the maintainer's word of 2026-11-30, and what is left:
 
-- Two rows of the old comparison are in no table now, because each needs new wording first: «Sistemas» (it said "Fedora primeiro, depois Ubuntu", and Ubuntu is out) and «Cada site no perfil certo, sozinho» ("sozinho" says more than the routing rules do).
+- Two rows of the old comparison stay off every table until they have new wording: «Sistemas» (it said "Fedora primeiro, depois Ubuntu", and Ubuntu is out) and «Cada site no perfil certo, sozinho» ("sozinho" says more than the routing rules do); [#1092](https://github.com/nulavio/nulavio/issues/1092).
 - The question about other systems ended with a sentence saying the phone unlocks profiles today; wherever it returns, it stops at «decidimos a ordem.» / "decide the order." until that is settled (#227).
 - The footer keeps the published engine and trademarks line; the claims sheet has another wording for it.
-- The Portuguese title: «· Alfa», or the published «· Alpha».
+- The Portuguese title keeps «· Alfa» (D9: alfa everywhere).
+- The dark capture's light scrollbar (above) is left as it is; [#1092](https://github.com/nulavio/nulavio/issues/1092).
+- Two recorded scenes on the engineering pages still show a loopback address in their pixels, and the routed link's transcript names it; recording them again on `.example` names is [#1092](https://github.com/nulavio/nulavio/issues/1092).
 - The link-preview pictures (`og-*.png`) still show the old hero (#199).
 - A reader's own larger root font (24 px and up) crowds the cards' drawn visuals; browser zoom does not ([#1091](https://github.com/nulavio/nulavio/issues/1091)).
 - The rest of what is left (captures no page uses, the font's weight, the text below to place) is [#1092](https://github.com/nulavio/nulavio/issues/1092).
