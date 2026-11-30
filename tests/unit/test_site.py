@@ -962,7 +962,7 @@ class SiteTest(unittest.TestCase):
         # Those layouts are gone, and this test does not carry the rule over: it only keeps a column sized in rem
         # from coming back unseen. Today the one such track is the hero's text column, which gives the room to
         # the text (the window beside it takes what is left); every other track is a share of its row, or a label
-        # column in em. What a larger rem does to the cards' drawn visuals is not checked here (#1071).
+        # column in em. What a larger rem does to the cards' drawn visuals is not checked here (#1091).
         css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
         tracks = re.findall(r"grid-template-columns: ([^;]+);", css)
         self.assertGreater(len(tracks), 10)

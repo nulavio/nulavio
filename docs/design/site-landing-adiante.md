@@ -80,6 +80,8 @@ Open, for the maintainer:
 - The footer keeps the published engine and trademarks line; the claims sheet has another wording for it.
 - The Portuguese title: «· Alfa», or the published «· Alpha».
 - The link-preview pictures (`og-*.png`) still show the old hero (#199).
+- A reader's own larger root font (24 px and up) crowds the cards' drawn visuals; browser zoom does not ([#1091](https://github.com/nulavio/nulavio/issues/1091)).
+- The rest of what is left (captures no page uses, the font's weight, the text below to place) is [#1092](https://github.com/nulavio/nulavio/issues/1092).
 
 ## How it was checked
 
