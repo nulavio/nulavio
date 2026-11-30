@@ -21,11 +21,15 @@ Mutations each test below must catch (rerun them after a change to the scripts):
   2. `"${net[@]}"` (apt's Acquire::Retries and timeouts, dnf's retries= and timeout=) dropped from a call that fetches
   3. dnf's `retries=` set to 0 (which makes dnf try forever) or above 20, or a timeout above 60 s
   4. `(Reading database` dropped from `apt_said`'s filter (dpkg's database progress back in the failure output)
-  5. the update's warnings (`update_warned`) dropped from check_deb.sh's apparmor failure
+  5. the update's warnings (`update_warned`) dropped from check_deb.sh's apparmor failure, or taken after the
+     package's install has added its own (ten of those leave no room for the update's)
   6. in this file's stand-ins: a mount not applied (the container PATH reaches the host's /opt/aws/bin), a mount's
      path inserted unquoted or quoted for the wrong context (a TMPDIR with a space splits it), a shebang that holds
      the interpreter's path, a tool linked by a relative path, a class fixture removed only by tearDownClass, the
      gpg-agent signer run without gpg-connect-agent or without gpgconf
+  7. in this file's stand-ins (round 3): a stand-in `podman` that cannot run (a noexec TMPDIR) not turned into a skip,
+     so the host's podman would run instead; the loader's variables (LD_LIBRARY_PATH) dropped from the container's
+     environment; the spaced rerun's folder not kept short enough for gpg-agent's socket path
 """
 
 from __future__ import annotations
@@ -118,8 +122,11 @@ PODMAN = textwrap.dedent(
             sys.exit("podman stub: STUB_CUT matches nothing in the script")
         body = "\n".join(lines[:start] + lines[end:])
     jail = os.environ["STUB_JAIL"]
-    env = {"PATH": jail, "HOME": jail, "TMPDIR": jail, "LANG": "C.UTF-8",
-           "STUB_LOG": os.environ["STUB_LOG"], "STUB_FAILS": os.environ.get("STUB_FAILS", "")}
+    # The stand-ins run this Python, which may need the loader's variables to start (tests/lib/child_env.py, #833).
+    sys.path.insert(0, os.environ["STUB_LIB"])
+    from child_env import child_env
+    env = child_env({"PATH": jail, "HOME": jail, "TMPDIR": jail, "LANG": "C.UTF-8",
+                     "STUB_LOG": os.environ["STUB_LOG"], "STUB_FAILS": os.environ.get("STUB_FAILS", "")})
     for i, arg in enumerate(args[:-1]):  # podman -e NAME=value, or -e NAME (inherited)
         if arg == "-e":
             name, _, value = args[i + 1].partition("=")
@@ -136,7 +143,8 @@ PODMAN = textwrap.dedent(
 # apt-get in a container that cannot reach the Ubuntu archive (#1090), the way apt behaves:
 # "archive": update cannot fetch the indexes, warns and exits 0, then the install cannot resolve the package's
 # dependencies; "download": the indexes come, and a dependency's download times out after dpkg's progress lines;
-# "apparmor": update warns as in "archive", the package installs from the indexes it has, apparmor cannot be found.
+# "apparmor": update warns as in "archive", the package installs from the indexes it has, apparmor cannot be found;
+# "apparmor-warns": as "apparmor", and the package's install adds twelve warnings of its own.
 APT = textwrap.dedent(
     """\
     import json, os, sys
@@ -146,7 +154,7 @@ APT = textwrap.dedent(
     fails = os.environ.get("STUB_FAILS") or "archive"
     timed_out = "Could not connect to archive.ubuntu.com:80 (185.125.190.83), connection timed out"
     if "update" in args:
-        if fails in ("archive", "apparmor"):
+        if fails in ("archive", "apparmor", "apparmor-warns"):
             for suite in ("devel", "devel-updates", "devel-backports"):
                 print(f"W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/{suite}/InRelease  {timed_out}",
                       file=sys.stderr)
@@ -154,8 +162,10 @@ APT = textwrap.dedent(
                   file=sys.stderr)
         sys.exit(0)
     if "install" in args:
-        if fails == "apparmor":
+        if fails in ("apparmor", "apparmor-warns"):
             if "apparmor" not in args:
+                for n in range(12 if fails == "apparmor-warns" else 0):
+                    print(f"W: Possible missing firmware /lib/firmware/module-{n}.bin for module nulavio", file=sys.stderr)
                 print("Setting up nulavio (160.0-0.4) ...")
                 sys.exit(0)
             print("E: Unable to locate package apparmor", file=sys.stderr)
@@ -188,6 +198,24 @@ DNF = textwrap.dedent(
 )
 
 
+PREFIX = "nv-pm-"
+# Below the spaced rerun's folder: its "t mp", the KMS test's Stubs folder, then test_kms_signing.sh's work folder
+# and its GNUPGHOME, which holds the agent's sockets when there is no /run/user/<uid> (a container, a CI runner).
+SOCKET_TAIL = len(f"/{PREFIX}12345678/t mp/{PREFIX}12345678/nulavio-kmstest-123456/gnupg/S.gpg-agent.browser")
+UNIX_PATH_MAX = 107  # bytes in a Unix socket path on Linux, without the final NUL
+
+
+def short_temporary_folder() -> Path | None:
+    """A new folder under TMPDIR if it leaves room for SOCKET_TAIL and can be written, else under /tmp."""
+    for base in (tempfile.gettempdir(), "/tmp"):
+        if len(os.fsencode(base)) + SOCKET_TAIL <= UNIX_PATH_MAX:
+            try:
+                return Path(tempfile.mkdtemp(prefix=PREFIX, dir=base))
+            except OSError:
+                continue
+    return None
+
+
 def script(path: Path, body: str) -> None:
     """The stand-in at `path`: a shell script that runs `body`, kept beside it, with this Python (whose path can
     hold a space, which a `#!` line cannot)."""
@@ -201,13 +229,16 @@ class Stubs:
     """`podman` first on PATH, and the container's PATH: a stand-in apt-get and dnf, and the tools a failure needs."""
 
     def __init__(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="nulavio-pm-logs-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix=PREFIX))  # short: gpg-agent's socket lies below it (SOCKET_TAIL)
         try:
             self.bin = self.tmp / "bin"
             self.jail = self.tmp / "jail"
             self.bin.mkdir()
             self.jail.mkdir()
             script(self.bin / "podman", PODMAN)
+            if not os.access(self.bin / "podman", os.X_OK):
+                # A shell skips a file it cannot run and goes on along PATH: the scripts would reach the host's podman.
+                raise unittest.SkipTest("the temporary folder cannot run the stand-ins (mounted noexec?)")
             script(self.jail / "apt-get", APT)
             script(self.jail / "dnf", DNF)
             for tool in ("mktemp", "grep", "tail"):
@@ -221,7 +252,8 @@ class Stubs:
     def env(self, **extra: str) -> dict[str, str]:
         self.log.write_text("")
         return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
-                "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), **extra}  # fmt: skip
+                "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), "STUB_LIB": str(ROOT / "tests" / "lib"),
+                **extra}  # fmt: skip
 
     def calls(self, tool: str) -> list[list[str]]:
         calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -290,20 +322,24 @@ class CheckDebTest(Retried):
 
     def test_apparmor_failing_says_which_index_update_could_not_fetch(self):  # mutations 1, 2 and 5
         """apt-get update warns and exits 0; the package installs from the indexes it has; apparmor then cannot be
-        found. The checks between the two installs need the installed package, so they are cut out here."""
-        env = self.stubs.env(NULAVIO_CHECK_DEB_IMAGE=UBUNTU, STUB_FAILS="apparmor",
-                             STUB_CUT='echo "installed: |install -y apparmor')  # fmt: skip
-        run = subprocess.run(["bash", str(RELEASE / "check_deb.sh"), str(self.deb)], env=env, capture_output=True,
-                             text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)  # fmt: skip
-        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        self.assertIn("apt install apparmor failed:", run.stdout)
-        self.assertIn(f"dists/devel/InRelease  {TIMED_OUT}", run.stdout)  # the update's warning, kept
-        self.assertIn("E: Unable to locate package apparmor", run.stdout)
-        self.assertNotIn("Setting up nulavio", run.stdout)
-        calls = self.stubs.calls("apt-get")
-        self.assertEqual([call[-1] for call in calls][1:], [str(self.deb.resolve()), "apparmor"])
-        for call in calls:
-            self.assert_apt_retried(call)
+        found. The checks between the two installs need the installed package, so they are cut out here. In
+        "apparmor-warns" the package's install adds twelve warnings of its own, which must not push out the update's."""
+        for fails in ("apparmor", "apparmor-warns"):
+            with self.subTest(fails=fails):
+                env = self.stubs.env(NULAVIO_CHECK_DEB_IMAGE=UBUNTU, STUB_FAILS=fails,
+                                     STUB_CUT='echo "installed: |install -y apparmor')  # fmt: skip
+                run = subprocess.run(["bash", str(RELEASE / "check_deb.sh"), str(self.deb)], env=env,
+                                     capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120,
+                                     check=False)  # fmt: skip
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("apt install apparmor failed:", run.stdout)
+                self.assertIn(f"dists/devel/InRelease  {TIMED_OUT}", run.stdout)  # the update's warning, kept
+                self.assertIn("E: Unable to locate package apparmor", run.stdout)
+                self.assertNotIn("Setting up nulavio", run.stdout)
+                calls = self.stubs.calls("apt-get")
+                self.assertEqual([call[-1] for call in calls][1:], [str(self.deb.resolve()), "apparmor"])
+                for call in calls:
+                    self.assert_apt_retried(call)
 
 
 # gpg-agent mode of sign_repo.sh also runs these, and the class cleanup gpgconf (the one found at import, so a test
@@ -451,7 +487,7 @@ class StandInsTest(unittest.TestCase):
     """The stand-ins above work on any developer's machine, and leave nothing behind (mutation 6)."""
 
     def test_a_python_whose_path_holds_a_space_runs_the_stand_ins(self):
-        tmp = Path(tempfile.mkdtemp(prefix="nulavio-pm-logs-"))
+        tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         python = tmp / "a venv" / "python3"
         python.parent.mkdir()
@@ -463,12 +499,12 @@ class StandInsTest(unittest.TestCase):
 
     def test_a_relative_path_entry_still_links_the_tools(self):
         """PATH=tools:...: shutil.which gives tools/tail, which the link must not read from the jail."""
-        tmp = Path(tempfile.mkdtemp(prefix="nulavio-pm-logs-"))
+        tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         (tmp / "tools").mkdir()
         real = shutil.which
         for tool in ("mktemp", "grep", "tail"):
-            (tmp / "tools" / tool).symlink_to(real(tool))
+            (tmp / "tools" / tool).symlink_to(os.path.abspath(real(tool)))  # before the chdir below
         here = os.getcwd()
         os.chdir(tmp)  # only while the stand-ins are made
         try:
@@ -484,6 +520,7 @@ class StandInsTest(unittest.TestCase):
         class CheckDeb(CheckDebTest):
             pass
 
+        self.addCleanup(CheckDeb.doClassCleanups)  # also when an assertion below fails; a second call does nothing
         with mock.patch.object(Path, "write_bytes", side_effect=OSError("disk full")), self.assertRaises(OSError):
             CheckDeb.setUpClass()
         CheckDeb.doClassCleanups()
@@ -494,6 +531,7 @@ class StandInsTest(unittest.TestCase):
         class SignRepo(SignRepoTest):
             pass
 
+        self.addCleanup(SignRepo.doClassCleanups)  # also when an assertion below fails; a second call does nothing
         real = subprocess.run
 
         def run(command, *args, **kwargs):
@@ -524,6 +562,68 @@ class StandInsTest(unittest.TestCase):
                 self.assertEqual((result.errors, result.failures), ([], []))
                 self.assertEqual([reason for _, reason in result.skipped], [f"needs {', '.join(lacking)}"])
 
+    def test_a_folder_that_cannot_run_the_stand_ins_skips_rather_than_reach_the_host_podman(self):
+        """A noexec TMPDIR, modelled by a stand-in left without its execute bit: a shell would skip it and run the
+        next `podman` on PATH (here a sentinel), so the stand-ins are not made and the case is skipped."""
+        tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        with mock.patch.object(Path, "chmod", lambda path, mode: None), mock.patch.object(tempfile, "tempdir", str(tmp)):
+            try:
+                stubs = Stubs()
+            except unittest.SkipTest as skip:
+                self.assertIn("cannot run the stand-ins", str(skip))
+                self.assertEqual(list(tmp.iterdir()), [])  # nothing left behind
+                return
+        self.addCleanup(stubs.close)
+        host = tmp / "host"  # what the host's podman would be, later on PATH
+        host.mkdir()
+        (host / "podman").write_text(f"#!/bin/sh\ntouch {shlex.quote(str(tmp / 'host podman ran'))}\n")
+        (host / "podman").chmod(0o755)
+        env = {**stubs.env(), "PATH": f"{stubs.bin}:{host}:{os.environ['PATH']}"}
+        subprocess.run(["bash", "-c", "podman run x bash -euc true"], env=env, capture_output=True, timeout=30,
+                       check=False)  # fmt: skip
+        self.assertFalse((tmp / "host podman ran").exists(), "the host's podman ran")
+        self.fail("the stand-ins were made in a folder that cannot run them")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "models the Linux dynamic loader")
+    def test_the_container_keeps_what_the_interpreter_needs_to_start(self):
+        """A Python that starts only when LD_LIBRARY_PATH names its library folder (relocated or self-built): the
+        stand-in apt-get, run inside the container's small environment, still starts (#833)."""
+        tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        libs = tmp / "lib dir"
+        libs.mkdir()
+        python = tmp / "python"
+        libs_q, python_q = shlex.quote(str(libs)), shlex.quote(PYTHON)
+        python.write_text(
+            f'#!/bin/sh\ncase ":${{LD_LIBRARY_PATH-}}:" in *:{libs_q}:*) exec {python_q} "$@" ;; esac\n'
+            "echo 'error while loading shared libraries: libpython3.so' >&2\nexit 127\n"
+        )
+        python.chmod(0o755)
+        with mock.patch(f"{__name__}.PYTHON", str(python)):
+            stubs = Stubs()
+        self.addCleanup(stubs.close)
+        here = os.environ.get("LD_LIBRARY_PATH")
+        env = stubs.env(LD_LIBRARY_PATH=f"{here}:{libs}" if here else str(libs))
+        run = subprocess.run([str(stubs.bin / "podman"), "run", UBUNTU, "bash", "-euc", "apt-get update"], env=env,
+                             capture_output=True, text=True, timeout=30, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual([call[-1] for call in stubs.calls("apt-get")], ["update"])
+
+    def test_the_spaced_rerun_leaves_room_for_the_agent_socket(self):
+        """A long TMPDIR (/home/dev/work/tmp and longer): the rerun's folder moves to /tmp rather than give gpg-agent
+        a socket path longer than a Unix socket can hold."""
+        long_base = Path(tempfile.mkdtemp(prefix=PREFIX)) / ("x" * 60)
+        self.addCleanup(shutil.rmtree, long_base.parent, ignore_errors=True)
+        long_base.mkdir()
+        with mock.patch.object(tempfile, "gettempdir", return_value=str(long_base)):
+            folder = short_temporary_folder()
+        self.assertIsNotNone(folder)
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.assertLessEqual(len(os.fsencode(str(folder.parent))) + SOCKET_TAIL, UNIX_PATH_MAX, folder)
+        deepest = f"{folder}/t mp/{PREFIX}12345678/nulavio-kmstest-123456/gnupg/S.gpg-agent.browser"
+        self.assertLessEqual(len(os.fsencode(deepest)), UNIX_PATH_MAX, deepest)
+
     def test_a_mount_is_applied_wherever_the_script_quotes_it(self):
         """The test's folder may hold a space, a quote or a `$` (TMPDIR="/a b"): the rewritten path stays one word."""
         stubs = Stubs()
@@ -539,7 +639,9 @@ class StandInsTest(unittest.TestCase):
     def test_the_cases_pass_where_the_temporary_folder_holds_a_space(self):
         if os.environ.get("NULAVIO_TEST_SPACED_TMPDIR"):
             self.skipTest("already the run in a spaced folder")
-        tmp = Path(tempfile.mkdtemp(prefix="nulavio-pm-logs-"))
+        tmp = short_temporary_folder()
+        if tmp is None:
+            self.skipTest("no writable temporary folder short enough for gpg-agent's socket path")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         spaced = tmp / "t mp"
         spaced.mkdir()
