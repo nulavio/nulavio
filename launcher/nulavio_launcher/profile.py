@@ -244,9 +244,17 @@ def _refused_state(path: Path) -> str | None:
     """What is there under a refused name: a "link" (never followed), an "interrupted" protection (its staging folder
     is there, with or without the folder itself), a "folder", a protected profile's "vault" folder restored alone,
     with no folder to mount it at (round 3), or None (#1056 review, round 2)."""
-    if path.is_symlink():
-        return "link"
     staging = path.with_name(path.name + _STAGING)
+    try:
+        if path.is_symlink():
+            return "link"
+    except OSError:
+        # On Python 3.11 to 3.13, is_symlink() raises for a protection's volume left at P with no daemon (ENOTCONN).
+        # With its staging folder there, it is the interrupted protection `vault status --path` settles: on main
+        # this name reached recover_interrupted(), which handles that (#1056 review, round 4).
+        if staging.is_dir() and not staging.is_symlink():
+            return "interrupted"
+        raise
     if staging.is_dir() and not staging.is_symlink():
         return "interrupted"
     if path.is_dir():

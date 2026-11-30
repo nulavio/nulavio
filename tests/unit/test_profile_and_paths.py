@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -1242,6 +1243,55 @@ class MalformedInputTest(TempHome):
         code, _out, said = self.cli("vault", "status")
         self.assertEqual(code, 1, said)
         self.assertOneLineError(said, step)
+
+    @without_libsodium
+    def test_a_refused_name_interrupted_over_a_dead_volume_still_says_the_path_step(self):
+        # Round 4 of the #1056 review: on Python 3.11 to 3.13, Path.is_symlink() and Path.is_dir() raise any errno
+        # but ENOENT, ENOTDIR, EBADF and ELOOP, and lstat on a protection's volume left at P with no daemon raises
+        # ENOTCONN. On main `vault status 'work\n'` reached recover_interrupted(), which handles that; the look at P
+        # this PR added must not end it in a bare OSError, and still sends to `vault status --path` (3.12 emulated).
+        folder = paths.profiles_root() / "work\n"
+        staging = paths.profiles_root() / "work\n.plaintext-migrating"
+        staging.mkdir(mode=0o700)
+        lstat, stat_ = Path.lstat, Path.stat
+
+        def dead(fn):
+            def call(self, *args, **kwargs):
+                if self == folder:
+                    raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN), str(self))
+                return fn(self, *args, **kwargs)
+
+            return call
+
+        def as_3_12(test):
+            def check(self):
+                try:
+                    return test(self)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+                        raise
+                    return False
+                except ValueError:
+                    return False
+
+            return check
+
+        step = f"nulavio vault status --path {profile.shell_quoted(folder)}"
+        with (
+            mock.patch.object(Path, "lstat", dead(lstat)),
+            mock.patch.object(Path, "stat", dead(stat_)),
+            mock.patch.object(Path, "is_symlink", as_3_12(lambda p: stat.S_ISLNK(p.lstat().st_mode))),
+            mock.patch.object(Path, "is_dir", as_3_12(lambda p: stat.S_ISDIR(p.stat().st_mode))),
+        ):
+            for argv in (("vault", "status", "work\n"), ("profile", "path", "work\n")):
+                with self.subTest(argv=argv):
+                    code, _out, said = self.cli(*argv)
+                    self.assertEqual(code, 1, said)
+                    self.assertOneLineError(said, step, "interrupted")
+            # Without its staging folder, nothing says it is that protection's volume: the error is not hidden.
+            staging.rmdir()
+            with self.assertRaises(OSError):
+                profile.get("work\n")
 
     def test_a_refused_name_that_is_a_link_is_never_followed(self):
         # Round 2 of the #1056 review: a lock through it would lock what it leads to, and a rename would move only
