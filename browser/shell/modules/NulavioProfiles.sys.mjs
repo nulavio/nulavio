@@ -918,7 +918,8 @@ class NulavioProfilesClass {
    * starts as the engine meant, except that the addresses it is sent carry the routed flag (#715): moving a tab to
    * a profile is the person's explicit choice, which ADR 0003's precedence puts before any rule, so the other
    * profile opens them and its rules do not send them back or ask; marked "explicit", its band does not credit them to
-   * a rule either. The state is read at each launch, from the
+   * a rule either. A protection left unsettled beside the profile is settled first, as the chooser does, or nothing is
+   * started (#settled, #1033). The state is read at each launch, from the
    * profile's files, as switchTo() and routing read it. Of several addresses meant for a locked profile, the
    * unlock page carries the first. In an engine an agent drives, they start nothing (agent-window, as switchTo()).
    */
@@ -943,10 +944,71 @@ class NulavioProfilesClass {
     }
   }
 
+  /**
+   * What is at `P.plaintext-migrating`: null when nothing is, "folder" for a real folder (not a link), "other" for
+   * anything else; the chooser's reading (chooser.mjs, staging). A folder there is the profile's files set aside by a
+   * protection that was started and not settled (storage.encrypt_existing): the profile then reads as plain before
+   * `P.vault` is written, as unlocked while the copy's volume stays mounted after a killed launcher (#1023), and as
+   * unreadable before its key file is. None may be started as it reads (#1033).
+   */
+  #staging(path) {
+    const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    file.initWithPath(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
+    if (!file.exists()) {
+      return null;
+    }
+    return !file.isSymlink() && file.isDirectory() ? "folder" : "other";
+  }
+
+  /**
+   * Whether the profile may be started as its lock state reads, as the chooser decides it (beforeLaunch, #1028): yes
+   * with nothing staged beside it, or when an engine has it open already (reused as it is: the helper's undo would
+   * run under that engine, and the launcher refuses it then too). A staged folder is settled first by the Vault
+   * helper's `status` (the launcher's recover_interrupted: undone, or finished), and the profile is read again after
+   * it. Refused, and logged ("migrating"), when the helper fails or refuses, when the staged files are still there
+   * afterwards (a protection is running now), or when anything but a folder is there, which is not handed to the
+   * helper: its undo would take that entry for the profile's files (#1032). These menus show no notice for it; the
+   * chooser does.
+   */
+  async #settled(profile) {
+    let staged;
+    try {
+      staged = this.#staging(profile.path);
+    } catch (e) {
+      console.error("Nulavio profiles: interrupted protection", e); // not started: it may be one
+      return false;
+    }
+    if (!staged || (await this.#running(profile.path))) {
+      return true;
+    }
+    if (staged === "folder") {
+      try {
+        await lazy.vaultHelper({ op: "status", path: profile.path });
+      } catch (e) {
+        console.error("Nulavio profiles: interrupted protection", e); // without the tools, or it could not be settled
+        return false;
+      }
+      try {
+        staged = this.#staging(profile.path);
+      } catch {
+        staged = "other";
+      }
+      if (!staged) {
+        return true; // settled: read now, as any profile (undone, it is plain; finished, it is locked)
+      }
+    }
+    console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
+    return false;
+  }
+
   async #launchChecked(engines, profile, urls) {
     // In an engine an agent drives, these menus start no other profile and open no unlock page for one, as
     // switchTo() and openTemporary() refuse: the engine started would inherit the agent's environment.
     refuseInAgentEngine();
+    // Before the lock state, as the chooser does: a protection that finishes while that is read is still seen.
+    if (!(await this.#settled(profile))) {
+      return;
+    }
     let state = null;
     try {
       state = await lazy.profileLockState(profile.path);

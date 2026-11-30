@@ -36,7 +36,7 @@ import threading
 import time
 from pathlib import Path
 
-from .. import log, paths
+from .. import log, paths, profile
 from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
 from .core import Vault, VaultError, kdf
@@ -55,6 +55,19 @@ UNMOUNT_LOCK_WAIT = 2.0
 
 class StorageError(VaultError):
     pass
+
+
+class EngineOnProfile(StorageError):
+    """An interrupted protection that is not undone while an engine has the profile open (#1033): "in-use", as the
+    helper's answer and the Shell's words have it. Only a lock request or the watcher goes on past it
+    (profiles.container's `closing`)."""
+
+    def __init__(self, pid: int):
+        super().__init__(
+            "in-use",
+            f"protecting this profile was interrupted, and Nulavio has it open now (pid {pid}): it is not undone while "
+            "the profile is open, and nothing was changed. Close the profile's windows, then use it again",
+        )
 
 
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
@@ -956,6 +969,13 @@ def recover_interrupted(path: Path) -> str | None:
     profile was reported as protected. A complete copy is finished (the plaintext is
     deleted); anything else is undone (the profile is back as it was, unprotected).
     Returns "finished", "undone", or None (nothing to do, or a migration is running).
+
+    Never undone while an engine has the profile open (#1033): one started on P (the profile's menus in the Shell,
+    say) is using what the undo deletes, P itself or the volume mounted there. This refuses then (EngineOnProfile,
+    "in-use"), under the migration lock, and leaves the staged files, P, P.vault and any volume as they are; the next
+    use once the engine is gone undoes it. What that engine wrote to P or the volume is still not kept by that undo.
+    The engine is read from its lock (Profile.running_pid: a PID another process got is no engine); one that starts
+    after this look is not seen (#1037). Finishing deletes only the staged copy, which no engine uses.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
@@ -975,6 +995,9 @@ def recover_interrupted(path: Path) -> str | None:
             shutil.rmtree(staging)
             marker.unlink()
             return "finished"
+        pid = profile.Profile(name=path.name, path=path).running_pid()
+        if pid:
+            raise EngineOnProfile(pid)
         _undo(path, staging)
         return "undone"
     finally:

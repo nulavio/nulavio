@@ -56,7 +56,10 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         cls.cases = drive("profiles_launch_driver.mjs", MODULE, ROUTED_FLAG, ROUTE_BY_FLAG)
 
     def test_a_profile_without_a_password_starts_as_the_engine_meant(self):
-        self.assertEqual(self.cases["plain"], {"launched": 1, "sent": [], "started": [], "unlockPages": 0, "logged": []})
+        self.assertEqual(
+            self.cases["plain"],
+            {"launched": 1, "sent": [], "started": [], "unlockPages": 0, "logged": [], "helper": [], "staged": False},
+        )
 
     def test_a_moved_tab_reaches_the_running_profile_with_the_routed_flag(self):
         """#715: "Move tab to profile" is the person's explicit choice, first in ADR 0003's precedence (R21). The
@@ -102,6 +105,73 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual(case["started"], [], case)
                 self.assertEqual(case["unlockPages"], 0, case)
                 self.assertEqual(case["logged"], ["Nulavio profiles: launch agent-window"], case)
+
+    def assert_nothing_started(self, case: dict) -> None:
+        self.assertEqual(case["launched"], 0, case)
+        self.assertEqual(case["sent"], [], case)
+        self.assertEqual(case["started"], [], case)
+
+    def test_an_interrupted_protection_is_settled_by_the_helper_before_the_menus_start_the_profile(self):
+        """#1033: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
+        written), as unlocked (a launcher killed during the copy, its volume still mounted at P) or as unreadable went
+        from the Shell's menus straight to the engine (or to the unlock page), on P or on the half-copied volume. The
+        helper's `status` settles it first, as in the chooser (#1028); the profile is then read again: undone, it
+        starts; finished, it is locked and gets the unlock page."""
+        for name in ("staged_plain_undone", "staged_unlocked_undone", "staged_unreadable_undone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+                self.assertEqual((case["launched"], case["unlockPages"], case["logged"]), (1, 0, []), case)
+        case = self.cases["staged_unlocked_finished"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assert_nothing_started(case)
+        self.assertEqual(case["unlockPages"], 1, case)
+        case = self.cases["staged_moved_cold_undone"]  # "Move tab to profile": the addresses go once it is settled
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        args = ["--profile", "/profiles/other", *EXPLICIT, "-new-tab", "https://example.org/moved"]
+        self.assertEqual(case["started"], [args], case)
+
+    def test_an_interrupted_protection_the_helper_does_not_settle_is_never_started_from_the_menus(self):
+        """Left as it was (another run holds the protection's lock), refused (another file system at P), or the helper
+        failed (the Vault's tools missing): nothing is started or sent, and no unlock page opens; the refusal is
+        logged. A tab moved there is not sent either."""
+        expected = {
+            "staged_plain_left": "migrating",
+            "staged_unlocked_left": "migrating",
+            "staged_moved_cold_left": "migrating",
+            "staged_plain_refused": "storage-failed",
+            "staged_tools_missing": "helper-failed",
+        }
+        for name, code in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
+                self.assert_nothing_started(case)
+                self.assertEqual(case["unlockPages"], 0, case)
+                self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {code}"], case)
+
+    def test_anything_but_a_folder_at_the_staging_path_is_refused_from_the_menus_without_the_helper(self):
+        """The helper's undo takes what is at `P.plaintext-migrating` for the profile's files (#1032): a file or a link
+        there is not handed to it, and no unlock page opens, whose `status` would reach the same undo."""
+        for name in ("staged_file", "staged_link"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assert_nothing_started(case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+
+    def test_a_staged_profile_that_is_already_open_is_reused_from_the_menus_without_the_helper(self):
+        """An engine has the profile open (its lock names a live process): reused as on main, as the chooser does, and
+        the helper is not asked, whose undo would run under that engine. A lock left by a crash is no engine."""
+        for name in ("staged_plain_open", "staged_file_open"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["launched"]), ([], True, 1), case)
+        case = self.cases["staged_moved_open"]
+        self.assertEqual((case["helper"], case["staged"], case["started"]), ([], True, []), case)
+        self.assertEqual([s["args"][:3] for s in case["sent"]], [EXPLICIT], case)
+        case = self.cases["staged_plain_stale_lock"]
+        self.assertEqual((case["helper"], case["staged"], case["launched"]), (["status"], False, 1), case)
 
 
 @requires_node

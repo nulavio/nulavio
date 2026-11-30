@@ -2484,6 +2484,89 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})  # settled once it is free
         self.assertFalse(self.staging(path).exists())
 
+    def engine_on(self, path: Path, pid: int | None = None) -> Path:
+        """The engine's lock in P, "<ip>:+<pid>", as an engine on the profile makes it. By default it names this test's
+        own process, which started before the lock was made, so it is taken for a live engine (Profile.running_pid)."""
+        lock = path / "lock"
+        lock.symlink_to(f"127.0.1.1:+{pid or os.getpid()}")
+        return lock
+
+    def assert_left(self, path: Path, written: Path, *, mounted: bool) -> None:
+        """Nothing undone: the staged files, what the session wrote in P, P.vault, and the volume when there was one."""
+        box = storage.Container(path)
+        self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertEqual(written.read_text(), "written by the session")
+        self.assertEqual(box.mount_kinds(), (mounted, False))
+        self.assertEqual(box.vault_path.exists(), mounted)
+
+    def test_a_protection_stopped_before_its_key_file_is_not_undone_under_an_engine(self):
+        """#1033, window 1: an engine started on P (the Shell's profile menus read it as plain) has it open. The undo
+        would delete P under it; it refuses, under the migration lock, and leaves everything as it is. Once the
+        engine is gone, the next use undoes it."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()  # the engine's new, empty profile
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        prof = profile.Profile(name="work", path=path)
+        for attempt in (lambda: profiles.is_encrypted(prof), lambda: self.chooser_status(path)):
+            with self.assertRaises(storage.StorageError) as ctx:
+                attempt()
+            self.assertEqual(ctx.exception.code, "in-use")
+            self.assertIn("Close the profile's windows", str(ctx.exception))
+            self.assert_left(path, written, mounted=False)
+        self.assertFalse(path.with_name(path.name + ".migrating.lock").exists())  # the migration lock is let go
+        lock.unlink()  # the engine is gone
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_a_protection_killed_during_its_copy_is_not_undone_under_an_engine(self):
+        """#1033, window 2: an engine started on the half-copied volume at P (read as unlocked) has it open. The undo
+        would unmount it (a lazy detach when busy) and delete P.vault and P; it refuses instead. A lock request or the
+        watcher (`closing`) goes on without settling anything, so the open profile can still be closed."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        written = path / "session.txt"  # in the volume
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        prof = profile.Profile(name="work", path=path)
+        with self.assertRaises(storage.StorageError) as ctx:
+            profiles.is_encrypted(prof)
+        self.assertEqual(ctx.exception.code, "in-use")
+        self.assert_left(path, written, mounted=True)
+        log_lines = []
+        with mock.patch.object(log, "event", lambda name, **fields: log_lines.append((name, fields))):
+            box = profiles.container(prof, closing=True)
+        self.assertTrue(box.mounted())
+        self.assertIn(("vault.migration-not-settled", {"profile": "work", "code": "in-use"}), log_lines)
+        self.assert_left(path, written, mounted=True)
+        lock.unlink()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_a_lock_whose_pid_another_process_got_does_not_hold_the_undo_back(self):
+        """The engine crashed and a later process that is no engine got its PID (Profile.running_pid, audit V7): the
+        lock is stale, and the undo goes on."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        lock = self.engine_on(path, other.pid)
+        made = time.time() - 3600  # the lock was made an hour before that process started
+        os.utime(lock, (made, made), follow_symlinks=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(profile.Profile(name="work", path=path)))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
     def test_a_stop_before_the_files_are_moved_leaves_no_key_file(self):
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-before-rename").returncode, -signal.SIGKILL)
