@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1590,16 +1591,15 @@ class DownloadPagesTest(unittest.TestCase):
                 # when the block is pasted whole, in a private folder, and a failed refresh stops it too.
                 self.assertIn(readme_block.replace(readme_digest, on["sources_sha256"]), html_module.unescape(on_page))
                 self.assertNotIn("sha256sum nulavio.sources", on_page, "a digest printed for the eye gates nothing")
-                # Only Nulavio's repository is refreshed (#1084): the page gives the README's recovery for a dependency
-                # apt cannot find or cannot download from a stale system index (OCR on #1085), and what to do about a
-                # recommended package the system's lists do not name (OCR round 2 on #1085).
+                # Every source is refreshed first, tolerating a failure, then Nulavio's alone, strictly (#1084): the page
+                # says why as the README does (OCR rounds 1 and 2 on #1085).
                 readme = "README.pt-BR.md" if build_site.DOWNLOAD_PAGES[page] == "pt-BR" else "README.md"
-                recovery = re.search(
-                    r"(?:If apt then|Se o apt então) .*? (?:keeps your profiles|mantém os seus perfis)\.",
+                refresh = re.search(
+                    r"(?:The first|Depois, o primeiro) `apt-get update` .*? (?:had before|já tinha)\.",
                     (ROOT / readme).read_text(encoding="utf-8"),
                 )
-                self.assertIsNotNone(recovery, readme)
-                self.assertIn(recovery.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
+                self.assertIsNotNone(refresh, readme)
+                self.assertIn(refresh.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
                 self.assertIn("sudo apt remove nulavio\nsudo rm /etc/apt/sources.list.d/nulavio.sources", on_page)
                 self.assertNotIn("apt remove", pages["off"][page])
                 self.assertIn("Ubuntu 24.04", on_page)
@@ -1640,7 +1640,7 @@ class DownloadPagesTest(unittest.TestCase):
         bash = os.path.abspath(bash)
         tools = {name: os.path.abspath(target) for name, target in tools.items()}
 
-        def run(page: str, case: str, body: bytes, curl_ok: bool = True, update_ok: bool = True) -> list[str]:
+        def run(page: str, case: str, body: bytes, curl_ok: bool = True, fail: str = "") -> list[str]:
             work = self.tmp / f"apt-run-{case}-{page.split('/')[0]}"
             tmpdir = work / "tmp"
             tmpdir.mkdir(parents=True)
@@ -1652,8 +1652,10 @@ class DownloadPagesTest(unittest.TestCase):
             # cannot break them. curl writes the file it would download; sudo records what it was asked to do and
             # checks that the file installed is the one checked.
             curl = 'cat "$FAKE_BODY" > nulavio.sources' if curl_ok else "return 22"
-            fail = 'if [ "${!#}" = update ]; then return 100; fi; ' if not update_ok else ""
-            sudo = f'echo "$*" >> "$FAKE_LOG"; {fail}if [ "$1" = install ]; then cmp -s "$4" "$FAKE_BODY"; fi'
+            # sudo fails the command whose arguments start with `fail`: a source apt cannot refresh, or a file it
+            # cannot install.
+            failing = f'case "$*" in {shlex.quote(fail)}*) return 100;; esac; ' if fail else ""
+            sudo = f'echo "$*" >> "$FAKE_LOG"; {failing}if [ "$1" = install ]; then cmp -s "$4" "$FAKE_BODY"; fi'
             fakes = f"curl() {{ {curl}; }}\nsudo() {{ {sudo}; }}\n"
             fakes += "".join(f'{name}() {{ "$TOOL_{name.upper()}" "$@"; }}\n' for name in tools)
             block = re.search(r'id="install-ubuntu-h".*?<code>(.*?)</code>', (out / page).read_text(encoding="utf-8"), re.S)
@@ -1674,10 +1676,17 @@ class DownloadPagesTest(unittest.TestCase):
         )
         for page in build_site.DOWNLOAD_PAGES:
             with self.subTest(page=page):
-                self.assertEqual(run(page, "good", served), [install, update, "apt install nulavio"])
+                steps = [install, "apt-get update", update, "apt install nulavio"]
+                self.assertEqual(run(page, "good", served), steps)
+                # Nothing runs as root, not even the tolerant refresh, unless the file checks out: `|| true` is grouped,
+                # so it forgives that refresh alone.
                 self.assertEqual(run(page, "tampered", served + b"Types: deb\n"), [])
                 self.assertEqual(run(page, "no-download", served, curl_ok=False), [])
-                self.assertEqual(run(page, "no-refresh", served, update_ok=False), [install, update])
+                self.assertEqual(run(page, "no-install", served, fail="install "), [install])
+                # A source that fails the full refresh, such as a third party's expired key, does not stop the steps
+                # (#1084); Nulavio's own does (#1084, OCR on #1085).
+                self.assertEqual(run(page, "full-refresh-fails", served, fail="apt-get update"), steps)
+                self.assertEqual(run(page, "nulavio-refresh-fails", served, fail="apt-get -o"), steps[:3])
 
     def test_no_flatpak_bundle_is_offered_until_flathub(self):
         # #467: the bundle never updated itself (R75), so the pages offer none until Flathub (#88-#91), tell people who
