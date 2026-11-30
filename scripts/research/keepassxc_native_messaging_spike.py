@@ -120,11 +120,14 @@ class DialogWatcher(threading.Thread):
         The wait has one deadline, `CONFIRM_WAIT` after the keys, and the watcher records the dialog's outcome by then
         and goes on (#1034, point 3). It looks until that deadline (round 1 of #1044): a pause is never asked to run
         past it, and leaves twice `SHORTEST_LOOK` for the next look. No look is started with less than `SHORTEST_LOOK`
-        left, also after a pause that slept longer than it asked (round 2 of #1044). A look started earlier than that
-        before the wait's last `LAST_LOOK` ends when that last part starts, so a display that hangs early still leaves
-        a look for it.
+        left, also after a pause that slept longer than it asked (round 2 of #1044). With less time left than a pause
+        and a look, the looks follow each other without a pause while `SHORTEST_LOOK` is left, and stop after a look
+        that took no time (round 3 of #1044). A look started before the wait's last `LAST_LOOK` ends when that last part
+        starts, so a display that hangs early still leaves a look for it; one that would start less than
+        `SHORTEST_LOOK` before that part waits for it instead (round 3 of #1044).
         "stayed open" needs a look in that last part that saw the dialog, and says when that look ended; a display that
-        last answered before it is "outcome unknown"."""
+        last answered before it is "outcome unknown". A dialog that closes after the start of the last look that fits
+        before the deadline is "stayed open": no look by the deadline sees it close."""
         commands = [["xdotool", "windowfocus", "--sync", wid]]
         commands += [["xdotool", "type", "--window", wid, "--delay", "40", key] for key in keys[:-1]]
         commands += [["xdotool", "key", "--window", wid, keys[-1]]]
@@ -144,18 +147,23 @@ class DialogWatcher(threading.Thread):
         outcome = None
         while True:
             now = time.monotonic()
+            if 0 < last_part - now < SHORTEST_LOOK:  # too little time for a look before the last part (round 3 of #1044)
+                time.sleep(last_part - now)
+                now = time.monotonic()
             if deadline - now < SHORTEST_LOOK:  # also after a pause that slept longer than it asked (round 2 of #1044)
                 break
             current = self.query(timeout=last_part - now if last_part - now >= SHORTEST_LOOK else deadline - now)
             if current is not None and wid not in current:
                 outcome = "closed"
                 break
+            looked = time.monotonic()
             if current is not None:
-                seen_open = time.monotonic() - keys_done
-            pause = min(0.3, deadline - time.monotonic() - 2 * SHORTEST_LOOK)
-            if pause <= 0:  # no time left for a pause and another look
+                seen_open = looked - keys_done
+            pause = min(0.3, deadline - looked - 2 * SHORTEST_LOOK)
+            if pause > 0:
+                time.sleep(pause)
+            elif looked == now:  # no time for a pause: the next look starts at once, unless this one took no time
                 break
-            time.sleep(pause)
         if outcome is None:
             saw_it_late = seen_open is not None and seen_open >= CONFIRM_WAIT - LAST_LOOK
             outcome = "stayed open" if saw_it_late else "outcome unknown"
@@ -717,19 +725,25 @@ def stop_watcher(watcher: DialogWatcher, timeout: float = 20) -> dict:
         watcher.stop.set()
     if watcher.is_alive():
         watcher.join(timeout=timeout)
-    if watcher.is_alive():
+    running = watcher.is_alive()
+    if running:
         watcher.note(f"watcher still running {timeout:.0f} s after it was told to stop: the timeline ends unfinished")
-    return watcher_report(watcher)
+    return watcher_report(watcher, running)
 
 
-def watcher_report(watcher: DialogWatcher) -> dict:
+def watcher_report(watcher: DialogWatcher, running: bool | None = None) -> dict:
     """What the watcher saw and did, for the report, as far as it has got: also after a stop that an interruption
-    ended, when the watcher may still run (round 1 of #1044)."""
+    ended, when the watcher may still run (round 1 of #1044).
+
+    Whether it still runs is read once, before its lists are copied, and `running` is that reading when the caller
+    noted from it already: a watcher that ends in between is then not reported as stopped with its last entries
+    missing (round 3 of #1044)."""
+    running = watcher.is_alive() if running is None else running
     return {
         "keepassxc_windows_seen": sorted(watcher.titles),
         "dialog_actions": list(watcher.actions),
         "timeline": list(watcher.timeline),
-        "watcher_running_at_teardown": watcher.is_alive(),
+        "watcher_running_at_teardown": running,
     }
 
 
@@ -1046,10 +1060,12 @@ def main() -> int:
                 try:
                     report.update(stop_watcher(watcher))
                 except BaseException:
-                    # What the watcher has got so far still goes in the report (round 1 of #1044).
-                    if watcher.is_alive():
+                    # What the watcher has got so far still goes in the report (round 1 of #1044), with one reading of
+                    # whether it still runs for the note and the report (round 3 of #1044).
+                    running = watcher.is_alive()
+                    if running:
                         watcher.note("the watcher's stop was interrupted: the timeline ends unfinished")
-                    report.update(watcher_report(watcher))
+                    report.update(watcher_report(watcher, running))
                     raise
 
             try:
@@ -1072,18 +1088,23 @@ def main() -> int:
                 # The fixture server is shut down here, before the report is written, so a failure to is in it (#1015, 4).
                 attempt(stack.close)
             finally:
+                # The removals are teardown steps too: one that an interruption ends leaves the other and the report
+                # (round 3 of #1044).
                 if work is not None:
-                    shutil.rmtree(work, ignore_errors=True)
+                    attempt(shutil.rmtree, work, True)
                 if runtime is not None and not report["xdg_runtime_dir_preset"]:
-                    shutil.rmtree(runtime, ignore_errors=True)
+                    attempt(shutil.rmtree, runtime, True)
                 # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
-                # that cannot be written is said in the log, which shows the report either way.
+                # that cannot be written, or a write that an interruption ends, is said in the log, which shows the
+                # report either way (round 3 of #1044).
                 if args.artifacts is None:
                     report["report_write_error"] = "no artifacts folder: the temporary folder could not be found"
                 else:
                     try:
                         (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
-                    except OSError as exc:
+                    except BaseException as exc:
+                        if not isinstance(exc, Exception):
+                            interruptions.append(exc)
                         report["report_write_error"] = repr(exc)[:200]
                 print(json.dumps(report, indent=2, ensure_ascii=False))
             if interruptions:

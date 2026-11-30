@@ -1766,6 +1766,9 @@ class Pr1044RoundOneTest(unittest.TestCase):
 
     def test_an_interrupted_stop_of_the_watcher_keeps_what_it_got(self):
         def join(watcher, timeout=None):
+            # The watcher really ends first, while `run` is still patched: left running, it could call the real
+            # xdotool once run_main() has restored it (round 3 of #1044).
+            threading.Thread.join(watcher, 5)
             watcher.note("seen before the interruption")
             raise KeyboardInterrupt
 
@@ -1808,6 +1811,132 @@ class Pr1044RoundTwoTest(unittest.TestCase):
         self.assertGreaterEqual(min(looks), spike.SHORTEST_LOOK)
         self.assertNotIn("could not be asked", " ".join(watcher.timeline))
         self.assertLessEqual(clock[0] - 0.04, spike.CONFIRM_WAIT + 0.2)  # only the last pause's oversleep is past it
+
+
+class Pr1044RoundThreeTest(unittest.TestCase):
+    """OpenCodeReview's second review on #1044 (round 3 here): each test fails on its head 46ab155f."""
+
+    run_main = RoundOneReviewTest.run_main
+    confirm_on_a_clock = Pr1044RoundOneTest.confirm_on_a_clock
+
+    def test_with_no_time_for_a_pause_the_next_look_starts_at_once(self):
+        # A search that ends 14.81 s after the keys, past its time: on 46ab155f no look followed ("outcome unknown").
+        outcome, looks, ended, watcher = self.confirm_on_a_clock(0.02, closes_at=14.86, first_search=14.85)
+        self.assertEqual(outcome, "closed")
+        self.assertEqual(len(looks), 2)
+        self.assertGreaterEqual(min(looks), spike.SHORTEST_LOOK)
+        self.assertLessEqual(ended, spike.CONFIRM_WAIT)
+        # The same search with the dialog closing a little later: the looks go on without a pause while the shortest
+        # time is left, and the last of them sees it closed.
+        outcome, looks, ended, watcher = self.confirm_on_a_clock(0.02, closes_at=14.94, first_search=14.85)
+        self.assertEqual(outcome, "closed")
+        self.assertGreater(len(looks), 2)
+        self.assertGreaterEqual(min(looks), spike.SHORTEST_LOOK)
+        self.assertLessEqual(ended, spike.CONFIRM_WAIT)
+        # Still open at the end: the last look that fits says so, and when it ended.
+        outcome, looks, ended, watcher = self.confirm_on_a_clock(0.02, first_search=14.85)
+        self.assertEqual(outcome, "stayed open")
+        self.assertLessEqual(ended, spike.CONFIRM_WAIT)
+        self.assertRegex(next(line for line in watcher.timeline if "still open" in line), r"still open 14\.[89] s after")
+
+    def test_a_look_that_takes_no_time_ends_the_looks_without_a_pause(self):
+        # The looks without a pause stop on a look that did not move the clock: no endless loop.
+        watcher = spike.DialogWatcher({})
+        clock, looks = [0.0], []
+
+        def query(timeout=60):
+            looks.append(timeout)
+            return {"7": "KeePassXC - Association"}
+
+        watcher.query = query
+        with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock(clock):
+            self.assertEqual(watcher.confirm("7", ["Return"]), "stayed open")
+        self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
+        self.assertLess(len(looks), 60)
+
+    def test_a_look_that_would_start_just_before_the_last_second_waits_for_it(self):
+        # A display that loses every search sent before the last second and answers the ones after it. On 46ab155f a
+        # look that started 0.07 s before that second had all of it, and hung through it ("outcome unknown").
+        watcher = spike.DialogWatcher({})
+        clock, starts, keys = [0.0], [], []
+
+        def run(cmd, stdin="", env=None, timeout=60):
+            if cmd[1] == "search":
+                starts.append(clock[0] - keys[0])
+                if len(starts) == 1:
+                    clock[0] = keys[0] + 13.61  # then a window name (0.02) and a pause (0.3): 13.93 s after the keys
+                    return subprocess.CompletedProcess(cmd, 0, stdout="7", stderr="")
+                if starts[-1] < spike.CONFIRM_WAIT - spike.LAST_LOOK:
+                    clock[0] += timeout
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                clock[0] += 0.02
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")  # by then the dialog has closed
+            clock[0] += 0.02
+            if cmd[1] == "key":
+                keys.append(clock[0])
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(spike, "run", run), on_a_clock(clock):
+            self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
+        self.assertAlmostEqual(starts[1], spike.CONFIRM_WAIT - spike.LAST_LOOK)
+        self.assertLessEqual(clock[0] - keys[0], spike.CONFIRM_WAIT)
+
+    def test_the_watcher_is_reported_running_as_it_was_read_before_its_lists(self):
+        # A watcher that ends between the copies and the reading: on 46ab155f, the report said it had stopped and left
+        # out what it added last.
+        watcher = spike.DialogWatcher({})
+
+        def ends_now():
+            watcher.timeline.append("window 7 closed")
+            return False
+
+        watcher.is_alive = ends_now
+        report = spike.watcher_report(watcher)
+        self.assertFalse(report["watcher_running_at_teardown"])
+        self.assertIn("window 7 closed", report["timeline"])
+        # A stop that times out: the note and the report come from the same reading, also if the watcher then ends.
+        watcher = spike.DialogWatcher({})
+        readings = iter([True, True, False])
+        watcher.is_alive = lambda: next(readings, False)
+        watcher.join = lambda timeout=None: None
+        report = spike.stop_watcher(watcher, timeout=0)
+        self.assertTrue(any("the timeline ends unfinished" in line for line in report["timeline"]))
+        self.assertTrue(report["watcher_running_at_teardown"])
+
+    def test_an_interrupted_removal_of_the_work_folder_still_leaves_the_report(self):
+        removed, real_rmtree = [], spike.shutil.rmtree
+
+        def rmtree(path, ignore_errors=False):
+            if not removed:
+                removed.append(path)
+                raise KeyboardInterrupt
+            removed.append(path)
+            real_rmtree(path, ignore_errors)
+
+        error, report = self.run_main(
+            raises=KeyboardInterrupt, extra=[lambda tmp: mock.patch.object(spike.shutil, "rmtree", rmtree)]
+        )
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertIsNotNone(report)
+        self.assertEqual(len(removed), 2, removed)  # the work folder, then this run's XDG_RUNTIME_DIR
+        self.assertIn("KeyboardInterrupt()", report["teardown_errors"])
+
+    def test_an_interrupted_write_of_the_report_still_prints_it(self):
+        real_write = Path.write_text
+
+        def write_text(path, *args, **kwargs):
+            if path.name == "report.json":
+                raise KeyboardInterrupt
+            return real_write(path, *args, **kwargs)
+
+        error, written = self.run_main(
+            raises=KeyboardInterrupt, extra=[lambda tmp: mock.patch.object(Path, "write_text", write_text)]
+        )
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertIsNone(written)
+        printed = json.loads(self.printed.getvalue())
+        self.assertEqual(printed["report_write_error"], "KeyboardInterrupt()")
+        self.assertIn("boom", printed["error"])
 
 
 if __name__ == "__main__":
