@@ -47,6 +47,9 @@ make_deb.sh, sign_apt_repo.sh and check_published.sh, each (#1090)
 make_deb.sh (#1090)
   21. apt's `W:`/`E:` lines no longer printed when no package provides a library (apt-file update warns and
       exits 0 when a Contents index cannot be fetched)
+tests (#1090)
+  22. the stand-in podman putting a host path into the container's script as text, or as a variable that is not
+      one word in each of its contexts: the make_deb tests run in a folder whose name has a space
 """
 
 from __future__ import annotations
@@ -102,12 +105,17 @@ PODMAN = textwrap.dedent(
         tmp = os.path.dirname(apt_bin)
         # The container's paths are the test's here: each mount's target becomes its source, and /tmp/ the test's
         # folder, so a script that goes on past a failed apt writes nowhere else on this machine. Whole paths only:
-        # /etc/apt/sources.list.d/nulavio.sources is not the mount /nulavio.sources.
-        body = re.sub(r"(?<![\\w./-])/tmp/", lambda _: tmp + "/", body)
-        for mount in mounts:
+        # /etc/apt/sources.list.d/nulavio.sources is not the mount /nulavio.sources. The host paths reach bash as
+        # data, each ${P+"$P"}: one word whether the script names the path bare, in double quotes or in a "$(...)",
+        # so a folder with a space in its name stays one path.
+        paths = {"STUB_PATH_TMP": tmp}
+        body = re.sub(r"(?<![\\w./-])/tmp/", lambda _: '${STUB_PATH_TMP+"$STUB_PATH_TMP"}/', body)
+        for n, mount in enumerate(mounts):
             source, target = mount.split(":")[:2]
-            body = re.sub(rf"(?<![\\w./-]){re.escape(target)}(?![\\w.-])", lambda _, s=source: s, body)
-        env = {**os.environ, "PATH": apt_bin + os.pathsep + os.environ["PATH"], "TMPDIR": tmp}
+            paths[f"STUB_PATH_{n}"] = source
+            body = re.sub(rf"(?<![\\w./-]){re.escape(target)}(?![\\w.-])",
+                          lambda _, v=f"STUB_PATH_{n}": f'${{{v}+"${v}"}}', body)
+        env = {**os.environ, **paths, "PATH": apt_bin + os.pathsep + os.environ["PATH"], "TMPDIR": tmp}
         sys.exit(subprocess.run(["bash", "-euc", body], env=env, check=False).returncode)
     repo = next((m.rsplit(":", 1)[0] for m in mounts if m.endswith(":/repo")), None)
     if repo:  # sign_apt_repo.sh: apt-ftparchive
@@ -377,7 +385,9 @@ class MakeDebAptTest(AptCalls, unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.stubs = Stubs("nulavio-deb-protections-")
+        # A space in the test's folder: the stand-in podman hands its host paths to the container's script as data,
+        # so `cd /work` stays one argument (OpenCodeReview, round 2 of #1095).
+        cls.stubs = Stubs("nulavio deb-protections-")
         cls.tree = cls.stubs.tmp / "install" / "nulavio"
         (cls.tree / "nulavio-tools").mkdir(parents=True)
         (cls.tree / "distribution").mkdir()
@@ -421,6 +431,18 @@ class MakeDebAptTest(AptCalls, unittest.TestCase):
                 self.assertEqual([next(a for a in call if a in ("update", "install")) for call in calls], actions)
                 self.assertEqual(calls[-1][0], "apt-file" if fails == "contents" else "apt-get")
                 self.assert_retried(calls)
+
+    def test_the_stand_in_podman_keeps_a_host_path_with_a_space_one_word(self):  # mutation 22
+        # make_deb.sh names /work bare and /out in double quotes; sign_apt_repo.sh names /repo in a "$(...)".
+        work = self.stubs.tmp / "a work"
+        work.mkdir()
+        body = 'cd /work; printf "[%s]\\n" /work "/work/x" "$(echo /work)" >"/tmp/said"'
+        args = ["run", "--rm", "-v", f"{work}:/work", IMAGE, "bash", "-euc", body]
+        run = subprocess.run([str(self.stubs.bin / "podman"), *args], env=self.stubs.env(STUB_PODMAN="run-apt"),
+                             capture_output=True, text=True, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr)
+        said = (self.stubs.tmp / "said").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(said, [f"[{work}]", f"[{work}/x]", f"[{work}]"])
 
     def test_a_contents_index_apt_file_could_not_fetch_is_named_when_no_package_is_found(self):  # mutation 21
         # apt-file update warns and exits 0 when a Contents index times out (seen in the pinned image, #1090). The
