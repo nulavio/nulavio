@@ -1100,6 +1100,40 @@ class SiteTest(unittest.TestCase):
         self.assertEqual([round(floors[m][0]) for m in sorted(floors, key=lambda m: int(re.search(r"(\d+)px", m).group(1)))],
                          [541, 541, 501, 461, 421, 421])  # fmt: skip
 
+    def test_the_heros_floor_beside_the_copy_is_a_row_line_of_the_window(self):
+        # From 1100 px the window stands beside the copy and the stage's floor cuts it. The stage's height was the
+        # viewport's (33vw between 380 and 470 px) while the window's width follows its column, so the floor
+        # crossed a row of the statement at many widths (#1125). Now a box as wide as the window, and as tall as
+        # the capture down to one of its row lines, sets the height.
+        rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        wide = "@media (min-width: 1100px)"
+        picture = next(d for m, s, d in rules if not m and s == ".hero-shot picture")
+        box = [d for m, s, d in rules if s == ".hero-shot::before"]
+        self.assertEqual(
+            box, [{"content": '""', "display": "block", "width": picture["width"], "aspect-ratio": "1366 / var(--floor)"}]
+        )
+        self.assertIn((wide, ".hero-shot::before", box[0]), rules)
+        # The box and the picture read the same --shown, set on their parent, which may not grow to hold the box.
+        shot = next(d for m, s, d in rules if not m and s == ".hero-shot")
+        self.assertIn("--shown", shot)
+        self.assertNotIn("--shown", picture)
+        self.assertEqual(next(d for m, s, d in rules if m == wide and s == ".hero-shot")["min-width"], "0")
+        # Nothing else gives the stage a height there: not the viewport, not a fixed number.
+        for media, selector, decls in rules:
+            if selector in (".hero-water-inner", ".hero-water", ".hero-shot") and "max-width" not in media:
+                with self.subTest(media=media, selector=selector):
+                    self.assertFalse({"height", "min-height"} & set(decls), decls)
+        # The line moves up as the window grows, always to 1 px under a row line (see the test above).
+        floors = [(int(re.fullmatch(r"@media \(min-width: (\d+)px\)", m).group(1)), int(d["--floor"]))
+                  for m, s, d in rules if s == ".hero-shot" and "--floor" in d]  # fmt: skip
+        self.assertEqual(floors[0][0], 1100)
+        self.assertEqual(floors, sorted(floors, key=lambda f: (f[0], -f[1])))
+        self.assertEqual(len({low for low, _ in floors}), len(floors))
+        self.assertEqual([cut for _, cut in floors], sorted({cut for _, cut in floors}, reverse=True))
+        for low, cut in floors:
+            with self.subTest(low=low, cut=cut):
+                self.assertIn(cut - 1, range(420, 701, 40))
+
     def test_no_scene_still_is_drawn_wider_than_its_true_size(self):
         # The engineering pages' scene stills: the narrow one (448 css px) is chosen below 47.9375rem and the wide
         # one (800 css px) above. `width: 100%` alone drew the narrow one up to about 1.6 times its size from 480

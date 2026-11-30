@@ -142,7 +142,6 @@ a { color: inherit; }
 }
 .hero-water-inner {
   display: grid; grid-template-columns: minmax(0, clamp(25.5rem, 34vw, 30rem)) 1fr; gap: 56px;
-  min-height: clamp(380px, 33vw, 470px);
 }
 .hero-copy { padding: clamp(28px, 3vw, 40px) 0 clamp(40px, 4vw, 56px); }
 .lead { margin: 0; color: var(--nv-color-text-secondary); font-size: 1rem; line-height: 1.6; max-width: 60ch; }
@@ -150,10 +149,12 @@ a { color: inherit; }
 .go { display: inline-flex; align-items: center; gap: var(--nv-space-4); }
 
 /* The lit buoy: the real window, resting on the waterline, cut by the right edge and by the stage's floor. */
-.hero-shot { position: relative; }
-.hero-shot picture {
+.hero-shot {
+  position: relative;
   /* What shows of the window before the viewport's right edge: the column, then the gutter or the margin. */
   --shown: calc(100% + max(var(--gutter), (100vw - var(--measure)) / 2));
+}
+.hero-shot picture {
   position: absolute; left: 0; top: 0; z-index: 1; display: block;
   /* The right edge cuts the window at about three quarters of its width, in the gap after the statement's
      amounts, so no figure is cut in half; never wider than the capture's true size (1366 css px, never
@@ -165,6 +166,25 @@ a { color: inherit; }
 @media (min-width: 1817px) {
   .hero-shot picture { left: auto; right: calc((var(--measure) - 100vw) / 2 - 338px); width: 1366px; }
 }
+/* Beside the copy (from 1100 px) the stage's floor is the window's own: a box as wide as the window and as tall
+   as its part above one of the statement's row lines sets the stage's height, so the floor cuts under a row
+   line at every width, never through a row. (A height that followed the viewport alone, 33vw between 380 and
+   470 px, crossed a row at many widths: nearly all from 1250 to 1420 px under a classic scrollbar.) The line
+   moves up as the window grows, from under the eighth row to under the third (661 to 461 of the capture's
+   768 css px), which keeps the stage 367 to 480 px tall; the copy needs 344 px at most, and a taller copy
+   would only move the floor down with it. */
+@media (min-width: 1100px) {
+  .hero-shot { min-width: 0; --floor: 661; }
+  .hero-shot::before {
+    content: ""; display: block;
+    width: min(var(--shown) / 0.7525, 1366px); aspect-ratio: 1366 / var(--floor);
+  }
+}
+@media (min-width: 1140px) { .hero-shot { --floor: 621; } }
+@media (min-width: 1220px) { .hero-shot { --floor: 581; } }
+@media (min-width: 1460px) { .hero-shot { --floor: 541; } }
+@media (min-width: 1580px) { .hero-shot { --floor: 501; } }
+@media (min-width: 1720px) { .hero-shot { --floor: 461; } }
 .hero-shot img {
   width: 100%; max-width: none;
   border-radius: var(--nv-radius-lg) var(--nv-radius-lg) 0 0;
@@ -519,7 +539,7 @@ select.field { appearance: auto; }
    than 760 px there, too small to read). From 520 px up it is the wide capture, cut by the right edge as on
    a wide screen. */
 @media (max-width: 1099px) {
-  .hero-water-inner { grid-template-columns: minmax(0, 1fr); gap: 0; min-height: 0; }
+  .hero-water-inner { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .hero-copy { padding: 28px 0 40px; }
   .hero-shot { height: 300px; }
   .hero-water { background:
