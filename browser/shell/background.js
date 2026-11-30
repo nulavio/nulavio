@@ -143,9 +143,12 @@ async function buildLinkMenu() {
   linkMenuItems.clear();
   const build = ++linkMenuBuild;
   await browser.menus.remove(LINK_MENU).catch(() => {}); // only this menu: others (send link) stay
+  if (build !== linkMenuBuild) {
+    return; // a later build started meanwhile: only the latest creates items
+  }
   const state = await browser.nulavioProfiles.list();
   const others = state.available ? state.profiles.filter(p => !p.isCurrent && p.id !== null) : [];
-  if (!others.length) {
+  if (build !== linkMenuBuild || !others.length) {
     return;
   }
   const scope = { contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"] };
@@ -158,9 +161,14 @@ async function buildLinkMenu() {
   linkMenu = true;
 }
 
+// One build at a time, in order, as the web-services menu draws (#491): a build that waited in list() while the
+// profiles changed would otherwise add its items beside the next build's, each profile offered twice (#1130 check).
+let linkMenuBuilding = (async () => {})();
 function rebuildLinkMenu() {
   clearTimeout(menuBuild);
-  menuBuild = setTimeout(() => buildLinkMenu().catch(console.error), 100);
+  menuBuild = setTimeout(() => {
+    linkMenuBuilding = linkMenuBuilding.then(buildLinkMenu).catch(console.error);
+  }, 100);
 }
 
 if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {

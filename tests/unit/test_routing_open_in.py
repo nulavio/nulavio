@@ -613,6 +613,95 @@ class LinkMenuSourceTest(unittest.TestCase):
         self.assertIn("    sent.catch(console.error);", text[start : text.index("\n  });", start)])
 
 
+# background.js's link menu section, run under Node with a fake `browser`: its timer and `list()` answers are the
+# driver's to release, so two builds can overlap as they would when the profiles change while a build waits.
+LINK_MENU_DRIVER = r"""
+const vm = await import("node:vm");
+const { readFileSync } = await import("node:fs");
+const text = readFileSync(process.argv[1], "utf8");
+const section = text.slice(text.indexOf('const LINK_MENU = "'), text.indexOf("// -- AI & Automation"));
+const menus = new Map(); // id -> parentId, as the engine keeps them
+const lists = []; // list() calls waiting for the driver's answer
+const timers = [];
+const listed = { available: true, profiles: [
+  { id: 1, name: "Here", path: "/profiles/here", isCurrent: true },
+  { id: 2, name: "Work", path: "/profiles/work", isCurrent: false },
+  { id: 3, name: "Bank", path: "/profiles/bank", isCurrent: false },
+] };
+const listener = { addListener() {} };
+const browser = {
+  runtime: { lastError: null },
+  menus: {
+    create({ id, parentId = null }) {
+      if (menus.has(id)) { browser.runtime.lastError = new Error(`duplicate id ${id}`); return id; } // refused
+      menus.set(id, parentId);
+      return id;
+    },
+    async remove(id) {
+      const gone = new Set([id]);
+      for (let more = true; more; ) {
+        more = false;
+        for (const [each, parent] of menus) {
+          if (!gone.has(each) && gone.has(parent)) { gone.add(each); more = true; }
+        }
+      }
+      for (const each of gone) { menus.delete(each); }
+    },
+    onClicked: listener, onShown: listener,
+  },
+  nulavioProfiles: { list: () => new Promise(resolve => lists.push(resolve)), onChanged: listener },
+  nulavioRouting: {},
+};
+const context = vm.createContext({
+  browser, t: key => key, console,
+  setTimeout: fn => timers.push(fn), clearTimeout: () => timers.splice(0),
+});
+const menu = vm.runInContext(`${section}\n;({ rebuild: rebuildLinkMenu, items: linkMenuItems })`, context);
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const fire = async () => { for (const fn of timers.splice(0)) { fn(); } await settle(); };
+const answer = async () => { lists.shift()(listed); await settle(); };
+
+await fire(); // the first build, at load: it waits in list()
+menu.rebuild(); // the profiles changed meanwhile
+await fire(); // a second build is due while the first still waits
+await answer();
+await settle();
+while (lists.length) { await answer(); }
+const children = [...menus].filter(([, parent]) => parent === "nulavio-open-link-in").map(([id]) => id);
+const parents = [...menus.keys()].filter(id => id === "nulavio-open-link-in").length;
+console.log(JSON.stringify({ children, mapped: [...menu.items.keys()], parents }));
+"""
+
+
+@requires_node
+class LinkMenuOverlappingBuildsTest(unittest.TestCase):
+    """#1130 check: the item ids carry the build's number, so a build that resumed after a later one had started
+    (the first waiting in `list()` while the profiles changed) added its own items beside the later build's: each
+    profile was offered twice, and both sets were in the map. The builds now run one at a time, in order, and a build
+    that is no longer the latest creates nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            ["node", "--input-type=module", "-e", LINK_MENU_DRIVER, str(BACKGROUND)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.menu = json.loads(done.stdout)
+
+    def test_the_menu_offers_each_other_profile_once(self):
+        children = sorted(self.menu["children"])
+        self.assertEqual(len(children), 2, self.menu)
+        self.assertEqual({c.rsplit(":", 1)[1] for c in children}, {"2", "3"}, self.menu)
+        self.assertEqual(self.menu["parents"], 1, self.menu)
+
+    def test_the_map_names_only_the_items_shown(self):
+        self.assertEqual(len(self.menu["mapped"]), 2, self.menu)
+        self.assertEqual(sorted(self.menu["mapped"]), sorted(self.menu["children"]), self.menu)
+
+
 class ReplacedProfileSourceTest(unittest.TestCase):
     """#1130 review: the unlock page kept its "Open" button after a send refused as "invalid-profile" (its profile
     gone, or its id now another's), and Settings' rule row took the avatar of whichever profile had the id."""
