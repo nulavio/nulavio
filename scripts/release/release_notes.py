@@ -38,12 +38,24 @@ def version_key(tag: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
     return tuple(int(n) for n in match[1].split(".")), tuple(int(n) for n in match[2].split("."))
 
 
+# "@name" or "@org/team" where GitHub would read a mention, with the author's own backticks around it.
+HANDLE = re.compile(r"(`?)(?<![A-Za-z0-9_])(@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)(?![A-Za-z0-9_-])\1")
+
+
 def safe_text(text: str) -> str:
     # GitHub links "@name", "@org/team" and the entity "&#64;name" as mentions, notifies the account and
-    # lists it under the release's Contributors (v161.0-0.1). A word joiner (U+2060) after every "@" is
-    # invisible on the page and not linked, by a test render through GitHub's markdown API (2026-11-30).
-    text = html.escape(text, quote=False).replace("@", "@\u2060")
-    return re.sub(r"([\\`*_[\]<>])", r"\\\1", text)
+    # lists it under the release's Contributors (v161.0-0.1). Such a word goes in a code span, which is
+    # not linked and copies as written (the assistant's "@ia" keyword is looked up exactly as typed). Any
+    # other "@" gets a word joiner (U+2060) after it, invisible and not linked either. Both checked with
+    # test renders through GitHub's markdown API (2026-11-30).
+    parts = []
+    for index, part in enumerate(HANDLE.split(text)):
+        if index % 3 == 2:
+            parts.append(f"`{part}`")  # only name characters: nothing in it needs escaping in a code span
+        elif index % 3 == 0:
+            part = html.escape(part, quote=False).replace("@", "@\u2060")
+            parts.append(re.sub(r"([\\`*_[\]<>])", r"\\\1", part))
+    return "".join(parts)
 
 
 def changes(repo: Path, commit: str, tag: str, repository: str) -> str:
