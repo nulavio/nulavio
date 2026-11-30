@@ -19,6 +19,7 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   NulavioProfiles: "resource://builtin-addons/nulavio-shell/modules/NulavioProfiles.sys.mjs",
   NulavioRouting: "resource://builtin-addons/nulavio-shell/modules/NulavioRouting.sys.mjs",
+  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   SelectableProfileService: "resource:///modules/profiles/SelectableProfileService.sys.mjs",
   callTool: "resource://builtin-addons/nulavio-shell/modules/NulavioTools.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
@@ -293,7 +294,12 @@ class Vault {
     return { opened: (await lazy.NulavioProfiles.switchTo(Number(profileId))).action };
   }
 
-  /** The page shown instead of a locked profile: never the site, never the profile itself. */
+  /**
+   * The page shown instead of a locked profile: never the site, never the profile itself. In a normal window, a new
+   * one when only private ones are open, as routing opens its held-link pages (#670): it may carry a held link, and
+   * its caller may have waited (routing reads the profile first), so the last window used may be another, private one
+   * (#1066 review, round 2). With permanent private browsing every window is private, and any of them is used.
+   */
   async openUnlockPage(profileId, url = null, source = null) {
     const win = Services.wm.getMostRecentBrowserWindow();
     const policy = WebExtensionPolicy.getByID(SHELL_ID);
@@ -305,7 +311,8 @@ class Vault {
       // The page gets only an id for the link: it reads the link and the profile from the routing module.
       params.set("h", lazy.NulavioRouting.hold("vault/unlock.html", { u: url, p: Number(profileId), src: source }));
     }
-    win.openTrustedLinkIn(`${policy.getURL("vault/unlock.html")}?${params}`, "tab");
+    const forceNonPrivate = !lazy.PrivateBrowsingUtils.permanentPrivateBrowsing;
+    win.openTrustedLinkIn(`${policy.getURL("vault/unlock.html")}?${params}`, "tab", { forceNonPrivate });
   }
 }
 

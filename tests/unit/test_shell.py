@@ -300,6 +300,9 @@ class PrivilegedApiTest(unittest.TestCase):
             "invalid-profile",
             "invalid-url",
             "locked",
+            # "That profile was not opened: Nulavio could not check or settle the state of its protection now": the
+            # profile panel's switchTo() and routing's openIn() refuse the same staged profile with it (#1040).
+            "migrating",
             "name-taken",
             "no-window",
             "not-found",
@@ -809,6 +812,15 @@ class RoutingTest(unittest.TestCase):
         self.assertIn('win.openTrustedLinkIn(url, "tab", { forceNonPrivate })', opener)
         self.assertIn("this.#openFrom(await this.#browserWindow(), url);", routing)
         self.assertIn("await this.#openInNormalWindow(url); // held at start-up", routing)
+        # The Vault's own opener of the unlock page (the link menu, the held-link pages' "Unlock and open" and "Try
+        # again", the engine's menus): its callers may wait first, so the last window used may be a private one
+        # (#1066 review, round 2).
+        vault = module_text("NulavioVault.sys.mjs")
+        opener = vault[vault.index("async openUnlockPage(") :]
+        opener = opener[: opener.index("\n  }\n")]
+        self.assertEqual(len(re.findall(r"openTrustedLinkIn\(", vault)), 1, vault)
+        self.assertIn("const forceNonPrivate = !lazy.PrivateBrowsingUtils.permanentPrivateBrowsing;", opener)
+        self.assertIn('"tab", { forceNonPrivate });', opener)
 
     def test_rules_are_never_inferred(self):
         # Only the settings page, the toolbar selector and the ask page create or change rules.
@@ -1087,8 +1099,12 @@ class LastTabCloseTest(unittest.TestCase):
         # "Open in …", "Try again" and "Unlock and open" send the link, then close the tab. When only the close
         # fails, the buttons that send it stay off for good; "Don't open" (which only closes) comes back.
         text = (SHELL / "routing" / "page.js").read_text(encoding="utf-8")
-        sends = [m.start() for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage)\(", text)]
-        self.assertEqual(len(sends), 3)
+        # Each sends through openOrUnlock (routing/reach.js, #1040 review): openIn, then the unlock page when locked.
+        sends = [
+            m.start()
+            for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage|openOrUnlock)\(", text)
+        ]
+        self.assertEqual(len(sends), 2)
         for start in sends:
             after = text[start:]
             with self.subTest(call=after[: after.index("(")]):
