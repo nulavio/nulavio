@@ -42,8 +42,12 @@ MESSAGES = {
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
     # What is at P.plaintext-migrating is not a protection's set-aside files (storage.UnsafeStaging, #1032): said with
     # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
-    "staging-refused": "{entry} is {what}, not this profile's files set aside by a protection, so it is not used and "
-    "nothing was changed: move it away (or unmount it, if it is mounted), and the profile can be used again",
+    # Unmounting alone is never said to be enough (#1121 review): the folder under a mount is a folder of the user's,
+    # which recover_interrupted() takes for a protection's and undoes over P. Not "nothing was changed" either: P.vault
+    # may have been made 0700 first (Container.check_root).
+    "staging-refused": "{entry} is {what}, not this profile's files set aside by a protection, so it is left as it is "
+    "and not used: move it away and the profile can be used again (if it is mounted, unmount it and move away the "
+    "folder under it too, unless that folder holds this profile's files)",
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",
@@ -170,7 +174,8 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
         try:
             return profiles.unlock(prof, keyring=keyring())
         except VaultError as exc:
-            if "password" not in methods:
+            # An entry refused beside the profile refuses the password the same way: said once (#1121 review).
+            if "password" not in methods or exc.code == "staging-refused":
                 raise
             _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:

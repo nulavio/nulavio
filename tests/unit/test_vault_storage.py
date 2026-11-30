@@ -2784,6 +2784,34 @@ class VaultFolderTest(StorageCase):
                     self.assertTrue(storage.Container(prof.path).vault_path.exists())
                     self.assertEqual((root / storage.MIGRATED).exists(), marker)
 
+    def test_a_mount_at_the_staging_path_is_said_to_be_mounted_whatever_its_root_is(self):
+        # #1121 review: a bind-mounted file there, or a mount whose root is another user's (an ext4 volume's root), was
+        # said to be "a file" or "a folder of another user's", read before the mount table: a mount point, which cannot
+        # be moved away before it is unmounted. A confirmed mount is said first now; a table that cannot be read leaves
+        # a file or another user's folder as it is (known: not a protection's either way), refused as before.
+        def unreadable(*, strict=False):
+            if strict:
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+            return []
+
+        for root_kind in ("a file", "a folder of another user's"):
+            _prof, staging = self._interrupted_protection(f"mounted-{root_kind[2:6]}", key_file=False)
+            if root_kind == "a file":
+                shutil.rmtree(staging)
+                staging.write_text("a file bind-mounted there")
+                owner = contextlib.nullcontext()
+            else:
+                owner = mock.patch.object(storage.os, "getuid", return_value=os.getuid() + 1)
+            row = b"36 35 0:99 / " + mount_field(staging) + b" rw,nosuid - ext4 /dev/sdb1 rw"
+            for table, what in (("a mount", "a mounted file system"), ("unreadable", root_kind)):
+                with self.subTest(root_kind, table=table), self._mount_table(row), owner:
+                    context = contextlib.nullcontext()
+                    if table == "unreadable":
+                        context = mock.patch.object(storage, "mountinfo_lines", side_effect=unreadable)
+                    with context, self.assertRaises(storage.UnsafeStaging) as ctx:
+                        storage._staged_folder(staging)
+                    self.assertEqual((ctx.exception.code, ctx.exception.what), ("staging-refused", what))
+
     def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
         # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
         # profile put back, as before (with a real volume: InterruptedMigrationTest.test_a_killed_copy_is_undone_...).
@@ -3994,6 +4022,42 @@ class InterruptedMigrationTest(StorageCase):
             code = launcher_cli.main(["run", "--profile", "eio"])
         self.assertEqual((code, run.call_count), (1, 0))
         self.assertEqual(stderr.getvalue(), f"nulavio: {vault_cli.MESSAGES['storage-failed']}\n")
+
+    def test_the_refusal_never_says_that_unmounting_alone_is_enough(self):
+        # #1121 review: "move it away (or unmount it)" told the person that unmounting a file system mounted there was
+        # enough. The folder under it is a folder of the user's, which recover_interrupted() takes for a protection's
+        # files: without the marker of a complete copy, the next use deleted P (and P.vault) and put that folder in its
+        # place. The words say to move away the folder under it too, unless it holds the profile's files. Nor do they
+        # say that nothing was changed: Container.check_root() may have made P.vault 0700 first.
+        said = vault_cli.staging_refused(self.tmp / "work.plaintext-migrating", "a mounted file system")
+        self.assertNotIn("\n", said)
+        self.assertIn("move it away", said)
+        self.assertNotIn("or unmount it", said)
+        self.assertIn("unmount it and move away the folder under it too, unless that folder holds this profile's files", said)
+        self.assertNotIn("nothing was changed", said)
+
+    def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):
+        # #1121 review: an entry put at P.plaintext-migrating between `nulavio run`'s first look and the keyring's
+        # unlock was said, then "asking for the password instead": the password is refused at the same check before it
+        # is read, and with no terminal the run ended with a second message to unlock in a terminal. Said once now.
+        prof = profile.create("keyed")
+        envelope = mock.Mock(method="os-keyring")
+        password = mock.Mock(method="password")
+        box = mock.Mock()
+        box.load_vault.return_value.envelopes.return_value = [envelope, password]
+        refused = storage.UnsafeStaging("a link", self.staging(prof.path))
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(vault_cli.profiles, "container", return_value=box),
+            mock.patch.object(vault_cli.profiles, "unlock", side_effect=refused) as unlock,
+            mock.patch.object(vault_cli, "keyring"),
+            mock.patch.object(vault_cli, "read_secret") as read_secret,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(storage.UnsafeStaging) as ctx,
+        ):
+            vault_cli.unlock_for_run(prof)
+        self.assertIs(ctx.exception, refused)
+        self.assertEqual((unlock.call_count, read_secret.call_count, stderr.getvalue()), (1, 0, ""))
 
 
 INTERRUPTED_REKEY = """

@@ -494,6 +494,26 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertIn("{ $entry }", line)
                 self.assertNotIn("nulavio vault", line)
 
+    def test_the_staging_refused_words_never_say_that_unmounting_alone_is_enough(self):
+        """#1121 review: "Move it away (or unmount it)" told the person that unmounting was enough. The folder under a
+        mount is a folder of the user's, which the launcher's undo takes for a protection's files and puts in P's place:
+        the words say to move it away too, unless it holds the profile's files. Nor do they say that nothing was
+        changed (the helper's `status` may have made P.vault 0700 first). The chooser's notice and the pages' error."""
+        said = {"en-US": "move away the folder under it too, unless that folder holds this profile's files",
+                "pt-BR": "mova também a pasta que fica por baixo, a menos que ela guarde os arquivos deste perfil"}  # fmt: skip
+        unsaid = {"en-US": ("or unmount it", "Nothing was changed"), "pt-BR": ("ou desmonte-o", "Nada foi alterado")}
+        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8")
+            )
+            for name, line in (("chooser", notice), ("pages", messages["err_staging_refused"]["message"])):
+                with self.subTest(locale, words=name):
+                    self.assertIn(said[locale], line)
+                    for words in unsaid[locale]:
+                        self.assertNotIn(words, line)
+
     def test_the_unfinished_protection_notice_names_no_command_that_misses_the_profile(self):
         """#1028 review: bare `nulavio vault status` settles only the launcher's own profiles, not one made in the browser,
         and run on a staging path that is not a folder it would undo through it. The notice names no command."""

@@ -120,21 +120,25 @@ def _staged_folder(staging: Path) -> bool:
         raise UnsafeStaging(f"an entry that cannot be read ({type(exc).__name__})", staging, known=False) from None
     if stat.S_ISLNK(st.st_mode):
         raise UnsafeStaging("a link", staging)
-    if not stat.S_ISDIR(st.st_mode):
-        raise UnsafeStaging("a file", staging)
-    if st.st_uid != os.getuid():
-        raise UnsafeStaging("a folder of another user's", staging)
     # A file system mounted there (the user's SSHFS, a bind mount) has a folder of the user's as its root, and the undo
     # deleted P and P.vault before the rename of that mount point failed (EBUSY), or the "finished" branch deleted the
     # files in it (#1068 review, round 2). The rename that makes the staged folder fails on a mount point, so a protection
     # never leaves one there. Read by the mount table's mount point field alone (no type, source or id: #1017), and
-    # strictly: a table that cannot be read is no proof that nothing is mounted there.
+    # strictly: a table that cannot be read is no proof that nothing is mounted there. Read before what the entry is, so
+    # that a mounted file or a mount whose root is another user's is said to be mounted, which cannot be moved away
+    # before it is unmounted (#1121 review); a table that cannot be read leaves a file or another user's folder as it is.
     try:
         mounted = str(staging.parent.resolve() / staging.name) in mounted_paths(strict=True)
     except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop above it, on Python 3.11 and 3.12
-        raise UnsafeStaging(f"a folder whose mounts cannot be checked ({type(exc).__name__})", staging, known=False) from None
-    if mounted:
+        mounted = exc
+    if mounted is True:
         raise UnsafeStaging("a mounted file system", staging)
+    if not stat.S_ISDIR(st.st_mode):
+        raise UnsafeStaging("a file", staging)
+    if st.st_uid != os.getuid():
+        raise UnsafeStaging("a folder of another user's", staging)
+    if mounted is not False:
+        raise UnsafeStaging(f"a folder whose mounts cannot be checked ({type(mounted).__name__})", staging, known=False)
     return True
 
 
