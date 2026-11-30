@@ -152,12 +152,15 @@ class ReleaseNotesTest(unittest.TestCase):
         self.commit("fix(search): keep the assistant's @ia keyword from every search engine (#772)")
         self.commit("docs: ask @nulavio/team (or `@ia`), not &#64;someone or a@example.invalid, @_x.")
         self.commit("docs: GitHub reads $`@ia`$ and $@ia$ as math, and links a name in the first")
+        self.commit("docs: a whole team stays together, @nulavio/team$ and @nulavio/team` too")
         result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("keep the assistant's `@ia` keyword", result.stdout)
         self.assertIn("ask `@nulavio/team` (or `@ia`), not &amp;#64;someone or a@\u2060example.invalid, `@_x`.", result.stdout)
         self.assertIn("reads $\\`@\u2060ia\\`$ and $@\u2060ia$ as math", result.stdout)
-        span_pattern = re.compile(r"(?<![$\\])`@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?`(?!\$)")
+        # Not "`@nulavio`/team$": a team handle that fails the guard falls back whole, not as its org.
+        self.assertIn("together, @\u2060nulavio/team$ and @\u2060nulavio/team\\` too", result.stdout)
+        span_pattern = re.compile(r"(?<![$\\])`@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?`(?![$/])")
         for sign in re.finditer(r"@|&#64;|&#x40;", result.stdout, re.IGNORECASE):
             self.assertEqual(sign[0], "@")
             joined = result.stdout[sign.end() : sign.end() + 1] == "\u2060"

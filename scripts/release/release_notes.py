@@ -40,7 +40,10 @@ def version_key(tag: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
 
 # "@name" or "@org/team" where GitHub would read a mention, with the author's own backticks around it. Not
 # next to a "$" or a stray backtick: GitHub reads "$`...`$" as math (even with "\$") and links a name in it.
-HANDLE = re.compile(r"(?<![$`])(`?)(?<![A-Za-z0-9_])(@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)(?![A-Za-z0-9_-])\1(?![$`])")
+# A team handle that fails this never shrinks to its org: "@org" before a "/team" is not a match.
+HANDLE = re.compile(
+    r"(?<![$`])(`?)(?<![A-Za-z0-9_])(@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)(?![A-Za-z0-9_-]|/[A-Za-z0-9_-])\1(?![$`])"
+)
 
 
 def safe_text(text: str) -> str:
