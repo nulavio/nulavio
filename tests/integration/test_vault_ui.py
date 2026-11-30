@@ -87,13 +87,7 @@ class VaultUiTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         try:
-            for path in cls.session.tmp.rglob("*.vault"):
-                mountpoint = path.with_name(path.name[: -len(".vault")])
-                box = storage.Container(mountpoint)
-                if box.mounted():
-                    box.unmount()
-            for dirpath, _d, _f in os.walk(cls.session.tmp):
-                os.chmod(dirpath, 0o700)
+            # The engines first, those on a volume too, then each volume, then the folder (harness, #1038).
             cls.session.cleanup()
         finally:
             cls.server.__exit__(None, None, None)
