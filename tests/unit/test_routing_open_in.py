@@ -6,6 +6,10 @@ unlock all go through openIn. It sends the link with the routed flag, so no rule
 tracks no routed arrival, and its band never says "Aberto pela sua regra" for it, even in the profile the site's rule
 names. A rule's own send and the default destination's are still tracked, for their notices (D-UX19, UX6). The real
 engine runs this in tests/integration/test_routing.py (test_07b, test_04b, test_24).
+
+openIn and a rule's launch read an interrupted protection beside the profile (`P.plaintext-migrating`, #1023) as the
+engine's menus and the chooser do, through the real NulavioProfiles module (#1040); the driver plays the Vault
+helper's `status` as tests/lib/profiles_launch_driver.mjs does for the menus (tests/unit/test_profiles_launch.py).
 """
 
 from __future__ import annotations
@@ -24,24 +28,31 @@ from node_tool import requires_node  # noqa: E402
 
 MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioRouting.sys.mjs"
 ROUTER = ROOT / "browser" / "shell" / "modules" / "NulavioRouter.sys.mjs"
+PROFILES = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
 ROUTED_FLAG = re.search(r'export const ROUTED_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
 ROUTE_BY_FLAG = re.search(r'export const ROUTE_BY_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
 EXPLICIT = [f"--{ROUTED_FLAG}", f"--{ROUTE_BY_FLAG}", "explicit"]
 LINK = ["-new-tab", "https://bank.example/page"]
+STARTED_EXPLICIT = ["--profile", "/profiles/other", *EXPLICIT, *LINK]
+STARTED_BY_RULE = ["--profile", "/profiles/other", f"--{ROUTED_FLAG}", *LINK]
+
+
+def drive() -> dict:
+    done = subprocess.run(
+        ["node", str(ROOT / "tests" / "lib" / "routing_open_in_driver.mjs"), str(MODULE), str(ROUTER), str(PROFILES)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(done.stdout)
 
 
 @requires_node
 class OpenInTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        done = subprocess.run(
-            ["node", str(ROOT / "tests" / "lib" / "routing_open_in_driver.mjs"), str(MODULE), str(ROUTER)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        )
-        cls.cases = json.loads(done.stdout)
+        cls.cases = drive()
 
     def test_a_running_profile_gets_the_link_marked_explicit(self):
         case = self.cases["running"]
@@ -69,6 +80,11 @@ class OpenInTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual((self.cases[name]["sent"], self.cases[name]["started"]), ([], []), self.cases[name])
 
+    def test_with_nothing_staged_the_vault_helper_is_never_asked(self):
+        for name in ("running", "cold", "unlocked", "current", "locked", "agent", "not_web"):
+            with self.subTest(name):
+                self.assertEqual((self.cases[name]["helper"], self.cases[name]["logged"]), ([], []), self.cases[name])
+
     def test_the_receiving_profile_does_not_track_it_as_a_routed_arrival(self):
         """What openIn sent, handed to the other profile's command-line handler: the flags are taken, the link is left
         for the browser to open, and no arrival is tracked, so arrivedBy() credits it to no rule."""
@@ -84,6 +100,142 @@ class OpenInTest(unittest.TestCase):
                 self.assertEqual(received["left"], LINK, received)
                 self.assertTrue(received["tracked"], received)
                 self.assertEqual(received["listened"], ["TabOpen"], received)
+
+
+@requires_node
+class OpenInInterruptedProtectionTest(unittest.TestCase):
+    """#1040: openIn read only the lock state and refused only "locked". With a protection's files staged at
+    `P.plaintext-migrating`, a profile that reads as plain (stopped before `P.vault` was written) or as unlocked (a
+    launcher killed during the copy, its volume still mounted at P) got an engine on P or on the half-copied volume."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()
+
+    def assert_nothing_sent(self, case: dict) -> None:
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+        self.assertIsNone(case["answer"], case)
+
+    def test_the_helper_settles_it_first_and_an_undone_profile_takes_the_link(self):
+        case = self.cases["staged_plain_undone"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["answer"], case["started"], case["sent"]), ({"action": "started"}, [STARTED_EXPLICIT], []), case)
+        case = self.cases["staged_unlocked_undone"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual(case["answer"], {"action": "delivered"}, case)
+        self.assertEqual([s["args"] for s in case["sent"]], [[*EXPLICIT, *LINK]], case)
+
+    def test_a_finished_protection_is_locked_and_refused_as_locked(self):
+        """Finished by `status`: the profile is locked, and openIn's caller offers the unlock page, as for any locked one."""
+        case = self.cases["staged_unlocked_finished"]
+        self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], False, "locked"), case)
+        self.assert_nothing_sent(case)
+
+    def test_a_protection_the_helper_does_not_settle_is_refused(self):
+        """Left as it was (another run holds the protection's lock), refused (another file system at P), or the helper
+        failed (the Vault's tools missing): "migrating", which the pages word (err_migrating), and nothing sent."""
+        expected = {
+            "staged_plain_left": "migrating",
+            "staged_unlocked_left": "migrating",
+            "staged_plain_refused": "storage-failed",
+            "staged_tools_missing": "helper-failed",
+        }
+        for name, code in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], True, "migrating"), case)
+                self.assert_nothing_sent(case)
+                self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {code}"], case)
+
+    def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
+        """#1032: the helper's undo would take a file or a link there for the profile's files."""
+        for name in ("staged_file", "staged_link"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assert_nothing_sent(case)
+
+    def test_a_profile_that_is_open_already_is_reused_without_the_helper(self):
+        """Its engine gets the link through the remote service, as today; `status` would undo under that engine."""
+        case = self.cases["staged_open"]
+        self.assertEqual((case["helper"], case["staged"], case["started"]), ([], True, []), case)
+        self.assertEqual(case["answer"], {"action": "delivered"}, case)
+        self.assertEqual([s["args"] for s in case["sent"]], [[*EXPLICIT, *LINK]], case)
+        case = self.cases["staged_plain_stale_lock"]  # a lock left by a crash is no engine: settled as any profile
+        self.assertEqual((case["helper"], case["staged"], case["started"]), (["status"], False, [STARTED_EXPLICIT]), case)
+
+    def test_an_open_profile_whose_engine_does_not_answer_gets_no_engine_beside_it(self):
+        """As the menus since #1043: settled again first; while its lock names a live process nothing starts; once the
+        process is gone, it is settled as any profile."""
+        case = self.cases["staged_open_silent"]
+        self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+        self.assert_nothing_sent(case)
+        case = self.cases["staged_open_exits"]
+        self.assertEqual((case["helper"], case["staged"], case["started"]), (["status"], False, [STARTED_EXPLICIT]), case)
+        case = self.cases["staged_open_exits_left"]
+        self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], True, "migrating"), case)
+        self.assert_nothing_sent(case)
+
+    def test_a_live_lock_beside_a_profile_that_reads_as_locked_is_refused_not_offered_the_unlock_page(self):
+        """An engine runs only on a plain or unlocked profile, so that lock names another process; "locked" would make the
+        link menu open the unlock page, whose `status` reaches the undo (#1043 review, round 3)."""
+        for name in ("staged_open_locked", "staged_file_open_locked"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assert_nothing_sent(case)
+
+
+@requires_node
+class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
+    """#1040: a rule's launch (here a navigation typed in the address bar, which the rule sends to the other profile)
+    read only the lock state too. It settles first now, or holds the link on the blocked page ("could not be opened"),
+    whose "Try again" goes through openIn."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["rule"]
+
+    def assert_held(self, case: dict) -> None:
+        self.assertTrue(case["taken"], case)
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], ["routing/blocked.html"]), case)
+
+    def test_without_anything_staged_a_rule_launches_or_offers_the_unlock_page_as_before(self):
+        case = self.cases["plain"]
+        self.assertEqual((case["started"], case["pages"], case["helper"]), ([STARTED_BY_RULE], [], []), case)
+        case = self.cases["locked"]
+        self.assertEqual((case["started"], case["sent"], case["helper"]), ([], [], []), case)
+        self.assertEqual(case["pages"], ["vault/unlock.html"], case)
+
+    def test_the_helper_settles_it_first(self):
+        case = self.cases["staged_plain_undone"]
+        self.assertEqual((case["helper"], case["staged"], case["pages"]), (["status"], False, []), case)
+        self.assertEqual(case["started"], [STARTED_BY_RULE], case)
+        case = self.cases["staged_unlocked_undone"]
+        self.assertEqual((case["helper"], case["staged"], case["pages"]), (["status"], False, []), case)
+        self.assertEqual([s["args"] for s in case["sent"]], [[f"--{ROUTED_FLAG}", *LINK]], case)
+        for name in ("staged_unlocked_finished", "staged_open_exits_finished"):  # finished: locked, so the unlock page
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+                self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], ["vault/unlock.html"]), case)
+
+    def test_a_protection_that_cannot_be_settled_holds_the_link_without_an_engine(self):
+        for name in ("staged_plain_left", "staged_unlocked_left", "staged_tools_missing"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
+                self.assert_held(case)
+        for name in ("staged_file", "staged_link", "staged_open_silent", "staged_open_locked"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), ([], True), case)
+                self.assert_held(case)
+
+    def test_a_profile_that_is_open_already_gets_the_link_without_the_helper(self):
+        case = self.cases["staged_open"]
+        self.assertEqual((case["helper"], case["staged"], case["started"], case["pages"]), ([], True, [], []), case)
+        self.assertEqual([s["args"] for s in case["sent"]], [[f"--{ROUTED_FLAG}", *LINK]], case)
 
 
 if __name__ == "__main__":

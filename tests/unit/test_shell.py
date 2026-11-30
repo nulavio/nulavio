@@ -300,6 +300,9 @@ class PrivilegedApiTest(unittest.TestCase):
             "invalid-profile",
             "invalid-url",
             "locked",
+            # "That profile was not opened: Nulavio could not check or settle the state of its protection now": the
+            # profile panel's switchTo() and routing's openIn() refuse the same staged profile with it (#1040).
+            "migrating",
             "name-taken",
             "no-window",
             "not-found",

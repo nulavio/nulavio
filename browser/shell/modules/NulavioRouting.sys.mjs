@@ -386,15 +386,47 @@ class NulavioRoutingClass {
     if (!profile) {
       fail("invalid-profile");
     }
-    if ((await lazy.profileLockState(profile.path)) === "locked") {
+    const reach = await this.#reachable(profile);
+    if (reach === "locked") {
       fail("locked");
     }
-    return { action: this.#launchRouted(profile, spec, "explicit") };
+    return { action: await this.#launchRouted(profile, spec, "explicit", reach) };
   }
 
-  /** `by`: null for a rule, "default" for the default destination (UX6), "explicit" for the person's choice. */
-  #launchRouted(profile, url, by = null) {
+  /**
+   * How a link may reach this profile, read as the Shell's other launches read it (#1040): first an interrupted
+   * protection beside it (NulavioProfiles.settledForLaunch, the chooser's and the engine's menus' reading: a folder
+   * at `P.plaintext-migrating` is settled by the Vault helper's `status`, an open profile is only reached, anything
+   * else there is refused without the helper, #1032), then its lock state. "start" or "reuse" (open already: only
+   * through the remote service), or "locked": no engine on it, the caller refuses or offers the unlock page. Fails
+   * with "migrating" when the protection cannot be settled now, and when a profile taken for open reads as locked: an
+   * engine runs only on a plain or unlocked one, so its lock names some other process, and no unlock page opens
+   * either, whose `status` would reach the undo #settled kept the staged entry from (#1043 review, round 3).
+   */
+  async #reachable(profile) {
+    const settled = await lazy.NulavioProfiles.settledForLaunch(profile);
+    if (!settled) {
+      fail("migrating");
+    }
+    if ((await lazy.profileLockState(profile.path)) === "locked") {
+      if (settled === "reuse") {
+        fail("migrating");
+      }
+      return "locked";
+    }
+    return settled;
+  }
+
+  /**
+   * `by`: null for a rule, "default" for the default destination (UX6), "explicit" for the person's choice. `reach`:
+   * what #reachable answered for the profile just before. Fails with "locked" for a profile that reads as locked when
+   * it is read again.
+   */
+  async #launchRouted(profile, url, by, reach) {
     refuseInAgentEngine();
+    if (reach !== "start" && reach !== "reuse") {
+      fail("migrating"); // not read through #reachable: nothing is started
+    }
     const service = lazy.SelectableProfileService;
     const marker = by === "default" || by === "explicit" ? [`--${ROUTE_BY_FLAG}`, by] : [];
     const args = [`--${ROUTED_FLAG}`, ...marker, "-new-tab", url];
@@ -403,6 +435,19 @@ class NulavioRoutingClass {
       return "delivered";
     } catch {
       // No running instance of that profile: start one (argument list, no shell).
+    }
+    if (reach === "reuse") {
+      // Open when it was read, with a protection's files staged beside it, and its engine did not answer (it exited,
+      // or its remote service is not there): read again before anything starts. Nothing starts beside a lock that
+      // still names a live process; once that process is gone, it is settled as any profile (#1043 review).
+      const again = await this.#reachable(profile);
+      if (again === "locked") {
+        fail("locked");
+      }
+      if (again !== "start") {
+        fail("migrating");
+      }
+      return this.#launchRouted(profile, url, by, again);
     }
     service.execProcess(["--profile", profile.path, ...args]);
     return "started";
@@ -832,17 +877,25 @@ class NulavioRoutingClass {
       await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "missing", src: source, by });
       return;
     }
-    if ((await lazy.profileLockState(profile.path)) === "locked") {
+    // An interrupted protection beside it is settled first, or the link is held here: never an engine on its folder
+    // while one is staged (#1040). Refused, the blocked page says the profile could not be opened.
+    let failed = null;
+    try {
+      const reach = await this.#reachable(profile);
+      if (reach !== "locked") {
+        await this.#launchRouted(profile, url, by, reach);
+        return;
+      }
+    } catch (e) {
+      failed = e;
+    }
+    if (!failed || (failed instanceof RoutingError && failed.code === "locked")) {
       // Never start an engine on a locked profile: offer to unlock it here, without loading the site.
       await this.#openPage("vault/unlock.html", { p: profile.id, u: url, src: source });
       return;
     }
-    try {
-      this.#launchRouted(profile, url, by);
-    } catch (e) {
-      console.error("Nulavio routing: could not open the target profile", e);
-      await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id });
-    }
+    console.error("Nulavio routing: could not open the target profile", failed);
+    await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id });
   }
 
   /** Any browser window, private or not, once there is one (at start-up the first may not be open yet). */
