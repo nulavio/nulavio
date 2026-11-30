@@ -194,15 +194,27 @@ def _generation(meta: dict) -> int | None:
     return None
 
 
+def _shown(value: Any) -> str:
+    """A key file's value for a log message: a list or an object is shown by its kind only, because one nested deep
+    enough to parse still raised RecursionError when made into text, out of `load()` (#1024)."""
+    if value is None or isinstance(value, (str, int, float)):
+        return str(value)
+    return type(value).__name__
+
+
 def _drop_stale_backup(path: Path, meta: dict) -> None:
     """Remove a .bak older than vault.json: versions up to 160.0-0.1 kept the previous
-    file there, with envelopes that had been removed or replaced (audit V2)."""
+    file there, with envelopes that had been removed or replaced (audit V2).
+
+    A copy that is no older one Nulavio wrote is left in place, never an error: a generation of JSON 1e309 (infinity)
+    raises OverflowError from int(), and one nested too deep for the JSON decoder RecursionError (#1024). `load()`
+    never uses such a copy: it does not parse, or its generation is no whole number."""
     backup = path.with_suffix(path.suffix + ".bak")
     try:
         old = json.loads(backup.read_text(encoding="utf-8"))
         if int(old.get("generation", 0)) < int(meta.get("generation", 0)):
             backup.unlink()
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         pass
 
 
@@ -257,12 +269,12 @@ class Vault:
         for candidate in (path, path.with_suffix(path.suffix + ".bak")):
             try:
                 meta = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):  # nested too deep for the decoder: does not parse (#1024)
                 continue
             if not isinstance(meta, dict) or meta.get("format") != FORMAT:
                 continue
             if meta.get("version") != VERSION or meta.get("suite") != SUITE:
-                raise VaultError("unsupported-version", f"{meta.get('version')}/{meta.get('suite')}")
+                raise VaultError("unsupported-version", f"{_shown(meta.get('version'))}/{_shown(meta.get('suite'))}")
             if not _well_formed(meta):
                 if candidate == path:
                     damaged = _generation(meta)
