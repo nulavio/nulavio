@@ -33,6 +33,11 @@ def instant_wait(predicate, timeout=0.0, interval=0.0):
     return predicate()
 
 
+def xdotool_done(cmd, *_):
+    """What an xdotool command that succeeded gives back (confirm() reads its status)."""
+    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+
 def polling_wait(predicate, timeout=0.0, interval=0.0):
     """harness.wait_until without the clock: up to ten reads."""
     for _ in range(10):
@@ -130,7 +135,7 @@ class WatcherTest(unittest.TestCase):
 
         watcher.query = windows
         with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: calls.append(cmd)),
+            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd, calls.append(cmd))),
             mock.patch.object(spike.time, "sleep", lambda s: None),
         ):
             watcher.run()
@@ -150,7 +155,7 @@ class WatcherTest(unittest.TestCase):
 
         watcher.query = windows
         with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: None),
+            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
             mock.patch.object(spike.time, "sleep", lambda s: None),
         ):
             watcher.run()
@@ -168,7 +173,7 @@ class WatcherTest(unittest.TestCase):
 
         watcher.query = windows
         with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: None),
+            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
             mock.patch.object(spike.time, "sleep", lambda s: None),
             mock.patch.object(spike.harness, "wait_until", instant_wait),
         ):
@@ -194,7 +199,7 @@ class WatcherTest(unittest.TestCase):
         watcher.query = windows
         watcher.screenshot = lambda label: order.append(f"screenshot {label}")
         with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: order.append(f"{cmd[1]} {cmd[-1]}")),
+            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd, order.append(f"{cmd[1]} {cmd[-1]}"))),
             mock.patch.object(spike.time, "sleep", lambda s: None),
         ):
             watcher.run()
@@ -391,7 +396,7 @@ class RoundOneReviewTest(unittest.TestCase):
             self.assertEqual(watcher.query(), {})  # a search that finds nothing
         watcher.query = lambda timeout=60: None
         with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: None),
+            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
             mock.patch.object(spike.harness, "wait_until", instant_wait),
         ):
             self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
@@ -618,7 +623,7 @@ class RoundTwoReviewTest(unittest.TestCase):
         looks = iter([{"7": "KeePassXC - Association"}, {}])  # the wait's last poll, then the look after it
         watcher.query = lambda timeout=60: next(looks)
         with (
-            mock.patch.object(spike, "run", lambda cmd, **kw: None),
+            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
             mock.patch.object(spike.harness, "wait_until", instant_wait),
         ):
             self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
@@ -759,8 +764,9 @@ class ReconnectLoopTest(unittest.TestCase):
         """main() with `state` as the extension's view after the association and a clock that `sleep` moves by `step`
         seconds; the popup says "is connected" once `connected_after` reconnects were sent. Returns (sent, report).
 
-        A reconnect gives `reconnect_result` back and moves the clock by `reconnect_takes` seconds; a popup that is not
-        connected says `after_popup` (NOT_CONFIGURED by default); `stored` is what the wait for the stored key finds.
+        A reconnect gives `reconnect_result` back (raises it, when it is an exception) and moves the clock by
+        `reconnect_takes` seconds; a popup that is not connected says `after_popup` (NOT_CONFIGURED by default);
+        `stored` is what the wait for the stored key finds.
         `popup(label)` replaces popup_state and the real settle_popup runs. `raises` is the exception main() ends
         with, or None when it must return (its status is then in self.status)."""
         clock = [0.0]
@@ -797,6 +803,8 @@ class ReconnectLoopTest(unittest.TestCase):
             def execute_async(self, script, args=None):
                 sent.append(script)
                 clock[0] += reconnect_takes
+                if isinstance(reconnect_result, BaseException):
+                    raise reconnect_result  # Marionette's own failure, after the script may have run
                 return reconnect_result
 
             def execute(self, script, args=None):
@@ -1231,6 +1239,44 @@ class AfterAssociationTest(unittest.TestCase):
         self.assertNotIn("autofill", report["steps"])
         self.assertIn("not stored", report["steps"]["skipped_after_association"])
         self.assertIn("diagnostics_at_failure", report)
+
+
+class Pr1030RoundOneTest(unittest.TestCase):
+    """OpenCodeReview's round 1 on #1030: each test fails on its head 6635bc24."""
+
+    run_main = RoundOneReviewTest.run_main
+    run_loop = ReconnectLoopTest.run_loop
+
+    def test_a_dialog_taken_before_the_first_press_stops_that_press(self):
+        # The watcher takes a dialog after the loop first read the count and before its first hold of the lock.
+        result, events = ConnectLoopClaimsTest.flow(self, taken_at=1)
+        self.assertEqual(events, ["taken"])
+        self.assertEqual((result["answered"], result["attempts"]), (True, 0))
+        self.assertIn("before any press", result["log"][-1])
+
+    def test_an_xdotool_command_that_exits_with_an_error_is_noted(self):
+        watcher = spike.DialogWatcher({})
+        sent = []
+
+        def run(cmd, stdin="", env=None, timeout=60):
+            sent.append(cmd[1])
+            failed = cmd[1] == "type"
+            return subprocess.CompletedProcess(cmd, 1 if failed else 0, stdout="", stderr="XGetInputFocus failed\n" * failed)
+
+        watcher.query = lambda timeout=60: {}
+        with mock.patch.object(spike, "run", run), mock.patch.object(spike.harness, "wait_until", instant_wait):
+            self.assertEqual(watcher.confirm("7", [spike.KEY_NAME, "Return"]), "closed")
+        self.assertEqual(sent, ["windowfocus", "type", "key"])  # what is pressed is unchanged; the failure is said
+        notes = [line for line in watcher.timeline if "exited with status" in line]
+        self.assertEqual(len(notes), 1, watcher.timeline)
+        self.assertIn("window 7: xdotool type exited with status 1 XGetInputFocus failed", notes[0])
+
+    def test_a_reconnect_whose_marionette_call_raises_is_kept(self):
+        sent, report = self.run_loop(ReconnectLoopTest.LOST, reconnect_result=TimeoutError("no reply"), raises=TimeoutError)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("no reply", report["error"])
+        self.assertEqual(report["steps"]["reconnect_results"], ["sent, outcome unknown"])
+        self.assertEqual(report["steps"]["reconnects_after_association"], 1)
 
 
 if __name__ == "__main__":

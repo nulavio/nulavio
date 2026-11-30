@@ -7,6 +7,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -130,10 +131,15 @@ class UnitHygieneTest(unittest.TestCase):
             started.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, stdout="Mozilla Firefox 161.0\n", stderr="")
 
-        with mock.patch.dict(os.environ, {"NULAVIO_ENGINE": sys.executable}), mock.patch("subprocess.run", run):
-            self.assertTrue(harness.engine_available())  # the engine is found, and asked for its version
-            self.assertEqual(len(started), 1)
-            load_pwext("pwext_again")
+        # An engine file of the test's own, so the interpreter's path (a Snap's, say) plays no part (round 1 of #1030).
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = Path(tmp) / "nulavio"
+            engine.write_bytes(b"\x7fELF")  # not a script: engine discovery takes it as a binary
+            engine.chmod(0o755)
+            with mock.patch.dict(os.environ, {"NULAVIO_ENGINE": str(engine)}), mock.patch("subprocess.run", run):
+                self.assertTrue(harness.engine_available())  # the engine is found, and asked for its version
+                self.assertEqual(started, [[str(engine.resolve()), "--version"]])
+                load_pwext("pwext_again")
         self.assertEqual(len(started), 1, started)
 
     def test_the_popup_tests_leave_the_environment_as_they_found_it(self):

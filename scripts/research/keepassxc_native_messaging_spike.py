@@ -106,13 +106,19 @@ class DialogWatcher(threading.Thread):
         Nothing else runs between the name and Return: the main thread waits for the stored key from the moment the
         dialog is taken, so a picture of the screen here would spend that wait's time (round 3 of #1012).
 
-        An xdotool command that times out is noted and the dialog is still looked at; the looks are bounded by the
-        dialog's wait, so the watcher always records the dialog's outcome and goes on (#1015, point 7)."""
+        An xdotool command that times out, or that exits with an error status, is noted and the dialog is still looked
+        at (#1015, point 7; round 1 of #1030). Each look gets what is left of the dialog's wait, and at least 1 s so the
+        look after the wait can still ask the display: the watcher records the dialog's outcome about 2 s after the
+        wait at the latest, and goes on."""
+        commands = [["xdotool", "windowfocus", "--sync", wid]]
+        commands += [["xdotool", "type", "--window", wid, "--delay", "40", key] for key in keys[:-1]]
+        commands += [["xdotool", "key", "--window", wid, keys[-1]]]
         try:
-            run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
-            for key in keys[:-1]:
-                run(["xdotool", "type", "--window", wid, "--delay", "40", key], env=self.env)
-            run(["xdotool", "key", "--window", wid, keys[-1]], env=self.env)
+            for cmd in commands:
+                done = run(cmd, env=self.env)
+                if done.returncode != 0:
+                    said = (done.stderr.strip().splitlines() or [""])[-1]
+                    self.note(f"window {wid}: xdotool {cmd[1]} exited with status {done.returncode} {said}"[:200])
         except (OSError, subprocess.SubprocessError) as exc:
             self.note(f"window {wid}: a key press failed: {exc!r}"[:200])
         deadline = time.monotonic() + CONFIRM_WAIT
@@ -228,7 +234,8 @@ def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: 
     `claims` is the lock the watcher takes a dialog under (`DialogWatcher.claims`). The count is read and Connect
     pressed while it is held, and `open_popup(guard)` is given a `guard(action, *args)` that runs a Reload or the
     popup's opening the same way, only while no dialog has been taken since the loop started (False when one has):
-    once the watcher has taken a dialog, nothing presses Connect or Reload or opens the popup again (#1015).
+    once the watcher has taken a dialog, nothing presses Connect or Reload or opens the popup again (#1015), and a
+    dialog taken after the count was first read stops the first press as well (round 1 of #1030).
     """
     log: list[str] = []
     claims = claims or threading.Lock()
@@ -243,7 +250,8 @@ def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: 
 
     def late(attempt: int, when: str):
         if dialogs_answered() > first_count:
-            log.append(f"attempt {attempt}: a dialog came after the last wait, {when}")
+            since = "after the last wait" if attempt > 1 else "before any press"
+            log.append(f"attempt {attempt}: a dialog came {since}, {when}")
             return {"answered": True, "attempts": attempt - 1, "log": log}  # an earlier press brought it
         return None
 
@@ -255,7 +263,7 @@ def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: 
             log.append(f"attempt {attempt}: already connected")
             return {"answered": dialogs_answered() > first_count, "attempts": attempt, "log": log}
         with claims:  # the watcher cannot take a dialog between this look and the press (#1015, point 1)
-            if attempt > 1 and (done := late(attempt, "before Connect")):
+            if done := late(attempt, "before Connect"):
                 return done
             before_press = dialogs_answered()
             pressed = click_connect(state)
@@ -874,10 +882,13 @@ def main() -> int:
                     lost = "is connected" not in after["text"] and lost_connection(state)
                     sent = False
                     if lost and len(reconnects) < 4 and time.monotonic() <= deadline:
-                        result = m.execute_async(RECONNECT)
-                        reconnects.append("delivered" if result is True else f"rejected: {result}"[:200])
+                        # Recorded before it is sent: a Marionette call that raises may still have reached the
+                        # extension, and the report keeps that attempt (round 1 of #1030).
+                        reconnects.append("sent, outcome unknown")
                         report["steps"]["reconnects_after_association"] = len(reconnects)
                         sent = True
+                        result = m.execute_async(RECONNECT)
+                        reconnects[-1] = "delivered" if result is True else f"rejected: {result}"[:200]
                         watcher.note(f"reconnect {reconnects[-1]}: the extension had marked its connection lost")
                     close_popup()
                     # A reconnect sent within the budget gets one more look at the popup, even past the deadline; nothing
