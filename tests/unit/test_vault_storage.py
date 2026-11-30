@@ -4713,6 +4713,9 @@ class UnreadableEngineLockTest(StorageCase):
         result: list = []
         thread = threading.Thread(target=lambda: result.append(profiles.autolock(prof, grace=2.0, poll=0.05)), daemon=True)
         thread.start()
+        # Into the wait, so that the grace period, counted from the first look that cannot read the lock, ends after
+        # the wait's deadline: only the lock seen made can end the wait as "closed" then.
+        time.sleep(0.5)
         self.failing.set()  # unreadable first, then made: no look reads it live in between
         self.assertTrue(self.failed.wait(10), "the watcher never looked at the lock")
         lock.symlink_to(f"127.0.1.1:+{os.getpid()}")
