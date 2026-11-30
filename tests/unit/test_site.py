@@ -756,7 +756,7 @@ class SiteTest(unittest.TestCase):
                     # The time given is one at which the video shows that frame: not before it is on screen.
                     when = build_site.still_time(entry)
                     self.assertTrue(entry["t"] <= entry["shown_s"][0] <= when < entry["shown_s"][1], entry)
-                    self.assertIn(build_site.seconds(when, locale) + " s,", edits)
+                    self.assertIn(build_site.seconds(when, locale, tenths=True) + " s,", edits)
                     for part in (
                         clip["capture"]["buildid"],
                         f"Firefox {clip['capture']['firefox']}",
@@ -783,6 +783,13 @@ class SiteTest(unittest.TestCase):
         self.assertRaises(
             build_site.BuildError, build_site.still_time, {"shown_s": [6.433, 6.467], "frame": "f", "recording": "r"}
         )
+        # From ten seconds up a cut's length is said in whole seconds, but a still's time keeps its tenth: rounded,
+        # a still first on screen at 10.033 s was said to be "the frame at 10 s", the frame before it.
+        late = {**clips["_stills"]["link-routed-en-US-still.webp"], "shown_s": [10.033, 12.0]}
+        for locale, said in (("en-US", "the frame at 10.1 s,"), ("pt-BR", "o quadro dos 10,1 s,")):
+            with self.subTest(locale=locale):
+                stills_late = {**clips["_stills"], f"link-routed-{locale}-still.webp": late}
+                self.assertIn(said, build_site.clip_edits({**clips, "_stills": stills_late}, "link-routed", locale))
         self.assertEqual(build_site.seconds(18.6, "pt-BR"), "19")
         self.assertEqual(build_site.seconds(0.8, "pt-BR"), "0,8")
         self.assertEqual(build_site.seconds("0.6", "en-US"), "0.6")

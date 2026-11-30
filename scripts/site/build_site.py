@@ -384,10 +384,13 @@ CLIP_WORDS = {
 }
 
 
-def seconds(value: float | str, locale: str) -> str:
-    """19 for 19.0 and 18.6, 0.8 (0,8 in Portuguese) below ten seconds when it is not whole."""
+def seconds(value: float | str, locale: str, tenths: bool = False) -> str:
+    """19 for 19.0 and 18.6, 0.8 (0,8 in Portuguese) below ten seconds when it is not whole. With `tenths`, a time
+    that is not whole keeps its tenth at any length (10.1, not 10): a still's time, which must never be said
+    earlier than the frame is on screen."""
     number = float(value)
-    text = f"{number:.0f}" if number >= 10 or number == round(number) else f"{number:.1f}"
+    whole = number == round(number) or (number >= 10 and not tenths)
+    text = f"{number:.0f}" if whole else f"{number:.1f}"
     return text.replace(".", ",") if locale == "pt-BR" else text
 
 
@@ -417,7 +420,7 @@ def clip_edits(clips: dict, scene: str, locale: str) -> str:
     still = clips["_stills"].get(f"{scene}-{locale}-still.webp")
     if still is None:  # the still is served with the scene: which frame it is is said, or nothing is built
         raise BuildError(f"{scene} ({locale}): its still is not in stills.json, so the page cannot say which frame it is")
-    return line + " " + words["still"].format(n=seconds(still_time(still), locale))
+    return line + " " + words["still"].format(n=seconds(still_time(still), locale, tenths=True))
 
 
 def still_time(still: dict) -> float:
