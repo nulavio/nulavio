@@ -1211,18 +1211,29 @@ class RoutingTest(unittest.TestCase):
         add = "return R.addRule({site: '127.0.0.1', match: 'host', action: 'open-in', profileId: args[0]});"
         read = "return Services.prefs.getStringPref('nulavio.routing.rules', '[]');"
         # A rule's action can change ("Remember" on the ask page): the directory stays; "stay" has no destination and
-        # drops it, and it is not guessed again from the id afterwards.
+        # drops it with the profile, so the rule cannot go back to a profile (as on main). A rule stored without a
+        # directory keeps none when its action changes: it is not guessed from the id afterwards.
         first = self.call(add, destination)
         here = lambda: [(r["action"], r.get("profilePath")) for r in json.loads(self.call(read))]  # noqa: E731
+        change = "await R.setRuleAction(args[0], args[1]);"
         try:
-            self.call("await R.setRuleAction(args[0], 'ask');", first)
+            self.call(change, first, "ask")
             self.assertEqual(here(), [("ask", str(self.paths["Destino"]))])
-            self.call("await R.setRuleAction(args[0], 'stay');", first)
+            self.call(change, first, "open-in")
+            self.assertEqual(here(), [("open-in", str(self.paths["Destino"]))])
+            self.call(change, first, "stay")
             self.assertEqual(here(), [("stay", None)])
-            self.call("await R.setRuleAction(args[0], 'open-in');", first)
-            self.assertEqual(here(), [("open-in", None)])
+            self.assertEqual(self.error_of(change, first, "open-in"), "invalid-profile")
+            self.assertEqual(here(), [("stay", None)])
         finally:
             self.call("await R.removeRule(args[0]);", first)
+        legacy = {"id": "legacy-ask", "match": "host", "value": "127.0.0.1", "action": "ask", "profileId": destination}
+        self.m.chrome("Services.prefs.setStringPref('nulavio.routing.rules', arguments[0]);", [json.dumps([legacy])])
+        try:
+            self.call(change, "legacy-ask", "open-in")
+            self.assertEqual(here(), [("open-in", None)])
+        finally:
+            self.call("await R.removeRule(args[0]);", "legacy-ask")
         rule = self.call(add, destination)
         write = "Services.prefs.setStringPref('nulavio.routing.rules', arguments[0]);"
         try:
