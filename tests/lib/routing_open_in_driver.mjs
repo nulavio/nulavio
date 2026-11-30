@@ -358,6 +358,10 @@ Object.assign(results, {
   staged_tools_missing: await openIn(2, bank, { staged: true }),
   staged_file: await openIn(2, bank, { staged: "file" }),
   staged_link: await openIn(2, bank, { staged: "link", lock: "unlocked" }),
+  // A locked profile (its P.vault there, no engine) with a file or a link at the staging path: refused before its
+  // lock is read, so the pages never take it for locked and open its unlock page, whose `status` reaches the undo.
+  staged_file_locked: await openIn(2, bank, { staged: "file", lock: "locked" }),
+  staged_link_locked: await openIn(2, bank, { staged: "link", lock: "locked" }),
   staged_open: await openIn(2, bank, { lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_plain_stale_lock: await openIn(2, bank, { running: false, staged: true, settle: undone, engine: "gone" }),
   staged_open_silent: await openIn(2, bank, { staged: true, settle: undone, engine: "running", running: false }),
@@ -378,6 +382,8 @@ results.rule = {
   staged_tools_missing: await routed({ staged: true }),
   staged_file: await routed({ staged: "file" }),
   staged_link: await routed({ staged: "link", lock: "unlocked" }),
+  staged_file_locked: await routed({ staged: "file", lock: "locked" }),
+  staged_link_locked: await routed({ staged: "link", lock: "locked" }),
   staged_open: await routed({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_open_silent: await routed({ staged: true, settle: undone, engine: "running", running: false }),
   staged_open_exits_finished: await routed({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }),

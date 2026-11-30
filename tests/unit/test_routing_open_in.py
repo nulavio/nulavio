@@ -157,6 +157,15 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
                 self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
                 self.assert_nothing_sent(case)
 
+    def test_a_locked_profile_with_a_file_or_link_staged_is_refused_before_its_lock_is_read(self):
+        """No engine: settledForLaunch refuses it before #reachable reads the lock, so openIn answers "migrating", not
+        "locked", and the pages offer no unlock page, whose `status` would take that entry for the profile's files."""
+        for name in ("staged_file_locked", "staged_link_locked"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assert_nothing_sent(case)
+
     def test_a_profile_that_is_open_already_is_reused_without_the_helper(self):
         """Its engine gets the link through the remote service, as today; `status` would undo under that engine."""
         case = self.cases["staged_open"]
@@ -228,7 +237,14 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
                 self.assert_held(case)
-        for name in ("staged_file", "staged_link", "staged_open_silent", "staged_open_locked"):
+        for name in (
+            "staged_file",
+            "staged_link",
+            "staged_file_locked",
+            "staged_link_locked",
+            "staged_open_silent",
+            "staged_open_locked",
+        ):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), ([], True), case)
