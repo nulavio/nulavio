@@ -1349,7 +1349,7 @@ class VaultFolderTest(StorageCase):
                         staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
                         if staged:
                             staging.write_text("a file a sync tool left")
-                        mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+                        os.chmod(prof.path, 0o700)  # a lock makes it 0500: kept 0700, the folder was not touched
                         table = [row.replace(b"{P}", mount_field(prof.path)) for row in rows]
                         with self._mount_table(*table) as fusermount:
                             try:
@@ -1361,13 +1361,14 @@ class VaultFolderTest(StorageCase):
                                 self.assertIsNone(error)
                                 self.assertEqual(fusermount, [["-u", str(prof.path)]])
                                 self.assertFalse(storage.Container(prof.path).mounted())
+                                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
                             elif rows:
                                 self.assertEqual(getattr(error, "code", None), "storage-failed")
                                 self.assertIn("fuse.sshfs", str(error))
                                 self.assertNotIn("fuse.gocryptfs", str(error))
                                 self.assertEqual(fusermount, [])
                                 self.assertEqual(storage.mountinfo_lines(), table)
-                                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+                                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
                             else:  # nothing mounted: locked already, as on main
                                 self.assertIsNone(error)
                                 self.assertEqual(fusermount, [])
