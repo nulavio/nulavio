@@ -1927,6 +1927,112 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))
         profiles.lock(prof)
 
+    def _lock_requests(self) -> dict:
+        return {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+
+    def test_a_lock_whose_unmount_cannot_read_the_mount_table_says_so(self):
+        # #1050 review, round 1: the lock's first look read the table strictly, but unmount() looked again leniently
+        # before it tried fusermount. A table unreadable at that second read (ENOMEM) read as nothing mounted: no
+        # unmount was tried, and the caller was told the profile was locked while its volume stayed mounted. That read
+        # is strict for a lock now. The failure is one read only, on entry to unmount(), after the first look passed.
+        prof, _ = self.encrypted_profile()
+        armed: list[bool] = []
+        real_unmount, real_read = storage.Container.unmount, Path.read_bytes
+
+        def unmount(box, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(box, *args, **kwargs)
+
+        def read_bytes(path):
+            if armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        for name, request in self._lock_requests().items():
+            with self.subTest(name):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                with (
+                    mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+                    self.assertRaises(VaultError) as ctx,
+                ):
+                    request(prof)
+                armed.clear()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+                self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
+    def test_a_lock_whose_lazy_detach_cannot_be_checked_says_so(self):
+        # #1050 review, round 1: at the end of a supervised run, a volume fusermount could not unmount in time is
+        # detached (fusermount -u -z) and looked at again. A table unreadable at that look read as unmounted, and the
+        # run said nothing while the volume stayed mounted. That look is strict for a lock now. fusermount fails here
+        # both times, and the wait is 0, so the detach comes at once; the table fails at the look after it only.
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        armed: list[bool] = []
+        real_unmount, real_read, real_run = storage.Container.unmount, Path.read_bytes, subprocess.run
+
+        def unmount(box, *args, **kwargs):
+            return real_unmount(box, *args, **{**kwargs, "wait": 0})
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name in ("fusermount3", "fusermount"):
+                if "-z" in argv:
+                    armed.append(True)
+                return subprocess.CompletedProcess(argv, 1, b"", b"Device or resource busy")
+            return real_run(argv, *args, **kwargs)
+
+        def read_bytes(path):
+            if armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        with (
+            mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+            self.assertRaises(VaultError) as ctx,
+        ):
+            profiles.lock(prof, after_exit=True)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+        self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
+    def test_a_lock_of_an_open_profile_whose_vault_folder_is_gone_says_when_it_cannot_read_the_mount_table(self):
+        # #1050 review, round 1: with P.vault renamed away while the profile is open, a lock looks for a gocryptfs
+        # volume at P before it calls the profile plain (#970 review). That look read the table leniently: unreadable
+        # (ENOMEM), it found no volume, and the lock answered not-encrypted ("not protected: nothing to lock") while
+        # the decrypted volume stayed mounted. It reads strictly now and says it could not check.
+        prof, _ = self.encrypted_profile()
+        root = storage.Container(prof.path).root
+        aside = root.with_name(root.name + ".aside")
+        for name, request in self._lock_requests().items():
+            with self.subTest(name):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                os.rename(root, aside)
+                try:
+                    with self._mount_table_unreadable(), self.assertRaises(VaultError) as ctx:
+                        request(prof)
+                finally:
+                    os.rename(aside, root)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+                self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
     def test_nulavio_vault_lock_does_not_say_locked_when_it_cannot_read_the_mount_table(self):
         # What `nulavio vault lock` says: no longer "is locked" for a volume it left mounted (#1050).
         prof, _ = self.encrypted_profile()

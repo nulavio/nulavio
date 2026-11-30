@@ -89,6 +89,13 @@ def mounted_paths(*, strict: bool = False) -> set[str]:
     return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in lines) if len(fields) > 4}
 
 
+def mount_check_failed(name: str, exc: OSError | RuntimeError) -> StorageError:
+    """The storage error of a lock that could not read the mount table, or resolve the profile's folder (RuntimeError:
+    a link loop, on Python 3.11 and 3.12), at one of its looks: never read as nothing mounted (#1050)."""
+    detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+    return StorageError("storage-failed", f"could not check whether profile '{name}' is mounted ({detail})")
+
+
 class Container:
     def __init__(self, mountpoint: Path):
         self.mountpoint = Path(mountpoint)
@@ -134,12 +141,15 @@ class Container:
         visible = [row for row in at_target if row[0] not in covered]
         return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and unescape_mount_field(visible[-1][3]) in sources
 
-    def gocryptfs_mounted(self) -> bool:
+    def gocryptfs_mounted(self, *, strict: bool = False) -> bool:
         """Whether a gocryptfs volume is mounted at the profile's directory, visible there or covered by another file
         system mounted over it, by the mount table's type field alone: its source is not looked at, nothing in P.vault
         is read. A profile whose P.vault is gone (renamed or deleted while the profile is open) still has its
-        decrypted volume mounted there, and a lock runs as for any protected profile (#970 review)."""
-        return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in self._mounts_at_mountpoint())
+        decrypted volume mounted there, and a lock runs as for any protected profile (#970 review). `strict`, for a
+        lock: a mount table that cannot be read raises its OSError instead of reading as no volume; the directory is
+        resolved leniently, as in mounted() (#1050 review)."""
+        rows = self._mounts_at_mountpoint(strict_table=strict)
+        return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in rows)
 
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
         """From one read of the mount table, by its type field alone: (whether a gocryptfs volume is mounted at the
@@ -151,16 +161,20 @@ class Container:
         that cannot be read raises its OSError instead of reading as an empty one (paths.mountinfo_lines), and a
         directory that cannot be resolved (EACCES, ENOENT, a link loop) raises too, instead of being looked up as the
         path given (#1050)."""
-        kinds = [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint(strict=strict)]
+        rows = self._mounts_at_mountpoint(strict_table=strict, strict_path=strict)
+        kinds = [kind for _mount, _parent, kind, _source in rows]
         return b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
 
-    def _mounts_at_mountpoint(self, *, strict: bool = False) -> list[tuple[bytes, bytes, bytes, bytes]]:
+    def _mounts_at_mountpoint(
+        self, *, strict_table: bool = False, strict_path: bool = False
+    ) -> list[tuple[bytes, bytes, bytes, bytes]]:
         """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
         source is the table's field as it is, neither unescaped nor decoded: only serves_own_volume() compares it, and
-        gocryptfs_mounted() reads the type alone (#996 review, round 3). `strict`: as in mount_kinds()."""
-        target = str(self.mountpoint.resolve(strict=strict))
+        gocryptfs_mounted() reads the type alone (#996 review, round 3). `strict_table`: a mount table that cannot be
+        read raises; `strict_path`: so does a directory that cannot be resolved (mount_kinds())."""
+        target = str(self.mountpoint.resolve(strict=strict_path))
         at_target = []
-        for line in mountinfo_lines(strict=strict):
+        for line in mountinfo_lines(strict=strict_table):
             before, _, after = line.partition(b" - ")
             head, fields = before.split(b" "), after.split(b" ")
             if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
@@ -806,7 +820,7 @@ class Container:
                 break
             time.sleep(0.3)
 
-    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None) -> None:
+    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None, strict: bool = False) -> None:
         """Unmount; while files are still open, retry for `wait` seconds.
 
         `lazy_after`: then detach anyway (the volume disappears from the file
@@ -817,6 +831,12 @@ class Container:
         true (an engine took the profile meanwhile), nothing more is tried and this
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
+
+        `strict`, for a lock: every look at whether the volume is still mounted
+        reads the mount table strictly, and one that cannot be read raises
+        "storage-failed" (mount_check_failed), never read as unmounted, which
+        skipped the unmount and told the caller the profile was locked (#1050
+        review). Everyone else reads it as before.
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
@@ -825,7 +845,15 @@ class Container:
             if unless is not None and unless():
                 raise StorageError("in-use", "an engine took the profile while it was being locked")
 
-        while self.mounted():
+        def mounted() -> bool:
+            if not strict:
+                return self.mounted()
+            try:
+                return self.mounted(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise mount_check_failed(self.mountpoint.name, exc) from None
+
+        while mounted():
             check()
             result = subprocess.run([tool, "-u", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
             if result.returncode == 0:
@@ -834,7 +862,7 @@ class Container:
                 if lazy_after:
                     check()
                     subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
-                    if not self.mounted():
+                    if not mounted():
                         break
                 raise StorageError("busy", result.stderr.decode(errors="replace").strip()[:200])
             time.sleep(0.3)  # engine helper processes still closing files
