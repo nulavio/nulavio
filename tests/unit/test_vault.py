@@ -1145,6 +1145,125 @@ class UpgradeTest(VaultTestCase):
                 Vault.load(vault.path)
             self.assertEqual(ctx.exception.code, "unreadable")
 
+    def test_two_envelopes_with_one_id_are_refused_as_unreadable(self):
+        # #1022: a key file put back by hand or damaged, with two envelopes of one id, loaded; removing one then took
+        # both away, and an unlock by that id tried only the first. Nulavio never writes it: a good copy, or unreadable.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        meta = json.loads(json.dumps(good))
+        meta["envelopes"][1]["id"] = meta["envelopes"][0]["id"]
+        vault.path.write_text(json.dumps(meta))
+        backup.write_text(json.dumps(meta))
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        backup.write_text(json.dumps(good))
+        kept = Vault.load(vault.path)
+        self.assertTrue(kept.from_backup)
+        self.assertEqual(len({e.id for e in kept.envelopes()}), 2)
+
+    def test_add_kek_refuses_an_id_that_an_envelope_already_has(self):
+        # #1027 review round 3: add_kek takes the caller's id. One already in the key file was appended, and save()
+        # wrote both files with two envelopes of one id, which load refuses as unreadable: the profile no longer
+        # opened, not even with its password. The id is refused before anything changes.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        before = json.loads(json.dumps(vault.meta))
+        existing = vault.envelopes()[0].id
+        kek = bytes(range(32))
+        for method in ("os-keyring", "phone", "combined"):
+            with self.subTest(method):
+                with self.assertRaises(VaultError) as ctx:
+                    vault.add_kek(method, kek, {}, "copy", existing)
+                self.assertEqual(ctx.exception.code, "duplicate-id")
+                self.assertEqual(vault.meta, before)
+        added = vault.add_kek("os-keyring", kek, {}, "new")
+        self.assertNotEqual(added.id, existing)
+        vault.save()
+        vault.lock()
+        loaded = Vault.load(vault.path)
+        self.assertFalse(loaded.from_backup)
+        loaded.unlock_password(PASSWORD)
+        self.assertEqual(len({e.id for e in loaded.envelopes()}), 3)
+
+    def test_a_generation_that_is_not_a_whole_number_is_refused_as_unreadable(self):
+        # #1022: save() writes a whole number there. Anything else loaded, and the next save() either ended in a
+        # traceback (ValueError for "x", TypeError for null or a list, OverflowError for 1e309) or counted on from a
+        # value nobody wrote (2.5, "2", true, -1).
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        for value in ("2.5", "2.0", '"2"', '"x"', "true", "null", "-1", "1e309", "[2]"):
+            with self.subTest(value):
+                meta = json.loads(json.dumps(good))
+                meta["generation"] = "GEN"
+                damaged = json.dumps(meta).replace('"GEN"', value)
+                vault.path.write_text(damaged)
+                backup.write_text(damaged)
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.meta["generation"], good["generation"])
+        # A key file Nulavio wrote, and one from before the counter (no generation yet), still load as themselves.
+        vault.path.write_text(json.dumps(good))
+        self.assertFalse(Vault.load(vault.path).from_backup)
+        first = {k: v for k, v in good.items() if k != "generation"}
+        vault.path.write_text(json.dumps(first))
+        self.assertFalse(Vault.load(vault.path).from_backup)
+
+    def test_a_damaged_key_file_with_a_fractional_generation_falls_back_to_its_copy(self):
+        # #1022, from the #972 review round 3: a generation-1 vault.json damaged (a label that is a number) and with
+        # generation 2.5 was read as generation 2, so its intact generation-1 copy was turned away as older, and the
+        # profile read as unreadable. 2.5 is no counter Nulavio wrote: unknown, as for a vault.json that does not
+        # parse. A whole number stays a generation to compare with: 2 still turns that copy away.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        self.assertEqual(good["generation"], 1)
+        backup = vault.path.with_suffix(".json.bak")
+
+        def damaged(generation: str) -> str:
+            meta = json.loads(json.dumps(good))
+            meta["envelopes"][0]["label"] = 1
+            meta["generation"] = "GEN"
+            return json.dumps(meta).replace('"GEN"', generation)
+
+        backup.write_text(json.dumps(good))
+        vault.path.write_text(damaged("2.5"))
+        kept = Vault.load(vault.path)
+        self.assertTrue(kept.from_backup)
+        self.assertEqual(kept.meta["generation"], 1)
+        vault.path.write_text(damaged("2"))
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_an_infinite_generation_on_both_files_is_refused_as_unreadable(self):
+        # #1022, from the #972 review round 3: a damaged vault.json with generation 1e309 has an unknown generation, so
+        # the copy's was not compared, and a copy whose generation was also 1e309 (its envelopes well formed) was used:
+        # `vault status` listed its methods, and only an unlock refused it as changed outside Nulavio. The copy is
+        # damaged too, so the profile reads as unreadable at load, as for the other damaged copies.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        meta = json.loads(json.dumps(good))
+        meta["envelopes"][0]["label"] = 1
+        meta["generation"] = "GEN"
+        vault.path.write_text(json.dumps(meta).replace('"GEN"', "1e309"))
+        meta = json.loads(json.dumps(good))
+        meta["generation"] = "GEN"
+        backup.write_text(json.dumps(meta).replace('"GEN"', "1e309"))
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
     def test_real_password_parameters(self):
         vault = Vault.create(self.dir / "defaults.json")
         env = vault.add_password(PASSWORD)
