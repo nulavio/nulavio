@@ -6,6 +6,10 @@
 // profile tracks the tab as a routed arrival (the band's "Aberto pela sua regra" notice, D-UX19) or not. Used by
 // tests/unit/test_routing_open_in.py; the real engine is exercised by tests/integration/test_routing.py.
 //
+// A profile id can be reused: a profile deleted, and a new one that got its id (#1105). Rules carry the destination's
+// path since then, openIn and the Vault's calls for the unlock page take the path the caller checked, and the unlock
+// page's held link holds it: the real NulavioVault module runs here too, its helper played by `callTool`.
+//
 // A profile can have an interrupted protection's staged files beside it (#1023, #1040): openIn and a rule's launch
 // (NulavioRouting.routeNavigation, the address bar's way to a rule) then read it through the real NulavioProfiles
 // module (settledForLaunch, the menus' and the chooser's reading), whose Vault helper `status` settles it, leaves it or
@@ -13,6 +17,7 @@
 // asked, which Nulavio pages opened (the unlock page, the blocked page) and what was logged.
 //
 //     node tests/lib/routing_open_in_driver.mjs <NulavioRouting module> <NulavioRouter module> <NulavioProfiles module>
+//         <NulavioVault module>
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -61,6 +66,9 @@ const service = {
   },
   execProcess(args) {
     state.calls.push(`start ${args[1]}`);
+    if (state.startFails) {
+      throw new Error("could not start");
+    }
     state.started.push(args);
   },
 };
@@ -80,7 +88,12 @@ const stand = {
     }
     throw Object.assign(new Error("not here"), { code: "helper-failed" });
   },
-  // NulavioProfiles: the real module, loaded below.
+  // The Vault module's own helper call (unlock, phone): `tool` says what it was asked; onTool plays the answer.
+  callTool: async (_args, request) => {
+    state.tool.push(request.op);
+    return state.onTool ? state.onTool(request) : {};
+  },
+  // NulavioProfiles, NulavioRouting: the real modules, loaded below.
 };
 
 globalThis.ChromeUtils = {
@@ -164,6 +177,7 @@ globalThis.PathUtils = {
 
 // The rules: bank.example opens in the other profile (id 2), mail.example in the third (id 3). The address bar's
 // navigations and the command lines from other apps are routed by them.
+// These are rules from before #1105, with no path: they keep working as before. A case can give rules of its own.
 const RULES = JSON.stringify([
   { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2 },
   { id: "mail", match: "host", value: "mail.example", action: "open-in", profileId: 3 },
@@ -179,7 +193,9 @@ const window = {
     state.opened.push(page.protocol === "moz-extension:" ? page.pathname.slice(1) : url);
     state.pages.push(page.pathname.slice(1));
     const id = page.searchParams.get("h"); // why the link is held there (the blocked page's reason), if it is
-    state.why.push(id ? NulavioRouting.held(id, page.pathname.slice(1)).why : null);
+    const held = id ? NulavioRouting.held(id, page.pathname.slice(1)) : null;
+    state.why.push(held?.why ?? null);
+    state.holds.push(held ? { p: held.p, path: held.path ?? null } : null); // the profile the page is bound to
   },
 };
 globalThis.WebExtensionPolicy = { getByID: () => ({ getURL: page => `moz-extension://shell/${page}` }) };
@@ -190,7 +206,7 @@ globalThis.Services = {
   uriFixup: { FIXUP_FLAG_FIX_SCHEME_TYPOS: 0, getFixupURIInfo: value => ({ preferredURI: uri(value) }) },
   prefs: {
     getBoolPref: (name, fallback) => PREFS[name] ?? fallback,
-    getIntPref: (_name, fallback) => fallback,
+    getIntPref: (name, fallback) => PREFS[name] ?? fallback,
     getStringPref: (name, fallback) => PREFS[name] ?? fallback,
   },
   uuid: { generateUUID: () => ({ toString: () => "{00000000-0000-0000-0000-000000000000}" }) },
@@ -265,23 +281,32 @@ console.error = (...args) => {
 // The real NulavioProfiles, so that routing reads an interrupted protection exactly as the menus do.
 stand.NulavioProfiles = (await import(pathToFileURL(process.argv[4]).href)).NulavioProfiles;
 let NulavioRouting;
+let NulavioVault;
 try {
   ({ NulavioRouting } = await import(`data:text/javascript;base64,${Buffer.from(loaded).toString("base64")}`));
+  stand.NulavioRouting = NulavioRouting;
+  // The Vault module has lazy imports only: loaded as it is, with the stand-ins above.
+  ({ NulavioVault } = await import(`data:text/javascript;base64,${readFileSync(process.argv[5]).toString("base64")}`));
 } catch (e) {
   // A stack here would print the whole module as its address.
-  process.stderr.write(`NulavioRouting did not load: ${e?.name}: ${e?.message}\n`);
+  process.stderr.write(`NulavioRouting or NulavioVault did not load: ${e?.name}: ${e?.message}\n`);
   process.exit(1);
 }
 
 const PROFILE = "/profiles/other";
+// The new profile that got profile 2's id after it was deleted (#1105).
+const HEIR = { id: 2, path: "/profiles/new" };
 const STAGING = `${PROFILE}.plaintext-migrating`;
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
 // staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
-// profile open (its lock names a process that is there), "gone" when the lock was left by a crash.
+// profile open (its lock names a process that is there), "gone" when the lock was left by a crash. rules: the stored
+// rules (RULES by default). reused: profile 2 was deleted and a new profile at another path got its id (#1105).
 function reset(conditions = {}) {
-  const { staged = false, engine = null, ...rest } = conditions;
-  Object.assign(state, { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null }, rest, {
+  const { staged = false, engine = null, rules = RULES, reused = false, ...rest } = conditions;
+  PREFS["nulavio.routing.rules"] = rules;
+  const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null };
+  Object.assign(state, defaults, { startFails: false, onTool: null }, rest, {
     calls: [],
     opened: [],
     sent: [],
@@ -292,11 +317,16 @@ function reset(conditions = {}) {
     helper: [],
     pages: [],
     why: [],
+    holds: [],
+    tool: [],
     logged: [],
   });
   profiles.clear();
   for (const [id, profile] of PROFILES) {
     profiles.set(id, profile);
+  }
+  if (reused) {
+    profiles.set(2, HEIR);
   }
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -316,18 +346,21 @@ function outcome() {
     helper: state.helper,
     pages: state.pages,
     why: state.why,
+    holds: state.holds,
+    tool: state.tool,
     logged: state.logged,
     staged: state.files.has(STAGING),
   };
 }
 
-/** openIn in the given conditions: what it sent or started, and what it answered. */
-async function openIn(profileId, url, conditions = {}) {
+/** openIn in the given conditions (with the path its caller checked, if any): what it sent or started, and what it
+answered. */
+async function openIn(profileId, url, conditions = {}, path = undefined) {
   reset(conditions);
   let answer = null;
   let error = null;
   try {
-    answer = await NulavioRouting.openIn(profileId, url);
+    answer = await (path === undefined ? NulavioRouting.openIn(profileId, url) : NulavioRouting.openIn(profileId, url, path));
   } catch (e) {
     error = e?.code ?? String(e);
   }
@@ -371,6 +404,19 @@ const reused = () => {
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
 };
+
+/** A call to the Vault module in the given conditions: what it answered, asked its helper, sent, started or opened. */
+async function vault(conditions, call) {
+  reset(conditions);
+  let answer = null;
+  let error = null;
+  try {
+    answer = await call(NulavioVault);
+  } catch (e) {
+    error = e?.code ?? String(e);
+  }
+  return { answer, error, ...outcome() };
+}
 
 /** The receiving profile's handler for a command line: what it left for the browser, and whether it tracks arrivals. */
 function receive(args) {
@@ -518,6 +564,55 @@ Object.assign(results.command_line, {
     { initial: true },
   ),
 });
+// #1105: a rule names its destination by id and path; a new profile that got a deleted one's id is not it. Rules from
+// before (no path) work as before. A stored path that is not a path drops the rule, as any malformed rule.
+const BOUND = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2, profilePath: PROFILE },
+]);
+const BAD_PATH = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2, profilePath: 7 },
+]);
+results.identity = {
+  rule_bound: await routed({ running: false, rules: BOUND }),
+  rule_bound_locked: await routed({ lock: "locked", rules: BOUND }),
+  rule_bound_launch_fails: await routed({ running: false, rules: BOUND, startFails: true }),
+  rule_reused: await routed({ running: false, rules: BOUND, reused: true }),
+  rule_reused_running: await routed({ rules: BOUND, reused: true }),
+  rule_reused_locked: await routed({ lock: "locked", rules: BOUND, reused: true }),
+  rule_legacy_reused: await routed({ running: false, reused: true }),
+  rule_bad_path: await routed({ running: false, rules: BAD_PATH }),
+  command_line_reused: await startedWith(["https://bank.example/page"], { rules: BOUND, reused: true }),
+  // openIn with the path its caller checked: the blocked page's "Try again" (the rule's, the default destination's),
+  // "Open in …", "Unlock and open", the link menu, the unlock page.
+  open_in_checked: await openIn(2, bank, { running: false }, PROFILE),
+  open_in_reused: await openIn(2, bank, { running: false, reused: true }, PROFILE),
+  open_in_reused_locked: await openIn(2, bank, { lock: "locked", reused: true }, PROFILE),
+  open_in_current_reused: await openIn(1, bank, {}, "/profiles/deleted"),
+  open_in_unchecked_reused: await openIn(2, bank, { running: false, reused: true }),
+};
+const replaceDuringUnlock = request => {
+  if (request.op === "unlock") {
+    profiles.set(2, HEIR); // deleted and replaced while the unlock (Argon2id, mounting) ran
+  }
+  return {};
+};
+results.vault = {
+  page_unchecked: await vault({}, V => V.openUnlockPage(2, bank)),
+  page_checked: await vault({}, V => V.openUnlockPage(2, bank, null, PROFILE)),
+  page_reused: await vault({ reused: true }, V => V.openUnlockPage(2, bank, null, PROFILE)),
+  page_no_link: await vault({}, V => V.openUnlockPage(2)),
+  status_reused: await vault({ reused: true }, V => V.status(2, PROFILE)),
+  unlock_reused: await vault({ reused: true }, V => V.unlock(2, "password", "secret", bank, PROFILE)),
+  unlock_checked: await vault({ running: false }, V => V.unlock(2, "password", "secret", bank, PROFILE)),
+  unlock_replaced_meanwhile: await vault({ running: false, onTool: replaceDuringUnlock }, V =>
+    V.unlock(2, "password", "secret", bank, PROFILE),
+  ),
+  unlock_unchecked_replaced_meanwhile: await vault({ running: false, onTool: replaceDuringUnlock }, V =>
+    V.unlock(2, "password", "secret", bank),
+  ),
+  phone_start_reused: await vault({ reused: true }, V => V.phoneStart(2, "unlock", { path: PROFILE })),
+  phone_open_reused: await vault({ running: false, reused: true }, V => V.phoneOpen(2, bank, PROFILE)),
+};
 const link = ["-new-tab", "https://bank.example/page"];
 results.received = {
   // What openIn sent, as the other profile's engine receives it.

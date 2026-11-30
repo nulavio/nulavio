@@ -132,9 +132,13 @@ if (browser.nulavioProfiles && browser.action) {
 const LINK_MENU = "nulavio-open-link-in";
 let menuBuild = null;
 let linkMenu = false; // the item exists (there are other profiles)
+// Each item's profile directory, as the menu was built: a new profile that got a listed one's id since is not sent
+// the link, nor offered its unlock page (#1105). The menu is built again when the profiles change.
+const linkMenuPaths = new Map();
 
 async function buildLinkMenu() {
   linkMenu = false;
+  linkMenuPaths.clear();
   await browser.menus.remove(LINK_MENU).catch(() => {}); // only this menu: others (send link) stay
   const state = await browser.nulavioProfiles.list();
   const others = state.available ? state.profiles.filter(p => !p.isCurrent && p.id !== null) : [];
@@ -145,6 +149,9 @@ async function buildLinkMenu() {
   browser.menus.create({ id: LINK_MENU, title: t("menuOpenLinkIn"), ...scope });
   for (const profile of others) {
     browser.menus.create({ id: `${LINK_MENU}:${profile.id}`, parentId: LINK_MENU, title: profile.name, ...scope });
+    if (profile.path) {
+      linkMenuPaths.set(profile.id, profile.path);
+    }
   }
   linkMenu = true;
 }
@@ -161,9 +168,10 @@ if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {
       return;
     }
     const profileId = Number(id.slice(LINK_MENU.length + 1));
-    browser.nulavioRouting.openIn(profileId, info.linkUrl).catch(e => {
+    const named = linkMenuPaths.has(profileId) ? [linkMenuPaths.get(profileId)] : [];
+    browser.nulavioRouting.openIn(profileId, info.linkUrl, ...named).catch(e => {
       if (e?.message === "locked" && browser.nulavioVault) {
-        return browser.nulavioVault.openUnlockPage(profileId, info.linkUrl);
+        return browser.nulavioVault.openUnlockPage(profileId, info.linkUrl, ...named);
       }
       console.error(e);
     });

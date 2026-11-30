@@ -1200,6 +1200,53 @@ class RoutingTest(unittest.TestCase):
         self.assertTrue(harness.wait_until(lambda: state()["missing"] is False and state()["profileId"] == reused, timeout=10))
         self.call("await R.setFallback(0);")
 
+    def test_29b_a_rule_whose_id_now_names_another_profile_sends_nothing_there(self):
+        """#1105: a rule names its destination by id and directory, as the default destination does. A rule whose id
+        names a profile at another directory (a new profile that got a deleted one's id) holds the link on the blocked
+        page as missing, and the page offers no profile for it. A rule stored before, with no directory, still goes
+        to the profile with the id. The engine does not reuse an id on demand (test_29 skips when it does not), so
+        the rule is stored as one made for a profile that was at another directory."""
+        work = self.receiver()
+        destination = self.ids["Destino"]
+        add = "return R.addRule({site: '127.0.0.1', match: 'host', action: 'open-in', profileId: args[0]});"
+        rule = self.call(add, destination)
+        read = "return Services.prefs.getStringPref('nulavio.routing.rules', '[]');"
+        write = "Services.prefs.setStringPref('nulavio.routing.rules', arguments[0]);"
+        try:
+            self.assertTrue(harness.wait_until(lambda: rule in work.chrome(read), timeout=15))
+            stored = json.loads(work.chrome(read))
+            self.assertEqual([(r["id"], r.get("profilePath")) for r in stored], [(rule, str(self.paths["Destino"]))])
+            stored[0]["profilePath"] = str(self.paths["Destino"].parent / "deleted-profile")
+            work.chrome(write, [json.dumps(stored)])
+            state = chrome_async(work, "return R.state();")["ok"]
+            self.assertEqual([(r["id"], r["missing"], r["profileName"]) for r in state["rules"]], [(rule, True, None)])
+            self.deliver("Trabalho", [self.ip("/page/to-a-replaced-profile")])
+            blocked = harness.wait_until(lambda: self.held_page(work, "blocked", "/page/to-a-replaced-profile"), 20)
+            self.assertTrue(blocked, self.tabs(work))
+            time.sleep(1)
+            self.assertEqual(self.hits("/page/to-a-replaced-profile"), 0, "the link opened in the profile with the id")
+            self.assertFalse(any("/page/to-a-replaced-profile" in u for u in self.tabs(self.instance("Destino"))))
+            self.assertTrue(self.held_page(work, "blocked", "/page/to-a-replaced-profile"))  # self.tabs() moved
+            page = work.execute(
+                "return {route: document.getElementById('route').hidden,"
+                " explain: document.getElementById('explain').textContent,"
+                " buttons: [...document.querySelectorAll('#actions button')].map(b => b.className)};"
+            )
+            self.assertTrue(page["route"], page)  # no profile named as where the link goes
+            self.assertIn("não existe mais", page["explain"])
+            self.assertEqual(page["buttons"], ["button button--secondary", "button button--quiet"], page)  # no "Try again"
+            # The same rule stored before #1105, with no directory: it goes to the profile with the id, as before.
+            del stored[0]["profilePath"]
+            work.chrome(write, [json.dumps(stored)])
+            self.deliver("Trabalho", [self.ip("/page/to-a-rule-without-path")])
+            there = self.instance("Destino")
+            self.assertTrue(
+                harness.wait_until(lambda: any(u.endswith("/page/to-a-rule-without-path") for u in self.tabs(there)), 30)
+            )
+            self.assertFalse(any("/page/to-a-rule-without-path" in u for u in self.tabs(work)), "it opened in Trabalho too")
+        finally:
+            self.assertEqual(chrome_async(work, "await R.removeRule(args[0]); return true;", [rule]), {"ok": True})
+
     # -- an engine the AI Bridge started (its environment names the agent) ------------------------------
 
     def test_30_an_engine_an_agent_drives_routes_no_page_and_starts_no_other_profile(self):

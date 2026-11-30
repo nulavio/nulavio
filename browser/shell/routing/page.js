@@ -55,12 +55,13 @@ async function openHere(url, rule, remember) {
 }
 
 // "Open in …", "Try again" and "Unlock and open": routing reads the profile first, and only a locked one gets its
-// unlock page, which opens the link there once unlocked (reach.js); nothing loads here.
-async function openThere(url, rule, remember) {
+// unlock page, which opens the link there once unlocked (reach.js); nothing loads here. `targetPath`: the directory of
+// the profile the button names, so a new profile that got its id since is refused, not sent the link (#1105).
+async function openThere(url, rule, targetPath, remember) {
   if (remember && rule && rule.action === "ask") {
     await routing.setRuleAction(rule.id, "open-in");
   }
-  await openOrUnlock(rule.profileId, url.href);
+  await openOrUnlock(rule.profileId, url.href, targetPath);
   sent = true;
   await closeThisTab();
 }
@@ -77,6 +78,12 @@ function button(label, kind, action) {
     }
   });
   return el;
+}
+
+// A profile of the list is the rule's destination: its id, and its directory when the rule has one (#1105). A rule
+// stored before has no directory, and names the profile with the id, as before.
+function sameProfile(profile, rule) {
+  return profile.id === rule.profileId && (!rule.profilePath || profile.path === rule.profilePath);
 }
 
 function routeEnd(profile, note) {
@@ -104,8 +111,14 @@ async function render() {
   const [state, people] = await Promise.all([routing.state(), browser.nulavioProfiles.list().catch(() => null)]);
   const rule = (held.r && state.rules.find(r => r.id === held.r)) ?? null;
   const host = url.hostname;
-  const record = rule ? people?.profiles.find(p => p.id === rule.profileId) : null;
-  const target = record ?? (rule && rule.profileName ? { name: rule.profileName, color: rule.profileColor, avatar: null } : null);
+  // Held because its destination is gone (deleted, or its id now names a new profile, #1105): the page offers no
+  // profile for it, whichever has the id now.
+  const gone = mode === "blocked" && held.why === "missing";
+  const record = rule && !rule.missing && !gone ? (people?.profiles.find(p => sameProfile(p, rule)) ?? null) : null;
+  const named = rule && rule.profileName && !gone ? { name: rule.profileName, color: rule.profileColor, avatar: null } : null;
+  const target = record ?? named;
+  // The directory of the profile the buttons name: the link goes there only (the rule's, when the list could not be read).
+  const targetPath = record?.path ?? rule?.profilePath ?? null;
   const current = people?.profiles.find(p => p.isCurrent) ?? null;
 
   // Where you are → where the rule sends the link (SPA-07).
@@ -126,7 +139,9 @@ async function render() {
   const here = current ? t(mode === "ask" ? "routingOpenIn" : "routingOpenInAnyway", [current.name]) : null;
   // A locked target is unlocked first, from here (SPA-08): never a dead end that pushes "open here".
   const toTarget = record?.locked
-    ? button(t("routingUnlockAndOpen", [target.name]), "button--primary", () => openThere(url, rule, mode === "ask" && remember()))
+    ? button(t("routingUnlockAndOpen", [target.name]), "button--primary", () =>
+        openThere(url, rule, targetPath, mode === "ask" && remember())
+      )
     : null;
   if (mode === "ask") {
     const explain = { typed: "routingAskExplainTyped", page: "routingAskExplainPage" }[held.src] ?? "routingAskExplain";
@@ -134,7 +149,8 @@ async function render() {
       ? t(explain, [host, target.name])
       : t("routingRuleGone", [host]);
     if (target) {
-      actions.push(toTarget ?? button(t("routingOpenIn", [target.name]), "button--primary", () => openThere(url, rule, remember())));
+      const openIn = () => openThere(url, rule, targetPath, remember());
+      actions.push(toTarget ?? button(t("routingOpenIn", [target.name]), "button--primary", openIn));
       document.getElementById("remember-label").textContent = t("routingRememberFor", [rule.display]);
       // The hint names the buttons on the page: "Desbloquear e abrir" when the target is locked.
       document.getElementById("remember-hint").textContent = current
@@ -144,8 +160,9 @@ async function render() {
     }
     actions.push(button(here ?? t("routingOpenHere"), "button--secondary", () => openHere(url, rule, remember())));
   } else if (held.by === "default") {
-    // UX6: the default destination for links from other apps could not take the link.
-    const chosen = people?.profiles.find(p => p.id === held.p) ?? null;
+    // UX6: the default destination for links from other apps could not take the link. Only the profile it was held
+    // for, by id and directory: a new profile that got its id since is not it (#1075).
+    const chosen = people?.profiles.find(p => p.id === held.p && p.path === held.path) ?? null;
     const launch = held.why === "launch" && chosen;
     document.getElementById("explain").textContent = launch
       ? t("routingBlockedLaunchDefault", [host, chosen.name])
@@ -156,7 +173,7 @@ async function render() {
     }
     if (launch) {
       actions.push(button(t("routingTryAgain", [chosen.name]), "button--primary", async () => {
-        await openOrUnlock(chosen.id, url.href);
+        await openOrUnlock(chosen.id, url.href, held.path);
         sent = true;
         await closeThisTab();
       }));
@@ -169,7 +186,7 @@ async function render() {
     actions.push(button(here ?? t("routingOpenHereAnyway"), "button--secondary", () => openHere(url, null, false)));
   } else {
     const why = held.why;
-    const name = rule?.profileName;
+    const name = gone ? null : rule?.profileName;
     document.getElementById("explain").textContent =
       why === "missing" || !name
         ? t("routingBlockedMissing", [host])
@@ -179,7 +196,8 @@ async function render() {
             ? t("routingBlockedLocked", [host, name])
             : t("routingBlockedError", [host]);
     if (rule && name) {
-      actions.push(toTarget ?? button(t("routingTryAgain", [name]), "button--primary", () => openThere(url, rule, false)));
+      const again = () => openThere(url, rule, targetPath, false);
+      actions.push(toTarget ?? button(t("routingTryAgain", [name]), "button--primary", again));
     }
     actions.push(button(here ?? t("routingOpenHereAnyway"), "button--secondary", () => openHere(url, null, false)));
   }

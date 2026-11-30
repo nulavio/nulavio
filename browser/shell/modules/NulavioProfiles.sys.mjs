@@ -1090,7 +1090,7 @@ class NulavioProfilesClass {
       return false;
     }
     const url = (urls ?? []).find(u => /^https?:/i.test(u)) ?? null;
-    await lazy.NulavioVault.openUnlockPage(profile.id, url);
+    await lazy.NulavioVault.openUnlockPage(profile.id, url, null, profile.path); // only this profile (#1105)
     return true;
   }
 

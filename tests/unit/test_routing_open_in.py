@@ -10,6 +10,10 @@ engine runs this in tests/integration/test_routing.py (test_07b, test_04b, test_
 openIn and a rule's launch read an interrupted protection beside the profile (`P.plaintext-migrating`, #1023) as the
 engine's menus and the chooser do, through the real NulavioProfiles module (#1040); the driver plays the Vault
 helper's `status` as tests/lib/profiles_launch_driver.mjs does for the menus (tests/unit/test_profiles_launch.py).
+
+Profile ids can be reused: a profile deleted, and a new one that got its id (#1105, #1075). A rule carries its
+destination's path, openIn and the Vault's calls take the path their caller checked, and the unlock page's held link
+holds the path of the profile it was opened for; the real NulavioVault module runs in the driver for that.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from node_tool import requires_node  # noqa: E402
 MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioRouting.sys.mjs"
 ROUTER = ROOT / "browser" / "shell" / "modules" / "NulavioRouter.sys.mjs"
 PROFILES = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
+VAULT = ROOT / "browser" / "shell" / "modules" / "NulavioVault.sys.mjs"
 REACH = ROOT / "browser" / "shell" / "routing" / "reach.js"
 PAGE = ROOT / "browser" / "shell" / "routing" / "page.js"
 ROUTED_FLAG = re.search(r'export const ROUTED_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
@@ -37,11 +42,12 @@ EXPLICIT = [f"--{ROUTED_FLAG}", f"--{ROUTE_BY_FLAG}", "explicit"]
 LINK = ["-new-tab", "https://bank.example/page"]
 STARTED_EXPLICIT = ["--profile", "/profiles/other", *EXPLICIT, *LINK]
 STARTED_BY_RULE = ["--profile", "/profiles/other", f"--{ROUTED_FLAG}", *LINK]
+HEIR = "/profiles/new"  # the new profile that got profile 2's id after it was deleted (#1105)
 
 
 def drive() -> dict:
     done = subprocess.run(
-        ["node", str(ROOT / "tests" / "lib" / "routing_open_in_driver.mjs"), str(MODULE), str(ROUTER), str(PROFILES)],
+        ["node", str(ROOT / "tests" / "lib" / "routing_open_in_driver.mjs"), str(MODULE), str(ROUTER), str(PROFILES), str(VAULT)],
         capture_output=True,
         text=True,
         timeout=60,
@@ -277,6 +283,117 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
                 self.assertEqual(case["why"], ["missing"], case)
 
 
+@requires_node
+class ProfileIdentityTest(unittest.TestCase):
+    """#1105: a rule's destination, and the unlock page's held link, were named by the profile's id only. A profile
+    deleted and a new one that got its id received the rule's links, and the unlock page offered to open the held link
+    there. Rules now carry the destination's path (as the default destination does, FALLBACK_PATH_PREF), and a rule whose
+    id names a profile at another path is held as "missing"; rules stored before, without a path, work as before."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["identity"]
+
+    def assert_missing(self, case: dict) -> None:
+        self.assertTrue(case["taken"], case)
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], ["routing/blocked.html"]), case)
+        self.assertEqual((case["why"], case["helper"]), (["missing"], []), case)
+
+    def test_a_rule_with_its_profiles_path_opens_there(self):
+        case = self.cases["rule_bound"]
+        self.assertEqual((case["started"], case["pages"]), ([STARTED_BY_RULE], []), case)
+
+    def test_a_rule_whose_id_now_names_another_profile_holds_the_link_as_missing(self):
+        """Started, sent to the running heir, or its unlock page: none of them, before anything is read of it."""
+        for name in ("rule_reused", "rule_reused_running", "rule_reused_locked"):
+            with self.subTest(name):
+                self.assert_missing(self.cases[name])
+
+    def test_a_command_line_from_another_app_holds_it_too(self):
+        case = self.cases["command_line_reused"]
+        self.assertEqual((case["opened"], case["why"]), (["routing/blocked.html"], ["missing"]), case)
+        self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
+    def test_rules_stored_without_a_path_work_as_before(self):
+        case = self.cases["rule_legacy_reused"]
+        self.assertEqual(case["started"], [["--profile", HEIR, f"--{ROUTED_FLAG}", *LINK]], case)
+
+    def test_a_stored_path_that_is_not_a_path_drops_the_rule(self):
+        """Dropping only the field would leave the rule bound to whatever profile has the id."""
+        case = self.cases["rule_bad_path"]
+        self.assertFalse(case["taken"], case)
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+
+    def test_the_unlock_and_blocked_pages_hold_the_profile_they_were_opened_for(self):
+        case = self.cases["rule_bound_locked"]
+        self.assertEqual((case["pages"], case["holds"]), (["vault/unlock.html"], [{"p": 2, "path": "/profiles/other"}]), case)
+        case = self.cases["rule_bound_launch_fails"]
+        self.assertEqual((case["pages"], case["why"]), (["routing/blocked.html"], ["launch"]), case)
+        self.assertEqual(case["holds"], [{"p": 2, "path": "/profiles/other"}], case)
+
+    def test_open_in_sends_to_the_profile_its_caller_checked(self):
+        case = self.cases["open_in_checked"]
+        self.assertEqual((case["answer"], case["started"]), ({"action": "started"}, [STARTED_EXPLICIT]), case)
+
+    def test_open_in_refuses_a_profile_that_got_the_id_since(self):
+        """#1075: the blocked page's "Try again" (the default destination's too) names the profile it rendered. A
+        locked heir is refused as gone, not answered "locked", so the page's openOrUnlock opens no unlock page for it;
+        and the current profile is no shortcut when it is the heir."""
+        for name in ("open_in_reused", "open_in_reused_locked", "open_in_current_reused"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["error"], "invalid-profile", case)
+                self.assertEqual((case["sent"], case["started"], case["pages"], case["helper"]), ([], [], [], []), case)
+
+    def test_open_in_without_a_path_reaches_the_profile_with_the_id_as_before(self):
+        case = self.cases["open_in_unchecked_reused"]
+        self.assertEqual(case["started"], [["--profile", HEIR, *EXPLICIT, *LINK]], case)
+
+
+@requires_node
+class UnlockPageIdentityTest(unittest.TestCase):
+    """#1105, point 3: the unlock page's held link carried the profile's id only, and the page ran the Vault's
+    `status`, the unlock and the link's send on whatever profile had that id. The held link now holds the path of the
+    profile it was opened for, and the Vault refuses another profile with the id before it asks its helper
+    ("not-found", which the page shows as gone); after the unlock, the link goes only to that profile."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["vault"]
+
+    def test_the_unlock_page_holds_the_profiles_path(self):
+        for name in ("page_unchecked", "page_checked"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["pages"]), (None, ["vault/unlock.html"]), case)
+                self.assertEqual(case["holds"], [{"p": 2, "path": "/profiles/other"}], case)
+        case = self.cases["page_no_link"]  # no link: nothing is held, as before
+        self.assertEqual((case["error"], case["pages"], case["holds"]), (None, ["vault/unlock.html"], [None]), case)
+
+    def test_no_unlock_page_opens_for_a_profile_that_got_the_id_since(self):
+        case = self.cases["page_reused"]
+        self.assertEqual((case["error"], case["pages"]), ("not-found", []), case)
+
+    def test_the_vault_refuses_the_heir_before_its_helper_is_asked(self):
+        for name in ("status_reused", "unlock_reused", "phone_start_reused"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["tool"]), ("not-found", []), case)
+                self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
+    def test_after_the_unlock_the_link_goes_only_to_the_profile_unlocked(self):
+        case = self.cases["unlock_checked"]
+        self.assertEqual((case["tool"], case["error"], case["started"]), (["unlock"], None, [STARTED_EXPLICIT]), case)
+        self.assertEqual(case["answer"], {"opened": "started"}, case)
+        for name in ("unlock_replaced_meanwhile", "unlock_unchecked_replaced_meanwhile", "phone_open_reused"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["error"], "invalid-profile", case)
+                self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
+
+REACH_OPEN_IN = ["openIn", 7, "https://bank.example/page", "/profiles/seven"]
+
 # routing/reach.js against a fake `browser`: openIn answers each case's way; what was asked is recorded. The module is
 # read as a data: address, which is always a module.
 REACH_DRIVER = r"""
@@ -284,16 +401,18 @@ const { readFileSync } = await import("node:fs");
 const source = readFileSync(process.argv[1], "utf8");
 const { openOrUnlock } = await import("data:text/javascript;charset=utf-8," + encodeURIComponent(source));
 const out = {};
-for (const [name, answer, withVault] of [
-  ["sent", null, true], ["migrating", "migrating", true], ["locked", "locked", true], ["locked_no_vault", "locked", false],
+for (const [name, answer, withVault, path] of [
+  ["sent", null, true, "/profiles/seven"], ["migrating", "migrating", true, "/profiles/seven"],
+  ["locked", "locked", true, "/profiles/seven"], ["locked_no_vault", "locked", false, "/profiles/seven"],
+  ["gone", "invalid-profile", true, "/profiles/seven"], ["locked_unchecked", "locked", true, null],
 ]) {
   const calls = [];
   globalThis.browser = {
-    nulavioRouting: { async openIn(id, href) { calls.push(["openIn", id, href]); if (answer) throw new Error(answer); } },
-    nulavioVault: withVault ? { async openUnlockPage(id, href) { calls.push(["openUnlockPage", id, href]); } } : undefined,
+    nulavioRouting: { async openIn(...args) { calls.push(["openIn", ...args]); if (answer) throw new Error(answer); } },
+    nulavioVault: withVault ? { async openUnlockPage(...args) { calls.push(["openUnlockPage", ...args]); } } : undefined,
   };
   let error = null;
-  try { await openOrUnlock(7, "https://bank.example/page"); } catch (e) { error = e.message; }
+  try { await openOrUnlock(7, "https://bank.example/page", path); } catch (e) { error = e.message; }
   out[name] = { calls, error };
 }
 console.log(JSON.stringify(out));
@@ -374,18 +493,25 @@ class HeldLinkPageSendTest(unittest.TestCase):
         cls.cases = json.loads(done.stdout)
 
     def test_a_link_routing_takes_opens_no_unlock_page(self):
-        self.assertEqual(self.cases["sent"], {"calls": [["openIn", 7, "https://bank.example/page"]], "error": None})
+        self.assertEqual(self.cases["sent"], {"calls": [REACH_OPEN_IN], "error": None})
 
     def test_a_refusal_is_the_pages_to_show_and_opens_no_unlock_page(self):
-        self.assertEqual(self.cases["migrating"], {"calls": [["openIn", 7, "https://bank.example/page"]], "error": "migrating"})
+        self.assertEqual(self.cases["migrating"], {"calls": [REACH_OPEN_IN], "error": "migrating"})
         self.assertEqual(self.cases["locked_no_vault"]["error"], "locked")
+        # #1075: a profile that got the id since is refused as gone, and its unlock page is not opened either.
+        self.assertEqual(self.cases["gone"], {"calls": [REACH_OPEN_IN], "error": "invalid-profile"})
 
     def test_only_a_profile_routing_reads_as_locked_gets_its_unlock_page_with_the_link(self):
+        """Both calls carry the path of the profile the page named (#1105); without one, the module reads none."""
         self.assertEqual(
             self.cases["locked"]["calls"],
-            [["openIn", 7, "https://bank.example/page"], ["openUnlockPage", 7, "https://bank.example/page"]],
+            [REACH_OPEN_IN, ["openUnlockPage", 7, "https://bank.example/page", "/profiles/seven"]],
         )
         self.assertIsNone(self.cases["locked"]["error"])
+        self.assertEqual(
+            self.cases["locked_unchecked"]["calls"],
+            [["openIn", 7, "https://bank.example/page"], ["openUnlockPage", 7, "https://bank.example/page"]],
+        )
 
 
 class HeldLinkPageSourceTest(unittest.TestCase):
@@ -397,8 +523,21 @@ class HeldLinkPageSourceTest(unittest.TestCase):
         self.assertIn('import { openOrUnlock } from "./reach.js";', page)
         self.assertNotIn("openUnlockPage", page)
         self.assertNotIn("routing.openIn(", page)
-        self.assertIn("await openOrUnlock(rule.profileId, url.href);", page)  # "Open in …", "Try again", "Unlock and open"
-        self.assertIn("await openOrUnlock(chosen.id, url.href);", page)  # the default destination's "Try again"
+        # "Open in …", "Try again", "Unlock and open": bound to the profile the page named (#1105).
+        self.assertIn("await openOrUnlock(rule.profileId, url.href, targetPath);", page)
+        # The default destination's "Try again", bound to the profile it was held for (#1075).
+        self.assertIn("await openOrUnlock(chosen.id, url.href, held.path);", page)
+
+    def test_the_pages_name_only_the_profile_the_link_was_held_for(self):
+        """#1105, #1075: a profile is looked up by its id and its path, and a link held as "missing" offers no profile
+        at all, whichever profile has the id now."""
+        page = PAGE.read_text(encoding="utf-8")
+        self.assertIn('const gone = mode === "blocked" && held.why === "missing";', page)
+        self.assertIn(
+            "const record = rule && !rule.missing && !gone ? (people?.profiles.find(p => sameProfile(p, rule)) ?? null) : null;",
+            page,
+        )
+        self.assertIn("const chosen = people?.profiles.find(p => p.id === held.p && p.path === held.path) ?? null;", page)
 
 
 if __name__ == "__main__":
