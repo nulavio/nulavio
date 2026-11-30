@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -200,6 +201,11 @@ class ReleaseNotesTest(unittest.TestCase):
             "ftp://example.invalid/a\\_b",
             # Not "![...](...)", which GitHub renders as an image of the URL.
             "docs: wow!https://example.invalid/a_b": "wow\\![https://example.invalid/a\\_b](<https://example.invalid/a_b>)",
+            # An unmatched "]" ends a URL, so two in brackets stay two links; brackets that match stay in.
+            "docs: [https://example.invalid/a_b]/[https://example.invalid/c_d], https://example.invalid/e]f and "
+            "https://example.invalid/g[[h]]i": "\\[[https://example.invalid/a\\_b](<https://example.invalid/a_b>)\\]/"
+            "\\[[https://example.invalid/c\\_d](<https://example.invalid/c_d>)\\], [https://example.invalid/e]"
+            "(<https://example.invalid/e>)\\]f and [https://example.invalid/g\\[\\[h\\]\\]i](<https://example.invalid/g[[h]]i>)",
         }
         for subject in subjects:
             self.commit(subject)
@@ -207,6 +213,26 @@ class ReleaseNotesTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for expected in subjects.values():
             self.assertIn(f"- {expected} ([", result.stdout)
+
+    def test_a_long_run_after_a_url_takes_linear_time(self):
+        # Trimming a URL's tail once rescanned and copied the whole URL for each character removed: 200 000
+        # ")" took about 15 s, and a run of entities longer. Too long for one "git commit -m", so the function
+        # is called directly; each case now takes well under a second.
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import release_notes
+
+        link = "[https://example.invalid/x](<https://example.invalid/x>)"
+        cases = {
+            ")" * 200_000: ")" * 200_000,
+            "&a;" * 66_666: "&amp;a;" * 66_666,
+            ";" * 200_000: ";" * 200_000,
+            "]https://example.invalid/x" * 20_000: ("\\]" + link) * 20_000,
+        }
+        for tail, expected in cases.items():
+            started = time.monotonic()
+            self.assertEqual(release_notes.safe_text("https://example.invalid/x" + tail), link + expected)
+            self.assertLess(time.monotonic() - started, 3, tail[:4])
 
     def test_annotated_numeric_boundary_and_side_branch_tag(self):
         self.git("tag", "-a", "v160.0-0.9", "-m", "release", self.target)

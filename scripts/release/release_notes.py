@@ -46,12 +46,38 @@ HANDLE = re.compile(
 )
 
 
-# A bare URL GitHub links by itself, as its renderer read them on 2026-11-30 (#1088): "http(s)://" not after a
-# letter or digit, "www." only at the start or after a space or "*_~(". "ftp://" is not linked. The URL ends
-# before a space, "<" or ">", and trailing punctuation, an entity or an unmatched ")" stays outside. Unlike
-# GitHub, it also leaves out an unmatched "]" ("[url]" is not linked there) and ends before a backtick, which
-# here is the author's code span around the URL: neither is part of the address the author meant.
-URL = re.compile(r"(?:(?<![A-Za-z0-9])https?://|(?<![^\s*_~(])www\.)[A-Za-z0-9][^\s<>`]*", re.IGNORECASE)
+# Where a bare URL GitHub links by itself starts, as its renderer read them on 2026-11-30 (#1088): "http(s)://"
+# not after a letter or digit, "www." only at the start or after a space or "*_~(". "ftp://" is not linked.
+URL = re.compile(r"(?:(?<![A-Za-z0-9])https?://|(?<![^\s*_~(])www\.)[A-Za-z0-9]", re.IGNORECASE)
+ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
+
+def _url_end(text: str, start: int) -> int:
+    # The URL ends before a space, "<" or ">", and trailing punctuation, an entity or an unmatched ")" stays
+    # outside, as on GitHub. Unlike GitHub, it also ends before a backtick, which here is the author's code
+    # span around the URL, and at the first unmatched "]": "[url]" is not linked there, "[url]/[url]" would
+    # become one link to both, and a "]" with no "[" is not part of the address the author meant. Brackets
+    # that match stay in. One pass forward and one back, so a long run of either stays linear.
+    end, depth, unmatched = start, 0, 0
+    while end < len(text) and not text[end].isspace() and text[end] not in "<>`":
+        if text[end] == "]":
+            if not depth:
+                break
+            depth -= 1
+        depth += text[end] == "["
+        unmatched += (text[end] == ")") - (text[end] == "(")
+        end += 1
+    while True:
+        last = name = end - 1
+        while text[last] == ";" and name > start and text[name - 1] in ALNUM:  # "&name;": walk back over the name
+            name -= 1
+        if name < last and text[name - 1] == "&":
+            end = name - 1
+        elif text[last] in "?!.,:;*_~'\"" or (text[last] == ")" and unmatched > 0):
+            unmatched -= text[last] == ")"
+            end = last
+        else:
+            return end
 
 
 def safe_text(text: str) -> str:
@@ -59,15 +85,8 @@ def safe_text(text: str) -> str:
     # gets the treatment of any other text. Escaped in place, the "\_" or code span inside it went into
     # the autolinked destination and sent the reader elsewhere (#1088).
     parts, start = [], 0
-    for match in URL.finditer(text):
-        url = match[0]
-        while True:
-            if entity := re.search(r"&[A-Za-z0-9]+;$", url):
-                url = url[: entity.start()]
-            elif url[-1] in "?!.,:;*_~'\"" or any(url[-1] == b and url.count(b) > url.count(a) for a, b in ("()", "[]")):
-                url = url[:-1]
-            else:
-                break
+    while match := URL.search(text, start):
+        url = text[match.start() : _url_end(text, match.end())]
         target = f"http://{url}" if url[:4].lower() == "www." else url  # as GitHub links it
         # In a "<...>" destination only a backslash escape and an entity are read: "&amp;" keeps an "&"
         # as typed (a bare link does not decode "&amp;" either), "\\" a backslash.
