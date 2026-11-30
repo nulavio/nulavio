@@ -28,7 +28,7 @@ from pathlib import Path
 
 IMPACTS = ("low", "moderate", "high", "critical")
 IMPACT_ALIASES = {"medium": "moderate"}  # used in a few 2026 advisories (mfsa2026-63, -86, -94)
-NAME_RE = re.compile(r"^mfsa(\d{4})-(\d{1,4})\.yml$")
+NAME_RE = re.compile(r"^mfsa(\d{4})-(\d{1,4})\.yml\Z")  # "\Z", not "$": "$" also matches before a final line feed
 ID_RE = re.compile(r"^mfsa\d{4}-\d{1,4}$")
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
 KEY_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?: +(.*))?$")
@@ -381,7 +381,7 @@ def _impact(value, where: str) -> str:
 
 def parse(text: str, name: str) -> Advisory:
     """One advisory file. `name` is its file name (mfsa2026-111.yml)."""
-    match = NAME_RE.match(name)
+    match = NAME_RE.fullmatch(name)
     if not match:
         raise MfsaFormatError(f"{name}: not an advisory file name")
     data = load(text, name)
@@ -417,7 +417,7 @@ def parse(text: str, name: str) -> Advisory:
 
 def sort_key(name: str) -> tuple[int, int]:
     """Numeric order of advisory file names (mfsa2026-99 comes before mfsa2026-100)."""
-    match = NAME_RE.match(name)
+    match = NAME_RE.fullmatch(name)
     if not match:
         raise ValueError(f"not an advisory file name: {name}")
     return int(match.group(1)), int(match.group(2))
