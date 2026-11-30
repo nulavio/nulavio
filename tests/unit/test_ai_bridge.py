@@ -92,7 +92,7 @@ class ClientInput(io.BytesIO):
     def readline(self, *args):
         line = super().readline(*args)
         if not line and self.server is not None:
-            wait_for(lambda: self.server._jobs.empty() and not self.server._cancels)
+            wait_for(lambda: not self.server._jobs and not self.server._cancels)
         return line
 
 
@@ -6219,7 +6219,7 @@ class DisconnectTest(Home):
         self.send(writer, *[req(n, "tools/call", {"name": "session_state", "arguments": {"n": n}}) for n in range(2, 12)],
                   req(99, "ping"))  # fmt: skip
         self.assertTrue(wait_for(lambda: 99 in self.answers(out)), "the reader stopped reading")
-        self.assertEqual(server._jobs.qsize(), 4)
+        self.assertEqual(len(server._jobs), 4)
         self.assertEqual(server._queued, 4)
         self.assertEqual(sorted(server._cancels), [1, 2, 3, 4, 5])
         answers = self.answers(out)
@@ -6259,7 +6259,7 @@ class DisconnectTest(Home):
         answers = self.answers(out)
         self.assertEqual([answers[n]["error"]["code"] for n in (3, 4)], [mcp.BUSY, mcp.BUSY])
         self.assertNotIn(2, answers)
-        self.assertEqual(server._jobs.qsize(), 1)
+        self.assertEqual(len(server._jobs), 1)
         self.assertEqual((server._queued, server._queued_bytes), (1, len(json.dumps(large)) + 1))
         # The queued call is cancelled and call 1 ends: the worker takes the cancelled one, which frees its place.
         self.send(writer, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}})
@@ -6277,6 +6277,43 @@ class DisconnectTest(Home):
         self.assertEqual([arguments["n"] for _, arguments in bridge.calls], [1, 5, 6])
         self.assertNotIn(2, answers)
         self.assertTrue(all("result" in answers[n] for n in (1, 5, 6)), answers)
+
+    def test_a_call_taken_by_the_worker_frees_its_place_in_the_same_step(self):
+        # Round 3 of the review of #1063: the worker took a call off the queue and released its place a step later, so
+        # a call read in between was refused with no call waiting. Taking and releasing are now one step under the lock
+        # the reader checks: with that lock held, the count always matches the calls actually waiting.
+        class Held(FakeBridge):
+            def call(self, name, arguments, cancel):
+                if arguments.get("n") == 1:
+                    self.started.set()
+                    self.release.wait()  # in progress until the test releases it, however slow the test
+                self.calls.append(arguments.get("n"))
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        bridge = Held()
+        bridge.release.clear()
+        self.enterContext(mock.patch.object(mcp, "QUEUED_CALLS", 1))
+        server, thread, writer, out = self.pipelined(bridge)
+        self.addCleanup(bridge.release.set)  # before the end of stdin, which waits for the call in progress
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(bridge.started.wait(5))
+        self.send(writer, req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2}}), req(90, "ping"))
+        self.assertTrue(wait_for(lambda: 90 in self.answers(out)), "the reader stopped reading")
+        self.assertEqual((len(server._jobs), server._queued), (1, 1))
+        with server._queued_lock:  # what the reader holds while it checks the counts
+            bridge.release.set()
+            self.assertTrue(wait_for(lambda: 1 in self.answers(out) and 1 not in server._cancels), "call 1 did not end")
+            # The worker now goes for call 2. Whatever it has done, the count it left is the calls still waiting.
+            self.assertFalse(wait_for(lambda: server._queued != len(server._jobs), 1.0), "a taken call kept its place")
+        self.assertTrue(wait_for(lambda: (server._queued, server._queued_bytes) == (0, 0)))
+        self.send(writer, req(3, "tools/call", {"name": "session_state", "arguments": {"n": 3}}))
+        self.assertTrue(wait_for(lambda: {2, 3} <= set(self.answers(out))))
+        answers = self.answers(out)
+        self.assertTrue(all("result" in answers[n] for n in (1, 2, 3)), answers)
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertEqual(bridge.calls, [1, 2, 3])
 
     def test_a_ping_answer_that_meets_a_closed_stdout_ends_the_session_without_more_input(self):
         class Closed(io.BytesIO):
