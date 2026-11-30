@@ -242,11 +242,17 @@ class SwitchToTest(unittest.TestCase):
                 self.assertNotIn("answer", case)
                 self.assertEqual((case["launched"], case["sent"], case["started"], case["unlockPages"]), (0, [], [], 0), case)
                 self.assertTrue(case["staged"], case)
+        # The same code comes from a file or a link at the staging path, or a look there that failed, with no
+        # protection behind it: the words do not say one was left unfinished, only what could not be done (#1043
+        # review, round 4).
+        unconfirmed = {"en": ("unfinished", "left"), "pt_BR": ("ficou por terminar", "ficou")}
         for locale in ("en", "pt_BR"):
             with self.subTest(locale):
                 messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
                 words = json.loads(messages.read_text(encoding="utf-8"))
                 self.assertIn("err_migrating", words)
+                for claim in unconfirmed[locale]:
+                    self.assertNotIn(claim, words["err_migrating"]["message"])
 
 
 @requires_node

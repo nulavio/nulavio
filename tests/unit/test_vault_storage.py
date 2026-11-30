@@ -2885,16 +2885,28 @@ class InterruptedMigrationTest(StorageCase):
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
         self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
-        daemons = []
-        for entry in Path("/proc").iterdir():
-            try:
-                argv = (entry / "cmdline").read_bytes().split(b"\0")
-            except OSError:
-                continue
-            if entry.name.isdigit() and Path(os.fsdecode(argv[0])).name == "gocryptfs" and os.fsencode(path) in argv:
-                daemons.append(int(entry.name))
-        self.assertEqual(len(daemons), 1, daemons)  # the one the killed run started, for this test's own folder
-        os.kill(daemons[0], signal.SIGKILL)
+
+        def daemons() -> list[int]:  # the gocryptfs serving this test's own folder: the one the killed run started
+            found = []
+            for entry in Path("/proc").iterdir():
+                try:
+                    argv = (entry / "cmdline").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                if entry.name.isdigit() and Path(os.fsdecode(argv[0])).name == "gocryptfs" and os.fsencode(path) in argv:
+                    found.append(int(entry.name))
+            return found
+
+        found = daemons()
+        self.assertEqual(len(found), 1, found)
+        # Killed through a handle on that process (a pidfd), checked again once it is held: a PID that another process
+        # got after the daemon exited is never signalled (as test_profile_chooser.py does; #1043 review, round 4).
+        handle = os.pidfd_open(found[0])
+        try:
+            self.assertEqual(daemons(), found)
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+        finally:
+            os.close(handle)
 
         def disconnected() -> bool:
             try:
