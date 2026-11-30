@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,7 +49,8 @@ ENGINE_NAMES = {"nulavio", "nulavio-bin", "firefox", "firefox-bin"}
 
 
 def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
-    """Whether `pid` is a later process that got the number of the engine that made the lock.
+    """Whether `pid` is a later process that got the number of the engine that made the lock. Asked only when the
+    engine's own fcntl lock on the profile's `.parentlock` cannot be read (`Profile.running_pid`, #1083).
 
     It must have started after the lock was made *and* not look like an engine for this
     profile. The start time alone is not enough: a step of the wall clock (time sync, a manual
@@ -163,7 +165,9 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
     crashed process that had the PID before. The folder is opened once, and its lock read in what was opened: a link
     retargeted meanwhile does not change which folder's lock it is. The lock is the same entry (inode and time) before
     and after its PID is read: a lock replaced meanwhile would give the PID of the old one and the time of the new one,
-    which neither has alone (#1074 review). Anything less certain (no profile named, a relative path, one that cannot be
+    which neither has alone (#1074 review). When that folder's own engine lock (`parentlock_holder`) can be read and
+    names a holder in this PID namespace, or none, it settles it instead of the lock's PID and time (#1083). Anything
+    less certain (no profile named, a relative path, one that cannot be
     read, a lock that names another process or is older than it, a time that cannot be read) is not."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
@@ -178,6 +182,7 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
             return False
         made = os.stat("lock", dir_fd=folder, follow_symlinks=False)
         match = re.search(r":\+(\d+)$", os.readlink("lock", dir_fd=folder))
+        holder = parentlock_holder(folder)
         again = os.stat("lock", dir_fd=folder, follow_symlinks=False)
     except OSError:
         return False
@@ -185,7 +190,50 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
         os.close(folder)
     if (made.st_ino, made.st_mtime_ns) != (again.st_ino, again.st_mtime_ns):
         return False  # replaced while it was read
+    if holder is not None and holder != (True, 0):
+        return holder == (True, pid)  # that folder's engine lock is held by this process, or not (#1083)
     return bool(match) and int(match.group(1)) == pid and started <= made.st_mtime + 2.0
+
+
+def parentlock_holder(folder: int) -> tuple[bool, int] | None:
+    """What the engine's own lock on a profile folder says, read through `folder`, a handle on that folder: (True, pid)
+    when a process holds an fcntl lock on its `.parentlock`, (False, 0) when none does, None when that cannot be told
+    (no `.parentlock`, one that is not a file, or an open or fcntl that fails, as on a file system without POSIX locks).
+
+    The engine takes that lock before it makes its `+` lock link and removes the link before it lets the lock go
+    (nsProfileLock::Lock and ::Unlock), and the kernel lets it go when the process ends, so a lock link whose
+    `.parentlock` nobody holds was left by a crash (#1076 review, round 3; #1083). Only asked (F_GETLK: whether a write
+    lock over the whole file would meet another process's): nothing is locked here, so an engine starting meanwhile
+    gets its own, and closing this handle drops no lock, since this process holds none there. The kernel gives the
+    holder's PID as seen from this process's PID namespace: 0 when the holder is in another one it cannot see (a
+    sandbox). gocryptfs (FUSE) volumes carry the lock: the kernel keeps it, as on a local folder (#1083)."""
+    try:
+        held = os.open(".parentlock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=folder)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(held).st_mode):
+            return None
+        # struct flock, its type first and the holder's PID last; room to spare for the kernel's struct.
+        asked = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b"\0")
+        kind, _whence, _start, _length, pid = struct.unpack_from("hhqqi", fcntl.fcntl(held, fcntl.F_GETLK, asked))
+    except OSError:
+        return None
+    finally:
+        os.close(held)
+    return (False, 0) if kind == fcntl.F_UNLCK else (True, max(pid, 0))
+
+
+def _engine_lock(profile_dir: Path) -> tuple[bool, int] | None:
+    """`parentlock_holder` for the profile folder at `profile_dir`; None when the folder cannot be opened."""
+    try:
+        folder = os.open(profile_dir, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        return parentlock_holder(folder)
+    finally:
+        os.close(folder)
 
 
 def _stat_fields(pid: int) -> list[str]:
@@ -314,7 +362,9 @@ class Profile:
         return self.settings_path.exists()
 
     def running_pid(self, *, strict: bool = False) -> int | None:
-        """PID of the engine using this profile, from the engine's lock symlink.
+        """PID of the engine using this profile, from the engine's lock symlink and the fcntl lock the engine holds on
+        `.parentlock` beside it (#1083); the process the PID names is read from /proc (`_reused_pid`) only when that
+        fcntl lock cannot be read.
 
         `strict`: a lock that is there and cannot be read (an I/O error, no permission) raises that OSError instead of
         being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none.
@@ -335,6 +385,15 @@ class Profile:
         pid = int(match.group(1))
         if pid == 0:
             return None  # os.kill(0, 0) asks about the launcher's own process group: a damaged lock (#675)
+        # The engine's own lock answers first (#1083): nobody holds P/.parentlock, so no engine has this profile,
+        # whatever process got the PID and whatever its command line says; someone does, so an engine has it, whatever
+        # its executable's name or the spelling of P it was given. Its PID is then the holder's, as the kernel gives it
+        # (the link's, unless a later engine took the lock before it replaced a crashed one's link), or the link's
+        # when the holder is in a PID namespace this process cannot see (0). Only when that lock cannot be read is the
+        # process read from /proc, as below.
+        held = _engine_lock(self.path)
+        if held is not None:
+            return (held[1] or pid) if held[0] else None
         try:
             os.kill(pid, 0)
         except ProcessLookupError:

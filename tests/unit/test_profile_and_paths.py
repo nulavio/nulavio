@@ -11,6 +11,7 @@ import os
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1015,6 +1016,146 @@ class ProfileTest(TempHome):
         os.unlink(prof.path / "lock")
         os.symlink("127.0.0.1:+999999999", prof.path / "lock")
         self.assertIsNone(prof.running_pid(), "stale lock after a crash must not block")
+
+    # -- the engine's own lock on .parentlock (#1083) ----------------------------------------------------------------
+
+    def hold_parentlock(self, folder: Path, *args: str) -> subprocess.Popen:
+        """A stand-in engine: a child process that takes the fcntl lock of `folder`'s `.parentlock` (F_SETLK, as
+        nsProfileLock::LockWithFcntl does; not flock, which F_GETLK does not see) and holds it until its stdin closes.
+        A child, since F_GETLK never reports the asking process's own lock. `args` follow on its command line."""
+        script = (
+            "import fcntl, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.lockf(fd, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "sys.stdin.read()\n"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", script, str(folder / ".parentlock"), *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait, 10)
+        self.addCleanup(child.stdin.close)
+        self.assertEqual(child.stdout.readline(), "held\n")
+        return child
+
+    def lock_naming(self, prof: profile.Profile, pid: int, *, made: float) -> Path:
+        lock = prof.path / "lock"
+        lock.unlink(missing_ok=True)
+        os.symlink(f"127.0.0.1:+{pid}", lock)
+        os.utime(lock, (made, made), follow_symlinks=False)
+        return lock
+
+    def test_a_lock_whose_parentlock_nobody_holds_names_no_engine(self):
+        """#1083: a crashed engine's lock whose PID went to a process that reads as the profile's engine from /proc (a
+        browser on its default profile, or, here, one whose command line names the folder and that started before the
+        lock) was taken for the engine, so an interrupted protection's undo answered `in-use` until it exited. Nobody
+        holds the folder's .parentlock, which every engine holds for its whole session: no engine, whatever the
+        process. Another user's process (PID 1, which os.kill may not signal) is none either."""
+        prof = self.make()
+        stand_in = subprocess.Popen(
+            [sys.executable, "-I", "-c", "import sys; sys.stdin.read()", "--profile", str(prof.path)], stdin=subprocess.PIPE
+        )
+        self.addCleanup(stand_in.wait)
+        self.addCleanup(stand_in.stdin.close)
+        cmdline = Path(f"/proc/{stand_in.pid}/cmdline")
+        deadline = time.monotonic() + 10
+        while str(prof.path) not in os.fsdecode(cmdline.read_bytes()).split("\0"):  # past exec (#280)
+            self.assertLess(time.monotonic(), deadline, "the stand-in never showed its command line")
+            time.sleep(0.01)
+        self.lock_naming(prof, stand_in.pid, made=time.time() + 5)  # made after it started, as by its engine
+        self.assertEqual(prof.running_pid(), stand_in.pid)  # no .parentlock: read from /proc, as before
+        (prof.path / ".parentlock").touch(0o600)  # left by the engine that crashed, and held by nobody now
+        self.assertIsNone(prof.running_pid())
+        self.assertIsNone(prof.running_pid(strict=True))
+        self.lock_naming(prof, 1, made=time.time())
+        self.assertIsNone(prof.running_pid())
+
+    def test_a_held_parentlock_is_the_engine_whatever_its_command_line(self):
+        """#1083: an engine whose executable has another name (a renamed build, or `firefox (deleted)`, a link to a
+        replaced executable) and that started after its lock by the wall clock (a forward step) was taken for a later
+        process unless its command line named the folder exactly as the launcher spells it. It holds the folder's
+        .parentlock: it is the engine, whatever its name or its spelling of the folder (`P/.` here)."""
+        prof = self.make()
+        engine = self.hold_parentlock(prof.path, "--profile", f"{prof.path}/.")
+        self.lock_naming(prof, engine.pid, made=time.time() - 3600)  # the clock stepped an hour forward since
+        with mock.patch.object(profile, "_reused_pid", side_effect=AssertionError("read from /proc")):
+            self.assertEqual(prof.running_pid(), engine.pid)
+            self.assertEqual(prof.running_pid(strict=True), engine.pid)
+        engine.stdin.close()  # the engine is gone, its lock link left behind (a crash)
+        engine.wait(10)
+        self.assertIsNone(prof.running_pid())
+
+    def test_a_held_parentlock_gives_its_holder_not_a_stale_links_pid(self):
+        """#1083: the lock link names a crashed engine's PID, now another process's (this one, which started before the
+        link was made, so /proc reads it as the profile's), and a later engine holds .parentlock (it takes that lock
+        before it replaces the link). The PID given is the holder's, as the kernel reports it: never the unrelated
+        process, which `nulavio vault lock --force` would signal (audit V7)."""
+        prof = self.make()
+        engine = self.hold_parentlock(prof.path)
+        self.lock_naming(prof, os.getpid(), made=time.time() + 5)
+        self.assertEqual(prof.running_pid(), engine.pid)
+
+    def test_a_holder_in_another_pid_namespace_keeps_the_links_pid(self):
+        """#1083: F_GETLK gives 0 for a holder in a PID namespace this process cannot see (a sandbox; measured with
+        unshare on a real engine 161, on a folder and on a gocryptfs volume). The lock is held, so an engine is there:
+        the PID is the link's, never None."""
+        prof = self.make()
+        (prof.path / ".parentlock").touch(0o600)
+        self.lock_naming(prof, 999999999, made=time.time())  # no such process here
+
+        def getlk(fd, command, arg):
+            self.assertEqual(command, profile.fcntl.F_GETLK)
+            return struct.pack("hhqqi", profile.fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(len(arg), b"\0")
+
+        with mock.patch.object(profile.fcntl, "fcntl", getlk):
+            self.assertEqual(prof.running_pid(), 999999999)
+
+    def test_an_engine_lock_that_cannot_be_read_falls_back_to_proc(self):
+        """#1083: when .parentlock cannot answer (no POSIX locks on that file system: F_GETLK fails; or it is not a
+        file), the PID's process is read from /proc as before, never taken for no engine."""
+        prof = self.make()
+        lock = self.lock_naming(prof, os.getpid(), made=time.time() + 5)  # read from /proc: the engine
+        (prof.path / ".parentlock").touch(0o600)
+        with mock.patch.object(profile.fcntl, "fcntl", side_effect=OSError(errno.ENOLCK, "no locks")):
+            self.assertEqual(prof.running_pid(), os.getpid())
+            os.utime(lock, (time.time() - 3600,) * 2, follow_symlinks=False)  # made before this process: a later one
+            self.assertIsNone(prof.running_pid())
+        os.utime(lock, (time.time() + 5,) * 2, follow_symlinks=False)
+        (prof.path / ".parentlock").unlink()
+        for kind, make in (("a folder", lambda p: p.mkdir()), ("a fifo", os.mkfifo), ("a link", lambda p: p.symlink_to("x"))):
+            with self.subTest(kind):
+                make(prof.path / ".parentlock")
+                self.assertEqual(prof.running_pid(), os.getpid())
+                with contextlib.suppress(IsADirectoryError):
+                    (prof.path / ".parentlock").unlink()
+                with contextlib.suppress(FileNotFoundError):
+                    (prof.path / ".parentlock").rmdir()
+
+    def test_another_profiles_engine_reads_that_folders_engine_lock(self):
+        """#1083 (second comment): the process is another profile's engine when it holds that folder's .parentlock,
+        whatever that folder's lock link's time says (it may be older than the process by a clock step), and is not
+        when nobody holds it (a stale link there that names its PID)."""
+        base = Path(self._tmp.name)
+        mine, other = base / "mine", base / "other"
+        mine.mkdir()
+        other.mkdir()
+        engine = self.hold_parentlock(other)
+        started = profile._start_time(engine.pid)
+        (other / "lock").symlink_to(f"127.0.0.1:+{engine.pid}")
+        os.utime(other / "lock", (started - 3600,) * 2, follow_symlinks=False)  # older than the process
+        argv = ["nulavio-bin", "--profile", str(other)]
+        self.assertTrue(profile._another_profiles_engine(argv, mine, engine.pid, started))
+        self.assertFalse(profile._another_profiles_engine(argv, mine, os.getpid(), started))  # held by another
+        engine.stdin.close()
+        engine.wait(10)
+        os.utime(other / "lock", (started + 1,) * 2, follow_symlinks=False)  # by its time, made by that process
+        self.assertFalse(profile._another_profiles_engine(argv, mine, engine.pid, started))
+        (other / ".parentlock").unlink()  # no engine lock there: its link's PID and time, as before
+        self.assertTrue(profile._another_profiles_engine(argv, mine, engine.pid, started))
 
     def test_delete_only_inside_profiles_root(self):
         prof = self.make("temp")

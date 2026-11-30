@@ -31,7 +31,6 @@ import re
 import signal
 import shutil
 import stat
-import struct
 import subprocess
 import tempfile
 import threading
@@ -216,20 +215,10 @@ def _engine_in_bare(folder: int) -> bool:
     try:
         if not re.search(r":\+\d+$", os.readlink("lock", dir_fd=folder)):
             return False
-        held = os.open(".parentlock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=folder)
     except OSError:
         return False
-    try:
-        if not stat.S_ISREG(os.fstat(held).st_mode):
-            return False
-        # F_GETLK only asks: whether a write lock over the whole file would meet another process's lock (struct flock,
-        # its type first). Room to spare for the kernel's struct.
-        asked = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b"\0")
-        return struct.unpack_from("h", fcntl.fcntl(held, fcntl.F_GETLK, asked))[0] != fcntl.F_UNLCK
-    except OSError:
-        return False
-    finally:
-        os.close(held)
+    held = profile.parentlock_holder(folder)  # the same F_GETLK as Profile.running_pid's (#1083)
+    return held is not None and held[0]
 
 
 class Container:

@@ -5247,7 +5247,9 @@ class UnreadableEngineLockTest(StorageCase):
                 os.chmod(box.mountpoint, 0o700)
                 (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{pid}")
                 (box.mountpoint / ".parentlock").touch(0o600)  # left behind by the engine that crashed, unlocked
-                self.assertEqual(profile.Profile(name=prof.name, path=box.mountpoint).running_pid(), pid)  # read as live
+                # Nobody holds its .parentlock: no engine for Profile.running_pid either since #1083, which read it
+                # as live before.
+                self.assertIsNone(profile.Profile(name=prof.name, path=box.mountpoint).running_pid())
                 profiles.container(prof)
                 self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
 
