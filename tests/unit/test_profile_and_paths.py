@@ -713,6 +713,7 @@ class ProfileTest(TempHome):
           that had the PID before;
         - the link its command line names leads to another folder while that folder is compared and back to this one
           when the lock is read: the lock is read in the folder that was compared;
+        - another profile's lock is replaced, or its own time changes, while it is read (round 3, round 4);
         - it is a Firefox whose executable an update replaced, beside a file named "firefox (deleted)": that file is not
           its executable (compared as files).
         Any other executable is this profile's by `--profile=<folder>` too."""
@@ -807,6 +808,25 @@ class ProfileTest(TempHome):
             with self.subTest(name), mock.patch.object(os, "readlink", readlink):
                 self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(swapped)], mine))
                 self.assertEqual(pending, [], "the lock was not replaced")
+
+        # The same entry (inode) whose own time changes while it is read, from after the process started to before it
+        # (#1074 round 4): the time is compared too, not only the inode. Kept.
+        touched = base / "touched"
+        touched.mkdir()
+        (touched / "lock").symlink_to("127.0.0.1:+4242")
+        os.utime(touched / "lock", ns=(int(recent * 1e9),) * 2, follow_symlinks=False)
+        inode = os.lstat(touched / "lock").st_ino
+        stepped = []
+
+        def readlink_touched(path, *args, **kwargs):
+            if path == "lock" and not stepped:
+                os.utime(touched / "lock", ns=(int(made * 1e9),) * 2, follow_symlinks=False)
+                stepped.append(path)
+            return real_readlink(path, *args, **kwargs)
+
+        with self.subTest("its time changed while it is read"), mock.patch.object(os, "readlink", readlink_touched):
+            self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(touched)], mine))
+            self.assertEqual((stepped, os.lstat(touched / "lock").st_ino), (["lock"], inode), "the time was not changed alone")
 
         literal = base / "firefox (deleted)"
         literal.touch()

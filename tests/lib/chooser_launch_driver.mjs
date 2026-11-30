@@ -249,6 +249,15 @@ globalThis.IOUtils = {
     return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
   },
 };
+// A link replaced just after its first read of `what` ("target" or "time"): another target and time from then on.
+function replaceAfter(path, what) {
+  const replace = state.replaced.get(path);
+  if (replace?.after === what) {
+    state.replaced.delete(path);
+    state.targets.set(path, replace.target);
+    state.made.set(path, replace.made);
+  }
+}
 globalThis.Ci = { nsIFile: {} };
 globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
@@ -282,20 +291,16 @@ globalThis.Cc = {
           return proc(this.path).held.exe;
         }
         const target = state.targets.get(this.path) ?? "";
-        const replace = state.replaced.get(this.path);
-        if (replace) {
-          // Replaced just after this read: another target and time from now on.
-          state.replaced.delete(this.path);
-          state.targets.set(this.path, replace.target);
-          state.made.set(this.path, replace.made);
-        }
+        replaceAfter(this.path, "target");
         return target;
       },
       get lastModifiedTimeOfLink() {
         if (state.lockTimeFails) {
           throw new Error("an I/O error");
         }
-        return state.made.get(this.path) ?? Date.now() - LOCK_AGE;
+        const made = state.made.get(this.path) ?? Date.now() - LOCK_AGE;
+        replaceAfter(this.path, "time");
+        return made;
       },
     }),
   },
@@ -396,6 +401,9 @@ const PROCESSES = {
   // #1074 round 3. That stale lock replaced just after its PID is read by its own engine's, recent and naming another
   // PID. Neither passes alone; the PID of the one with the time of the other did. Kept.
   replaced_other: { ...PROCESSES_OTHER(), holdsAge: LOCK_AGE + 60e3, replacedBy: "127.0.1.1:+5353" },
+  // #1074 round 4. The other way round: a recent lock naming another PID, replaced just after its time is read by a
+  // stale one naming this PID. The time is read again after the PID, and differs: kept.
+  replaced_early_other: { ...PROCESSES_OTHER(), holdsPid: "127.0.1.1:+5353", replacedOnTime: "127.0.1.1:+4242" },
   // Another executable name, on this profile by `--profile=<folder>`: kept.
   custom_inline: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: "/opt/custom/mybrowser", argv: ["mybrowser", `--profile=${profile.path}`] },
   // A Firefox on its default profile whose executable an update replaced, beside a file named "firefox (deleted)":
@@ -431,13 +439,16 @@ async function launch({ driven = false, lock = "plain", staged = false, settle =
     if (engine !== "gone") {
       state.files.set("/proc/4242", "folder");
       state.processes.set(4242, PROCESSES[engine]);
-      const { holds, holdsAge, age, replacedBy } = PROCESSES[engine];
+      const { holds, holdsAge, holdsPid, age, replacedBy, replacedOnTime } = PROCESSES[engine];
       if (holds) {
         state.files.set(`${holds}/lock`, "link");
-        state.targets.set(`${holds}/lock`, "127.0.1.1:+4242");
+        state.targets.set(`${holds}/lock`, holdsPid ?? "127.0.1.1:+4242");
         state.made.set(`${holds}/lock`, Date.now() - (holdsAge ?? age - 30e3));
         if (replacedBy) {
-          state.replaced.set(`${holds}/lock`, { target: replacedBy, made: Date.now() - (age - 30e3) });
+          state.replaced.set(`${holds}/lock`, { after: "target", target: replacedBy, made: Date.now() - (age - 30e3) });
+        }
+        if (replacedOnTime) {
+          state.replaced.set(`${holds}/lock`, { after: "time", target: replacedOnTime, made: Date.now() - (LOCK_AGE + 60e3) });
         }
       }
       if (engine === "title_file") {
@@ -539,6 +550,7 @@ const cases = {
   staged_plain_removed_title: () => launch({ staged: true, settle: undone, engine: "removed_title" }),
   staged_plain_stale_other: () => launch({ staged: true, settle: undone, engine: "stale_other" }),
   staged_plain_replaced_other: () => launch({ staged: true, settle: undone, engine: "replaced_other" }),
+  staged_plain_replaced_early_other: () => launch({ staged: true, settle: undone, engine: "replaced_early_other" }),
   staged_plain_custom_inline: () => launch({ staged: true, settle: undone, engine: "custom_inline" }),
   staged_plain_deleted_beside_literal: () => launch({ staged: true, settle: undone, engine: "deleted_beside_literal" }),
   staged_plain_bom: () => launch({ staged: true, settle: undone, engine: "bom" }),

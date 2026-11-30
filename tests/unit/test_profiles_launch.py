@@ -461,7 +461,10 @@ class ChooserLaunchTest(unittest.TestCase):
           whose own name ends in " (deleted)" is kept too: it was settled in round 1;
         - an engine whose second argument is U+FEFF then "-contentproc" (decoded per argument, the mark was dropped);
         - round 3: an engine whose command line names another profile whose stale lock naming its PID is replaced, just
-          after that PID is read, by a recent one naming another PID: the PID of one with the time of the other.
+          after that PID is read, by a recent one naming another PID: the PID of one with the time of the other. That
+          case pins the order (time read before the PID);
+        - round 4: the other way round, a recent lock naming another PID replaced, just after its time is read, by a
+          stale one naming this PID. That case pins the second read of the time, after the PID.
         A fork server's child is still none."""
         for name in (
             "staged_plain_relative_title",
@@ -469,6 +472,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "staged_plain_title_file",
             "staged_plain_stale_other",
             "staged_plain_replaced_other",
+            "staged_plain_replaced_early_other",
             "staged_plain_custom_inline",
             "staged_plain_deleted_beside_literal",
             "staged_plain_literal_deleted",
