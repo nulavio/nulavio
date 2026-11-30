@@ -6474,6 +6474,26 @@ class DisconnectTest(Home):
             while os.read(read_fd, 65536):
                 pass
 
+    def read_now(self, read_fd: int) -> bytes:
+        """What the pipe holds, waiting at most 10 s for a first byte: a line the log failed to write fails the test
+        instead of leaving it waiting on a pipe whose write end stays open."""
+        poller = select.poll()
+        poller.register(read_fd, select.POLLIN)
+        self.assertTrue(poller.poll(10_000), "nothing was written")
+        os.set_blocking(read_fd, False)
+        try:
+            return os.read(read_fd, 65536)
+        finally:
+            os.set_blocking(read_fd, True)
+
+    def fresh_log(self, dropped: int = 0):
+        """The log's state for this test alone: lines lost, a line left open, the encoder of a stream."""
+        from nulavio_launcher.ai import log
+
+        for name, value in (("_dropped", dropped), ("_open", False), ("_sink", None)):
+            self.enterContext(mock.patch.object(log, name, value))
+        return log
+
     def stderr_on(self, read_fd: int, write_fd: int, encoding: str = "utf-8"):
         """sys.stderr on that pipe, line-buffered as the interpreter's own: a print of a line writes it at once."""
         stderr = os.fdopen(write_fd, "w", buffering=1, encoding=encoding, errors="backslashreplace")
@@ -6486,7 +6506,7 @@ class DisconnectTest(Home):
 
         read_fd, write_fd = self.full_stderr()
         self.stderr_on(read_fd, write_fd)
-        self.enterContext(mock.patch.object(log, "_dropped", 0))
+        self.fresh_log()
         thread = threading.Thread(target=lambda: [log.log(f"line {i}") for i in range(3)], daemon=True)
         thread.start()
         thread.join(5)
@@ -6496,12 +6516,12 @@ class DisconnectTest(Home):
         self.assertEqual(log._dropped, 4)
         self.read_all(read_fd)  # the client reads it all
         log.log("after")
-        self.assertEqual(os.read(read_fd, 65536), b"nulavio-ai: 4 log lines dropped: stderr was not read\nafter\n")
+        self.assertEqual(self.read_now(read_fd), b"nulavio-ai: 4 log lines dropped: stderr was not read\nafter\n")
         self.assertEqual(log._dropped, 0)
         log.log("y" * 10 * log.LINE)  # a line longer than one atomic write is cut
-        self.assertEqual(len(os.read(read_fd, 65536)), log.LINE)
+        self.assertEqual(len(self.read_now(read_fd)), log.LINE)
         log.log("ç" * log.LINE)  # two bytes each in UTF-8: never cut in two
-        line = os.read(read_fd, 65536)
+        line = self.read_now(read_fd)
         self.assertEqual((len(line), line.decode()), (log.LINE - 1, "ç" * ((log.LINE - 2) // 2) + "\n"))
 
     def test_a_log_keeps_the_encoding_of_stderr(self):
@@ -6510,12 +6530,90 @@ class DisconnectTest(Home):
         read_fd, write_fd = os.pipe()
         self.addCleanup(os.close, read_fd)
         self.stderr_on(read_fd, write_fd, encoding="latin-1")
-        self.enterContext(mock.patch.object(log, "_dropped", 0))
+        self.fresh_log()
         log.log("nulavio: /home/joão/.local is not safe \u2192 refused")
-        self.assertEqual(os.read(read_fd, 65536), b"nulavio: /home/jo\xe3o/.local is not safe \\u2192 refused\n")
+        self.assertEqual(self.read_now(read_fd), b"nulavio: /home/jo\xe3o/.local is not safe \\u2192 refused\n")
         log.log("ã" * 2 * log.LINE)  # cut whole characters, at most one atomic write
-        self.assertEqual(os.read(read_fd, 65536), b"\xe3" * (log.LINE - 1) + b"\n")
+        self.assertEqual(self.read_now(read_fd), b"\xe3" * (log.LINE - 1) + b"\n")
         self.assertEqual(log._dropped, 0)
+
+    def test_a_log_writes_a_byte_order_mark_once_as_the_stream_would(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd, encoding="utf-8-sig")
+        log = self.fresh_log(dropped=1)
+        log.log("one")
+        log.log("ç" * log.LINE)  # cut to fit, the mark not counted twice
+        log.log("three")
+        out = b""
+        while not out.endswith(b"three\n"):
+            out += self.read_now(read_fd)
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
+        self.assertEqual(out, b"\xef\xbb\xbf" + note + b"one\n" + "ç".encode() * ((log.LINE - 1) // 2) + b"\nthree\n")
+        # Another stream on sys.stderr has its own encoder: it starts with its own mark.
+        read2, write2 = os.pipe()
+        self.addCleanup(os.close, read2)
+        self.stderr_on(read2, write2, encoding="utf-8-sig")
+        log.log("four")
+        self.assertEqual(self.read_now(read2), b"\xef\xbb\xbffour\n")
+
+    def test_a_log_to_a_stream_whose_encoding_cannot_be_read_writes_utf8(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+
+        class Odd:
+            def fileno(self):
+                return write_fd
+
+            @property
+            def encoding(self):
+                raise RuntimeError("no encoding")
+
+        log = self.fresh_log()
+        with mock.patch.object(sys, "stderr", Odd()):
+            log.log("joão \udc80")  # no exception out of the log, which the end of a session relies on
+        self.assertEqual(self.read_now(read_fd), b"jo\xc3\xa3o \\udc80\n")
+        self.assertEqual(log._dropped, 0)
+
+    def test_a_log_to_a_unix_socket_with_little_room_does_not_wait(self):
+        """A socket's POLLOUT does not promise room for a whole line: with the smallest send buffer and one short
+        line pending, poll() calls it writable and a blocking write of 4 KiB waits for the peer."""
+        ours, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(peer.close)
+        self.addCleanup(ours.close)
+        ours.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)  # the kernel's least
+        ours.send(b"x")  # one short line nobody read
+        flags = fcntl.fcntl(ours.fileno(), fcntl.F_GETFL)
+        stderr = os.fdopen(os.dup(ours.fileno()), "w", buffering=1, encoding="utf-8", errors="backslashreplace")
+        self.addCleanup(stderr.close)
+        self.enterContext(mock.patch.object(sys, "stderr", stderr))
+        log = self.fresh_log()
+        thread = threading.Thread(target=log.log, args=("z" * (log.LINE - 1),), daemon=True)
+        thread.start()
+        thread.join(5)
+        if thread.is_alive():  # without the fix: the peer reads, so the thread lets go of the log's lock
+            peer.setblocking(False)
+            with contextlib.suppress(BlockingIOError):
+                while peer.recv(65536):
+                    pass
+            thread.join(5)
+            self.fail("a log waited for a Unix socket nobody reads")
+        self.assertEqual(fcntl.fcntl(ours.fileno(), fcntl.F_GETFL), flags)  # O_NONBLOCK untouched
+        peer.setblocking(False)
+        got = b""
+        with contextlib.suppress(BlockingIOError):
+            while chunk := peer.recv(65536):
+                got += chunk
+        line = b"z" * (log.LINE - 1) + b"\n"
+        self.assertIn((got, log._dropped), [(b"x" + line, 0), (got, 1)])  # whole, or cut short and counted
+        if log._dropped:  # the next line, its note first, starts on a line of its own
+            log.log("after")
+            peer.setblocking(True)
+            peer.settimeout(10)
+            rest = peer.recv(65536)
+            start = b"\n" if got != b"x" else b""  # only when a part of the line went out
+            self.assertEqual(rest, start + b"nulavio-ai: 1 log line dropped: stderr was not read\nafter\n")
 
     def test_a_log_cut_short_keeps_the_lines_lost_counted(self):
         from nulavio_launcher.ai import log
@@ -6523,13 +6621,14 @@ class DisconnectTest(Home):
         read_fd, write_fd = os.pipe()
         self.addCleanup(os.close, read_fd)
         self.stderr_on(read_fd, write_fd)
-        self.enterContext(mock.patch.object(log, "_dropped", 2))
-        with mock.patch.object(log, "os", SimpleNamespace(write=lambda fd, data: os.write(fd, data[:10]))):
+        self.fresh_log(dropped=2)
+        cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:10]), fstat=os.fstat)
+        with mock.patch.object(log, "os", cut):
             log.log("cut short")  # a file at its size limit takes only the first bytes
         self.assertEqual(log._dropped, 3)
-        log.log("after")
+        log.log("after")  # on a line of its own: a reader of lines still finds the note
         note = b"nulavio-ai: 3 log lines dropped: stderr was not read\n"
-        self.assertEqual(os.read(read_fd, 65536), b"nulavio-ai" + note + b"after\n")
+        self.assertEqual(self.read_now(read_fd), b"nulavio-ai\n" + note + b"after\n")
 
     def test_a_log_to_a_stream_without_a_descriptor_never_raises(self):
         from nulavio_launcher.ai import log
@@ -6538,7 +6637,7 @@ class DisconnectTest(Home):
             def fileno(self):
                 raise NotImplementedError
 
-        self.enterContext(mock.patch.object(log, "_dropped", 0))
+        self.fresh_log()
         with mock.patch.object(sys, "stderr", Stub()) as stub:
             log.log("tool failed")
         self.assertEqual(stub.getvalue(), "tool failed\n")
@@ -6546,7 +6645,12 @@ class DisconnectTest(Home):
         closed.close()
         with mock.patch.object(sys, "stderr", closed):
             log.log("lost")  # a stream closed by its caller: the line is lost and counted
-        self.assertEqual(log._dropped, 1)
+            log.log("lost too")
+        self.assertEqual(log._dropped, 2)
+        with mock.patch.object(sys, "stderr", Stub()) as stub:
+            log.log("back")  # a stream that takes it again says what was lost first
+        self.assertEqual(stub.getvalue(), "nulavio-ai: 2 log lines dropped: stderr was not read\nback\n")
+        self.assertEqual(log._dropped, 0)
 
     def serve_process(self, bridge: str):
         """`mcp.Server(Bridge()).serve()` in a process of its own, its stderr a full pipe nobody reads. It writes
@@ -6594,10 +6698,18 @@ class DisconnectTest(Home):
         return process, out, marks
 
     def read_line(self, stream, what: str) -> bytes:
+        """One line, or what came before the end of the stream, within 10 s: a line cut in the middle fails too."""
         poller = select.poll()  # not select(): a descriptor numbered above 1023 is fine
         poller.register(stream, select.POLLIN)
-        self.assertTrue(poller.poll(10_000), f"no {what}")
-        return stream.readline()
+        deadline = time.monotonic() + 10
+        line = b""
+        while not line.endswith(b"\n"):
+            self.assertTrue(poller.poll(max(0, int((deadline - time.monotonic()) * 1000))), f"no {what}: {line!r}")
+            byte = stream.read(1)  # unbuffered: one read() of the descriptor, which poll() says will not wait
+            if not byte:
+                break
+            line += byte
+        return line
 
     def exits_soon(self, process, marks) -> bytes:
         """Wait for the process to exit, well within the 30 s the end waits for the worker; its last marker line."""
@@ -6645,7 +6757,7 @@ class DisconnectTest(Home):
         _agent, token = registry.add("Silent", "other", "restricted")
         read_fd, write_fd = self.full_stderr()
         self.stderr_on(read_fd, write_fd)
-        self.enterContext(mock.patch.object(log, "_dropped", 0))
+        self.fresh_log()
         self.enterContext(mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": token}))
         server = self.enterContext(mock.patch("nulavio_launcher.ai.mcp.Server"))
         self.enterContext(mock.patch("nulavio_launcher.ai.tools.Bridge"))
