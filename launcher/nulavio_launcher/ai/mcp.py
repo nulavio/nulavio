@@ -9,9 +9,10 @@ to stderr. Tool calls run one at a time on a worker thread so `ping` and
 `notifications/cancelled` are answered while a call is in progress. Messages
 go out through a writer thread, so a client that stops reading stdout never
 keeps the server from reading stdin (#886). When stdin ends, every call in
-progress or queued is cancelled and the workspace closes; so it is when stdout
-closes, or when more than BACKLOG bytes of answers wait for a client that reads
-nothing.
+progress or queued is cancelled and the workspace closes; so it is when a write
+meets a closed stdout (an idle server writes nothing, so it notices only at its
+next answer or at the end of stdin), or when more than BACKLOG bytes of answers
+wait for a client that reads nothing.
 """
 
 from __future__ import annotations
@@ -91,8 +92,9 @@ class Server:
 
     def _went_away(self, why: str) -> None:
         """The client can no longer be answered: every call is cancelled and none starts any more, as at the end of
-        stdin. The reader stops at its next line; from the writer, the session also ends at once (_end). The reason is
-        logged only after the end: a stderr pipe nobody reads blocks the log, never the cleanup."""
+        stdin. Called by the reader (backlog), it leaves its loop after the current line; called by the writer, the writer
+        then ends the session itself (_end, which waits at most 30 s for the call in progress). The reason is logged
+        only after the end: a stderr pipe nobody reads blocks the log, never the cleanup."""
         if not self._gone.is_set():
             self._why = why
             self._gone.set()
@@ -154,7 +156,7 @@ class Server:
             except (OSError, ValueError) as exc:
                 broken = True
                 self._went_away(f"stdout closed ({type(exc).__name__})")
-                self._end()  # the reader may wait for a line that never comes: the workspace closes now
+                self._end()  # the reader may wait for a line that never comes: end the session from here
             finally:
                 if cancel is None:  # an answer counts in the backlog until it is written or dropped
                     with self._backlog_lock:
