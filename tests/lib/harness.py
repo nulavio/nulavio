@@ -1185,6 +1185,13 @@ class GeckoProfileSession:
         child processes and the private bus."""
         return sorted(int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and self.is_session_process(int(e.name)))
 
+    def processes_left(self) -> list[int]:
+        """The session's processes (`session_processes`), and those this object started whose handle it still holds,
+        not reaped: one whose environment cannot be read is still left (#1046 review, round 2). A process of the
+        session that is not dumpable (a Vault helper) and that this object did not start is not seen (#1055)."""
+        kept = {started.pid for started in (self.bus, self.process) if started is not None}
+        return sorted(set(self.session_processes()) | kept)
+
     def stop_processes(self) -> list[int]:
         """SIGKILL to every process of the session, each through a handle checked to be that process (`signal_checked`),
         again at each look until none is left or `STOP_WAIT` passes; the ones this object started are then reaped. A
@@ -1209,16 +1216,15 @@ class GeckoProfileSession:
             except subprocess.TimeoutExpired:
                 continue  # kept, not reaped
             setattr(self, name, None)
-        kept = {started.pid for started in (self.bus, self.process) if started is not None}
-        return sorted(set(self.session_processes()) | kept)
+        return self.processes_left()
 
     UNMOUNT_PASSES = 4  # passes over the volumes under the session's folder, while each one unmounts something
 
     def unmount_volumes(self) -> list[str]:
         """Unmounts each file system mounted under the session's folder (the Vault volumes its profiles made), deepest
         first, found in the mount table: a volume whose `P.vault` a test renamed is still found, and nothing is walked
-        through a mount. Nothing is tried while a process of the session is left (`unless`, asked before each attempt
-        and before the detach), so never under an engine still on it; otherwise a plain unmount, then a lazy detach if
+        through a mount. Nothing is tried while a process of the session is left (`processes_left`, asked before each
+        attempt and before the detach), so never under an engine still on it; otherwise a plain unmount, then a lazy detach if
         that keeps failing. The table is read again after each pass, and another pass made while the last one took a
         mount away: one mounted over another at the same place, or one mounted meanwhile, gets its own attempt
         (#1046 review, round 1). Returns every mount point still under the folder in the last read; a table that
@@ -1236,7 +1242,7 @@ class GeckoProfileSession:
                 break
             for mountpoint in sorted({point for _id, point in rows}, key=len, reverse=True):
                 try:
-                    storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.session_processes()))
+                    storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.processes_left()))
                 except (storage.StorageError, OSError, subprocess.SubprocessError):
                     continue  # judged below, from the mount table
             before, rows = rows, under()

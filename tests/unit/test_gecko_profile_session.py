@@ -249,6 +249,21 @@ class CleanupOrderTest(unittest.TestCase):
         self.assertNotIn("rmtree", self.kinds())
         self.assertTrue(self.session.tmp.exists())
 
+    def test_a_started_process_that_is_not_reaped_holds_the_volume_back_though_the_scan_misses_it(self):
+        """#1046 review, round 2: its environment unreadable, the scan finds nothing left; its handle still counts, so
+        the volume is neither unmounted nor detached under it."""
+        engine = mock.Mock(pid=4200)
+        engine.wait.side_effect = subprocess.TimeoutExpired(["nulavio"], 10)
+        self.session.process = engine
+        with self.assertRaisesRegex(RuntimeError, "4200") as raised:
+            self.cleanup()
+        self.assertIn(str(self.volume.resolve()), str(raised.exception))
+        self.assertIn(("unmount", str(self.volume.resolve()), True, True), self.events)
+        self.assertNotIn(("unmount", str(self.volume.resolve()), True, False), self.events)
+        self.assertIn(str(self.volume.resolve()), dict(self.mounts).values(), "the volume is still mounted")
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertTrue((self.volume / "prefs.js").exists(), "nothing removed through a mounted volume")
+
     def test_a_process_left_keeps_the_folder_even_with_no_volume(self):
         del self.mounts[1:]
         self.stubborn = True
@@ -262,7 +277,7 @@ class StartupChooserCleanTest(unittest.TestCase):
     """`StartupChooserTest.clean()` stops its private display even when the session's clean-up raises (#1046 review,
     round 1): the display has the runner's HOME, so no clean-up of the session reaches it."""
 
-    def test_the_display_goes_when_the_session_s_clean_up_raises(self):
+    def chooser_test(self):
         spec = importlib.util.spec_from_file_location("chooser", ROOT / "tests" / "integration" / "test_profile_chooser.py")
         module = importlib.util.module_from_spec(spec)
         with mock.patch.object(harness, "nulavio_engine", lambda: None):  # a unit run starts no browser binary
@@ -272,12 +287,33 @@ class StartupChooserCleanTest(unittest.TestCase):
         test = object.__new__(module.StartupChooserTest)
         test.engines = []
         test.session = mock.Mock(tmp=Path(tmp.name))
-        test.session.cleanup.side_effect = RuntimeError("still mounted")
         test.xvfb = mock.Mock()
+        return module, test
+
+    def test_the_display_goes_when_the_session_s_clean_up_raises(self):
+        _module, test = self.chooser_test()
+        test.session.cleanup.side_effect = RuntimeError("still mounted")
         with self.assertRaisesRegex(RuntimeError, "still mounted"):
             test.clean()
         test.xvfb.terminate.assert_called_once_with()
         test.xvfb.wait.assert_called_once_with(10)
+
+    def test_a_volume_is_left_to_the_session_s_clean_up(self):
+        """#1046 review, round 2: `clean()` unmounts nothing itself, so no volume is detached under an engine still on
+        it; the session's clean-up, which stops the engines first, does it."""
+        module, test = self.chooser_test()
+        (test.session.tmp / "home" / "Banco.vault").mkdir(parents=True)
+        (test.session.tmp / "home" / "Banco").mkdir()
+        box = mock.Mock(mountpoint=test.session.tmp / "home" / "Banco")
+        box.mounted.return_value = True
+        with (
+            mock.patch.object(module.storage, "Container", return_value=box),
+            mock.patch.object(module.harness, "wait_until", return_value=True),
+        ):
+            test.clean()
+        box.unmount.assert_not_called()
+        test.session.cleanup.assert_called_once_with()
+        test.xvfb.terminate.assert_called_once_with()
 
 
 class SignalCheckedTest(unittest.TestCase):

@@ -764,21 +764,14 @@ class StartupChooserTest(unittest.TestCase):
                     engine.wait(30)
                 except subprocess.TimeoutExpired:
                     os.killpg(engine.pid, 9)
+        # Each volume only through the session's clean-up, which detaches none while an engine of the session is
+        # left (harness, #1038; #1046 review, round 2).
         try:
-            for path in self.session.tmp.rglob("*.vault"):
-                box = storage.Container(path.with_name(path.name[: -len(".vault")]))
-                harness.wait_until(lambda box=box: not profile.Profile(name="x", path=box.mountpoint).running_pid(), timeout=30)
-                if box.mounted():
-                    box.unmount(wait=30, lazy_after=True)
-            for dirpath, _d, _f in os.walk(self.session.tmp):
-                os.chmod(dirpath, 0o700)
-        finally:
-            try:
-                self.session.cleanup()
-            finally:  # the display goes even when the session's clean-up raises (#1046 review, round 1)
-                if self.xvfb is not None:
-                    self.xvfb.terminate()
-                    self.xvfb.wait(10)
+            self.session.cleanup()
+        finally:  # the display goes even when the session's clean-up raises (#1046 review, round 1)
+            if self.xvfb is not None:
+                self.xvfb.terminate()
+                self.xvfb.wait(10)
 
     def plain_start(self, env: dict, *addresses: str) -> subprocess.Popen:
         """As the desktop entry starts it: no flags, no profile named; with an address, as a link opened by
