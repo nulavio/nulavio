@@ -92,7 +92,9 @@ def event(action: str, **fields: Any) -> None:
         if not regular:
             os.close(fd)
             return
-        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        # A name that is not UTF-8 (a profile folder's, on Linux) is written escaped, not refused: UnicodeEncodeError
+        # is no OSError, and it stopped the watcher before it unmounted (#1076 review, round 2).
+        with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
     except (OSError, paths.UnsafePathError):  # a state folder that is a link, say: refused, and nothing is logged
         pass
