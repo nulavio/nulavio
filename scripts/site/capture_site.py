@@ -14,7 +14,8 @@ recordings are made and whose fonts are fixed, has no Pillow and only a copy of 
 2. compose (needs Pillow and git, no engine): ``python3 -I scripts/site/capture_site.py compose <dir>``
    refuses a capture that did not finish, cuts and encodes the rest into the tree and writes the manifest,
    staging every file before it replaces any. It stamps this checkout's commit: run it on the commit the
-   build's Shell was packed from.
+   build's Shell was packed from. ``python3 -I scripts/site/capture_site.py cut`` makes the landing's cuts
+   (CUTS) again from the composed pictures, without a capture.
 
 Every scene runs on tests/lib/harness.GeckoProfileSession: a throwaway HOME,
 registered engine profiles, headless, never a user profile. The cast is the one of the
@@ -23,9 +24,13 @@ password and the protected profile is "Bancos"/"Banking". The figures:
 
 * C1 ``window``: the main window of the protected profile "Bancos"/"Banking"
   (the banking template) created and unlocked through the Shell's own Vault API on
-  a real gocryptfs volume, three local sample pages served by this script on
-  127.0.0.1, Lateral layout. Left out if the Vault is not available here, and the
-  manifest says so.
+  a real gocryptfs volume, three sample pages served by this script, Lateral layout.
+  The pages are https://banco.example/... (bank.example in English): a name RFC 2606
+  reserves, which reaches this script's server on 127.0.0.1 only in that throwaway
+  profile (a proxy script for that one host and a test CA made for the run), so the
+  address bar shows no loopback address; each entry's ``profile_changes`` says so.
+  Also ``window-corner``, the top-left corner of that screenshot for the landing on a
+  phone. Left out if the Vault is not available here, and the manifest says so.
 * C2 ``bands``: element crops of ``#nulavio-band``: the plain first profile,
   the protected profile, a temporary profile made by the build's own
   ``nulavio-tools temporary api``, and a private window. The AI Workspace
@@ -35,7 +40,8 @@ password and the protected profile is "Bancos"/"Banking". The figures:
 * C3 ``guard``: the Guard review document after part of
   tests/integration/test_guard.py::test_02 (proxy in prefs.js, malware
   protection off in user.js, a native-messaging manifest pointing to
-  /usr/bin/true and a throwaway test CA), at 800 and 390 CSS px.
+  /usr/bin/true and a throwaway test CA), at 800 and 390 CSS px. ``guard-top-narrow``
+  is the landing's cut of the narrow one: its header, title and opening lines (CUTS).
 
 Captures stay in the history for good: nothing is rewritten to remove them. Each release measures
 the media in the history against ADR 0013's budget (250 MB, docs/adr/0013-repository-layout.md).
@@ -62,6 +68,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -80,6 +87,16 @@ MASTERS = ROOT / "docs" / "design" / "screenshots" / "site"
 THEMES = {"light": 0, "dark": 1}
 SCALE = 2
 WINDOW_CROP = {"x": 0, "y": 0, "w": 600, "h": 420}  # CSS px of the 900x640 window
+CORNER, CORNER_GAP = (438, 260), 8  # CSS px of the 1366x768 window: the phone hero's corner crop, at most
+# The landing's cuts of a composed picture: name -> (the picture it is cut from, the rectangle per language in CSS
+# px of that picture). One rectangle, never scaled. The Guard review's top: from the line that names the profile
+# to the edge of the first finding, whose details (a certificate's fingerprint, a loopback proxy) stay out.
+CUTS = {
+    "guard-top-narrow-{locale}-{theme}": (
+        "guard-review-{locale}-narrow-{theme}",
+        {"pt-BR": {"x": 0, "y": 60, "w": 394, "h": 247.5}, "en-US": {"x": 0, "y": 60, "w": 394, "h": 226}},
+    ),
+}
 SEALS = {"private": "nv-band-private", "temporary": "nv-band-temporary"}
 STRIP_PAD = 8  # CSS px to the left and right of the cues of a strip crop
 STRIP_STATES = ("personal", "protected", "temporary")  # the landing's three; their widest cut sets the width
@@ -95,6 +112,41 @@ VAULT = SHELL.format("NulavioVault")
 LAYOUT = SHELL.format("NulavioLayout") + ".NulavioLayout"
 GUARD = SHELL.format("NulavioGuard") + ".NulavioGuard"
 
+# The sample statement of the hero window (C1): day, (pt-BR, en-US) entry, amount in cents. Original text, no
+# third-party names; enough rows to run past the bottom of the 1366x768 window, so the page fills it.
+OPENING_CENTS = 248000
+STATEMENT_ROWS = [
+    ("02", ("Aluguel", "Rent"), -185000),
+    ("03", ("Padaria", "Bakery"), -2340),
+    ("05", ("Salário", "Salary"), 620000),
+    ("06", ("Farmácia", "Pharmacy"), -8790),
+    ("08", ("Conta de luz", "Electricity"), -21430),
+    ("09", ("Transporte", "Transit"), -16000),
+    ("10", ("Escola", "School"), -98000),
+    ("12", ("Conta de água", "Water bill"), -9645),
+    ("14", ("Restaurante", "Restaurant"), -13280),
+    ("15", ("Mercado", "Groceries"), -64275),
+    ("17", ("Academia", "Gym"), -11900),
+    ("18", ("Reembolso recebido", "Refund received"), 25000),
+    ("20", ("Internet", "Internet"), -11990),
+    ("22", ("Combustível", "Fuel"), -28000),
+    ("24", ("Plano de saúde", "Health plan"), -53000),
+    ("25", ("Mercado", "Groceries"), -31860),
+    ("27", ("Presente de aniversário", "Birthday present"), -14500),
+    ("28", ("Rendimento da reserva", "Savings interest"), 3812),
+]
+
+
+def money(cents: int, sign: bool, symbol: str, thousands: str, decimal: str) -> str:
+    whole, frac = divmod(abs(cents), 100)
+    text = f"{symbol}{whole:,}".replace(",", thousands) + f"{decimal}{frac:02d}"
+    return (("+ " if cents > 0 else "− ") if sign else ("− " if cents < 0 else "")) + text
+
+
+STATEMENT = {
+    locale: [(day, names[i], cents) for day, names, cents in STATEMENT_ROWS] for i, locale in enumerate(("pt-BR", "en-US"))
+}
+
 TEXT = {
     "pt-BR": {
         "first": "Pessoal",
@@ -105,15 +157,12 @@ TEXT = {
             ("/contas", "Contas a pagar"),
             ("/reserva", "Reserva"),
         ],
-        "rows_head": ("Dia", "Lançamento", "Valor"),
-        "rows": [
-            ("02", "Aluguel", "− R$ 1.850,00"),
-            ("05", "Salário", "+ R$ 6.200,00"),
-            ("08", "Conta de luz", "− R$ 214,30"),
-            ("10", "Escola", "− R$ 980,00"),
-            ("15", "Mercado", "− R$ 642,75"),
-            ("20", "Internet", "− R$ 119,90"),
-        ],
+        "host": "banco.example",
+        "rows_head": ("Dia", "Lançamento", "Valor", "Saldo"),
+        "rows": STATEMENT["pt-BR"],
+        "money": lambda cents, sign: money(cents, sign, "R$ ", ".", ","),
+        "opening": "Saldo em 1º de novembro",
+        "closing": "Saldo atual",
         "rows_h2": "Lançamentos",
         "rows_lead": "Conta de exemplo · novembro",
         "on_screen": "Na tela: ",
@@ -128,15 +177,12 @@ TEXT = {
             ("/bills", "Bills to pay"),
             ("/savings", "Savings"),
         ],
-        "rows_head": ("Day", "Entry", "Amount"),
-        "rows": [
-            ("02", "Rent", "− $1,850.00"),
-            ("05", "Salary", "+ $6,200.00"),
-            ("08", "Electricity", "− $214.30"),
-            ("10", "School", "− $980.00"),
-            ("15", "Groceries", "− $642.75"),
-            ("20", "Internet", "− $119.90"),
-        ],
+        "host": "bank.example",
+        "rows_head": ("Day", "Entry", "Amount", "Balance"),
+        "rows": STATEMENT["en-US"],
+        "money": lambda cents, sign: money(cents, sign, "$", ",", "."),
+        "opening": "Balance on 1 November",
+        "closing": "Current balance",
         "rows_h2": "Entries",
         "rows_lead": "Sample account · November",
         "on_screen": "On screen: ",
@@ -194,45 +240,122 @@ def fixture_page(locale: str, path: str) -> bytes | None:
     title = titles[path]
     if path == t["pages"][0][0]:
         cells = lambda row, tag: "".join(f"<{tag}>{html.escape(c)}</{tag}>" for c in row)  # noqa: E731
-        rows = "".join(f"<tr>{cells(r, 'td')}</tr>" for r in t["rows"])
+        balance, rows = OPENING_CENTS, []
+        for day, entry, cents in t["rows"]:
+            balance += cents
+            rows.append(f"<tr>{cells((day, entry, t['money'](cents, True), t['money'](balance, False)), 'td')}</tr>")
         body = (
-            f"<h1>{title}</h1><p class=meta>{t['rows_lead']}</p><h2>{t['rows_h2']}</h2>"
-            f"<table><thead><tr>{cells(t['rows_head'], 'th')}</tr></thead><tbody>{rows}</tbody></table>"
+            f"<h1>{title}</h1><p class=meta>{t['rows_lead']}</p>"
+            f"<dl><div><dt>{t['opening']}</dt><dd>{t['money'](OPENING_CENTS, False)}</dd></div>"
+            f"<div><dt>{t['closing']}</dt><dd>{t['money'](balance, False)}</dd></div></dl>"
+            f"<h2>{t['rows_h2']}</h2>"
+            f"<table><thead><tr>{cells(t['rows_head'], 'th')}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
         )
     else:
         body = f"<h1>{title}</h1>"
     css = (
-        ":root{color-scheme:light dark;font-family:'Noto Sans',Cantarell,system-ui,sans-serif}"
-        "body{max-width:38rem;margin:3rem auto;padding:0 1.5rem;line-height:1.55;"
+        ":root{color-scheme:light dark;font-family:'Noto Sans',Cantarell,system-ui,sans-serif;"
+        # the page is longer than the window: its scrollbar in the page's own colours (the headless engine draws
+        # the default one light in the dark theme too)
+        "scrollbar-color:color-mix(in srgb,GrayText 60%,Canvas) Canvas}"
+        "body{max-width:42rem;margin:3rem auto;padding:0 1.5rem;line-height:1.55;"
         "background:Canvas;color:CanvasText}"
         "h1{font-size:1.75rem;margin:0 0 .25rem}.meta{color:GrayText;margin:0 0 1.5rem}"
-        "h2{font-size:1.1rem;margin:0 0 .5rem}table{border-collapse:collapse;font-variant-numeric:tabular-nums}"
+        "dl{display:flex;gap:3rem;margin:0 0 1.75rem}dl div{margin:0}dt{font-size:.8rem;color:GrayText;font-weight:600}"
+        "dd{margin:0;font-size:1.35rem;font-weight:600;font-variant-numeric:tabular-nums}"
+        "h2{font-size:1.1rem;margin:0 0 .5rem}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}"
         "th,td{text-align:left;padding:.45rem 1.5rem .45rem 0;border-bottom:1px solid color-mix(in srgb,GrayText 35%,Canvas)}"
-        "th{font-size:.8rem;color:GrayText;font-weight:600}td:last-child,th:last-child{text-align:right;padding-right:0}"
+        "th{font-size:.8rem;color:GrayText;font-weight:600}td:nth-child(n+3),th:nth-child(n+3){text-align:right}"
+        "td:last-child,th:last-child{padding-right:0}"
     )
     doc = f'<!doctype html><html lang="{locale}"><meta charset=utf-8><title>{title}</title><style>{css}</style>{body}'
     return doc.encode()
 
 
+def test_tls(host: str, folder: Path) -> tuple[ssl.SSLContext, str]:
+    """A throwaway test CA (two days) and a certificate for `host` signed by it, made here and never kept.
+
+    Returns the server's TLS context and the CA as base64 DER, for the one capture profile that trusts it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    run = lambda *a: subprocess.run(a, check=True, capture_output=True, cwd=folder)  # noqa: E731
+    ec = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes")
+    run("openssl", "req", "-x509", *ec, "-days", "2", "-subj", "/CN=Nulavio capture test CA",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-keyout", "ca.key", "-out", "ca.pem")  # fmt: skip
+    run("openssl", "req", *ec, "-subj", f"/CN={host}", "-keyout", "site.key", "-out", "site.csr")
+    (folder / "site.ext").write_text(
+        f"subjectAltName=DNS:{host}\nbasicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
+    )
+    run("openssl", "x509", "-req", "-in", "site.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+        "-days", "2", "-extfile", "site.ext", "-out", "site.pem")  # fmt: skip
+    (folder / "ca.key").unlink()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.set_alpn_protocols(["http/1.1"])
+    context.load_cert_chain(folder / "site.pem", folder / "site.key")
+    der = ssl.PEM_cert_to_DER_cert((folder / "ca.pem").read_text())
+    return context, base64.b64encode(der).decode()
+
+
 class Fixtures:
-    """Sample pages on 127.0.0.1 with original text (no third-party names, no favicons)."""
+    """Sample pages with original text (no third-party names, no favicons).
+
+    Served on 127.0.0.1 over plain HTTP (the band scenes), and as https://<host>/... for the hero window: that
+    reserved .example name (RFC 2606) reaches this server only in the capture profile that loads `pac_url`, a
+    proxy script sending that one host to this server, which answers CONNECT for it with a certificate of a
+    throwaway test CA that only that profile trusts. No loopback address appears in that window's address bar."""
 
     def __init__(self, locale: str):
         outer = self
         self.locale = locale
+        self.host = TEXT[locale]["host"]
+        self.tmp = Path(tempfile.mkdtemp(prefix="nulavio-capture-tls-"))
+        self.tls, self.ca_b64 = test_tls(self.host, self.tmp)
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                body = fixture_page(outer.locale, self.path.partition("?")[0])
+            def answer(self, body: bytes | None, kind: str = "text/html; charset=utf-8"):
                 self.send_response(200 if body else 404)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", kind)
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body or b"")))
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
 
+            def do_GET(self):
+                path = self.path.partition("?")[0]
+                if path == "/capture.pac":
+                    self.answer(outer.pac().encode(), "application/x-ns-proxy-autoconfig")
+                    return
+                self.answer(fixture_page(outer.locale, path))
+
+            def do_CONNECT(self):
+                if self.path != f"{outer.host}:443":
+                    self.send_error(403)
+                    return
+                self.send_response(200, "Connection established")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    tls = outer.tls.wrap_socket(self.connection, server_side=True)
+                except (ssl.SSLError, OSError):
+                    return
+                try:
+                    Pages(tls, self.client_address, self.server)
+                except (ssl.SSLError, OSError):
+                    pass
+                finally:
+                    tls.close()
+
             def log_message(self, *_args):
                 pass
+
+        class Pages(Handler):  # inside the tunnel: the pages only
+            def do_GET(self):
+                self.answer(fixture_page(outer.locale, self.path.partition("?")[0]))
+
+            def do_CONNECT(self):
+                self.send_error(405)
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
@@ -241,9 +364,22 @@ class Fixtures:
     def url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
 
+    def site_url(self, path: str) -> str:
+        return f"https://{self.host}{path}"
+
+    def pac(self) -> str:
+        return (
+            f"function FindProxyForURL(url, host) {{ return host === '{self.host}' ? 'PROXY 127.0.0.1:{self.port}' : 'DIRECT'; }}"
+        )
+
+    @property
+    def pac_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/capture.pac"
+
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
 
 # -- sessions -----------------------------------------------------------------------------
@@ -291,9 +427,11 @@ def set_theme(m, theme: str) -> None:
     time.sleep(0.8)
 
 
-def show_pages(m, fixtures: Fixtures, locale: str) -> None:
-    """Three local tabs, the first selected; every other tab (the new tab, Shell pages) closed."""
-    urls = [fixtures.url(p) for p, _ in TEXT[locale]["pages"]]
+def show_pages(m, fixtures: Fixtures, locale: str, secure: bool = False) -> None:
+    """Three local tabs, the first selected; every other tab (the new tab, Shell pages) closed.
+
+    `secure`: the https://<reserved .example name> pages, for a profile that went through use_test_site()."""
+    urls = [(fixtures.site_url if secure else fixtures.url)(p) for p, _ in TEXT[locale]["pages"]]
     chrome_async(
         m,
         """
@@ -312,6 +450,66 @@ def show_pages(m, fixtures: Fixtures, locale: str) -> None:
         [urls],
     )
     time.sleep(1.0)
+
+
+def use_test_site(m, fixtures: Fixtures) -> list[str]:
+    """Map the reserved name to the fixture server in this (throwaway) profile only: trust the run's test CA and
+    load the proxy script that sends that one host to 127.0.0.1. Returns what was changed, for the manifest."""
+    chrome_async(
+        m,
+        """
+      const db = Cc['@mozilla.org/security/x509certdb;1'].getService(Ci.nsIX509CertDB);
+      db.addCertFromBase64(args[0], 'C,,');
+      Services.prefs.setStringPref('network.proxy.autoconfig_url', args[1]);
+      Services.prefs.setIntPref('network.proxy.type', 2);
+    """,
+        [fixtures.ca_b64, fixtures.pac_url],
+    )
+    time.sleep(0.5)
+    return [
+        f"{fixtures.host} (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway "
+        "profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which "
+        f"sends {fixtures.host} through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the "
+        f"certificate of {fixtures.host}), added with nsIX509CertDB.addCertFromBase64 while the profile ran",
+    ]
+
+
+# What the window shows, read before each screenshot: every tab's document, the connection's security state,
+# the identity box and the address bar's box.
+WINDOW_STATE = """(() => {
+  const wpl = Ci.nsIWebProgressListener;
+  const r = document.getElementById('urlbar').getBoundingClientRect();
+  return {
+    tabs: gBrowser.visibleTabs.map(t => ({doc: t.linkedBrowser.documentURI?.spec ?? null,
+      title: t.linkedBrowser.contentTitle, busy: t.hasAttribute('busy')})),
+    selected: gBrowser.visibleTabs.indexOf(gBrowser.selectedTab),
+    state: gBrowser.selectedBrowser.securityUI?.state ?? 0,
+    flags: {secure: wpl.STATE_IS_SECURE, broken: wpl.STATE_IS_BROKEN, insecure: wpl.STATE_IS_INSECURE,
+      overridden: wpl.STATE_CERT_USER_OVERRIDDEN ?? 0},
+    identity: document.getElementById('identity-box')?.className ?? null,
+    urlbar: {x: r.x, y: r.y, w: r.width, h: r.height},
+    notifications: [...(gNotificationBox.allNotifications ?? [])].map(n => n.getAttribute('value')),
+  };
+})()"""
+
+
+def check_window(m, fixtures: Fixtures, locale: str) -> dict:
+    """Refuse a window whose pages did not load as the .example site over a verified connection: an error page
+    (certificate, HTTPS-Only, proxy) keeps the URL in the address bar and would otherwise pass."""
+    w = m.chrome(f"return {WINDOW_STATE};")
+    want = [(fixtures.site_url(p), title) for p, title in TEXT[locale]["pages"]]
+    got = [(tab["doc"], tab["title"]) for tab in w["tabs"]]
+    if got != want or w["selected"] != 0 or any(tab["busy"] for tab in w["tabs"]):
+        raise RuntimeError(f"the window does not show the test site: {w['tabs']}, selected {w['selected']}")
+    f = w["flags"]
+    if not w["state"] & f["secure"] or w["state"] & (f["broken"] | f["insecure"] | f["overridden"]):
+        raise RuntimeError(f"the connection is not shown as verified: state {w['state']:#x}, identity {w['identity']!r}")
+    if "nulavio-guard" in w["notifications"]:
+        raise RuntimeError("Guard reports a change in the capture profile")
+    print(f"  window: identity {w['identity']!r}, state {w['state']:#x}, address bar x {w['urlbar']['x']:.1f}, "
+          f"notifications {w['notifications']}", flush=True)  # fmt: skip
+    return w
 
 
 def lateral(m) -> None:
@@ -483,15 +681,24 @@ def scene_protected(out: Output, locale: str, fixtures: Fixtures, meta: dict) ->
             if not harness.wait_until(lambda: t["bank"] in transcript_of(band_state(child) or {"cues": []}), 20):
                 raise RuntimeError("the protected profile's band did not appear")
             time.sleep(2)
+            notes = child.chrome("return [...(gNotificationBox.allNotifications ?? [])].map(n => n.getAttribute('value'));")
+            print(f"  notifications at start: {notes}", flush=True)
+            if "nulavio-guard" in notes:  # before dismiss_bars, which would hide it
+                raise RuntimeError("Guard reports a change in the new protected profile")
+            changes = use_test_site(child, fixtures)
+            meta = {**meta, "host": fixtures.host, "profile_changes": changes}
             lateral(child)
             dismiss_bars(child)
-            show_pages(child, fixtures, locale)
+            show_pages(child, fixtures, locale, secure=True)
             child.set_context("chrome")
             child.send("WebDriver:SetWindowRect", {"width": 1366, "height": 768})
             time.sleep(1)
             for theme in THEMES:
                 set_theme(child, theme)
+                window = check_window(child, fixtures, locale)
                 state = band_state(child)
+                if len(state["cues"]) != 2:  # the profile and its protection, nothing else (no seal, no warning)
+                    raise RuntimeError(f"the band shows more than the profile and its protection: {transcript_of(state)}")
                 screen = child.chrome(
                     "return {tabs: gBrowser.visibleTabs.map(t => t.label), selected: gBrowser.selectedTab.label,"
                     " address: gURLBar.inputField.value, size: [innerWidth, innerHeight]};"
@@ -504,11 +711,19 @@ def scene_protected(out: Output, locale: str, fixtures: Fixtures, meta: dict) ->
                     transcript = f"Na tela: faixa {band_list}; abas {tab_list}; endereço «{screen['address']}»."
                 else:
                     transcript = f"On screen: band {band_list}; tabs {tab_list}; address «{screen['address']}»."
+                if "127.0.0.1" in transcript or "localhost" in transcript:
+                    raise RuntimeError(f"loopback on screen: {transcript}")
                 png = window_png(child)
                 base = {**meta, "figure": "fig-1", "state": "protected-unlocked", "locale": locale, "theme": theme,
                         "viewport_css": screen["size"], "port": fixtures.port, "transcript": transcript,
-                        "band_data": state["data"], "profile": "protected (gocryptfs volume, unlocked by password)"}  # fmt: skip
+                        "band_data": state["data"], "profile": "protected (gocryptfs volume, unlocked by password)",
+                        "identity_box": window["identity"]}  # fmt: skip
                 out.save(png, f"window-{locale}-{theme}", None, base)
+                # The phone crop (the landing below 520 px): the window's top-left corner, the band, the first
+                # toolbar buttons and the tab list, ending CORNER_GAP css px left of the address bar.
+                corner = {"x": 0, "y": 0, "w": min(CORNER[0], int(window["urlbar"]["x"]) - CORNER_GAP), "h": CORNER[1]}
+                out.save(png, f"window-corner-{locale}-{theme}", corner,
+                         {**base, "crop_note": f"top-left corner, ends {CORNER_GAP} css px left of the address bar"})  # fmt: skip
             # The narrow variant (<48rem) is a crop of a smaller window, so the sample page sits next to the
             # tab list: band, address bar, tabs and the page's title all fit in the crop the alt text describes.
             child.send("WebDriver:SetWindowRect", {"width": 900, "height": 640})
@@ -786,6 +1001,71 @@ def publish(files: dict[Path, bytes]) -> None:
         os.replace(part, path)
 
 
+def encode(image) -> tuple[bytes, bytes]:
+    """The PNG master and the lossless WebP of one picture."""
+    master, webp = io.BytesIO(), io.BytesIO()
+    image.save(master, "PNG", optimize=True)
+    image.save(webp, "WEBP", lossless=True, quality=100, method=6)
+    return master.getvalue(), webp.getvalue()
+
+
+def cut_entries(files: list[dict], picture) -> tuple[list[dict], dict[str, tuple[bytes, bytes]]]:
+    """The landing's cuts (CUTS) of the composed pictures in `files`: their manifest entries and their bytes.
+
+    `picture(entry)` gives a composed picture as a Pillow image. A cut keeps what its picture's entry says (the
+    commit, the build, the date, what was read from the window) and adds which picture it is a rectangle of."""
+    by_name = {f["file"]: f for f in files}
+    entries, staged = [], {}
+    for pattern, (source, boxes) in CUTS.items():
+        for locale, box in boxes.items():
+            for theme in THEMES:
+                parent = by_name.get(source.format(locale=locale, theme=theme) + ".webp")
+                if parent is None:
+                    continue
+                name, scale = pattern.format(locale=locale, theme=theme), parent["scale"]
+                left, top = round(box["x"] * scale), round(box["y"] * scale)
+                rect = (left, top, left + round(box["w"] * scale), top + round(box["h"] * scale))
+                if rect[0] < 0 or rect[1] < 0 or rect[2] > parent["width"] or rect[3] > parent["height"]:
+                    raise SystemExit(f"{name}: the cut {box} leaves {parent['file']} ({parent['width']}x{parent['height']} px)")
+                image = picture(parent).convert("RGB").crop(rect)
+                master, data = encode(image)
+                staged[name] = (master, data)
+                origin = parent["crop_css"] or {"x": 0, "y": 0}
+                entries.append({
+                    **parent,
+                    "file": f"{name}.webp",
+                    "master": f"docs/design/screenshots/site/{name}.png",
+                    "cut_of": parent["file"],
+                    "crop_css": {"x": origin["x"] + box["x"], "y": origin["y"] + box["y"], "w": box["w"], "h": box["h"]},
+                    "width": image.width,
+                    "height": image.height,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "bytes": len(data),
+                })  # fmt: skip
+    return entries, staged
+
+
+def cut() -> int:
+    """Cut the landing's cuts again from the composed pictures in the tree, without a capture: the pictures are
+    lossless, so a rectangle of one is the same pixels as that rectangle of its screenshot."""
+    from PIL import Image
+
+    manifest_path = SHOTS / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sources = [f for f in manifest["files"] if "cut_of" not in f]
+    entries, staged = cut_entries(sources, lambda entry: Image.open(SHOTS / entry["file"]))
+    made = {e["file"] for e in entries}
+    manifest["files"] = sorted([f for f in manifest["files"] if f["file"] not in made] + entries, key=lambda f: f["file"])
+    publishing: dict[Path, bytes] = {}
+    for name, (master, data) in staged.items():
+        publishing[MASTERS / f"{name}.png"], publishing[SHOTS / f"{name}.webp"] = master, data
+    publishing[manifest_path] = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    publish(publishing)
+    for entry in entries:
+        print(f"  {entry['file']} {entry['width']}x{entry['height']} of {entry['cut_of']}", flush=True)
+    return 0
+
+
 NAME = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")  # a file name of words and hyphens: no separator, no dot
 RAW_FILE = re.compile(r"[0-9a-f]{20}\.png")
 
@@ -814,7 +1094,7 @@ def compose(raw: Path) -> int:
     if kept and old.get("buildid") != record["buildid"]:
         # The manifest names one build for every capture, and the pages print it.
         raise SystemExit(f"this run leaves {len(kept)} captures of build {old.get('buildid')} in place: capture the whole set")
-    files, staged = [], {}
+    files, staged, images = [], {}, {}
     for e in entries:
         image = Image.open(raw / e["raw"]).convert("RGB")
         crop = strips.get(e["name"], e["crop_css"])
@@ -826,12 +1106,9 @@ def compose(raw: Path) -> int:
                 raise SystemExit(f"{e['name']}: the cut {crop} leaves the screenshot ({image.width}x{image.height} px)")
             image = image.crop(box)
         name = e["name"]
-        master = io.BytesIO()
-        image.save(master, "PNG", optimize=True)
-        webp = io.BytesIO()
-        image.save(webp, "WEBP", lossless=True, quality=100, method=6)
-        data = webp.getvalue()
-        staged[name] = (master.getvalue(), data)
+        master, data = encode(image)
+        staged[name] = (master, data)
+        images[f"{name}.webp"] = image
         files.append({
             "file": f"{name}.webp",
             "master": f"docs/design/screenshots/site/{name}.png",
@@ -852,6 +1129,11 @@ def compose(raw: Path) -> int:
             "bytes": len(data),
         })  # fmt: skip
         print(f"  {name}.webp {image.width}x{image.height} {len(data) // 1024} KiB", flush=True)
+    # The landing's cuts follow the pictures they are cut from: made again from this run's, kept with a kept one.
+    cuts, cut_bytes = cut_entries(files, lambda entry: images[entry["file"]])
+    kept = [f for f in kept if f["file"] not in {c["file"] for c in cuts} and f.get("cut_of") not in names]
+    files += cuts
+    staged.update(cut_bytes)
     figures = {key: dict(by_locale) for key, by_locale in old.get("figures", {}).items()} if kept else {}
     for key, by_locale in record["figures"].items():  # a run of one language keeps the other's words
         figures.setdefault(key, {}).update(by_locale)
@@ -896,6 +1178,9 @@ def main(argv: list[str] | None = None) -> int:
         parser = argparse.ArgumentParser(prog="capture_site.py compose", description="Cut and encode a capture into the tree.")
         parser.add_argument("raw", type=Path, help="the site-shots/ directory the capture wrote")
         return compose(parser.parse_args(argv[1:]).raw)
+    if argv[:1] == ["cut"]:
+        argparse.ArgumentParser(prog="capture_site.py cut", description=cut.__doc__).parse_args(argv[1:])
+        return cut()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--locales", nargs="+", default=["pt-BR", "en-US"], choices=sorted(TEXT))
     parser.add_argument("--only", default="window,bands,guard", help="comma list of: window, bands, guard")

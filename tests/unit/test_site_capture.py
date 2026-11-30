@@ -221,6 +221,41 @@ class ComposeTest(unittest.TestCase):
                     capture_site.compose(self.raw)
                 self.assertEqual(self.tree(), before)
 
+    def test_a_landing_cut_is_one_rectangle_of_its_picture_and_follows_it(self):
+        from PIL import Image
+
+        cuts = {"top-{locale}-{theme}": ("whole-{locale}-{theme}", {"en-US": {"x": 0, "y": 5, "w": 30, "h": 10.5}})}
+        with unittest.mock.patch.object(capture_site, "CUTS", cuts):
+            self.record([shot("whole-en-US-light")])
+            self.assertEqual(capture_site.compose(self.raw), 0)
+            by_name = {f["file"]: f for f in self.manifest()["files"]}
+            whole, top = by_name["whole-en-US-light.webp"], by_name["top-en-US-light.webp"]
+            # What the picture's entry says, and which picture it is a rectangle of; the rectangle is in the
+            # screenshot's own CSS px, the size rounded once.
+            self.assertEqual(top["cut_of"], "whole-en-US-light.webp")
+            self.assertEqual(top["crop_css"], {"x": 0, "y": 5, "w": 30, "h": 10.5})
+            self.assertEqual((top["width"], top["height"]), (60, 21))
+            self.assertEqual((top["commit"], top["date"], top["figure"]), (whole["commit"], whole["date"], whole["figure"]))
+            picture = Image.open(self.shots / "whole-en-US-light.webp").convert("RGB")
+            made = Image.open(self.shots / "top-en-US-light.webp").convert("RGB")
+            self.assertEqual(made.tobytes(), picture.crop((0, 10, 60, 31)).tobytes())
+            self.assertTrue((self.masters / "top-en-US-light.png").is_file())
+            # Cutting again from the tree gives the same bytes, and a later run of something else keeps the cut.
+            before = self.tree()
+            self.assertEqual(capture_site.cut(), 0)
+            self.assertEqual(self.tree(), before)
+            self.record([shot("other-en-US-light")])
+            self.assertEqual(capture_site.compose(self.raw), 0)
+            self.assertIn("top-en-US-light.webp", {f["file"] for f in self.manifest()["files"]})
+            self.assertTrue((self.shots / "top-en-US-light.webp").is_file())
+            # A rectangle that leaves its picture is refused, and nothing changes.
+            before = self.tree()
+            cuts["top-{locale}-{theme}"][1]["en-US"]["h"] = 40
+            self.record([shot("whole-en-US-light")])
+            with self.assertRaises(SystemExit):
+                capture_site.compose(self.raw)
+            self.assertEqual(self.tree(), before)
+
 
 class CaptureCommandTest(unittest.TestCase):
     def test_an_unknown_selection_is_an_argument_error_before_anything_runs(self):

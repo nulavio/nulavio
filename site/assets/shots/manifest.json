@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "commit": "9022b24",
-  "worktree_clean": true,
+  "worktree_clean": false,
   "buildid": "20261119020726",
   "firefox": "160.0.1",
   "script": "scripts/site/capture_site.py",
@@ -10,9 +10,9 @@
     "pt-BR",
     "en-US",
     "--only",
-    "bands,guard,window"
+    "window"
   ],
-  "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+  "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
   "dom_changes": [
     "removed the remotecontrol attribute from the browser window's root element (automation cue)"
   ],
@@ -53,24 +53,24 @@
     },
     "fig-1": {
       "pt-BR": {
-        "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «http://127.0.0.1:37399/extrato».",
-        "port": 37399,
+        "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
+        "port": 41657,
         "state": "protected-unlocked"
       },
       "en-US": {
-        "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «http://127.0.0.1:38153/statement».",
-        "port": 38153,
+        "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
+        "port": 34297,
         "state": "protected-unlocked"
       }
     },
     "band-protected": {
       "pt-BR": {
         "transcript": "Bancos · Protegido",
-        "port": 37399
+        "port": 41657
       },
       "en-US": {
         "transcript": "Banking · Protected",
-        "port": 38153
+        "port": 34297
       }
     },
     "fig-5": {
@@ -1353,7 +1353,7 @@
       "file": "band-protected-crop-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-crop-en-US-dark.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -1362,10 +1362,15 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 34297,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1397,7 +1402,7 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:20Z",
+      "date": "2026-11-30T14:26:52Z",
       "sha256": "b7509622621337e9a190d526d876f0012e89cd4e39998eef0bd4b5a44de66063",
       "bytes": 2822
     },
@@ -1405,7 +1410,7 @@
       "file": "band-protected-crop-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-protected-crop-en-US-light.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -1414,10 +1419,15 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 34297,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1449,7 +1459,7 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:19Z",
+      "date": "2026-11-30T14:26:51Z",
       "sha256": "7bd2a9efc35f6bd845a4d2b97fc9800cb64132e1e65e2f4a3b203476fe41dafd",
       "bytes": 2864
     },
@@ -1457,7 +1467,7 @@
       "file": "band-protected-crop-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-crop-pt-BR-dark.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -1466,10 +1476,15 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 41657,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1501,7 +1516,7 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:58Z",
+      "date": "2026-11-30T14:26:15Z",
       "sha256": "0eefb8db9217bd9618ff528e213462c04f8a1ef01029224541b3e2944232990f",
       "bytes": 2860
     },
@@ -1509,7 +1524,7 @@
       "file": "band-protected-crop-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-protected-crop-pt-BR-light.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -1518,10 +1533,15 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 41657,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1553,7 +1573,7 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:56Z",
+      "date": "2026-11-30T14:26:14Z",
       "sha256": "d82b2de0089af4893cc94f740e87d4925b60d35c20f0cafe176a0e158badfbcb",
       "bytes": 2946
     },
@@ -1561,7 +1581,7 @@
       "file": "band-protected-en-US-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-en-US-dark.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -1570,10 +1590,15 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 34297,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1605,7 +1630,7 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:20Z",
+      "date": "2026-11-30T14:26:52Z",
       "sha256": "27519fb16d871e73e09329dfd5d90bb578bcf534dda4588d7464a54b496f1108",
       "bytes": 2858
     },
@@ -1613,7 +1638,7 @@
       "file": "band-protected-en-US-light.webp",
       "master": "docs/design/screenshots/site/band-protected-en-US-light.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -1622,10 +1647,15 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 38153,
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 34297,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1657,7 +1687,7 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:19Z",
+      "date": "2026-11-30T14:26:51Z",
       "sha256": "c6290f12eefb8d99cd1a974282d74f4aed73cbfcf8aaf4050e84a8a17a415391",
       "bytes": 2896
     },
@@ -1665,7 +1695,7 @@
       "file": "band-protected-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/band-protected-pt-BR-dark.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -1674,10 +1704,15 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 41657,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1709,7 +1744,7 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:58Z",
+      "date": "2026-11-30T14:26:15Z",
       "sha256": "5312b292e738f71082388ef137bb7a777a277c808bf808133223e40c8d692705",
       "bytes": 2888
     },
@@ -1717,7 +1752,7 @@
       "file": "band-protected-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/band-protected-pt-BR-light.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -1726,10 +1761,15 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
-      "port": 37399,
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "port": 41657,
       "profile": "protected, unlocked",
       "figure": "fig-2",
       "state": "protected",
@@ -1761,7 +1801,7 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:56Z",
+      "date": "2026-11-30T14:26:14Z",
       "sha256": "a94c1c50c6d4ae966d539b1a4e6d40ae89f952246ac3cc5493f71801dc45460d",
       "bytes": 2934
     },
@@ -3150,8 +3190,8 @@
       "bytes": 97344
     },
     {
-      "file": "window-crop-en-US-dark.webp",
-      "master": "docs/design/screenshots/site/window-crop-en-US-dark.png",
+      "file": "guard-top-narrow-en-US-dark.webp",
+      "master": "docs/design/screenshots/site/guard-top-narrow-en-US-dark.png",
       "commit": "9022b24",
       "worktree_clean": true,
       "buildid": "20261119020726",
@@ -3165,16 +3205,197 @@
         "bands,guard,window"
       ],
       "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "figure": "fig-5",
+      "state": "guard-review",
+      "locale": "en-US",
+      "theme": "dark",
+      "viewport_css": [
+        394,
+        900
+      ],
+      "transcript": "On screen: «Changes made outside Nulavio», with a card for each change: «Certificate authority added», «Program registered for extensions: net.nulavio.guard_test», «Protective setting changed», «Protective setting changed», «Protective setting changed», «user.js changed».",
+      "port": null,
+      "capture": "document (content), not the window; session started in this theme",
+      "scale": 2,
+      "crop_css": {
+        "x": 0,
+        "y": 60,
+        "w": 394,
+        "h": 226
+      },
+      "width": 788,
+      "height": 452,
+      "dom_changes": [
+        "removed the remotecontrol attribute from the browser window's root element (automation cue)"
+      ],
+      "date": "2026-11-27T13:20:09Z",
+      "sha256": "42dd9034a358363dcf92696996fe17e809d7818aba6a443d1e8235bc23b37dd3",
+      "bytes": 20362,
+      "cut_of": "guard-review-en-US-narrow-dark.webp"
+    },
+    {
+      "file": "guard-top-narrow-en-US-light.webp",
+      "master": "docs/design/screenshots/site/guard-top-narrow-en-US-light.png",
+      "commit": "9022b24",
+      "worktree_clean": true,
+      "buildid": "20261119020726",
+      "firefox": "160.0.1",
+      "script": "scripts/site/capture_site.py",
+      "args": [
+        "--locales",
+        "pt-BR",
+        "en-US",
+        "--only",
+        "bands,guard,window"
+      ],
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "figure": "fig-5",
+      "state": "guard-review",
+      "locale": "en-US",
+      "theme": "light",
+      "viewport_css": [
+        394,
+        900
+      ],
+      "transcript": "On screen: «Changes made outside Nulavio», with a card for each change: «Certificate authority added», «Program registered for extensions: net.nulavio.guard_test», «Protective setting changed», «Protective setting changed», «Protective setting changed», «user.js changed».",
+      "port": null,
+      "capture": "document (content), not the window; session started in this theme",
+      "scale": 2,
+      "crop_css": {
+        "x": 0,
+        "y": 60,
+        "w": 394,
+        "h": 226
+      },
+      "width": 788,
+      "height": 452,
+      "dom_changes": [
+        "removed the remotecontrol attribute from the browser window's root element (automation cue)"
+      ],
+      "date": "2026-11-27T13:19:47Z",
+      "sha256": "6830a642084658db953667df9428cec2b47f09bcaaa1a8d4d39474cdf07a6fb0",
+      "bytes": 20358,
+      "cut_of": "guard-review-en-US-narrow-light.webp"
+    },
+    {
+      "file": "guard-top-narrow-pt-BR-dark.webp",
+      "master": "docs/design/screenshots/site/guard-top-narrow-pt-BR-dark.png",
+      "commit": "9022b24",
+      "worktree_clean": true,
+      "buildid": "20261119020726",
+      "firefox": "160.0.1",
+      "script": "scripts/site/capture_site.py",
+      "args": [
+        "--locales",
+        "pt-BR",
+        "en-US",
+        "--only",
+        "bands,guard,window"
+      ],
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "figure": "fig-5",
+      "state": "guard-review",
+      "locale": "pt-BR",
+      "theme": "dark",
+      "viewport_css": [
+        394,
+        900
+      ],
+      "transcript": "Na tela: «Mudanças feitas fora do Nulavio», com um cartão para cada mudança: «Autoridade certificadora adicionada», «Programa registrado para extensões: net.nulavio.guard_test», «Configuração de proteção alterada», «Configuração de proteção alterada», «Configuração de proteção alterada», «user.js alterado».",
+      "port": null,
+      "capture": "document (content), not the window; session started in this theme",
+      "scale": 2,
+      "crop_css": {
+        "x": 0,
+        "y": 60,
+        "w": 394,
+        "h": 247.5
+      },
+      "width": 788,
+      "height": 495,
+      "dom_changes": [
+        "removed the remotecontrol attribute from the browser window's root element (automation cue)"
+      ],
+      "date": "2026-11-27T13:17:45Z",
+      "sha256": "5768707746551c74691f516c77df744090a877514aac2efe11b155c56786ce1d",
+      "bytes": 21666,
+      "cut_of": "guard-review-pt-BR-narrow-dark.webp"
+    },
+    {
+      "file": "guard-top-narrow-pt-BR-light.webp",
+      "master": "docs/design/screenshots/site/guard-top-narrow-pt-BR-light.png",
+      "commit": "9022b24",
+      "worktree_clean": true,
+      "buildid": "20261119020726",
+      "firefox": "160.0.1",
+      "script": "scripts/site/capture_site.py",
+      "args": [
+        "--locales",
+        "pt-BR",
+        "en-US",
+        "--only",
+        "bands,guard,window"
+      ],
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "figure": "fig-5",
+      "state": "guard-review",
+      "locale": "pt-BR",
+      "theme": "light",
+      "viewport_css": [
+        394,
+        900
+      ],
+      "transcript": "Na tela: «Mudanças feitas fora do Nulavio», com um cartão para cada mudança: «Autoridade certificadora adicionada», «Programa registrado para extensões: net.nulavio.guard_test», «Configuração de proteção alterada», «Configuração de proteção alterada», «Configuração de proteção alterada», «user.js alterado».",
+      "port": null,
+      "capture": "document (content), not the window; session started in this theme",
+      "scale": 2,
+      "crop_css": {
+        "x": 0,
+        "y": 60,
+        "w": 394,
+        "h": 247.5
+      },
+      "width": 788,
+      "height": 495,
+      "dom_changes": [
+        "removed the remotecontrol attribute from the browser window's root element (automation cue)"
+      ],
+      "date": "2026-11-27T13:17:23Z",
+      "sha256": "6929a2f3034082268ef3c2a4929dae1c5a4d3c430d4e9f49caea5839b1bd4e03",
+      "bytes": 21578,
+      "cut_of": "guard-review-pt-BR-narrow-light.webp"
+    },
+    {
+      "file": "window-corner-en-US-dark.webp",
+      "master": "docs/design/screenshots/site/window-corner-en-US-dark.png",
+      "commit": "9022b24",
+      "worktree_clean": false,
+      "buildid": "20261119020726",
+      "firefox": "160.0.1",
+      "script": "scripts/site/capture_site.py",
+      "args": [
+        "--locales",
+        "pt-BR",
+        "en-US",
+        "--only",
+        "window"
+      ],
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
       "figure": "fig-1",
       "state": "protected-unlocked",
       "locale": "en-US",
       "theme": "dark",
       "viewport_css": [
-        900,
-        640
+        1366,
+        768
       ],
-      "port": 38153,
-      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «http://127.0.0.1:38153/statement».",
+      "port": 34297,
+      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -3185,6 +3406,243 @@
         "activity": "false"
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
+      "crop_note": "top-left corner, ends 8 css px left of the address bar",
+      "scale": 2,
+      "crop_css": {
+        "x": 0,
+        "y": 0,
+        "w": 437,
+        "h": 260
+      },
+      "width": 874,
+      "height": 520,
+      "dom_changes": [
+        "removed the remotecontrol attribute from the browser window's root element (automation cue)"
+      ],
+      "date": "2026-11-30T14:26:45Z",
+      "sha256": "b5d3ea1ee17fad234eac5feae057ab96381f8a5607fd623b3b72b461c313c19f",
+      "bytes": 11398
+    },
+    {
+      "file": "window-corner-en-US-light.webp",
+      "master": "docs/design/screenshots/site/window-corner-en-US-light.png",
+      "commit": "9022b24",
+      "worktree_clean": false,
+      "buildid": "20261119020726",
+      "firefox": "160.0.1",
+      "script": "scripts/site/capture_site.py",
+      "args": [
+        "--locales",
+        "pt-BR",
+        "en-US",
+        "--only",
+        "window"
+      ],
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "figure": "fig-1",
+      "state": "protected-unlocked",
+      "locale": "en-US",
+      "theme": "light",
+      "viewport_css": [
+        1366,
+        768
+      ],
+      "port": 34297,
+      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
+      "band_data": {
+        "temporary": "false",
+        "private": "false",
+        "agent": "false",
+        "workspace": "false",
+        "protection": "unlocked",
+        "agentStatus": "paused",
+        "activity": "false"
+      },
+      "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
+      "crop_note": "top-left corner, ends 8 css px left of the address bar",
+      "scale": 2,
+      "crop_css": {
+        "x": 0,
+        "y": 0,
+        "w": 437,
+        "h": 260
+      },
+      "width": 874,
+      "height": 520,
+      "dom_changes": [
+        "removed the remotecontrol attribute from the browser window's root element (automation cue)"
+      ],
+      "date": "2026-11-30T14:26:44Z",
+      "sha256": "128c35b48014cf76bd3bb45d390d4c6ce052242bc427583a0433015d64a3cc4c",
+      "bytes": 11842
+    },
+    {
+      "file": "window-corner-pt-BR-dark.webp",
+      "master": "docs/design/screenshots/site/window-corner-pt-BR-dark.png",
+      "commit": "9022b24",
+      "worktree_clean": false,
+      "buildid": "20261119020726",
+      "firefox": "160.0.1",
+      "script": "scripts/site/capture_site.py",
+      "args": [
+        "--locales",
+        "pt-BR",
+        "en-US",
+        "--only",
+        "window"
+      ],
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "figure": "fig-1",
+      "state": "protected-unlocked",
+      "locale": "pt-BR",
+      "theme": "dark",
+      "viewport_css": [
+        1366,
+        768
+      ],
+      "port": 41657,
+      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
+      "band_data": {
+        "temporary": "false",
+        "private": "false",
+        "agent": "false",
+        "workspace": "false",
+        "protection": "unlocked",
+        "agentStatus": "paused",
+        "activity": "false"
+      },
+      "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
+      "crop_note": "top-left corner, ends 8 css px left of the address bar",
+      "scale": 2,
+      "crop_css": {
+        "x": 0,
+        "y": 0,
+        "w": 437,
+        "h": 260
+      },
+      "width": 874,
+      "height": 520,
+      "dom_changes": [
+        "removed the remotecontrol attribute from the browser window's root element (automation cue)"
+      ],
+      "date": "2026-11-30T14:26:08Z",
+      "sha256": "5251ad49d5a39d3f1a113b8b19c57c22e8e65543b5a10e2a2d0bbef9ff237a64",
+      "bytes": 11630
+    },
+    {
+      "file": "window-corner-pt-BR-light.webp",
+      "master": "docs/design/screenshots/site/window-corner-pt-BR-light.png",
+      "commit": "9022b24",
+      "worktree_clean": false,
+      "buildid": "20261119020726",
+      "firefox": "160.0.1",
+      "script": "scripts/site/capture_site.py",
+      "args": [
+        "--locales",
+        "pt-BR",
+        "en-US",
+        "--only",
+        "window"
+      ],
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "figure": "fig-1",
+      "state": "protected-unlocked",
+      "locale": "pt-BR",
+      "theme": "light",
+      "viewport_css": [
+        1366,
+        768
+      ],
+      "port": 41657,
+      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
+      "band_data": {
+        "temporary": "false",
+        "private": "false",
+        "agent": "false",
+        "workspace": "false",
+        "protection": "unlocked",
+        "agentStatus": "paused",
+        "activity": "false"
+      },
+      "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
+      "crop_note": "top-left corner, ends 8 css px left of the address bar",
+      "scale": 2,
+      "crop_css": {
+        "x": 0,
+        "y": 0,
+        "w": 437,
+        "h": 260
+      },
+      "width": 874,
+      "height": 520,
+      "dom_changes": [
+        "removed the remotecontrol attribute from the browser window's root element (automation cue)"
+      ],
+      "date": "2026-11-30T14:26:07Z",
+      "sha256": "3d9f0e1279ec07ff83fab2cc46bef5441f41401915ddfa2a5db91b346bcb9ec8",
+      "bytes": 12022
+    },
+    {
+      "file": "window-crop-en-US-dark.webp",
+      "master": "docs/design/screenshots/site/window-crop-en-US-dark.png",
+      "commit": "9022b24",
+      "worktree_clean": false,
+      "buildid": "20261119020726",
+      "firefox": "160.0.1",
+      "script": "scripts/site/capture_site.py",
+      "args": [
+        "--locales",
+        "pt-BR",
+        "en-US",
+        "--only",
+        "window"
+      ],
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
+      "figure": "fig-1",
+      "state": "protected-unlocked",
+      "locale": "en-US",
+      "theme": "dark",
+      "viewport_css": [
+        900,
+        640
+      ],
+      "port": 34297,
+      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
+      "band_data": {
+        "temporary": "false",
+        "private": "false",
+        "agent": "false",
+        "workspace": "false",
+        "protection": "unlocked",
+        "agentStatus": "paused",
+        "activity": "false"
+      },
+      "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -3197,15 +3655,15 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:16Z",
-      "sha256": "01520fe99a2bc61c08a13115c35077c28e3aa3adfe5454d99cd7152352772b73",
-      "bytes": 31592
+      "date": "2026-11-30T14:26:48Z",
+      "sha256": "7ef11e294aecc51f38c39f1951b6f5a2e78593f83ccce2b4f148460d2dd63aef",
+      "bytes": 31434
     },
     {
       "file": "window-crop-en-US-light.webp",
       "master": "docs/design/screenshots/site/window-crop-en-US-light.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -3214,9 +3672,14 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
       "figure": "fig-1",
       "state": "protected-unlocked",
       "locale": "en-US",
@@ -3225,8 +3688,8 @@
         900,
         640
       ],
-      "port": 38153,
-      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «http://127.0.0.1:38153/statement».",
+      "port": 34297,
+      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -3237,6 +3700,7 @@
         "activity": "false"
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -3249,15 +3713,15 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:15Z",
-      "sha256": "da00ac3337d342b615818f254c3af127f8bcc5d802dc35a2ebbb9265301b4364",
-      "bytes": 31116
+      "date": "2026-11-30T14:26:47Z",
+      "sha256": "6c00e9849bc1e0091a6f375e24ff0a37ae4a9fcc2d3a381246c10f18310c72bc",
+      "bytes": 30866
     },
     {
       "file": "window-crop-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/window-crop-pt-BR-dark.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -3266,9 +3730,14 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
       "figure": "fig-1",
       "state": "protected-unlocked",
       "locale": "pt-BR",
@@ -3277,8 +3746,8 @@
         900,
         640
       ],
-      "port": 37399,
-      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «http://127.0.0.1:37399/extrato».",
+      "port": 41657,
+      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -3289,6 +3758,7 @@
         "activity": "false"
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -3301,15 +3771,15 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:54Z",
-      "sha256": "ca7c713067c104da5c4f416c36a043b18cd3ed82afcac43cecd77bdc6cb82892",
-      "bytes": 32748
+      "date": "2026-11-30T14:26:11Z",
+      "sha256": "323cdc684817e2e1e50bca50a1e2b5538ea98aed11209f615a2c67f828d6968f",
+      "bytes": 32694
     },
     {
       "file": "window-crop-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/window-crop-pt-BR-light.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -3318,9 +3788,14 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
       "figure": "fig-1",
       "state": "protected-unlocked",
       "locale": "pt-BR",
@@ -3329,8 +3804,8 @@
         900,
         640
       ],
-      "port": 37399,
-      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «http://127.0.0.1:37399/extrato».",
+      "port": 41657,
+      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -3341,6 +3816,7 @@
         "activity": "false"
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
       "scale": 2,
       "crop_css": {
         "x": 0,
@@ -3353,15 +3829,15 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:53Z",
-      "sha256": "050139f6a64cfcce30ec4cbf940d126fc008720fd6fcabe85a65976870e42110",
-      "bytes": 32438
+      "date": "2026-11-30T14:26:10Z",
+      "sha256": "b23cf0503233fb13690b5c548a137bfd97f1c3cc290aaecb9aa9df4f0d1a94a8",
+      "bytes": 32368
     },
     {
       "file": "window-en-US-dark.webp",
       "master": "docs/design/screenshots/site/window-en-US-dark.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -3370,9 +3846,14 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
       "figure": "fig-1",
       "state": "protected-unlocked",
       "locale": "en-US",
@@ -3381,8 +3862,8 @@
         1366,
         768
       ],
-      "port": 38153,
-      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «http://127.0.0.1:38153/statement».",
+      "port": 34297,
+      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -3393,6 +3874,7 @@
         "activity": "false"
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
       "scale": 2,
       "crop_css": null,
       "width": 2732,
@@ -3400,15 +3882,15 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:13Z",
-      "sha256": "192b79d23a63a9c00f1a00f12cf494e77ace21d06a99b0dc44404c59e54eefce",
-      "bytes": 41700
+      "date": "2026-11-30T14:26:45Z",
+      "sha256": "0cce82c022d3e5ff55ccf4d2043c98cb238896ad7c9167e255e9a517052fbd43",
+      "bytes": 58384
     },
     {
       "file": "window-en-US-light.webp",
       "master": "docs/design/screenshots/site/window-en-US-light.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -3417,9 +3899,14 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "bank.example",
+      "profile_changes": [
+        "bank.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends bank.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of bank.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
       "figure": "fig-1",
       "state": "protected-unlocked",
       "locale": "en-US",
@@ -3428,8 +3915,8 @@
         1366,
         768
       ],
-      "port": 38153,
-      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «http://127.0.0.1:38153/statement».",
+      "port": 34297,
+      "transcript": "On screen: band «Banking» and «Protected»; tabs «Monthly statement», «Bills to pay» and «Savings»; address «bank.example/statement».",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -3440,6 +3927,7 @@
         "activity": "false"
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
       "scale": 2,
       "crop_css": null,
       "width": 2732,
@@ -3447,15 +3935,15 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:19:12Z",
-      "sha256": "b9b8521653c7a7e0a548084599eb214b833a970a5c57280727d0204ff71d8bfc",
-      "bytes": 41680
+      "date": "2026-11-30T14:26:44Z",
+      "sha256": "39d729202957a8ec2f7149e628d85bc3bef2e03153093ccd49a239373f0bf41b",
+      "bytes": 57714
     },
     {
       "file": "window-pt-BR-dark.webp",
       "master": "docs/design/screenshots/site/window-pt-BR-dark.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -3464,9 +3952,14 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
       "figure": "fig-1",
       "state": "protected-unlocked",
       "locale": "pt-BR",
@@ -3475,8 +3968,8 @@
         1366,
         768
       ],
-      "port": 37399,
-      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «http://127.0.0.1:37399/extrato».",
+      "port": 41657,
+      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -3487,6 +3980,7 @@
         "activity": "false"
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
       "scale": 2,
       "crop_css": null,
       "width": 2732,
@@ -3494,15 +3988,15 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:50Z",
-      "sha256": "7d091b7f90e3d0481cbb7a0d786c2ccfadcdb34652ab27ba262edde0b1b9337b",
-      "bytes": 43430
+      "date": "2026-11-30T14:26:08Z",
+      "sha256": "9ec41d448603058a4cc94f6825b49bb0427f1c66e8dbd1c1f1841ce70a88d4de",
+      "bytes": 60734
     },
     {
       "file": "window-pt-BR-light.webp",
       "master": "docs/design/screenshots/site/window-pt-BR-light.png",
       "commit": "9022b24",
-      "worktree_clean": true,
+      "worktree_clean": false,
       "buildid": "20261119020726",
       "firefox": "160.0.1",
       "script": "scripts/site/capture_site.py",
@@ -3511,9 +4005,14 @@
         "pt-BR",
         "en-US",
         "--only",
-        "bands,guard,window"
+        "window"
       ],
-      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in ci/containers/fedora-release-itest",
+      "harness": "tests/lib/harness.GeckoProfileSession (throwaway HOME, headless), in a container",
+      "host": "banco.example",
+      "profile_changes": [
+        "banco.example (RFC 2606 reserved name) mapped to the capture's page server on 127.0.0.1 in this throwaway profile only: network.proxy.type 2 with network.proxy.autoconfig_url set to that server's proxy script, which sends banco.example through it (HTTP CONNECT) and every other host DIRECT; set while the profile ran",
+        "the profile trusts a throwaway test CA made for this run (two days; its key deleted after signing the certificate of banco.example), added with nsIX509CertDB.addCertFromBase64 while the profile ran"
+      ],
       "figure": "fig-1",
       "state": "protected-unlocked",
       "locale": "pt-BR",
@@ -3522,8 +4021,8 @@
         1366,
         768
       ],
-      "port": 37399,
-      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «http://127.0.0.1:37399/extrato».",
+      "port": 41657,
+      "transcript": "Na tela: faixa «Bancos» e «Protegido»; abas «Extrato do mês», «Contas a pagar» e «Reserva»; endereço «banco.example/extrato».",
       "band_data": {
         "temporary": "false",
         "private": "false",
@@ -3534,6 +4033,7 @@
         "activity": "false"
       },
       "profile": "protected (gocryptfs volume, unlocked by password)",
+      "identity_box": "verifiedDomain",
       "scale": 2,
       "crop_css": null,
       "width": 2732,
@@ -3541,9 +4041,9 @@
       "dom_changes": [
         "removed the remotecontrol attribute from the browser window's root element (automation cue)"
       ],
-      "date": "2026-11-27T13:16:49Z",
-      "sha256": "64e0b499d1b4b5435534a3c6ad7ff037ee2aa15b977b466a003e88dd19ff1df9",
-      "bytes": 43230
+      "date": "2026-11-30T14:26:07Z",
+      "sha256": "ddbd2f0d1b1d86290431542433c71f1356dc3e6990e34542756440f22350a90a",
+      "bytes": 60328
     }
   ]
 }

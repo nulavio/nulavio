@@ -65,10 +65,10 @@
 <source media="(max-width: 47.9375rem) and (prefers-color-scheme: dark)" srcset="/assets/shots/window-crop-en-US-dark.webp" {{wh:window-crop-en-US-dark.webp}}>
 <source media="(max-width: 47.9375rem)" srcset="/assets/shots/window-crop-en-US-light.webp" {{wh:window-crop-en-US-light.webp}}>
 <source media="(prefers-color-scheme: dark)" srcset="/assets/shots/window-en-US-dark.webp" {{wh:window-en-US-dark.webp}}>
-<img src="/assets/shots/window-en-US-light.webp" {{wh:window-en-US-light.webp}} alt="Nulavio window. At the top left, the band shows the profile's yellow icon, the name Banking and a padlock with the word Protected; beside or below it, the address bar with 127.0.0.1. On the left, the vertical list with three tabs: Monthly statement, selected, Bills to pay and Savings; in the middle, a sample statement page." loading="eager">
+<img src="/assets/shots/window-en-US-light.webp" {{wh:window-en-US-light.webp}} alt="Nulavio window. At the top left, the band shows the profile's yellow icon, the name Banking and a padlock with the word Protected; beside or below it, the address bar with bank.example/statement. On the left, the vertical list with three tabs: Monthly statement, selected, Bills to pay and Savings; in the middle, a sample statement page." loading="eager">
 </picture>
 <figcaption>
-<p><strong>Figure 1.</strong> Nulavio at commit {{shot:window-en-US-light.webp}}, build {{buildid}}, Firefox {{shots_firefox}}: the protected profile «Banking», unlocked, with tabs on the side and a sample page served by this computer (127.0.0.1). Captured by the project's test harness in a throwaway profile. The script removes the automation cue the engine draws while tests control it (striped address bar and robot icon), and nothing else.</p>
+<p><strong>Figure 1.</strong> Nulavio at commit {{shot:window-en-US-light.webp}}, build {{buildid}}, Firefox {{shots_firefox}}: the protected profile «Banking», unlocked, with tabs on the side and a sample page. The name bank.example is reserved for examples and does not exist on the internet: only in this throwaway profile does it lead to a server of test pages on this computer, through a proxy script for that one name and a test certificate authority made for the capture. Captured by the project's test harness. In the window, the script removes only the automation cue the engine draws while tests control it (striped address bar and robot icon).</p>
 <p class="onscreen">{{onscreen:fig-1}}</p>
 </figcaption>
 </figure>
