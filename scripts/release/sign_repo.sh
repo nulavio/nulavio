@@ -95,11 +95,16 @@ if [[ -n ${NULAVIO_KMS_KEY_ID:-} ]]; then
         export AWS_REGION
         container_env+=(-e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION)
     fi
+    # dnf in the container retries a passing network error (retries=10, each try bounded by a 30 s timeout: the image's
+    # defaults, made explicit) and, when it still fails, the step fails with dnf's own lines, which say which repository
+    # and why (#1094, as make_deb.sh does for apt, #1090).
     podman run --rm --security-opt label=disable "${container_env[@]}" "${mounts[@]}" \
         -v "$packages:/packages:ro" -v "$public:/public:ro" -v "$out:/repo" "$image" bash -euc '
         tools="rpm-sign createrepo_c python3"
         [[ -n ${NULAVIO_TEST_AWS:-} ]] && export PATH=/opt/aws/bin:$PATH || tools="$tools awscli2"
-        dnf -y -q install $tools >/dev/null 2>&1 || { echo "sign_repo: dnf failed" >&2; exit 1; }
+        net=(--setopt=retries=10 --setopt=timeout=30)
+        dnf_log=$(mktemp)
+        dnf -y -q "${net[@]}" install $tools >"$dnf_log" 2>&1 || { echo "sign_repo: dnf failed:" >&2; tail -n 25 "$dnf_log" >&2; exit 1; }
         signer="/usr/bin/python3 -I /nulavio-release/openpgp_sign.py --public-key /public/key.asc --kms-key-id $NULAVIO_KMS_KEY_ID"
         mkdir -p /repo/x86_64
         find /packages -name "nulavio-*.rpm" -exec cp {} /repo/x86_64/ \;
@@ -126,9 +131,13 @@ fpr=$(fingerprint "$public/key.asc")
 [[ $fpr == "${key^^}" ]] || { echo "sign_repo: the public key exported for $key is ${fpr:-unreadable}" >&2; exit 1; }
 checked "$fpr"
 
+# As in the KMS mode above: dnf retries a passing network error, and a lasting one fails with dnf's own lines (#1094).
 podman run --rm --security-opt label=disable \
     -v "$packages:/packages:ro" -v "$public:/public:ro" -v "$agent:/run/host-gpg-agent" -v "$out:/repo" "$image" bash -euc '
-    dnf -y -q install rpm-sign createrepo_c gnupg2 >/dev/null 2>&1 || { echo "sign_repo: dnf failed" >&2; exit 1; }
+    net=(--setopt=retries=10 --setopt=timeout=30)
+    dnf_log=$(mktemp)
+    dnf -y -q "${net[@]}" install rpm-sign createrepo_c gnupg2 >"$dnf_log" 2>&1 \
+        || { echo "sign_repo: dnf failed:" >&2; tail -n 25 "$dnf_log" >&2; exit 1; }
     export GNUPGHOME=$(mktemp -d); chmod 700 "$GNUPGHOME"
     ln -s /run/host-gpg-agent "$GNUPGHOME/S.gpg-agent"
     gpg --batch --quiet --import /public/key.asc
