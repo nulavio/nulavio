@@ -533,6 +533,13 @@ select.field { appearance: auto; }
 @media (min-width: 960px) and (max-width: 1099px) {
   .hero-shot { height: calc(min((100vw - var(--gutter)) / 0.7525, 1366px) * 0.3082); }
 }
+/* From 520 to 599 px the window is 660 to 760 px wide, so a flat 300 px floor crossed a row at some widths; the
+   floor follows the width there too and cuts on the line under the statement's fifth row (541 of 768 css px of
+   the capture, as the flat floor did at 600 px). From 600 px the window is 760 px or wider and the flat floor
+   stays (it still crosses a row at some widths up to 959 px). */
+@media (min-width: 520px) and (max-width: 599px) {
+  .hero-shot { height: calc((100vw - var(--gutter)) / 0.7525 * 0.3960); }
+}
 
 @media (max-height: 819px) { .top-inner { min-height: 64px; } }
 

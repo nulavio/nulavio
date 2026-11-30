@@ -1026,6 +1026,25 @@ class SiteTest(unittest.TestCase):
                             self.assertIn(sel.replace(" img", " picture"), caps)
         self.assertGreaterEqual(len(seen), 5, seen)
 
+    def test_the_stacked_heros_floor_falls_under_a_row_line_where_it_follows_the_width(self):
+        # Where the stacked hero's floor follows the window's width (520 to 599 px and 960 to 1099 px), it cuts the
+        # capture at a fixed height of it: just under one of the statement's row lines, never through a row. The
+        # lines of the capture of 2026-11-30 are at 420, 460, 500, 540 and 580 css px in both languages (rows of
+        # 40 px; the text of a row starts 10 px under its line); a new capture checks these again.
+        width = {f["width"] / f["scale"] for f in json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))["files"]
+                 if re.fullmatch(r"window-(pt-BR|en-US)-(light|dark)\.webp", f["file"])}  # fmt: skip
+        self.assertEqual(width, {1366})
+        floors = {}
+        for media, selector, decls in css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8")):
+            if selector == ".hero-shot" and (match := re.search(r"\* (0\.\d+)\)$", decls.get("height", ""))):
+                floors[media] = float(match.group(1)) * 1366
+        self.assertEqual(
+            set(floors), {"@media (min-width: 520px) and (max-width: 599px)", "@media (min-width: 960px) and (max-width: 1099px)"}
+        )
+        for media, cut in floors.items():
+            with self.subTest(media=media, cut=cut):
+                self.assertTrue(any(line + 0.5 <= cut <= line + 3 for line in range(420, 581, 40)))
+
     def test_no_scene_still_is_drawn_wider_than_its_true_size(self):
         # The engineering pages' scene stills: the narrow one (448 css px) is chosen below 47.9375rem and the wide
         # one (800 css px) above. `width: 100%` alone drew the narrow one up to about 1.6 times its size from 480
