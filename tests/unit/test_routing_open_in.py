@@ -596,7 +596,8 @@ class HeldLinkPageSourceTest(unittest.TestCase):
 
 
 class LinkMenuSourceTest(unittest.TestCase):
-    """background.js runs only in the engine (test_routing's link menu tests). #1130 review: the menu's items were
+    """background.js runs in the engine (test_routing's link menu tests); only its link-menu builds also run under
+    Node (LinkMenuOverlappingBuildsTest), so the click handler is read from its source. #1130 review: the menu's items were
     named by profile id only, so a click on an item of a menu built before a profile was replaced (or while it was
     built again) sent by id alone; and the unlock page's refusal was an unhandled rejection."""
 
