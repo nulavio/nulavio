@@ -691,9 +691,12 @@ class Container:
 
     def _same_as_on_disk(self, vault: Vault) -> bool:
         path = vault.path.with_suffix(vault.path.suffix + ".bak") if vault.from_backup else vault.path
+        # Compared as JSON, never as dicts: Python counts 1, 1.0 and true as equal, and a key file rewritten from one
+        # to another reads as damaged at a fresh load (#1022), so it is not the file that was read (#1027 review).
         try:
-            return json.loads(path.read_text(encoding="utf-8")) == vault.meta
-        except (OSError, ValueError):
+            on_disk = json.loads(path.read_text(encoding="utf-8"))
+            return json.dumps(on_disk, sort_keys=True) == json.dumps(vault.meta, sort_keys=True)
+        except (OSError, ValueError, TypeError):
             return False
 
     @contextlib.contextmanager
