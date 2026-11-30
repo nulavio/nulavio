@@ -208,8 +208,8 @@ const proc = path => {
 globalThis.IOUtils = {
   exists: async path => state.files.has(path),
   readUTF8: async path => {
-    if (path === "/proc/uptime") {
-      return `${BOOT_AGE / 1000} 1234.5\n`;
+    if (path.startsWith("/proc/") && path !== "/proc/self/mountinfo") {
+      return ""; // /proc's files stat as empty, and the engine reads no more than that without maxBytes
     }
     // The mount table: a volume at the profile's folder while its state is "unlocked".
     const table = state.lock === "unlocked" ? "36 25 0:40 / /profiles/other rw - fuse.gocryptfs /x rw\n" : "";
@@ -218,18 +218,25 @@ globalThis.IOUtils = {
     after?.();
     return table;
   },
-  // /proc/<pid>/stat and /proc/<pid>/cmdline, as bytes.
-  read: async path => {
-    const { held, what } = proc(path);
-    if (what === "stat") {
-      const ticks = Math.round((BOOT_AGE - held.age) / 10);
-      const after = Array.from({ length: 16 }, () => "0"); // fields 4 to 19
-      return new TextEncoder().encode(`4242 (${held.comm}) ${held.state} ${after.join(" ")} ${held.threads} 0 ${ticks} 0 0\n`);
+  // /proc/uptime, /proc/<pid>/stat and /proc/<pid>/cmdline, as bytes. They stat as empty, as in the engine: read
+  // without maxBytes, nothing comes back; with it, up to that many bytes.
+  read: async (path, { maxBytes } = {}) => {
+    let text;
+    if (path === "/proc/uptime") {
+      text = `${BOOT_AGE / 1000} 1234.5\n`;
+    } else {
+      const { held, what } = proc(path);
+      if (what === "stat") {
+        const ticks = Math.round((BOOT_AGE - held.age) / 10);
+        const after = Array.from({ length: 16 }, () => "0"); // fields 4 to 19
+        text = `4242 (${held.comm}) ${held.state} ${after.join(" ")} ${held.threads} 0 ${ticks} 0 0\n`;
+      } else if (what === "cmdline") {
+        text = held.argv.map(arg => `${arg}\0`).join("");
+      } else {
+        throw new Error(`no stand-in for ${path}`);
+      }
     }
-    if (what === "cmdline") {
-      return new TextEncoder().encode(held.argv.map(arg => `${arg}\0`).join(""));
-    }
-    throw new Error(`no stand-in for ${path}`);
+    return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
   },
 };
 globalThis.Ci = { nsIFile: {} };

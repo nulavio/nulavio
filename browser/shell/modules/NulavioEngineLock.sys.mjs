@@ -28,6 +28,16 @@ const ENGINE_NAMES = new Set(["nulavio", "nulavio-bin", "firefox", "firefox-bin"
    ask for: 100 on every architecture Nulavio is built for (x86_64, aarch64), as Linux fixes it for user space. */
 const CLOCK_TICKS = 100;
 const SLACK_MS = 2000;
+/* /proc's files stat as empty, and IOUtils reads a file's size and no more unless it is given `maxBytes`: without it
+   every read below would be empty (as NulavioAI's of /proc/<pid>/cmdline). These bound each read. */
+const STAT_BYTES = 4096;
+const UPTIME_BYTES = 256;
+const CMDLINE_BYTES = 65536;
+
+/** A /proc file's bytes, up to `maxBytes`, as text: what is not UTF-8 (a process's own name) does not stop the read. */
+async function procText(path, maxBytes) {
+  return new TextDecoder().decode(await IOUtils.read(path, { maxBytes }));
+}
 
 function file(path) {
   const f = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
@@ -38,22 +48,21 @@ function file(path) {
 /** The fields of /proc/<pid>/stat after the command name: the state (field 3) first. The name is the process's own
     and need not be UTF-8, so the file is not read as UTF-8; what follows the name is ASCII. */
 async function statFields(pid) {
-  const text = new TextDecoder().decode(await IOUtils.read(`/proc/${pid}/stat`));
+  const text = await procText(`/proc/${pid}/stat`, STAT_BYTES);
   return text.slice(text.lastIndexOf(")") + 1).trim().split(/\s+/);
 }
 
 /** Whether the process started after the lock was made (`made`, in ms since the epoch); false when unknown. */
 async function startedAfter(fields, made) {
   const ticks = Number(fields[19]); // field 22, starttime, in clock ticks after boot
-  const uptime = Number((await IOUtils.readUTF8("/proc/uptime")).trim().split(/\s+/)[0]);
+  const uptime = Number((await procText("/proc/uptime", UPTIME_BYTES)).trim().split(/\s+/)[0]);
   const started = Date.now() - uptime * 1000 + (ticks * 1000) / CLOCK_TICKS;
   return started > made + SLACK_MS; // NaN (a field that is not a number) is never after
 }
 
 /** A command line, one string per argument, as /proc/<pid>/cmdline holds it (NUL after each). */
 async function commandLine(pid) {
-  const bytes = await IOUtils.read(`/proc/${pid}/cmdline`);
-  const argv = new TextDecoder().decode(bytes).split("\0");
+  const argv = (await procText(`/proc/${pid}/cmdline`, CMDLINE_BYTES)).split("\0");
   if (argv.length > 1 && argv.at(-1) === "") {
     argv.pop();
   }
