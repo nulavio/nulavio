@@ -361,6 +361,20 @@ class FixturesTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertFalse(folder.exists(), "the test CA's key stayed on disk")
 
+    def test_a_page_server_that_does_not_start_leaves_no_folder_behind(self):
+        # The second way a start fails, after the folder (and, with the window, the test CA) is made: the page
+        # server cannot bind. The error goes on to the caller and the folder is gone.
+        folder = self.folder()
+        refused = OSError(98, "Address already in use")
+        with (
+            unittest.mock.patch.object(capture_site.http.server, "ThreadingHTTPServer", side_effect=refused) as server,
+            self.assertRaises(OSError) as raised,
+        ):
+            capture_site.Fixtures("en-US", tls=False)
+        server.assert_called_once()
+        self.assertIs(raised.exception, refused)
+        self.assertFalse(folder.exists(), "the capture's folder stayed on disk")
+
 
 class LeftOutReasonTest(unittest.TestCase):
     def test_a_path_in_the_error_is_not_written_into_the_record(self):
