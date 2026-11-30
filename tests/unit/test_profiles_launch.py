@@ -194,6 +194,13 @@ class ChooserLaunchTest(unittest.TestCase):
         case = self.cases["staged_plain_stale_lock"]
         self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
         self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+        case = self.cases["staged_file_open"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        # Only the staged step is skipped: read as locked, it is asked for its secret as on main.
+        case = self.cases["staged_locked_open"]
+        self.assertEqual(case["helper"], ["status"], case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
+        self.assertEqual(case["answer"], False, case)  # the person went back
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and
