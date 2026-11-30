@@ -52,11 +52,17 @@ def safe_text(text: str) -> str:
     # not linked and copies as written (the assistant's "@ia" keyword is looked up exactly as typed). Any
     # other "@" gets a word joiner (U+2060) after it, invisible and not linked either. Both checked with
     # test renders through GitHub's markdown API (2026-11-30).
-    parts = []
-    for index, part in enumerate(HANDLE.split(text)):
+    # Handles with nothing between them ("@a-@b") share one span: two spans side by side would leave a
+    # double backtick that Markdown shows as text inside a single span.
+    parts, run = [], ""
+    pieces = HANDLE.split(text)
+    for index, part in enumerate(pieces):
         if index % 3 == 2:
-            parts.append(f"`{part}`")  # only name characters: nothing in it needs escaping in a code span
-        elif index % 3 == 0:
+            run += part
+        elif index % 3 == 0 and (part or index == len(pieces) - 1):
+            if run:
+                parts.append(f"`{run}`")  # only "@", "/" and name characters: nothing needs escaping
+                run = ""
             part = html.escape(part, quote=False).replace("@", "@\u2060")
             parts.append(re.sub(r"([\\`*_[\]<>])", r"\\\1", part))
     return "".join(parts)

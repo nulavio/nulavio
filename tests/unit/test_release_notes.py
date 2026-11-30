@@ -153,6 +153,7 @@ class ReleaseNotesTest(unittest.TestCase):
         self.commit("docs: ask @nulavio/team (or `@ia`), not &#64;someone or a@example.invalid, @_x.")
         self.commit("docs: GitHub reads $`@ia`$ and $@ia$ as math, and links a name in the first")
         self.commit("docs: a whole team stays together, @nulavio/team$ and @nulavio/team` too")
+        self.commit("docs: a run is one span, @nulavio-@ia and @nulavio/team-@ia-@x, but @x-@ia$ and `@x`@ia")
         result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("keep the assistant's `@ia` keyword", result.stdout)
@@ -160,12 +161,16 @@ class ReleaseNotesTest(unittest.TestCase):
         self.assertIn("reads $\\`@\u2060ia\\`$ and $@\u2060ia$ as math", result.stdout)
         # Not "`@nulavio`/team$": a team handle that fails the guard falls back whole, not as its org.
         self.assertIn("together, @\u2060nulavio/team$ and @\u2060nulavio/team\\` too", result.stdout)
-        span_pattern = re.compile(r"(?<![$\\])`@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?`(?![$/])")
+        # Handles with nothing between them share one span: side by side, two spans would show "``" as text.
+        run = "a run is one span, `@nulavio-@ia` and `@nulavio/team-@ia-@x`, but `@x-`@\u2060ia$ and `@x`@\u2060ia"
+        self.assertIn(run, result.stdout)
+        span_pattern = re.compile(r"(?<![$\\])`(?:@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)+`(?![$/])")
+        spans = [range(span.start(), span.end()) for span in span_pattern.finditer(result.stdout)]
         for sign in re.finditer(r"@|&#64;|&#x40;", result.stdout, re.IGNORECASE):
             self.assertEqual(sign[0], "@")
             joined = result.stdout[sign.end() : sign.end() + 1] == "\u2060"
-            span = span_pattern.match(result.stdout, sign.start() - 1)
-            self.assertTrue(joined or span, result.stdout[sign.start() - 20 : sign.end() + 20])
+            spanned = any(sign.start() in span for span in spans)
+            self.assertTrue(joined or spanned, result.stdout[sign.start() - 20 : sign.end() + 20])
 
     def test_annotated_numeric_boundary_and_side_branch_tag(self):
         self.git("tag", "-a", "v160.0-0.9", "-m", "release", self.target)
