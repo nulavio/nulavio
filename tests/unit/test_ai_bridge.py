@@ -6185,6 +6185,7 @@ class DisconnectTest(Home):
         server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
         thread = threading.Thread(target=server.serve, daemon=True)
         writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(thread.join, 10)  # after the end of stdin below (cleanups run last first), also on a failure
         self.addCleanup(writer.close)
         thread.start()
         return server, thread, writer, out
@@ -6206,7 +6207,7 @@ class DisconnectTest(Home):
                 calls.append(arguments.get("n"))
                 if arguments.get("n") == 1:
                     self.started.set()
-                    cancel.wait(5)  # in progress (the person's answer, a long navigation) until the end of stdin
+                    cancel.wait()  # in progress (the person's answer, a long navigation) until the end of stdin, however slow
                 return {"content": [{"type": "text", "text": "done"}], "isError": False}
 
         bridge = Waiting()
@@ -6235,11 +6236,18 @@ class DisconnectTest(Home):
         self.assertEqual((server._queued, server._queued_bytes), (0, 0))
 
     def test_calls_queued_behind_the_one_in_progress_are_bounded_by_bytes_and_free_their_place(self):
-        bridge = FakeBridge()
+        class Held(FakeBridge):
+            def call(self, name, arguments, cancel):
+                self.started.set()
+                self.release.wait()  # in progress until the test releases it, however slow the test
+                self.calls.append((name, arguments))
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        bridge = Held()
         bridge.release.clear()
-        self.addCleanup(bridge.release.set)
         self.enterContext(mock.patch.object(mcp, "QUEUED_BYTES", 1000))
         server, thread, writer, out = self.pipelined(bridge)
+        self.addCleanup(bridge.release.set)  # before the end of stdin, which waits for the call in progress
         self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
         self.assertTrue(bridge.started.wait(5))
         large = req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2, "pad": "x" * 3000}})
