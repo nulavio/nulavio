@@ -5,7 +5,8 @@ Dual-era, as the 2026-07-28 specification describes: modern clients send
 `server/discover`); legacy clients start with `initialize` (2025-11-25 and
 earlier) and get those semantics for the life of the process. Only the
 `tools` feature is offered. stdout carries protocol messages only; logs go
-to stderr. Tool calls run one at a time on a worker thread so `ping` and
+to stderr, and never wait for a client that does not read it (log.py, #1035).
+Tool calls run one at a time on a worker thread so `ping` and
 `notifications/cancelled` are answered while a call is in progress. Messages
 go out through a writer thread, so a client that stops reading stdout never
 keeps the server from reading stdin (#886). When stdin ends, every call in
@@ -17,7 +18,6 @@ wait for a client that reads nothing.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import queue
@@ -26,6 +26,7 @@ import threading
 from typing import BinaryIO
 
 from .. import __version__
+from .log import log
 
 MODERN = ("2026-07-28",)
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -94,7 +95,7 @@ class Server:
         """The client can no longer be answered: every call is cancelled and none starts any more, as at the end of
         stdin. Called by the reader (backlog), it leaves its loop after the current line; called by the writer, the writer
         then ends the session itself (_end, which waits at most 30 s for the call in progress). The reason is logged
-        only after the end: a stderr pipe nobody reads blocks the log, never the cleanup."""
+        only after the end, and a log never waits for a stderr nobody reads (log.py, #1035)."""
         if not self._gone.is_set():
             self._why = why
             self._gone.set()
@@ -122,8 +123,7 @@ class Server:
             except Exception as exc:
                 self._end_error = exc  # serve() raises it, also when the writer ran the end: the CLI sees the failure
         if self._why is not None:
-            with contextlib.suppress(Exception):  # a log that cannot be written changes nothing
-                print(f"nulavio-ai: {self._why}: ending the session", file=sys.stderr)
+            log(f"nulavio-ai: {self._why}: ending the session")
 
     def _write_out(self) -> None:
         """The writer thread: the only one that writes to stdout. It may block for as long as the client does not read;
@@ -311,7 +311,7 @@ class Server:
                 try:
                     result = self.bridge.call(name, arguments, cancel)
                 except Exception as exc:
-                    print(f"nulavio-ai: tool {name} failed: {type(exc).__name__}", file=sys.stderr)
+                    log(f"nulavio-ai: tool {name} failed: {type(exc).__name__}")
                     result = {"content": [{"type": "text", "text": f"Internal error in {name}"}], "isError": True}
                 if not cancel.is_set() and not self._gone.is_set():
                     written = self._result(request_id, result, modern, cancel)

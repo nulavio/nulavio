@@ -15,6 +15,7 @@ import sys
 
 from .. import paths
 from . import audit, connect, policy, registry
+from .log import log
 
 LEVELS = {"restricted": "restricted", "assisted": "assisted", "autonomous": "autonomous", "full-control": "full_control"}
 
@@ -53,7 +54,15 @@ def cmd(args: argparse.Namespace) -> int:
     try:
         return HANDLERS[args.ai_cmd](args)
     except registry.RegistryError as exc:
-        print(f"nulavio: {exc}", file=sys.stderr)
+        if args.ai_cmd == "serve":
+            log(f"nulavio: {exc}")  # its client may not read stderr (#1035)
+        else:
+            print(f"nulavio: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        if args.ai_cmd != "serve":
+            raise  # the launcher's main reports it
+        log(f"nulavio: {exc.__class__.__name__}: {exc}")  # as main would (an error closing the session), not waiting
         return 1
 
 
@@ -207,18 +216,17 @@ def _serve(args) -> int:
     token = os.environ.get("NULAVIO_AGENT_TOKEN") or registry.read_token_file(os.environ.get("NULAVIO_AGENT_TOKEN_FILE"))
     agent = registry.by_token(token)
     if agent is None:
-        print("nulavio ai serve: unknown or missing NULAVIO_AGENT_TOKEN; register the agent with `nulavio ai add`",
-              file=sys.stderr)  # fmt: skip
+        log("nulavio ai serve: unknown or missing NULAVIO_AGENT_TOKEN; register the agent with `nulavio ai add`")
         return 2
     if agent.get("revoked"):
-        print(f"nulavio ai serve: access for {agent['id']} was revoked", file=sys.stderr)
+        log(f"nulavio ai serve: access for {agent['id']} was revoked")
         return 2
     session = "s-" + secrets.token_hex(6)
     executable = registry.parent_executable()
     matches = registry.record_client(agent["id"], executable)
     audit.record(agent=agent["id"], client=agent.get("client"), session=session, event="connected", client_exe=executable,
                  outcome="ok" if matches else "client-mismatch")  # fmt: skip
-    print(f"nulavio ai serve: agent {agent['id']} session {session}", file=sys.stderr)
+    log(f"nulavio ai serve: agent {agent['id']} session {session}")
     marker = None
     try:
         with contextlib.suppress(OSError):

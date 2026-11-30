@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import socket
@@ -6449,6 +6450,140 @@ class DisconnectTest(Home):
         made[0].stop.assert_called_once()  # never used: a disposable workspace's folder goes with it
         self.assertIsNone(bridge.workspace)
         self.assertEqual(list((paths.state_home() / "ai" / "local").glob("*.json")), [])  # nor its local-places file
+
+    # #1035: logs to a stderr pipe the client never reads.
+
+    def full_stderr(self) -> tuple[int, int]:
+        """A pipe filled to the brim, its write end blocking again: what a client gives as stderr and never reads."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        os.set_blocking(write_fd, False)
+        for chunk in (b"x" * 1000, b"x"):  # then byte by byte: no room left even for a short line in the last page
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(write_fd, chunk)
+        os.set_blocking(write_fd, True)  # as the client's: a plain print would wait, not fail
+        return read_fd, write_fd
+
+    def stderr_on(self, read_fd: int, write_fd: int):
+        """sys.stderr on that pipe, line-buffered as the interpreter's own: a print of a line writes it at once."""
+        stderr = os.fdopen(write_fd, "w", buffering=1)
+        self.addCleanup(stderr.close)
+
+        def drain():  # a print left blocked (without the fix) ends, so the stream can close
+            os.set_blocking(read_fd, False)
+            with contextlib.suppress(BlockingIOError, OSError):
+                while os.read(read_fd, 65536):
+                    pass
+
+        self.addCleanup(drain)
+        self.enterContext(mock.patch.object(sys, "stderr", stderr))
+
+    def test_a_log_to_a_full_stderr_is_dropped_and_counted(self):
+        from nulavio_launcher.ai import log
+
+        read_fd, write_fd = self.full_stderr()
+        self.stderr_on(read_fd, write_fd)
+        self.enterContext(mock.patch.object(log, "_dropped", 0))
+        thread = threading.Thread(target=lambda: [log.log(f"line {i}") for i in range(3)], daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "a log waited for a stderr nobody reads")
+        os.read(read_fd, 100)  # less than a page read: still no room for a line
+        log.log("line 3")
+        self.assertEqual(log._dropped, 4)
+        os.set_blocking(read_fd, False)
+        with contextlib.suppress(BlockingIOError):  # the client reads it all
+            while os.read(read_fd, 65536):
+                pass
+        log.log("after")
+        self.assertEqual(os.read(read_fd, 65536), b"nulavio-ai: 4 log lines dropped: stderr was not read\nafter\n")
+        self.assertEqual(log._dropped, 0)
+        log.log("y" * 10 * log.LINE)  # a line longer than one atomic write is cut
+        self.assertEqual(len(os.read(read_fd, 65536)), log.LINE)
+
+    def test_serve_returns_and_its_process_exits_with_a_full_stderr(self):
+        """A tool that fails logs on the worker, and a closed stdout logs on the writer, while the client reads none of
+        stderr: serve() returns and the interpreter exits, well within the 30 s the end waits for the worker."""
+        code = (
+            "import os, sys; sys.path.insert(0, sys.argv[1])\n"
+            "from nulavio_launcher.ai import mcp\n"
+            "class Bridge:\n"
+            "    def list_tools(self): return []\n"
+            "    def call(self, name, arguments, cancel): raise RuntimeError('failed')\n"
+            "    def end(self): pass\n"
+            "mcp.DRAIN = 0.5\n"
+            "mcp.Server(Bridge()).serve()\n"
+            "os.write(int(sys.argv[2]), b'returned')\n"
+        )
+        launcher = str(Path(mcp.__file__).resolve().parents[2])
+        _err_r, err_w = self.full_stderr()
+        out_r, out_w = os.pipe()
+        mark_r, mark_w = os.pipe()
+        self.addCleanup(os.close, mark_r)
+        process = subprocess.Popen([sys.executable, "-I", "-c", code, launcher, str(mark_w)], stdin=subprocess.PIPE,
+                                   stdout=out_w, stderr=err_w, pass_fds=(mark_w,))  # fmt: skip
+        for fd in (out_w, err_w, mark_w):
+            os.close(fd)
+
+        def reap():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            with contextlib.suppress(OSError):
+                process.stdin.close()
+
+        self.addCleanup(reap)
+        out = os.fdopen(out_r, "rb", buffering=0)  # unbuffered: select() sees every line not yet read
+        self.addCleanup(out.close)
+        call = req(1, "tools/call", {"name": "session_state", "arguments": {}})
+        process.stdin.write(json.dumps(INIT).encode() + b"\n" + json.dumps(call).encode() + b"\n")
+        process.stdin.flush()
+        answers = []
+        for _ in range(2):  # the answer to initialize, then the failed call's result, written after the worker's log
+            ready = select.select([out], [], [], 10)[0]
+            self.assertTrue(ready, f"no answer: {answers}")
+            answers.append(json.loads(out.readline()))
+        self.assertTrue(answers[1]["result"]["isError"], answers)
+        out.close()  # the client closes stdout too: the next answer meets it, and the writer logs why the session ends
+        started = time.monotonic()
+        process.stdin.write(json.dumps(req(2, "ping")).encode() + b"\n")
+        process.stdin.close()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("the process still runs with its stderr not read")
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(os.read(mark_r, 64), b"returned")
+
+    def test_serve_on_the_command_line_does_not_wait_for_a_full_stderr(self):
+        from nulavio_launcher.ai import log
+
+        _agent, token = registry.add("Silent", "other", "restricted")
+        self.stderr_on(*self.full_stderr())
+        self.enterContext(mock.patch.object(log, "_dropped", 0))
+        self.enterContext(mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": token}))
+        server = self.enterContext(mock.patch("nulavio_launcher.ai.mcp.Server"))
+        self.enterContext(mock.patch("nulavio_launcher.ai.tools.Bridge"))
+        results: list = []
+        args = mock.Mock(ai_cmd="serve", headless=True)
+        thread = threading.Thread(target=lambda: results.append(ai_cli.cmd(args)), daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "`nulavio ai serve` waited for a stderr nobody reads")
+        self.assertEqual(results, [0])
+        self.assertEqual(log._dropped, 1)  # the line naming the session
+        with mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": "nope"}):
+            self.assertEqual(ai_cli.cmd(args), 2)
+        self.assertEqual(log._dropped, 2)
+        # An error closing the session: reported as the launcher's main would, without waiting either.
+        server.return_value.serve.side_effect = PermissionError("the local-address file could not be removed")
+        self.assertEqual(ai_cli.cmd(args), 1)
+        self.assertEqual(log._dropped, 4)  # the session's line and the error
+        handlers = {"list": mock.Mock(side_effect=PermissionError("denied"))}
+        with mock.patch.dict(ai_cli.HANDLERS, handlers), self.assertRaises(PermissionError):
+            ai_cli.cmd(mock.Mock(ai_cmd="list"))  # any other command leaves it to main, as before
 
 
 class ProfilesAndKeysTest(Home):
