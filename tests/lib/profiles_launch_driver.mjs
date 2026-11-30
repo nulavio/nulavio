@@ -195,7 +195,16 @@ const PROCESSES = {
   zombie_leader: { comm: "nulavio-bin", state: "Z", threads: 59, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", PROFILE] },
   // Later processes that got the crashed engine's PID: no engine, another profile's engine, a browser's child.
   reused: { comm: "python3", state: "S", threads: 1, age: later, exe: "/usr/bin/python3.14", argv: ["python3", "-m", "http.server"] },
-  other_profile: { comm: "firefox", state: "S", threads: 60, age: later, exe: "/usr/lib64/firefox/firefox", argv: ["firefox", "--profile", "/profiles/personal"] },
+  // holds: the other profile folder whose own lock names this process (it is that profile's engine).
+  other_profile: {
+    comm: "firefox",
+    state: "S",
+    threads: 60,
+    age: later,
+    exe: "/usr/lib64/firefox/firefox",
+    argv: ["firefox", "--profile", "/profiles/personal"],
+    holds: "/profiles/personal",
+  },
   content: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [`${ENGINE} -contentproc -isForBrowser 4000 tab`] },
   // Later ones that may be on this profile stay its engine: one started without its profile in the command line
   // (the engine's start-up chooser).
@@ -220,6 +229,11 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
     if (engine !== "gone") {
       state.files.set("/proc/4242", "folder");
       state.processes.set(4242, PROCESSES[engine]);
+      const holds = PROCESSES[engine].holds;
+      if (holds) {
+        state.files.set(`${holds}/lock`, "link");
+        state.targets.set(`${holds}/lock`, "127.0.1.1:+4242");
+      }
     }
   }
   const outcome = {};

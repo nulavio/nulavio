@@ -627,33 +627,45 @@ class ProfileChooserTest(unittest.TestCase):
         self.assertEqual(readings(engine_pid, after()), (True, True), "the engine that made its lock")
         self.assertEqual(readings(engine_pid, before()), (True, True), "an engine with no profile named stays one")
 
+        def stat_fields(pid: int) -> list[str]:
+            # As bytes: the process's own name need not be UTF-8; what follows it is ASCII (field 3 first).
+            return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
+
+        def of_this_engine(pid: int) -> bool:
+            # Its parent, or the fork server's child's parent, up to this session's engine (#1074 review): a child
+            # of another browser could be older than the lock.
+            for _ in range(8):
+                pid = int(stat_fields(pid)[1])  # field 4, the parent
+                if pid == engine_pid:
+                    return True
+                if pid <= 1:
+                    return False
+            return False
+
         def content_process(entry: Path) -> bool:
             try:
                 exe = Path(os.readlink(entry / "exe")).name
                 argv = (entry / "cmdline").read_bytes().replace(b"\0", b" ").split()
-            except OSError:
+                return exe in profile.ENGINE_NAMES and b"-contentproc" in argv and of_this_engine(int(entry.name))
+            except (OSError, ValueError, IndexError):
                 return False  # gone since it was listed, or not ours
-            return exe in profile.ENGINE_NAMES and b"-contentproc" in argv
 
         children = [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit() and content_process(entry)]
         self.assertTrue(children, "the engine runs no content process")
         self.assertEqual(readings(children[0], before()), (False, False), "a browser's child process")
+        self.assertTrue(Path(f"/proc/{children[0]}").exists(), "the content process ended while it was read")
         other = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
         self.assertTrue(
             harness.wait_until(
-                lambda: Path(f"/proc/{other.pid}/cmdline").read_bytes().startswith(sys.executable.encode()), timeout=10
+                lambda: Path(f"/proc/{other.pid}/cmdline").read_bytes().startswith(os.fsencode(sys.executable)), timeout=10
             )
         )
         self.assertEqual(readings(other.pid, before()), (False, False), "a later process that got the PID")
         self.assertEqual(readings(other.pid, after()), (True, True), "started before the lock: taken for its maker")
         other.stdin.close()  # it exits, and nobody reaps it until other.wait()
-        self.assertTrue(
-            harness.wait_until(
-                lambda: Path(f"/proc/{other.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z", timeout=10
-            )
-        )
+        self.assertTrue(harness.wait_until(lambda: stat_fields(other.pid)[0] == "Z", timeout=10))
         self.assertEqual(readings(other.pid, after()), (False, False), "exited, not reaped yet")
 
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):

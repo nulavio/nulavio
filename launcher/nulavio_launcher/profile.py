@@ -57,31 +57,45 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
     is taken for another one: the engine that made the lock is past that point (#280).
 
     An engine executable (`ENGINE_NAMES`) is taken for this profile's engine unless it shows it is not (#1052): a
-    browser's child process (`-contentproc`: the engine that made the lock is its parent, never a child), or an engine
-    whose command line names another existing profile folder (`_names_another_profile`). One that names no profile
-    (started by the engine's own start-up chooser, or on its default profile) or a path that cannot be told apart
-    from this one stays the engine: a Firefox or Nulavio of another profile started that way still holds the undo
-    of an interrupted protection back until it exits.
+    browser's child process (`-contentproc`: the engine that made the lock is its parent, never a child), or the engine
+    of another profile (`_another_profiles_engine`: its command line names that folder, whose own lock names it). One
+    that names no profile (started by the engine's own start-up chooser, or on its default profile) or a path that
+    cannot be told apart from this one stays the engine: a Firefox or Nulavio of another profile started that way
+    still holds the undo of an interrupted protection back until it exits.
     """
     if not _started_after(pid, lock):
         return False
     try:
-        # " (deleted)": the executable was replaced (a package update) while the process ran.
-        exe = Path(os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")).name
+        exe = _executable_name(os.readlink(f"/proc/{pid}/exe"))
         # Read as paths are: a profile directory whose name is not UTF-8 keeps its bytes (#942).
         argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).split("\0")
     except OSError:
         return False
     if exe in ENGINE_NAMES:
-        return _engine_child(argv) or _names_another_profile(argv, profile_dir)
+        return _engine_child(argv) or _another_profiles_engine(argv, profile_dir, pid)
     return str(profile_dir) not in argv
+
+
+_DELETED = " (deleted)"
+
+
+def _executable_name(target: str) -> str:
+    """The name of a process's executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable was
+    replaced (a package update) while the process ran; an executable whose own name ends so is still there."""
+    if target.endswith(_DELETED) and not os.path.lexists(target):
+        target = target.removesuffix(_DELETED)
+    return Path(target).name
 
 
 def _engine_child(argv: list[str]) -> bool:
     """Whether an engine's command line is one of its child processes' (content, the fork server's), never the
     parent that holds a profile's lock. The engine starts them as `<executable> -contentproc ...`; a child forked by
-    the fork server rewrites its title to that same line, as one string (SetProcessTitle)."""
-    return (len(argv) > 1 and argv[1] == "-contentproc") or " -contentproc " in f"{argv[0]} "
+    the fork server rewrites its title to that same line, as one string with nothing after it (SetProcessTitle), which
+    is no file. An engine installed in a folder whose name holds " -contentproc " is not one (#1074 review)."""
+    if len(argv) > 1 and argv[1] == "-contentproc":
+        return True
+    title = argv[0]
+    return " -contentproc " in f"{title} " and not any(argv[1:]) and not os.path.lexists(title)
 
 
 def _profile_argument(argv: list[str]) -> str | None:
@@ -101,17 +115,23 @@ def _profile_argument(argv: list[str]) -> str | None:
     return None
 
 
-def _names_another_profile(argv: list[str], profile_dir: Path) -> bool:
-    """Whether an engine's command line opens another profile folder than `profile_dir`: an absolute path to an
-    existing folder that is not this one (compared as files, so a link or another spelling of this folder is this
-    one). Anything less certain (no profile named, a relative path, one that cannot be read) is not."""
+def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int) -> bool:
+    """Whether process `pid` is the engine of another profile than `profile_dir`: its command line opens an existing
+    folder (an absolute path) that is not this one (compared as files, so a link or another spelling of this folder is
+    this one), and that folder's own lock names `pid`. The command line alone is not enough (#1074 review): a link it
+    names may lead to another folder now than when the engine started, and an engine restarted with XRE_PROFILE_PATH
+    runs that profile whatever its command line says. Anything less certain (no profile named, a relative path, one
+    that cannot be read, a lock that names another process) is not."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
         return False
     try:
-        return Path(named).is_dir() and not os.path.samefile(named, profile_dir)
+        if not Path(named).is_dir() or os.path.samefile(named, profile_dir):
+            return False
+        match = re.search(r":\+(\d+)$", os.readlink(Path(named) / "lock"))
     except OSError:
         return False
+    return bool(match) and int(match.group(1)) == pid
 
 
 def _stat_fields(pid: int) -> list[str]:

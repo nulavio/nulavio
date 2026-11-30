@@ -226,6 +226,15 @@ globalThis.IOUtils = {
       text = `${BOOT_AGE / 1000} 1234.5\n`;
     } else {
       const { held, what } = proc(path);
+      if (held.reaped) {
+        // Reaped while it was read: its /proc files go with it.
+        state.files.delete("/proc/4242");
+        state.processes.delete(4242);
+        throw new Error(`no such file: ${path}`);
+      }
+      if (what === "cmdline" && held.cmdline) {
+        return held.cmdline.slice(0, maxBytes ?? 0); // raw bytes (not UTF-8, say)
+      }
       if (what === "stat") {
         const ticks = Math.round((BOOT_AGE - held.age) / 10);
         const after = Array.from({ length: 16 }, () => "0"); // fields 4 to 19
@@ -263,6 +272,9 @@ globalThis.Cc = {
         return state.targets.get(this.path) ?? "";
       },
       get lastModifiedTimeOfLink() {
+        if (state.lockTimeFails) {
+          throw new Error("an I/O error");
+        }
         return Date.now() - LOCK_AGE;
       },
     }),
@@ -293,6 +305,9 @@ const STAGING = `${profile.path}.plaintext-migrating`;
 // LOCK_AGE ago). The engine made the lock after it started; every other one started after the lock.
 const ENGINE = "/usr/lib64/nulavio/nulavio-bin";
 const later = LOCK_AGE - 60e3;
+// holds: the other profile folder whose own lock names this process (it is that profile's engine).
+const INSTALLED = "/opt/my -contentproc build/nulavio-bin";
+const PERSONAL_LOSSY = "/profiles/personal\uFFFD";
 const PROCESSES = {
   running: { comm: "nulavio-bin", state: "S", threads: 60, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", profile.path] },
   // Crashed, not reaped yet; a leader whose first thread ended while the others run shows Z too, and is not gone.
@@ -300,23 +315,64 @@ const PROCESSES = {
   zombie_leader: { comm: "nulavio-bin", state: "Z", threads: 59, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", profile.path] },
   // Later processes that got the crashed engine's PID: no engine, another profile's engine, a browser's child.
   reused: { comm: "python3", state: "S", threads: 1, age: later, exe: "/usr/bin/python3.14", argv: ["python3", "-m", "http.server"] },
-  other_profile: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [ENGINE, "--profile", "/profiles/personal"] },
+  other_profile: {
+    comm: "nulavio-bin",
+    state: "S",
+    threads: 60,
+    age: later,
+    exe: ENGINE,
+    argv: [ENGINE, "--profile", "/profiles/personal"],
+    holds: "/profiles/personal",
+  },
   content: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [ENGINE, "-contentproc", "-isForBrowser", "4000", "tab"] },
   // Later ones that may be on this profile stay its engine: one started without its profile in the command line
   // (the engine's start-up chooser), and a wrapper on this profile.
   unnamed: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [ENGINE] },
   wrapper: { comm: "nulavio", state: "S", threads: 1, age: later, exe: "/usr/bin/python3.14", argv: ["python3", "-I", "nulavio", "--profile", profile.path] },
+  // #1074 review. Its command line names another profile whose lock does not name it: a link it was started through
+  // that leads elsewhere now, or a restart (XRE_PROFILE_PATH) onto this profile. It may be this profile's engine.
+  retargeted: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [ENGINE, "--profile", "/profiles/personal"] },
+  // An engine installed in a folder whose name holds " -contentproc ": no child process.
+  install_path: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: INSTALLED, argv: [INSTALLED, "--profile", profile.path] },
+  // An executable whose own name ends in " (deleted)" (it is there): no engine that a package update replaced.
+  literal_deleted: { comm: "firefox (delet", state: "S", threads: 1, age: later, exe: "/opt/tools/firefox (deleted)", argv: ["firefox (deleted)"] },
+  // A wrapper on this profile whose command line is longer than the reader's bound: cut, it would not show the profile.
+  long_wrapper: {
+    comm: "nulavio",
+    state: "S",
+    threads: 1,
+    age: later,
+    exe: "/usr/bin/python3.14",
+    argv: ["python3", "-I", "nulavio", "-x".padEnd(70000, "x"), "--profile", profile.path],
+  },
+  // An engine whose profile argument is not UTF-8 (byte 0xFF): decoded with a stand-in character, it named a folder
+  // "/profiles/personal\uFFFD" (there, its lock naming this PID) that is not what it opens.
+  lossy: {
+    comm: "nulavio-bin",
+    state: "S",
+    threads: 60,
+    age: later,
+    exe: ENGINE,
+    argv: [],
+    cmdline: new Uint8Array([...new TextEncoder().encode(`${ENGINE}\0--profile\0/profiles/personal`), 0xff, 0]),
+    holds: PERSONAL_LOSSY,
+  },
+  // The engine itself, reaped while its /proc files are read (they are gone by then).
+  reaped: { comm: "nulavio-bin", state: "S", threads: 60, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", profile.path], reaped: true },
 };
 
 /** One launch from the chooser, in the given conditions. */
 // engine: "running" when an engine has the profile open (its lock names a process that is there), "gone" when the
 // lock was left by a crash (it names a process that is not), or another name of PROCESSES for what holds that PID.
-async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null } = {}) {
-  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead });
+async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null, lockTimeFails = false } = {}) {
+  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead, lockTimeFails });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
   state.files.set("/profiles/personal", "folder"); // another profile's folder
+  state.files.set(PERSONAL_LOSSY, "folder"); // and one whose name ends in U+FFFD
+  state.files.set("/opt/tools/firefox (deleted)", "file");
+  state.files.set(INSTALLED, "file");
   state.files.set(profile.path, "folder");
   if (keyless) {
     state.files.set(`${profile.path}.vault`, "folder"); // P.vault made, its key file not written yet
@@ -327,6 +383,11 @@ async function launch({ driven = false, lock = "plain", staged = false, settle =
     if (engine !== "gone") {
       state.files.set("/proc/4242", "folder");
       state.processes.set(4242, PROCESSES[engine]);
+      const holds = PROCESSES[engine].holds;
+      if (holds) {
+        state.files.set(`${holds}/lock`, "link");
+        state.targets.set(`${holds}/lock`, "127.0.1.1:+4242");
+      }
     }
   }
   const answer = await beforeLaunch(makeDocument(), profile);
@@ -403,6 +464,15 @@ const cases = {
   staged_plain_zombie_leader: () => launch({ staged: true, settle: undone, engine: "zombie_leader" }),
   staged_plain_unnamed_engine: () => launch({ staged: true, settle: undone, engine: "unnamed" }),
   staged_plain_wrapper: () => launch({ staged: true, settle: undone, engine: "wrapper" }),
+  // #1074 review: what the command line alone cannot tell, and what cannot be read about a live process, keeps it for
+  // the engine; a literal " (deleted)" name and a process reaped meanwhile do not.
+  staged_plain_retargeted: () => launch({ staged: true, settle: undone, engine: "retargeted" }),
+  staged_plain_install_path: () => launch({ staged: true, settle: undone, engine: "install_path" }),
+  staged_plain_long_wrapper: () => launch({ staged: true, settle: undone, engine: "long_wrapper" }),
+  staged_plain_lossy: () => launch({ staged: true, settle: undone, engine: "lossy" }),
+  staged_plain_lock_time_unread: () => launch({ staged: true, settle: undone, engine: "reused", lockTimeFails: true }),
+  staged_plain_literal_deleted: () => launch({ staged: true, settle: undone, engine: "literal_deleted" }),
+  staged_plain_reaped: () => launch({ staged: true, settle: undone, engine: "reaped" }),
 };
 
 const results = {};

@@ -424,6 +424,31 @@ class ChooserLaunchTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
 
+    def test_what_the_command_line_cannot_tell_keeps_the_engine_and_what_is_gone_is_not(self):
+        """#1074 review. Kept for the engine, as the launcher keeps it: an engine whose command line names another
+        profile whose own lock does not name it (a link it was started through that leads elsewhere now, a restart
+        onto this profile), one installed in a folder whose name holds " -contentproc ", a wrapper whose command line
+        is longer than the bound read (cut, it hid the profile), an engine whose profile argument is not UTF-8 (decoded
+        with a stand-in character it named another folder), and a later process whose lock's time cannot be read. Not
+        kept: a process whose executable's own name ends in " (deleted)" (no engine that an update replaced), and the
+        engine reaped while it was read (it was kept, and the staged profile started unsettled)."""
+        for name in (
+            "staged_plain_retargeted",
+            "staged_plain_install_path",
+            "staged_plain_long_wrapper",
+            "staged_plain_lossy",
+            "staged_plain_lock_time_unread",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        for name in ("staged_plain_literal_deleted", "staged_plain_reaped"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
+
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and
         renames it there. A file or a link there is not a protection's: refused with the notice, the helper not asked."""

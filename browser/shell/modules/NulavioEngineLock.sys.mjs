@@ -14,9 +14,11 @@
      whose other threads still run (its thread count says so);
    - a process that started after the lock was made (by the wall clock, with 2 s of slack) is a later one that got
      the engine's PID, unless it may be this profile's engine: an engine executable that is not a child process
-     (`-contentproc`) and does not name another existing profile folder in its command line (an absolute path, the
-     first `-profile` or `--profile`, as the engine reads it), or any other executable that names this profile's
-     folder. The start time alone is not enough: a step of the wall clock moves it.
+     (`-contentproc`) and is not the engine of another profile (its command line names another existing profile
+     folder, an absolute path, the first `-profile` or `--profile` as the engine reads it, and that folder's own lock
+     names this same process), or any other executable that names this profile's folder. The start time alone is not
+     enough: a step of the wall clock moves it. The command line alone is not either: a link it names may lead
+     elsewhere now, and XRE_PROFILE_PATH (a restart) overrides it.
 
    Whatever cannot be read about a live process keeps it for the engine, as the launcher does: a live engine is
    never taken for gone. An engine started without its profile in its command line (the engine's start-up chooser,
@@ -37,6 +39,11 @@ const CMDLINE_BYTES = 65536;
 /** A /proc file's bytes, up to `maxBytes`, as text: what is not UTF-8 (a process's own name) does not stop the read. */
 async function procText(path, maxBytes) {
   return new TextDecoder().decode(await IOUtils.read(path, { maxBytes }));
+}
+
+/** A lock's PID ("<ip>:+<pid>", as the engine makes it with its fcntl lock), or NaN. */
+function lockPid(target) {
+  return Number(/:\+(\d+)$/.exec(target)?.[1]);
 }
 
 function file(path) {
@@ -60,9 +67,29 @@ async function startedAfter(fields, made) {
   return started > made + SLACK_MS; // NaN (a field that is not a number) is never after
 }
 
-/** A command line, one string per argument, as /proc/<pid>/cmdline holds it (NUL after each). */
+/** A command line, one string per argument, as /proc/<pid>/cmdline holds it (NUL after each). An argument that is
+    not UTF-8 is null: decoded with a stand-in character, it could read as another path (#1074 review). One that fills
+    the bound may have been cut, and throws: what cannot be read keeps the process for the engine. */
 async function commandLine(pid) {
-  const argv = (await procText(`/proc/${pid}/cmdline`, CMDLINE_BYTES)).split("\0");
+  const bytes = await IOUtils.read(`/proc/${pid}/cmdline`, { maxBytes: CMDLINE_BYTES });
+  if (bytes.length >= CMDLINE_BYTES) {
+    throw new Error(`the command line of ${pid} is longer than read`);
+  }
+  const strict = new TextDecoder("utf-8", { fatal: true });
+  const argv = [];
+  let start = 0;
+  while (start <= bytes.length) {
+    let end = bytes.indexOf(0, start);
+    if (end < 0) {
+      end = bytes.length;
+    }
+    try {
+      argv.push(strict.decode(bytes.subarray(start, end)));
+    } catch {
+      argv.push(null);
+    }
+    start = end + 1;
+  }
   if (argv.length > 1 && argv.at(-1) === "") {
     argv.pop();
   }
@@ -70,9 +97,28 @@ async function commandLine(pid) {
 }
 
 /** A child process of the engine (content, the fork server's): started as `<executable> -contentproc ...`, or
-    retitled to that line as one string (the fork server's SetProcessTitle). It never holds a profile's lock. */
+    retitled to that line as one string with nothing after it (the fork server's SetProcessTitle), which is no file.
+    It never holds a profile's lock. An engine installed in a folder whose name holds " -contentproc " is none. */
 function engineChild(argv) {
-  return (argv.length > 1 && argv[1] === "-contentproc") || `${argv[0]} `.includes(" -contentproc ");
+  if (argv.length > 1 && argv[1] === "-contentproc") {
+    return true;
+  }
+  const title = argv[0];
+  return (
+    typeof title === "string" &&
+    `${title} `.includes(" -contentproc ") &&
+    argv.slice(1).every(arg => arg === "") &&
+    !isFile(title)
+  );
+}
+
+/** Whether there is a file at `path`; a path that is not absolute is not looked up, and is none. */
+function isFile(path) {
+  try {
+    return file(path).exists();
+  } catch {
+    return false;
+  }
 }
 
 /** The folder an engine's command line opens, as the engine reads it (CheckArg): the first `-profile` or
@@ -80,7 +126,7 @@ function engineChild(argv) {
 function profileArgument(argv) {
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
-    if (!arg.startsWith("-")) {
+    if (arg === null || !arg.startsWith("-")) {
       continue;
     }
     const option = arg.startsWith("--") ? arg.slice(2) : arg.slice(1);
@@ -93,7 +139,7 @@ function profileArgument(argv) {
       return option.slice(eq + 1);
     }
     const next = argv[i + 1] ?? "";
-    return next && !next.startsWith("-") ? next : null;
+    return next && !next.startsWith("-") ? next : null; // null: not UTF-8, so not told apart (see commandLine)
   }
   return null;
 }
@@ -112,25 +158,46 @@ function real(path) {
   }
 }
 
-/** Whether an engine's command line opens another existing profile folder than `path` (an absolute path whose
-    folder, links followed, is not this one's). Anything less certain is not. */
-function namesAnotherProfile(argv, path) {
+/** Whether process `pid` is the engine of another profile than `path`: its command line opens an existing profile
+    folder (an absolute path) that is not this one, links followed, and that folder's own lock names `pid`. The
+    command line alone is not enough: a link it names may lead to another folder now than when the engine started,
+    and an engine restarted with XRE_PROFILE_PATH runs that profile whatever its command line says. Anything less
+    certain is not. */
+function anotherProfilesEngine(argv, path, pid) {
   const named = profileArgument(argv);
   if (!named?.startsWith("/")) {
     return false;
   }
   const there = real(named);
   const mine = real(path);
-  return Boolean(there && mine) && there !== mine;
+  if (!there || !mine || there === mine) {
+    return false;
+  }
+  try {
+    const lock = file(PathUtils.join(there, "lock"));
+    return lock.isSymlink() && lockPid(lock.target) === pid;
+  } catch {
+    return false;
+  }
+}
+
+const DELETED = " (deleted)";
+
+/** The name of a process's executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable was
+    replaced (a package update) while the process ran; an executable whose own name ends so is still there. */
+function executableName(target) {
+  if (target.endsWith(DELETED) && !isFile(target)) {
+    return PathUtils.filename(target.slice(0, -DELETED.length));
+  }
+  return PathUtils.filename(target);
 }
 
 /** Whether a process that started after the lock was made is a later one: not this profile's engine. */
 async function laterProcess(pid, path) {
-  // " (deleted)": the executable was replaced (a package update) while the process ran.
-  const exe = file(`/proc/${pid}/exe`).target.replace(/ \(deleted\)$/, "");
+  const exe = executableName(file(`/proc/${pid}/exe`).target);
   const argv = await commandLine(pid);
-  if (ENGINE_NAMES.has(PathUtils.filename(exe))) {
-    return engineChild(argv) || namesAnotherProfile(argv, path);
+  if (ENGINE_NAMES.has(exe)) {
+    return engineChild(argv) || anotherProfilesEngine(argv, path, pid);
   }
   return !argv.includes(path);
 }
@@ -141,34 +208,40 @@ async function laterProcess(pid, path) {
  */
 export async function engineOnProfile(path) {
   let pid;
-  let made;
+  let lock;
   try {
-    const lock = file(PathUtils.join(path, "lock"));
+    lock = file(PathUtils.join(path, "lock"));
     if (!lock.isSymlink()) {
       return false;
     }
-    pid = Number(/:\+(\d+)$/.exec(lock.target)?.[1]);
+    pid = lockPid(lock.target);
     if (!Number.isSafeInteger(pid) || pid <= 0) {
       return false; // no PID, or one no process can have: a damaged lock, as the launcher reads it (#675)
     }
     if (!(await IOUtils.exists(`/proc/${pid}`))) {
       return false; // left by a crash
     }
-    made = lock.lastModifiedTimeOfLink;
   } catch {
     return false;
   }
-  // A live process from here on: what cannot be read about it keeps it for the engine.
+  // A live process from here on: what cannot be read about it keeps it for the engine, as long as it is there.
   try {
     const fields = await statFields(pid);
     if (fields[0] === "Z" && Number(fields[17]) <= 1) {
       return false; // exited, not reaped yet; a leader whose other threads run (field 20, num_threads) is not gone
     }
+    // Unreadable, it throws: kept for the engine, as the launcher's _started_after keeps it.
+    const made = lock.lastModifiedTimeOfLink;
     if (!(await startedAfter(fields, made))) {
       return true;
     }
     return !(await laterProcess(pid, path));
   } catch {
-    return true;
+    // Gone meanwhile (reaped since it was seen, and its /proc files with it): no engine (#1074 review).
+    try {
+      return await IOUtils.exists(`/proc/${pid}`);
+    } catch {
+      return true;
+    }
   }
 }

@@ -600,13 +600,17 @@ class ProfileTest(TempHome):
         lock.touch()
         cmdline = b"\0".join(os.fsencode(arg) for arg in argv) + b"\0"
         real = Path.read_bytes
+        real_readlink = os.readlink
 
         def read_bytes(path):
             return cmdline if str(path) == "/proc/4242/cmdline" else real(path)
 
+        def readlink(path):
+            return exe if str(path) == "/proc/4242/exe" else real_readlink(path)
+
         with (
             mock.patch.object(profile, "_started_after", return_value=True),
-            mock.patch.object(os, "readlink", return_value=exe),
+            mock.patch.object(os, "readlink", readlink),
             mock.patch.object(Path, "read_bytes", read_bytes),
         ):
             return profile._reused_pid(4242, lock, profile_dir)
@@ -620,6 +624,7 @@ class ProfileTest(TempHome):
         other = base / "other"
         mine.mkdir()
         other.mkdir()
+        (other / "lock").symlink_to("127.0.0.1:+4242")  # made by the engine of that profile, the process asked about
         (base / "alias").symlink_to(mine)
         engine = "/usr/lib64/nulavio/nulavio-bin"
         another = {
@@ -655,6 +660,30 @@ class ProfileTest(TempHome):
         for name, argv in engine_of_this_one.items():
             with self.subTest(name):
                 self.assertFalse(self.later_process(engine, argv, mine))
+        # #1074 review: the command line alone does not tell. Another folder whose own lock does not name this process
+        # (a link it was started through that leads there now, a restart onto this profile by XRE_PROFILE_PATH), and
+        # an engine installed in a folder whose name holds " -contentproc ", stay this profile's engine.
+        third = base / "third"
+        third.mkdir()
+        (third / "lock").symlink_to("127.0.0.1:+5353")
+        (base / "retargeted").symlink_to(third)
+        installed = base / "my -contentproc build" / "nulavio-bin"
+        installed.parent.mkdir()
+        installed.touch()
+        may_be_this_one = {
+            "another folder whose lock names another process": ["nulavio-bin", "--profile", str(third)],
+            "a link that leads elsewhere now": ["nulavio-bin", "--profile", str(base / "retargeted")],
+            "another folder with no lock": ["nulavio-bin", "--profile", str(base)],
+            "installed under a -contentproc folder": [str(installed), "--profile", str(mine)],
+            "installed so, with no argument": [str(installed)],
+        }
+        for name, argv in may_be_this_one.items():
+            with self.subTest(name):
+                self.assertFalse(self.later_process(str(installed), argv, mine))
+        # An executable whose own name ends in " (deleted)" is there: it is no engine an update replaced.
+        literal = base / "firefox (deleted)"
+        literal.touch()
+        self.assertTrue(self.later_process(str(literal), ["firefox (deleted)"], mine))
         # A process that is no engine stays another one unless it runs on this profile (audit V7, #942), as before.
         self.assertTrue(self.later_process("/usr/bin/python3", ["python3", "--profile", str(other)], mine))
         self.assertFalse(self.later_process("/usr/bin/wrapper", ["wrapper", "--profile", str(mine)], mine))
@@ -663,7 +692,8 @@ class ProfileTest(TempHome):
         """Waits until /proc shows `pid` in that state with that many threads (it gets there on its own)."""
         deadline = time.monotonic() + 10
         while True:
-            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()  # field 3 first
+            # Read as bytes: the process's own name need not be UTF-8; what follows it is ASCII (field 3 first).
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
             if (fields[0], int(fields[17])) == (state, threads):  # the state, and the thread count (field 20)
                 return
             self.assertLess(time.monotonic(), deadline, f"pid {pid} never reached {state} with {threads} threads")
@@ -675,7 +705,7 @@ class ProfileTest(TempHome):
         protection's undo waited (`in-use`) until it was reaped. It holds nothing: read as gone."""
         prof = self.make()
         engine = subprocess.Popen(
-            [sys.executable, "-c", "import sys; sys.stdin.read()", "--profile", str(prof.path)], stdin=subprocess.PIPE
+            [sys.executable, "-I", "-c", "import sys; sys.stdin.read()", "--profile", str(prof.path)], stdin=subprocess.PIPE
         )
         self.addCleanup(engine.wait)
         self.addCleanup(engine.kill)
@@ -699,7 +729,7 @@ class ProfileTest(TempHome):
             "threading.Thread(target=sys.stdin.read).start()\n"
             "ctypes.CDLL(None).pthread_exit(None)\n"  # only the first thread ends; the reader keeps the process alive
         )
-        engine = subprocess.Popen([sys.executable, "-c", script, "--profile", str(prof.path)], stdin=subprocess.PIPE)
+        engine = subprocess.Popen([sys.executable, "-I", "-c", script, "--profile", str(prof.path)], stdin=subprocess.PIPE)
         self.addCleanup(engine.wait)
         self.addCleanup(engine.kill)
         self.wait_for_state(engine.pid, "Z", 2)
