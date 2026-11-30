@@ -57,11 +57,13 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         return Container(prof.path)
     try:
         outcome = recover_interrupted(prof.path)
-    except storage.UnsafeVaultPath as exc:
+    except (storage.UnsafeVaultPath, storage.EngineOnProfile) as exc:
         # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
-        # Only `closing` (a lock request, the watcher) goes on, so that an open profile is still closed (#952 review,
-        # round 3). Every other call refuses: is_encrypted() going on would read the profile as plain and empty, with
-        # the person's files left in staging (#952 review, round 4).
+        # Or an engine has the profile open, or its lock cannot be read (#1033, #1043 review), and the undo would
+        # delete what it uses: the copy stays until it is gone. Only `closing` (a lock request, the watcher) goes on,
+        # so that an open profile is still closed (#952 review, round 3). Every other call refuses: is_encrypted()
+        # going on would read the profile as plain and empty, with the person's files left in staging (#952 review,
+        # round 4).
         if not closing:
             raise
         log.event("vault.migration-not-settled", profile=prof.name, code=exc.code)

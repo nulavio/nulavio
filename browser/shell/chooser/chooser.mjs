@@ -476,8 +476,9 @@ export async function beforeLaunch(document, profile) {
     }
     if (staged && (await running(profile.path))) {
       // Already open (the Shell's profile menus started it, say): reused as on main, never settled here. The helper's
-      // undo would unmount and delete P under that engine and lose what the session wrote; the launcher's own refusal
-      // to undo under a running engine is #1033. Not atomic with the launch: it covers a profile that is open now.
+      // undo would unmount and delete P under that engine and lose what the session wrote; the launcher refuses it then
+      // too (#1033). The same reading as the Shell's own profile menus (NulavioProfiles' #settled). Not atomic with the
+      // launch: it covers a profile that is open now.
       staged = null;
     }
     if (staged) {

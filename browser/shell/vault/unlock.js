@@ -199,8 +199,12 @@ async function render() {
   if (!profile.encrypted || !profile.locked) {
     byId("headline").textContent = t("vaultNotLockedHeadline", [profile.name]);
     byId("explain").textContent = t("vaultNotLocked");
+    // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043).
     const open = () =>
-      (url ? browser.nulavioRouting.openIn(profileId, url.href) : browser.nulavioProfiles.switchTo(profileId)).then(closeSoon);
+      (url ? browser.nulavioRouting.openIn(profileId, url.href) : browser.nulavioProfiles.switchTo(profileId)).then(
+        closeSoon,
+        async e => setState("error", await failureText(e), "error")
+      );
     byId("alternatives").replaceChildren(
       h("button", { class: "button button--primary", type: "button", text: t("vaultOpenProfile", [profile.name]), onclick: open })
     );
