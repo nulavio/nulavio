@@ -22,7 +22,8 @@
    without a password opens the same with or without them. The one exception is a profile with an interrupted
    protection beside it (P.plaintext-migrating, #1023): the helper's `status` settles that first, as the launcher's
    own commands do, and without the tools, or with the staged files still there afterwards, it is not started. That
-   folder is looked for first, and anything but a folder there is not handed to the helper: it is refused.
+   folder is looked for first, and anything but a folder there is not handed to the helper: it is refused. A profile
+   that is running already is reused as it is, without the helper, whose undo would run under its engine (#1033).
 
    It talks to the same Vault helper as the unlock page (NulavioVault.helper: `status`, `unlock`), and
    its words are the unlock page's, in Fluent (l10n/<locale>/nulavio/chooser.ftl). The phone is not
@@ -128,6 +129,25 @@ function staging(path) {
     return null;
   }
   return !file.isSymlink() && file.isDirectory() ? "folder" : "other";
+}
+
+/**
+ * Whether an engine has the profile at `path` open now: its lock symlink names a process, "<ip>:+<pid>", that is
+ * still there. The same reading as NulavioProfiles' #running (its profile menus), which is private to that module.
+ * A lock left by a crash names a process that is gone; anything that cannot be read is taken as not running.
+ */
+async function running(path) {
+  try {
+    const lock = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    lock.initWithPath(PathUtils.join(path, "lock"));
+    if (!lock.isSymlink()) {
+      return false;
+    }
+    const pid = /:\+(\d+)$/.exec(lock.target)?.[1];
+    return Boolean(pid) && (await IOUtils.exists(`/proc/${pid}`));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -453,6 +473,12 @@ export async function beforeLaunch(document, profile) {
       console.error("Nulavio chooser: lock state", e);
       await loadWords();
       return await noticeDialog(document, t("unread-headline"), t("unexpected"));
+    }
+    if (staged && (await running(profile.path))) {
+      // Already open (the Shell's profile menus started it, say): reused as on main, never settled here. The helper's
+      // undo would unmount and delete P under that engine and lose what the session wrote; the launcher's own refusal
+      // to undo under a running engine is #1033. Not atomic with the launch: it covers a profile that is open now.
+      staged = null;
     }
     if (staged) {
       // A protection left unsettled beside it (#1023): the helper's `status` settles it first (the launcher's

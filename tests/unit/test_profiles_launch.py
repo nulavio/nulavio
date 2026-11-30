@@ -182,6 +182,19 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
         self.assertEqual(case["answer"], False, case)  # the person went back
 
+    def test_a_staged_profile_that_is_already_open_is_reused_without_the_helper(self):
+        """#1028 review, round 2: with the profile open already (the Shell's menus started it, #1033), `status` undid the
+        protection under the live engine: it unmounted and deleted P and lost what the session wrote. On main the click
+        only reused the instance; it does so again, and the helper is not asked. A lock left by a crash is no engine."""
+        for name in ("staged_plain_open", "staged_unlocked_open"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+                self.assertTrue(case["staged"], case)
+        case = self.cases["staged_plain_stale_lock"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and
         renames it there. A file or a link there is not a protection's: refused with the notice, the helper not asked."""

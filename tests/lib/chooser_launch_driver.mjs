@@ -11,8 +11,21 @@
 
 import { pathToFileURL } from "node:url";
 
-// files: path -> "folder", "file" or "link" (a link to a folder). onRead: run once, just after the mount table is read.
-const state = { driven: false, lock: "plain", reads: 0, helper: [], dialogs: [], logged: [], files: new Map(), settle: null, onRead: null };
+// files: path -> "folder", "file" or "link" (a link to a folder), and "/proc/<pid>" for a process that is there.
+// targets: a link's path -> what it points to (the engine's lock, "<ip>:+<pid>"). onRead: run once, just after the
+// mount table is read.
+const state = {
+  driven: false,
+  lock: "plain",
+  reads: 0,
+  helper: [],
+  dialogs: [],
+  logged: [],
+  files: new Map(),
+  targets: new Map(),
+  settle: null,
+  onRead: null,
+};
 
 // -- a document just large enough for the chooser's dialogs ------------------------------------------------------
 
@@ -203,6 +216,9 @@ globalThis.Cc = {
       isDirectory() {
         return ["folder", "link"].includes(state.files.get(this.path));
       },
+      get target() {
+        return state.targets.get(this.path) ?? "";
+      },
     }),
   },
 };
@@ -228,11 +244,21 @@ const profile = {
 const STAGING = `${profile.path}.plaintext-migrating`;
 
 /** One launch from the chooser, in the given conditions. */
-async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false } = {}) {
+// engine: "running" when an engine has the profile open (its lock names a process that is there), "gone" when the
+// lock was left by a crash (it names a process that is not).
+async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null } = {}) {
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
+  state.targets = new Map();
   if (keyless) {
     state.files.set(`${profile.path}.vault`, "folder"); // P.vault made, its key file not written yet
+  }
+  if (engine) {
+    state.files.set(`${profile.path}/lock`, "link");
+    state.targets.set(`${profile.path}/lock`, "127.0.1.1:+4242");
+    if (engine === "running") {
+      state.files.set("/proc/4242", "folder");
+    }
   }
   const answer = await beforeLaunch(makeDocument(), profile);
   return { answer, reads: state.reads, helper: state.helper, dialogs: state.dialogs, logged: state.logged, staged: state.files.has(STAGING) };
@@ -289,6 +315,11 @@ const cases = {
   // Not a folder at P.plaintext-migrating: not a protection's, and not handed to the helper's undo (#1028 review).
   staged_file: () => launch({ staged: "file" }),
   staged_link: () => launch({ staged: "link" }),
+  // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
+  // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
+  staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
+  staged_unlocked_open: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
+  staged_plain_stale_lock: () => launch({ staged: true, settle: undone, engine: "gone" }),
 };
 
 const results = {};
