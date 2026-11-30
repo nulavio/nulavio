@@ -843,10 +843,11 @@ class NulavioRoutingClass {
     // another profile are sent or started as soon as their own chain allows. The links of one destination still go
     // one after the other, as before: two of them never ask the helper side by side, nor start its engine at once
     // (#1093). Each link ends in an outcome (sent elsewhere, or what opens here: the site that stays, or the unlock,
-    // ask or blocked page that holds it), and one pass then opens these tabs in command-line order, each after the
-    // outcomes of the links before it, as on main: a tab here may wait for an earlier link's status, a send to
-    // another profile never does. (In a running instance the sites that stay are left to the engine, which opens
-    // them at once: only at start-up are they in this pass.)
+    // ask or blocked page that holds it), and one pass then opens these tabs in command-line order, as on main, each
+    // after the outcomes of the links before it. So a tab here may wait for an earlier link's status, which main never
+    // asked (bounded by the helper's timeout, and only after a link whose destination has an interrupted protection);
+    // a send to another profile never does. (In a running instance the sites that stay are left to the engine, which
+    // opens them at once: only at start-up are they in this pass.)
     const chains = new Map();
     const outcomes = [];
     for (const url of urls) {
