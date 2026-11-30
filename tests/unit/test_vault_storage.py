@@ -4533,22 +4533,33 @@ class UnreadableEngineLockTest(StorageCase):
         self.assertFalse(box.mounted())
 
     def test_an_engine_read_after_the_watchers_wait_is_followed_as_one(self):
-        """#1076 review: a lock that cannot be read from before the end of the watcher's wait for an engine until past
-        it, and then reads as a live one, is that engine's: the profile is locked as "closed" once it is gone, not as
-        "unused" (with the shorter time an unused profile gets for files still held open)."""
-        prof, lock = self.open_profile("late", engine=False)
+        """#1076 review: a lock that cannot be read for the whole of the watcher's wait for an engine, and reads as a
+        live one only after that wait has ended as "unused", is that engine's: the follow loop takes it, and the
+        profile is locked as "closed" once it is gone, not as "unused" (with the shorter time an unused profile gets
+        for files still held open). The lock is there before the watcher starts, so the watch on the folder does not
+        end the wait; it reads again as the wait ends (in the watcher's own thread, so no timing decides it)."""
+        prof, lock = self.open_profile("late")
         box = storage.Container(prof.path)
+        self.failing.set()  # from before the watcher starts: no look of its wait reads the engine
+        ended = threading.Event()
+        real_close = profiles._LockSeen.close
+
+        def close(seen):
+            if not ended.is_set():
+                self.assertTrue(self.failed.is_set(), "the watcher's wait never looked at the lock")
+                self.failing.clear()  # the wait has ended: the engine's lock reads again
+                ended.set()
+            real_close(seen)
+
         result: list = []
-        thread = threading.Thread(target=lambda: result.append(profiles.autolock(prof, grace=1.5, poll=0.05)), daemon=True)
-        thread.start()
-        self.assert_mounted_for(box, 0.5)
-        lock.symlink_to(f"127.0.1.1:+{os.getpid()}")
-        self.failing.set()  # from 0.5 s: its grace period ends at 2 s, the watcher's wait for an engine at 1.5 s
-        self.assert_mounted_for(box, 1.2)
-        self.failing.clear()
-        self.assert_mounted_for(box, 0.5)
-        lock.unlink()
-        thread.join(30)
+        with mock.patch.object(profiles._LockSeen, "close", close):
+            thread = threading.Thread(target=lambda: result.append(profiles.autolock(prof, grace=1.0, poll=0.05)), daemon=True)
+            thread.start()
+            self.assertTrue(ended.wait(10), "the watcher's wait for an engine never ended")
+            self.assert_mounted_for(box, 0.5)
+            self.assertTrue(thread.is_alive())
+            lock.unlink()  # the engine is gone
+            thread.join(30)
         self.assertEqual(result, ["closed"])
         self.assertFalse(box.mounted())
 
