@@ -459,13 +459,16 @@ class ChooserLaunchTest(unittest.TestCase):
         - a Firefox on its default profile whose executable an update replaced, beside a file named "firefox (deleted)".
           The Shell cannot tell it from that file's own process (its file APIs give no file identity), so an executable
           whose own name ends in " (deleted)" is kept too: it was settled in round 1;
-        - an engine whose second argument is U+FEFF then "-contentproc" (decoded per argument, the mark was dropped).
+        - an engine whose second argument is U+FEFF then "-contentproc" (decoded per argument, the mark was dropped);
+        - round 3: an engine whose command line names another profile whose stale lock naming its PID is replaced, just
+          after that PID is read, by a recent one naming another PID: the PID of one with the time of the other.
         A fork server's child is still none."""
         for name in (
             "staged_plain_relative_title",
             "staged_plain_removed_title",
             "staged_plain_title_file",
             "staged_plain_stale_other",
+            "staged_plain_replaced_other",
             "staged_plain_custom_inline",
             "staged_plain_deleted_beside_literal",
             "staged_plain_literal_deleted",

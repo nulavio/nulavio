@@ -166,8 +166,10 @@ function real(path) {
     made after it started (`started`, in ms; with the same slack as above). The command line alone is not enough: a
     link it names may lead to another folder now than when the engine started, and an engine restarted with
     XRE_PROFILE_PATH runs that profile whatever its command line says. The PID alone is not either: that folder's lock
-    may be a stale one, made by the crashed process that had the PID before (#1074 review). Anything less certain,
-    and a time that cannot be read, is not. */
+    may be a stale one, made by the crashed process that had the PID before (#1074 review). The lock's time is read
+    before and after its PID, each time afresh, and must be the same: a lock replaced meanwhile would give the PID of
+    the old one and the time of the new one, which neither has alone (the launcher compares the inode too; nsIFile does
+    not give it). Anything less certain, and a time that cannot be read, is not. */
 function anotherProfilesEngine(argv, path, pid, started) {
   const named = profileArgument(argv);
   if (!named?.startsWith("/")) {
@@ -179,8 +181,17 @@ function anotherProfilesEngine(argv, path, pid, started) {
     return false;
   }
   try {
-    const lock = file(PathUtils.join(there, "lock"));
-    return lock.isSymlink() && lockPid(lock.target) === pid && started <= lock.lastModifiedTimeOfLink + SLACK_MS;
+    const lockPath = PathUtils.join(there, "lock");
+    const lock = file(lockPath);
+    if (!lock.isSymlink()) {
+      return false;
+    }
+    const made = lock.lastModifiedTimeOfLink;
+    const target = lock.target;
+    if (file(lockPath).lastModifiedTimeOfLink !== made) {
+      return false; // replaced while it was read (#1074 review)
+    }
+    return lockPid(target) === pid && started <= made + SLACK_MS;
   } catch {
     return false;
   }

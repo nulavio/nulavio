@@ -565,6 +565,7 @@ class ProfileTest(TempHome):
             return cmdline if str(path) == "/proc/4242/cmdline" else real(path)
 
         with (
+            mock.patch.object(profile, "_start_time", return_value=time.time()),
             mock.patch.object(profile, "_started_after", return_value=True),
             mock.patch.object(os, "readlink", return_value="/usr/bin/wrapper"),
             mock.patch.object(Path, "read_bytes", read_bytes),
@@ -636,6 +637,9 @@ class ProfileTest(TempHome):
         mine.mkdir()
         other.mkdir()
         (other / "lock").symlink_to("127.0.0.1:+4242")  # made by the engine of that profile, the process asked about
+        # This profile's lock names the process too, and is as recent: only the comparison of the folders as files
+        # tells a link to this folder, or another spelling of it, from another profile's (#1074 review).
+        (mine / "lock").symlink_to("127.0.0.1:+4242")
         (base / "alias").symlink_to(mine)
         engine = "/usr/lib64/nulavio/nulavio-bin"
         another = {
@@ -739,6 +743,8 @@ class ProfileTest(TempHome):
         (mine / "lock").symlink_to("127.0.0.1:+4242")  # this profile's engine's own lock
         elsewhere = base / "elsewhere"
         elsewhere.mkdir()
+        # Its own engine's lock, as recent: this profile's lock (the PID), read with that one's time, would pass.
+        (elsewhere / "lock").symlink_to("127.0.0.1:+5353")
         alias = base / "alias"
         alias.symlink_to(elsewhere)
         real_samefile, real_fstat = os.path.samefile, os.fstat
@@ -766,6 +772,42 @@ class ProfileTest(TempHome):
         ):
             self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(alias)], mine))
 
+        # Another profile's lock replaced while it is read, just before or just after its PID is read. Neither lock
+        # passes alone; the PID of one with the time of the other did, whichever was read first. A lock is made with
+        # the wall clock's time, so after a step back a new one can be older than the one it replaces. One of the same
+        # time, to the nanosecond, is another lock still (its inode): kept too, as any change.
+        real_readlink = os.readlink
+        recent = time.time()
+        replacements = {
+            "a stale lock that names it, replaced after its PID is read": (False, ("4242", made), ("5353", recent)),
+            "a recent lock, replaced before its PID is read by a stale one": (True, ("5353", recent), ("4242", made)),
+            "replaced by one of the same time that names it": (True, ("5353", recent), ("4242", recent)),
+        }
+        for number, (name, (first, (old_pid, old_time), (new_pid, new_time))) in enumerate(replacements.items()):
+            swapped = base / f"swapped-{number}"
+            swapped.mkdir()
+            (swapped / "lock").symlink_to(f"127.0.0.1:+{old_pid}")
+            os.utime(swapped / "lock", ns=(int(old_time * 1e9),) * 2, follow_symlinks=False)
+            pending = [swapped]
+
+            def replace(folder=swapped, new_pid=new_pid, new_time=new_time, pending=pending):
+                (folder / "lock.new").symlink_to(f"127.0.0.1:+{new_pid}")
+                os.utime(folder / "lock.new", ns=(int(new_time * 1e9),) * 2, follow_symlinks=False)
+                os.replace(folder / "lock.new", folder / "lock")
+                pending.clear()
+
+            def readlink(path, *args, first=first, replace=replace, pending=pending, **kwargs):
+                if path == "lock" and pending and first:
+                    replace()
+                target = real_readlink(path, *args, **kwargs)
+                if path == "lock" and pending:
+                    replace()
+                return target
+
+            with self.subTest(name), mock.patch.object(os, "readlink", readlink):
+                self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(swapped)], mine))
+                self.assertEqual(pending, [], "the lock was not replaced")
+
         literal = base / "firefox (deleted)"
         literal.touch()
         replaced = base / "replaced"
@@ -775,6 +817,37 @@ class ProfileTest(TempHome):
         # Not an engine's name: this profile's by `--profile=` (#1074 review; already so on main for the other forms).
         with self.subTest("another name, --profile="):
             self.assertFalse(self.later_process("/opt/custom/mybrowser", ["mybrowser", f"--profile={mine}"], mine))
+
+    def test_the_start_time_is_read_once_for_both_locks(self):
+        """#1074 review: the process's start time was read once against this profile's lock and again against another
+        profile's, and each reading can be off by a pause between /proc/uptime and the wall clock. A first one after
+        this profile's lock and a second one before another profile's stale lock that names the PID made this
+        profile's live engine that profile's. It is read once now: after this profile's lock is after that one's."""
+        base = Path(self._tmp.name)
+        mine, other = base / "mine", base / "other"
+        mine.mkdir()
+        other.mkdir()
+        now = time.time()
+        (mine / "lock").symlink_to("127.0.0.1:+4242")
+        os.utime(mine / "lock", (now - 60, now - 60), follow_symlinks=False)  # made a second after the engine started
+        (other / "lock").symlink_to("127.0.0.1:+4242")
+        os.utime(other / "lock", (now - 63, now - 63), follow_symlinks=False)  # stale: before the engine started
+        cmdline = b"\0".join([b"nulavio-bin", b"--profile", os.fsencode(str(other))]) + b"\0"
+        real_bytes, real_readlink = Path.read_bytes, os.readlink
+
+        def read_bytes(path):
+            return cmdline if str(path) == "/proc/4242/cmdline" else real_bytes(path)
+
+        def readlink(path, *args, **kwargs):
+            return "/usr/lib64/nulavio/nulavio-bin" if str(path) == "/proc/4242/exe" else real_readlink(path, *args, **kwargs)
+
+        with (
+            # Two readings of the same start (now - 61): late by 4 s, then on time.
+            mock.patch.object(profile, "_start_time", side_effect=[now - 57, now - 61]),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+        ):
+            self.assertFalse(profile._reused_pid(4242, mine / "lock", mine))
 
     def wait_for_state(self, pid: int, state: str, threads: int) -> None:
         """Waits until /proc shows `pid` in that state with that many threads (it gets there on its own)."""

@@ -64,7 +64,11 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
     cannot be told apart from this one stays the engine: a Firefox or Nulavio of another profile started that way
     still holds the undo of an interrupted protection back until it exits.
     """
-    if not _started_after(pid, lock):
+    try:
+        started = _start_time(pid)  # read once, for this profile's lock and another's (#1074 review)
+    except (OSError, ValueError, IndexError):
+        return False
+    if not _started_after(started, lock):
         return False
     try:
         exe = _executable_path(pid)
@@ -73,7 +77,7 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
     except OSError:
         return False
     if Path(exe).name in ENGINE_NAMES:
-        return _engine_child(argv, exe) or _another_profiles_engine(argv, profile_dir, pid)
+        return _engine_child(argv, exe) or _another_profiles_engine(argv, profile_dir, pid, started)
     # Any other executable is this profile's when it names the folder, as an argument or by `--profile=` (#1074 review).
     return str(profile_dir) not in argv and _profile_argument(argv) != str(profile_dir)
 
@@ -129,16 +133,18 @@ def _profile_argument(argv: list[str]) -> str | None:
     return None
 
 
-def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int) -> bool:
-    """Whether process `pid` is the engine of another profile than `profile_dir`: its command line opens an existing
-    folder (an absolute path) that is not this one (compared as files, so a link or another spelling of this folder is
-    this one), and that folder's own lock names `pid` and was made after it started (with the same slack as
-    `_started_after`). The command line alone is not enough (#1074 review): a link it names may lead to another folder
-    now than when the engine started, and an engine restarted with XRE_PROFILE_PATH runs that profile whatever its
-    command line says. The PID alone is not either: that folder's lock may be a stale one, made by the crashed process
-    that had the PID before. The folder is opened once, and its lock read in what was opened: a link retargeted
-    meanwhile does not change which folder's lock it is. Anything less certain (no profile named, a relative path, one
-    that cannot be read, a lock that names another process or is older than it, a time that cannot be read) is not."""
+def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, started: float) -> bool:
+    """Whether process `pid`, started at `started`, is the engine of another profile than `profile_dir`: its command
+    line opens an existing folder (an absolute path) that is not this one (compared as files, so a link or another
+    spelling of this folder is this one), and that folder's own lock names `pid` and was made after it started (with the
+    same slack as `_started_after`). The command line alone is not enough (#1074 review): a link it names may lead to
+    another folder now than when the engine started, and an engine restarted with XRE_PROFILE_PATH runs that profile
+    whatever its command line says. The PID alone is not either: that folder's lock may be a stale one, made by the
+    crashed process that had the PID before. The folder is opened once, and its lock read in what was opened: a link
+    retargeted meanwhile does not change which folder's lock it is. The lock is the same entry (inode and time) before
+    and after its PID is read: a lock replaced meanwhile would give the PID of the old one and the time of the new one,
+    which neither has alone (#1074 review). Anything less certain (no profile named, a relative path, one that cannot be
+    read, a lock that names another process or is older than it, a time that cannot be read) is not."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
         return False
@@ -150,14 +156,16 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int) -> bo
         there, mine = os.fstat(folder), os.stat(profile_dir)
         if (there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino):
             return False
+        made = os.stat("lock", dir_fd=folder, follow_symlinks=False)
         match = re.search(r":\+(\d+)$", os.readlink("lock", dir_fd=folder))
-        made = os.stat("lock", dir_fd=folder, follow_symlinks=False).st_mtime
-        started = _start_time(pid)
-    except (OSError, ValueError, IndexError):
+        again = os.stat("lock", dir_fd=folder, follow_symlinks=False)
+    except OSError:
         return False
     finally:
         os.close(folder)
-    return bool(match) and int(match.group(1)) == pid and started <= made + 2.0
+    if (made.st_ino, made.st_mtime_ns) != (again.st_ino, again.st_mtime_ns):
+        return False  # replaced while it was read
+    return bool(match) and int(match.group(1)) == pid and started <= made.st_mtime + 2.0
 
 
 def _stat_fields(pid: int) -> list[str]:
@@ -173,11 +181,12 @@ def _start_time(pid: int) -> float:
     return time.time() - uptime + started_ticks / os.sysconf("SC_CLK_TCK")
 
 
-def _started_after(pid: int, lock: Path) -> bool:
-    """Whether process `pid` started after the lock was made (by the wall clock)."""
+def _started_after(started: float, lock: Path) -> bool:
+    """Whether a process that started at `started` (`_start_time`) started after the lock was made (by the wall
+    clock)."""
     try:
-        return _start_time(pid) > os.lstat(lock).st_mtime + 2.0  # slack for clock rounding
-    except (OSError, ValueError, IndexError):
+        return started > os.lstat(lock).st_mtime + 2.0  # slack for clock rounding
+    except OSError:
         return False
 
 

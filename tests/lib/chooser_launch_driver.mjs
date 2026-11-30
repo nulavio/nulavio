@@ -281,7 +281,15 @@ globalThis.Cc = {
         if (this.path.startsWith("/proc/")) {
           return proc(this.path).held.exe;
         }
-        return state.targets.get(this.path) ?? "";
+        const target = state.targets.get(this.path) ?? "";
+        const replace = state.replaced.get(this.path);
+        if (replace) {
+          // Replaced just after this read: another target and time from now on.
+          state.replaced.delete(this.path);
+          state.targets.set(this.path, replace.target);
+          state.made.set(this.path, replace.made);
+        }
+        return target;
       },
       get lastModifiedTimeOfLink() {
         if (state.lockTimeFails) {
@@ -385,6 +393,9 @@ const PROCESSES = {
   // Another profile's folder whose lock names this PID, but was made before this process started: a stale lock of the
   // crashed process that had the PID before, not this one's. It may be this profile's engine: kept.
   stale_other: { ...PROCESSES_OTHER(), holdsAge: LOCK_AGE + 60e3 },
+  // #1074 round 3. That stale lock replaced just after its PID is read by its own engine's, recent and naming another
+  // PID. Neither passes alone; the PID of the one with the time of the other did. Kept.
+  replaced_other: { ...PROCESSES_OTHER(), holdsAge: LOCK_AGE + 60e3, replacedBy: "127.0.1.1:+5353" },
   // Another executable name, on this profile by `--profile=<folder>`: kept.
   custom_inline: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: "/opt/custom/mybrowser", argv: ["mybrowser", `--profile=${profile.path}`] },
   // A Firefox on its default profile whose executable an update replaced, beside a file named "firefox (deleted)":
@@ -405,6 +416,7 @@ async function launch({ driven = false, lock = "plain", staged = false, settle =
   state.targets = new Map();
   state.processes = new Map();
   state.made = new Map();
+  state.replaced = new Map();
   state.files.set("/profiles/personal", "folder"); // another profile's folder
   state.files.set(PERSONAL_LOSSY, "folder"); // and one whose name ends in U+FFFD
   state.files.set("/opt/tools/firefox (deleted)", "file");
@@ -419,11 +431,14 @@ async function launch({ driven = false, lock = "plain", staged = false, settle =
     if (engine !== "gone") {
       state.files.set("/proc/4242", "folder");
       state.processes.set(4242, PROCESSES[engine]);
-      const { holds, holdsAge, age } = PROCESSES[engine];
+      const { holds, holdsAge, age, replacedBy } = PROCESSES[engine];
       if (holds) {
         state.files.set(`${holds}/lock`, "link");
         state.targets.set(`${holds}/lock`, "127.0.1.1:+4242");
         state.made.set(`${holds}/lock`, Date.now() - (holdsAge ?? age - 30e3));
+        if (replacedBy) {
+          state.replaced.set(`${holds}/lock`, { target: replacedBy, made: Date.now() - (age - 30e3) });
+        }
       }
       if (engine === "title_file") {
         state.files.set(TITLE, "file");
@@ -523,6 +538,7 @@ const cases = {
   staged_plain_relative_title: () => launch({ staged: true, settle: undone, engine: "relative_title" }),
   staged_plain_removed_title: () => launch({ staged: true, settle: undone, engine: "removed_title" }),
   staged_plain_stale_other: () => launch({ staged: true, settle: undone, engine: "stale_other" }),
+  staged_plain_replaced_other: () => launch({ staged: true, settle: undone, engine: "replaced_other" }),
   staged_plain_custom_inline: () => launch({ staged: true, settle: undone, engine: "custom_inline" }),
   staged_plain_deleted_beside_literal: () => launch({ staged: true, settle: undone, engine: "deleted_beside_literal" }),
   staged_plain_bom: () => launch({ staged: true, settle: undone, engine: "bom" }),

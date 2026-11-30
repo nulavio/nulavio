@@ -663,9 +663,10 @@ class ProfileChooserTest(unittest.TestCase):
             )
             return shell, profile.Profile(name="p", path=folder).running_pid() == pid
 
-        # The lock's mtime, taken when it is made: an hour before (the process started after it), or just after now.
+        # The lock's mtime, taken when it is made: a minute before this session's engine started (it and every process
+        # it started came after it, however long the session has run; #1074 review), or just after now.
         def before() -> float:
-            return time.time() - 3600
+            return profile._start_time(engine_pid) - 60
 
         def after() -> float:
             return time.time() + 5
