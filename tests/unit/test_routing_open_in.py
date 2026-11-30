@@ -552,6 +552,14 @@ class RefusalBarTest(unittest.TestCase):
         shown = [(b["label"], b["closed"]) for b in bars]
         self.assertEqual(shown, [("That profile was not opened: protection", True), ("An agent uses this window", False)])
 
+    def test_overlapping_refusals_leave_one_bar(self):
+        # The engine's appendNotification waits before it inserts a window's first bar: a second refusal meanwhile
+        # still replaces the first, so no older bar is left behind the newer one (OCR review of #1133, round 1).
+        case = self.cases["overlapping"]
+        self.assertEqual(case["answers"], [True, True], case)
+        open_bars = [b["label"] for b in case["bars"] if not b["closed"]]
+        self.assertEqual(open_bars, ["An agent uses this window"], case)
+
     def test_no_window_shows_nothing(self):
         for name in ("no_window", "closed_window"):
             with self.subTest(name):

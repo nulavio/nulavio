@@ -537,12 +537,17 @@ const MESSAGES = {
   err_staging_refused: "Beside this profile's folder",
   err_unexpected: "Something went wrong.",
 };
-function fakeWindow() {
+// pending: appendNotification waits before it inserts the bar, as the engine's does for a window's first bar (it
+// defines the bar's element then, toolkit/content/widgets/notificationbox.js).
+function fakeWindow({ pending = false } = {}) {
   const bars = [];
   const box = {
     PRIORITY_WARNING_MEDIUM: 6,
     getNotificationWithValue: value => bars.find(bar => bar.value === value && !bar.closed) ?? null,
     async appendNotification(value, { label, priority }, buttons) {
+      if (pending) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
       bars.push({ value, label, priority, buttons: buttons ?? null, closed: false, close() { this.closed = true; } });
     },
   };
@@ -561,6 +566,17 @@ async function shownRefusal(codes, win = fakeWindow()) {
   const bars = (win?.bars ?? []).map(({ value, label, priority, buttons, closed }) => ({ value, label, priority, buttons, closed }));
   return { answers, asked, bars };
 }
+// Two refusals in one window, the second before the first bar is in (OCR review of #1133, round 1): one bar is left.
+async function overlappingRefusals(codes) {
+  if (typeof NulavioRouting.showRefusal !== "function") {
+    return { missing: true };
+  }
+  const win = fakeWindow({ pending: true });
+  const localize = key => MESSAGES[key] ?? "";
+  const answers = await Promise.all(codes.map(code => NulavioRouting.showRefusal(win, code, localize)));
+  const bars = win.bars.map(({ label, closed }) => ({ label, closed }));
+  return { answers, bars };
+}
 results.refusal = {
   migrating: await shownRefusal(["migrating"]),
   agent_route: await shownRefusal(["agent-route"]),
@@ -570,6 +586,7 @@ results.refusal = {
   unknown: await shownRefusal(["no-such-code"]),
   not_a_code: await shownRefusal(["Type error for parameter <b>"]),
   again: await shownRefusal(["migrating", "agent-route"]),
+  overlapping: await overlappingRefusals(["migrating", "agent-route"]),
   no_window: await shownRefusal(["migrating"], null),
   closed_window: await shownRefusal(["migrating"], { ...fakeWindow(), closed: true }),
 };

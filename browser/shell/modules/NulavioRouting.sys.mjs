@@ -124,6 +124,7 @@ class NulavioRoutingClass {
   #opened = new WeakMap(); // a tab's <browser> -> {urls, at}
   #arrived = new WeakMap(); // a tab's <browser> -> the rule that sent its site here
   #held = new Map(); // id -> a link held back for a Nulavio page, with what that page shows and may do
+  #refusals = new WeakMap(); // a window's notification box -> the link menu's last refusal bar, shown or on its way (#1067)
 
   // -- rules (shared by every profile of the group) -------------------------
 
@@ -401,7 +402,9 @@ class NulavioRoutingClass {
    * `win`, the window of the tab the menu was opened in (never another), as the Shell's other bars are shown
    * (NulavioAccountRules, NulavioWhatsNew); a second refusal replaces the first. Its text is the message the pages show
    * for that code (lib/ui.js errorText: `err_<code>`, or `err_unexpected` for a code the Shell has no message for),
-   * from `localize`, the extension's own messages. True when the bar is shown.
+   * from `localize`, the extension's own messages. True when the bar is shown. One at a time per window: the engine's
+   * appendNotification waits before it inserts a window's first bar (it defines the bar's element then), and a second
+   * refusal meanwhile would not see the first one to replace it (OCR review of #1133, round 1).
    */
   async showRefusal(win, code, localize) {
     const box = win && !win.closed ? win.gNotificationBox : null;
@@ -410,8 +413,12 @@ class NulavioRoutingClass {
     }
     const key = /^[a-z][a-z-]{0,63}$/.test(String(code)) ? `err_${code.replaceAll("-", "_")}` : null;
     const label = (key && localize(key)) || localize("err_unexpected");
-    box.getNotificationWithValue(REFUSED_BAR)?.close();
-    await box.appendNotification(REFUSED_BAR, { label: String(label), priority: box.PRIORITY_WARNING_MEDIUM }, []);
+    const shown = (this.#refusals.get(box) ?? Promise.resolve()).then(async () => {
+      box.getNotificationWithValue(REFUSED_BAR)?.close();
+      await box.appendNotification(REFUSED_BAR, { label: String(label), priority: box.PRIORITY_WARNING_MEDIUM }, []);
+    });
+    this.#refusals.set(box, shown.catch(() => {}));
+    await shown;
     return true;
   }
 
