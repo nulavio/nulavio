@@ -1219,7 +1219,7 @@ class VaultFolderTest(StorageCase):
             return real(argv, *args, **kwargs)
 
         with (
-            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: list(table)),
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **_kw: list(table)),
             mock.patch.object(storage.subprocess, "run", side_effect=run),
         ):
             yield calls
@@ -1499,7 +1499,7 @@ class VaultFolderTest(StorageCase):
             return real_popen(argv, *args, **kwargs)
 
         with (
-            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: real_lines() + cover),
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **kw: real_lines(**kw) + cover),
             mock.patch.object(storage.subprocess, "run", side_effect=run),
             mock.patch.object(launcher_cli, "_guard_allows", side_effect=audit_then_cover),
             mock.patch.object(profile.Profile, "require_not_running", autospec=True, side_effect=in_use_check),
@@ -1620,6 +1620,87 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(len(message), 1, message)
         self.assertIn("was locked", message[0])
 
+    @contextlib.contextmanager
+    def _last_look_fails(self, prof: profile.Profile, failure: str):
+        """`_run`'s last look at P fails once, right after its last in-use check: `failure="mount table"`, reading
+        /proc/self/mountinfo raises ENOMEM (as paths.mountinfo_lines reads it); `failure="link loop"`, resolving P
+        raises RuntimeError, as Python 3.11 and 3.12 do on a symbolic link loop. Only that one read fails: a supervised
+        run's lock then reads as it would. Yields the engine starts asked for (an os.execve or a supervised Popen,
+        neither of which runs)."""
+        from nulavio_launcher import cli as launcher_cli
+
+        armed: list[bool] = []
+        starts: list[list[str]] = []
+        real_in_use, real_read, real_resolve, real_popen = (
+            profile.Profile.require_not_running, Path.read_bytes, Path.resolve, subprocess.Popen,
+        )  # fmt: skip
+
+        def in_use_check(self_):
+            result = real_in_use(self_)
+            armed.append(True)
+            return result
+
+        def read_bytes(path):
+            if failure == "mount table" and armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        def resolve(path, *args, **kwargs):
+            if failure == "link loop" and armed and path == prof.path:
+                armed.clear()
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        def popen(argv, *args, **kwargs):
+            if kwargs.get("start_new_session"):  # the supervised engine; nothing else starts one
+                starts.append(list(argv))
+                return mock.Mock(returncode=0, wait=mock.Mock(return_value=0))
+            return real_popen(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(profile.Profile, "require_not_running", autospec=True, side_effect=in_use_check),
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            mock.patch.object(launcher_cli.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(launcher_cli.os, "execve", side_effect=lambda _path, argv, _env: starts.append(list(argv))),
+        ):
+            yield starts
+
+    def test_nulavio_run_says_when_its_last_look_cannot_be_made(self):
+        # #1042 review, round 2: the last look read the mount table leniently, so a table that could not be read
+        # (ENOMEM) was taken for no volume, and the refusal said the profile "was locked" while it was still open; and
+        # P resolving into a link loop (RuntimeError on Python 3.11 and 3.12) ended in a traceback. Both are now one
+        # line that says the folder could not be checked; no engine starts, and the volume is left as the route leaves
+        # it: open (nothing unmounted) after `nulavio vault unlock`, locked again by a supervised run's own lock.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        for failure in ("mount table", "link loop"):
+            for route in ("open", "supervised"):
+                with self.subTest(failure=failure, route=route):
+                    if route == "open":
+                        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                    stdin = io.StringIO(PASSWORD + "\n")
+                    stderr, stdout = io.StringIO(), io.StringIO()
+                    password = ["--password-stdin"] if route == "supervised" else []
+                    with (
+                        mock.patch.dict(os.environ, self.fake_engine()),
+                        self._last_look_fails(prof, failure) as starts,
+                        mock.patch.object(sys, "stdin", stdin),
+                        contextlib.redirect_stderr(stderr),
+                        contextlib.redirect_stdout(stdout),
+                    ):
+                        code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output", *password])
+                    self.assertEqual((code, starts, stdout.getvalue()), (1, [], ""))
+                    message = stderr.getvalue().strip().splitlines()
+                    self.assertEqual(len(message), 1, message)
+                    self.assertIn("could not check the folder", message[0])
+                    self.assertNotIn("was locked", message[0])
+                    self.assertEqual(profiles.container(prof).mount_kinds(), (route == "open", False))
+                    if route == "open":
+                        profiles.lock(prof)
+
     def test_an_unlock_never_says_a_profile_with_another_file_system_at_its_folder_is_open(self):
         # The "already unlocked" shortcut in mount() took any mount at P for the profile's checked volume: with SSHFS
         # at P, an unlock said the profile was open and wrote nothing, checked nothing. It refuses now, and leaves that
@@ -1695,7 +1776,7 @@ class VaultFolderTest(StorageCase):
             storage.Container,
             "_mounts_at_mountpoint",
             autospec=True,
-            side_effect=lambda _box: next(reads, [(b"36", b"35", b"fuse.sshfs", b"host:/home")]),
+            side_effect=lambda _box, **_kw: next(reads, [(b"36", b"35", b"fuse.sshfs", b"host:/home")]),
         ):
             state = profiles.status(prof)
         self.assertEqual((state["locked"], state.get("other_mount", False)), (False, False))
@@ -1722,7 +1803,7 @@ class VaultFolderTest(StorageCase):
 
         with (
             mock.patch.object(storage.os, "open", side_effect=opening),
-            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: real_lines() + [cover] * bool(covered)),
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **kw: real_lines(**kw) + [cover] * bool(covered)),
             self.assertRaises(storage.StorageError) as ctx,
         ):
             box.mount(again)

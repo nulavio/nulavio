@@ -263,7 +263,15 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
         # it the bare, read-only folder. Asked again as the last step before the start, after the in-use check and a
         # supervised unlock too, each in one line. This narrows the gap to the engine's own start, it does not close
         # it: the engine gets a path, not the volume (vault-and-unlock.md, #1013, #1042 review).
-        gocryptfs, other = box.mount_kinds()
+        try:
+            # A strict read: a mount table that cannot be read (ENOMEM) is not taken for a locked profile, and P met as
+            # a link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) is no traceback (round 2).
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError) as exc:
+            detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+            _err(f"could not check the folder of protected profile '{prof.name}' before it started ({detail}); "
+                 "nothing was started")  # fmt: skip
+            return 1
         if other:
             _refuse_other_mount(prof)
             return 1
