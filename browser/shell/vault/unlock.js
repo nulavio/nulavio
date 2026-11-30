@@ -264,12 +264,15 @@ byId("phone-cancel").addEventListener("click", () => {
 const UNAVAILABLE = new Set(["tools-missing", "storage-unavailable", "helper-failed"]);
 
 const isGone = e => String(e?.message ?? e) === "not-found";
+// The held link's send refused its profile: deleted, or its id now names a new one (#1105).
+const isRefused = e => String(e?.message ?? e) === "invalid-profile";
 
 /** The words for a failure after the page loaded. `not-found` is the profile or one of its ways to unlock, and the
     code does not say which: the page is read again, and what it finds says. The profile is gone: the page says what
-    it says on load and leaves nothing to type into. A way is gone: the page now shows what is left (#547). */
+    it says on load and leaves nothing to type into. A way is gone: the page now shows what is left (#547). A send
+    the profile was refused for is read again the same way, so a profile that is gone leaves no "Open" to retry. */
 async function failureText(e) {
-  if (!isGone(e)) {
+  if (!isGone(e) && !isRefused(e)) {
     return errorText(e);
   }
   try {
@@ -281,7 +284,7 @@ async function failureText(e) {
     }
     return errorText(again);
   }
-  return t("vaultMethodGone");
+  return isRefused(e) ? errorText(e) : t("vaultMethodGone");
 }
 
 /* The profile could not be read (it was deleted, or the read failed): the page says that, not

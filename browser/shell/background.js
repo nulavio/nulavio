@@ -132,13 +132,16 @@ if (browser.nulavioProfiles && browser.action) {
 const LINK_MENU = "nulavio-open-link-in";
 let menuBuild = null;
 let linkMenu = false; // the item exists (there are other profiles)
-// Each item's profile directory, as the menu was built: a new profile that got a listed one's id since is not sent
-// the link, nor offered its unlock page (#1105). The menu is built again when the profiles change.
-const linkMenuPaths = new Map();
+// Each item's profile, by id and directory, as the menu was built: a new profile that got a listed one's id since is not
+// sent the link, nor offered its unlock page (#1105). The menu is built again when the profiles change, with new item
+// ids: a click on an item of an earlier build (a menu still open meanwhile) matches nothing here and sends nothing.
+const linkMenuItems = new Map();
+let linkMenuBuild = 0;
 
 async function buildLinkMenu() {
   linkMenu = false;
-  linkMenuPaths.clear();
+  linkMenuItems.clear();
+  const build = ++linkMenuBuild;
   await browser.menus.remove(LINK_MENU).catch(() => {}); // only this menu: others (send link) stay
   const state = await browser.nulavioProfiles.list();
   const others = state.available ? state.profiles.filter(p => !p.isCurrent && p.id !== null) : [];
@@ -148,10 +151,9 @@ async function buildLinkMenu() {
   const scope = { contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"] };
   browser.menus.create({ id: LINK_MENU, title: t("menuOpenLinkIn"), ...scope });
   for (const profile of others) {
-    browser.menus.create({ id: `${LINK_MENU}:${profile.id}`, parentId: LINK_MENU, title: profile.name, ...scope });
-    if (profile.path) {
-      linkMenuPaths.set(profile.id, profile.path);
-    }
+    const item = `${LINK_MENU}:${build}:${profile.id}`;
+    browser.menus.create({ id: item, parentId: LINK_MENU, title: profile.name, ...scope });
+    linkMenuItems.set(item, { id: profile.id, path: profile.path ?? null });
   }
   linkMenu = true;
 }
@@ -167,14 +169,19 @@ if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {
     if (!id.startsWith(`${LINK_MENU}:`) || tab?.incognito) {
       return;
     }
-    const profileId = Number(id.slice(LINK_MENU.length + 1));
-    const named = linkMenuPaths.has(profileId) ? [linkMenuPaths.get(profileId)] : [];
-    browser.nulavioRouting.openIn(profileId, info.linkUrl, ...named).catch(e => {
+    const chosen = linkMenuItems.get(id);
+    if (!chosen) {
+      return; // an item of an earlier build, or being built again: its profile may since be another (#1105)
+    }
+    const profileId = chosen.id;
+    const named = chosen.path ? [chosen.path] : [];
+    const sent = browser.nulavioRouting.openIn(profileId, info.linkUrl, ...named).catch(e => {
       if (e?.message === "locked" && browser.nulavioVault) {
         return browser.nulavioVault.openUnlockPage(profileId, info.linkUrl, ...named);
       }
       console.error(e);
     });
+    sent.catch(console.error); // the unlock page refused too: gone, or its id now names another profile (#1105)
   });
   // A hidden item is left out of onShown's menuIds, so the link context decides here:
   // checking menuIds kept the item hidden everywhere after one private window.

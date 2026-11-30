@@ -36,6 +36,9 @@ PROFILES = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
 VAULT = ROOT / "browser" / "shell" / "modules" / "NulavioVault.sys.mjs"
 REACH = ROOT / "browser" / "shell" / "routing" / "reach.js"
 PAGE = ROOT / "browser" / "shell" / "routing" / "page.js"
+BACKGROUND = ROOT / "browser" / "shell" / "background.js"
+UNLOCK_PAGE = ROOT / "browser" / "shell" / "vault" / "unlock.js"
+SETTINGS_PANES = ROOT / "browser" / "shell" / "settings" / "native" / "panes.mjs"
 ROUTED_FLAG = re.search(r'export const ROUTED_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
 ROUTE_BY_FLAG = re.search(r'export const ROUTE_BY_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
 EXPLICIT = [f"--{ROUTED_FLAG}", f"--{ROUTE_BY_FLAG}", "explicit"]
@@ -324,6 +327,13 @@ class ProfileIdentityTest(unittest.TestCase):
         self.assertFalse(case["taken"], case)
         self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
 
+    def test_an_ask_rule_asks_first_and_reads_or_sends_nothing(self):
+        """#1130 review: an "ask" rule goes to its page before any profile is read, as for a deleted destination on
+        main; that page offers no profile for a rule state() reads as missing (ListedProfileIdentityTest)."""
+        case = self.cases["rule_ask_reused"]
+        self.assertTrue(case["taken"], case)
+        self.assertEqual((case["sent"], case["started"], case["pages"], case["helper"]), ([], [], ["routing/ask.html"], []), case)
+
     def test_the_unlock_and_blocked_pages_hold_the_profile_they_were_opened_for(self):
         case = self.cases["rule_bound_locked"]
         self.assertEqual((case["pages"], case["holds"]), (["vault/unlock.html"], [{"p": 2, "path": "/profiles/other"}]), case)
@@ -390,6 +400,35 @@ class UnlockPageIdentityTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual(case["error"], "invalid-profile", case)
                 self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
+
+@requires_node
+class ListedProfileIdentityTest(unittest.TestCase):
+    """#1130 review (OpenCodeReview, round 1): state() named a rule's profile without its directory, so the ask and
+    blocked pages, when they showed routing's name (the profile list unread), sent by id only, and Settings' rule row
+    took the avatar of whichever profile had the id. The Vault's `status` took the colour of the list's profile with
+    the id, a newer one if it got the id meanwhile. Each now names the profile by id and directory."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["listed"]
+
+    def test_state_names_the_directory_of_the_profile_it_names(self):
+        bound = {"missing": False, "profileName": "Bancos", "profileColor": "sky", "targetPath": "/profiles/other"}
+        self.assertEqual(self.cases["state_bound"], [bound])
+        self.assertEqual(self.cases["state_legacy"], [bound])
+        gone = {"missing": True, "profileName": None, "profileColor": None, "targetPath": None}
+        self.assertEqual(self.cases["state_bound_reused"], [gone])
+        # A rule stored before names the profile with the id, as before: its directory binds the page's send to it.
+        self.assertEqual(
+            self.cases["state_legacy_reused"],
+            [{"missing": False, "profileName": "Novo", "profileColor": "coral", "targetPath": HEIR}],
+        )
+
+    def test_the_vault_status_takes_no_colour_from_a_profile_that_got_the_id_meanwhile(self):
+        self.assertEqual(self.cases["status_listed"]["answer"]["color"], "sky")
+        case = self.cases["status_replaced_meanwhile"]
+        self.assertEqual((case["error"], case["answer"]["color"]), (None, None), case)
 
 
 REACH_OPEN_IN = ["openIn", 7, "https://bank.example/page", "/profiles/seven"]
@@ -530,14 +569,64 @@ class HeldLinkPageSourceTest(unittest.TestCase):
 
     def test_the_pages_name_only_the_profile_the_link_was_held_for(self):
         """#1105, #1075: a profile is looked up by its id and its path, and a link held as "missing" offers no profile
-        at all, whichever profile has the id now."""
+        at all, whichever profile has the id now. #1130 review: the blocked page binds the rule's "Try again" to the
+        profile the link was held for (`held.path`), and routing's name, shown when the list is unread, comes with the
+        directory routing read it at (`targetPath`): no button sends by id alone."""
         page = PAGE.read_text(encoding="utf-8")
         self.assertIn('const gone = mode === "blocked" && held.why === "missing";', page)
         self.assertIn(
-            "const record = rule && !rule.missing && !gone ? (people?.profiles.find(p => sameProfile(p, rule)) ?? null) : null;",
+            "const targetPath = gone || !rule || rule.missing ? null"
+            ' : typeof held.path === "string" ? held.path : rule.targetPath;',
             page,
         )
+        self.assertIn("const isTarget = p => p.id === rule.profileId && p.path === targetPath;", page)
+        self.assertIn("const record = targetPath ? (people?.profiles.find(isTarget) ?? null) : null;", page)
+        self.assertIn("targetPath && rule.targetPath === targetPath ? { name: rule.profileName,", page)
+        self.assertIn("const name = target?.name ?? null;", page)
         self.assertIn("const chosen = people?.profiles.find(p => p.id === held.p && p.path === held.path) ?? null;", page)
+
+    def test_remember_is_saved_only_once_the_link_went(self):
+        """#1130 review: "Remember" made the rule "open in" before the send, so a send refused (the profile replaced
+        since) left a rule that sent later links unasked to whichever profile has the id."""
+        page = PAGE.read_text(encoding="utf-8")
+        start = page.index("async function openThere(")
+        body = page[start : page.index("\n}\n", start)]
+        sent = body.index("await openOrUnlock(rule.profileId, url.href, targetPath);")
+        self.assertLess(sent, body.index('await routing.setRuleAction(rule.id, "open-in");'), body)
+
+
+class LinkMenuSourceTest(unittest.TestCase):
+    """background.js runs only in the engine (test_routing's link menu tests). #1130 review: the menu's items were
+    named by profile id only, so a click on an item of a menu built before a profile was replaced (or while it was
+    built again) sent by id alone; and the unlock page's refusal was an unhandled rejection."""
+
+    def test_each_build_names_its_items_anew_and_a_click_matches_its_own_build_only(self):
+        text = BACKGROUND.read_text(encoding="utf-8")
+        self.assertIn("const item = `${LINK_MENU}:${build}:${profile.id}`;", text)
+        self.assertIn("linkMenuItems.set(item, { id: profile.id, path: profile.path ?? null });", text)
+        self.assertIn("const chosen = linkMenuItems.get(id);\n    if (!chosen) {\n      return;", text)
+        self.assertNotIn("Number(id.slice(LINK_MENU.length + 1))", text)
+
+    def test_a_refused_unlock_page_is_logged(self):
+        text = BACKGROUND.read_text(encoding="utf-8")
+        start = text.index("const sent = browser.nulavioRouting.openIn(profileId, info.linkUrl, ...named).catch(e => {")
+        self.assertIn("    sent.catch(console.error);", text[start : text.index("\n  });", start)])
+
+
+class ReplacedProfileSourceTest(unittest.TestCase):
+    """#1130 review: the unlock page kept its "Open" button after a send refused as "invalid-profile" (its profile
+    gone, or its id now another's), and Settings' rule row took the avatar of whichever profile had the id."""
+
+    def test_the_unlock_page_reads_itself_again_after_a_refused_send(self):
+        text = UNLOCK_PAGE.read_text(encoding="utf-8")
+        self.assertIn('const isRefused = e => String(e?.message ?? e) === "invalid-profile";', text)
+        self.assertIn("if (!isGone(e) && !isRefused(e)) {\n    return errorText(e);", text)
+        self.assertIn('return isRefused(e) ? errorText(e) : t("vaultMethodGone");', text)
+
+    def test_the_settings_rule_row_shows_the_profile_routing_named(self):
+        text = SETTINGS_PANES.read_text(encoding="utf-8")
+        self.assertIn("const isTarget = each => each.id === rule.profileId && each.path === rule.targetPath;", text)
+        self.assertIn('const target = rule.action === "stay" || rule.missing ? null : targets().find(isTarget);', text)
 
 
 if __name__ == "__main__":

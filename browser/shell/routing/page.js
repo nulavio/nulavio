@@ -57,12 +57,14 @@ async function openHere(url, rule, remember) {
 // "Open in …", "Try again" and "Unlock and open": routing reads the profile first, and only a locked one gets its
 // unlock page, which opens the link there once unlocked (reach.js); nothing loads here. `targetPath`: the directory of
 // the profile the button names, so a new profile that got its id since is refused, not sent the link (#1105).
+// "Remember" is saved once the link went: a refused send leaves the rule asking, never sending later links unasked to
+// a profile that got the id (#1130 review).
 async function openThere(url, rule, targetPath, remember) {
-  if (remember && rule && rule.action === "ask") {
-    await routing.setRuleAction(rule.id, "open-in");
-  }
   await openOrUnlock(rule.profileId, url.href, targetPath);
   sent = true;
+  if (remember && rule.action === "ask") {
+    await routing.setRuleAction(rule.id, "open-in");
+  }
   await closeThisTab();
 }
 
@@ -78,12 +80,6 @@ function button(label, kind, action) {
     }
   });
   return el;
-}
-
-// A profile of the list is the rule's destination: its id, and its directory when the rule has one (#1105). A rule
-// stored before has no directory, and names the profile with the id, as before.
-function sameProfile(profile, rule) {
-  return profile.id === rule.profileId && (!rule.profilePath || profile.path === rule.profilePath);
 }
 
 function routeEnd(profile, note) {
@@ -114,11 +110,16 @@ async function render() {
   // Held because its destination is gone (deleted, or its id now names a new profile, #1105): the page offers no
   // profile for it, whichever has the id now.
   const gone = mode === "blocked" && held.why === "missing";
-  const record = rule && !rule.missing && !gone ? (people?.profiles.find(p => sameProfile(p, rule)) ?? null) : null;
-  const named = rule && rule.profileName && !gone ? { name: rule.profileName, color: rule.profileColor, avatar: null } : null;
+  // The rule's profile by id and directory (#1105): on the blocked page, the one the link was held for; else the one
+  // routing named for the rule (its own directory, or for a rule stored before, the profile with the id then). The
+  // buttons name it and send the link only there: no directory, no profile offered.
+  const targetPath = gone || !rule || rule.missing ? null : typeof held.path === "string" ? held.path : rule.targetPath;
+  const isTarget = p => p.id === rule.profileId && p.path === targetPath;
+  const record = targetPath ? (people?.profiles.find(isTarget) ?? null) : null;
+  // The list could not be read: routing's name, only for the same profile.
+  const named =
+    targetPath && rule.targetPath === targetPath ? { name: rule.profileName, color: rule.profileColor, avatar: null } : null;
   const target = record ?? named;
-  // The directory of the profile the buttons name: the link goes there only (the rule's, when the list could not be read).
-  const targetPath = record?.path ?? rule?.profilePath ?? null;
   const current = people?.profiles.find(p => p.isCurrent) ?? null;
 
   // Where you are → where the rule sends the link (SPA-07).
@@ -186,7 +187,7 @@ async function render() {
     actions.push(button(here ?? t("routingOpenHereAnyway"), "button--secondary", () => openHere(url, null, false)));
   } else {
     const why = held.why;
-    const name = gone ? null : rule?.profileName;
+    const name = target?.name ?? null; // the profile the link was held for, or none
     document.getElementById("explain").textContent =
       why === "missing" || !name
         ? t("routingBlockedMissing", [host])

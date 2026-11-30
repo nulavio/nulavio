@@ -572,6 +572,9 @@ const BOUND = JSON.stringify([
 const BAD_PATH = JSON.stringify([
   { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2, profilePath: 7 },
 ]);
+const ASK_BOUND = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "ask", profileId: 2, profilePath: PROFILE },
+]);
 results.identity = {
   rule_bound: await routed({ running: false, rules: BOUND }),
   rule_bound_locked: await routed({ lock: "locked", rules: BOUND }),
@@ -581,6 +584,8 @@ results.identity = {
   rule_reused_locked: await routed({ lock: "locked", rules: BOUND, reused: true }),
   rule_legacy_reused: await routed({ running: false, reused: true }),
   rule_bad_path: await routed({ running: false, rules: BAD_PATH }),
+  // An "ask" rule asks first, before any profile is read: its page offers no profile for a rule state() reads as missing.
+  rule_ask_reused: await routed({ running: false, rules: ASK_BOUND, reused: true }),
   command_line_reused: await startedWith(["https://bank.example/page"], { rules: BOUND, reused: true }),
   // openIn with the path its caller checked: the blocked page's "Try again" (the rule's, the default destination's),
   // "Open in …", "Unlock and open", the link menu, the unlock page.
@@ -612,6 +617,37 @@ results.vault = {
   ),
   phone_start_reused: await vault({ reused: true }, V => V.phoneStart(2, "unlock", { path: PROFILE })),
   phone_open_reused: await vault({ running: false, reused: true }, V => V.phoneOpen(2, bank, PROFILE)),
+};
+// state() and the Vault's `status` read the group's list too (NulavioProfiles.list, played here with `listed`): the
+// profile each names is the one with the id and the directory, never a newer one that got the id (#1130 review).
+async function withList(listed, call) {
+  const P = stand.NulavioProfiles;
+  P.availability = () => ({ available: true, reason: null });
+  P.list = async () => ({ available: true, reason: null, profiles: listed });
+  try {
+    return await call();
+  } finally {
+    delete P.availability;
+    delete P.list;
+  }
+}
+async function ruleState(rules, listed) {
+  reset({ rules });
+  const { rules: read } = await withList(listed, () => NulavioRouting.state());
+  return read
+    .filter(r => r.id === "bank")
+    .map(r => ({ missing: r.missing, profileName: r.profileName, profileColor: r.profileColor, targetPath: r.targetPath }));
+}
+const OTHER = { id: 2, path: PROFILE, name: "Bancos", color: "sky" };
+const NEW = { ...HEIR, name: "Novo", color: "coral" };
+results.listed = {
+  state_bound: await ruleState(BOUND, [OTHER]),
+  state_bound_reused: await ruleState(BOUND, [NEW]),
+  state_legacy: await ruleState(RULES, [OTHER]),
+  state_legacy_reused: await ruleState(RULES, [NEW]),
+  // Replaced between the Vault's own read of the profile and the list's.
+  status_replaced_meanwhile: await vault({}, V => withList([NEW], () => V.status(2, PROFILE))),
+  status_listed: await vault({}, V => withList([OTHER], () => V.status(2, PROFILE))),
 };
 const link = ["-new-tab", "https://bank.example/page"];
 results.received = {

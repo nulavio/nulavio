@@ -112,7 +112,8 @@ class Vault {
   /** What the unlock page needs: name, colour, methods (ids and kinds only), lock state. */
   async status(profileId, expected = null) {
     const { profile, path, isCurrent } = await this.#path(profileId, expected);
-    const listed = (await lazy.NulavioProfiles.list()).profiles.find(p => p.id === profile.id);
+    // Its colour from the list by id and directory: never a newer profile's that got the id meanwhile (#1105).
+    const listed = (await lazy.NulavioProfiles.list()).profiles.find(p => p.id === profile.id && p.path === path);
     const state = await helper({ op: "status", path });
     return {
       id: profile.id,

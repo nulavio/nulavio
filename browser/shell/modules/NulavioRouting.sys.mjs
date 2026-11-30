@@ -245,7 +245,15 @@ class NulavioRoutingClass {
         try {
           display = normalizeHost(rule.value).display;
         } catch {}
-        return { ...rule, display, profileName: target?.name ?? null, profileColor: target?.color ?? null, missing: rule.action !== "stay" && !target };
+        // targetPath: the directory of the profile named here, so a page that shows this name sends only there (#1105).
+        return {
+          ...rule,
+          display,
+          profileName: target?.name ?? null,
+          profileColor: target?.color ?? null,
+          targetPath: target?.path ?? null,
+          missing: rule.action !== "stay" && !target,
+        };
       }),
     };
   }
