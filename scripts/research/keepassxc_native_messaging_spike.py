@@ -69,6 +69,7 @@ def run(cmd: list[str], stdin: str = "", env: dict | None = None, timeout: float
 
 
 CONFIRM_WAIT = 15.0  # how long the watcher waits for a dialog it confirmed to close
+LAST_LOOK = 1.0  # the part of that wait kept for the look after it (#1034, point 3)
 
 
 class DialogWatcher(threading.Thread):
@@ -115,34 +116,42 @@ class DialogWatcher(threading.Thread):
         at (#1015, point 7; round 1 of #1030). One that times out or cannot start also ends the key presses: it is kept
         in `keys_failed[wid]`, and the dialog's action then says so instead of "confirmed" (round 2 of #1030).
 
-        Each look gets what is left of the dialog's wait, and at least 1 s so the look after the wait can still ask the
-        display: the watcher records the dialog's outcome about 2 s after the wait at the latest, and goes on."""
+        The wait has one deadline, `CONFIRM_WAIT` after the keys: the looks during it end `LAST_LOOK` before that, and
+        the look after it gets what is left, so the watcher records the dialog's outcome by that deadline and goes on
+        (#1034, point 3)."""
         commands = [["xdotool", "windowfocus", "--sync", wid]]
         commands += [["xdotool", "type", "--window", wid, "--delay", "40", key] for key in keys[:-1]]
         commands += [["xdotool", "key", "--window", wid, keys[-1]]]
         try:
             for cmd in commands:
                 done = run(cmd, env=self.env)
-                if done.returncode != 0:
-                    said = (done.stderr.strip().splitlines() or [""])[-1]
+                if done.returncode != 0:  # the first line of stderr names the X error, the last its serial (#1034)
+                    said = " ".join(dict.fromkeys(done.stderr.strip().splitlines()[:1] + done.stderr.strip().splitlines()[-1:]))
                     self.note(f"window {wid}: xdotool {cmd[1]} exited with status {done.returncode} {said}"[:200])
         except (OSError, subprocess.SubprocessError) as exc:
             self.keys_failed[wid] = cmd[1]
             self.note(f"window {wid}: a key press failed: {exc!r}"[:200])
         deadline = time.monotonic() + CONFIRM_WAIT
-
-        def left() -> float:
-            return max(deadline - time.monotonic(), 1.0)
+        interval = 0.3
+        polls_end = deadline - LAST_LOOK - interval  # wait_until sleeps once more after the last poll
 
         def closed():
-            current = self.query(timeout=left())
+            left = polls_end - time.monotonic()
+            if left <= 0:  # wait_until looks once more after its time: that look is the one below
+                return False
+            current = self.query(timeout=left)
             return current is not None and wid not in current
 
-        if harness.wait_until(closed, timeout=CONFIRM_WAIT, interval=0.3):
+        if harness.wait_until(closed, timeout=max(polls_end - time.monotonic(), 0.0), interval=interval):
             outcome = "closed"
         else:
             # One more look decides, by what it shows: the dialog may have closed just after the wait's last poll.
-            final = self.query(timeout=left())
+            left = deadline - time.monotonic()
+            if left > 0:
+                final = self.query(timeout=left)
+            else:  # a look during the wait ended past the deadline: none is started after it
+                final = None
+                self.note(f"window {wid}: no time left for the look after the wait")
             outcome = "outcome unknown" if final is None else "closed" if wid not in final else "stayed open"
         said = {
             "stayed open": f"still open {CONFIRM_WAIT:.0f} s after it was confirmed",
@@ -163,35 +172,40 @@ class DialogWatcher(threading.Thread):
         longer than `timeout` seconds in all, or an xdotool that cannot start, is a display that could not be asked
         too (#1015, point 7), also when its last command ends past that time.
 
+        A search that a signal ended is a display that could not be asked as well: it says nothing on stderr, and its
+        empty output is not an empty display (#1034, point 4).
+
         Why the display could not be asked is noted the first time and whenever it changes, and so is the display
-        answering again: a watcher that polls a display it cannot ask says so in its timeline (round 2 of #1030)."""
+        answering again: a watcher that polls a display it cannot ask says so in its timeline (round 2 of #1030). The
+        time a look had is not part of the cause: in confirm() each look has less of it (#1034)."""
         deadline = time.monotonic() + timeout
         command = "search"
         try:
             search = run(["xdotool", "search", "--onlyvisible", "--name", "."], env=self.env, timeout=timeout)
-            if search.returncode != 0 and search.stderr.strip():
+            if search.returncode < 0 or (search.returncode != 0 and search.stderr.strip()):
                 return self.unasked(f"xdotool search exited with status {search.returncode}")
             names = {}
             command = "getwindowname"
             for wid in search.stdout.split():
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    return self.unasked(f"the look took longer than {timeout:.0f} s")
+                    return self.unasked("the look took longer than its time", f" of {timeout:.1f} s")
                 names[wid] = run(["xdotool", "getwindowname", wid], env=self.env, timeout=left).stdout.strip()
         except (OSError, subprocess.SubprocessError) as exc:
             return self.unasked(f"xdotool {command}: {type(exc).__name__}")
         if time.monotonic() > deadline:
-            return self.unasked(f"the look took longer than {timeout:.0f} s")
+            return self.unasked("the look took longer than its time", f" of {timeout:.1f} s")
         if self.query_failure is not None:
             self.query_failure = None
             self.note("the X display answers again")
         return names
 
-    def unasked(self, cause: str) -> None:
-        """query()'s None, with its cause noted when it is not the one noted last (round 2 of #1030)."""
+    def unasked(self, cause: str, detail: str = "") -> None:
+        """query()'s None, with its cause noted when it is not the one noted last (round 2 of #1030). `detail` is said
+        with the cause and is not part of it (#1034)."""
         if cause != self.query_failure:
             self.query_failure = cause
-            self.note(f"the X display could not be asked: {cause}"[:200])
+            self.note(f"the X display could not be asked: {cause}{detail}"[:200])
         return None
 
     def windows(self) -> dict[str, str]:
@@ -318,8 +332,9 @@ def settle_popup(
     A press of Connect that got lost leaves the popup in that state too (#498), so the retry in
     `connect_until_dialog` needs it as much as the first opening. No Reload is pressed once `deadline` (a
     time.monotonic() value) has passed: the popup is returned as it is. Returns the popup's state plus `reloads`.
-    Reload is pressed through `guard(press_reload, id)` (see `connect_until_dialog`); a guard that refuses ends the
-    settling there, with the popup as it is (#1015, point 2).
+    Reload is pressed through `guard(press_reload, id)` (see `connect_until_dialog`), and so is the popup's close after
+    the pause; a guard that refuses ends the settling there, with the popup as it is, its tab kept (#1015, point 2;
+    #1034, point 1).
     """
     reloads = 0
     while True:
@@ -335,7 +350,23 @@ def settle_popup(
             return {**state, "reloads": reloads}
         reloads += 1
         time.sleep(pause)
-        close_popup()
+        if guard is None:
+            close_popup()
+        elif not guard(close_popup):
+            return {**state, "reloads": reloads, "kept": "a dialog was taken"}
+
+
+def reopen_popup(close_popup, open_popup, guard) -> dict:
+    """Closes the popup that is open and opens a fresh one, for a retry of Connect: its state is what Connect depends on.
+
+    The close runs through `guard` (see `connect_until_dialog`): once a dialog has been taken, the tab that pressed
+    Connect is kept and no popup is opened, and the returned state has neither a Connect button nor "is connected", so
+    the loop ends on its next look (#1034, point 1). A dialog taken after the close and before the popup's load still
+    finds the tab closed: the load is then refused (`popup_state`), and the association runs in the background anyway.
+    """
+    if not guard(close_popup):
+        return {"text": "", "buttons": [], "kept": "a dialog was taken"}
+    return open_popup(guard)
 
 
 # The keys KeePassXC-Browser keeps, read from its storage in the parent process: reading them sends nothing to
@@ -673,7 +704,7 @@ def save_x_screenshot(display: str, path: Path, note) -> None:
 
 
 def stop_watcher(watcher: DialogWatcher, timeout: float = 20) -> dict:
-    """Stops the watcher and waits for a dialog it is confirming (at most its 15 s wait), before the X server is
+    """Stops the watcher and waits for a dialog it is confirming (its 15 s wait, the last look included), before the X server is
     stopped: the report then has that dialog's outcome, not a window that vanished with the display. A watcher
     still busy after `timeout` (an xdotool command that hangs) is reported as such: its timeline is not final."""
     with watcher.claims:  # a dialog the watcher has not taken by now is left alone (#1015, point 6)
@@ -716,24 +747,30 @@ def passed(steps: dict) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--artifacts", type=Path, default=Path(tempfile.gettempdir()) / "kpx-artifacts")
+    # The default is resolved in the guarded setup below: a temporary folder that cannot be found still leaves the
+    # printed report, also when --artifacts is given (#1034, point 7).
+    parser.add_argument("--artifacts", type=Path, default=None, help="default: kpx-artifacts in the temporary folder")
     parser.add_argument("--x-screenshot", nargs=2, metavar=("DISPLAY", "PATH"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.x_screenshot:  # the capture process of save_x_screenshot
         return capture_x_screen(args.x_screenshot[0], Path(args.x_screenshot[1]))
     report: dict = {"steps": {}}
-    report["xdg_runtime_dir_preset"] = "XDG_RUNTIME_DIR" in os.environ
+    # An empty XDG_RUNTIME_DIR is none: the step makes its own folder then, and removes it (#1034, point 8).
+    report["xdg_runtime_dir_preset"] = bool(os.environ.get("XDG_RUNTIME_DIR"))
     work: Path | None = None
     runtime: Path | None = None
     procs: list[subprocess.Popen] = []
     session = None
     watcher = None
+    keepassxc_started = False  # the failure diagnostics probe sockets only then (#1034, point 5)
     completed = False  # the last step was reached; an exception on the way is a failure too
     teardown_errors: list[BaseException] = []
     with contextlib.ExitStack() as stack:
         try:
             # Set up inside the `try`, so a folder that cannot be made (`--artifacts` naming a file, a preset
             # XDG_RUNTIME_DIR that cannot be changed) still leaves a report with the reason (#1015, point 3).
+            if args.artifacts is None:
+                args.artifacts = Path(tempfile.gettempdir()) / "kpx-artifacts"
             args.artifacts.mkdir(parents=True, exist_ok=True)
             work = Path(tempfile.mkdtemp(prefix="nulavio-kpx-"))
             # A desktop session always has XDG_RUNTIME_DIR (KeePassXC puts its browser
@@ -790,9 +827,10 @@ def main() -> int:
                     env=env,
                     text=True,
                 )
+            procs.append(kpx)  # stopped at the teardown even when the password cannot be written to it
+            keepassxc_started = True
             kpx.stdin.write(DB_PASSWORD + "\n")
             kpx.stdin.close()
-            procs.append(kpx)
             watcher = DialogWatcher(env)
 
             watcher.screenshot = lambda label: save_x_screenshot(env["DISPLAY"], args.artifacts / f"x-{label}.png", watcher.note)
@@ -842,11 +880,6 @@ def main() -> int:
             report["extension_state_before"] = extension_state(m)
             report["diagnostics_before_association"] = diagnostics(runtime, work)
 
-            def reopen(guard):
-                """Close the popup that is open and open a fresh one: its state is what Connect depends on."""
-                close_popup()
-                return open_ready_popup(guard)
-
             def press_connect(state):
                 button = next((b for b in state["buttons"] if "connect" in b["text"].lower()), None)
                 if not button:
@@ -858,7 +891,7 @@ def main() -> int:
 
             def open_popup(guard):
                 # The popup opened above is used for the first attempt; later attempts open a new one.
-                return first.pop() if first else reopen(guard)
+                return first.pop() if first else reopen_popup(close_popup, open_ready_popup, guard)
 
             if connect or "is connected" not in before["text"]:
                 # KeePassXC asks for the key's name in a dialog of its own (the watcher answers it).
@@ -977,16 +1010,20 @@ def main() -> int:
             report["error"] = repr(exc)[:300]
             raise
         finally:
+            # A teardown step that fails, or that an interruption (Ctrl-C) ends, is noted and the others still run. An
+            # interruption is raised once the report is written: it does not take the report or the removal of the work
+            # folders with it (#1034, point 6; the fixture server's shutdown since round 3 of #1030).
+            interruptions: list[BaseException] = []
 
             def attempt(step, *args) -> None:
-                """One teardown step: one that fails is noted and the others still run (#815)."""
+                """One teardown step: one that fails or is interrupted is noted and the others still run (#815)."""
                 try:
                     step(*args)
-                except Exception as exc:
-                    teardown_errors.append(exc)
+                except BaseException as exc:
+                    (teardown_errors if isinstance(exc, Exception) else interruptions).append(exc)
                     report.setdefault("teardown_errors", []).append(repr(exc)[:200])
 
-            if (not completed or not passed(report["steps"])) and work is not None and runtime is not None:
+            def evidence_at_failure() -> None:
                 # Read while KeePassXC, the proxy and the browser still run: after they are stopped below, the
                 # sockets are gone whatever happened (#815). A probe that fails is noted and the teardown goes on.
                 try:
@@ -995,20 +1032,23 @@ def main() -> int:
                     report["diagnostics_at_failure"] = {"error": repr(exc)[:200]}
                 if watcher is not None and watcher.screenshot:
                     watcher.screenshot("at-failure")
-            if watcher is not None:
-                attempt(lambda: report.update(stop_watcher(watcher)))
-            if session is not None:
-                attempt(session.cleanup)
-            for proc in reversed(procs):
-                attempt(stop_process, proc)
-            # The fixture server is shut down here, before the report is written, so a failure to is in it (#1015, 4).
-            # An interruption there (Ctrl-C) is noted and raised after the report, which `main` wrote before the
-            # server's shutdown (round 3 of #1030).
+
             try:
+                if not completed or not passed(report["steps"]):
+                    if keepassxc_started:
+                        attempt(evidence_at_failure)
+                    else:
+                        # The sockets under XDG_RUNTIME_DIR and the temporary folder are not this run's then: on a
+                        # desktop they are the user's own KeePassXC (#1034, point 5).
+                        report["diagnostics_at_failure"] = {"skipped": "this run did not start KeePassXC"}
+                if watcher is not None:
+                    attempt(lambda: report.update(stop_watcher(watcher)))
+                if session is not None:
+                    attempt(session.cleanup)
+                for proc in reversed(procs):
+                    attempt(stop_process, proc)
+                # The fixture server is shut down here, before the report is written, so a failure to is in it (#1015, 4).
                 attempt(stack.close)
-            except BaseException as exc:
-                report.setdefault("teardown_errors", []).append(repr(exc)[:200])
-                raise
             finally:
                 if work is not None:
                     shutil.rmtree(work, ignore_errors=True)
@@ -1016,11 +1056,16 @@ def main() -> int:
                     shutil.rmtree(runtime, ignore_errors=True)
                 # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
                 # that cannot be written is said in the log, which shows the report either way.
-                try:
-                    (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
-                except OSError as exc:
-                    report["report_write_error"] = repr(exc)[:200]
+                if args.artifacts is None:
+                    report["report_write_error"] = "no artifacts folder: the temporary folder could not be found"
+                else:
+                    try:
+                        (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+                    except OSError as exc:
+                        report["report_write_error"] = repr(exc)[:200]
                 print(json.dumps(report, indent=2, ensure_ascii=False))
+            if interruptions:
+                raise interruptions[0]
     if teardown_errors:  # after a failure of the step itself, that failure is the one raised above
         raise teardown_errors[0]
     return 0 if passed(report["steps"]) else 1
