@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -242,25 +243,30 @@ _STAGING = ".plaintext-migrating"  # vault/storage.py: where a protection keeps 
 
 def _refused_state(path: Path) -> str | None:
     """What is there under a refused name: a "link" (never followed), an "interrupted" protection (its staging folder
-    is there, with or without the folder itself), a "folder", a protected profile's "vault" folder restored alone,
-    with no folder to mount it at (round 3), or None (#1056 review, round 2)."""
+    is there, with or without the folder itself), an "unreachable" folder (P cannot be looked at, as a protection's
+    volume left at P with no daemon: ENOTCONN), a "folder", a protected profile's "vault" folder restored alone, with
+    no folder to mount it at (round 3), or None (#1056 review, round 2)."""
     staging = path.with_name(path.name + _STAGING)
+    interrupted = staging.is_dir() and not staging.is_symlink()
     try:
-        if path.is_symlink():
-            return "link"
+        # os.lstat itself: Path.is_symlink() raises on Python 3.11 to 3.13 for an errno other than ENOENT, ENOTDIR,
+        # EBADF or ELOOP, and on 3.14 it, is_dir() and lexists() return False, which made a dead volume at P look
+        # like no P at all (#1056 review, round 5).
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
     except OSError:
-        # On Python 3.11 to 3.13, is_symlink() raises for a protection's volume left at P with no daemon (ENOTCONN).
-        # With its staging folder there, it is the interrupted protection `vault status --path` settles: on main
-        # this name reached recover_interrupted(), which handles that (#1056 review, round 4).
-        if staging.is_dir() and not staging.is_symlink():
-            return "interrupted"
-        raise
-    if staging.is_dir() and not staging.is_symlink():
+        # With its staging folder there, it is the interrupted protection `vault status --path` settles: on main this
+        # name reached recover_interrupted(), which handles that (round 4). Without it, never "vault": P is there.
+        return "interrupted" if interrupted else "unreachable"
+    if mode is not None and stat.S_ISLNK(mode):
+        return "link"
+    if interrupted:
         return "interrupted"
-    if path.is_dir():
+    if mode is not None and stat.S_ISDIR(mode):
         return "folder"
     vault = path.with_name(path.name + ".vault")
-    return "vault" if not os.path.lexists(path) and vault.is_dir() and not vault.is_symlink() else None
+    return "vault" if mode is None and vault.is_dir() and not vault.is_symlink() else None
 
 
 def refused_folders() -> list[Path]:
@@ -315,6 +321,14 @@ def refused_folder_message(path: Path) -> str:
             f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
             f"and a protection of it was interrupted: with Nulavio closed, run `nulavio vault status --path {quoted}` "
             "first, which settles it, then `nulavio profile list` again"
+        )
+    if state == "unreachable":
+        # Something at P cannot be looked at (a protection's volume left mounted with no daemon, ENOTCONN): unmounted
+        # first, then settled by path. Never the "vault" way back, which would have a folder made beside a mount.
+        return (
+            f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and it cannot be read (a protected profile's volume left mounted?): close Nulavio, unmount it with "
+            f"`fusermount -u {quoted}` (or `fusermount3 -u`), then run `nulavio vault status --path {quoted}`"
         )
     if state == "vault":
         # Only P.vault (a backup restored as one folder, docs/architecture/vault-and-unlock.md): no P to lock or rename.

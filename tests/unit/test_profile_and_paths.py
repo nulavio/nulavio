@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import io
@@ -36,6 +37,43 @@ def without_libsodium(test):
         raise sodium.SodiumUnavailable("libsodium not found (this test makes no call into it)")
 
     return mock.patch.object(sodium, "available", new=lambda: True)(mock.patch.object(sodium, "lib", new=missing)(test))
+
+
+@contextlib.contextmanager
+def dead_at(folder: Path, err: int, python: str):
+    """`folder` cannot be looked at: os.lstat and os.stat on it raise `err`, as on a FUSE mount whose daemon is gone
+    (ENOTCONN). With python "3.12", Path.is_symlink() and Path.is_dir() raise it as Python 3.11 to 3.13 do, where 3.14
+    returns False (#1056 review, rounds 4 and 5)."""
+    lstat, stat_ = os.lstat, os.stat
+
+    def dead(fn):
+        def call(target, *args, **kwargs):
+            if not isinstance(target, int) and os.fspath(target) == str(folder):
+                raise OSError(err, os.strerror(err), str(folder))
+            return fn(target, *args, **kwargs)
+
+        return call
+
+    def as_3_12(test):
+        def check(self):
+            try:
+                return test(self)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+                    raise
+                return False
+            except ValueError:
+                return False
+
+        return check
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(os, "lstat", dead(lstat)))
+        stack.enter_context(mock.patch.object(os, "stat", dead(stat_)))
+        if python == "3.12":
+            stack.enter_context(mock.patch.object(Path, "is_symlink", as_3_12(lambda p: stat.S_ISLNK(p.lstat().st_mode))))
+            stack.enter_context(mock.patch.object(Path, "is_dir", as_3_12(lambda p: stat.S_ISDIR(p.stat().st_mode))))
+        yield
 
 
 def mode(path: Path) -> int:
@@ -1249,45 +1287,55 @@ class MalformedInputTest(TempHome):
         # Round 4 of the #1056 review: on Python 3.11 to 3.13, Path.is_symlink() and Path.is_dir() raise any errno
         # but ENOENT, ENOTDIR, EBADF and ELOOP, and lstat on a protection's volume left at P with no daemon raises
         # ENOTCONN. On main `vault status 'work\n'` reached recover_interrupted(), which handles that; the look at P
-        # this PR added must not end it in a bare OSError, and still sends to `vault status --path` (3.12 emulated).
+        # this PR added must not end it in a bare OSError, and still sends to `vault status --path`.
         folder = paths.profiles_root() / "work\n"
-        staging = paths.profiles_root() / "work\n.plaintext-migrating"
-        staging.mkdir(mode=0o700)
-        lstat, stat_ = Path.lstat, Path.stat
-
-        def dead(fn):
-            def call(self, *args, **kwargs):
-                if self == folder:
-                    raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN), str(self))
-                return fn(self, *args, **kwargs)
-
-            return call
-
-        def as_3_12(test):
-            def check(self):
-                try:
-                    return test(self)
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
-                        raise
-                    return False
-                except ValueError:
-                    return False
-
-            return check
-
+        (paths.profiles_root() / "work\n.plaintext-migrating").mkdir(mode=0o700)
         step = f"nulavio vault status --path {profile.shell_quoted(folder)}"
-        with (
-            mock.patch.object(Path, "lstat", dead(lstat)),
-            mock.patch.object(Path, "stat", dead(stat_)),
-            mock.patch.object(Path, "is_symlink", as_3_12(lambda p: stat.S_ISLNK(p.lstat().st_mode))),
-            mock.patch.object(Path, "is_dir", as_3_12(lambda p: stat.S_ISDIR(p.stat().st_mode))),
-        ):
-            for argv in (("vault", "status", "work\n"), ("profile", "path", "work\n")):
+        for python in ("3.14", "3.12"):
+            with dead_at(folder, errno.ENOTCONN, python):
+                for argv in (("vault", "status", "work\n"), ("profile", "path", "work\n")):
+                    with self.subTest(python=python, argv=argv):
+                        code, _out, said = self.cli(*argv)
+                        self.assertEqual(code, 1, said)
+                        self.assertOneLineError(said, step, "interrupted")
+                        self.assertNotIn("fusermount", said)
+
+    @without_libsodium
+    def test_a_refused_name_over_a_dead_volume_is_unmounted_first_and_never_taken_for_its_vault_folder(self):
+        # Round 5 of the #1056 review: a protected, unlocked profile under a refused name whose gocryptfs daemon is
+        # gone, with no interrupted protection. Its P cannot be looked at (ENOTCONN; EACCES and EIO alike): on 3.11 to
+        # 3.13 that ended `vault status 'work\n'` in a bare OSError, where main gave a status line, and on 3.14 it was
+        # said as a lone P.vault, with a rename and a `mkdir NEW` beside a stale mount. It is said as there, unmounted
+        # first, then settled by path.
+        folder = paths.profiles_root() / "work\n"
+        (paths.profiles_root() / "work\n.vault").mkdir(mode=0o700)
+        quoted = profile.shell_quoted(folder)
+        steps = (f"`fusermount -u {quoted}`", f"`nulavio vault status --path {quoted}`", "close Nulavio")
+        for python in ("3.14", "3.12"):
+            for err in (errno.ENOTCONN, errno.EACCES, errno.EIO):
+                with dead_at(folder, err, python):
+                    for argv in (("vault", "status", "work\n"), ("profile", "path", "work\n")):
+                        with self.subTest(python=python, errno=errno.errorcode[err], argv=argv):
+                            code, _out, said = self.cli(*argv)
+                            self.assertEqual(code, 1, said)
+                            self.assertOneLineError(said, *steps)
+                            for wrong in ("mkdir", "NEW.vault", "encrypted folder", "rename"):
+                                self.assertNotIn(wrong, said)
+        with dead_at(folder, errno.ENOTCONN, "3.14"):
+            # The listings too, on 3.14; on 3.11 to 3.13 they stop at that entry before its name is checked (#1077).
+            for argv in (("profile", "list"), ("vault", "status")):
                 with self.subTest(argv=argv):
                     code, _out, said = self.cli(*argv)
                     self.assertEqual(code, 1, said)
-                    self.assertOneLineError(said, step, "interrupted")
+                    self.assertOneLineError(said, *steps)
+            failed = [c for c in doctor.check_profiles() if c.status == "fail"]
+            self.assertEqual([(c.name, steps[0] in c.detail) for c in failed], [("'work\\n'", True)])
+        # With no P.vault either, it is still said, not refused as a bad name.
+        (paths.profiles_root() / "work\n.vault").rmdir()
+        with dead_at(folder, errno.ENOTCONN, "3.14"):
+            code, _out, said = self.cli("profile", "path", "work\n")
+            self.assertEqual(code, 1, said)
+            self.assertOneLineError(said, *steps)
 
     def test_a_refused_name_that_is_a_link_is_never_followed(self):
         # Round 2 of the #1056 review: a lock through it would lock what it leads to, and a rename would move only
