@@ -401,14 +401,22 @@ class NulavioRoutingClass {
    * through the remote service), or "locked": no engine on it, the caller refuses or offers the unlock page. Fails
    * with "migrating" when the protection cannot be settled now, and when a profile taken for open reads as locked: an
    * engine runs only on a plain or unlocked one, so its lock names some other process, and no unlock page opens
-   * either, whose `status` would reach the undo #settled kept the staged entry from (#1043 review, round 3).
+   * either, whose `status` would reach the undo #settled kept the staged entry from (#1043 review, round 3). Fails
+   * with "invalid-profile" when the profile was deleted while it was read (the helper's `status` can take a while),
+   * or its id now names another profile: nothing is sent, started or offered for it (#1066 review, round 2).
    */
   async #reachable(profile) {
     const settled = await lazy.NulavioProfiles.settledForLaunch(profile);
     if (!settled) {
       fail("migrating");
     }
-    if ((await lazy.profileLockState(profile.path)) === "locked") {
+    const locked = (await lazy.profileLockState(profile.path)) === "locked";
+    // The last wait before the caller sends, starts or opens the unlock page: the profile is still the one resolved.
+    const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => null);
+    if (now?.path !== profile.path) {
+      fail("invalid-profile");
+    }
+    if (locked) {
       if (settled === "reuse") {
         fail("migrating");
       }
@@ -888,6 +896,11 @@ class NulavioRoutingClass {
       }
     } catch (e) {
       failed = e;
+    }
+    if (failed instanceof RoutingError && failed.code === "invalid-profile") {
+      // Deleted while it was settled or read (#1066 review, round 2): held as for a destination that is gone.
+      await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "missing", src: source, by });
+      return;
     }
     if (!failed || (failed instanceof RoutingError && failed.code === "locked")) {
       // Never start an engine on a locked profile: offer to unlock it here, without loading the site.

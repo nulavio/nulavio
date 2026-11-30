@@ -25,10 +25,12 @@ import { pathToFileURL } from "node:url";
 // as a command line is sent to it (it does not answer, and its process is gone).
 const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), settle: null };
 
-const profiles = new Map([
+// The group's profiles, as each case starts with them (reset): a case's `status` may delete one meanwhile.
+const PROFILES = [
   [1, { id: 1, path: "/profiles/current" }],
   [2, { id: 2, path: "/profiles/other" }],
-]);
+];
+const profiles = new Map(PROFILES);
 
 const service = {
   currentProfile: profiles.get(1),
@@ -151,7 +153,10 @@ const PREFS = { "browser.profiles.created": true, "nulavio.routing.rules": RULES
 const window = {
   delayedStartupPromise: Promise.resolve(),
   openTrustedLinkIn(url) {
-    state.pages.push(new URL(url).pathname.slice(1));
+    const page = new URL(url);
+    state.pages.push(page.pathname.slice(1));
+    const id = page.searchParams.get("h"); // why the link is held there (the blocked page's reason), if it is
+    state.why.push(id ? NulavioRouting.held(id, page.pathname.slice(1)).why : null);
   },
 };
 globalThis.WebExtensionPolicy = { getByID: () => ({ getURL: page => `moz-extension://shell/${page}` }) };
@@ -258,8 +263,13 @@ function reset(conditions = {}) {
     listened: [],
     helper: [],
     pages: [],
+    why: [],
     logged: [],
   });
+  profiles.clear();
+  for (const [id, profile] of PROFILES) {
+    profiles.set(id, profile);
+  }
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   if (engine) {
@@ -277,6 +287,7 @@ function outcome() {
     started: state.started,
     helper: state.helper,
     pages: state.pages,
+    why: state.why,
     logged: state.logged,
     staged: state.files.has(STAGING),
   };
@@ -319,6 +330,16 @@ const finished = () => {
   return { encrypted: true, locked: true, methods: [] };
 };
 const left = () => ({ encrypted: state.lock !== "plain", locked: state.lock === "locked", methods: [] });
+// Undone while the person deleted the profile in Settings (#1066 review, round 2), or deleted it and made another that
+// got its id: the profile resolved before `status` is no longer in the group as it was.
+const deleted = () => {
+  profiles.delete(2);
+  return undone();
+};
+const reused = () => {
+  profiles.set(2, { id: 2, path: "/profiles/new" });
+  return undone();
+};
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
 };
@@ -369,6 +390,10 @@ Object.assign(results, {
   staged_open_exits_left: await openIn(2, bank, { staged: true, settle: left, engine: "running", running: false, exitOnSend: true }),
   staged_open_locked: await openIn(2, bank, { lock: "locked", staged: true, settle: undone, engine: "running" }),
   staged_file_open_locked: await openIn(2, bank, { lock: "locked", staged: "file", engine: "running" }),
+  staged_deleted: await openIn(2, bank, { running: false, staged: true, settle: deleted }),
+  staged_id_reused: await openIn(2, bank, { running: false, staged: true, settle: reused }),
+  staged_deleted_finished: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), finished()) }),
+  staged_open_exits_deleted: await openIn(2, bank, { staged: true, settle: deleted, engine: "running", running: false, exitOnSend: true }),
 });
 // The same through a rule (the address bar's navigation to bank.example): its launch, or the unlock page.
 results.rule = {
@@ -388,6 +413,9 @@ results.rule = {
   staged_open_silent: await routed({ staged: true, settle: undone, engine: "running", running: false }),
   staged_open_exits_finished: await routed({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }),
   staged_open_locked: await routed({ lock: "locked", staged: true, settle: undone, engine: "running" }),
+  staged_deleted: await routed({ running: false, staged: true, settle: deleted }),
+  staged_id_reused: await routed({ running: false, staged: true, settle: reused }),
+  staged_deleted_finished: await routed({ staged: true, settle: () => (profiles.delete(2), finished()) }),
 };
 const link = ["-new-tab", "https://bank.example/page"];
 results.received = {

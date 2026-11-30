@@ -196,6 +196,17 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
                 self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
                 self.assert_nothing_sent(case)
 
+    def test_a_profile_deleted_while_it_is_settled_gets_nothing(self):
+        """#1066 review, round 2: the helper's `status` can take a while, and the person can delete the profile in
+        Settings meanwhile (or delete it and make another that gets its id). The profile resolved before it is no longer
+        in the group as it was: "invalid-profile", as for one that was never there, and nothing is sent or started on
+        its folder, and no unlock page is offered for it (finished: it would read as locked)."""
+        for name in ("staged_deleted", "staged_id_reused", "staged_deleted_finished", "staged_open_exits_deleted"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], False, "invalid-profile"), case)
+                self.assert_nothing_sent(case)
+
 
 @requires_node
 class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
@@ -254,6 +265,16 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
         case = self.cases["staged_open"]
         self.assertEqual((case["helper"], case["staged"], case["started"], case["pages"]), ([], True, [], []), case)
         self.assertEqual([s["args"] for s in case["sent"]], [[f"--{ROUTED_FLAG}", *LINK]], case)
+
+    def test_a_profile_deleted_while_it_is_settled_holds_the_link_as_missing(self):
+        """#1066 review, round 2: held on the blocked page as for a destination that is gone ("missing"), with no engine
+        on the deleted profile's folder and no unlock page for it."""
+        for name in ("staged_deleted", "staged_id_reused", "staged_deleted_finished"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+                self.assert_held(case)
+                self.assertEqual(case["why"], ["missing"], case)
 
 
 # routing/reach.js against a fake `browser`: openIn answers each case's way; what was asked is recorded. The module is

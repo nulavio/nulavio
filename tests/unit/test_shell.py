@@ -812,6 +812,15 @@ class RoutingTest(unittest.TestCase):
         self.assertIn('win.openTrustedLinkIn(url, "tab", { forceNonPrivate })', opener)
         self.assertIn("this.#openFrom(await this.#browserWindow(), url);", routing)
         self.assertIn("await this.#openInNormalWindow(url); // held at start-up", routing)
+        # The Vault's own opener of the unlock page (the link menu, the held-link pages' "Unlock and open" and "Try
+        # again", the engine's menus): its callers may wait first, so the last window used may be a private one
+        # (#1066 review, round 2).
+        vault = module_text("NulavioVault.sys.mjs")
+        opener = vault[vault.index("async openUnlockPage(") :]
+        opener = opener[: opener.index("\n  }\n")]
+        self.assertEqual(len(re.findall(r"openTrustedLinkIn\(", vault)), 1, vault)
+        self.assertIn("const forceNonPrivate = !lazy.PrivateBrowsingUtils.permanentPrivateBrowsing;", opener)
+        self.assertIn('"tab", { forceNonPrivate });', opener)
 
     def test_rules_are_never_inferred(self):
         # Only the settings page, the toolbar selector and the ask page create or change rules.
