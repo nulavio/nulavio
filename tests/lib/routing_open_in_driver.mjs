@@ -526,4 +526,52 @@ results.received = {
   rule: receive([`--${ROUTED_FLAG}`, ...link]),
   default: receive([`--${ROUTED_FLAG}`, `--${ROUTE_BY_FLAG}`, "default", ...link]),
 };
+// #1067: the link menu's refusal, shown in the window of the tab the menu was opened in (NulavioRouting.showRefusal).
+// A window's notification box as far as the module uses it; `localize` plays the extension's localizeMessage, which
+// answers "" for a message the Shell does not have.
+const MESSAGES = {
+  err_migrating: "That profile was not opened: protection",
+  err_agent_route: "An agent uses this window",
+  err_invalid_profile: "That profile does not exist.",
+  err_locked: "That profile is locked.",
+  err_staging_refused: "Beside this profile's folder",
+  err_unexpected: "Something went wrong.",
+};
+function fakeWindow() {
+  const bars = [];
+  const box = {
+    PRIORITY_WARNING_MEDIUM: 6,
+    getNotificationWithValue: value => bars.find(bar => bar.value === value && !bar.closed) ?? null,
+    async appendNotification(value, { label, priority }, buttons) {
+      bars.push({ value, label, priority, buttons: buttons ?? null, closed: false, close() { this.closed = true; } });
+    },
+  };
+  return { closed: false, gNotificationBox: box, bars };
+}
+async function shownRefusal(codes, win = fakeWindow()) {
+  if (typeof NulavioRouting.showRefusal !== "function") {
+    return { missing: true }; // before #1067: the other cases still run
+  }
+  const asked = [];
+  const localize = key => (asked.push(key), MESSAGES[key] ?? "");
+  const answers = [];
+  for (const code of codes) {
+    answers.push(await NulavioRouting.showRefusal(win, code, localize));
+  }
+  const bars = (win?.bars ?? []).map(({ value, label, priority, buttons, closed }) => ({ value, label, priority, buttons, closed }));
+  return { answers, asked, bars };
+}
+results.refusal = {
+  migrating: await shownRefusal(["migrating"]),
+  agent_route: await shownRefusal(["agent-route"]),
+  invalid_profile: await shownRefusal(["invalid-profile"]),
+  locked: await shownRefusal(["locked"]),
+  staging_refused: await shownRefusal(["staging-refused"]),
+  unknown: await shownRefusal(["no-such-code"]),
+  not_a_code: await shownRefusal(["Type error for parameter <b>"]),
+  again: await shownRefusal(["migrating", "agent-route"]),
+  no_window: await shownRefusal(["migrating"], null),
+  closed_window: await shownRefusal(["migrating"], { ...fakeWindow(), closed: true }),
+};
+
 process.stdout.write(JSON.stringify(results));

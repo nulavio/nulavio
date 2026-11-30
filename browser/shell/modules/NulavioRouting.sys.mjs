@@ -57,6 +57,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
 const SHELL_ID = "shell@nulavio.net";
 const GROUPED_PREF = "browser.profiles.created";
 const GESTURE_PREF = "dom.user_activation.transient.timeout";
+// The bar that says why the link menu's "Open link in profile" opened nothing (#1067).
+const REFUSED_BAR = "nulavio-open-in-refused";
 
 function fail(code, message) {
   throw new RoutingError(code, message);
@@ -391,6 +393,26 @@ class NulavioRoutingClass {
       fail("locked");
     }
     return { action: await this.#launchRouted(profile, spec, "explicit", reach) };
+  }
+
+  /**
+   * Why the link menu's "Open link in profile" opened nothing (#1067): openIn refused (`migrating`, `agent-route`,
+   * `invalid-profile`, a failed launch as `unexpected`...) and the person's click would otherwise do nothing. A bar in
+   * `win`, the window of the tab the menu was opened in (never another), as the Shell's other bars are shown
+   * (NulavioAccountRules, NulavioWhatsNew); a second refusal replaces the first. Its text is the message the pages show
+   * for that code (lib/ui.js errorText: `err_<code>`, or `err_unexpected` for a code the Shell has no message for),
+   * from `localize`, the extension's own messages. True when the bar is shown.
+   */
+  async showRefusal(win, code, localize) {
+    const box = win && !win.closed ? win.gNotificationBox : null;
+    if (!box) {
+      return false;
+    }
+    const key = /^[a-z][a-z-]{0,63}$/.test(String(code)) ? `err_${code.replaceAll("-", "_")}` : null;
+    const label = (key && localize(key)) || localize("err_unexpected");
+    box.getNotificationWithValue(REFUSED_BAR)?.close();
+    await box.appendNotification(REFUSED_BAR, { label: String(label), priority: box.PRIORITY_WARNING_MEDIUM }, []);
+    return true;
   }
 
   /**
