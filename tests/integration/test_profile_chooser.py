@@ -13,6 +13,7 @@ the keyboard (XTest); it is skipped where Xvfb or libXtst is missing.
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import ctypes.util
 import os
@@ -104,11 +105,15 @@ class ProfileChooserTest(unittest.TestCase):
 
     def instances(self, path: Path) -> list[int]:
         engine = str(self.session.engine.path)
-        return [
-            pid
-            for pid in self.session.processes_for(path)
-            if Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode() == engine
-        ]
+        found = []
+        for pid in self.session.processes_for(path):
+            try:
+                command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode()
+            except OSError:
+                continue  # it exited since it was listed: not an instance any more (#1028 review, round 2)
+            if command == engine:
+                found.append(pid)
+        return found
 
     def assert_locks_again(self, path: Path, timeout: float = 90) -> None:
         """After its engine is gone, the profile's watcher locks it; a failure says what the watcher would see."""
@@ -521,16 +526,24 @@ class ProfileChooserTest(unittest.TestCase):
         files = [f"file{i}.txt" for i in range(10)]
         launcher = Path(storage.__file__).resolve().parents[2]
 
-        def leave_nothing() -> None:
-            # A failure below must not leave an engine on the copy's volume, or the volume (whose gocryptfs daemon has
-            # the runner's HOME, not the session's) mounted: the engine first, then the volume by its mountpoint.
-            for pid in self.instances(path):
-                os.kill(pid, signal.SIGTERM)
-            harness.wait_until(lambda: not self.instances(path), timeout=30)
-            if box.mount_kinds()[0]:
-                box.unmount(lazy_after=True)
+        def stop_engines() -> None:
+            # A failure below must not leave an engine on the copy's volume: asked to stop, then killed if it did not
+            # (#1028 review, round 2). One that exits meanwhile is what was wanted.
+            for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+                for pid in self.instances(path):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, sig)
+                if harness.wait_until(lambda: not self.instances(path), timeout=wait):
+                    return
 
-        self.addCleanup(leave_nothing)
+        def unmount_volume() -> None:
+            # Nor the volume mounted (its gocryptfs daemon has the runner's HOME, not the session's), by its mountpoint;
+            # never detached under an engine still on it: `unless` is asked before each attempt and before the detach.
+            if box.mount_kinds()[0]:
+                box.unmount(lazy_after=True, unless=lambda: bool(self.instances(path)))
+
+        self.addCleanup(unmount_volume)
+        self.addCleanup(stop_engines)  # run first (last in, first out); an error in it does not skip the unmount
 
         def interrupt(how: str) -> None:
             for name in files:
