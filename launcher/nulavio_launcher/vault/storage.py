@@ -876,8 +876,9 @@ class Container:
                 # The folder 0500 first, as the lenient look did by going on to the repair below: a detach that did
                 # happen must not leave a bare folder made writable before writable (I8), when no state lock was had
                 # to repair it on release (P.vault gone). Through a handle, not the table: with a volume still
-                # mounted there, nothing changes (#1050 review, round 3).
-                with contextlib.suppress(OSError):
+                # mounted there, nothing changes (#1050 review, round 3). A repair never replaces this error: the state
+                # lock's own repair on release resolves P leniently, and a link loop there raises RuntimeError.
+                with contextlib.suppress(OSError, RuntimeError, ValueError, StorageError):
                     self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
                 raise mount_check_failed(self.mountpoint.name, exc) from None
 

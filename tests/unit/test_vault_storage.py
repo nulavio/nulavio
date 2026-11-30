@@ -2061,6 +2061,44 @@ class VaultFolderTest(StorageCase):
         self.assertFalse(storage.Container(prof.path).mounted())  # the detach happened
         self.assertEqual(mode, storage.LOCKED_MODE)
 
+    def test_the_repair_before_a_failed_look_in_unmount_does_not_replace_its_error(self):
+        # #1050 review, round 3: unmount() makes the folder 0500 before a strict look's storage-failed goes out. That
+        # repair, outside the state lock, takes the lock, and the lock's release looks at the table again with a
+        # lenient resolve of P: a link loop there (RuntimeError, Python 3.11 and 3.12) must still end in
+        # storage-failed, not in that RuntimeError. P loops from unmount() on. The end of a supervised run is not
+        # here: it holds the state lock around unmount(), and that lock's release raised the RuntimeError before
+        # this repair too (#1071).
+        prof, _ = self.encrypted_profile()
+        armed: list[bool] = []
+        real_unmount, real_resolve = storage.Container.unmount, Path.resolve
+
+        def unmount(box, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(box, *args, **kwargs)
+
+        def resolve(path, strict=False):
+            if armed and path == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, strict=strict)
+
+        requests = self._lock_requests()
+        del requests["the end of a supervised run"]
+        for name, request in requests.items():
+            with self.subTest(name):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                with (
+                    mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                    mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+                    self.assertRaises(VaultError) as ctx,
+                ):
+                    request(prof)
+                armed.clear()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted (Symlink loop from", str(ctx.exception))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
     def test_a_lock_of_an_open_profile_whose_vault_folder_is_gone_says_when_it_cannot_read_the_mount_table(self):
         # #1050 review, round 1: with P.vault renamed away while the profile is open, a lock looks for a gocryptfs
         # volume at P before it calls the profile plain (#970 review). That look read the table leniently: unreadable
