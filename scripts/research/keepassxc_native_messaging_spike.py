@@ -70,7 +70,7 @@ def run(cmd: list[str], stdin: str = "", env: dict | None = None, timeout: float
 
 CONFIRM_WAIT = 15.0  # how long the watcher waits for a dialog it confirmed to close
 LAST_LOOK = 1.0  # the end of that wait: a look before it ends by then, and only a look in it says "stayed open" (#1034)
-SHORTEST_LOOK = 0.1  # no look of that wait is started with less time than this (round 1 of #1044)
+SHORTEST_LOOK = 0.1  # no look of that wait is started with less time than this (rounds 1 and 2 of #1044)
 
 
 class DialogWatcher(threading.Thread):
@@ -118,9 +118,11 @@ class DialogWatcher(threading.Thread):
         in `keys_failed[wid]`, and the dialog's action then says so instead of "confirmed" (round 2 of #1030).
 
         The wait has one deadline, `CONFIRM_WAIT` after the keys, and the watcher records the dialog's outcome by then
-        and goes on (#1034, point 3). It looks until that deadline (round 1 of #1044): a pause never runs past it, and
-        no look is started with less than `SHORTEST_LOOK` left. A look started earlier than that before the wait's
-        last `LAST_LOOK` ends when that last part starts, so a display that hangs early still leaves a look for it.
+        and goes on (#1034, point 3). It looks until that deadline (round 1 of #1044): a pause is never asked to run
+        past it, and leaves twice `SHORTEST_LOOK` for the next look. No look is started with less than `SHORTEST_LOOK`
+        left, also after a pause that slept longer than it asked (round 2 of #1044). A look started earlier than that
+        before the wait's last `LAST_LOOK` ends when that last part starts, so a display that hangs early still leaves
+        a look for it.
         "stayed open" needs a look in that last part that saw the dialog, and says when that look ended; a display that
         last answered before it is "outcome unknown"."""
         commands = [["xdotool", "windowfocus", "--sync", wid]]
@@ -139,20 +141,24 @@ class DialogWatcher(threading.Thread):
         deadline = keys_done + CONFIRM_WAIT
         last_part = deadline - LAST_LOOK
         seen_open = None  # when the last look that answered still saw the dialog, in seconds after the keys
+        outcome = None
         while True:
             now = time.monotonic()
+            if deadline - now < SHORTEST_LOOK:  # also after a pause that slept longer than it asked (round 2 of #1044)
+                break
             current = self.query(timeout=last_part - now if last_part - now >= SHORTEST_LOOK else deadline - now)
             if current is not None and wid not in current:
                 outcome = "closed"
                 break
             if current is not None:
                 seen_open = time.monotonic() - keys_done
-            pause = min(0.3, deadline - time.monotonic() - SHORTEST_LOOK)
+            pause = min(0.3, deadline - time.monotonic() - 2 * SHORTEST_LOOK)
             if pause <= 0:  # no time left for a pause and another look
-                saw_it_late = seen_open is not None and seen_open >= CONFIRM_WAIT - LAST_LOOK
-                outcome = "stayed open" if saw_it_late else "outcome unknown"
                 break
             time.sleep(pause)
+        if outcome is None:
+            saw_it_late = seen_open is not None and seen_open >= CONFIRM_WAIT - LAST_LOOK
+            outcome = "stayed open" if saw_it_late else "outcome unknown"
         said = {
             "stayed open": f"still open {seen_open or 0.0:.1f} s after it was confirmed",
             "outcome unknown": "outcome unknown: the X display could not be asked",

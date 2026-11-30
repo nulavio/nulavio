@@ -1780,5 +1780,35 @@ class Pr1044RoundOneTest(unittest.TestCase):
         self.assertEqual(FakeProcess.stopped, ["keepassxc", "Xvfb"])
 
 
+class Pr1044RoundTwoTest(unittest.TestCase):
+    """The independent check of round 1 on #1044: a pause that sleeps longer than it asked."""
+
+    def test_a_pause_that_oversleeps_starts_no_look_with_less_than_the_shortest_time(self):
+        # Round 2 of #1044: each pause sleeps 0.2 s longer than it asked, as on a loaded runner. Without the check
+        # before each look, the last look got a negative time, its search timed out, and the wait said "could not be
+        # asked" and ended past the deadline.
+        watcher = spike.DialogWatcher({})
+        clock, looks = [0.0], []
+
+        def run(cmd, stdin="", env=None, timeout=60):
+            if cmd[1] == "search":
+                looks.append(timeout)
+                if timeout <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+            clock[0] += 0.02
+            return subprocess.CompletedProcess(cmd, 0, stdout="7", stderr="")
+
+        with (
+            mock.patch.object(spike, "run", run),
+            mock.patch.object(spike.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(spike.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s + 0.2)),
+        ):
+            outcome = watcher.confirm("7", ["Return"])
+        self.assertEqual(outcome, "stayed open")
+        self.assertGreaterEqual(min(looks), spike.SHORTEST_LOOK)
+        self.assertNotIn("could not be asked", " ".join(watcher.timeline))
+        self.assertLessEqual(clock[0] - 0.04, spike.CONFIRM_WAIT + 0.2)  # only the last pause's oversleep is past it
+
+
 if __name__ == "__main__":
     unittest.main()
