@@ -629,7 +629,8 @@ const cases = {
   staged_plain_unnamed_engine: () => launch({ staged: true, settle: undone, engine: "unnamed" }),
   staged_plain_wrapper: () => launch({ staged: true, settle: undone, engine: "wrapper" }),
   // #1074 review: what the command line alone cannot tell, and what cannot be read about a live process, keeps it for
-  // the engine; a literal " (deleted)" name and a process reaped meanwhile do not.
+  // the engine, a literal " (deleted)" name included (the Shell cannot tell it apart); only a process reaped meanwhile
+  // does not.
   staged_plain_retargeted: () => launch({ staged: true, settle: undone, engine: "retargeted" }),
   staged_plain_install_path: () => launch({ staged: true, settle: undone, engine: "install_path" }),
   staged_plain_long_wrapper: () => launch({ staged: true, settle: undone, engine: "long_wrapper" }),
