@@ -213,6 +213,38 @@ def without_blocks(css: str, opening: str) -> str:
     return "".join(out) + css[at:]
 
 
+def css_rules(css: str) -> list[tuple[str, str, dict[str, str]]]:
+    """Each style rule of a sheet as (the @media prelude it sits in, or "", its selector, its declarations)."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    rules, media, at = [], [], 0
+    for match in re.finditer(r"[{}]", css):
+        if match.group() == "{":
+            prelude = " ".join(css[at : match.start()].split())
+            media.append(prelude if prelude.startswith("@") else None)
+            if not prelude.startswith("@"):
+                end = css.index("}", match.end())
+                body = css[match.end() : end]
+                decls = dict(
+                    (k.strip(), v.strip()) for k, _, v in (d.partition(":") for d in body.split(";")) if v.strip()
+                )
+                outer = next((m for m in reversed(media[:-1]) if m), "")
+                rules.append((outer, prelude, decls))
+        else:
+            media.pop()
+        at = match.end()
+    return rules
+
+
+def css_px_bound(value: str) -> float | None:
+    """The largest width in css px a width or max-width value can give, when the value itself bounds it: a length
+    in px, or a min() whose last argument is one. A percentage, a calc() or `none` give no bound of their own."""
+    if match := re.fullmatch(r"(\d+(?:\.\d+)?)px", value):
+        return float(match.group(1))
+    if value.startswith("min(") and (match := re.search(r",\s*(\d+(?:\.\d+)?)px\)$", value)):
+        return float(match.group(1))
+    return None
+
+
 # The blocks of prose the server-claim check reads, one by one: text() joins neighbouring cells with no
 # space between them, so a page's text is not read as one string.
 PROSE = {"p", "li", "td", "th", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "figcaption", "blockquote", "title"}
@@ -955,6 +987,44 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(len(widths), 1)
         self.assertIn(f".guard-plate picture {{ display: block; width: {widths.pop() + 2}px; max-width: 100%; }}", landing)
         self.assertRegex(landing, r"\.guard-plate img \{\s*width: 100%;[^}]*border: 1px solid")
+
+    def test_no_landing_capture_is_drawn_wider_than_its_true_size(self):
+        # site/AGENTS.md: a capture is never enlarged. A rule that sets a capture box's width replaces the width of
+        # the rules before it, and a percentage grows with the box, so the bound sits in the same rule: a width in
+        # px, a min() that ends in px, or a max-width in px, no larger than the capture's true size (its pixels over
+        # its scale; the Guard review's box adds its 1 px hairline on each side). The Guard capture below 760 px
+        # once took `width: 100%` alone and was drawn up to 1.62 times its size between 500 and 759 px.
+        files = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))["files"]
+
+        def true_width(prefix: str) -> float:
+            widths = {f["width"] / f["scale"] for f in files if f["file"].startswith(prefix)}
+            self.assertEqual(len(widths), 1, prefix)
+            return widths.pop()
+
+        caps = {
+            ".guard-plate picture": {"": true_width("guard-top-narrow-") + 2},
+            # Below 520 px the <source> is the corner crop (index.html), so the bound there is the corner's.
+            ".hero-shot picture": {"": true_width("window-pt-BR-"), "@media (max-width: 519px)": true_width("window-corner-")},
+        }
+        self.assertEqual(true_width("window-pt-BR-"), true_width("window-en-US-"))
+        for page in LANDING:
+            self.assertIn('<source media="(max-width: 519px)" srcset="/assets/shots/window-corner-', self.read(page))
+        seen = set()
+        for media, selector, decls in css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8")):
+            for sel in (s.strip() for s in selector.split(",")):
+                if sel in caps and ("width" in decls or "max-width" in decls):
+                    bounds = [b for b in (css_px_bound(decls.get(k, "")) for k in ("width", "max-width")) if b is not None]
+                    with self.subTest(media=media, rule=sel, decls=decls):
+                        self.assertTrue(bounds, "a width with no bound in px in its own rule")
+                        self.assertLessEqual(min(bounds), caps[sel].get(media, caps[sel][""]))
+                    seen.add((media, sel))
+                elif re.search(r"(^|\s)img$", sel) and "width" in decls and sel != ".brand img":
+                    # A capture's own <img> fills its bounded box or keeps its own size.
+                    with self.subTest(media=media, rule=sel, decls=decls):
+                        self.assertIn(decls["width"], ("100%", "auto"))
+                        if decls["width"] == "100%":
+                            self.assertIn(sel.replace(" img", " picture"), caps)
+        self.assertGreaterEqual(len(seen), 5, seen)
 
     def test_the_landing_has_one_column_sized_in_rem_and_it_is_the_heros_text(self):
         # The old landing capped the columns it sized in rem (".hero-grid", ".feature", ".scene": min(<n>rem, <n>%)),

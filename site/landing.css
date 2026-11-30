@@ -548,9 +548,10 @@ select.field { appearance: auto; }
   .lanes .own span { padding: 5px 0; }
   .ring { width: 30px; height: 30px; font-size: 0.75rem; }
   ul.unlock { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  /* The Guard capture fills the card's width (about 0.78 of its true size) and is cut by one line. */
+  /* The Guard capture fills the card's width up to its true size (396 px with its hairline, never enlarged:
+     at 390 px it is about 0.78 of it) and is cut by one line. */
   .guard-plate { padding: 0; background: none; border-radius: 0; border-bottom: 1px solid var(--nv-color-border-subtle); }
-  .guard-plate picture { width: 100%; }
+  .guard-plate picture { width: 100%; max-width: 396px; }
   .guard-plate img { box-shadow: none; }
   .levels li { grid-template-columns: 6.9em minmax(0, 1fr); column-gap: var(--nv-space-4); font-size: var(--nv-type-label-size); }
   .foot-links { flex-direction: column; gap: var(--nv-space-3); }
