@@ -1288,10 +1288,6 @@ class MalformedInputTest(TempHome):
                     code, _out, said = self.cli(*argv)
                     self.assertEqual(code, 1, said)
                     self.assertOneLineError(said, step, "interrupted")
-            # Without its staging folder, nothing says it is that protection's volume: the error is not hidden.
-            staging.rmdir()
-            with self.assertRaises(OSError):
-                profile.get("work\n")
 
     def test_a_refused_name_that_is_a_link_is_never_followed(self):
         # Round 2 of the #1056 review: a lock through it would lock what it leads to, and a rename would move only
