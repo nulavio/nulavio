@@ -297,6 +297,26 @@ class ChooserLaunchTest(unittest.TestCase):
         unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
         self.assertEqual((case["answer"], case["dialogs"]), (False, unread), case)
 
+    def test_another_file_system_at_the_folder_is_never_taken_for_the_open_volume(self):
+        """#1096 review: with the mount table read, any mount at P with a copy of the volume's record read as unlocked,
+        and the profile started on it. As `nulavio run` (mount_kinds, #984): unlocked only with a gocryptfs volume alone
+        at P; another file system there, alone, over the volume or under it, is not started and not handed to the
+        helper. The card still counts the profile as a protected one, without a lock, as for a table that fills the
+        bound, so the start-up checkbox does not become a choice again."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in ("unlocked_foreign", "unlocked_foreign_over_volume", "unlocked_foreign_under_volume"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+        self.assertEqual(self.cases["cards_unlocked"]["states"], {"other": {"protected": True, "locked": False, "label": None}})
+        self.assertEqual(self.cases["cards_unlocked"]["mustChoose"], "nulavio-chooser-must-choose")
+        for name in ("cards_table_past_bound", "cards_foreign"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+                self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+                self.assertEqual(case["reads"], 1, case)  # the files are read once: the card is from one look
+
     def test_an_interrupted_protection_is_settled_by_the_helper_before_the_profile_starts(self):
         """#1023: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
         written) or as unlocked (a launcher killed during the copy, its volume still mounted at P) went straight to the

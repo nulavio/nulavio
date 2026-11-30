@@ -13,7 +13,9 @@ import { pathToFileURL } from "node:url";
 
 // files: path -> "folder", "file" or "link" (a link to a folder), and "/proc/<pid>" for a process that is there.
 // targets: a link's path -> what it points to (the engine's lock, "<ip>:+<pid>"). onRead: run once, just after the
-// mount table is read. filler: how many bytes of other mounts come before the profile's in the mount table.
+// mount table is read. filler: how many bytes of other mounts come before the profile's in the mount table. at: the
+// file system types mounted at the profile's folder, in the table's order (the last one is the one seen there); null for
+// a gocryptfs volume while the profile's files read as unlocked, and nothing otherwise.
 const state = {
   driven: false,
   lock: "plain",
@@ -26,6 +28,7 @@ const state = {
   settle: null,
   onRead: null,
   filler: 0,
+  at: null,
 };
 
 // -- a document just large enough for the chooser's dialogs ------------------------------------------------------
@@ -200,7 +203,8 @@ globalThis.IOUtils = {
     }
     const line = "37 25 0:41 / /mnt/other rw - tmpfs tmpfs rw\n";
     const other = line.repeat(Math.ceil(state.filler / line.length));
-    const table = other + (state.lock === "unlocked" ? "36 25 0:40 / /profiles/other rw - fuse.gocryptfs /x rw\n" : "");
+    const at = state.at ?? (state.lock === "unlocked" ? ["fuse.gocryptfs"] : []);
+    const table = other + at.map((kind, i) => `${36 + i} ${i ? 35 + i : 25} 0:${40 + i} / /profiles/other rw - ${kind} /x rw\n`).join("");
     const after = state.onRead;
     state.onRead = null;
     after?.();
@@ -245,7 +249,7 @@ console.error = (...args) => {
   state.logged.push(args.map(a => a?.code ?? String(a)).join(" "));
 };
 
-const { beforeLaunch } = await import(pathToFileURL(process.argv[2]).href);
+const { beforeLaunch, lockStates, mustChoose } = await import(pathToFileURL(process.argv[2]).href);
 
 const profile = {
   id: "other",
@@ -257,11 +261,20 @@ const profile = {
 
 const STAGING = `${profile.path}.plaintext-migrating`;
 
+/** The cards of a group whose one profile is this one (lockStates), and what the chooser says of its checkbox. */
+async function cards({ lock = "plain", filler = 0, at = null } = {}) {
+  Object.assign(state, { driven: false, lock, reads: 0, helper: [], dialogs: [], logged: [], settle: null, onRead: null, filler, at });
+  state.files = new Map();
+  state.targets = new Map();
+  const states = await lockStates([profile]);
+  return { states: Object.fromEntries(states), mustChoose: mustChoose([profile], states), reads: state.reads, logged: state.logged };
+}
+
 /** One launch from the chooser, in the given conditions. */
 // engine: "running" when an engine has the profile open (its lock names a process that is there), "gone" when the
 // lock was left by a crash (it names a process that is not).
-async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null, filler = 0 } = {}) {
-  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead, filler });
+async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null, filler = 0, at = null } = {}) {
+  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead, filler, at });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   if (keyless) {
@@ -315,6 +328,16 @@ const cases = {
   // A busy mount table (#1080): read up to its bound, the profile's volume is found; past it, the state is not known.
   unlocked_busy_table: () => launch({ lock: "unlocked", filler: 1024 * 1024 }),
   unlocked_table_past_bound: () => launch({ lock: "unlocked", filler: 4 * 1024 * 1024 }),
+  // Another file system at the profile's folder (SSHFS, a bind mount), with a copy of the volume's record in it: alone,
+  // over the volume or under it. Never the profile's open volume, as the launcher's mount_kinds has it (#1096 review).
+  unlocked_foreign: () => launch({ lock: "unlocked", at: ["fuse.sshfs"] }),
+  unlocked_foreign_over_volume: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.sshfs"] }),
+  unlocked_foreign_under_volume: () => launch({ lock: "unlocked", at: ["fuse.sshfs", "fuse.gocryptfs"] }),
+  // The cards: a protected profile whose mount table cannot be read, or has another file system at its folder, is
+  // still a protected one, without a lock on its card (#1096 review).
+  cards_unlocked: () => cards({ lock: "unlocked" }),
+  cards_table_past_bound: () => cards({ lock: "unlocked", filler: 4 * 1024 * 1024 }),
+  cards_foreign: () => cards({ lock: "unlocked", at: ["fuse.sshfs"] }),
   // #1023, window 1: stopped before P.vault was written, the profile reads as plain.
   staged_plain_undone: () => launch({ staged: true, settle: undone }),
   // #1023, window 2: a launcher killed during the copy, the volume still mounted at P, the profile reads as unlocked.
