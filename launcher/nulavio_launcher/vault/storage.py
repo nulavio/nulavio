@@ -47,6 +47,9 @@ LOCKED_MODE = 0o500
 # decoder too, #1011 review, and one whose generation reads as infinity, round 2).
 RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError)
 STATE_DIR = ".nulavio-vault"
+# The most `status` reads of that record (Container.records): the record Nulavio writes is a profile id and a counter,
+# well under 100 bytes, and a larger one vouches for nothing instead of being read whole (#1061 review, round 3).
+RECORD_READ_LIMIT = 64 * 1024
 TIMEOUT = 60
 # How long the end of an unmount waits for the state lock before it leaves the bare folder to the holder: longer than
 # a holder takes from its last look to letting the lock go (Container._lock_bare_unless_busy).
@@ -671,12 +674,13 @@ class Container:
             raise StorageError("record-missing", "the profile's record of its key file is missing")
 
     @staticmethod
-    def _refuse_older(vault: Vault, state_dir: int, *, new_volume: bool = False) -> object:
+    def _refuse_older(vault: Vault, state_dir: int, *, new_volume: bool = False, limit: int | None = None) -> object:
         """Read the record in the volume (`state_dir`: an open handle on its directory) and refuse a
         vault that is another profile's, or older than the record, or one whose record is missing
         (`_refuse_missing`). Returns the record read, None when there is none. A record that is not a regular file
         (a FIFO, a folder) is refused without waiting on it (#1011 review, round 2) and without keeping a handle on
-        it, which would keep the volume busy (round 3)."""
+        it, which would keep the volume busy (round 3). `limit`: read at most that many characters, and refuse a record
+        longer than that (`status`, #1061 review, round 3); the unlock and mount paths pass none."""
         flags = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open("state.json", os.O_RDONLY | flags, dir_fd=state_dir)
@@ -691,7 +695,13 @@ class Container:
             os.close(fd)
             raise
         with handle:
-            state = json.load(handle)
+            if limit is None:
+                state = json.load(handle)
+            else:
+                text = handle.read(limit + 1)
+                if len(text) > limit:
+                    raise StorageError("storage-failed", "the record is larger than any Nulavio writes")
+                state = json.loads(text)
         if state.get("profile_id") != vault.profile_id:
             raise StorageError("wrong-container")
         if int(state.get("generation", 0)) > int(vault.meta.get("generation", 0)):
@@ -707,7 +717,9 @@ class Container:
         reads the copy as unchecked. A record with no generation, or one that is no counter Nulavio writes (a
         fraction, a negative number, a bool), vouches for nothing: _refuse_older would read it as 0 or round it down
         (round 2). Like _already_open, the mount table is read before P is opened, so another file system there is
-        never opened, and again after, so the handle reaches the volume."""
+        never opened, and again after, so the handle reaches the volume. The record is read up to RECORD_READ_LIMIT:
+        a larger one vouches for nothing, and is never read whole, which could end `nulavio vault status` for every
+        profile with a MemoryError (round 3)."""
 
         def own_volume() -> bool:
             return self.mount_kinds() == (True, False) and self.serves_own_volume()
@@ -724,7 +736,7 @@ class Container:
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             state_dir = os.open(STATE_DIR, flags, dir_fd=volume)
             try:
-                state = self._refuse_older(vault, state_dir)
+                state = self._refuse_older(vault, state_dir, limit=RECORD_READ_LIMIT)
             finally:
                 os.close(state_dir)
             return isinstance(state, dict) and "generation" in state and _generation(state) is not None

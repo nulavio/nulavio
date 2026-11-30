@@ -3726,6 +3726,27 @@ class EncryptedProfileTest(StorageCase):
                     profiles.status(prof)
                 self.assertEqual(ctx.exception.code, "unreadable")
 
+    def test_status_reads_no_more_of_the_record_than_nulavio_writes(self):
+        # #1061 review, round 3 (OpenCodeReview): status read the volume's record whole to check the copy, so a huge
+        # one could end `nulavio vault status` with a MemoryError before the other profiles were listed. A record over
+        # the limit vouches for nothing, and the others are still listed.
+        prof, older = self.open_with_older_copy()
+        self.encrypted_profile("b")
+        record = prof.path / storage.STATE_DIR / "state.json"
+        written = json.dumps({"profile_id": older["profile_id"], "generation": older["generation"]})
+        record.write_text(written)
+        self.assertEqual(len(profiles.status(prof)["methods"]), 2)  # vouched: shown
+        record.write_text(" " * (1 << 20) + written)  # valid JSON, larger than any record Nulavio writes
+        whole = AssertionError("the record was read whole")
+        with mock.patch.object(storage.json, "load", side_effect=whole), self.assertRaises(VaultError) as ctx:
+            profiles.status(prof)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        listed = self.nulavio("vault", "status", "--json")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        items = {item["profile"]: item for item in json.loads(listed.stdout)}
+        self.assertEqual(items["a"], {"profile": "a", "error": "unreadable"})
+        self.assertTrue(items["b"]["locked"])
+
     def test_status_never_shows_a_vouched_copy_as_a_locked_profiles(self):
         # #1061 review, round 2 (OpenCodeReview, CodeRabbit): a lock between the record's check and the mount table's
         # read gave `locked: true` with the copy's methods. The copy is shown only when that read finds the volume.
