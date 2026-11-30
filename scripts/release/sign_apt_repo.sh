@@ -89,7 +89,7 @@ podman run --rm --security-opt label=disable -v "$out:/repo" "$image" bash -euc 
     export DEBIAN_FRONTEND=noninteractive
     net=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
     apt_log=$(mktemp)
-    apt_said() { grep -v -E "^(Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
+    apt_said() { grep -v -E "^(\(Reading database|Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
     { apt-get -qq "${net[@]}" update && apt-get -qq "${net[@]}" install -y apt-utils xz-utils; } >"$apt_log" 2>&1 \
         || { echo "sign_apt_repo: apt failed:" >&2; apt_said 25 >&2; exit 1; }
     cd /repo

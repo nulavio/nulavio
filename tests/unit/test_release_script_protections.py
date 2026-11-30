@@ -41,6 +41,12 @@ check_published.sh
 make_deb.sh, sign_apt_repo.sh and check_published.sh, each (#1090)
   17. apt's output sent to /dev/null again, or the `tail` of its log dropped from the failure message
   18. `"${net[@]}"` (Acquire::Retries and the timeouts) dropped from an apt call that fetches from the network
+  19. the `exit 1` after apt's failure dropped (make_deb.sh, sign_apt_repo.sh): the stand-in podman runs the rest
+      of the container's script in the test's folders, so it shows
+  20. the `(Reading database` alternative dropped from apt_said's filter: dpkg's record fills the excerpt
+make_deb.sh (#1090)
+  21. apt's `W:`/`E:` lines no longer printed when no package provides a library (apt-file update warns and
+      exits 0 when a Contents index cannot be fetched)
 """
 
 from __future__ import annotations
@@ -79,7 +85,7 @@ DEB_NAME = f"nulavio_{VERSION}_amd64.deb"
 # Writes what the container steps of the release scripts would, or answers for them.
 PODMAN = textwrap.dedent(
     """\
-    import hashlib, json, os, subprocess, sys
+    import hashlib, json, os, re, subprocess, sys
     from pathlib import Path
     args = sys.argv[1:]
     mode = os.environ.get("STUB_PODMAN", "")
@@ -93,7 +99,15 @@ PODMAN = textwrap.dedent(
     if mode == "run-apt" and any(m.endswith((":/work", ":/repo", ":/nulavio.sources:ro")) for m in mounts):
         body = args[args.index("-euc") + 1]
         apt_bin = os.environ["STUB_APT_BIN"]
-        env = {**os.environ, "PATH": apt_bin + os.pathsep + os.environ["PATH"], "TMPDIR": os.path.dirname(apt_bin)}
+        tmp = os.path.dirname(apt_bin)
+        # The container's paths are the test's here: each mount's target becomes its source, and /tmp/ the test's
+        # folder, so a script that goes on past a failed apt writes nowhere else on this machine. Whole paths only:
+        # /etc/apt/sources.list.d/nulavio.sources is not the mount /nulavio.sources.
+        body = re.sub(r"(?<![\\w./-])/tmp/", lambda _: tmp + "/", body)
+        for mount in mounts:
+            source, target = mount.split(":")[:2]
+            body = re.sub(rf"(?<![\\w./-]){re.escape(target)}(?![\\w.-])", lambda _, s=source: s, body)
+        env = {**os.environ, "PATH": apt_bin + os.pathsep + os.environ["PATH"], "TMPDIR": tmp}
         sys.exit(subprocess.run(["bash", "-euc", body], env=env, check=False).returncode)
     repo = next((m.rsplit(":", 1)[0] for m in mounts if m.endswith(":/repo")), None)
     if repo:  # sign_apt_repo.sh: apt-ftparchive
@@ -126,7 +140,10 @@ PODMAN = textwrap.dedent(
 
 # apt-get and apt-file in a container whose network cannot reach the Ubuntu archive (#1090), the way apt behaves:
 # "archive": update cannot fetch the indexes, warns and exits 0, then install finds no package;
-# "download": the indexes come, a package download times out; "contents": all installs, apt-file update times out.
+# "download": the indexes come, a package download times out; "contents": all installs, apt-file update times out;
+# "contents-warn": apt-file update cannot fetch a Contents index, warns and exits 0, and apt-file search finds nothing.
+# What dpkg prints while installing comes first, as it does: "Setting up" lines and its "(Reading database" record,
+# one line with carriage returns between its steps (seen in the pinned Ubuntu 26.10 image).
 APT = textwrap.dedent(
     """\
     import json, os, sys
@@ -135,7 +152,7 @@ APT = textwrap.dedent(
     with open(os.environ["STUB_LOG"], "a") as log:
         log.write(json.dumps([tool, *args]) + "\\n")
     fails = os.environ.get("STUB_APT_FAILS", "archive")
-    action = next((a for a in args if a in ("update", "install")), "")
+    action = next((a for a in args if a in ("update", "install", "search")), "")
     timed_out = "Could not connect to archive.ubuntu.com:80 (185.125.190.83), connection timed out"
     if (tool, action) == ("apt-get", "update"):
         if fails == "archive":
@@ -150,20 +167,34 @@ APT = textwrap.dedent(
             print(f"E: Unable to locate package {args[-1]}", file=sys.stderr)
             sys.exit(100)
         for n in range(40):
-            print(f"Setting up package-{n} (1.0-1) ...")
+            if n % 10 == 0:
+                steps = "\\r".join(f"(Reading database ... {p}%" for p in range(0, 100, 5))
+                print(f"{steps}\\r(Reading database ... 4523 files and directories currently installed.)", flush=True)
+            print(f"Setting up package-{n} (1.0-1) ...", flush=True)
         if fails == "download":
             print(f"E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/x/xz-utils/xz-utils_5.8.1-1_amd64.deb"
                   f"  {timed_out}", file=sys.stderr)
             sys.exit(100)
         sys.exit(0)
+    contents = f"http://archive.ubuntu.com/ubuntu/dists/devel/main/Contents-amd64.lz4  {timed_out}"
     if (tool, action) == ("apt-file", "update"):
-        print(f"E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/devel/main/Contents-amd64.lz4  {timed_out}",
-              file=sys.stderr)
+        if fails == "contents-warn":
+            print(f"W: Failed to fetch {contents}", file=sys.stderr)
+            print("W: Some index files failed to download. They have been ignored, or old ones used instead.",
+                  file=sys.stderr)
+            sys.exit(0)
+        print(f"E: Failed to fetch {contents}", file=sys.stderr)
         sys.exit(100)
+    if (tool, action) == ("apt-file", "search"):
+        print('E: The cache is empty. You need to run "apt-file update" first.', file=sys.stderr)
+        sys.exit(255)
     sys.exit(3)
     """
 )
 TIMED_OUT = "Could not connect to archive.ubuntu.com:80 (185.125.190.83), connection timed out"
+DPKG_NOISE = ("(Reading database", "Setting up")
+# readelf in the container: every engine file needs one library the tree does not ship.
+READELF = '#!/bin/sh\nfor f in "$@"; do echo " 0x0000000000000001 (NEEDED)  Shared library: [libgtk-3.so.0]"; done\n'
 
 # On the signer's PATH only: runs the real openpgp_sign.py, then spoils what STUB_SIGNER says.
 SIGNER = textwrap.dedent(
@@ -206,6 +237,7 @@ class Stubs:
         self.apt_bin.mkdir()
         for tool in ("apt-get", "apt-file"):
             script(self.apt_bin / tool, APT)
+        script(self.apt_bin / "readelf", READELF)
         # Never the real AWS CLI: a script that reaches for KMS outside the signer's stand-in stops here.
         script(self.bin / "aws", '#!/bin/sh\necho "aws $*" >>"$STUB_LOG"\necho "no AWS in these tests" >&2\nexit 1\n')
         self.log = self.tmp / "calls.log"
@@ -332,7 +364,9 @@ class SignAptRepoTest(AptCalls, unittest.TestCase):
                 run, out = self.run_script(f"apt-{fails}", STUB_PODMAN="run-apt", STUB_APT_FAILS=fails, STUB_LOG=str(log))
                 self.refused(run, 1, "apt failed")
                 self.assertIn(said, run.stderr)
-                self.assertFalse((out / "dists").exists())
+                for noise in DPKG_NOISE:  # mutation 20
+                    self.assertNotIn(noise, run.stderr)
+                self.assertFalse((out / "dists").exists())  # mutation 19
                 calls = self.apt_calls(log)
                 self.assertEqual([next(a for a in call if a in ("update", "install")) for call in calls], ["update", "install"])
                 self.assert_retried(calls)
@@ -350,6 +384,7 @@ class MakeDebAptTest(AptCalls, unittest.TestCase):
         (cls.tree / "distribution" / "policies.json").write_text("{}\n")
         (cls.tree / "application.ini").write_text("[App]\nVersion=160.0\n")
         script(cls.tree / "nulavio", "#!/bin/sh\nexit 0\n")
+        script(cls.tree / "nulavio-bin", "#!/bin/sh\nexit 0\n")
         icons = cls.tree / "browser" / "chrome" / "icons" / "default"
         icons.mkdir(parents=True)
         for size in (16, 32, 48, 64, 128):
@@ -378,11 +413,32 @@ class MakeDebAptTest(AptCalls, unittest.TestCase):
                 self.assertIn("make_deb: apt failed", run.stderr)
                 for line in said:
                     self.assertIn(line, run.stderr)
+                for noise in DPKG_NOISE:  # mutation 20
+                    self.assertNotIn(noise, run.stderr)
+                self.assertNotIn("no package provides", run.stderr)  # stopped at apt: mutation 19
                 self.assertEqual(list(out.iterdir()), [])
                 calls = self.apt_calls(log)
                 self.assertEqual([next(a for a in call if a in ("update", "install")) for call in calls], actions)
                 self.assertEqual(calls[-1][0], "apt-file" if fails == "contents" else "apt-get")
                 self.assert_retried(calls)
+
+    def test_a_contents_index_apt_file_could_not_fetch_is_named_when_no_package_is_found(self):  # mutation 21
+        # apt-file update warns and exits 0 when a Contents index times out (seen in the pinned image, #1090). The
+        # step then fails on the first library it cannot map to a package, and says which index could not be fetched.
+        log = self.stubs.tmp / "calls-contents-warn.log"
+        log.touch()
+        out = self.stubs.tmp / "out-contents-warn"
+        env = self.stubs.env(NULAVIO_INSTALL_DIR=str(self.tree), NULAVIO_DEB_IMAGE=IMAGE, TMPDIR=str(self.stubs.tmp),
+                             STUB_PODMAN="run-apt", STUB_APT_FAILS="contents-warn", STUB_LOG=str(log))  # fmt: skip
+        run = subprocess.run(["bash", str(RELEASE / "make_deb.sh"), str(out)], env=env, capture_output=True,
+                             text=True, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("make_deb: no package provides libgtk-3.so.0", run.stderr)
+        self.assertIn("W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/devel/main/Contents-amd64.lz4", run.stderr)
+        self.assertNotIn("make_deb: apt failed", run.stderr)
+        for noise in DPKG_NOISE:
+            self.assertNotIn(noise, run.stderr)
+        self.assertEqual(list(out.iterdir()), [])
 
 
 class AptCallsAreRetriedTest(unittest.TestCase):
@@ -596,6 +652,19 @@ class CheckPublishedTest(AptCalls, unittest.TestCase):
         calls = self.apt_calls(log)
         self.assertEqual(len(calls), 20)  # update and install, ten attempts
         self.assert_retried(calls)
+
+    def test_a_download_that_times_out_is_named_without_dpkgs_lines(self):  # mutation 20
+        # The short excerpt in each attempt's line is apt's error, not what dpkg printed before it.
+        log = self.stubs.tmp / "apt-download.log"
+        log.touch()
+        env = self.stubs.env(STUB_DNF=VERSION, STUB_PODMAN="run-apt", STUB_APT_FAILS="download", STUB_LOG=str(log))
+        run = subprocess.run(["bash", str(RELEASE / "check_published.sh"), VERSION], env=env, capture_output=True,
+                             text=True, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("attempt 1: apt failed (Ubuntu archive)", run.stderr)
+        self.assertIn(f"xz-utils_5.8.1-1_amd64.deb  {TIMED_OUT}", run.stderr)
+        for noise in DPKG_NOISE:
+            self.assertNotIn(noise, run.stderr)
 
     def test_a_published_source_file_that_is_not_the_reviewed_one_fails(self):
         for mode in ("changed", "fails"):

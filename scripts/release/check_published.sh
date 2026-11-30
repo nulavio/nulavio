@@ -57,7 +57,7 @@ apt_install() {
         export DEBIAN_FRONTEND=noninteractive
         net=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
         apt_log=$(mktemp)
-        apt_said() { grep -v -E "^(Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
+        apt_said() { grep -v -E "^(\(Reading database|Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
         { apt-get -qq "${net[@]}" update && apt-get -qq "${net[@]}" install -y ca-certificates; } >"$apt_log" 2>&1 \
             || { echo "apt failed (Ubuntu archive): $(apt_said 8)"; exit 5; }
         cp /nulavio.sources /etc/apt/sources.list.d/nulavio.sources
