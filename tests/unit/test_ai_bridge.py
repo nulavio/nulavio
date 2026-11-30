@@ -6035,7 +6035,7 @@ class DisconnectTest(Home):
                 (folder / GUARD_READY).write_text("")
             else:
                 launch(workspace)
-            workspace.bidi = mock.Mock()
+            workspace.bidi = self.connection = mock.Mock()
             return workspace.bidi
 
         with (
@@ -6055,8 +6055,10 @@ class DisconnectTest(Home):
         folder = self.home / "profiles" / "work"
         folder.mkdir(parents=True)
         registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
-        _target, stops = self.starting_profile(agent["id"], folder, launch_first=True)
+        target, stops = self.starting_profile(agent["id"], folder, launch_first=True)
         self.assertEqual(len(stops), 1, "the profile was stopped twice")
+        self.assertIsNone(target.bidi)  # the start's connection to the engine that stop ended closes (review of #1025)
+        self.connection.ws.close.assert_called_once()
         user_js = (folder / "user.js").read_text()
         self.assertEqual(user_js.count(TEMPORARY), 4)  # the other bridge's lines stay
         self.assertIn(f'"ag-other:{os.getpid()}"', user_js)

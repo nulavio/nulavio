@@ -994,10 +994,14 @@ class Bridge:
                 # started was stopped by that close() too: if its stop came after the engine was launched, it ended
                 # it (no process is left) and nothing more is done; a second stop of a profile, after its lock was
                 # let go, could take another bridge's temporary lines out of it (#887). If it came before, the engine
-                # launched after it runs now, and is stopped here.
+                # launched after it runs now, and is stopped here. A connection the start made to the engine while
+                # that stop waited for it to exit is all that is left of it then, and closes (review 1 of #1025).
                 held = target is self.workspace or any(t is target for t in self.profiles.values())
                 if not held and target.process is not None:
                     target.stop()
+                elif not held and target.bidi is not None:
+                    target.bidi.ws.close()
+                    target.bidi = None
                 self.close()
                 raise Cancelled()
         return engine
