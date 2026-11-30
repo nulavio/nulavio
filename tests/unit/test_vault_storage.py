@@ -4038,8 +4038,8 @@ class InterruptedMigrationTest(StorageCase):
 
     def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):
         # #1121 review: an entry put at P.plaintext-migrating between `nulavio run`'s first look and the keyring's
-        # unlock was said, then "asking for the password instead": the password is refused at the same check before it
-        # is read, and with no terminal the run ended with a second message to unlock in a terminal. Said once now.
+        # unlock was said, then "asking for the password instead": the password was read, then refused at the same
+        # check, and with no terminal the run ended with a second message to unlock in a terminal. Said once now.
         prof = profile.create("keyed")
         envelope = mock.Mock(method="os-keyring")
         password = mock.Mock(method="password")
