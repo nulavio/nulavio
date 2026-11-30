@@ -2,7 +2,8 @@
 // browser/shell/modules/NulavioProfiles.sys.mjs) against stand-ins for the engine's profile service, the lock
 // state, the Vault helper and the agent's environment, and prints, as JSON, what each case did: whether the engine's
 // own launchInstance ran, which command lines went to a running instance or started a new one, whether the unlock
-// page opened, what the Vault helper was asked, and which error code was logged. A profile can have an interrupted
+// page opened, what the Vault helper was asked, and which error code was logged. The profile panel's switchTo() runs
+// against the same stand-ins: what it answered, or the code it failed with. A profile can have an interrupted
 // protection's staged files beside it (#1023, #1033), and the helper's `status` then settles it (the launcher's
 // recover_interrupted), leaves it (a protection still running), or refuses. Used by
 // tests/unit/test_profiles_launch.py; the real engine is exercised by tests/integration/test_vault_profiles.py
@@ -19,16 +20,22 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // running: an instance of the profile answers the remote service. files: path -> "folder", "file" or "link" (a link
 // to a folder), and "/proc/<pid>" for a process that is there; targets: a link's path -> what it points to (the
 // engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once.
-const state = { driven: false, lock: "plain", running: true, files: new Map(), targets: new Map(), settle: null };
+// exitOnSend: the profile's engine exits as a command line is sent to it (it does not answer, and its process is gone).
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), settle: null };
 
 const service = {
   currentProfile: { id: "current" },
+  isEnabled: true,
+  getProfile: async id => ({ id, path: PROFILE }),
   // The engine's own SelectableProfileService.launchInstance.
   launchInstance(profile, urls) {
     state.launched.push({ id: profile.id, urls });
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
+    if (state.exitOnSend) {
+      state.files.delete("/proc/4242");
+    }
     if (!state.running) {
       throw new Error("no running instance");
     }
@@ -82,6 +89,7 @@ globalThis.ChromeUtils = {
   generateQI: () => () => {},
 };
 
+globalThis.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 0 } };
 globalThis.IOUtils = { exists: async path => state.files.has(path) };
 globalThis.Ci = { nsIFile: {} };
 globalThis.Cc = {
@@ -117,15 +125,18 @@ console.error = (...args) => {
 
 const { NulavioProfiles } = await import(pathToFileURL(process.argv[2]).href);
 NulavioProfiles.guardLaunches();
+NulavioProfiles.ensureStore = async () => {}; // the group's store is the engine's: nothing to set up here
 
 const PROFILE = "/profiles/other";
+const switchTo = () => NulavioProfiles.switchTo(7);
 const STAGING = `${PROFILE}.plaintext-migrating`;
 
 /** A launch through the engine's own path (its menus call service.launchInstance), in the given conditions. */
 // staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
 // profile open (its lock names a process that is there), "gone" when the lock was left by a crash.
-async function launch({ driven = false, lock = "plain", running = true, urls = [], staged = false, settle = null, engine = null } = {}) {
-  Object.assign(state, { driven, lock, running, settle, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
+async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
+  const { driven = false, lock = "plain", running = true, exitOnSend = false, staged = false, settle = null, engine = null } = conditions;
+  Object.assign(state, { driven, lock, running, exitOnSend, settle, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   if (engine) {
@@ -135,11 +146,20 @@ async function launch({ driven = false, lock = "plain", running = true, urls = [
       state.files.set("/proc/4242", "folder");
     }
   }
-  service.launchInstance({ id: "other", path: PROFILE }, urls);
+  const outcome = {};
+  try {
+    const answer = await start();
+    if (answer !== undefined) {
+      outcome.answer = answer;
+    }
+  } catch (e) {
+    outcome.error = e.code ?? String(e);
+  }
   for (let i = 0; i < 10; i++) {
     await flush();
   }
   return {
+    ...outcome,
     launched: state.launched.length,
     sent: state.sent,
     started: state.started,
@@ -202,6 +222,22 @@ const cases = {
   staged_moved_open: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running", urls: ["https://example.org/moved"] }),
   staged_file_open: () => launch({ staged: "file", engine: "running" }),
   staged_plain_stale_lock: () => launch({ staged: true, settle: undone, engine: "gone" }),
+  // #1043 review: open when it was looked at, its engine does not answer when it is reached (it exited, or its remote
+  // service is not there). Nothing is started beside a lock that still names a live process; once the process is
+  // gone, the profile is settled as any.
+  staged_plain_open_silent: () => launch({ staged: true, settle: undone, engine: "running", running: false }),
+  staged_moved_open_silent: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running", running: false, urls: ["https://example.org/moved"] }),
+  staged_plain_open_exits: () => launch({ staged: true, settle: undone, engine: "running", running: false, exitOnSend: true }),
+  staged_moved_open_exits_left: () => launch({ staged: true, settle: left, engine: "running", running: false, exitOnSend: true, urls: ["https://example.org/moved"] }),
+  // The profile panel and Settings (switchTo): settled before the lock state is read, and a refusal is an error they
+  // show, not "launched" (#1043 review).
+  switch_plain: () => launch({}, switchTo),
+  switch_locked: () => launch({ lock: "locked" }, switchTo),
+  switch_staged_locked_undone: () => launch({ lock: "locked", staged: true, settle: undone }, switchTo),
+  switch_staged_left: () => launch({ staged: true, settle: left }, switchTo),
+  switch_staged_tools_missing: () => launch({ staged: true }, switchTo),
+  switch_staged_file: () => launch({ staged: "file" }, switchTo),
+  switch_staged_open_silent: () => launch({ staged: true, settle: undone, engine: "running", running: false }, switchTo),
 };
 
 const results = {};

@@ -161,17 +161,79 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
 
     def test_a_staged_profile_that_is_already_open_is_reused_from_the_menus_without_the_helper(self):
-        """An engine has the profile open (its lock names a live process): reused as on main, as the chooser does, and
-        the helper is not asked, whose undo would run under that engine. A lock left by a crash is no engine."""
+        """An engine has the profile open (its lock names a live process): reused, as the chooser does, and the helper
+        is not asked, whose undo would run under that engine. Only reached through the remote service, as the
+        engine's launchInstance tries first (its window alone: the engine's activation flag), never through the
+        engine's own launch, which starts a new engine when that fails (#1043 review). A lock left by a crash is no
+        engine."""
         for name in ("staged_plain_open", "staged_file_open"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual((case["helper"], case["staged"], case["launched"]), ([], True, 1), case)
+                self.assertEqual((case["helper"], case["staged"], case["launched"], case["started"]), ([], True, 0, []), case)
+                self.assertEqual(case["sent"], [{"path": "/profiles/other", "args": ["--profiles-activate"], "activate": True}])
         case = self.cases["staged_moved_open"]
         self.assertEqual((case["helper"], case["staged"], case["started"]), ([], True, []), case)
         self.assertEqual([s["args"][:3] for s in case["sent"]], [EXPLICIT], case)
         case = self.cases["staged_plain_stale_lock"]
         self.assertEqual((case["helper"], case["staged"], case["launched"]), (["status"], False, 1), case)
+
+    def test_a_staged_profile_whose_engine_does_not_answer_is_not_started_beside_it(self):
+        """#1043 review: open when it was looked at, its engine did not answer when it was reached (it exited meanwhile,
+        or its remote service is not there). The engine's own launch, or the moved tab's fallback, then started a new
+        engine on P with the protection's files still staged. Settled again first: while the lock still names a live
+        process nothing is started (logged "migrating"); once that process is gone, it is settled as any profile."""
+        for name in ("staged_plain_open_silent", "staged_moved_open_silent"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+        case = self.cases["staged_plain_open_exits"]  # undone once its engine is gone, then started as the engine meant
+        self.assertEqual((case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 1, []), case)
+        case = self.cases["staged_moved_open_exits_left"]  # gone, and the protection still not settled: not started
+        self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
+        self.assert_nothing_started(case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+
+
+@requires_node
+class SwitchToTest(unittest.TestCase):
+    """The profile panel's "Open" and Settings' (NulavioProfiles.switchTo), against the same stand-ins."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive("profiles_launch_driver.mjs", MODULE, ROUTED_FLAG, ROUTE_BY_FLAG)
+
+    def test_a_plain_profile_is_launched_and_a_locked_one_refused_as_before(self):
+        case = self.cases["switch_plain"]
+        self.assertEqual((case.get("answer"), case["launched"], case["helper"]), ({"action": "launched"}, 1, []), case)
+        case = self.cases["switch_locked"]
+        self.assertEqual((case.get("error"), case["launched"], case["unlockPages"]), ("locked", 0, 0), case)
+
+    def test_an_interrupted_protection_is_settled_before_the_lock_state_is_read(self):
+        """#1043 review: a protection stopped after its key file was written reads as locked until `status` undoes it.
+        switchTo() read the lock state first and refused ("locked") without settling it; it settles it now, and the
+        profile, plain again, starts."""
+        case = self.cases["switch_staged_locked_undone"]
+        self.assertEqual((case.get("answer"), case["helper"], case["staged"]), ({"action": "launched"}, ["status"], False), case)
+        self.assertEqual(case["launched"], 1, case)
+
+    def test_a_refused_launch_is_an_error_the_panel_shows_not_launched(self):
+        """#1043 review: when the guard refused a staged profile (a protection running, the helper failing, a file at
+        the staging path, an open engine that does not answer), switchTo() still answered "launched", and the panel
+        and Settings said the profile was opening. It fails with "migrating" now, which both word."""
+        for name in ("switch_staged_left", "switch_staged_tools_missing", "switch_staged_file", "switch_staged_open_silent"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("error"), "migrating", case)
+                self.assertNotIn("answer", case)
+                self.assertEqual((case["launched"], case["sent"], case["started"], case["unlockPages"]), (0, [], [], 0), case)
+                self.assertTrue(case["staged"], case)
+        for locale in ("en", "pt_BR"):
+            with self.subTest(locale):
+                messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
+                words = json.loads(messages.read_text(encoding="utf-8"))
+                self.assertIn("err_migrating", words)
 
 
 @requires_node

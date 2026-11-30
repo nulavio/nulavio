@@ -1837,6 +1837,39 @@ class VaultFolderTest(StorageCase):
                         self.assertEqual(root.is_dir(), key_file)
                         self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
 
+    def test_another_file_system_at_the_profiles_folder_is_refused_before_its_engine_lock_is_read(self):
+        # #1043 review: with another file system at P (the user's bind mount of another open profile, say), P/lock is
+        # that profile's engine's. Read first, it made the settling refuse with "in-use", which a lock request goes on
+        # past (`closing`), to the engine named there and the unmount. The mount table is read first again: refused
+        # with "storage-failed" as before #1033, nothing unmounted, no process signalled, everything left as it is.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+        }
+        number = 0
+        for key_file in (False, True):
+            for call_name, call in calls.items():
+                for mounts in ("alone", "over the volume"):
+                    number += 1
+                    prof, staging = self._interrupted_protection(f"bound-{number}", key_file=key_file)
+                    (prof.path / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # a live engine's, by its lock
+                    rows = self._other_mounts(prof)[mounts]
+                    with (
+                        self.subTest(call_name, mounts=mounts, key_file=key_file),
+                        self._mount_table(*rows) as fusermount,
+                        mock.patch.object(os, "kill", wraps=os.kill) as kill,
+                    ):
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            call(prof)
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertIn("another file system", str(ctx.exception))
+                        self.assertEqual(fusermount, [])
+                        self.assertFalse([c for c in kill.call_args_list if c.args[1] != 0], kill.call_args_list)
+                        self.assertEqual(storage.mountinfo_lines(), rows)
+                        self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                        self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
+
     def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
         # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
         # profile put back, as before (with a real volume: InterruptedMigrationTest.test_a_killed_copy_is_undone_...).
@@ -2553,6 +2586,38 @@ class InterruptedMigrationTest(StorageCase):
         self.assertFalse(self.staging(path).exists())
         self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_an_engine_lock_that_cannot_be_read_is_not_taken_for_none(self):
+        """#1043 review: an I/O error reading P/lock (a damaged volume, say) made Profile.running_pid() answer as for no
+        lock, and the undo ran under whatever engine had P open. A lock that is there and cannot be read now refuses
+        ("storage-failed"), and leaves everything as it is; a lock request or the watcher still goes on."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        real = os.readlink
+
+        def readlink(target, *args, **kwargs):
+            if Path(target) == lock:
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
+            return real(target, *args, **kwargs)
+
+        prof = profile.Profile(name="work", path=path)
+        with mock.patch.object(os, "readlink", readlink):
+            for attempt in (lambda: profiles.is_encrypted(prof), lambda: self.chooser_status(path)):
+                with self.assertRaises(storage.StorageError) as ctx:
+                    attempt()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn("lock could not be read", str(ctx.exception))
+                self.assert_left(path, written, mounted=False)
+            log_lines = []
+            with mock.patch.object(log, "event", lambda name, **fields: log_lines.append((name, fields))):
+                profiles.container(prof, closing=True)
+            self.assertIn(("vault.migration-not-settled", {"profile": "work", "code": "storage-failed"}), log_lines)
+            self.assert_left(path, written, mounted=False)
+            self.assertIsNone(prof.running_pid())  # unchanged without `strict`: an unreadable lock is still none there
 
     def test_a_lock_whose_pid_another_process_got_does_not_hold_the_undo_back(self):
         """The engine crashed and a later process that is no engine got its PID (Profile.running_pid, audit V7): the
