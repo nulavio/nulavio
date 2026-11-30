@@ -13,7 +13,6 @@ the keyboard (XTest); it is skipped where Xvfb or libXtst is missing.
 from __future__ import annotations
 
 import base64
-import contextlib
 import ctypes
 import ctypes.util
 import os
@@ -131,9 +130,25 @@ class ProfileChooserTest(unittest.TestCase):
         ]  # fmt: skip
         self.fail(f"it did not lock again: lock -> {target}, running_pid {pid} (state {state}), watchers {watchers}")
 
-    def stop_instance(self, path: Path) -> None:
+    def signal_instances(self, path: Path, sig: int) -> None:
+        """Sends `sig` to each engine on `path` through a handle on its process (a pidfd), checked to be that engine once
+        the handle is held: a PID that another process got after the engine exited is never signalled (#1028 review,
+        round 3). One that exits meanwhile is what was wanted."""
         for pid in self.instances(path):
-            os.kill(pid, 15)
+            try:
+                handle = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            try:
+                if pid in self.instances(path):
+                    signal.pidfd_send_signal(handle, sig)
+            except ProcessLookupError:
+                pass
+            finally:
+                os.close(handle)
+
+    def stop_instance(self, path: Path) -> None:
+        self.signal_instances(path, signal.SIGTERM)
         self.assertTrue(harness.wait_until(lambda: not self.instances(path), timeout=30))
 
     def open_chooser(self) -> None:
@@ -530,9 +545,7 @@ class ProfileChooserTest(unittest.TestCase):
             # A failure below must not leave an engine on the copy's volume: asked to stop, then killed if it did not
             # (#1028 review, round 2). One that exits meanwhile is what was wanted.
             for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
-                for pid in self.instances(path):
-                    with contextlib.suppress(ProcessLookupError):
-                        os.kill(pid, sig)
+                self.signal_instances(path, sig)
                 if harness.wait_until(lambda: not self.instances(path), timeout=wait):
                     return
 
