@@ -407,6 +407,25 @@ RECOVERY = {
         " de novo."
     ),
 }
+# A package Nulavio only recommends (gocryptfs, the codec library) that the system's lists do not name is left out
+# without an error, and a later install of nulavio does not add it (OCR round 2 on #1085, checked in containers).
+RECOMMENDS = {
+    "README.md": (
+        "apt leaves out without an error a package that Nulavio only recommends when the lists it already has do not"
+        " name it, as on a system where `sudo apt update` never ran: gocryptfs for encrypted profiles and the system's"
+        " codec library for media are such packages, and apt names the ones it left out under `Recommended packages:`."
+        " On such a system, run `sudo apt update` before the steps; if apt named them after the install, run `sudo apt"
+        " update`, then `sudo apt remove nulavio` and `sudo apt install nulavio`, which keeps your profiles."
+    ),
+    "README.pt-BR.md": (
+        "O apt deixa de fora, sem erro, um pacote que o Nulavio só recomenda quando as listas que ele já tem não o"
+        " citam, como num sistema em que o `sudo apt update` nunca rodou: o gocryptfs, para os perfis criptografados, e"
+        " a biblioteca de codecs do sistema, para mídia, são pacotes assim, e o apt cita os que deixou de fora em"
+        " `Pacotes recomendados:` (`Recommended packages:` com o sistema em inglês). Num sistema assim, rode `sudo apt"
+        " update` antes dos passos; se o apt os citou depois da instalação, rode `sudo apt update`, depois `sudo apt"
+        " remove nulavio` e `sudo apt install nulavio`, o que mantém os seus perfis."
+    ),
+}
 
 
 class DocsTest(unittest.TestCase):
@@ -499,6 +518,9 @@ class DocsTest(unittest.TestCase):
                 # apt cannot find, or cannot download (the cached index names a file the mirror removed, a 404), is
                 # recovered the same way, and apt update refreshes them even while a broken source fails (OCR on #1085).
                 self.assertIn(RECOVERY[readme].replace("`", ""), text.replace("`", ""))
+                # Right after it: a recommended package the lists do not name is left out without an error, so the
+                # README says how to see that and how to get it (OCR round 2 on #1085).
+                self.assertIn(RECOVERY[readme] + " " + RECOMMENDS[readme], text)
                 # A test count goes stale with the next test; the README names none.
                 self.assertNotRegex(text, r"\b\d+ (tests|testes)\b")
 

@@ -1591,10 +1591,12 @@ class DownloadPagesTest(unittest.TestCase):
                 self.assertIn(readme_block.replace(readme_digest, on["sources_sha256"]), html_module.unescape(on_page))
                 self.assertNotIn("sha256sum nulavio.sources", on_page, "a digest printed for the eye gates nothing")
                 # Only Nulavio's repository is refreshed (#1084): the page gives the README's recovery for a dependency
-                # apt cannot find or cannot download from a stale system index (OCR on #1085).
+                # apt cannot find or cannot download from a stale system index (OCR on #1085), and what to do about a
+                # recommended package the system's lists do not name (OCR round 2 on #1085).
                 readme = "README.pt-BR.md" if build_site.DOWNLOAD_PAGES[page] == "pt-BR" else "README.md"
                 recovery = re.search(
-                    r"(?:If apt then|Se o apt então) .*? (?:again|de novo)\.", (ROOT / readme).read_text(encoding="utf-8")
+                    r"(?:If apt then|Se o apt então) .*? (?:keeps your profiles|mantém os seus perfis)\.",
+                    (ROOT / readme).read_text(encoding="utf-8"),
                 )
                 self.assertIsNotNone(recovery, readme)
                 self.assertIn(recovery.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
