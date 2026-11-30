@@ -990,6 +990,21 @@ class SiteTest(unittest.TestCase):
         css = (ROOT / "site" / "waitlist.css").read_text(encoding="utf-8")
         self.assertRegex(css, r"\.notice \{[^}]*display: none", "a message shows only when its fragment is the target")
         self.assertIn(".notice:target", css)
+        # The four pages keep the look they had with main's landing.css, which this sheet was cut from: its column,
+        # its bold headings, its lead and the pressed button's 1 px (OpenCodeReview round 4 on #890; their
+        # computed styles at 1280 and 390 px, light and dark, equal those of main's build).
+        for kept in (
+            "--page: 75rem;",
+            "h1 {\n  font-size: clamp(2.625rem, 1.35rem + 5.6vw, 4.75rem);\n  font-weight: 700;\n  line-height: 1.02;\n"
+            "  letter-spacing: -0.035em;\n}",
+            "h2 {\n  font-size: clamp(1.875rem, 1.4rem + 2.1vw, 2.875rem);\n  font-weight: 700;\n  line-height: 1.08;\n"
+            "  letter-spacing: -0.025em;\n}",
+            "font-size: 1.125rem;\n  line-height: 1.5;\n}",
+            ".lead { font-size: 1.3125rem; }",
+            ".btn:active { transform: translateY(1px); }",
+        ):
+            self.assertIn(kept, css)
+        self.assertNotIn(".btn-primary:active", css, "main's pressed primary button only moves")
 
     def test_pictures_shown_at_their_real_size_keep_their_pixels_inside_the_hairline(self):
         # The pages size every box with its border (border-box); a capture shown at its real size would lose 2 px

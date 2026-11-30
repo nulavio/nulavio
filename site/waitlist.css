@@ -7,7 +7,7 @@
 
 :root {
   color-scheme: light dark;
-  --page: 76rem;
+  --page: 75rem;
   --gutter: var(--nv-space-5);
   --section: clamp(4rem, 2.5rem + 6vw, 7.5rem);
   --hairline: 1px solid var(--nv-color-border-subtle);
@@ -41,16 +41,16 @@ body {
 
 h1, h2 { margin: 0; text-wrap: balance; }
 h1 {
-  font-size: clamp(2.5rem, 1.6rem + 3.8vw, 3.75rem);
-  font-weight: var(--nv-font-weight-semibold);
-  line-height: 1.04;
-  letter-spacing: -0.03em;
+  font-size: clamp(2.625rem, 1.35rem + 5.6vw, 4.75rem);
+  font-weight: 700;
+  line-height: 1.02;
+  letter-spacing: -0.035em;
 }
 h2 {
-  font-size: clamp(1.75rem, 1.35rem + 1.9vw, 2.625rem);
-  font-weight: var(--nv-font-weight-semibold);
-  line-height: 1.1;
-  letter-spacing: -0.02em;
+  font-size: clamp(1.875rem, 1.4rem + 2.1vw, 2.875rem);
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
 }
 
 p { margin: 0 0 var(--nv-space-5); }
@@ -131,9 +131,9 @@ a:focus-visible,
   outline: var(--nv-state-focusRingWidth) solid var(--nv-color-focus);
   outline-offset: var(--nv-state-focusRingOffset);
 }
+.btn:active { transform: translateY(1px); }
 .btn-primary { background: var(--nv-color-accent-default); color: var(--nv-color-accent-on); }
 .btn-primary:hover { background: color-mix(in oklab, var(--nv-color-accent-default) 86%, var(--nv-color-text-primary)); }
-.btn-primary:active { background: color-mix(in oklab, var(--nv-color-accent-default) 76%, var(--nv-color-text-primary)); }
 .btn-quiet { border-color: var(--nv-color-border-control); background: transparent; color: var(--nv-color-text-primary); }
 .btn-quiet:hover { background: color-mix(in oklab, var(--nv-color-text-primary) 8%, transparent); }
 .btn-sm { min-height: 2.5rem; padding-inline: var(--nv-space-5); font-size: 0.9375rem; }
@@ -207,7 +207,7 @@ select.field { padding-right: var(--nv-space-7); }
   margin-top: var(--nv-space-6);
   color: var(--nv-color-text-secondary);
   font-size: 1.125rem;
-  line-height: 1.55;
+  line-height: 1.5;
 }
 
 .join { max-width: 31rem; margin-top: var(--nv-space-7); }
@@ -218,7 +218,7 @@ select.field { padding-right: var(--nv-space-7); }
   .join-row { grid-template-columns: minmax(0, 1fr) auto; }
 }
 @media (min-width: 48rem) {
-  .lead { font-size: 1.1875rem; }
+  .lead { font-size: 1.3125rem; }
 }
 
 /* -- footer ---------------------------------------------------------------------------- */
