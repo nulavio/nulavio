@@ -125,9 +125,12 @@ class DialogWatcher(threading.Thread):
         that took no time (round 3 of #1044). A look started before the wait's last `LAST_LOOK` ends when that last part
         starts, so a display that hangs early still leaves a look for it; one that would start less than
         `SHORTEST_LOOK` before that part waits for it instead (round 3 of #1044).
-        "stayed open" needs a look in that last part that saw the dialog, and says when that look ended; a display that
-        last answered before it is "outcome unknown". A dialog that closes after the start of the last look that fits
-        before the deadline is "stayed open": no look by the deadline sees it close."""
+        "stayed open" needs a look started in that last part that saw the dialog, and says when that look ended; a display
+        that last answered to a look started before it is "outcome unknown" (round 4 of #1044). A dialog that closes after
+        the start of the last look that fits before the deadline is "stayed open": no look by the deadline sees it close.
+
+        A look here asks only which windows are shown, not their titles: a title lookup that runs out of the look's time
+        does not throw away a search that saw the dialog gone (round 4 of #1044)."""
         commands = [["xdotool", "windowfocus", "--sync", wid]]
         commands += [["xdotool", "type", "--window", wid, "--delay", "40", key] for key in keys[:-1]]
         commands += [["xdotool", "key", "--window", wid, keys[-1]]]
@@ -144,6 +147,7 @@ class DialogWatcher(threading.Thread):
         deadline = keys_done + CONFIRM_WAIT
         last_part = deadline - LAST_LOOK
         seen_open = None  # when the last look that answered still saw the dialog, in seconds after the keys
+        seen_late = False  # whether that look started in the last part (round 4 of #1044)
         outcome = None
         while True:
             now = time.monotonic()
@@ -152,21 +156,21 @@ class DialogWatcher(threading.Thread):
                 now = time.monotonic()
             if deadline - now < SHORTEST_LOOK:  # also after a pause that slept longer than it asked (round 2 of #1044)
                 break
-            current = self.query(timeout=last_part - now if last_part - now >= SHORTEST_LOOK else deadline - now)
+            in_last_part = last_part - now < SHORTEST_LOOK  # the pause above leaves a look SHORTEST_LOOK before it, or in it
+            current = self.query(timeout=deadline - now if in_last_part else last_part - now, titles=False)
             if current is not None and wid not in current:
                 outcome = "closed"
                 break
             looked = time.monotonic()
             if current is not None:
-                seen_open = looked - keys_done
+                seen_open, seen_late = looked - keys_done, in_last_part
             pause = min(0.3, deadline - looked - 2 * SHORTEST_LOOK)
             if pause > 0:
                 time.sleep(pause)
             elif looked == now:  # no time for a pause: the next look starts at once, unless this one took no time
                 break
         if outcome is None:
-            saw_it_late = seen_open is not None and seen_open >= CONFIRM_WAIT - LAST_LOOK
-            outcome = "stayed open" if saw_it_late else "outcome unknown"
+            outcome = "stayed open" if seen_late else "outcome unknown"
         said = {
             "stayed open": f"still open {seen_open or 0.0:.1f} s after it was confirmed",
             "outcome unknown": "outcome unknown: the X display could not be asked",
@@ -180,7 +184,7 @@ class DialogWatcher(threading.Thread):
             done = f"xdotool {self.keys_failed[wid]} timed out or could not start, and no key after it was sent"
         return f"{dialog}: {done}" + ("" if outcome == "closed" else f", {outcome}")
 
-    def query(self, timeout: float = 60) -> dict[str, str] | None:
+    def query(self, timeout: float = 60, titles: bool = True) -> dict[str, str] | None:
         """The visible windows and their titles, or None when xdotool could not ask the X display (it says why on
         stderr; a search that only finds nothing says nothing): that is not a window that closed. A look that takes
         longer than `timeout` seconds in all, or an xdotool that cannot start, is a display that could not be asked
@@ -191,16 +195,18 @@ class DialogWatcher(threading.Thread):
 
         Why the display could not be asked is noted the first time and whenever it changes, and so is the display
         answering again: a watcher that polls a display it cannot ask says so in its timeline (round 2 of #1030). The
-        time a look had is not part of the cause: in confirm() each look has less of it (#1034)."""
+        time a look had is not part of the cause: in confirm() each look has less of it (#1034).
+
+        With `titles` false only the search runs, and each window's title is "" (confirm(), round 4 of #1044)."""
         deadline = time.monotonic() + timeout
         command = "search"
         try:
             search = run(["xdotool", "search", "--onlyvisible", "--name", "."], env=self.env, timeout=timeout)
             if search.returncode < 0 or (search.returncode != 0 and search.stderr.strip()):
                 return self.unasked(f"xdotool search exited with status {search.returncode}")
-            names = {}
+            names = dict.fromkeys(search.stdout.split(), "")
             command = "getwindowname"
-            for wid in search.stdout.split():
+            for wid in names if titles else ():
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return self.unasked("the look took longer than its time", f" of {timeout:.1f} s")

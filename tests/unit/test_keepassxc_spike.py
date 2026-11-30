@@ -138,7 +138,7 @@ class WatcherTest(unittest.TestCase):
         calls = []
         rounds = iter([{"7": "KeePassXC"}, {"7": "KeePassXC - Association"}, {"7": "KeePassXC - Association"}])
 
-        def windows(timeout=60):
+        def windows(timeout=60, titles=True):
             try:
                 return next(rounds)
             except StopIteration:
@@ -158,7 +158,7 @@ class WatcherTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         rounds = iter([{"7": "KeePassXC - Association"}, {"7": "KeePassXC - Associate key"}, {"7": "KeePassXC - Associate key"}])
 
-        def windows(timeout=60):
+        def windows(timeout=60, titles=True):
             try:
                 return next(rounds)
             except StopIteration:
@@ -177,7 +177,7 @@ class WatcherTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         reads = []
 
-        def windows(timeout=60):
+        def windows(timeout=60, titles=True):
             reads.append(1)
             if len(reads) > 3:
                 watcher.stop.set()
@@ -200,7 +200,7 @@ class WatcherTest(unittest.TestCase):
         order = []
         rounds = iter([{"7": "KeePassXC - New key association request"}, {}])
 
-        def windows(timeout=60):
+        def windows(timeout=60, titles=True):
             try:
                 return next(rounds)
             except StopIteration:
@@ -258,7 +258,7 @@ class RoundOneReviewTest(unittest.TestCase):
         seen = []
         rounds = iter([{"7": "KeePassXC - New key association request"}])
 
-        def query(timeout=60):
+        def query(timeout=60, titles=True):
             try:
                 return next(rounds)
             except StopIteration:
@@ -385,7 +385,7 @@ class RoundOneReviewTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         release = threading.Event()
         rounds = iter([{"7": "KeePassXC - New key association request"}])
-        watcher.query = lambda timeout=60: next(rounds, {})
+        watcher.query = lambda timeout=60, titles=True: next(rounds, {})
 
         def confirm(wid, keys):
             release.wait(5)
@@ -408,7 +408,7 @@ class RoundOneReviewTest(unittest.TestCase):
             self.assertIsNone(watcher.query())
         with mock.patch.object(spike, "run", xdotool("")):
             self.assertEqual(watcher.query(), {})  # a search that finds nothing
-        watcher.query = lambda timeout=60: None
+        watcher.query = lambda timeout=60, titles=True: None
         with (
             mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
             on_a_clock(),
@@ -420,7 +420,7 @@ class RoundOneReviewTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         rounds = iter([{"5": "KeePassXC"}, {}, {"5": "KeePassXC"}, {}])
 
-        def query(timeout=60):
+        def query(timeout=60, titles=True):
             try:
                 return next(rounds)
             except StopIteration:
@@ -657,7 +657,7 @@ class RoundTwoReviewTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         release = threading.Event()
         rounds = iter([{"7": "KeePassXC - New key association request"}])
-        watcher.query = lambda timeout=60: next(rounds, {})
+        watcher.query = lambda timeout=60, titles=True: next(rounds, {})
 
         def confirm(wid, keys):
             release.wait(10)
@@ -677,7 +677,7 @@ class RoundTwoReviewTest(unittest.TestCase):
     def test_a_dialog_that_closed_just_after_the_last_poll_is_closed(self):
         watcher = spike.DialogWatcher({})
         looks = iter([{"7": "KeePassXC - Association"}, {}])  # the wait's last poll, then the look after it
-        watcher.query = lambda timeout=60: next(looks)
+        watcher.query = lambda timeout=60, titles=True: next(looks)
         with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock():
             self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
 
@@ -1095,7 +1095,7 @@ class ConnectLoopClaimsTest(unittest.TestCase):
         watcher.answered = Answered()
         rounds = iter([{"7": "KeePassXC - New key association request"}])
 
-        def query(timeout=60):
+        def query(timeout=60, titles=True):
             try:
                 return next(rounds)
             except StopIteration:
@@ -1196,7 +1196,7 @@ class WatcherRobustnessTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         confirmed = []
 
-        def query(timeout=60):
+        def query(timeout=60, titles=True):
             watcher.stop.set()  # stop_watcher runs while this list is read
             return {"7": "KeePassXC - New key association request", "8": "KeePassXC - Access request"}
 
@@ -1238,7 +1238,7 @@ class WatcherRobustnessTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         looks = []
 
-        def query(timeout=60):
+        def query(timeout=60, titles=True):
             looks.append(timeout)
             return {}
 
@@ -1254,7 +1254,7 @@ class WatcherRobustnessTest(unittest.TestCase):
     def test_a_watcher_that_fails_says_why_in_the_timeline(self):
         watcher = spike.DialogWatcher({})
 
-        def query(timeout=60):
+        def query(timeout=60, titles=True):
             raise subprocess.TimeoutExpired(["xdotool"], 60)
 
         watcher.query = query
@@ -1331,7 +1331,7 @@ class Pr1030RoundOneTest(unittest.TestCase):
             failed = cmd[1] == "type"
             return subprocess.CompletedProcess(cmd, 1 if failed else 0, stdout="", stderr="XGetInputFocus failed\n" * failed)
 
-        watcher.query = lambda timeout=60: {}
+        watcher.query = lambda timeout=60, titles=True: {}
         with mock.patch.object(spike, "run", run), mock.patch.object(spike.harness, "wait_until", instant_wait):
             self.assertEqual(watcher.confirm("7", [spike.KEY_NAME, "Return"]), "closed")
         self.assertEqual(sent, ["windowfocus", "type", "key"])  # what is pressed is unchanged; the failure is said
@@ -1362,7 +1362,7 @@ class Pr1030RoundTwoTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         looks = []
 
-        def query(timeout=60):
+        def query(timeout=60, titles=True):
             looks.append(timeout)
             if len(looks) == 1:
                 return {"7": self.ASSOCIATION, "8": self.ACCESS}
@@ -1603,7 +1603,7 @@ class Issue1034Test(unittest.TestCase):
         def run(cmd, stdin="", env=None, timeout=60):
             return subprocess.CompletedProcess(cmd, int(cmd[1] == "key"), stdout="", stderr=said if cmd[1] == "key" else "")
 
-        watcher.query = lambda timeout=60: {}
+        watcher.query = lambda timeout=60, titles=True: {}
         with mock.patch.object(spike, "run", run), mock.patch.object(spike.harness, "wait_until", instant_wait):
             self.assertEqual(watcher.confirm("7", [spike.KEY_NAME, "Return"]), "closed")
         note = next(line for line in watcher.timeline if "exited with status" in line)
@@ -1745,7 +1745,7 @@ class Pr1044RoundOneTest(unittest.TestCase):
     def test_a_display_that_last_answered_early_is_outcome_unknown(self):
         watcher = spike.DialogWatcher({})
         clock, answers = [0.0], iter([{"7": "KeePassXC - Association"}])
-        watcher.query = lambda timeout=60: next(answers, None)
+        watcher.query = lambda timeout=60, titles=True: next(answers, None)
         with mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)), on_a_clock(clock):
             self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
@@ -1848,7 +1848,7 @@ class Pr1044RoundThreeTest(unittest.TestCase):
         watcher = spike.DialogWatcher({})
         clock, looks = [0.0], []
 
-        def query(timeout=60):
+        def query(timeout=60, titles=True):
             looks.append(timeout)
             return {"7": "KeePassXC - Association"}
 
@@ -1962,6 +1962,70 @@ class Pr1044RoundThreeTest(unittest.TestCase):
         printed = json.loads(self.printed.getvalue())
         self.assertEqual(printed["report_write_error"], "KeyboardInterrupt()")
         self.assertIn("boom", printed["error"])
+
+
+class Pr1044RoundFourTest(unittest.TestCase):
+    """OpenCodeReview's third review on #1044 (round 4 here): each test fails on its head b2509601."""
+
+    def test_a_search_that_saw_the_dialog_gone_is_not_lost_to_a_slow_title_lookup(self):
+        # The first search hangs until the last second, and each window's title then takes 0.75 s. On b2509601 the
+        # search 14.35 s after the keys saw the dialog gone, its title lookups ran past the deadline, and the outcome
+        # was "outcome unknown". main gave every look 1 s or more and said "closed", after the deadline.
+        watcher = spike.DialogWatcher({})
+        clock, searches = [0.0], []
+
+        def run(cmd, stdin="", env=None, timeout=60):
+            if cmd[1] == "search":
+                searches.append(clock[0])
+                if len(searches) == 1:
+                    clock[0] += timeout
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                clock[0] += 0.05
+                return subprocess.CompletedProcess(cmd, 0, stdout="9" if clock[0] >= 14.2 else "7 9", stderr="")
+            if cmd[1] == "getwindowname":
+                if timeout < 0.75:
+                    clock[0] += timeout
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                clock[0] += 0.75
+                return subprocess.CompletedProcess(cmd, 0, stdout="KeePassXC", stderr="")
+            return xdotool_done(cmd)
+
+        with mock.patch.object(spike, "run", run), on_a_clock(clock):
+            self.assertEqual(watcher.confirm("7", ["Return"]), "closed")
+        self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
+        # The watcher's own looks still read the titles.
+        with mock.patch.object(spike, "run", run), on_a_clock(clock):
+            self.assertEqual(watcher.query(), {"9": "KeePassXC"})
+
+    def test_a_look_started_before_the_last_second_does_not_say_stayed_open(self):
+        # The first look saw the dialog and ended just before the last second, and confirm() read the clock just after
+        # it; every later look failed. On b2509601 that early look was the "stayed open" evidence.
+        watcher = spike.DialogWatcher({})
+        clock, reads, looks = [0.0], [], []
+
+        def monotonic():
+            if reads:
+                clock[0] += reads.pop()
+            return clock[0]
+
+        def query(timeout=60, titles=True):
+            looks.append(clock[0])
+            if len(looks) == 1:
+                clock[0] = spike.CONFIRM_WAIT - spike.LAST_LOOK - 0.0005
+                reads.append(0.001)
+                return {"7": "KeePassXC - Association"}
+            clock[0] += timeout
+            return None
+
+        watcher.query = query
+        with (
+            mock.patch.object(spike, "run", lambda cmd, **kw: xdotool_done(cmd)),
+            mock.patch.object(spike.time, "monotonic", monotonic),
+            mock.patch.object(spike.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)),
+        ):
+            self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
+        self.assertGreater(len(looks), 1)
+        self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
 
 
 if __name__ == "__main__":
