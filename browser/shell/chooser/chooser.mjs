@@ -99,24 +99,27 @@ const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
  * Whether a gocryptfs volume is mounted at `path`, alone (/proc/self/mountinfo, whose paths escape spaces and the like),
  * by the mount table's type field, as the launcher's mount_kinds (#984): another file system there (SSHFS, a bind
  * mount), alone or over or under a volume, is never the profile's open volume, and this throws. So does a table that
- * fills the bound, which may have been cut short. Either way the error says the profile is a protected one (#1096).
+ * fills the bound, which may have been cut short, and one that cannot be read.
  */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
-  const wanted = real(path);
+  // Names compared byte for byte, as the launcher's (os.fsdecode): windows-1252 gives each of the 256 bytes its own
+  // character, where UTF-8 would read a byte that is not UTF-8 as U+FFFD, as a name with U+FFFD in it (#1096 review).
+  const bytewise = new TextDecoder("windows-1252");
+  const wanted = bytewise.decode(new TextEncoder().encode(real(path)));
   const table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
   if (table.length >= MOUNT_TABLE_BYTES) {
-    throw Object.assign(new Error("the mount table is larger than it is read"), { protected: true });
+    throw new Error("the mount table is larger than it is read");
   }
   const kinds = [];
-  for (const line of new TextDecoder().decode(table).split("\n")) {
+  for (const line of bytewise.decode(table).split("\n")) {
     const [head, after = ""] = line.split(" - ");
     if (unescape(head.split(" ")[4] ?? "") === wanted) {
       kinds.push(after.split(" ")[0]);
     }
   }
   if (kinds.some(kind => kind !== "fuse.gocryptfs")) {
-    throw Object.assign(new Error("another file system is mounted at the profile's folder"), { protected: true });
+    throw new Error("another file system is mounted at the profile's folder");
   }
   return kinds.length > 0;
 }
@@ -135,7 +138,17 @@ async function lockState(path) {
     }
     return PLAIN;
   }
-  return state === UNLOCKED && !(await mounted(path)) ? LOCKED : state;
+  if (state !== UNLOCKED) {
+    return state;
+  }
+  let open;
+  try {
+    open = await mounted(path);
+  } catch (e) {
+    // Whatever stopped it, its files said it is a protected profile: the error says so (#1096 review, round 2).
+    throw Object.assign(new Error("its folder could not be checked", { cause: e }), { protected: true });
+  }
+  return open ? UNLOCKED : LOCKED;
 }
 
 /**
