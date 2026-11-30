@@ -96,10 +96,12 @@ function real(path) {
 const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
 
 /**
- * Whether a gocryptfs volume is mounted at `path`, alone (/proc/self/mountinfo, whose paths escape spaces and the like),
- * by the mount table's type field, as the launcher's mount_kinds (#984): another file system there (SSHFS, a bind
- * mount), alone or over or under a volume, is never the profile's open volume, and this throws. So does a table that
- * fills the bound, which may have been cut short, and one that cannot be read.
+ * Whether a gocryptfs volume is mounted at `path`, with no other file system there (/proc/self/mountinfo, whose paths
+ * escape spaces and the like), by the mount table's type field, as the launcher's mount_kinds (#984): another file
+ * system there (SSHFS, a bind mount), alone or over or under a volume, is never the profile's open volume, and this
+ * throws. Two volumes there read as open, as for `status` and `nulavio run`; only the helper's undo of an interrupted
+ * protection asks for one alone (#1096 review, round 3). A table that fills the bound, which may have been cut short,
+ * and one that cannot be read throw too.
  */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
@@ -524,11 +526,13 @@ export async function beforeLaunch(document, profile) {
       await loadWords();
       return await noticeDialog(document, t("unread-headline"), t("unexpected"));
     }
-    if (staged && (await running(profile.path))) {
+    if (staged && (await running(profile.path)) && (await profileLockState(profile.path).catch(() => null)) !== UNLOCKED) {
       // Already open (the Shell's profile menus started it, say): reused as on main, never settled here. The helper's
       // undo would unmount and delete P under that engine and lose what the session wrote; the launcher refuses it then
       // too (#1033). The same reading as the Shell's own profile menus (NulavioProfiles' #settled). Not atomic with the
-      // launch: it covers a profile that is open now.
+      // launch: it covers a profile that is open now. Except when it reads as unlocked: P is then the copy's volume, and
+      // its lock may be a crashed engine's, copied in, whose PID another process got (#1052). Read as locked on main,
+      // it went to the helper, which tells an engine from a reused PID: it still does (#1096 review, round 3).
       staged = null;
     }
     if (staged) {
