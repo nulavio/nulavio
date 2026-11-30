@@ -857,7 +857,8 @@ class Container:
         reads the mount table strictly, and one that cannot be read raises
         "storage-failed" (mount_check_failed), never read as unmounted, which
         skipped the unmount and told the caller the profile was locked (#1050
-        review). Everyone else reads it as before.
+        review). The folder is still made 0500 before that error, as after a
+        lock. Everyone else reads it as before.
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
@@ -872,6 +873,12 @@ class Container:
             try:
                 return self.mounted(strict=True)
             except (OSError, RuntimeError) as exc:
+                # The folder 0500 first, as the lenient look did by going on to the repair below: a detach that did
+                # happen must not leave a bare folder made writable before writable (I8), when no state lock was had
+                # to repair it on release (P.vault gone). Through a handle, not the table: with a volume still
+                # mounted there, nothing changes (#1050 review, round 3).
+                with contextlib.suppress(OSError):
+                    self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
                 raise mount_check_failed(self.mountpoint.name, exc) from None
 
         while mounted():

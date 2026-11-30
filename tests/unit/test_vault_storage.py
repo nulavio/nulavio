@@ -2009,6 +2009,58 @@ class VaultFolderTest(StorageCase):
         profiles.lock(prof)
         self.assertFalse(profiles.container(prof).mounted())
 
+    def test_a_lazy_detach_that_cannot_be_checked_still_makes_the_bare_folder_read_only(self):
+        # #1050 review, round 3: the look after a lazy detach became strict, and its storage-failed went out before
+        # unmount() made the folder under the volume 0500 again. On main that look read an unreadable table as
+        # unmounted and went on to that repair. A detach that did happen then left a bare folder made writable before
+        # (a crash, a version before U-T23) writable (I8), when no state lock could be had to repair it on release:
+        # P.vault renamed away while the profile is open. Here fusermount -u fails, the wait is 0, the real
+        # fusermount -u -z detaches the volume, and the table fails at the look after it only.
+        prof, _ = self.encrypted_profile()
+        root = storage.Container(prof.path).root
+        aside = root.with_name(root.name + ".aside")
+        bare = os.open(prof.path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)  # the folder under the volume
+        self.addCleanup(os.close, bare)
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        os.chmod(f"/proc/self/fd/{bare}", 0o700)  # writable underneath, as an older version left it
+        armed: list[bool] = []
+        real_unmount, real_read, real_run = storage.Container.unmount, Path.read_bytes, subprocess.run
+
+        def unmount(box, *args, **kwargs):
+            return real_unmount(box, *args, **{**kwargs, "wait": 0})
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name in ("fusermount3", "fusermount") and "-z" not in argv:
+                return subprocess.CompletedProcess(argv, 1, b"", b"Device or resource busy")
+            result = real_run(argv, *args, **kwargs)
+            if "-z" in argv:
+                armed.append(True)
+            return result
+
+        def read_bytes(path):
+            if armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        os.rename(root, aside)
+        try:
+            with (
+                mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                mock.patch.object(storage.subprocess, "run", side_effect=run),
+                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+                self.assertRaises(VaultError) as ctx,
+            ):
+                profiles.lock(prof, after_exit=True)
+            # Read before any other launcher call: container() repairs the folder too (secure_if_locked).
+            mode = os.stat(prof.path).st_mode & 0o777
+        finally:
+            os.rename(aside, root)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+        self.assertFalse(storage.Container(prof.path).mounted())  # the detach happened
+        self.assertEqual(mode, storage.LOCKED_MODE)
+
     def test_a_lock_of_an_open_profile_whose_vault_folder_is_gone_says_when_it_cannot_read_the_mount_table(self):
         # #1050 review, round 1: with P.vault renamed away while the profile is open, a lock looks for a gocryptfs
         # volume at P before it calls the profile plain (#970 review). That look read the table leniently: unreadable
