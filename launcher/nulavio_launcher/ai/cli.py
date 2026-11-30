@@ -59,11 +59,6 @@ def cmd(args: argparse.Namespace) -> int:
         else:
             print(f"nulavio: {exc}", file=sys.stderr)
         return 1
-    except OSError as exc:
-        if args.ai_cmd != "serve":
-            raise  # the launcher's main reports it
-        log(f"nulavio: {exc.__class__.__name__}: {exc}")  # as main would (an error closing the session), not waiting
-        return 1
 
 
 def _add(args) -> int:

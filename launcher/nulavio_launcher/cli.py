@@ -580,6 +580,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     args = build_parser().parse_args(argv)
+    report = _err
+    if getattr(args, "ai_cmd", None) == "serve":
+        from .ai.log import log
+
+        def report(message: str) -> None:  # its client may not read stderr: the line never waits for it (#1035)
+            log(f"nulavio: {message}")
+
     try:
         return args.func(args)
     except (
@@ -589,11 +596,11 @@ def main(argv: list[str] | None = None) -> int:
         paths.UnsafePathError,
         prefs_mod.PrefFileError,
     ) as exc:
-        _err(str(exc))
+        report(str(exc))
         return 1
     except KeyError as exc:
-        _err(f"unknown item: {exc}")
+        report(f"unknown item: {exc}")
         return 2
     except OSError as exc:
-        _err(f"{exc.__class__.__name__}: {exc}")
+        report(f"{exc.__class__.__name__}: {exc}")
         return 1

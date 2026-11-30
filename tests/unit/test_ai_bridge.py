@@ -6502,25 +6502,25 @@ class DisconnectTest(Home):
         log.log("y" * 10 * log.LINE)  # a line longer than one atomic write is cut
         self.assertEqual(len(os.read(read_fd, 65536)), log.LINE)
 
-    def test_serve_returns_and_its_process_exits_with_a_full_stderr(self):
-        """A tool that fails logs on the worker, and a closed stdout logs on the writer, while the client reads none of
-        stderr: serve() returns and the interpreter exits, well within the 30 s the end waits for the worker."""
+    def serve_process(self, bridge: str):
+        """`mcp.Server(Bridge()).serve()` in a process of its own, its stderr a full pipe nobody reads. It writes
+        "ended" on a marker pipe when the Bridge ends, then, once serve() has returned, "returned <lines dropped>"."""
         code = (
             "import os, sys; sys.path.insert(0, sys.argv[1])\n"
-            "from nulavio_launcher.ai import mcp\n"
+            "from nulavio_launcher.ai import log, mcp\n"
+            "mark = int(sys.argv[2])\n"
             "class Bridge:\n"
             "    def list_tools(self): return []\n"
-            "    def call(self, name, arguments, cancel): raise RuntimeError('failed')\n"
-            "    def end(self): pass\n"
+            f"{bridge}"
+            "    def end(self): os.write(mark, b'ended\\n')\n"
             "mcp.DRAIN = 0.5\n"
             "mcp.Server(Bridge()).serve()\n"
-            "os.write(int(sys.argv[2]), b'returned')\n"
+            "os.write(mark, f'returned {log._dropped}\\n'.encode())\n"
         )
         launcher = str(Path(mcp.__file__).resolve().parents[2])
         _err_r, err_w = self.full_stderr()
         out_r, out_w = os.pipe()
         mark_r, mark_w = os.pipe()
-        self.addCleanup(os.close, mark_r)
         process = subprocess.Popen([sys.executable, "-I", "-c", code, launcher, str(mark_w)], stdin=subprocess.PIPE,
                                    stdout=out_w, stderr=err_w, pass_fds=(mark_w,))  # fmt: skip
         for fd in (out_w, err_w, mark_w):
@@ -6535,30 +6535,56 @@ class DisconnectTest(Home):
 
         self.addCleanup(reap)
         out = os.fdopen(out_r, "rb", buffering=0)  # unbuffered: select() sees every line not yet read
+        marks = os.fdopen(mark_r, "rb", buffering=0)
         self.addCleanup(out.close)
-        call = req(1, "tools/call", {"name": "session_state", "arguments": {}})
-        process.stdin.write(json.dumps(INIT).encode() + b"\n" + json.dumps(call).encode() + b"\n")
-        process.stdin.flush()
-        answers = []
-        for _ in range(2):  # the answer to initialize, then the failed call's result, written after the worker's log
-            ready = select.select([out], [], [], 10)[0]
-            self.assertTrue(ready, f"no answer: {answers}")
-            answers.append(json.loads(out.readline()))
-        self.assertTrue(answers[1]["result"]["isError"], answers)
-        out.close()  # the client closes stdout too: the next answer meets it, and the writer logs why the session ends
-        started = time.monotonic()
-        process.stdin.write(json.dumps(req(2, "ping")).encode() + b"\n")
-        process.stdin.close()
+        self.addCleanup(marks.close)
+        return process, out, marks
+
+    def read_line(self, stream, what: str) -> bytes:
+        self.assertTrue(select.select([stream], [], [], 10)[0], f"no {what}")
+        return stream.readline()
+
+    def exits_soon(self, process, marks) -> bytes:
+        """Wait for the process to exit, well within the 30 s the end waits for the worker; its last marker line."""
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.fail("the process still runs with its stderr not read")
-        self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(process.returncode, 0)
-        self.assertEqual(os.read(mark_r, 64), b"returned")
+        return marks.read().splitlines()[-1]
+
+    def test_a_tool_that_fails_with_a_full_stderr_leaves_serve_free_to_return(self):
+        """The worker logs the failure, the client reads none of stderr: the result still goes out, then serve()
+        returns at the end of stdin and the process exits."""
+        process, out, marks = self.serve_process("    def call(self, name, arguments, cancel): raise RuntimeError('failed')\n")
+        call = req(1, "tools/call", {"name": "session_state", "arguments": {}})
+        process.stdin.write(json.dumps(INIT).encode() + b"\n" + json.dumps(call).encode() + b"\n")
+        process.stdin.flush()
+        self.assertEqual(json.loads(self.read_line(out, "answer to initialize"))["id"], 0)
+        result = json.loads(self.read_line(out, "result: the worker waits for its log"))
+        self.assertTrue(result["result"]["isError"], result)
+        process.stdin.close()
+        self.assertEqual(self.exits_soon(process, marks), b"returned 1")  # the worker's line, dropped
+
+    def test_a_closed_stdout_with_a_full_stderr_lets_the_process_exit(self):
+        """The writer meets a closed stdout and logs why the session ends, into a stderr nobody reads: the process
+        still exits, with no thread left holding the lock of sys.stderr that the interpreter's exit flushes."""
+        process, out, marks = self.serve_process(
+            "    def call(self, name, arguments, cancel): return {'content': [], 'isError': False}\n"
+        )
+        process.stdin.write(json.dumps(INIT).encode() + b"\n")
+        process.stdin.flush()
+        self.assertEqual(json.loads(self.read_line(out, "answer to initialize"))["id"], 0)
+        out.close()  # the client closes stdout and keeps stdin open
+        process.stdin.write(json.dumps(req(2, "ping")).encode() + b"\n")
+        process.stdin.flush()
+        self.assertEqual(self.read_line(marks, "end of the session after a closed stdout"), b"ended\n")
+        process.stdin.close()
+        self.assertEqual(self.exits_soon(process, marks), b"returned 1")  # the writer's line, dropped
 
     def test_serve_on_the_command_line_does_not_wait_for_a_full_stderr(self):
         from nulavio_launcher.ai import log
+        from nulavio_launcher.cli import main
 
         _agent, token = registry.add("Silent", "other", "restricted")
         self.stderr_on(*self.full_stderr())
@@ -6567,23 +6593,24 @@ class DisconnectTest(Home):
         server = self.enterContext(mock.patch("nulavio_launcher.ai.mcp.Server"))
         self.enterContext(mock.patch("nulavio_launcher.ai.tools.Bridge"))
         results: list = []
-        args = mock.Mock(ai_cmd="serve", headless=True)
-        thread = threading.Thread(target=lambda: results.append(ai_cli.cmd(args)), daemon=True)
+        thread = threading.Thread(target=lambda: results.append(main(["ai", "serve", "--headless"])), daemon=True)
         thread.start()
         thread.join(5)
         self.assertFalse(thread.is_alive(), "`nulavio ai serve` waited for a stderr nobody reads")
         self.assertEqual(results, [0])
         self.assertEqual(log._dropped, 1)  # the line naming the session
         with mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": "nope"}):
-            self.assertEqual(ai_cli.cmd(args), 2)
+            self.assertEqual(main(["ai", "serve"]), 2)
         self.assertEqual(log._dropped, 2)
-        # An error closing the session: reported as the launcher's main would, without waiting either.
+        # An error closing the session, which serve() raises again: main's line goes through the log too.
         server.return_value.serve.side_effect = PermissionError("the local-address file could not be removed")
-        self.assertEqual(ai_cli.cmd(args), 1)
+        self.assertEqual(main(["ai", "serve"]), 1)
         self.assertEqual(log._dropped, 4)  # the session's line and the error
-        handlers = {"list": mock.Mock(side_effect=PermissionError("denied"))}
-        with mock.patch.dict(ai_cli.HANDLERS, handlers), self.assertRaises(PermissionError):
-            ai_cli.cmd(mock.Mock(ai_cmd="list"))  # any other command leaves it to main, as before
+        handlers = {"agents": mock.Mock(side_effect=PermissionError("denied"))}
+        with mock.patch.dict(ai_cli.HANDLERS, handlers), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(main(["ai", "agents"]), 1)  # any other command prints it as before
+        self.assertEqual(err.getvalue(), "nulavio: PermissionError: denied\n")
+        self.assertEqual(log._dropped, 4)
 
 
 class ProfilesAndKeysTest(Home):
