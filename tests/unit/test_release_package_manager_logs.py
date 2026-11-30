@@ -34,6 +34,7 @@ Mutations each test below must catch (rerun them after a change to the scripts):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -48,6 +49,11 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
+
+import gpg_tool  # noqa: E402
+from gpg_tool import require, requires_gpg  # noqa: E402
+
 RELEASE = ROOT / "scripts" / "release"
 PYTHON = sys.executable
 UBUNTU = "registry.example.invalid/ubuntu:26.10@sha256:" + "0" * 64
@@ -343,13 +349,11 @@ class CheckDebTest(Retried):
                     self.assert_apt_retried(call)
 
 
-# gpg-agent mode of sign_repo.sh also runs these, and the class cleanup gpgconf (the one found at import, so a test
-# that hides gpgconf from shutil.which still stops the agent its key generation started).
+# gpg-agent mode of sign_repo.sh also runs these (tests/lib/gpg_tool.py's require() skips or fails that case).
 AGENT_TOOLS = ("gpg-connect-agent", "gpgconf")
-GPGCONF = shutil.which("gpgconf")
 
 
-@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+@requires_gpg
 class SignRepoTest(Retried):
     """sign_repo.sh, both signers: dnf's own lines in the step's log when the tools cannot be installed."""
 
@@ -375,8 +379,10 @@ class SignRepoTest(Retried):
 
     @classmethod
     def stop_agent(cls):
-        if GPGCONF:
-            subprocess.run([GPGCONF, "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
+        # Run by name, not looked up with shutil.which: a test that hides gpgconf from it still stops the agent its key
+        # generation started.
+        with contextlib.suppress(FileNotFoundError):
+            subprocess.run(["gpgconf", "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
                            check=False)  # fmt: skip
 
     def test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines(self):  # mutations 1, 2 and 3
@@ -387,9 +393,8 @@ class SignRepoTest(Retried):
         }  # fmt: skip
         for signer, extra in signers.items():
             with self.subTest(signer=signer):
-                missing = [tool for tool in AGENT_TOOLS if not shutil.which(tool)]
-                if signer == "gpg-agent" and missing:
-                    self.skipTest(f"needs {', '.join(missing)}")
+                if signer == "gpg-agent":
+                    require(self, *AGENT_TOOLS)
                 env = self.stubs.env(**extra)
                 for name in ("NULAVIO_RELEASE_MANIFEST", *(() if signer == "KMS" else ("NULAVIO_KMS_KEY_ID",))):
                     env.pop(name, None)
@@ -413,7 +418,7 @@ class SignRepoTest(Retried):
                     self.assertTrue(Path(entry).resolve().is_relative_to(root), path)
 
 
-@unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg and gpgconf")
+@requires_gpg("gpgconf")
 class TestKmsSigningTest(Retried):
     """test_kms_signing.sh (the rehearsal's kms-signing step): dnf's own lines when rpm-build cannot be installed."""
 
@@ -527,7 +532,7 @@ class StandInsTest(unittest.TestCase):
         CheckDeb.doClassCleanups()
         self.assertFalse(CheckDeb.stubs.tmp.exists())
 
-    @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg and gpgconf")
+    @requires_gpg("gpgconf")
     def test_a_signing_setup_that_fails_after_the_key_leaves_no_fixture_or_agent(self):
         class SignRepo(SignRepoTest):
             pass
@@ -549,19 +554,31 @@ class StandInsTest(unittest.TestCase):
         self.assertFalse(SignRepo.stubs.tmp.exists())
         self.assertFalse(os.path.exists(socket), socket)
 
-    @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
-    def test_the_gpg_agent_signer_is_skipped_without_its_tools(self):
-        """Each of the two hidden in turn; the reason also names the other when this machine lacks it."""
+    @requires_gpg
+    def test_the_gpg_agent_signer_is_skipped_without_its_tools_or_fails_under_the_knob(self):
+        """Each of the two hidden in turn; the reason also names the other when this machine lacks it. Under
+        NULAVIO_REQUIRE_GPG=1 (CI) the same case is an error instead (#1126)."""
         real = shutil.which
+        outside = {name: value for name, value in os.environ.items() if name != gpg_tool.KNOB}
         for hidden in ("gpg-connect-agent", "gpgconf"):  # not AGENT_TOOLS: a tool dropped from it must still be hidden
-            with self.subTest(hidden=hidden):
-                lacking = [tool for tool in ("gpg-connect-agent", "gpgconf") if tool == hidden or not real(tool)]
-                result = unittest.TestResult()
-                with mock.patch.object(shutil, "which", lambda name, hidden=hidden: None if name == hidden else real(name)):
-                    test = SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")
-                    unittest.TestSuite([test]).run(result)
-                self.assertEqual((result.errors, result.failures), ([], []))
-                self.assertEqual([reason for _, reason in result.skipped], [f"needs {', '.join(lacking)}"])
+            lacking = [tool for tool in ("gpg-connect-agent", "gpgconf") if tool == hidden or not real(tool)]
+            for knob in ({}, {gpg_tool.KNOB: "1"}):
+                with self.subTest(hidden=hidden, knob=knob):
+                    result = unittest.TestResult()
+                    with (
+                        mock.patch.dict(os.environ, outside | knob, clear=True),
+                        mock.patch.object(shutil, "which", lambda name, hidden=hidden: None if name == hidden else real(name)),
+                    ):
+                        test = SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")
+                        unittest.TestSuite([test]).run(result)
+                    self.assertEqual(result.failures, [])
+                    if knob:
+                        self.assertEqual(result.skipped, [])
+                        self.assertEqual(len(result.errors), 1, result.errors)
+                        self.assertIn(f"{gpg_tool.KNOB}=1 but {', '.join(lacking)} not on PATH", result.errors[0][1])
+                    else:
+                        self.assertEqual(result.errors, [])
+                        self.assertEqual([reason for _, reason in result.skipped], [gpg_tool.reason(lacking)])
 
     def test_a_folder_that_cannot_run_the_stand_ins_fails_rather_than_reach_the_host_podman(self):
         """A noexec TMPDIR, modelled by a stand-in left without its execute bit: a shell would skip it and run the

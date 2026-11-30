@@ -78,6 +78,7 @@ from test_openpgp_sign import FAKE_AWS, secret_numbers, spki  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import networking_fixture  # noqa: E402
+from gpg_tool import requires_gpg  # noqa: E402
 from verify_firefox_release import SIGNING_SUBKEYS  # noqa: E402
 
 PYTHON = sys.executable
@@ -276,7 +277,7 @@ class AptCalls:
                 self.assertLessEqual(int(options.get(f"Acquire::{method}::Timeout", "0")) or 999, 60, call)
 
 
-@unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgv"), "needs gpg and gpgv")
+@requires_gpg("gpgv")
 class SignAptRepoTest(AptCalls, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -559,7 +560,7 @@ class PublishReleaseTest(RehearsalRepo, unittest.TestCase):
         command = [self.repo / "scripts/release/publish_release.sh", out, fpr, self.tmp / f"{out.name}-stage"]
         return subprocess.run(["bash", *map(str, command)], env=env, capture_output=True, text=True, check=False)
 
-    @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+    @requires_gpg
     def test_a_rehearsal_without_its_deb_is_refused_before_anything_is_staged(self):  # mutation 7
         run = self.publish(self.rehearsal("no-deb", with_deb=False))
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
@@ -573,7 +574,7 @@ class PublishReleaseTest(RehearsalRepo, unittest.TestCase):
         self.assertTrue((self.tmp / "with-deb-stage" / "github").is_dir(), run.stderr)
         self.assertNotEqual(run.returncode, 0)
 
-    @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+    @requires_gpg
     def test_a_build_that_offers_pairing_is_not_published_without_the_signed_companion(self):  # mutation 10
         # ADR 0005's release order and ADR 0014: the page that offers to pair a phone ships with the app.
         prefs = self.repo / "browser/branding/nulavio/pref/firefox-branding.js"
@@ -706,7 +707,7 @@ class CheckPublishedTest(AptCalls, unittest.TestCase):
                 self.assertIn("the published dnf", run.stderr)
 
 
-@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+@requires_gpg
 class SignScriptsNeedACheckedRehearsalTest(RehearsalRepo, unittest.TestCase):
     """sign_repo.sh and sign_apt_repo.sh, run by hand, sign only what publish_release.sh would (#292)."""
 

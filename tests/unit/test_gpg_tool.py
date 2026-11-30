@@ -1,0 +1,283 @@
+"""#1126: the unit tests that drive the host's GnuPG fail, never skip, in CI.
+
+`requires_gpg` and `require` (tests/lib/gpg_tool.py) skip such a test where `gpg` (or a tool it also needs) is
+missing, and fail it under NULAVIO_REQUIRE_GPG=1, which CI's unit job sets. No unit test may look a GnuPG tool up on
+its own: a `shutil.which("gpg")` of a module's own ignores the knob and would skip silently on a runner without GnuPG
+(I12).
+
+What this cannot see: a test that reaches gpg without looking it up first (a script it runs, a mixin's helper) and has
+no gate at all. It would fail where gpg is missing, not skip, which is the safe side; the per-file counts below keep the
+gates of #1126 from being dropped.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import ClassVar
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
+
+import gpg_tool  # noqa: E402
+from child_env import child_env  # noqa: E402
+from gpg_tool import KNOB, TOOLS, require, requires_gpg  # noqa: E402
+
+UNIT = ROOT / "tests" / "unit"
+# The one class left with a gate of its own, until #890 (which rewrites test_site.py) has landed; then it goes through
+# requires_gpg too and this entry goes (#1126). The test below fails when that class changes, so the entry cannot stay.
+PENDING = {"test_site.py": {"DownloadPagesTest": 'skipUnless(shutil.which("gpg"), "gpg is not installed")'}}
+
+
+def own_gpg_lookups(source: str) -> list[str]:
+    """Each `which(<GnuPG tool>)` call (shutil.which, or a bare which), as its source text."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (
+            (isinstance(func, ast.Attribute) and func.attr == "which") or (isinstance(func, ast.Name) and func.id == "which")
+        ):
+            continue
+        first = node.args[:1] + [k.value for k in node.keywords if k.arg == "cmd"]
+        if any(isinstance(a, ast.Constant) and a.value in TOOLS for a in first):
+            found.append(ast.get_source_segment(source, node) or ast.dump(node))
+    return found
+
+
+def own_gpg_gates(source: str) -> dict[str, str]:
+    """Class or function name -> its decorator that looks a GnuPG tool up itself, as source text without `unittest.`."""
+    gates = {}
+    for node in ast.walk(ast.parse(source)):
+        for deco in getattr(node, "decorator_list", []):
+            text = ast.get_source_segment(source, deco) or ""
+            if own_gpg_lookups(text):
+                gates[node.name] = text.removeprefix("unittest.")
+    return gates
+
+
+def gated(source: str) -> int:
+    """How many tests go through the helper: each `requires_gpg` decorator, bare or called, and each `require(` call."""
+    count = 0
+    for node in ast.walk(ast.parse(source)):
+        for deco in getattr(node, "decorator_list", []):
+            target = deco.func if isinstance(deco, ast.Call) else deco
+            if isinstance(target, ast.Name) and target.id == "requires_gpg":
+                count += 1
+        if isinstance(node, ast.Call):
+            func = node.func
+            if (isinstance(func, ast.Name) and func.id == "require") or (
+                isinstance(func, ast.Attribute) and func.attr == "require" and getattr(func.value, "id", "") == "gpg_tool"
+            ):
+                count += 1
+    return count
+
+
+class NoUnitTestGatesOnGpgByItselfTest(unittest.TestCase):
+    def test_no_unit_test_looks_a_gnupg_tool_up_by_itself(self):
+        found = {}
+        for path in sorted(UNIT.glob("test*.py")):
+            if path.name == "test_gpg_tool.py":  # its own examples below
+                continue
+            source = path.read_text(encoding="utf-8")
+            lookups = own_gpg_lookups(source)
+            if lookups:
+                gates = own_gpg_gates(source)
+                # A lookup outside a decorator (a runtime check) shows as such.
+                outside = len(lookups) - sum(len(own_gpg_lookups(gate)) for gate in gates.values())
+                found[path.name] = gates | ({"(outside a decorator)": f"{outside} of {lookups}"} if outside else {})
+        self.assertEqual(found, PENDING)
+
+    def test_the_gates_of_1126_go_through_the_helper(self):
+        """Not vacuous: the classes and tests the issue lists, each still gated, through the helper."""
+        known = {
+            "test_signatures.py": 2,
+            "test_openpgp_sign.py": 2,
+            "test_release_script_protections.py": 4,
+            "test_kms_import_key.py": 1,
+            "test_release_manifest.py": 1,
+            "test_ai_review.py": 1,
+            "test_release_package_manager_logs.py": 5,
+        }
+        for module, count in known.items():
+            with self.subTest(module):
+                self.assertGreaterEqual(gated((UNIT / module).read_text(encoding="utf-8")), count)
+
+    def test_the_detectors_flag_a_lookup_of_its_own_and_leave_the_rest(self):
+        source = (
+            "import shutil, unittest\n"
+            "from shutil import which\n"
+            "@unittest.skipUnless(shutil.which('gpg') and shutil.which('gpgv'), 'needs gpg')\n"
+            "class Own(unittest.TestCase):\n    pass\n"
+            "class Inside(unittest.TestCase):\n"
+            "    def test(self):\n        if which(cmd='gpgconf'):\n            pass\n"
+            "@requires_gpg\nclass Bare(unittest.TestCase):\n    pass\n"
+            "@requires_gpg('gpgconf')\nclass Called(unittest.TestCase):\n"
+            "    @requires_gpg('gpgv')\n    def test(self):\n        require(self, 'gpg-connect-agent')\n"
+            "        gpg_tool.require(self)\n"
+            "class Other(unittest.TestCase):\n    def test(self):\n        shutil.which('git'); shutil.which(tool)\n"
+        )
+        self.assertEqual(sorted(own_gpg_lookups(source)), ["shutil.which('gpg')", "shutil.which('gpgv')", "which(cmd='gpgconf')"])
+        self.assertEqual(own_gpg_gates(source), {"Own": "skipUnless(shutil.which('gpg') and shutil.which('gpgv'), 'needs gpg')"})
+        self.assertEqual(gated(source), 5)
+
+
+def _probe() -> type[unittest.TestCase]:
+    # Built here so that discovery does not collect it.
+    class Probe(unittest.TestCase):
+        ran: ClassVar[list[str]] = []
+
+        @classmethod
+        def setUpClass(cls):
+            cls.ran.append("setUpClass")
+
+        def test_it(self):
+            self.ran.append("test")
+
+    return Probe
+
+
+class RequiresGpgTest(unittest.TestCase):
+    """The three forms, with GnuPG there or not, with the knob unset, empty, "0" or "1"."""
+
+    def environment(self, knob: str | None):
+        outside = {name: value for name, value in os.environ.items() if name != KNOB}
+        return mock.patch.dict(os.environ, outside | ({} if knob is None else {KNOB: knob}), clear=True)
+
+    def which(self, lacking: set[str]):
+        return mock.patch.object(
+            gpg_tool.shutil, "which", side_effect=lambda name: None if name in lacking else f"/usr/bin/{name}"
+        )
+
+    def run_class(self, lacking: set[str], knob: str | None, *tools: str) -> tuple[unittest.TestResult, list[str]]:
+        with self.environment(knob), self.which(lacking):
+            cls = requires_gpg(*tools)(_probe()) if tools else requires_gpg(_probe())
+        result = unittest.TestResult()
+        unittest.defaultTestLoader.loadTestsFromTestCase(cls).run(result)
+        return result, cls.ran
+
+    def run_method(self, lacking: set[str], knob: str | None, *tools: str) -> tuple[unittest.TestResult, list[str]]:
+        ran = []
+        with self.environment(knob), self.which(lacking):
+
+            class Probe(unittest.TestCase):
+                @requires_gpg(*tools)
+                def test_called(self):
+                    ran.append("called")
+
+                @requires_gpg
+                def test_bare(self):
+                    ran.append("bare")
+
+                def test_untouched(self):
+                    ran.append("untouched")
+
+        result = unittest.TestResult()
+        unittest.defaultTestLoader.loadTestsFromTestCase(Probe).run(result)
+        return result, sorted(ran)
+
+    def run_require(self, lacking: set[str], knob: str | None, *tools: str) -> tuple[unittest.TestResult, list[str]]:
+        ran = []
+
+        class Probe(unittest.TestCase):
+            def test_it(self):
+                ran.append("before")
+                with self.subTest("tools"):
+                    require(self, *tools)
+                    ran.append("inside")
+                ran.append("after")
+
+        result = unittest.TestResult()
+        with self.environment(knob), self.which(lacking):  # require() decides when the test runs
+            unittest.defaultTestLoader.loadTestsFromTestCase(Probe).run(result)
+        return result, ran
+
+    def test_with_gnupg_each_form_runs_as_written(self):
+        for knob in (None, "1"):
+            with self.subTest(knob=knob):
+                result, ran = self.run_class(set(), knob)
+                self.assertEqual((result.testsRun, result.skipped, result.errors), (1, [], []))
+                self.assertEqual(ran, ["setUpClass", "test"])
+                result, ran = self.run_method(set(), knob, "gpgconf")
+                self.assertTrue(result.wasSuccessful())
+                self.assertEqual((result.skipped, ran), ([], ["bare", "called", "untouched"]))
+                result, ran = self.run_require(set(), knob, "gpgv")
+                self.assertTrue(result.wasSuccessful())
+                self.assertEqual((result.skipped, ran), ([], ["before", "inside", "after"]))
+
+    def test_without_gnupg_and_without_the_knob_each_form_skips(self):
+        for knob in (None, "", "0"):
+            with self.subTest(knob=knob):
+                result, ran = self.run_class({"gpg"}, knob)
+                self.assertTrue(result.wasSuccessful())
+                self.assertEqual(
+                    ([reason for _, reason in result.skipped], ran), (["needs gpg (CI sets NULAVIO_REQUIRE_GPG=1)"], [])
+                )
+                result, ran = self.run_method({"gpgconf"}, knob, "gpgconf")
+                self.assertTrue(result.wasSuccessful())
+                self.assertEqual([reason for _, reason in result.skipped], [f"needs gpgconf (CI sets {KNOB}=1)"])
+                self.assertEqual(ran, ["bare", "untouched"])  # only the method that needs gpgconf
+                result, ran = self.run_require({"gpg", "gpgv"}, knob, "gpgv")
+                self.assertTrue(result.wasSuccessful())
+                self.assertEqual([reason for _, reason in result.skipped], [f"needs gpg, gpgv (CI sets {KNOB}=1)"])
+                self.assertEqual(ran, ["before", "after"])  # only the subTest is skipped
+
+    def test_without_gnupg_under_the_knob_each_form_fails(self):
+        result, ran = self.run_class({"gpgconf"}, "1", "gpgconf")
+        self.assertEqual((result.skipped, ran), ([], []))
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn(f"{KNOB}=1 but gpgconf not on PATH: ", result.errors[0][1])
+        self.assertIn("setUpClass", str(result.errors[0][0]))  # the class fails, not one of its tests
+        result, ran = self.run_method({"gpg"}, "1", "gpgconf")
+        self.assertEqual((result.skipped, ran), ([], ["untouched"]))
+        self.assertEqual(len(result.errors), 2)
+        for _, trace in result.errors:
+            self.assertIn(f"{KNOB}=1 but gpg not on PATH: ", trace)
+        result, ran = self.run_require({"gpg-connect-agent"}, "1", "gpg-connect-agent", "gpgconf")
+        self.assertEqual((result.skipped, ran), ([], ["before", "after"]))
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn(f"{KNOB}=1 but gpg-connect-agent not on PATH: ", result.errors[0][1])
+
+    def test_a_tool_the_gate_does_not_know_fails_at_once(self):
+        """A misspelt tool would otherwise never be found, and the test would skip for good."""
+        with self.assertRaisesRegex(ValueError, "'gpg2'"):
+            requires_gpg("gpg2")
+        with self.assertRaisesRegex(ValueError, "'gpgv '"):
+            gpg_tool.missing("gpgv ")
+        self.assertEqual(TOOLS[0], "gpg")
+
+
+class ImportsOnItsOwnTest(unittest.TestCase):
+    def test_each_module_that_uses_the_helper_imports_without_the_runner(self):
+        """With only tests/unit on the path (as `unittest discover -s tests/unit` gives) and an empty PATH, each module
+        that uses the helper imports: it finds tests/lib itself, and no gate stops it at import before the knob can
+        fail it."""
+        modules = [p.stem for p in sorted(UNIT.glob("test*.py")) if "gpg_tool import" in p.read_text(encoding="utf-8")]
+        self.assertIn("test_release_package_manager_logs", modules)
+        self.assertGreaterEqual(len(modules), 8)
+        with tempfile.TemporaryDirectory() as empty:
+            env = child_env({"PATH": empty, KNOB: "1"})
+            for module in modules:
+                with self.subTest(module):
+                    code = f"import sys; sys.path.insert(0, {str(UNIT)!r}); import {module}"
+                    run = subprocess.run([sys.executable, "-I", "-c", code], env=env, capture_output=True, text=True, timeout=120)
+                    self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+
+
+class CiRequiresGpgTest(unittest.TestCase):
+    def test_the_unit_job_sets_the_knob(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        step = ci.split("      - name: Unit tests\n", 1)[1].split("      - name: ", 1)[0]
+        self.assertIn("run: python3 -I tests/run.py unit\n", step)
+        self.assertIn(f'{KNOB}: "1"', step)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,10 +13,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "upstream"))
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import signatures  # noqa: E402
 import verify_claude_code_release as verify_cc  # noqa: E402
 import verify_firefox_release as verify_ff  # noqa: E402
+from gpg_tool import requires_gpg  # noqa: E402
 
 P = "3D802B4BCE10F4BAF205DD4C2B18015146E64414"  # pinned primary (throwaway)
 CUR = "DA08803AFFEAB887CF6D0706FF9C724CE57530D6"  # allowed signing subkey
@@ -87,7 +89,7 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(self.check(sig("GOODSIG", CUR).replace("[GNUPG:] NEWSIG\n", "")), CUR)
 
 
-@unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "gpg not installed")
+@requires_gpg("gpgconf")
 class RealGpgTest(unittest.TestCase):
     """Throwaway keys: a pinned primary with a current and an expired signing subkey, and an attacker's key."""
 
@@ -157,7 +159,7 @@ class RealGpgTest(unittest.TestCase):
             signatures.verify(tampered, signature, self.tmp / "key", self.primary, {self.current})
 
 
-@unittest.skipUnless(shutil.which("gpg"), "gpg not installed")
+@requires_gpg
 class PinnedKeysTest(unittest.TestCase):
     def keys_in(self, key: Path) -> dict[str, str]:
         """Fingerprint -> gpg validity letter ('r' revoked, 'e' expired, '-' fine) of each key in the file."""

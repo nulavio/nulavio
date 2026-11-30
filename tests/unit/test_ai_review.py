@@ -23,11 +23,13 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
 sys.path.insert(0, str(ROOT / "scripts" / "upstream"))
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import ai_review_api  # noqa: E402
 import ai_review_failure  # noqa: E402
 import ai_review_input  # noqa: E402
 import verify_claude_code_release as verify_cc  # noqa: E402
+from gpg_tool import requires_gpg  # noqa: E402
 
 WORKFLOW = (ROOT / ".github" / "workflows" / "ai-review.yml").read_text()
 INSTRUCTIONS = (ROOT / ".github" / "ai-review" / "instructions.md").read_text()
@@ -702,7 +704,7 @@ class ReviewInputTest(unittest.TestCase):
             self.assertEqual(target.read_text(), "status=ready\nschema={}\n")
 
 
-@unittest.skipUnless(shutil.which("gpg"), "gpg not installed")
+@requires_gpg
 class VerifyClaudeCodeReleaseTest(unittest.TestCase):
     def verify(self, manifest: Path = FIXTURES / "manifest.json", version: str = "2.1.318", platform: str = "linux-x64"):
         return verify_cc.verify_manifest(
