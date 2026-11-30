@@ -139,6 +139,14 @@ pref("sidebar.main.tools", "opentabs,bookmarks,history,passwords");
 // No Mozilla theme picker in the add-ons manager (Mozilla artwork).
 pref("browser.aboutaddons.novaThemesPickerEnabled", false);
 
+// No drag-to-pin card at the top of the vertical tab list (#925). Since the
+// 161 engine it shows in every window of a new profile, until the person
+// closes it or pins a tab, with Mozilla's fox artwork and sample icons of
+// third-party sites (browser/components/sidebar/sidebar-pins-promo.mjs). True
+// is the value the engine writes when the card is closed; pinning tabs, by
+// dragging them or from the tab menu, works as before.
+pref("sidebar.verticalTabs.dragToPinPromo.dismissed", true);
+
 // No default shortcuts on the engine's home page (about:home): the list comes
 // from Remote Settings and starts with "Add-ons for Firefox". Sites the person
 // visits still appear there.
@@ -171,6 +179,17 @@ pref("browser.preferences.experimental.hidden", true);
 pref("extensions.getAddons.showPane", false);
 pref("extensions.htmlaboutaddons.recommendations.enabled", false);
 pref("browser.preferences.moreFromMozilla", false);
+// No feature tips from Mozilla's messaging system (#929): Settings' "Recommend
+// features as you browse" is off. Firefox 161 removed the pref that kept the
+// tab group tips off (browser.tabs.groups.onboardingCallouts.enabled), and the
+// tips load Mozilla's artwork from its CDN
+// (firefox-settings-attachments.cdn.mozilla.net/main-workspace/ms-images/,
+// browser/components/asrouter/modules/FeatureCalloutMessages.sys.mjs); this is
+// the one switch left for them and for every other feature tip. The
+// DisableFirefoxStudies policy in distribution/policies.json already sets it off
+// and locks it; this default keeps it off if that policy ever goes, and is what
+// Track A seeds (baseline.js). Tab groups work as before.
+pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false);
 
 // UX3H M-1: no Mozilla privacy-notice tab (mozilla.org) on the first launch.
 // The engine opens it to tell people that data is sent to Mozilla; Nulavio

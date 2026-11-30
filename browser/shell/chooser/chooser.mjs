@@ -19,7 +19,11 @@
 
    Whether a profile is protected, and locked, is read from its files and the mount table (lockState
    below), not asked of the Vault's tools: they are optional (gocryptfs, FUSE, libsodium), and a profile
-   without a password opens the same with or without them.
+   without a password opens the same with or without them. The one exception is a profile with an interrupted
+   protection beside it (P.plaintext-migrating, #1023): the helper's `status` settles that first, as the launcher's
+   own commands do, and without the tools, or with the staged files still there afterwards, it is not started. That
+   folder is looked for first, and anything but a folder there is not handed to the helper: it is refused. A profile
+   that is running already is reused as it is, without the helper, whose undo would run under its engine (#1033).
 
    It talks to the same Vault helper as the unlock page (NulavioVault.helper: `status`, `unlock`), and
    its words are the unlock page's, in Fluent (l10n/<locale>/nulavio/chooser.ftl). The phone is not
@@ -51,7 +55,7 @@ const IDS = [
   "unlocking", "no-master-key", "wrong-password", "wrong-recovery", "recovery-malformed", "recovery-required",
   "keyring-unavailable", "unavailable-headline", "storage-missing", "gone-headline", "gone", "unread-headline", "unexpected",
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
-  "must-choose", "agent-headline", "agent-window",
+  "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating",
 ];
 let l10n = null;
 const words = new Map();
@@ -109,6 +113,41 @@ async function lockState(path) {
     return PLAIN;
   }
   return state === UNLOCKED && !(await mounted(path)) ? LOCKED : state;
+}
+
+/**
+ * What is at `P.plaintext-migrating`: null when nothing is, "folder" for a real folder (not a link), "other" for
+ * anything else. A folder there is the profile's files set aside by a protection that was started and not settled
+ * (storage.encrypt_existing). Its folder then reads as plain before `P.vault` is written, as unlocked while the copy's
+ * volume stays mounted after a killed launcher (#1023), and as unreadable before its key file is: none may be started
+ * as it reads. Anything else there is not a protection's, and the helper's undo would take it for the profile's files.
+ */
+function staging(path) {
+  const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+  file.initWithPath(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
+  if (!file.exists()) {
+    return null;
+  }
+  return !file.isSymlink() && file.isDirectory() ? "folder" : "other";
+}
+
+/**
+ * Whether an engine has the profile at `path` open now: its lock symlink names a process, "<ip>:+<pid>", that is
+ * still there. The same reading as NulavioProfiles' #running (its profile menus), which is private to that module.
+ * A lock left by a crash names a process that is gone; anything that cannot be read is taken as not running.
+ */
+async function running(path) {
+  try {
+    const lock = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    lock.initWithPath(PathUtils.join(path, "lock"));
+    if (!lock.isSymlink()) {
+      return false;
+    }
+    const pid = /:\+(\d+)$/.exec(lock.target)?.[1];
+    return Boolean(pid) && (await IOUtils.exists(`/proc/${pid}`));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -425,6 +464,52 @@ export async function beforeLaunch(document, profile) {
       console.error("Nulavio chooser: launch agent-window");
       await loadWords();
       return await noticeDialog(document, t("agent-headline"), t("agent-window"));
+    }
+    let staged;
+    try {
+      // Before the lock state: a protection that finishes while that is read is still seen as one (#1028 review).
+      staged = staging(profile.path);
+    } catch (e) {
+      console.error("Nulavio chooser: lock state", e);
+      await loadWords();
+      return await noticeDialog(document, t("unread-headline"), t("unexpected"));
+    }
+    if (staged && (await running(profile.path))) {
+      // Already open (the Shell's profile menus started it, say): reused as on main, never settled here. The helper's
+      // undo would unmount and delete P under that engine and lose what the session wrote; the launcher refuses it then
+      // too (#1033). The same reading as the Shell's own profile menus (NulavioProfiles' #settled). Not atomic with the
+      // launch: it covers a profile that is open now.
+      staged = null;
+    }
+    if (staged) {
+      // A protection left unsettled beside it (#1023): the helper's `status` settles it first (the launcher's
+      // recover_interrupted: undone, or finished) or refuses, as the launcher's own commands do. Never started meanwhile.
+      await loadWords();
+      if (staged !== "folder") {
+        return await noticeDialog(document, t("migrating-headline"), t("migrating")); // not the helper's to undo
+      }
+      try {
+        await status(profile);
+      } catch (e) {
+        console.error("Nulavio chooser: interrupted protection", e);
+        if (UNAVAILABLE.has(e?.code ?? "")) {
+          return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
+        }
+        // It could not be settled (another file system at P, say).
+        return await noticeDialog(document, t("migrating-headline"), t("migrating"));
+      }
+      let still;
+      try {
+        still = staging(profile.path);
+      } catch {
+        still = "other";
+      }
+      if (still) {
+        // Still there after `status`: a protection is running now (its lock was held), or it was left as it was.
+        // Started now, the engine would run on a folder or a half-copied volume that the protection is still to change.
+        return await noticeDialog(document, t("migrating-headline"), t("migrating"));
+      }
+      // Settled: read now, as any profile (undone, it is plain; finished, it is locked and asked for below).
     }
     let state;
     try {

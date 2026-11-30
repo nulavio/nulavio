@@ -38,9 +38,36 @@ RECOVERED = {
 }
 
 
-def container(prof: profile.Profile) -> Container:
-    # Every launcher path that touches a protected profile comes here first.
-    outcome = recover_interrupted(prof.path)
+def container(prof: profile.Profile, *, closing: bool = False) -> Container:
+    # Every launcher path that touches a protected profile comes here first, and P.vault is checked before anything
+    # in it is looked for. Put back with a broader mode (0644: nothing in it can be looked up by name), it is made
+    # 0700. A link (one that leads nowhere too), not a folder or another user's is refused ("storage-failed"): a
+    # broken restore, never a profile that is not protected, whose files `nulavio run` would write (#954). A missing
+    # one is a plain profile. Only `closing` (a lock request, the watcher) goes on past a refusal, so that an open
+    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then.
+    try:
+        Container(prof.path).check_root()
+    except storage.UnsafeVaultPath as exc:
+        if not closing:
+            raise
+        log.event("vault.folder-refused", profile=prof.name, code=exc.code)
+        # Nothing is settled or repaired through it (an interrupted protection or new key, the bare folder's mode,
+        # a maintenance mount): each would look through the link, and a failure there would stop the lock before
+        # the unmount. The unmount makes the bare folder read-only itself (#964 review).
+        return Container(prof.path)
+    try:
+        outcome = recover_interrupted(prof.path)
+    except (storage.UnsafeVaultPath, storage.EngineOnProfile) as exc:
+        # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
+        # Or an engine has the profile open, or its lock cannot be read (#1033, #1043 review), and the undo would
+        # delete what it uses: the copy stays until it is gone. Only `closing` (a lock request, the watcher) goes on,
+        # so that an open profile is still closed (#952 review, round 3). Every other call refuses: is_encrypted()
+        # going on would read the profile as plain and empty, with the person's files left in staging (#952 review,
+        # round 4).
+        if not closing:
+            raise
+        log.event("vault.migration-not-settled", profile=prof.name, code=exc.code)
+        outcome = None
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
         print("nulavio: " + RECOVERED[outcome].format(name=prof.name), file=sys.stderr)  # never stdout: a helper's protocol
@@ -117,13 +144,25 @@ def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code:
 
 
 def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, after_exit: bool = False) -> None:
-    """End the profile's engine instance (only with force) and unmount.
+    """End the profile's engine instance (only with force) and unmount. A plain profile (no P.vault) has nothing
+    to lock: this raises "not-encrypted" and unmounts nothing, whatever is mounted at its folder (#970).
 
     `after_exit`: the engine has just exited (supervised run); give its helper
     processes time to close files, then detach the volume regardless.
     """
-    box = container(prof)
-    if not box.mounted():
+    box = container(prof, closing=True)
+    try:
+        # Strict reads of the mount table, here and in the unmount below: one that cannot be read (ENOMEM) is not
+        # taken for nothing mounted, which did nothing and told the caller the profile was locked while its volume
+        # stayed open (#1050), nor for no volume at a P.vault that is gone, which said the profile was not protected
+        # (#1050 review).
+        plain = _plain(box, strict=True)
+        mounted = not plain and box.mounted(strict=True)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
+        raise storage.mount_check_failed(prof.name, exc) from None
+    if plain:
+        raise VaultError("not-encrypted", f"profile '{prof.name}' is not protected: there is nothing to lock")
+    if not mounted:
         return
     pid = prof.running_pid()
     if pid:
@@ -136,17 +175,46 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         if prof.running_pid():
             raise profile.ProfileInUse(f"profile '{prof.name}' did not close in {wait:.0f} s")
     if after_exit:
-        outcome = _unmount_unless_taken(box, prof, wait=60.0)
+        outcome = _unmount_unless_taken(box, prof, wait=60.0, strict=True)
         if outcome == "taken":
             raise profile.ProfileInUse(f"profile '{prof.name}' was opened again while it was being locked; it stays unlocked")
         if outcome == "busy":
             raise storage.StorageError("busy", "another change to this profile is in progress")
     else:
-        box.unmount()
+        box.unmount(strict=True)
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
 
 
-def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float) -> str:
+def _plain(box: Container, *, strict: bool = False) -> bool:
+    """Whether the profile has no P.vault at all: a plain profile, which has nothing to lock. Whatever is mounted at
+    its folder then is the user's own file system (SSHFS, say), and a lock request or the watcher leaves it mounted
+    and the folder's mode as it is (#970). Only a P.vault that is not there makes a profile plain: one that is there
+    in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock as
+    before: the top mount at P is unmounted. Nor does a gocryptfs volume mounted at P, visible or covered: a P.vault
+    renamed or deleted while the profile is open leaves its decrypted volume there, and the lock runs as before (#970
+    review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
+    in P.vault is looked at. P.vault is looked up again after the mount table shows no volume: one put back while a
+    watcher unmounted the volume meanwhile is a protected profile, now locked, not a plain one (#996 review).
+    `strict`, for a lock: a mount table that cannot be read raises its OSError instead of reading as no volume, which
+    called a profile whose P.vault is gone, its volume still open, not protected (#1050 review); the watcher reads it
+    leniently (#1059)."""
+    try:
+        os.lstat(box.root)
+    except FileNotFoundError:
+        if box.gocryptfs_mounted(strict=strict):
+            return False
+        try:
+            os.lstat(box.root)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return False
+
+
+def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float, strict: bool = False) -> str:
     """Lock a profile whose engine has gone, unless one takes it meanwhile: "locked", "taken" (an engine took the
     profile before the volume could go: it stays mounted, and the caller follows that engine or says so), or
     "busy" (the state lock could not be had: a change, or an agent's engine starting, holds it).
@@ -167,7 +235,7 @@ def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float)
         if prof.running_pid():
             return "taken"
         try:
-            box.unmount(wait=wait, lazy_after=True, unless=prof.running_pid)
+            box.unmount(wait=wait, lazy_after=True, unless=prof.running_pid, strict=strict)
         except storage.StorageError as exc:
             if exc.code == "in-use":
                 return "taken"
@@ -180,7 +248,17 @@ def status(prof: profile.Profile) -> dict:
     if not box.vault_path.exists():
         return {"profile": prof.name, "encrypted": False}
     vault = box.load_vault()
-    mounted = box.mounted()
+    # Never a copy nothing checked as this profile's methods (#1048). While the profile is open, the volume's record
+    # checks it, as an unlock of the open profile does: its own copy is then shown (#1061 review). Asked before the
+    # mount table's read below, which must still find the volume alone at P: a lock in between reads as locked, and
+    # a locked profile never shows such a copy (round 2).
+    vouched = vault.unchecked_copy and box.records(vault)
+    # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
+    # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
+    # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.
+    mounted, other = box.mount_kinds()  # one read of the mount table: never two flags from two moments (#1011 review)
+    if vault.unchecked_copy and not (vouched and mounted and not other):
+        vault.check_shown()
     running = bool(mounted and prof.running_pid())
     pending = vault.pending_recovery_code()
     unconfirmed = pending["new"] if pending else None  # a new recovery code not typed back yet (#187)
@@ -188,6 +266,7 @@ def status(prof: profile.Profile) -> dict:
         "profile": prof.name, "encrypted": True, "locked": not mounted, "running": running,
         # Unlocked with no engine: left open by `nulavio vault unlock` or by a crash.
         "open_without_engine": mounted and not running,
+        **({"other_mount": True} if other else {}),
         "methods": [{"id": e.id, "method": e.method, "label": e.label, "created": e.created,
                      **({"unconfirmed": True} if e.id == unconfirmed else {})} for e in vault.envelopes()],
         "protection": vault.protection_states(),
@@ -361,7 +440,9 @@ def autolock(prof: profile.Profile, *, grace: float = 120.0, poll: float = 0.5) 
     it exits, then unmounts. An engine that took the lock and was gone again
     between two looks ends the wait too (#277). Returns what happened, for the log.
     """
-    box = container(prof)
+    box = container(prof, closing=True)
+    if _plain(box):
+        return "not-encrypted"  # nothing of this profile's to lock: another file system mounted at P stays (#970)
     deadline = time.monotonic() + grace
     seen = _LockSeen(prof.path)
     reason = "closed"

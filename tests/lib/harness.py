@@ -25,6 +25,7 @@ from __future__ import annotations
 import http.server
 import os
 import shutil
+import shlex
 import signal
 import struct
 import subprocess
@@ -321,6 +322,7 @@ class FixtureServer:
 
     def __init__(self):
         self.hits: list[str] = []
+        self.times: list[float] = []  # time.monotonic() of each hit, in the order of `hits`
         self.agents: dict[str, str] = {}  # path (without the query) -> the User-Agent header it was last asked with
         self.cookies: dict[str, str | None] = {}  # path (without the query) -> the Cookie header it was last asked with
         self._lock = threading.Lock()
@@ -330,6 +332,7 @@ class FixtureServer:
             def do_GET(self):
                 with outer._lock:
                     outer.hits.append(self.path)
+                    outer.times.append(time.monotonic())
                     outer.agents[self.path.partition("?")[0]] = self.headers.get("User-Agent", "")
                     outer.cookies[self.path.partition("?")[0]] = self.headers.get("Cookie")
                 if self.path.startswith("/slow-page"):
@@ -374,6 +377,7 @@ class FixtureServer:
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 with outer._lock:
                     outer.hits.append(self.path)
+                    outer.times.append(time.monotonic())
                 body, ctype, _extra = outer.route(self.path)
                 self.send_response(200 if body is not None else 404)
                 self.send_header("Content-Type", ctype)
@@ -734,6 +738,11 @@ class FixtureServer:
         with self._lock:
             return sum(1 for hit in self.hits if hit == path)
 
+    def hit_times(self, path: str) -> list[float]:
+        """time.monotonic() of each request whose path (including the query string) equals ``path``."""
+        with self._lock:
+            return [when for hit, when in zip(self.hits, self.times, strict=True) if hit == path]
+
     def __enter__(self):
         self.thread.start()
         return self
@@ -766,14 +775,7 @@ class Session:
                 shutil.copy2(xpi, target / xpi.name)
 
     def nulavio(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        done = subprocess.run(
-            [str(ROOT / "bin" / "nulavio"), *args],
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
+        done = run_captured([str(ROOT / "bin" / "nulavio"), *args], env=self.env, timeout=300)
         if check and done.returncode != 0:
             raise NulavioCallFailed(args, done)
         return done
@@ -785,7 +787,7 @@ class Session:
     def prepare(self) -> list[str]:
         self.nulavio("setup", "--yes", "--profile", self.profile_name, *self.setup_args)
         dry = self.nulavio("run", "--dry-run", "--profile", self.profile_name, *self.run_args)
-        command = dry.stdout.strip().split()
+        command = engine_command(dry.stdout)
         prefs = dict(TEST_PREFS)
         prefs["browser.download.dir"] = str(self.downloads)
         lines = [f'user_pref("{k}", {self._js(v)});' for k, v in prefs.items()]
@@ -795,11 +797,17 @@ class Session:
 
     @staticmethod
     def _js(value) -> str:
+        """A value for a `user_pref` line. A string goes in double quotes with a backslash, a quote and every control
+        character escaped (the prefs parser reads `\\n`, `\\r` and `\\uNNNN`), so a path under a TMPDIR that holds
+        a line feed or a carriage return stays on its line and comes back whole (#1006). NUL has no escape there."""
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, int):
             return str(value)
-        return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+        text = str(value)
+        if "\0" in text:
+            raise ValueError("a pref string cannot hold NUL")
+        return '"' + text.translate(_JS_ESCAPES) + '"'
 
     def start(self) -> Marionette:
         command = self.prepare()
@@ -854,6 +862,46 @@ class Session:
         return int(self.client.chrome("return Services.appinfo.processID;"))
 
 
+# The escapes `Session._js` writes: a backslash and a double quote, and each control character (C0, DEL and C1), of
+# which the prefs parser reads `\n` and `\r` by name and the rest as `\uNNNN`. U+2028 and U+2029 too: with U+0085 they
+# are where `str.splitlines` (the launcher's reader) breaks a line.
+_JS_ESCAPES = {
+    **{c: f"\\u{c:04x}" for c in (*range(1, 0x20), *range(0x7F, 0xA0), 0x2028, 0x2029)},
+    ord("\\"): "\\\\",
+    ord('"'): '\\"',
+    ord("\n"): "\\n",
+    ord("\r"): "\\r",
+}
+
+
+def run_captured(
+    argv: list[str], *, env: dict[str, str], timeout: float, input: str | None = None, check: bool = False
+) -> subprocess.CompletedProcess:
+    """Run `argv` and return what it wrote as text, read as bytes and decoded as a path is (`os.fsdecode`). With
+    `text=True` the output goes through universal newlines, which turn a carriage return into a line feed, so an
+    argument of `nulavio run --dry-run` that holds one (from TMPDIR or NULAVIO_ENGINE) came back as a different
+    path (#1006). `input`, if given, is sent encoded the same way."""
+    done = subprocess.run(
+        argv,
+        env=env,
+        input=None if input is None else os.fsencode(input),
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    out, err = os.fsdecode(done.stdout), os.fsdecode(done.stderr)
+    if check and done.returncode != 0:
+        raise subprocess.CalledProcessError(done.returncode, done.args, out, err)
+    return subprocess.CompletedProcess(done.args, done.returncode, out, err)
+
+
+def engine_command(dry_run_stdout: str) -> list[str]:
+    """The engine command that `nulavio run --dry-run` printed, as an argument list. The launcher quotes it for a
+    POSIX shell (`shlex.join`), so a path with a space in it, under a TMPDIR that has one, stays one argument
+    (#956)."""
+    return shlex.split(dry_run_stdout)
+
+
 class NulavioCallFailed(AssertionError):
     """A `nulavio` call the harness needed failed. A CalledProcessError hides what the command said;
     this carries its exit status and the end of its stderr (#257), so an intermittent failure in CI
@@ -898,6 +946,17 @@ PROFILE_TEST_PREFS = {
 }
 
 
+_DBUS_UNESCAPED = frozenset(b"-_/.\\*0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def dbus_address(socket: Path) -> str:
+    """The D-Bus address of a Unix socket. Outside ``[-0-9A-Za-z_/.\\*]`` each byte of the path is written ``%XX``, as
+    the D-Bus specification requires; unescaped, a space (from a TMPDIR that has one) made the address invalid and the
+    private bus never listened (#956). Escaped this way it holds no XML markup either."""
+    value = "".join(chr(b) if b in _DBUS_UNESCAPED else f"%{b:02x}" for b in os.fsencode(socket))
+    return f"unix:path={value}"
+
+
 def private_bus_config(socket: Path) -> str:
     """A session bus with no service directories: nothing on it is ever auto-started,
     so a test sees exactly the services it starts itself."""
@@ -905,7 +964,7 @@ def private_bus_config(socket: Path) -> str:
         '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"'
         ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
         "<busconfig><type>session</type>"
-        f"<listen>unix:path={socket}</listen><auth>EXTERNAL</auth>"
+        f"<listen>{dbus_address(socket)}</listen><auth>EXTERNAL</auth>"
         '<policy context="default"><allow send_destination="*" eavesdrop="true"/>'
         '<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>\n'
     )
@@ -968,7 +1027,7 @@ class GeckoProfileSession:
         daemon = shutil.which("dbus-daemon")
         if daemon is None:
             return  # remote delivery then falls back to starting the binary (profile lock decides)
-        address = f"unix:path={self.tmp / 'run' / 'bus'}"
+        address = dbus_address(self.tmp / "run" / "bus")
         config = private_bus_config(self.tmp / "run" / "bus")
         (self.tmp / "dbus.conf").write_text(config)
         self.bus = subprocess.Popen(
@@ -989,23 +1048,31 @@ class GeckoProfileSession:
         )
 
     @staticmethod
-    def enable_marionette(profile_dir: Path) -> None:
-        """Test-only prefs for a disposable profile (Marionette on a random port)."""
-        lines = [f'user_pref("{k}", {Session._js(v)});' for k, v in PROFILE_TEST_PREFS.items()]
+    def enable_marionette(profile_dir: Path, first_run: bool = False) -> None:
+        """Test-only prefs for a disposable profile (Marionette on a random port).
+
+        `first_run`: leave the first-run sequence as a new profile has it, instead of marking it finished."""
+        prefs = {k: v for k, v in PROFILE_TEST_PREFS.items() if not (first_run and k == "nulavio.firstrun.done")}
+        lines = [f'user_pref("{k}", {Session._js(v)});' for k, v in prefs.items()]
         with open(Path(profile_dir) / "user.js", "a", encoding="utf-8") as handle:
             handle.write("// test harness overlay (disposable profile only)\n" + "\n".join(lines) + "\n")
 
-    def start(self) -> Marionette:
+    def start(self, *urls: str, first_run: bool = False) -> Marionette:
+        """Create the profile and start it. `urls` go on the command line, as a link from another app that starts
+        the browser; `first_run` keeps the first-run sequence on (see `enable_marionette`)."""
         self._start_private_bus()
         self.profile_dir.parent.mkdir(parents=True)
         created = self._run("-CreateProfile", f"{self.name} {self.profile_dir}")
         if not self.profile_dir.is_dir():
             raise RuntimeError(f"-CreateProfile failed: {created.stderr[-400:]}")
-        self.enable_marionette(self.profile_dir)
+        if first_run:
+            self.enable_marionette(self.profile_dir, first_run=True)
+        else:  # the one-argument call the site tools' overrides take (capture_site.py, record_site.py)
+            self.enable_marionette(self.profile_dir)
         engine_log = os.environ.get("NULAVIO_TEST_ENGINE_LOG")
         output = open(engine_log, "ab") if engine_log else subprocess.DEVNULL  # noqa: SIM115
         self.process = subprocess.Popen(
-            [str(self.engine.path), "-P", self.name],
+            [str(self.engine.path), "-P", self.name, *urls],
             env=self.env,
             stdout=output,
             stderr=output,
@@ -1079,21 +1146,150 @@ class GeckoProfileSession:
                 self.process.wait(timeout=10)
             self.process = None
 
+    STOP_WAIT = 30.0  # seconds for the session's processes to be gone after SIGKILL
+
     def cleanup(self) -> None:
-        self.stop()
+        """Ends the session, in this order (#1038): its processes stopped, those the browser started too (other
+        profiles, an engine on a Vault volume) and their child processes; then each volume mounted under its folder
+        unmounted; only then its temporary tree removed. A volume unmounted first was refused as busy under an engine
+        still on it, and a kill that came after never retried it: the volume stayed mounted (its gocryptfs daemon has
+        the runner's HOME, not the session's, so no kill reaches it). A volume still mounted at the end, or a process
+        of the session still there, is not removed under: the tree is left and this raises, naming them. An error of
+        `stop()` (an engine that no longer answers) does not skip the rest."""
+        try:
+            self.stop()
+        finally:
+            self.client = None
+            processes = self.stop_processes()
+            mounts = self.unmount_volumes()
+            if processes or mounts:
+                raise RuntimeError(
+                    f"the session's clean-up left processes {processes} and still mounted {mounts}, so its folder is kept"
+                )
+            for dirpath, _dirs, _files in os.walk(self.tmp):
+                os.chmod(dirpath, 0o700)  # a locked volume's folder is 0500
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def is_session_process(self, pid: int) -> bool:
+        """Whether `pid` runs with this session's HOME (an exact entry of its environment); never this process."""
+        if pid == os.getpid():
+            return False
+        try:
+            environ = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            return False  # gone, or not ours to read
+        return f"HOME={self.env['HOME']}".encode() in environ.split(b"\0")
+
+    def session_processes(self) -> list[int]:
+        """Every process with this session's HOME: the engines it started, those the browser started itself, their
+        child processes and the private bus."""
+        return sorted(int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and self.is_session_process(int(e.name)))
+
+    def processes_left(self) -> list[int]:
+        """The session's processes (`session_processes`), and those this object started whose handle it still holds,
+        not reaped: one whose environment cannot be read is still left (#1046 review, round 2). A process of the
+        session that is not dumpable (a Vault helper) and that this object did not start is not seen (#1055)."""
+        kept = {started.pid for started in (self.bus, self.process) if started is not None}
+        return sorted(set(self.session_processes()) | kept)
+
+    def stop_processes(self) -> list[int]:
+        """SIGKILL to every process of the session, each through a handle checked to be that process (`signal_checked`),
+        again at each look until none is left or `STOP_WAIT` passes; the ones this object started are then reaped. A
+        handle is let go only once its process is reaped, so a later clean-up can still reap it. Returns the processes
+        left: those of the session, and those this object started and could not reap (#1046 review, round 1)."""
         if self.bus is not None:
             self.bus.kill()
-            self.bus.wait(timeout=10)
-            self.bus = None
-        for entry in Path("/proc").iterdir():  # instances started by the browser itself
-            if not entry.name.isdigit():
+
+        def gone() -> bool:
+            pids = self.session_processes()
+            if pids:
+                signal_checked(pids, signal.SIGKILL, self.is_session_process)
+            return not pids
+
+        wait_until(gone, timeout=self.STOP_WAIT)
+        for name in ("bus", "process"):
+            started = getattr(self, name)
+            if started is None:
                 continue
             try:
-                if f"HOME={self.env['HOME']}".encode() in (entry / "environ").read_bytes():
-                    os.kill(int(entry.name), signal.SIGKILL)
-            except OSError:
-                continue
-        shutil.rmtree(self.tmp, ignore_errors=True)
+                started.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                continue  # kept, not reaped
+            setattr(self, name, None)
+        return self.processes_left()
+
+    UNMOUNT_PASSES = 4  # passes over the volumes under the session's folder, while each one unmounts something
+
+    def unmount_volumes(self) -> list[str]:
+        """Unmounts each file system mounted under the session's folder (the Vault volumes its profiles made), deepest
+        first, found in the mount table: a volume whose `P.vault` a test renamed is still found, and nothing is walked
+        through a mount. Nothing is tried while a process of the session is left (`processes_left`, asked before each
+        attempt and before the detach), so never under an engine still on it; otherwise a plain unmount, then a lazy detach if
+        that keeps failing. The table is read again after each pass, and another pass made while the last one took a
+        mount away: one mounted over another at the same place, or one mounted meanwhile, gets its own attempt
+        (#1046 review, round 1). Returns every mount point still under the folder in the last read; a table that
+        cannot be read raises (`mount_rows`)."""
+        from nulavio_launcher.vault import storage
+
+        top = str(self.tmp.resolve()) + os.sep
+
+        def under() -> list[tuple[int, str]]:
+            return [(mount_id, point) for mount_id, point in mount_rows() if point.startswith(top)]
+
+        rows = under()
+        for _ in range(self.UNMOUNT_PASSES):
+            if not rows:
+                break
+            for mountpoint in sorted({point for _id, point in rows}, key=len, reverse=True):
+                try:
+                    storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.processes_left()))
+                except (storage.StorageError, OSError, subprocess.SubprocessError):
+                    continue  # judged below, from the mount table
+            before, rows = rows, under()
+            if not {mount_id for mount_id, _p in before} - {mount_id for mount_id, _p in rows}:
+                break  # nothing went: another pass would only wait as long again
+        return sorted({point for _id, point in rows}, key=len, reverse=True)
+
+
+MOUNTINFO = Path("/proc/self/mountinfo")
+
+
+def mount_rows() -> list[tuple[int, str]]:
+    """(mount ID, mount point) of each row of the mount table, the point decoded as the Vault decodes it. Unlike the
+    launcher's reader, which is empty when the table cannot be read, a read that fails raises here, and so does an
+    empty table: a session's clean-up must not take that for "nothing mounted" and remove its folder through a live
+    volume (#1046 review, round 1)."""
+    from nulavio_launcher.paths import unescape_mount_field
+
+    rows = []
+    for line in MOUNTINFO.read_bytes().split(b"\n"):
+        fields = line.split(b" ")
+        if len(fields) > 4:
+            rows.append((int(fields[0]), unescape_mount_field(fields[4])))
+    if not rows:
+        raise OSError(f"{MOUNTINFO} has no mount")
+    return rows
+
+
+def signal_checked(pids, sig: int, is_it) -> list[int]:
+    """Sends `sig` to each of `pids` through a handle on its process (a pidfd), and only when `is_it(pid)` still holds
+    once the handle is held: a PID that another process got after the one meant exited is never signalled (#1028
+    review, round 3; #1038). One that exits meanwhile is what was wanted. Returns the PIDs signalled."""
+    signalled = []
+    for pid in pids:
+        try:
+            handle = os.pidfd_open(pid)
+        except ProcessLookupError:
+            continue
+        try:
+            if is_it(pid):
+                signal.pidfd_send_signal(handle, sig)
+                signalled.append(pid)
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(handle)
+    return signalled
 
 
 def descendants(pid: int) -> list[int]:

@@ -36,20 +36,20 @@
   </picture>
 </p>
 
-O Nulavio é um navegador de código aberto para Linux, compilado a partir do código-fonte do Firefox com a assinatura da Mozilla conferida. Ele bloqueia anúncios e rastreadores desde a primeira abertura, mantém cada parte da sua vida num perfil próprio, cifra os perfis que você protege e não envia nada a servidores próprios: não há telemetria nem conta Nulavio.
+O Nulavio é um navegador de código aberto para Linux, compilado a partir do código-fonte do Firefox com a assinatura da Mozilla conferida. Ele bloqueia rastreadores desde a primeira abertura e anúncios assim que o uBlock Origin se instala e carrega as listas dele, mantém cada parte da sua vida num perfil próprio, cifra os perfis que você protege e não envia nada a servidores próprios: não há telemetria nem conta Nulavio.
 
 ## Destaques
 
 - **Protegido antes do primeiro clique.** uBlock Origin com avisos de cookies, de newsletter e de notificações escondidos, proteção contra rastreamento no modo Estrito, só HTTPS, Global Privacy Control e Google Safe Browsing já vêm ligados num perfil novo. As leituras de canvas e WebGL mudam de um site para outro, e as páginas não veem suas fontes extras nem a sua placa de vídeo ([o que uma página consegue ler](docs/research/fingerprinting.md)).
 - **Um perfil para cada parte da sua vida.** Pessoal, trabalho, banco e pesquisa, cada um numa instância própria, com seus cookies, logins e extensões. Links de outros programas e endereços digitados abrem no perfil que as suas regras mandarem.
 - **Perfis cifrados no disco, e a chave é sua.** Um perfil protegido abre com a senha dele, um código de recuperação ou o login do computador. Não existe chave mestra, nem para o Nulavio ([ADR 0006](docs/adr/0006-nulavio-vault.md)).
-- **Você fica sabendo do que mudou por fora.** O Nulavio Guard compara cada abertura com a anterior: extensões, autoridades certificadoras, módulos de segurança, configurações de proteção, `user.js`. Você desfaz ou mantém cada mudança.
+- **Você fica sabendo do que mudou por fora.** O Nulavio Guard compara cada abertura com a anterior: extensões, autoridades certificadoras, módulos de segurança, configurações de proteção, `user.js`. Você mantém cada mudança, ou a desfaz quando o Guard consegue; no caso do `user.js`, ele mostra o arquivo para você corrigir.
 - **IA que vai só até onde você deixa.** Conecte Claude Code, Codex ou qualquer cliente MCP. Cada agente trabalha num perfil só dele, com as permissões que você der, registro de atividade e parada de emergência ([ADR 0007](docs/adr/0007-ai-bridge.md)).
 - **E mais:** o seu gerenciador de senhas (Proton Pass, Bitwarden, KeePassXC ou o do próprio navegador), sugestões de busca só dos buscadores que você permitir, DNS à sua escolha, downloads que nunca abrem um programa pelo navegador, links que abrem a página num trecho destacado (com uma versão limpa, sem parâmetros de rastreamento; não em PDFs), tela dividida (duas abas lado a lado, pelo menu da aba; a barra de endereço diz o site do lado em foco), grupos de abas (com nome e cor, nunca nas cores que indicam um alerta; voltam com a sessão), integração com o KDE Plasma e os portais do desktop, português e inglês.
 
 ## Status
 
-**Alpha.** A alpha pública, agora na [v160.0-0.2](https://github.com/nulavio/nulavio/releases/tag/v160.0-0.2) (Firefox 160.0, uma atualização de segurança da v160.0-0.1), já saiu para o **Fedora**, por um repositório dnf assinado; o Ubuntu (APT) vem depois. Desbloquear um perfil pelo celular chega no próximo release, junto com o app Nulavio Companion no F-Droid; a chave de segurança FIDO2 fica para depois da 1.0 e aparece no navegador como "ainda não disponível". Os [critérios de release](docs/product/release-criteria.md) mostram o que está pronto e o que falta, e o [roadmap](docs/product/roadmap.md), as fases.
+**Alpha.** A alpha pública, agora na <!--release-->[v161.0-0.1](https://github.com/nulavio/nulavio/releases/tag/v161.0-0.1)<!--/release-->, já saiu para o **Fedora** e o **Ubuntu**, por repositórios dnf e APT assinados. Um perfil pode ser desbloqueado pelo celular com o app Nulavio Companion para Android, que vem com cada release (ainda não está no F-Droid); a chave de segurança FIDO2 fica para depois da 1.0 e aparece no navegador como "ainda não disponível". Os [critérios de release](docs/product/release-criteria.md) mostram o que está pronto e o que falta, e o [roadmap](docs/product/roadmap.md), as fases.
 
 O Nulavio acompanha o canal de releases do Firefox e busca publicar cada atualização de segurança do Firefox em até 24 horas, 72 no máximo ([política de atualização](docs/architecture/update-policy.md)).
 
@@ -61,6 +61,19 @@ No Fedora 44 ou mais novo, x86_64:
 sudo dnf config-manager addrepo --from-repofile=https://nulavio.net/rpm/nulavio.repo
 sudo dnf install nulavio
 ```
+
+No Ubuntu 24.04 ou mais novo, x86_64:
+
+```sh
+(d=$(mktemp -d) && cd "$d" &&
+  curl -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources &&
+  echo 'f77857a1515bcf9cb07a5e213f0525e36784e1d47bafb700f9d3e158fc537745  nulavio.sources' | sha256sum --check &&
+  sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&
+  sudo apt-get -o APT::Update::Error-Mode=any update &&
+  sudo apt install nulavio)
+```
+
+Os passos rodam num subshell, então o seu terminal fica na pasta em que estava. Eles rodam numa pasta nova que só a sua conta abre (`mktemp -d`; eles param se ela não puder ser criada), então nenhuma outra conta troca o arquivo entre a verificação e a instalação. O `sha256sum --check` os interrompe se o arquivo não tiver exatamente esse SHA-256, e o `Error-Mode=any` os interrompe quando o apt não consegue atualizar um repositório, em vez de instalar pela lista que já tinha. O arquivo traz a chave pública citada logo abaixo, e o apt só aceita do repositório do Nulavio o que ela assinou; como em qualquer fonte do apt, porém, outro repositório que você adicionou e que ofereça um `nulavio` mais novo levaria a melhor ([R83](docs/security/residual-risks.md)).
 
 Os pacotes e os metadados do repositório são assinados com a chave OpenPGP `298A 9093 BAAB B26F 79BB  29F4 BF47 E5FA 9EDB 8DB1` ([chave pública](https://nulavio.net/keys/nulavio-packages.asc)). Cada [release](https://github.com/nulavio/nulavio/releases) vem com um SBOM CycloneDX e um `SHA256SUMS` assinado. Outros sistemas: [entre na lista de espera](https://nulavio.net/) e você recebe um e-mail quando o seu for suportado.
 
@@ -99,7 +112,7 @@ python3 -I tests/run.py unit          # sem motor, sem rede
 python3 -I tests/run.py integration   # o motor de verdade, sem janela
 ```
 
-A suíte de integração controla o navegador de verdade pelo Marionette: 363 testes no build do Firefox 160; os que precisam de rede, de um celular ou de uma janela visível rodam sob demanda.
+A suíte de integração controla o navegador de verdade pelo Marionette; os testes que precisam de rede, de um celular ou de uma janela visível rodam sob demanda.
 
 ## Documentação
 

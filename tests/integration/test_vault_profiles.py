@@ -56,15 +56,14 @@ class EncryptedLauncherProfileTest(unittest.TestCase):
         self.box = storage.Container(self.profile_dir)
 
     def nulavio(self, *args, stdin: str = "") -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [str(ROOT / "bin" / "nulavio"), *args], env=self.env, input=stdin, capture_output=True, text=True, timeout=300
-        )
+        # As bytes, not text=True, so a carriage return in the engine's path from the dry run comes back whole (#1006).
+        return harness.run_captured([str(ROOT / "bin" / "nulavio"), *args], env=self.env, input=stdin, timeout=300)
 
     def test_profile_data_is_unreadable_when_locked(self):
         created = self.nulavio("vault", "create", "work", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
         self.assertEqual(created.returncode, 0, created.stderr)
         self.assertEqual(self.nulavio("vault", "unlock", "work", "--password-stdin", stdin=PASSWORD + "\n").returncode, 0)
-        command = self.nulavio("run", "--dry-run", "--profile", "work").stdout.strip().split()
+        command = harness.engine_command(self.nulavio("run", "--dry-run", "--profile", "work").stdout)
         prefs = dict(harness.TEST_PREFS)
         with open(self.profile_dir / "user.js", "a", encoding="utf-8") as handle:
             handle.write("".join(f"user_pref({k!r}, {harness.Session._js(v)});\n".replace("'", '"') for k, v in prefs.items()))
@@ -153,11 +152,7 @@ class LockedGroupProfileTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         try:
-            if cls.box.mounted():
-                cls.box.unmount()
-            for top in (cls.box.root, cls.path):
-                for dirpath, _d, _f in os.walk(top):
-                    os.chmod(dirpath, 0o700)
+            # The engines first, those on a volume too, then each volume, then the folder (harness, #1038).
             cls.session.cleanup()
         finally:
             cls.server.__exit__(None, None, None)

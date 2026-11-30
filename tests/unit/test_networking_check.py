@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -282,7 +283,10 @@ class CheckTest(TreeCase):
         self.assertIn("found 0", self.refused())
 
     def test_config_status_is_read_and_never_run(self):
-        self.config.write_text("import os\nos.system('touch " + str(self.tmp / "ran") + "')\n" + CONFIG % "")
+        # The path goes in as a Python literal of a shell-quoted command, so any TMPDIR keeps config.status valid Python
+        # whose run would make the marker (#1004).
+        touch = f"touch {shlex.quote(str(self.tmp / 'ran'))}"
+        self.config.write_text(f"import os\nos.system({touch!r})\n" + CONFIG % "")
         os.utime(self.config, (time.time() - 60,) * 2)
         self.assertEqual(self.check()["result"], "passed")
         self.assertFalse((self.tmp / "ran").exists())

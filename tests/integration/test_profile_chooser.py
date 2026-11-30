@@ -17,6 +17,7 @@ import ctypes
 import ctypes.util
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from vault_interrupt import INTERRUPTED_MIGRATION
 
 from nulavio_launcher import profile
 from nulavio_launcher.vault import sodium, storage
@@ -55,17 +57,8 @@ class ProfileChooserTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        try:
-            for path in cls.session.tmp.rglob("*.vault"):
-                mountpoint = path.with_name(path.name[: -len(".vault")])
-                box = storage.Container(mountpoint)
-                if box.mounted():
-                    box.unmount()
-            for dirpath, _d, _f in os.walk(cls.session.tmp):
-                os.chmod(dirpath, 0o700)
-            cls.session.cleanup()
-        except Exception:  # the mounts could not be cleared: the session still goes
-            cls.session.cleanup()
+        # The engines first, those on a volume too, then each volume, then the folder (harness, #1038).
+        cls.session.cleanup()
 
     # -- helpers -------------------------------------------------------------------
 
@@ -102,11 +95,15 @@ class ProfileChooserTest(unittest.TestCase):
 
     def instances(self, path: Path) -> list[int]:
         engine = str(self.session.engine.path)
-        return [
-            pid
-            for pid in self.session.processes_for(path)
-            if Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode() == engine
-        ]
+        found = []
+        for pid in self.session.processes_for(path):
+            try:
+                command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode()
+            except OSError:
+                continue  # it exited since it was listed: not an instance any more (#1028 review, round 2)
+            if command == engine:
+                found.append(pid)
+        return found
 
     def assert_locks_again(self, path: Path, timeout: float = 90) -> None:
         """After its engine is gone, the profile's watcher locks it; a failure says what the watcher would see."""
@@ -124,9 +121,14 @@ class ProfileChooserTest(unittest.TestCase):
         ]  # fmt: skip
         self.fail(f"it did not lock again: lock -> {target}, running_pid {pid} (state {state}), watchers {watchers}")
 
+    def signal_instances(self, path: Path, sig: int) -> None:
+        """Sends `sig` to each engine on `path` through a handle on its process (a pidfd), checked to be that engine once
+        the handle is held: a PID that another process got after the engine exited is never signalled (#1028 review,
+        round 3). One that exits meanwhile is what was wanted."""
+        harness.signal_checked(self.instances(path), sig, lambda pid: pid in self.instances(path))
+
     def stop_instance(self, path: Path) -> None:
-        for pid in self.instances(path):
-            os.kill(pid, 15)
+        self.signal_instances(path, signal.SIGTERM)
         self.assertTrue(harness.wait_until(lambda: not self.instances(path), timeout=30))
 
     def open_chooser(self) -> None:
@@ -503,6 +505,97 @@ class ProfileChooserTest(unittest.TestCase):
             self.call("Services.env.set('NULAVIO_AI_WORKSPACE', ''); return true;")
             self.close_chooser()
 
+    def test_02f_a_profile_whose_protection_was_interrupted_is_settled_before_it_starts(self):
+        """#1023. The chooser asked the Vault helper's `status` (which settles an interrupted protection) only for a profile
+        it read as locked. A protection stopped after its files went to `P.plaintext-migrating` and before `P.vault` was
+        written read as plain, and the engine started on P; a launcher killed during the copy left the volume mounted at
+        P, the profile read as unlocked, and the engine started on the half-copied volume. Both are settled first now,
+        and a protection that is still running is refused with a notice. The stops are made by the launcher tests'
+        script (tests/lib/vault_interrupt.py), with this package's launcher."""
+        profile_id = self.call("return P.create({name: 'Migrando'});")
+        path = self.profile_path(profile_id)
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        box = storage.Container(path)
+        script = self.session.tmp / "vault-interrupt.py"
+        script.write_text(INTERRUPTED_MIGRATION)
+        files = [f"file{i}.txt" for i in range(10)]
+        launcher = Path(storage.__file__).resolve().parents[2]
+
+        def stop_engines() -> None:
+            # A failure below must not leave an engine on the copy's volume: asked to stop, then killed if it did not
+            # (#1028 review, round 2). One that exits meanwhile is what was wanted.
+            for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+                self.signal_instances(path, sig)
+                if harness.wait_until(lambda: not self.instances(path), timeout=wait):
+                    return
+
+        def unmount_volume() -> None:
+            # Nor the volume mounted (its gocryptfs daemon has the runner's HOME, not the session's), by its mountpoint;
+            # never detached under an engine still on it: `unless` is asked before each attempt and before the detach.
+            if box.mount_kinds()[0]:
+                box.unmount(lazy_after=True, unless=lambda: bool(self.instances(path)))
+
+        self.addCleanup(unmount_volume)
+        self.addCleanup(stop_engines)  # run first (last in, first out); an error in it does not skip the unmount
+
+        def interrupt(how: str) -> None:
+            for name in files:
+                (path / name).write_text(f"kept {name}")
+            done = subprocess.run(  # nosemgrep: nulavio-py-secret-in-argv -- artificial password of a throwaway test vault
+                [sys.executable, "-I", str(script), str(launcher), str(path), how, PASSWORD],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+            self.assertTrue(staging.is_dir())
+
+        def settled() -> None:
+            self.assertFalse(staging.exists(), "the interrupted protection was left as it was")
+            self.assertEqual(box.mount_kinds(), (False, False))
+            self.assertFalse(box.root.exists())
+            self.assertTrue(set(files) <= {p.name for p in path.iterdir()}, sorted(p.name for p in path.iterdir()))
+
+        allowed = "return S().nulavio.beforeLaunch(D(), await SPS.getProfile(args[0]));"
+        self.open_chooser()
+        # Window 1: no P, no P.vault; the profile reads as plain. beforeLaunch settles it, then lets the launch go on.
+        interrupt("kill-after-rename")
+        self.assertFalse(path.exists())
+        self.assertFalse(box.root.exists())
+        self.assertIs(self.call(allowed, profile_id), True)
+        settled()
+        self.assertIsNone(self.dialog())
+        self.assertEqual(self.instances(path), [])
+        # Window 2: the volume mounted at P with its record visible; the profile reads as unlocked.
+        interrupt("kill-mid-copy")
+        self.assertEqual(box.mount_kinds(), (True, False))
+        self.assertTrue((path / storage.STATE_DIR / "state.json").exists())
+        # While a protection holds its lock (as the run that copies does), `status` settles nothing: refused, said.
+        fd = storage._migration_lock(path, wait=False)
+        self.assertIsNotNone(fd)
+        try:
+            self.call("card(args[0]).click(); return true;", profile_id)
+            self.assertTrue(harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30), "nothing was said")
+            notice = self.dialog()
+            self.assertEqual((notice["headline"], notice["status"]), (self.word("migrating-headline"), self.word("migrating")))
+            self.assertFalse(notice["password"] or notice["recovery"])
+            self.shoot("09-protection-unfinished")
+            self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
+            self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
+            time.sleep(2)
+            self.assertEqual(self.instances(path), [], "started on the half-copied volume")
+            self.assertTrue(staging.is_dir())
+            self.assertEqual(box.mount_kinds(), (True, False))
+        finally:
+            storage._release(path, fd)
+        # Free again: chosen, it is settled (the volume unmounted, the files back at P) and only then started there.
+        self.call("card(args[0]).click(); return true;", profile_id)
+        self.assertTrue(harness.wait_until(lambda: self.instances(path), timeout=90), "the profile did not start")
+        settled()
+        self.assertTrue(harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take P")
+        self.stop_instance(path)
+        self.assertFalse(staging.exists())
+
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it
         writes the chosen profile's folders there and closes, and the engine then starts that profile. Marionette
@@ -671,16 +764,11 @@ class StartupChooserTest(unittest.TestCase):
                     engine.wait(30)
                 except subprocess.TimeoutExpired:
                     os.killpg(engine.pid, 9)
+        # Each volume only through the session's clean-up, which detaches none while an engine of the session is
+        # left (harness, #1038; #1046 review, round 2).
         try:
-            for path in self.session.tmp.rglob("*.vault"):
-                box = storage.Container(path.with_name(path.name[: -len(".vault")]))
-                harness.wait_until(lambda box=box: not profile.Profile(name="x", path=box.mountpoint).running_pid(), timeout=30)
-                if box.mounted():
-                    box.unmount(wait=30, lazy_after=True)
-            for dirpath, _d, _f in os.walk(self.session.tmp):
-                os.chmod(dirpath, 0o700)
-        finally:
             self.session.cleanup()
+        finally:  # the display goes even when the session's clean-up raises (#1046 review, round 1)
             if self.xvfb is not None:
                 self.xvfb.terminate()
                 self.xvfb.wait(10)

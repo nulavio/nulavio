@@ -105,7 +105,8 @@ class EngineSliceTest(unittest.TestCase):
     def test_01_start_page_renders_with_brand_and_facts(self):
         homepage = self.m.chrome("return Services.prefs.getStringPref('browser.startup.homepage');")
         self.assertTrue(homepage.startswith("file://"), homepage)
-        self.assertIn(str(self.session.profile_dir), homepage.replace("file://", ""))
+        # A file URL, so a space in the path (a TMPDIR that has one, #956) is %20 there: compare URLs, not a path.
+        self.assertTrue(homepage.startswith(self.session.profile_dir.as_uri() + "/"), homepage)
         self.m.navigate(homepage)
         self.assertEqual(self.m.title(), "Nulavio")
         text = self.m.execute("return document.body.innerText;")

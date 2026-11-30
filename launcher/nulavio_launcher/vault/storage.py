@@ -22,31 +22,69 @@ DEK, takes a checked copy of the files and then the first one's place.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import signal
 import shutil
+import stat
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-from .. import log
+from .. import log, paths, profile
+from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
-from .core import Vault, VaultError, kdf
+from .core import Vault, VaultError, _generation, kdf
 
 LOCKED_MODE = 0o500
 # What reading or writing the record inside the volume can raise besides a StorageError: the
-# volume gone, or a record that is not what this program wrote.
-RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError)
+# volume gone, or a record that is not what this program wrote (one nested too deep for the JSON
+# decoder too, #1011 review, and one whose generation reads as infinity, round 2).
+RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError)
 STATE_DIR = ".nulavio-vault"
+# The most `status` reads of that record (Container.records): the record Nulavio writes is a profile id and a counter,
+# well under 100 bytes, and a larger one vouches for nothing instead of being read whole (#1061 review, round 3).
+RECORD_READ_LIMIT = 64 * 1024
 TIMEOUT = 60
+# How long the end of an unmount waits for the state lock before it leaves the bare folder to the holder: longer than
+# a holder takes from its last look to letting the lock go (Container._lock_bare_unless_busy).
+UNMOUNT_LOCK_WAIT = 2.0
 
 
 class StorageError(VaultError):
     pass
+
+
+class EngineOnProfile(StorageError):
+    """An interrupted protection that is not undone while an engine has the profile open (#1033): "in-use", as the
+    helper's answer and the Shell's words have it. Or while one may have it open: its lock is there and cannot be
+    read (`pid` None, "storage-failed", #1043 review). Only a lock request or the watcher goes on past it
+    (profiles.container's `closing`)."""
+
+    def __init__(self, pid: int | None):
+        if pid is None:
+            super().__init__(
+                "storage-failed",
+                "protecting this profile was interrupted, and its engine lock could not be read, so Nulavio may have it "
+                "open: it is not undone, and nothing was changed",
+            )
+            return
+        super().__init__(
+            "in-use",
+            f"protecting this profile was interrupted, and Nulavio has it open now (pid {pid}): it is not undone while "
+            "the profile is open, and nothing was changed. Close the profile's windows, then use it again",
+        )
+
+
+class UnsafeVaultPath(StorageError, paths.UnsafePathError):
+    """P.vault, or a file in it, that the Vault would follow to another folder or share with another file (I9, #841).
+    A StorageError ("storage-failed") for the helper's answer and `nulavio vault`; a paths.UnsafePathError for the
+    callers that refuse those already (the phone request, `nulavio` itself)."""
 
 
 def tools_available() -> bool:
@@ -68,22 +106,25 @@ def storage_password(vault: Vault) -> str:
         sodium.memzero(key)
 
 
-def _unescape(field: str) -> str:
-    return field.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+def mounted_paths(*, strict: bool = False) -> set[str]:
+    """`strict`: a mount table that cannot be read raises its OSError instead of reading as an empty one
+    (paths.mountinfo_lines)."""
+    lines = mountinfo_lines(strict=strict)
+    return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in lines) if len(fields) > 4}
 
 
-def mounted_paths() -> set[str]:
-    try:
-        lines = Path("/proc/self/mountinfo").read_text().splitlines()
-    except OSError:
-        return set()
-    return {_unescape(line.split()[4]) for line in lines if len(line.split()) > 4}
+def mount_check_failed(name: str, exc: OSError | RuntimeError) -> StorageError:
+    """The storage error of a lock that could not read the mount table, or resolve the profile's folder (RuntimeError:
+    a link loop, on Python 3.11 and 3.12), at one of its looks: never read as nothing mounted (#1050)."""
+    detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+    return StorageError("storage-failed", f"could not check whether profile '{name}' is mounted ({detail})")
 
 
 class Container:
     def __init__(self, mountpoint: Path):
         self.mountpoint = Path(mountpoint)
         self.new_volume = False  # made by this object's init() and not mounted yet: it has no record
+        self._lock_owner: int | None = None  # the thread that holds the state lock through this object
 
     @property
     def root(self) -> Path:
@@ -104,11 +145,106 @@ class Container:
     def exists(self) -> bool:
         return self.vault_path.exists() and (self.cipher / "gocryptfs.conf").exists()
 
-    def mounted(self) -> bool:
-        return str(self.mountpoint.resolve()) in mounted_paths()
+    def mounted(self, *, strict: bool = False) -> bool:
+        """Whether anything is mounted at the profile's directory. `strict`: a mount table that cannot be read raises
+        its OSError instead of reading as nothing mounted, for a lock, which would otherwise do nothing and say the
+        profile was locked (#1050). The directory is resolved leniently either way, so a lock still tries to unmount
+        a volume whose folder it cannot reach."""
+        return str(self.mountpoint.resolve()) in mounted_paths(strict=strict)
+
+    def serves_own_volume(self) -> bool:
+        """Whether the profile's directory is mounted by gocryptfs from this profile's own P.vault/cipher, by the
+        mount table's fields alone: nothing in P.vault is read or resolved. mounted() says only that something is
+        mounted there (SSHFS, say); with P.vault refused, that is not enough to watch it and unmount it (#964 review,
+        round 2). gocryptfs keeps the encrypted directory's path as given, so the parent may be named resolved too.
+        Only the mount visible at P counts: one mounted over the volume there (SSHFS on top) has the volume's row as its
+        parent, and that hidden row is not enough (round 3)."""
+        sources = {str(self.cipher), str(self.root.parent.resolve() / self.root.name / self.cipher.name)}
+        at_target = self._mounts_at_mountpoint()
+        covered = {parent for _mount, parent, _type, _source in at_target}
+        visible = [row for row in at_target if row[0] not in covered]
+        return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and unescape_mount_field(visible[-1][3]) in sources
+
+    def gocryptfs_mounted(self, *, strict: bool = False) -> bool:
+        """Whether a gocryptfs volume is mounted at the profile's directory, visible there or covered by another file
+        system mounted over it, by the mount table's type field alone: its source is not looked at, nothing in P.vault
+        is read. A profile whose P.vault is gone (renamed or deleted while the profile is open) still has its
+        decrypted volume mounted there, and a lock runs as for any protected profile (#970 review). `strict`, for a
+        lock: a mount table that cannot be read raises its OSError instead of reading as no volume; the directory is
+        resolved leniently, as in mounted() (#1050 review)."""
+        rows = self._mounts_at_mountpoint(strict_table=strict)
+        return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in rows)
+
+    def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
+        """From one read of the mount table, by its type field alone: (whether a gocryptfs volume is mounted at the
+        profile's directory, as gocryptfs_mounted(); whether a file system other than gocryptfs is, such as SSHFS, a
+        bind mount or a tmpfs, alone or over or under a volume there). One read, so the two never describe mounts
+        that were not there together (#1011 review). Another file system is never read as the profile's open volume:
+        `status` does not say unlocked for it alone, `nulavio run` starts no engine on it, and an unlock does not say
+        the profile is open (#984). `strict`, for `nulavio run`'s looks before it starts the engine: a mount table
+        that cannot be read raises its OSError instead of reading as an empty one (paths.mountinfo_lines), and a
+        directory that cannot be resolved (EACCES, ENOENT, a link loop) raises too, instead of being looked up as the
+        path given (#1050)."""
+        rows = self._mounts_at_mountpoint(strict_table=strict, strict_path=strict)
+        kinds = [kind for _mount, _parent, kind, _source in rows]
+        return b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
+
+    def _mounts_at_mountpoint(
+        self, *, strict_table: bool = False, strict_path: bool = False
+    ) -> list[tuple[bytes, bytes, bytes, bytes]]:
+        """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
+        source is the table's field as it is, neither unescaped nor decoded: only serves_own_volume() compares it, and
+        gocryptfs_mounted() reads the type alone (#996 review, round 3). `strict_table`: a mount table that cannot be
+        read raises; `strict_path`: so does a directory that cannot be resolved (mount_kinds())."""
+        target = str(self.mountpoint.resolve(strict=strict_path))
+        at_target = []
+        for line in mountinfo_lines(strict=strict_table):
+            before, _, after = line.partition(b" - ")
+            head, fields = before.split(b" "), after.split(b" ")
+            if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
+                at_target.append((head[0], head[1], fields[0], fields[1]))
+        return at_target
 
     def load_vault(self) -> Vault:
+        self.check_root()
         return Vault.load(self.vault_path)
+
+    def check_root(self) -> None:
+        """P.vault itself, before anything in it is read, locked, mounted or written (#841, I9): a folder of this
+        user's, not a link, and at most 0700. A broader mode (a backup put back by hand) is made 0700 first, through
+        the handle on the folder that was checked. The one check for every caller: the key file is read
+        (load_vault), the state lock taken (_state_lock: mount, a change to the unlock methods, a new key) and the
+        phone request's record written (phone_session._request_lock) only after it. Missing, there is nothing to
+        check: what was to be opened in it is not found. Otherwise UnsafeVaultPath ("storage-failed").
+
+        What it does not do: hold the folder for the caller, who goes on by its path. Only a process of the user's
+        could put a link there in between, and that is out of the threat model (TB6).
+
+        A path handle (O_PATH), its mode changed through /proc as _lock_bare_mountpoint does: it needs no read
+        permission on the folder, which a look-up of the key file by name does not need either (#952 review)."""
+        try:
+            fd = os.open(self.root, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return
+        except OSError as exc:  # ENOTDIR: a link or not a folder; EACCES: not one this user can reach
+            reason = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+            raise UnsafeVaultPath("storage-failed", f"{self.root.name}: {reason}") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise UnsafeVaultPath("storage-failed", f"{self.root.name}: not a folder")
+            if st.st_uid != os.getuid():
+                raise UnsafeVaultPath("storage-failed", f"{self.root.name}: not owned by the current user")
+            restored = False
+            if stat.S_IMODE(st.st_mode) & ~paths.PRIVATE_DIR_MODE:
+                os.chmod(f"/proc/self/fd/{fd}", paths.PRIVATE_DIR_MODE)
+                restored = True
+        except OSError as exc:
+            raise UnsafeVaultPath("storage-failed", f"{self.root.name}: {type(exc).__name__}") from None
+        finally:
+            os.close(fd)
+        if restored:
+            log.event("vault.folder-mode-restored")
 
     def secure_if_locked(self) -> None:
         """Make the mount point read-only again when the volume is not mounted.
@@ -119,10 +255,44 @@ class Container:
         """
         try:
             if self.exists() and self.mountpoint.is_dir() and not self.mounted():
-                self._lock_bare_mountpoint()
+                self._lock_bare_unless_busy()
         except OSError:
             pass
         self._clear_maintenance()
+
+    def _lock_bare_unless_busy(self, wait: float = 0) -> None:
+        """_lock_bare_mountpoint() under the state lock, waiting `wait` seconds at most for it. mount() holds that
+        lock while the folder is writable for fusermount (between its fchmod to 0700 and the mount): a launcher call
+        on the locked profile then (`status`, the chooser, another unlock) or the end of a lock just before would make
+        it 0500 again, and fusermount refuses to mount on it (#800). When the lock stays busy, nothing is changed:
+        whoever holds it makes the folder 0500 before letting it go (_state_lock, _lock_bare_if_locked), an unlock
+        also right after it mounts. When no lock can be had on this file system, no unlock can mount either: the
+        folder is locked without it.
+
+        An unmount waits (unmount()): a holder that looked while the volume was still mounted, just before this
+        unmount took it away, has nothing left to do but let the lock go, and its look found nothing to repair. A
+        holder still there after the wait looks after this unmount, and finds the folder bare (#926 review, round
+        2)."""
+        if self._lock_owner == threading.get_ident():  # this call runs under the lock already (a lock after exit)
+            self._lock_bare_mountpoint()
+            return
+        try:
+            with self._state_lock(wait=wait):
+                self._lock_bare_mountpoint()  # checks, through its handle, that nothing is mounted there now
+        except StorageError as exc:
+            if exc.code == "busy":
+                return
+            self._lock_bare_mountpoint()
+
+    def _lock_bare_if_locked(self) -> None:
+        """Under the state lock, just before it is let go: the folder 0500 when the profile is protected and nothing
+        is mounted there. A launcher call or the end of a lock that found the lock held left the folder alone; a
+        holder that is not an unlock (a change to the unlock methods, a new key, an agent's engine start) would
+        otherwise leave a folder made writable before (by a crash, or a version before U-T23's handle) writable
+        after a lock, until the next launcher call (#926 review). A repair: when it cannot be made, nothing fails."""
+        with contextlib.suppress(OSError, ValueError):  # never in place of the holder's own outcome (#926 review)
+            if self.exists() and self.mountpoint.is_dir() and not self.mounted():
+                self._lock_bare_mountpoint()
 
     def _lock_bare_mountpoint(self) -> None:
         """The profile's folder read-only (0500), through a handle on the folder itself and only when no volume is
@@ -195,6 +365,7 @@ class Container:
 
     def init(self, vault: Vault) -> None:
         """Create the encrypted volume for a vault (new, empty profile)."""
+        self.check_root()
         if self.cipher.exists() or (self.mountpoint.exists() and any(self.mountpoint.iterdir())):
             raise StorageError("exists", str(self.mountpoint))
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -223,7 +394,7 @@ class Container:
             # (U-T21). Not with a key file that changed since this request read it, as when nothing is mounted
             # (#783 review).
             if self.mounted():
-                self._refuse_changed(vault)
+                self._already_open(vault)
                 log.event("vault.already-unlocked")
                 return
             if any(self.mountpoint.iterdir()):
@@ -271,6 +442,51 @@ class Container:
                     raise StorageError("storage-failed", type(exc).__name__) from None
                 raise
             self._settle_recovery_code(vault)
+
+    def _already_open(self, vault: Vault) -> None:
+        """Under the state lock, with something mounted at P: go on only when it is a gocryptfs volume alone, and only
+        after the same generation check a fresh unlock makes (#984). Another file system there (SSHFS, alone or over
+        or under a volume) is refused and left alone: it is not the profile's volume, and its files are not read as
+        the volume's record. A volume whose check fails is refused too, and unmounted as a fresh unlock unmounts one,
+        but never detached: an engine that has files open in it keeps them, and the volume stays mounted then (an
+        unlock in an earlier version may have left a refused volume mounted under a cover, U-T21). `new_volume` is
+        never assumed here: a volume mounted by another request had its record written by that request.
+
+        The handle on P is taken before the mount table is read (#1011 review): a file system mounted over the
+        volume before the handle is seen and refused, and one mounted after it is not what the handle reaches, so
+        the check reads and writes the record in the volume or not at all. A volume whose folder cannot be opened
+        is not checked, so it is refused, and unmounted when gocryptfs alone is at P (#1011 review, round 2). The table
+        is read once before the handle too: another file system already at P is refused without opening it, so a FUSE
+        mount whose directory open never answers does not hold the state lock (round 3)."""
+        gocryptfs, other = self.mount_kinds()
+        if other or not gocryptfs:
+            raise StorageError("storage-failed", "another file system is mounted at the profile's folder")
+        try:
+            volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as exc:
+            if self.mount_kinds() == (True, False):
+                with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
+                    self.unmount(wait=2.0)
+            raise StorageError("storage-failed", type(exc).__name__) from None
+        try:
+            gocryptfs, other = self.mount_kinds()
+            if other or not gocryptfs:
+                raise StorageError("storage-failed", "another file system is mounted at the profile's folder")
+            self._refuse_changed(vault)
+        except BaseException:
+            os.close(volume)
+            raise
+        try:
+            try:
+                self._check_state(vault, volume)
+            finally:
+                os.close(volume)  # before the unmount below: a handle held on the volume would keep it busy
+        except BaseException as exc:
+            with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
+                self.unmount(wait=2.0)
+            if isinstance(exc, RECORD_ERRORS):
+                raise StorageError("storage-failed", type(exc).__name__) from None
+            raise
 
     def _settle_new_key(self) -> str | None:
         """Under the state lock: finish ("finished") or undo ("undone") what an interrupted new key left
@@ -359,12 +575,21 @@ class Container:
     def _state_lock(self, wait: float = 120.0):
         """One process at a time checks and writes the generation, or changes the unlock methods:
         two that each started from the same key file would otherwise both save "the next"
-        generation, and the second would bring back what the first removed."""
+        generation, and the second would bring back what the first removed.
+
+        P.vault is checked first (check_root), and the lock file must be a regular file of this user's with no
+        other name: one put back with a broader mode is made 0600, as the phone request's lock is (#841, I9)."""
+        self.check_root()
+        lock = self.root / "state.lock"
+        # An existing one is checked and made 0600 through a path handle first, before it is opened for writing:
+        # one put back read-only (0444) is repaired like one put back 0644, not refused (#952 review).
+        self._private_lock_file(lock, must_exist=False)
         try:
-            fd = os.open(self.root / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         except OSError as exc:  # something else sits where the lock file goes: nothing is opened on that
             raise StorageError("storage-failed", f"state lock: {type(exc).__name__}") from None
         try:
+            self._private_lock_file(fd)  # the file opened: also one made or put there since the look above
             deadline = time.monotonic() + wait
             while True:
                 try:
@@ -376,9 +601,41 @@ class Container:
                     time.sleep(0.2)
                 except OSError as exc:  # a file system that does not lock
                     raise StorageError("storage-failed", f"state lock: {type(exc).__name__}") from None
-            yield
+            owner, self._lock_owner = self._lock_owner, threading.get_ident()
+            try:
+                yield
+            finally:
+                self._lock_owner = owner
+                self._lock_bare_if_locked()  # before the lock goes: a call that found it held left the folder to this
         finally:
             os.close(fd)  # releases the lock, also when the process dies
+
+    @staticmethod
+    def _private_lock_file(lock: Path | int, *, must_exist: bool = True) -> None:
+        """The state lock (a path, or an open handle on it) is a regular file of this user's with no other name, and
+        0600: not a FIFO, not someone else's file, and not a hard link, since its mode is changed here and that
+        would change the other file's as well. A broader mode is made 0600. Otherwise UnsafeVaultPath, and any
+        error of the look or the repair a StorageError ("storage-failed"): what the callers that go on without the
+        lock expect (#952 review)."""
+        try:
+            fd = lock if isinstance(lock, int) else os.open(lock, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            if must_exist:
+                raise StorageError("storage-failed", "state lock: FileNotFoundError") from None
+            return
+        except OSError as exc:
+            raise StorageError("storage-failed", f"state lock: {type(exc).__name__}") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise UnsafeVaultPath("storage-failed", "state lock: not a private regular file")
+            if stat.S_IMODE(st.st_mode) & ~paths.PRIVATE_FILE_MODE:
+                os.chmod(f"/proc/self/fd/{fd}", paths.PRIVATE_FILE_MODE)
+        except OSError as exc:
+            raise StorageError("storage-failed", f"state lock: {type(exc).__name__}") from None
+        finally:
+            if not isinstance(lock, int):
+                os.close(fd)
 
     def _check_state(self, vault: Vault, volume_fd: int | None = None, *, new_volume: bool = False) -> None:
         """Compare the generation recorded inside the volume with the vault's, then record the
@@ -402,12 +659,22 @@ class Container:
                 os.mkdir(STATE_DIR, 0o700, dir_fd=volume_fd)
             state_dir = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | flags, dir_fd=volume_fd)
         try:
-            self._refuse_older(vault, state_dir, new_volume=new_volume)
-            # Its own name: the profile's mount and a maintenance mount are two views of one directory.
+            record = {"profile_id": vault.profile_id, "generation": generation}
+            if self._refuse_older(vault, state_dir, new_volume=new_volume) == record:
+                # In step already: nothing to write, so a full disk does not refuse it (#1011 review, round 2). The
+                # folder is still synced: a change whose rename landed and whose sync failed ("not-recorded") is made
+                # durable by the next unlock, as the message for it says (round 3).
+                os.fsync(state_dir)
+                return
+            # Its own name: the profile's mount and a maintenance mount are two views of one directory. Something that
+            # is not a regular file at that name is refused at once, never waited on with the state lock held (#1014):
+            # a FIFO with no reader fails to open (ENXIO), one with a reader is refused once open.
             tmp = f"state.{os.getpid()}.tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | flags, 0o600, dir_fd=state_dir)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK | flags, 0o600, dir_fd=state_dir)
             try:
-                os.write(fd, json.dumps({"profile_id": vault.profile_id, "generation": generation}).encode())
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise StorageError("storage-failed", "the record's temporary file is not a regular file")
+                os.write(fd, json.dumps(record).encode())
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -430,22 +697,76 @@ class Container:
             raise StorageError("record-missing", "the profile's record of its key file is missing")
 
     @staticmethod
-    def _refuse_older(vault: Vault, state_dir: int, *, new_volume: bool = False) -> None:
+    def _refuse_older(vault: Vault, state_dir: int, *, new_volume: bool = False, limit: int | None = None) -> object:
         """Read the record in the volume (`state_dir`: an open handle on its directory) and refuse a
         vault that is another profile's, or older than the record, or one whose record is missing
-        (`_refuse_missing`)."""
-        flags = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        (`_refuse_missing`). Returns the record read, None when there is none. A record that is not a regular file
+        (a FIFO, a folder) is refused without waiting on it (#1011 review, round 2) and without keeping a handle on
+        it, which would keep the volume busy (round 3). `limit`: read at most that many characters, and refuse a record
+        longer than that (`status`, #1061 review, round 3); the unlock and mount paths pass none."""
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open("state.json", os.O_RDONLY | flags, dir_fd=state_dir)
         except FileNotFoundError:
             Container._refuse_missing(vault, new_volume=new_volume)
-            return
-        with os.fdopen(fd, encoding="utf-8") as handle:
-            state = json.load(handle)
+            return None
+        try:  # checked before it is wrapped: fdopen() of a folder raises and leaves the handle open (round 3)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise StorageError("storage-failed", "the record is not a regular file")
+            handle = os.fdopen(fd, encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            if limit is None:
+                state = json.load(handle)
+            else:
+                text = handle.read(limit + 1)
+                if len(text) > limit:
+                    raise StorageError("storage-failed", "the record is larger than any Nulavio writes")
+                state = json.loads(text)
         if state.get("profile_id") != vault.profile_id:
             raise StorageError("wrong-container")
         if int(state.get("generation", 0)) > int(vault.meta.get("generation", 0)):
             raise StorageError("rollback", "vault.json is older than the profile it protects")
+        return state
+
+    def records(self, vault: Vault) -> bool:
+        """Whether the profile's own open volume has a record that names `vault`'s profile, states its generation as a
+        whole number, and is no newer than it: what an unlock of the open profile checks (_already_open), read only,
+        with no lock and nothing written or unmounted (`status`, #1061 review). False unless gocryptfs alone is at P
+        and serves it from this profile's own P.vault/cipher (serves_own_volume: another profile's volume mounted
+        there would vouch for its own key file, round 2), and on any failure to read the record: the caller then
+        reads the copy as unchecked. A record with no generation, or one that is no counter Nulavio writes (a
+        fraction, a negative number, a bool), vouches for nothing: _refuse_older would read it as 0 or round it down
+        (round 2). Like _already_open, the mount table is read before P is opened, so another file system there is
+        never opened, and again after, so the handle reaches the volume. The record is read up to RECORD_READ_LIMIT:
+        a larger one vouches for nothing, and is never read whole, which could end `nulavio vault status` for every
+        profile with a MemoryError (round 3)."""
+
+        def own_volume() -> bool:
+            return self.mount_kinds() == (True, False) and self.serves_own_volume()
+
+        if not own_volume():
+            return False
+        try:
+            volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            if not own_volume() or not vault.profile_id:
+                return False
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            state_dir = os.open(STATE_DIR, flags, dir_fd=volume)
+            try:
+                state = self._refuse_older(vault, state_dir, limit=RECORD_READ_LIMIT)
+            finally:
+                os.close(state_dir)
+            return isinstance(state, dict) and "generation" in state and _generation(state) is not None
+        except (StorageError, *RECORD_ERRORS):
+            return False
+        finally:
+            os.close(volume)
 
     def record_generation(self, vault: Vault) -> None:
         """After saving the vault while mounted: keep the mirror in step."""
@@ -462,9 +783,12 @@ class Container:
 
     def _same_as_on_disk(self, vault: Vault) -> bool:
         path = vault.path.with_suffix(vault.path.suffix + ".bak") if vault.from_backup else vault.path
+        # Compared as JSON, never as dicts: Python counts 1, 1.0 and true as equal, and a key file rewritten from one
+        # to another reads as damaged at a fresh load (#1022), so it is not the file that was read (#1027 review).
         try:
-            return json.loads(path.read_text(encoding="utf-8")) == vault.meta
-        except (OSError, ValueError):
+            on_disk = json.loads(path.read_text(encoding="utf-8"))
+            return json.dumps(on_disk, sort_keys=True) == json.dumps(vault.meta, sort_keys=True)
+        except (OSError, ValueError, TypeError):
             return False
 
     @contextlib.contextmanager
@@ -519,6 +843,10 @@ class Container:
                             self._check_state(vault, volume)
                         except RECORD_ERRORS as exc:  # the volume went away under the handle, or its record is damaged
                             raise StorageError("not-recorded", type(exc).__name__) from None
+                        except StorageError as exc:  # a record or its temporary file not a regular file (#1014)
+                            if exc.code != "storage-failed":
+                                raise
+                            raise StorageError("not-recorded", str(exc)) from None
 
                     try:
                         self._check_state(vault, volume)  # before anything changes: a failure here changed nothing
@@ -560,7 +888,7 @@ class Container:
                 break
             time.sleep(0.3)
 
-    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None) -> None:
+    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None, strict: bool = False) -> None:
         """Unmount; while files are still open, retry for `wait` seconds.
 
         `lazy_after`: then detach anyway (the volume disappears from the file
@@ -571,6 +899,13 @@ class Container:
         true (an engine took the profile meanwhile), nothing more is tried and this
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
+
+        `strict`, for a lock: every look at whether the volume is still mounted
+        reads the mount table strictly, and one that cannot be read raises
+        "storage-failed" (mount_check_failed), never read as unmounted, which
+        skipped the unmount and told the caller the profile was locked (#1050
+        review). The folder is still made 0500 before that error, as after a
+        lock. Everyone else reads it as before.
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
@@ -579,7 +914,22 @@ class Container:
             if unless is not None and unless():
                 raise StorageError("in-use", "an engine took the profile while it was being locked")
 
-        while self.mounted():
+        def mounted() -> bool:
+            if not strict:
+                return self.mounted()
+            try:
+                return self.mounted(strict=True)
+            except (OSError, RuntimeError) as exc:
+                # The folder 0500 first, as the lenient look did by going on to the repair below: a detach that did
+                # happen must not leave a bare folder made writable before writable (I8), when no state lock was had
+                # to repair it on release (P.vault gone). Through a handle, not the table: with a volume still
+                # mounted there, nothing changes (#1050 review, round 3). A repair never replaces this error: the state
+                # lock's own repair on release resolves P leniently, and a link loop there raises RuntimeError.
+                with contextlib.suppress(OSError, RuntimeError, ValueError, StorageError):
+                    self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
+                raise mount_check_failed(self.mountpoint.name, exc) from None
+
+        while mounted():
             check()
             result = subprocess.run([tool, "-u", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
             if result.returncode == 0:
@@ -588,14 +938,15 @@ class Container:
                 if lazy_after:
                     check()
                     subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
-                    if not self.mounted():
+                    if not mounted():
                         break
                 raise StorageError("busy", result.stderr.decode(errors="replace").strip()[:200])
             time.sleep(0.3)  # engine helper processes still closing files
-        self._lock_bare_mountpoint()
+        self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
 
     def destroy(self) -> None:
-        """Delete the profile and its container (unmounted first)."""
+        """Delete the profile and its container (unmounted first). Never through a P.vault that is a link (#841)."""
+        self.check_root()
         if self.mounted():
             self.unmount()
         for top in (self.mountpoint, self.root):
@@ -685,9 +1036,30 @@ def _mark_complete(root: Path) -> None:
         os.close(dir_fd)
 
 
+def _protection_volume(container: Container) -> bool:
+    """Whether a gocryptfs volume alone is mounted at P, which the undo takes for the protection's (#1003); False with
+    nothing there. Another file system at P, or a second volume over the first, refuses ("storage-failed"): see _undo."""
+    kinds = [kind for _mount, _parent, kind, _source in container._mounts_at_mountpoint()]
+    if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
+        raise StorageError(
+            "storage-failed", "another file system is mounted at the profile's folder: the interrupted protection is not undone"
+        )
+    return bool(kinds)
+
+
 def _undo(path: Path, staging: Path) -> None:
+    """Put the profile back from staging: the new volume unmounted, P.vault and P removed, staging renamed to P.
+
+    Only a gocryptfs volume alone at P is unmounted, by the mount table's type field alone (#1003): it is taken for
+    the one the protection mounted there, and its source is not read, so a lone gocryptfs volume of another
+    encrypted folder mounted at P after the stop is unmounted too, as on main (telling them apart by source: #801).
+    Another file system at P (the user's SSHFS mounted at a new folder P after the stop,
+    alone or over a volume), or a second gocryptfs volume over the first (round 2), is not the protection's to
+    unmount: the profile cannot be put back while P is taken, so this refuses ("storage-failed") and leaves those
+    mounts, P, P.vault and the staged files as they are. Unmounting the top one of two would leave P's clean-up
+    deleting files through the one under it."""
     container = Container(path)
-    if container.mounted():
+    if _protection_volume(container):  # one read of the mount table for the check and the unmount (#1011 review)
         container.unmount(lazy_after=True)
     shutil.rmtree(container.root, ignore_errors=True)
     if path.exists():
@@ -704,6 +1076,16 @@ def recover_interrupted(path: Path) -> str | None:
     profile was reported as protected. A complete copy is finished (the plaintext is
     deleted); anything else is undone (the profile is back as it was, unprotected).
     Returns "finished", "undone", or None (nothing to do, or a migration is running).
+
+    Never undone while an engine has the profile open (#1033): one started on P (the profile's menus in the Shell,
+    say) is using what the undo deletes, P itself or the volume mounted there. This refuses then (EngineOnProfile,
+    "in-use"), under the migration lock, and leaves the staged files, P, P.vault and any volume as they are; the next
+    use once the engine is gone undoes it. What that engine wrote to P or the volume is still not kept by that undo.
+    The engine is read from its lock (Profile.running_pid: a PID another process got is no engine), after the mount
+    table (another file system at P refuses first, "storage-failed"); a lock that is there and cannot be read refuses
+    too, as one that may name an engine (#1043 review), except through the protection's own volume left with no daemon
+    (ENOTCONN), which nothing can use: undone, as on main. One that starts after this look is not seen (#1037).
+    Finishing deletes only the staged copy, which no engine uses.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
@@ -715,11 +1097,27 @@ def recover_interrupted(path: Path) -> str | None:
     try:
         if not staging.exists():
             return None
+        # P.vault before its marker is believed (#952 review): through a link to another profile's folder, that
+        # profile's marker would delete this profile's only copy of its files. Refused, the copy stays as it is.
+        Container(path).check_root()
         marker = Container(path).root / MIGRATED
         if marker.exists():
             shutil.rmtree(staging)
             marker.unlink()
             return "finished"
+        # The mount table before P/lock is read (#1043 review): with another file system at P, its lock is not this
+        # profile's engine, and the refusal stays "storage-failed", which a lock request does not go on past.
+        volume = _protection_volume(Container(path))
+        try:
+            pid = profile.Profile(name=path.name, path=path).running_pid(strict=True)
+        except OSError as exc:
+            # The protection's volume is there and its daemon is gone (ENOTCONN: a FUSE mount nothing serves any more):
+            # nothing in it can be used by an engine, and the undo detaches it, as on main (#1043 review, round 3).
+            if not (volume and exc.errno == errno.ENOTCONN):
+                raise EngineOnProfile(None) from None  # a lock that cannot be read is not taken for none (#1043 review)
+            pid = None
+        if pid:
+            raise EngineOnProfile(pid)
         _undo(path, staging)
         return "undone"
     finally:
@@ -748,6 +1146,9 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
         # the volume failed, removed the folder that held the only copy of the profile's files.
         if staging.exists():
             raise StorageError("exists", str(staging))
+        # Before the key file is looked for or written there (#841): one put back 0644 is made 0700 first, or the
+        # look for the key file fails (#952 review, round 2).
+        Container(path).check_root()
         if Container(path).vault_path.exists():
             raise StorageError("exists", str(Container(path).vault_path))  # a key file here is not this vault's to replace
         if not path.is_dir():
@@ -810,6 +1211,11 @@ def _tree_size(root: Path) -> int:
 
 def rekey_space(box: Container) -> dict:
     """What a new key needs: the volume's size (a second copy exists while it runs) and the free space."""
+    box.check_root()  # never another profile's through a link (#952 review, round 2)
+    if not box.cipher.is_dir():
+        # A new key that was interrupted while its volume took the old one's place, and not settled yet (its state
+        # lock refused, say): the volume's size cannot be measured, and a new key could not start (#952, round 3).
+        raise StorageError("rekey-unfinished", "the profile's volume is not in place")
     size = _tree_size(box.cipher)
     free = shutil.disk_usage(box.root).free
     return {"size": size, "free": free, "enough": free >= size + REKEY_MARGIN}
@@ -906,20 +1312,18 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
     def now() -> bool:
         if box.mounted():
             return True
-        try:
-            lines = Path("/proc/self/mountinfo").read_text().splitlines()
-        except OSError:
-            lines = []
-        for line in lines:
-            _, _, after = line.partition(" - ")
-            fields = after.split()
-            if len(fields) > 1 and fields[0].startswith("fuse") and _unescape(fields[1]) in sources:
+        for line in mountinfo_lines():
+            _, _, after = line.partition(b" - ")
+            fields = after.split(b" ")
+            if len(fields) > 1 and fields[0].startswith(b"fuse") and unescape_mount_field(fields[1]) in sources:
                 return True
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
             try:
-                args = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
+                # Read as paths are, as the mount table is: a profile under a name that is not UTF-8 keeps its
+                # bytes in `sources`, so a replaced byte here would miss its volume (#926 review, round 3).
+                args = os.fsdecode((entry / "cmdline").read_bytes()).split("\0")
             except OSError:
                 continue  # gone meanwhile, or another user's
             if args and Path(args[0]).name == "gocryptfs" and sources.intersection(args[1:]):
@@ -977,17 +1381,26 @@ def recover_rekey(path: Path) -> str | None:
     """Finish or undo a new key that was interrupted (a crash, SIGKILL, power loss). "finished": the copy
     was whole, and the new volume and key file are now in place. "undone": it was not, and the profile is as
     it was before, its unlock methods included. None: nothing to do, one is running now, the profile's volume
-    is still mounted, or what an undone one left could not be removed yet."""
+    is still mounted, what an undone one left could not be removed yet, or the state lock cannot be had (a lock
+    file or a P.vault refused, a file system that does not lock): left for the next time, since every call that
+    needs the volume and the key file to match (mount, a change to the unlock methods, a new key) settles it first
+    under that lock or fails. A lock or the watcher then still closes an open profile (#952 review, round 2)."""
     box = Container(Path(path))
     if not (box.root / REKEY).exists():
         return None
-    try:
-        with box._state_lock(wait=0):
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(box._state_lock(wait=0))
+        except StorageError as exc:
+            if exc.code != "busy":  # busy: a new key is being made now
+                log.event("vault.rekey-not-settled", code=exc.code)
+            return None
+        try:
             return box._settle_new_key()
-    except StorageError as exc:
-        if exc.code == "busy":
-            return None  # a new key is being made now, or a volume is still mounted: left for the next time
-        raise
+        except StorageError as exc:
+            if exc.code == "busy":
+                return None  # the profile's volume is still mounted: left for the next time
+            raise
 
 
 def rekey(box: Container, old: Vault, carry) -> Vault:

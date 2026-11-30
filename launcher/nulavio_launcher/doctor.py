@@ -26,12 +26,32 @@ NATIVE_MANIFEST_DIRS = [
 ]
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _escape_surrogate(match: re.Match[str]) -> str:
+    point = ord(match.group())
+    return f"\\x{point - 0xDC00:02x}" if 0xDC80 <= point <= 0xDCFF else f"\\u{point:04x}"
+
+
+def _printable(text: str) -> str:
+    """Text a UTF-8 report can carry. A byte of a path that is not UTF-8 comes from the system as a lone surrogate
+    (PEP 383), which UTF-8 output refuses: it is shown as \\xNN, any other lone surrogate as \\uNNNN (#963). Each
+    one on its own, so two never join into a character and one reads the same whatever else the text holds (#975)."""
+    return _SURROGATE.sub(_escape_surrogate, text)
+
+
 @dataclass
 class Check:
     area: str
     name: str
     status: str  # ok | warn | fail | info
     detail: str
+
+    def __post_init__(self) -> None:
+        # Every check's name and detail, from a path, an exception or a file, as both outputs print them (#971).
+        self.name = _printable(self.name)
+        self.detail = _printable(self.detail)
 
 
 def _run(cmd: list[str], timeout: float = 5.0) -> str:
@@ -255,16 +275,41 @@ def check_secrets() -> list[Check]:
 def _check_manifest(path: Path) -> Check:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:  # RecursionError: nested deeper than the decoder goes
         return Check("native-messaging", path.name, "warn", f"unreadable manifest: {exc}")
+    # The file may be another program's: one of another shape is reported like one that is not JSON (#675). Its text
+    # must also be printable: JSON allows a lone surrogate, which UTF-8 output does not.
+    if not isinstance(data, dict):
+        return Check("native-messaging", path.name, "warn", "unreadable manifest: not a JSON object")
+    name = data["name"] if paths.is_text(data.get("name")) else path.stem
+    if not paths.is_text(data.get("path", "")):
+        return Check("native-messaging", name, "warn", "unreadable manifest: 'path' is not a string")
     host = Path(data.get("path", ""))
-    allowed = ", ".join(data.get("allowed_extensions", [])) or "none"
-    if not host.is_absolute() or not host.exists():
-        return Check("native-messaging", data.get("name", path.stem), "warn", f"host binary missing: {host}")
-    st = os.stat(host)
+    listed = data.get("allowed_extensions", [])
+    bad_list = "'allowed_extensions' is not a list of strings"
+    malformed = not isinstance(listed, list) or not all(paths.is_text(item) for item in listed)
+
+    def unusable(problem: str) -> Check:
+        # Reinstalling the host does not make this manifest usable: its own malformed list is named too (#947).
+        return Check("native-messaging", name, "warn", f"{problem}; unreadable manifest: {bad_list}" if malformed else problem)
+
+    try:
+        # One stat: a host removed after an exists() check is missing too, not an error for the whole report.
+        st = os.stat(host) if host.is_absolute() else None
+    except (FileNotFoundError, NotADirectoryError, ValueError):  # ValueError: a path the kernel cannot take (a NUL)
+        st = None
+    except OSError as exc:
+        # One that is there but cannot be read, such as under a folder this user cannot enter, is not missing.
+        return unusable(f"host binary cannot be inspected: {host}: {exc.strerror or exc}")
+    if st is None:
+        return unusable(f"host binary missing: {host}")
+    # The host is checked before the extension list, so a malformed list never hides a writable host.
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        return Check("native-messaging", data.get("name", path.stem), "fail", f"host {host} is group/world-writable")
-    return Check("native-messaging", data.get("name", path.stem), "ok", f"{host} (allowed: {allowed}) [{path.parent}]")
+        return Check("native-messaging", name, "fail", f"host {host} is group/world-writable")
+    if malformed:
+        return Check("native-messaging", name, "warn", f"unreadable manifest: {bad_list}")
+    allowed = ", ".join(listed) or "none"
+    return Check("native-messaging", name, "ok", f"{host} (allowed: {allowed}) [{path.parent}]")
 
 
 def check_native_messaging() -> list[Check]:
@@ -399,9 +444,22 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
     person's. A choice is only named when the default moved after it was made; any other choice is just a choice."""
     try:
         settings = prof.load_settings()
+    except profile.ProfileError as exc:
+        # Settings that are there but malformed stop `run`: doctor says so. A profile with none is not a problem here.
+        return [Check("profile", f"{prof.name} settings", "fail", str(exc))] if prof.exists() else []
+    except paths.UnsafePathError as exc:
+        # A link or another user's entry was found without following it (#947); nothing is looked up past it (#963).
+        return [Check("profile", f"{prof.name} settings", "fail", str(exc))]
+    except OSError as exc:
+        # Settings that cannot be read (mode 000, a folder in their place, a file in place of nulavio/) stop `run`
+        # too (#947). Missing ones came as ProfileError above; the path is not looked at again (#963).
+        # The path that failed, if the error names one (a folder in place of the file is named by its descriptor).
+        where = exc.filename if isinstance(exc.filename, str) else prof.settings_path
+        return [Check("profile", f"{prof.name} settings", "fail", f"{where}: {exc.strerror or exc}")]
+    try:
         states = profile.seed_states(prof, settings)
-    except (profile.ProfileError, paths.UnsafePathError, OSError, ValueError):
-        return []  # no settings to read (a locked protected profile, one not set up, or one refused: check_profiles)
+    except (paths.UnsafePathError, OSError, ValueError):
+        return []  # prefs.js, the baseline or the seed history cannot be read: nothing to compare; check_guard says why
     checks = []
     for name, (state, want) in sorted(states.items()):
         if state == "follows":
@@ -413,6 +471,41 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
                 f" effect here. To use it, set this value in about:config: {prefs.format_value(want)}"
             )
             checks.append(Check("defaults", f"{prof.name}: {name}", "warn", detail))
+    return checks
+
+
+def check_guard(prof: profile.Profile) -> list[Check]:
+    """The Guard's findings on the prefs the engine loads. An open profile: its files as they are. A stopped one:
+    what its next launch loads, since that launch appends to prefs.js and replaces user.js (#782); a user.js line
+    there now, which that launch removes, does not count."""
+    rules = guard.load_rules()  # outside the try below: a Guard configuration error is not this profile's
+    try:
+        if prof.running_pid() is not None:
+            findings = guard.audit(prof.path, rules)
+        else:
+            # The next launch refuses a user.js that is not the person's own regular file before replacing it.
+            try:
+                paths.read_private_file(prof.path / "user.js")
+            except FileNotFoundError:
+                pass
+            try:
+                settings = prof.load_settings()
+            except profile.ProfileError:
+                # None (a locked protected profile, one not set up) or malformed, which check_seeds reports. The
+                # launch that gets past them still replaces user.js. Settings that are a link or that the launcher
+                # cannot open stop that launch: the handler below says so (review 2 of #962).
+                settings = None
+            findings = guard.audit(prof.path, rules, effective=profile.next_launch_prefs(prof, settings))
+    except (paths.UnsafePathError, profile.ProfileError, prefs.PrefFileError, OSError) as exc:
+        # Such as another user's file the launcher cannot open (PermissionError), or a pending pref whose name
+        # prefs.js cannot hold: `run` stops on the same error.
+        return [Check("guard", prof.name, "fail", f"{exc}; `nulavio run` refuses to start this profile")]
+    checks = []
+    for finding in findings:
+        status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
+        # With repr, as the launch's audit prints it: a value that is not text, such as an escaped lone surrogate,
+        # cannot be printed as it is (review 2 of #962).
+        checks.append(Check("guard", f"{prof.name}: {finding.pref}", status, f"{finding.message} (value: {finding.actual!r})"))
     return checks
 
 
@@ -430,9 +523,7 @@ def check_profiles() -> list[Check]:
             )
         )
         checks += check_seeds(prof)
-        for finding in guard.audit(prof.path):
-            status = {"critical": "fail", "warning": "warn", "info": "info"}[finding.severity]
-            checks.append(Check("guard", f"{prof.name}: {finding.pref}", status, f"{finding.message} (value: {finding.actual})"))
+        checks += check_guard(prof)
         locked = {e.id: e for e in extensions.load_lock().values()}
         for ext in extensions.installed_in_profile(prof.path):
             origin = "pinned in lock" if ext["id"] in locked else "installed by the user or another program"

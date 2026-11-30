@@ -19,7 +19,7 @@ from ..log import event as log_event
 from . import profiles, sodium
 from .core import Vault, VaultError, normalize_recovery_code
 from .providers import Keyring, add_os_keyring, remove_os_keyring
-from .storage import Container, StorageError, encrypt_existing, rekey_space, tools_available
+from .storage import REKEY, Container, StorageError, encrypt_existing, rekey_space, tools_available
 
 PR_SET_DUMPABLE = 4
 
@@ -34,6 +34,10 @@ MESSAGES = {
     "record-missing": "the record inside the profile that its key file belongs with is missing; nothing was opened. "
     "Restore the profile's encrypted files (its .vault folder: cipher/ with vault.json) together from a backup",
     "busy": "files in the profile are still in use",
+    # The one "in-use" StorageError that reaches a command (storage.EngineOnProfile, #1033); the helper's answer keeps
+    # the code, which the Shell words as "that profile is open".
+    "in-use": "protecting this profile was interrupted, and Nulavio has it open now: that is not undone while it is "
+    "open, and nothing was changed. Close the profile's windows, then use it again",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
@@ -220,23 +224,65 @@ def _encrypt(args) -> int:
     if not args.no_password and password is None:
         _err("no terminal to ask for a password; use --password-stdin")
         return 1
-    box = Container(prof.path)
-    vault = Vault.create(box.vault_path)
-    try:
-        if password:
-            vault.add_password(password)
-        if args.keyring:
-            add_os_keyring(vault, keyring(), label="computer login")
-        if not vault.envelopes():
-            raise VaultError("no-method", "choose a password, the OS keyring, or both")
-        code = vault.add_recovery_code()
-        encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
-    finally:
-        vault.lock()
+    code = _protect(prof, password, with_keyring=args.keyring)
     print(f"Profile '{prof.name}' is now encrypted and locked.")
     print("The old unencrypted files were deleted; on SSDs and in backups, fragments may remain.")
     print(f"\nRecovery code (shown once):\n\n    {code}\n")
     return 0
+
+
+def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool) -> str:
+    """Protect an existing profile (`nulavio vault encrypt`, the helper's `encrypt`); returns the recovery code.
+    The caller has asked is_encrypted() first, which refuses a P.vault that is a link or not a folder before any
+    keyring entry is made (#954). A computer-login entry made here is taken back when the profile did not end up
+    protected (_entry_unused())."""
+    box = Container(prof.path)
+    vault = Vault.create(box.vault_path)
+    made = None
+    try:
+        if password:
+            vault.add_password(password)
+        if with_keyring:
+            store = keyring()
+            made = add_os_keyring(vault, store, label="computer login")
+        if not vault.envelopes():
+            raise VaultError("no-method", "choose a password, the OS keyring, or both")
+        code = vault.add_recovery_code()
+        encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
+    except BaseException:
+        if made is not None and _entry_unused(box, vault):
+            try:
+                store.clear(made.data["attributes"])
+            except (VaultError, OSError) as exc:
+                log_event("vault.keyring-left", code=getattr(exc, "code", type(exc).__name__))
+        raise
+    finally:
+        vault.lock()
+    return code
+
+
+def _entry_unused(box: Container, vault: Vault) -> bool:
+    """Whether a protection that failed left nothing its computer-login entry opens (#964 review, rounds 1 and 2).
+    Its key file never saved (refused, another request's key file there, no method): nothing, and nothing on disk is
+    looked at. Saved: encrypt_existing() removes it when it undoes, so the entry goes only when neither vault.json nor
+    its .bak is there, looked for without reading them and only once P.vault itself is checked. A refused P.vault, or
+    a key file there in any form, keeps the entry: the profile may be protected and open with it. So does a look-up
+    that fails for any other reason than "not there" (EIO, say): os.path.lexists() read that as absent (round 3)."""
+    if "generation" not in vault.meta:  # set by save() before its first write
+        return True
+    try:
+        box.check_root()
+    except StorageError:
+        return False
+    for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
+        try:
+            os.lstat(saved)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
 
 
 def _unlock(args) -> int:
@@ -269,23 +315,40 @@ def _lock(args) -> int:
 
 
 def _status(args) -> int:
-    targets = [target(args)] if (args.name or args.path) else profile.list_profiles()
-    items = [profiles.status(t) for t in targets]
+    if args.name or args.path:
+        items = [profiles.status(target(args))]
+    else:
+        items = []
+        for prof in profile.list_profiles():
+            try:
+                items.append(profiles.status(prof))
+            except VaultError as exc:
+                # One whose P.vault is refused or whose key file cannot be read is said, and the others are still
+                # listed (#954, #964 review).
+                items.append({"profile": prof.name, "error": exc.code})
+            except OSError:  # settling an interrupted protection or new key met the file system (#964 review, round 2)
+                items.append({"profile": prof.name, "error": "storage-failed"})
+    refused = any("error" in item for item in items)
     if args.json:
         print(json.dumps(items, indent=2))
-        return 0
+        return 1 if refused else 0
     for item in items:
+        if "error" in item:
+            print(f"{item['profile']:16} {MESSAGES.get(item['error'], item['error'])}")
+            continue
         if not item["encrypted"]:
             print(f"{item['profile']:16} not encrypted")
             continue
         state = "locked" if item["locked"] else "OPEN (no engine running)" if item["open_without_engine"] else "unlocked"
+        if item.get("other_mount"):  # #984: another file system at the profile's folder, never read as its volume
+            state += ", other mount"
         methods = ", ".join(m["method"] + (" (new, not confirmed)" if m.get("unconfirmed") else "") for m in item["methods"])
         print(f"{item['profile']:16} {state:26} methods: {methods}   protection: {', '.join(item['protection'])}")
         key = item.get("key") or {}
         if key.get("last_removal"):  # what a removal left behind, and what ends it (ADR 0015)
             print(f"{'':16} a method was removed or replaced on {key['last_removal'][:10]}; a copy of the key file from before")
             print(f"{'':16} still opens the files with it until the profile gets a new key: nulavio vault rekey")
-    return 0
+    return 1 if refused else 0
 
 
 def _change(args) -> int:
@@ -532,7 +595,15 @@ def api_request(request: dict) -> dict:
         # "Bloquear agora" for the profile that is open in this browser (UX4): the Shell quits the
         # browser next; this watcher locks the volume once the engine is gone, even if none was
         # started at unlock. A second watcher finds it already locked and stops.
-        if not profiles.is_encrypted(prof):
+        try:
+            encrypted = profiles.is_encrypted(prof)
+        except StorageError:
+            # P.vault refused (#954): an open profile is still closed once its engine is gone, as a lock request
+            # closes it; a closed one is refused, and so is another file system mounted at P (#964 review, round 2).
+            if not profiles.container(prof, closing=True).serves_own_volume():
+                raise
+            encrypted = True
+        if not encrypted:
             raise VaultError("not-encrypted")
         spawn_autolock(prof)
         return {"watching": True}
@@ -552,6 +623,11 @@ def api_request(request: dict) -> dict:
             raise VaultError("unlocked", "lock the profile first")
         if any(prof.path.iterdir()):
             raise VaultError("mountpoint-not-empty")
+        box.check_root()  # never through a P.vault that is a link to another folder (#841)
+        if (box.root / REKEY).exists():
+            # A new key that was interrupted and not settled yet (its state lock refused, say): a copy may still be
+            # mounted under rekey/, and nothing is deleted through a volume (#952 review, round 3).
+            raise StorageError("storage-failed", "an interrupted new key is not settled yet")
         for dirpath, _dirs, _files in os.walk(box.root):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(box.root)
@@ -563,20 +639,8 @@ def api_request(request: dict) -> dict:
             raise VaultError("exists")
         if prof.running_pid():
             raise profile.ProfileInUse("in-use")
-        box = Container(prof.path)
-        vault = Vault.create(box.vault_path)
-        try:
-            if request.get("password"):
-                vault.add_password(str(request["password"]))
-            if request.get("keyring"):
-                add_os_keyring(vault, keyring(), label="computer login")
-            if not vault.envelopes():
-                raise VaultError("no-method")
-            code = vault.add_recovery_code()
-            encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
-        finally:
-            vault.lock()
-        return {"recovery_code": code}
+        password = str(request["password"]) if request.get("password") else None
+        return {"recovery_code": _protect(prof, password, with_keyring=bool(request.get("keyring")))}
     if op == "rekey-check":
         # What a new key would need, before anything is asked (ADR 0015).
         box = profiles.container(prof)

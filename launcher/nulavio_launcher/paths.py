@@ -87,6 +87,30 @@ def assets_dir() -> Path:
     return repo_root() / "docs" / "brand" / "assets"
 
 
+def mountinfo_lines(*, strict: bool = False) -> list[bytes]:
+    """/proc/self/mountinfo, one line per mount, as bytes. Split its fields on b" " only: the kernel escapes that
+    one, not other white space a name may hold, and :func:`unescape_mount_field` turns a field back into the name,
+    decoded as paths are (os.fsdecode), so a mount point whose name is not valid in that encoding (another disk's, a
+    user's) neither raises nor hides the one asked about (#926 review, round 2; #942). Empty when it cannot be
+    read, or with `strict` the OSError is raised: for a caller to whom an empty table would say "nothing mounted"
+    when it means "not known" (#1042 review, round 2)."""
+    try:
+        return Path("/proc/self/mountinfo").read_bytes().split(b"\n")
+    except OSError:
+        if strict:
+            raise
+        return []
+
+
+def unescape_mount_field(field: bytes) -> str:
+    """A path field of /proc/self/mountinfo, which escapes space, tab, newline and backslash as octal, decoded as
+    paths are. It is unescaped before it is decoded: in an encoding whose second byte of a character may be a
+    backslash (GBK, Big5, Shift-JIS), decoding first would take the escape's backslash into the character (#951
+    review, round 2)."""
+    unescaped = field.replace(b"\\040", b" ").replace(b"\\011", b"\t").replace(b"\\012", b"\n")
+    return os.fsdecode(unescaped.replace(b"\\134", b"\\"))
+
+
 def ensure_private_dir(path: Path) -> Path:
     """Create ``path`` (and missing parents) with mode 0700.
 
@@ -122,6 +146,17 @@ def check_private(path: Path, mode: int, fix: bool = False) -> list[str]:
         if fix:
             os.chmod(path, mode)
     return problems
+
+
+def is_text(value: object) -> bool:
+    """A string that can be printed or written as UTF-8. JSON allows a lone surrogate ("\\ud800"), which cannot (#675)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def read_private_file(path: Path) -> bytes:

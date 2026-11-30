@@ -9,13 +9,16 @@ encrypted profile is in tests/integration/test_vault_profiles.py.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
+import errno
 import io
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,11 +36,14 @@ if not (sodium.available() and storage.tools_available()):  # pragma: no cover -
         raise RuntimeError("gocryptfs, FUSE and libsodium are required for the storage tests")
     raise unittest.SkipTest("needs gocryptfs, FUSE (/dev/fuse) and libsodium")
 
-from nulavio_launcher import profile  # noqa: E402
+from nulavio_launcher import log, paths, profile  # noqa: E402
 from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
-from nulavio_launcher.vault import core, profiles  # noqa: E402
+from nulavio_launcher.vault import core, phone_session, profiles  # noqa: E402
 from nulavio_launcher.vault.core import Vault, VaultError  # noqa: E402
 from nulavio_launcher.vault.providers import Keyring  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # run directly too, not only by tests/run.py
+from vault_interrupt import INTERRUPTED_MIGRATION  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 FAST = {"ops": 1, "mem": 8 * 1024 * 1024}
@@ -86,6 +92,20 @@ def wait_for(predicate, timeout: float = 20.0) -> None:
 
 def contains(directory: Path, needle: bytes) -> bool:
     return any(needle in p.read_bytes() for p in directory.rglob("*") if p.is_file())
+
+
+def escape_mount_field(field: bytes) -> bytes:
+    """A name as the kernel writes it in a field of the mount table: a backslash, space, tab or newline as an octal
+    escape, any other byte as it is. A fixture row built from a path under the host's TMPDIR goes through this, or a
+    TMPDIR with a space in it cuts the row's field there (#996 review; #959)."""
+    for byte, escape in ((b"\\", b"\\134"), (b" ", b"\\040"), (b"\t", b"\\011"), (b"\n", b"\\012")):
+        field = field.replace(byte, escape)
+    return field
+
+
+def mount_field(path: Path) -> bytes:
+    """A mount point's field in the mount table: the resolved path, escaped as the kernel does."""
+    return escape_mount_field(os.fsencode(str(path.resolve())))
 
 
 class StorageCase(unittest.TestCase):
@@ -389,6 +409,2213 @@ def mode(path: Path) -> int:
     return os.stat(path).st_mode & 0o777
 
 
+class VaultFolderTest(StorageCase):
+    """P.vault is checked before anything in it is read, locked, mounted or written: a folder of this user's, not a
+    link, at most 0700; and the state lock is a private regular file with no other name (#841, I9)."""
+
+    def assert_refused(self, call):
+        with self.assertRaises(storage.StorageError) as ctx:
+            call()
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIsInstance(ctx.exception, paths.UnsafePathError)  # what `nulavio` and the phone request refuse
+
+    def test_a_vault_folder_that_is_a_link_to_another_profiles_is_refused(self):
+        # Both profiles take the same password: before the check, an unlock of a opened b's volume at a's folder.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")
+        box_a, box_b = storage.Container(prof_a.path), storage.Container(prof_b.path)
+        os.rename(box_a.root, self.tmp / "a.vault-aside")
+        os.symlink(box_b.root, box_a.root)
+        lock_b = os.stat(box_b.root / "state.lock")
+        self.assert_refused(box_a.load_vault)
+        self.assert_refused(lambda: profiles.unlock(prof_a, password=PASSWORD))
+        self.assertFalse(box_a.mounted())
+        self.assertFalse(box_b.mounted())
+        self.assertEqual(os.stat(prof_a.path).st_mode & 0o777, 0o500)
+
+        def take_state_lock():
+            with box_a._state_lock(wait=0):
+                self.fail("the state lock was had through the link")
+
+        self.assert_refused(take_state_lock)
+        # The phone request's record and its lock are not written through the link either.
+        with self.assertRaises(paths.UnsafePathError):
+            phone_session.claim_request(box_a, "a-session")
+        self.assertFalse(phone_session.is_replaced(box_a, "a-session"))
+        self.assertFalse(phone_session.is_current_request(box_a, "a-session"))
+        self.assertFalse((box_b.root / phone_session.REQUEST_RECORD).exists())
+        self.assertFalse((box_b.root / f"{phone_session.REQUEST_RECORD}.lock").exists())
+        self.assertEqual(os.stat(box_b.root / "state.lock"), lock_b)  # b's own files as they were
+        # The helper's answer and `nulavio vault` say so, with nothing opened.
+        answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "unlock", "path": str(prof_a.path),
+                                                               "method": "password", "secret": PASSWORD}))  # fmt: skip
+        self.assertEqual(json.loads(answer.stdout), {"error": "storage-failed"}, answer.stderr)
+        self.assertNotEqual(self.nulavio("vault", "status", "a").returncode, 0)
+        self.assertFalse(box_b.mounted())
+        profiles.unlock(prof_b, password=PASSWORD).lock()  # b itself opens as before
+        profiles.lock(prof_b)
+
+    def test_a_vault_folder_that_is_not_a_folder_is_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.rename(box.root, self.tmp / "work.vault-aside")
+        for kind in ("dangling link", "file"):
+            with self.subTest(kind):
+                if kind == "file":
+                    box.root.unlink()
+                    box.root.write_text("{}")
+                else:
+                    os.symlink(self.tmp / "nowhere", box.root)
+                self.assert_refused(box.load_vault)
+
+                def take_state_lock():
+                    with box._state_lock(wait=0):
+                        self.fail("the state lock was had")
+
+                self.assert_refused(take_state_lock)
+                self.assertFalse((self.tmp / "nowhere").exists())  # nothing made through the link
+
+    def test_a_vault_folder_of_another_user_is_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        with mock.patch("os.getuid", return_value=os.getuid() + 1):
+            self.assert_refused(box.load_vault)
+
+    def test_a_vault_folder_with_a_broader_mode_is_made_private_before_use(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.chmod(box.root, 0o755)  # a backup put back by hand
+        box.load_vault()
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+        os.chmod(box.root, 0o2750)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+        profiles.lock(prof)
+
+    def test_the_state_lock_is_made_private_and_one_shared_with_another_file_is_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        lock = box.root / "state.lock"
+        os.chmod(lock, 0o644)  # put back from a backup with a broader mode
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertEqual(os.stat(lock).st_mode & 0o7777, 0o600)
+        profiles.lock(prof)
+        # One with another name (a hard link) is refused, and the other file keeps its mode.
+        outside = self.tmp / "outside"
+        outside.write_text("someone else's file")
+        os.chmod(outside, 0o644)
+        lock.unlink()
+        os.link(outside, lock)
+        self.assert_refused(lambda: profiles.unlock(prof, password=PASSWORD))
+        self.assertFalse(box.mounted())
+        self.assertEqual(os.stat(outside).st_mode & 0o7777, 0o644)
+        # Nor a FIFO.
+        lock.unlink()
+        os.mkfifo(lock, 0o600)
+        self.assert_refused(lambda: profiles.unlock(prof, password=PASSWORD))
+        self.assertFalse(box.mounted())
+        lock.unlink()
+        profiles.unlock(prof, password=PASSWORD).lock()  # a new one is made, private
+        self.assertEqual(os.stat(lock).st_mode & 0o7777, 0o600)
+        profiles.lock(prof)
+
+    # -- the #952 review, round 1 --------------------------------------------------------------------------------
+
+    def test_an_interrupted_migration_is_not_settled_through_a_link(self):
+        # A profile whose protection stopped before its copy was whole, with its P.vault a link to another
+        # profile's folder where a finished copy's marker sits: that marker is not this profile's.
+        prof_b, _ = self.encrypted_profile("b")
+        box_b = storage.Container(prof_b.path)
+        (box_b.root / storage.MIGRATED).write_text("")
+        path_a = prof_b.path.with_name("a")
+        staging = path_a.with_name("a.plaintext-migrating")
+        staging.mkdir(mode=0o700)
+        (staging / "prefs.js").write_text("the only copy of a's files")
+        os.symlink(box_b.root, storage.Container(path_a).root)
+        self.assert_refused(lambda: storage.recover_interrupted(path_a))
+        self.assertEqual((staging / "prefs.js").read_text(), "the only copy of a's files")
+        self.assertTrue((box_b.root / storage.MIGRATED).exists())
+
+    def _failing_repair(self, name: str):
+        """os.chmod and os.fchmod that refuse to change `name` (a file system or a policy that does), and only it."""
+        real_chmod, real_fchmod = os.chmod, os.fchmod
+
+        def target(handle) -> str:
+            return os.readlink(f"/proc/self/fd/{handle}") if isinstance(handle, int) else os.path.realpath(handle)
+
+        def chmod(where, *args, **kwargs):
+            if target(where).endswith(name):
+                raise PermissionError("not here")
+            return real_chmod(where, *args, **kwargs)
+
+        def fchmod(fd, *args, **kwargs):
+            if target(fd).endswith(name):
+                raise PermissionError("not here")
+            return real_fchmod(fd, *args, **kwargs)
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(storage.os, "chmod", chmod))
+        stack.enter_context(mock.patch.object(storage.os, "fchmod", fchmod))
+        return stack
+
+    def test_a_state_lock_that_cannot_be_made_private_still_lets_the_profile_lock(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.chmod(box.root / "state.lock", 0o644)
+        with self._failing_repair("state.lock"):
+
+            def take_state_lock():
+                with box._state_lock(wait=0):
+                    self.fail("the state lock was had")
+
+            with self.assertRaises(storage.StorageError) as ctx:
+                take_state_lock()
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            # A bare folder left writable is made read-only again without the lock.
+            os.chmod(prof.path, 0o700)
+            box._lock_bare_unless_busy()
+            self.assertEqual(mode(prof.path), 0o500)
+        # An open profile whose engine has gone is locked without the lock, not left open.
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertTrue(box.mounted())
+        with self._failing_repair("state.lock"):
+            self.assertEqual(profiles._unmount_unless_taken(box, prof, wait=5.0), "locked")
+        self.assertFalse(box.mounted())
+        self.assertEqual(mode(prof.path), 0o500)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every folder")
+    def test_a_vault_folder_the_user_cannot_list_is_repaired_not_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.chmod(box.root, 0o350)  # put back by hand: its files reached by name, not listed
+        box.load_vault()
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_a_read_only_state_lock_is_made_private_not_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        lock = box.root / "state.lock"
+        os.chmod(lock, 0o444)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertEqual(os.stat(lock).st_mode & 0o7777, 0o600)
+        profiles.lock(prof)
+
+    def test_a_refused_log_folder_does_not_undo_a_repair(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        state = paths.state_home()
+        aside = self.tmp / "state-aside"
+        os.rename(state, aside)
+        os.symlink(aside, state)  # the launcher's own state folder a link: logging refuses it
+        before = sorted(os.listdir(aside))
+        os.chmod(box.root, 0o755)
+        box.load_vault()
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+        self.assertEqual(sorted(os.listdir(aside)), before)  # nothing logged through the link
+
+    # -- the #952 review, round 2 --------------------------------------------------------------------------------
+
+    def test_a_refused_state_lock_still_lets_a_profile_with_new_key_leftovers_lock(self):
+        # What an undone new key could not remove yet sits in rekey/, and the state lock cannot be had (a hard link
+        # put back from a backup): the lock request and the watcher still close the open profile.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        left = box.root / storage.REKEY / "new"
+        left.mkdir(parents=True)
+        (left / "left-behind").write_text("x")
+        lock = box.root / "state.lock"
+        outside = self.tmp / "outside"
+        outside.write_text("someone else's file")
+        for after_exit in (False, True):
+            with self.subTest(after_exit=after_exit):
+                lock.unlink(missing_ok=True)
+                profiles.unlock(prof, password=PASSWORD).lock()
+                self.assertTrue(box.mounted())
+                lock.unlink()
+                os.link(outside, lock)
+                profiles.lock(prof, after_exit=after_exit)
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(prof.path), 0o500)
+                self.assertTrue((left / "left-behind").exists())  # left for a recovery under a lock that can be had
+        lock.unlink()
+        (left / "left-behind").unlink()
+        self.assertEqual(storage.recover_rekey(prof.path), "undone")
+
+    @unittest.skipIf(os.geteuid() == 0, "root looks into every folder")
+    def test_a_vault_folder_put_back_without_search_permission_is_repaired_before_its_files_are_looked_up(self):
+        # 0644 on a folder: nothing in it can be reached by name until it is made 0700. Python 3.14 reports such
+        # files as missing (the profile as not protected), earlier versions raise PermissionError.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        os.chmod(box.root, 0o644)
+        self.assertTrue(profiles.status(prof)["encrypted"])
+        self.assertEqual(os.stat(box.root).st_mode & 0o7777, 0o700)
+        # Protecting an existing profile whose empty P.vault was put back so.
+        plain = self.tmp / "old"
+        plain.mkdir()
+        (plain / "prefs.js").write_text(MARKER)
+        fresh = storage.Container(plain)
+        fresh.root.mkdir()
+        vault = Vault.create(fresh.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        os.chmod(fresh.root, 0o644)  # after Vault.create, whose own look for the key file would meet it first
+        storage.encrypt_existing(plain, vault)
+        self.assertEqual(os.stat(fresh.root).st_mode & 0o7777, 0o700)
+        self.assertTrue(fresh.exists())
+
+    def test_the_new_key_check_is_refused_through_a_link(self):
+        # Through a link to another profile's folder, "what a new key needs" would be that profile's.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")
+        box_a = storage.Container(prof_a.path)
+        os.rename(box_a.root, self.tmp / "a.vault-aside")
+        os.symlink(storage.Container(prof_b.path).root, box_a.root)
+        self.assert_refused(lambda: vault_cli.api_request({"op": "rekey-check", "path": str(prof_a.path)}))
+        self.assert_refused(lambda: storage.rekey_space(box_a))
+
+    # -- the #952 review, round 3 --------------------------------------------------------------------------------
+
+    def _unusable_state_lock(self, box: storage.Container) -> None:
+        lock = box.root / "state.lock"
+        lock.unlink(missing_ok=True)
+        lock.mkdir()  # a folder put back where the lock file goes: the state lock cannot be had
+
+    def test_forget_deletes_nothing_while_an_interrupted_new_key_is_not_settled(self):
+        # What a new key left in rekey/ (a copy may still be mounted there), and the state lock refused: on main the
+        # recovery's refusal stopped the deletion; it still stops before anything is removed.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        left = box.root / storage.REKEY / "new"
+        left.mkdir(parents=True)
+        (left / "left-behind").write_text("x")
+        self._unusable_state_lock(box)
+        with self.assertRaises(VaultError) as ctx:
+            vault_cli.api_request({"op": "forget", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertTrue(box.vault_path.exists())
+        self.assertTrue(box.exists())
+        self.assertTrue((left / "left-behind").exists())
+
+    def test_an_open_profile_with_a_protection_left_is_still_locked_when_its_vault_folder_is_refused(self):
+        # A protection stopped after its volume was mounted for the copy, and P.vault refused (put back 0755 on a
+        # file system that refuses the repair): the lock request and the watcher still close the volume, and the
+        # copy in staging stays as it is.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        for after_exit in (False, True):
+            with self.subTest(after_exit=after_exit):
+                profiles.unlock(prof, password=PASSWORD).lock()
+                self.assertTrue(box.mounted())
+                staging.mkdir(mode=0o700, exist_ok=True)
+                (staging / "prefs.js").write_text("the only copy")
+                os.chmod(box.root, 0o755)
+                with self._failing_repair(box.root.name):
+                    profiles.lock(prof, after_exit=after_exit)
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(prof.path), 0o500)
+                self.assertEqual((staging / "prefs.js").read_text(), "the only copy")
+                os.chmod(box.root, 0o700)
+                shutil.rmtree(staging)
+
+    def test_the_new_key_check_measures_no_volume_that_is_not_in_place(self):
+        # A switch stopped after the old volume was moved aside, with the state lock refused so that it is not
+        # finished: the check says the new key did not finish, not "0 bytes, enough space".
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        (box.root / storage.REKEY).mkdir()
+        (box.root / storage.REKEY / storage.REKEY_COMPLETE).write_text("")
+        os.rename(box.cipher, box.root / "cipher.old")
+        self._unusable_state_lock(box)
+        with self.assertRaises(storage.StorageError) as ctx:
+            vault_cli.api_request({"op": "rekey-check", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "rekey-unfinished")
+
+    def test_a_log_file_that_is_a_fifo_does_not_hold_up_a_lock(self):
+        # The repair of P.vault is logged before the volume is unmounted: a FIFO nobody reads in the log's place
+        # must not keep the lock request waiting with the profile open.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        os.chmod(box.root, 0o755)
+        target = log.log_path()
+        target.unlink(missing_ok=True)
+        os.mkfifo(target, 0o600)
+        locker = threading.Thread(target=profiles.lock, args=(prof,), daemon=True)
+        locker.start()
+        locker.join(30)
+        if locker.is_alive():  # let it go, so that the clean-up can unmount
+            os.close(os.open(target, os.O_RDONLY | os.O_NONBLOCK))
+            locker.join(30)
+            self.fail("the lock waited on the log")
+        self.assertFalse(box.mounted())
+        # With a reader there, nothing is written into it either.
+        reader = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            log.event("vault.test")
+            self.assertEqual(os.read(reader, 100), b"")  # no writer left, and nothing was written
+        finally:
+            os.close(reader)
+
+    # -- the #952 review, round 4 --------------------------------------------------------------------------------
+
+    def test_a_protection_left_with_its_vault_folder_refused_is_not_read_as_a_plain_profile(self):
+        # A protection stopped with the profile's files in staging, and P.vault put back as a file or a dangling link:
+        # `nulavio run` asks is_encrypted() first, and it refuses. It never reads the profile as plain and empty, with
+        # the person's files left in staging; only a lock request and the watcher go on (the round-3 test above).
+        for kind in ("file", "dangling-link"):
+            with self.subTest(kind=kind):
+                prof = profile.get(f"plain-{kind}")
+                paths.ensure_private_dir(paths.profiles_root())
+                prof.path.mkdir(mode=0o700)
+                staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+                staging.mkdir(mode=0o700)
+                (staging / "prefs.js").write_text("the only copy")
+                root = storage.Container(prof.path).root
+                if kind == "file":
+                    root.write_text("")
+                else:
+                    os.symlink(self.tmp / "nowhere", root)
+                self.assert_refused(lambda prof=prof: profiles.is_encrypted(prof))
+                self.assert_refused(lambda prof=prof: profiles.container(prof))
+                self.assertEqual((staging / "prefs.js").read_text(), "the only copy")
+                self.assertEqual(list(prof.path.iterdir()), [])
+
+    # -- #954: a P.vault that is a link or not a folder ----------------------------------------------------------
+
+    def _broken_vault_folder(self, prof: profile.Profile, kind: str) -> None:
+        root = storage.Container(prof.path).root
+        if kind == "file":
+            root.write_text("{}")
+        else:
+            os.symlink(self.tmp / "nowhere", root)
+
+    def test_a_vault_folder_that_is_a_dangling_link_or_a_file_is_refused_not_read_as_a_plain_profile(self):
+        # A broken restore, not a profile that is not protected: status, is_encrypted and `nulavio run` refuse it with
+        # the Vault's message, and nothing is written into P. A profile with no P.vault at all stays a plain one, and
+        # the other profiles are still listed.
+        env = self.fake_engine()
+        self.stop_file.touch()  # the stand-in engine, were it started, would write into P and exit at once
+        other = profile.create("other")
+        self.encrypted_profile("locked")
+        for kind in ("dangling-link", "file"):
+            with self.subTest(kind=kind):
+                prof = profile.get(f"broken-{kind}")
+                prof.path.mkdir(mode=0o700)
+                (prof.path / "prefs.js").write_text("the person's own")
+                self._broken_vault_folder(prof, kind)
+                before = sorted(p.name for p in prof.path.iterdir())
+                self.assert_refused(lambda prof=prof: profiles.status(prof))
+                self.assert_refused(lambda prof=prof: profiles.is_encrypted(prof))
+                run = self.nulavio("run", "--profile", prof.name, env=env)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn(vault_cli.MESSAGES["storage-failed"], run.stderr)
+                self.assertEqual(sorted(p.name for p in prof.path.iterdir()), before)  # no user.js, no engine
+                self.assertEqual((prof.path / "prefs.js").read_text(), "the person's own")
+                self.assertFalse((self.tmp / "nowhere").exists())
+                # The helper's answer says so too.
+                answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof.path)}))
+                self.assertEqual(json.loads(answer.stdout), {"error": "storage-failed"}, answer.stderr)
+        self.assertFalse(profiles.status(other)["encrypted"])
+        self.assertFalse(profiles.is_encrypted(other))
+        listed = self.nulavio("vault", "status", "--json")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        items = {item["profile"]: item for item in json.loads(listed.stdout)}
+        self.assertEqual(items["broken-dangling-link"], {"profile": "broken-dangling-link", "error": "storage-failed"})
+        self.assertEqual(items["broken-file"], {"profile": "broken-file", "error": "storage-failed"})
+        self.assertFalse(items["other"]["encrypted"])
+        self.assertTrue(items["locked"]["encrypted"] and items["locked"]["locked"])
+        text = self.nulavio("vault", "status")
+        self.assertRegex(text.stdout, r"(?m)^other +not encrypted$")
+        self.assertRegex(text.stdout, r"(?m)^locked +locked ")
+        self.assertIn(vault_cli.MESSAGES["storage-failed"], text.stdout)
+        names = self.nulavio("profile", "list")
+        for name in ("other", "locked", "broken-dangling-link", "broken-file"):
+            self.assertRegex(names.stdout, rf"(?m)^{name} ")
+
+    @staticmethod
+    def _exists_as_on_python_3_12(path: Path, *, follow_symlinks: bool = True) -> bool:
+        """Path.exists() before Python 3.14: an error other than "not there" (EACCES) is raised, not read as False."""
+        try:
+            path.stat(follow_symlinks=follow_symlinks)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+                return False
+            raise
+        except ValueError:
+            return False
+        return True
+
+    @unittest.skipIf(os.geteuid() == 0, "root looks into every folder")
+    def test_a_lock_still_closes_an_open_profile_whose_vault_folder_is_a_link_to_a_folder_it_cannot_search(self):
+        # The round-3 point of #952 kept on #954: with P.vault refused, an interrupted new key is not looked for
+        # through it (on Python 3.11 to 3.13 the look raised PermissionError there and the lock stopped, the profile
+        # left open); the lock request and the watcher unmount it.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        aside = self.tmp / "work.vault-aside"
+        unsearchable = self.tmp / "unsearchable"
+        unsearchable.mkdir(mode=0o600)
+        for after_exit in (False, True):
+            with self.subTest(after_exit=after_exit):
+                profiles.unlock(prof, password=PASSWORD).lock()
+                self.assertTrue(box.mounted())
+                os.rename(box.root, aside)
+                os.symlink(unsearchable, box.root)
+                try:
+                    with mock.patch.object(Path, "exists", self._exists_as_on_python_3_12):
+                        with self.assertRaises(PermissionError):  # what main met in recover_rekey()
+                            (box.root / storage.REKEY).exists()
+                        profiles.lock(prof, after_exit=after_exit)
+                    self.assertFalse(box.mounted())
+                    self.assertEqual(mode(prof.path), 0o500)
+                finally:
+                    box.root.unlink()
+                    os.rename(aside, box.root)
+
+    def test_the_lock_on_exit_watcher_is_still_started_for_an_open_profile_whose_vault_folder_is_refused(self):
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        aside = self.tmp / "work.vault-aside"
+        os.rename(box.root, aside)
+        os.symlink(self.tmp / "nowhere", box.root)
+        request = {"op": "lock-on-exit", "path": str(prof.path)}
+        with mock.patch.object(vault_cli, "spawn_autolock") as spawn:
+            self.assert_refused(lambda: vault_cli.api_request(request))  # closed: refused, nothing watched
+            spawn.assert_not_called()
+            box.root.unlink()
+            os.rename(aside, box.root)
+            profiles.unlock(prof, password=PASSWORD).lock()
+            os.rename(box.root, aside)
+            os.symlink(self.tmp / "nowhere", box.root)
+            self.assertEqual(vault_cli.api_request(request), {"watching": True})  # open: closed once its engine exits
+            spawn.assert_called_once()
+        profiles.lock(prof)
+        self.assertFalse(box.mounted())
+
+    def test_a_protection_that_fails_leaves_no_computer_login_entry(self):
+        # The round-3 point of #952 kept on #954: the keyring entry was stored before the protection was refused, and
+        # stayed there on every try.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        root = storage.Container(prof.path).root
+        with mock.patch.object(vault_cli, "keyring", return_value=keyring):
+            for kind in ("dangling-link", "file"):
+                with self.subTest(kind=kind):
+                    self._broken_vault_folder(prof, kind)
+                    request = {"op": "encrypt", "path": str(prof.path), "password": PASSWORD, "keyring": True}
+                    self.assert_refused(lambda request=request: vault_cli.api_request(request))
+                    self.assertEqual(keyring.items, {})
+                    root.unlink()
+            # Any other failure of the protection takes the entry back too, for the helper and `nulavio vault encrypt`.
+            failing = mock.patch.object(vault_cli, "encrypt_existing", side_effect=storage.StorageError("storage-failed"))
+            with failing, self.assertRaises(storage.StorageError):
+                vault_cli.api_request({"op": "encrypt", "path": str(prof.path), "keyring": True})
+            self.assertEqual(keyring.items, {})
+            args = argparse.Namespace(name="work", path=None, no_password=True, keyring=True, password_stdin=False)
+            with failing, self.assertRaises(storage.StorageError):
+                vault_cli._encrypt(args)
+            self.assertEqual(keyring.items, {})
+            # And one that succeeds keeps it: the profile opens with it.
+            vault_cli.api_request({"op": "encrypt", "path": str(prof.path), "keyring": True})
+            self.assertEqual(len(keyring.items), 1)
+            profiles.unlock(prof, keyring=keyring).lock()
+            profiles.lock(prof)
+
+    # -- #964 review, round 1 --------------------------------------------------------------------------------------
+
+    def test_a_lock_with_the_vault_folder_refused_looks_at_nothing_through_it(self):
+        # A protection's copy left beside the profile, with its lock file unusable (a folder there): settling it
+        # failed with IsADirectoryError and the open profile stayed mounted. And a closed profile whose P.vault leads
+        # to another profile's folder had its own folder made read-only through what that link showed.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        aside = self.tmp / "work.vault-aside"
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        lock_file = prof.path.with_name(prof.path.name + ".migrating.lock")
+        for after_exit in (False, True):
+            with self.subTest(after_exit=after_exit):
+                profiles.unlock(prof, password=PASSWORD).lock()
+                os.rename(box.root, aside)
+                os.symlink(self.tmp / "nowhere", box.root)
+                staging.mkdir(mode=0o700)
+                lock_file.mkdir(mode=0o700)
+                try:
+                    profiles.lock(prof, after_exit=after_exit)
+                    self.assertFalse(box.mounted())
+                    self.assertEqual(mode(prof.path), 0o500)
+                finally:
+                    lock_file.rmdir()
+                    staging.rmdir()
+                    box.root.unlink()
+                    os.rename(aside, box.root)
+                    profiles.lock(prof)  # left open by a lock that stopped
+        other, _ = self.encrypted_profile("other")
+        plain = profile.create("plain")
+        plain_box = storage.Container(plain.path)
+        os.symlink(storage.Container(other.path).root, plain_box.root)
+        before = mode(plain.path)
+        profiles.lock(plain)
+        self.assertEqual(mode(plain.path), before)
+
+    def test_vault_status_lists_the_others_when_a_key_file_cannot_be_read(self):
+        self.encrypted_profile("locked")
+        garbled, _ = self.encrypted_profile("garbled")
+        key_file = storage.Container(garbled.path).vault_path
+        for candidate in (key_file, key_file.with_suffix(key_file.suffix + ".bak")):
+            candidate.write_text("{}")
+        listed = self.nulavio("vault", "status", "--json")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        items = {item["profile"]: item for item in json.loads(listed.stdout)}
+        self.assertEqual(items["garbled"], {"profile": "garbled", "error": "unreadable"})
+        self.assertTrue(items["locked"]["encrypted"] and items["locked"]["locked"])
+        text = self.nulavio("vault", "status")
+        self.assertEqual(text.returncode, 1, text.stderr)
+        self.assertRegex(text.stdout, r"(?m)^locked +locked ")
+        self.assertRegex(text.stdout, r"(?m)^garbled +unreadable$")
+        # #972: a key file whose envelope has an unknown method or an id that is not a string is refused the same
+        # way, by name and in the listing, never with a traceback.
+        damaged, _ = self.encrypted_profile("damaged")
+        damaged_file = storage.Container(damaged.path).vault_path
+        good = json.loads(damaged_file.read_text())
+        for field, value in (("method", "fingerprint"), ("id", ["a", "b"])):
+            with self.subTest(field=field):
+                meta = json.loads(json.dumps(good))
+                meta["envelopes"][0][field] = value
+                for candidate in (damaged_file, damaged_file.with_suffix(damaged_file.suffix + ".bak")):
+                    candidate.write_text(json.dumps(meta))
+                listed = self.nulavio("vault", "status", "--json")
+                self.assertEqual(listed.returncode, 1, listed.stderr)
+                self.assertNotIn("Traceback", listed.stderr)
+                items = {item["profile"]: item for item in json.loads(listed.stdout)}
+                self.assertEqual(items["damaged"], {"profile": "damaged", "error": "unreadable"})
+                self.assertTrue(items["locked"]["encrypted"] and items["locked"]["locked"])
+                one = self.nulavio("vault", "status", "damaged")
+                self.assertNotEqual(one.returncode, 0)
+                self.assertNotIn("Traceback", one.stderr)
+                self.assertEqual(one.stderr.strip().count("\n"), 0, one.stderr)
+                self.assertIn("unreadable", one.stderr)
+
+    def test_a_protection_that_loses_to_another_takes_back_its_own_computer_login_entry(self):
+        # Two protections at once: the one that waited for the migration lock finds the other's key file ("exists").
+        # Its own entry opens nothing and goes; the other's key file stays.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        box = storage.Container(prof.path)
+
+        def other_wins(path, vault):
+            winner = Vault.create(box.vault_path)
+            winner.add_password(PASSWORD, FAST)
+            winner.save()
+            winner.lock()
+            raise storage.StorageError("exists", str(box.vault_path))
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=other_wins),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(ctx.exception.code, "exists")
+        self.assertEqual(keyring.items, {})
+        self.assertTrue(box.vault_path.exists())
+
+    def test_nulavio_run_says_a_vault_folder_refused_at_its_second_look_as_at_its_first(self):
+        # P.vault put back between is_encrypted() and the look at whether the profile is open.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        refused = storage.UnsafeVaultPath("storage-failed", "work.vault: not a folder")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            mock.patch.object(profiles, "container", side_effect=refused),
+            mock.patch.object(profiles, "is_encrypted", return_value=True),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name])
+        self.assertEqual(code, 1)
+        self.assertIn(vault_cli.MESSAGES["storage-failed"], stderr.getvalue())
+
+    # -- #964 review, round 2 --------------------------------------------------------------------------------------
+
+    def test_a_protection_refused_before_its_key_file_takes_back_its_entry_without_looking_through_p_vault(self):
+        # P.vault made a link while the keyring was asked: the protection refuses it before any key file is written,
+        # and the taking back must not read through it (a FIFO there blocked it before the entry was cleared).
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        box = storage.Container(prof.path)
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        os.mkfifo(elsewhere / "vault.json", 0o600)
+        real = storage.encrypt_existing
+
+        def swapped_first(path, vault):
+            os.symlink(elsewhere, box.root)
+            return real(path, vault)
+
+        errors: list[BaseException] = []
+
+        def protect() -> None:
+            try:
+                vault_cli._protect(prof, None, with_keyring=True)
+            except BaseException as exc:  # checked below
+                errors.append(exc)
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=swapped_first),
+        ):
+            worker = threading.Thread(target=protect, daemon=True)
+            worker.start()
+            worker.join(10)
+            blocked = worker.is_alive()
+            if blocked:  # let the read through the link end, so the thread does not outlive the test
+                os.close(os.open(elsewhere / "vault.json", os.O_WRONLY | os.O_NONBLOCK))
+                worker.join(10)
+        self.assertFalse(blocked, "the taking back read the key file through the refused P.vault")
+        self.assertEqual([getattr(e, "code", None) for e in errors], ["storage-failed"])
+        self.assertEqual(keyring.items, {})
+
+    def test_a_protection_that_fails_once_its_key_file_is_saved_keeps_the_entry_its_backup_still_holds(self):
+        # The profile is protected and the failure came after (removing the plaintext copy, say). The key file reads
+        # as an object without a profile id, its .bak is whole: the profile still opens with the computer login.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        box = storage.Container(prof.path)
+        real = storage.encrypt_existing
+
+        def fails_after(path, vault):
+            real(path, vault)
+            box.vault_path.write_text("{}")
+            raise OSError(errno.EIO, "the plaintext copy could not be removed")
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=fails_after),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(len(keyring.items), 1)
+        profiles.unlock(prof, keyring=keyring).lock()
+        profiles.lock(prof)
+
+    def test_lock_on_exit_with_the_vault_folder_refused_watches_no_other_file_system_mounted_at_p(self):
+        # A plain profile whose folder is the root of another FUSE mount (SSHFS), with a dangling P.vault beside it:
+        # the watcher would unmount that file system once the browser exits. Only this profile's volume is watched.
+        prof = profile.create("plain")
+        root = storage.Container(prof.path).root
+        os.symlink(self.tmp / "nowhere", root)
+        sshfs = b"36 35 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw\n"
+        request = {"op": "lock-on-exit", "path": str(prof.path)}
+        with (
+            mock.patch.object(storage, "mountinfo_lines", return_value=sshfs.split(b"\n")),
+            mock.patch.object(vault_cli, "spawn_autolock") as spawn,
+        ):
+            self.assertTrue(storage.Container(prof.path).mounted())
+            self.assert_refused(lambda: vault_cli.api_request(request))
+            spawn.assert_not_called()
+
+    def test_vault_status_lists_the_others_when_settling_a_protection_fails_with_a_file_system_error(self):
+        # An interrupted protection's copy beside a protected profile, with a folder where its lock file goes:
+        # settling it raises IsADirectoryError, which stopped the whole listing.
+        self.encrypted_profile("locked")
+        stuck, _ = self.encrypted_profile("stuck")
+        staging = stuck.path.with_name(stuck.path.name + ".plaintext-migrating")
+        lock_file = stuck.path.with_name(stuck.path.name + ".migrating.lock")
+        staging.mkdir(mode=0o700)
+        lock_file.mkdir(mode=0o700)
+        listed = self.nulavio("vault", "status", "--json")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        items = {item["profile"]: item for item in json.loads(listed.stdout)}
+        self.assertEqual(items["stuck"], {"profile": "stuck", "error": "storage-failed"})
+        self.assertTrue(items["locked"]["encrypted"] and items["locked"]["locked"])
+        text = self.nulavio("vault", "status")
+        self.assertEqual(text.returncode, 1, text.stderr)
+        self.assertRegex(text.stdout, r"(?m)^locked +locked ")
+        self.assertIn(vault_cli.MESSAGES["storage-failed"], text.stdout)
+
+    # -- #964 review, round 3 --------------------------------------------------------------------------------------
+
+    def test_a_protection_that_fails_once_saved_keeps_the_entry_when_its_key_file_cannot_be_looked_up(self):
+        # The profile is protected and the failure came after; then looking up vault.json and its .bak fails (EIO).
+        # os.path.lexists() read that as "not there" and took back the only entry the profile opens with.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        box = storage.Container(prof.path)
+        real, real_lstat = storage.encrypt_existing, os.lstat
+        unreadable = {str(box.vault_path), str(box.vault_path.with_suffix(".json.bak"))}
+
+        def lstat(path, *args, **kwargs):
+            if os.fspath(path) in unreadable:
+                raise OSError(errno.EIO, "input/output error")
+            return real_lstat(path, *args, **kwargs)
+
+        failing_lookup = mock.patch.object(os, "lstat", side_effect=lstat)
+        self.addCleanup(failing_lookup.stop)
+
+        def fails_after(path, vault):
+            real(path, vault)
+            failing_lookup.start()
+            raise OSError(errno.EIO, "the plaintext copy could not be removed")
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=fails_after),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        failing_lookup.stop()
+        self.assertEqual(len(keyring.items), 1)
+        profiles.unlock(prof, keyring=keyring).lock()
+        profiles.lock(prof)
+
+    def _own_volume_row(self, prof: profile.Profile, mount_id: bytes, parent: bytes) -> bytes:
+        box = storage.Container(prof.path)
+        target, source = mount_field(prof.path), escape_mount_field(os.fsencode(str(box.cipher)))
+        return mount_id + b" " + parent + b" 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs " + source + b" rw"
+
+    def test_lock_on_exit_with_the_vault_folder_refused_watches_no_file_system_mounted_over_its_volume(self):
+        # The profile's own volume is mounted at P and another FUSE mount (SSHFS) covers it there: both rows are in
+        # the mount table at P. The hidden gocryptfs row made serves_own_volume() say yes, and the watcher would
+        # unmount the covering file system. Only the mount visible at P is looked at.
+        prof = profile.create("work")
+        os.symlink(self.tmp / "nowhere", storage.Container(prof.path).root)
+        own = self._own_volume_row(prof, b"40", b"35")
+        sshfs = b"41 40 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        request = {"op": "lock-on-exit", "path": str(prof.path)}
+        with (
+            mock.patch.object(storage, "mountinfo_lines", return_value=[own, sshfs]),
+            mock.patch.object(vault_cli, "spawn_autolock") as spawn,
+        ):
+            self.assertFalse(storage.Container(prof.path).serves_own_volume())
+            self.assert_refused(lambda: vault_cli.api_request(request))
+            spawn.assert_not_called()
+        with (  # the volume alone at P is still watched
+            mock.patch.object(storage, "mountinfo_lines", return_value=[own]),
+            mock.patch.object(vault_cli, "spawn_autolock") as spawn,
+        ):
+            self.assertEqual(vault_cli.api_request(request), {"watching": True})
+            spawn.assert_called_once()
+
+    # -- #970: a lock request on a plain profile --------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _mount_table(self, *rows: bytes):
+        """A faked mount table holding `rows`, and a fusermount that unmounts as the real one does: only the top mount
+        at its target, the last row there, goes. Yields the list of fusermount command lines run; any other command
+        runs as it is."""
+        table, calls, real = list(rows), [], subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name.startswith("fusermount"):
+                calls.append([str(a) for a in argv[1:]])
+                target = str(Path(argv[-1]).resolve())
+                at_target = [i for i, row in enumerate(table) if storage.unescape_mount_field(row.split(b" ")[4]) == target]
+                if at_target:
+                    del table[at_target[-1]]
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            return real(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **_kw: list(table)),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+        ):
+            yield calls
+
+    def _sshfs_row(self, prof: profile.Profile) -> bytes:
+        return b"36 35 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+
+    def test_the_faked_mount_table_reads_and_unmounts_a_folder_whose_path_has_a_space(self):
+        # The #970 tests' rows are written as the kernel writes them, and their fusermount finds them again by the
+        # unescaped path: with a space in TMPDIR the rows had the raw path, which the parser split at the space, and
+        # every test below then checked nothing that was mounted (#996 review).
+        prof = profile.create("spaced")
+        spaced = prof.path.with_name("a spaced\\folder")
+        os.rename(prof.path, spaced)
+        box = storage.Container(spaced)
+        with self._mount_table(b"36 35 0:99 / " + mount_field(spaced) + b" rw - fuse.sshfs host:/home rw") as calls:
+            self.assertTrue(box.mounted())
+            subprocess.run(["fusermount3", "-u", str(spaced)], check=False)
+            self.assertEqual(calls, [["-u", str(spaced)]])
+            self.assertFalse(box.mounted())
+
+    def test_a_lock_request_on_a_plain_profile_leaves_another_file_system_mounted_at_its_folder(self):
+        # A plain profile (no P.vault) whose folder is the root of the user's SSHFS mount: a lock request ran
+        # `fusermount3 -u P`, unmounting that file system, and then made the folder under it 0500.
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+        for number, (name, request) in enumerate(requests.items()):
+            prof = profile.create(f"plain-{number}")
+            mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+            with self.subTest(name), self._mount_table(self._sshfs_row(prof)) as fusermount:
+                try:
+                    request(prof)
+                    code = None
+                except VaultError as exc:
+                    code = exc.code
+                self.assertEqual(fusermount, [])
+                self.assertTrue(storage.Container(prof.path).mounted())
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+                self.assertEqual(code, "not-encrypted")  # said, not taken for a lock
+
+    def test_the_watcher_on_a_plain_profile_leaves_another_file_system_mounted_at_its_folder(self):
+        # `nulavio vault autolock` on a plain profile with the user's SSHFS mounted at P: nobody opens it within the
+        # grace, and the watcher unmounted that file system as an unused volume.
+        prof = profile.create("plain")
+        mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+        with self._mount_table(self._sshfs_row(prof)) as fusermount:
+            outcome = profiles.autolock(prof, grace=0, poll=0.01)
+            self.assertEqual(fusermount, [])
+            self.assertTrue(storage.Container(prof.path).mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+        self.assertEqual(outcome, "not-encrypted")
+
+    def test_a_lock_request_on_a_protected_profile_still_unmounts_what_is_mounted_at_its_folder(self):
+        # Protected profiles are locked as on main (#970): what is mounted at P is unmounted, with P.vault in order
+        # or refused (a link that leads nowhere).
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                prof, _ = self.encrypted_profile(f"work-{int(refused)}")
+                if refused:
+                    root = storage.Container(prof.path).root
+                    os.rename(root, root.with_name(root.name + ".aside"))
+                    os.symlink(self.tmp / "nowhere", root)
+                with self._mount_table(self._sshfs_row(prof)) as fusermount:
+                    profiles.lock(prof)
+                    self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                    self.assertFalse(storage.Container(prof.path).mounted())
+
+    def test_a_lock_request_on_an_open_profile_whose_vault_folder_is_gone_still_unmounts_its_volume(self):
+        # The profile is open (its gocryptfs volume mounted at P) and P.vault is renamed away: with no P.vault, the
+        # profile read as plain, and a lock request answered not-encrypted and left the decrypted volume mounted,
+        # where main unmounted it (#970 review). A gocryptfs volume at P, by its type alone, keeps the lock as on
+        # main. Covered by another file system mounted over it, the lock still runs, but as on main it unmounts only
+        # the top mount (one `fusermount3 -u P`) and the volume stays mounted under it (#1001).
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        for covered in (False, True):
+            for number, (name, request) in enumerate(requests.items()):
+                with self.subTest(name, covered=covered):
+                    prof, _ = self.encrypted_profile(f"open-{int(covered)}-{number}")
+                    root = storage.Container(prof.path).root
+                    os.rename(root, root.with_name(root.name + ".aside"))
+                    target = mount_field(prof.path)
+                    rows = [b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+                    if covered:
+                        rows.append(b"41 40 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home rw")
+                    with self._mount_table(*rows) as fusermount:
+                        outcome = request(prof)
+                        self.assertNotEqual(outcome, "not-encrypted")
+                        self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                        if covered:  # as on main: only the top mount goes, the volume's row is still there
+                            self.assertEqual(storage.mountinfo_lines(), rows[:1])
+                        else:
+                            self.assertFalse(storage.Container(prof.path).mounted())
+
+    def test_a_lock_request_while_the_vault_folder_comes_back_and_the_volume_goes_is_not_a_plain_profile(self):
+        # An open profile whose P.vault was moved aside: a lock request finds no P.vault, and before it reads the
+        # mount table the user puts P.vault back and a watcher unmounts the volume. The profile was protected
+        # throughout and is now locked: the request answers as on main (nothing left to unmount), not
+        # not-encrypted (#996 review, round 2). P.vault is looked up again after the mount table says nothing.
+        requests = {
+            "nulavio vault lock": (lambda prof: profiles.lock(prof), None),
+            "the end of a supervised run": (lambda prof: profiles.lock(prof, after_exit=True), None),
+            "the helper's lock": (lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}), {"locked": True}),
+            "the watcher": (lambda prof: profiles.autolock(prof, grace=0, poll=0.01), "already-locked"),
+        }
+        for number, (name, (request, expected)) in enumerate(requests.items()):
+            with self.subTest(name):
+                prof, _ = self.encrypted_profile(f"back-{number}")
+                root = storage.Container(prof.path).root
+                aside = root.with_name(root.name + ".aside")
+                os.rename(root, aside)
+
+                def mount_table(aside=aside, root=root, **_kw):
+                    # Read after the lookup that found no P.vault: by then P.vault is back and the watcher has
+                    # unmounted the volume, so the table has no row at P.
+                    if aside.exists():
+                        os.rename(aside, root)
+                    return []
+
+                with mock.patch.object(storage, "mountinfo_lines", side_effect=mount_table):
+                    try:
+                        outcome = request(prof)
+                    except VaultError as exc:
+                        outcome = exc.code
+                self.assertTrue(root.is_dir())
+                self.assertEqual(outcome, expected)
+
+    def test_the_check_for_a_gocryptfs_volume_reads_the_type_of_the_rows_at_the_folder_not_their_source(self):
+        # gocryptfs_mounted() is told by the type field alone. The rows at P are read with their source as the table
+        # writes it: only serves_own_volume() unescapes and decodes a source, to compare it (#996 review, round 3).
+        prof = profile.create("sources")
+        box = storage.Container(prof.path)
+        target = mount_field(prof.path)
+        rows = (
+            b"40 35 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs /else\\040where/cipher rw",
+            b"41 40 0:99 / " + target + b" rw,nosuid - fuse.sshfs host:/home\\040dir rw",
+        )
+        unescaped, real = [], storage.unescape_mount_field
+
+        def unescape(field):
+            unescaped.append(field)
+            return real(field)
+
+        with self._mount_table(*rows), mock.patch.object(storage, "unescape_mount_field", side_effect=unescape):
+            self.assertTrue(box.gocryptfs_mounted())
+            self.assertEqual(unescaped, [target, target])  # the mount point of each row, never a source
+            self.assertFalse(box.serves_own_volume())  # the visible row is SSHFS: no source is compared
+            unescaped.clear()
+            with self._mount_table(rows[0]):
+                self.assertFalse(box.serves_own_volume())  # visible, but from another cipher folder
+            self.assertEqual(unescaped, [target, b"/else\\040where/cipher"])
+
+    # -- #984: status, the run path and an unlock of an open profile go by the mount's type ------------------------
+
+    def _gocryptfs_row(self, prof: profile.Profile, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+        target, cipher = mount_field(prof.path), mount_field(storage.Container(prof.path).cipher)
+        return mount_id + b" " + parent + b" 0:98 / " + target + b" rw,nosuid - fuse.gocryptfs " + cipher + b" rw"
+
+    def _other_mounts(self, prof: profile.Profile) -> dict[str, list[bytes]]:
+        """Another file system at P: alone, and over the profile's volume there."""
+        over = b"41 40 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        return {"alone": [self._sshfs_row(prof)], "over the volume": [self._gocryptfs_row(prof), over]}
+
+    def test_status_reads_another_file_system_at_a_protected_profiles_folder_as_locked(self):
+        # SSHFS mounted at P of a protected, locked profile: status said `locked: false`, and the Shell took the
+        # profile for unlocked. Only a gocryptfs volume at P reads as unlocked; one covered by another file system
+        # is still decrypted, so it still does.
+        prof, _ = self.encrypted_profile()
+        other = self._other_mounts(prof)
+        cases = {
+            "nothing mounted": ([], True, False),
+            "another file system alone": (other["alone"], True, True),
+            "the volume alone": ([self._gocryptfs_row(prof)], False, False),
+            "the volume covered by another file system": (other["over the volume"], False, True),
+        }
+        for name, (rows, locked, other_mount) in cases.items():
+            with self.subTest(name), self._mount_table(*rows):
+                state = profiles.status(prof)
+                self.assertEqual(state["locked"], locked)
+                self.assertEqual(state["open_without_engine"], not locked)
+                self.assertEqual(state.get("other_mount", False), other_mount)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    vault_cli._status(argparse.Namespace(name=prof.name, path=None, json=False))
+                self.assertEqual(", other mount" in out.getvalue(), other_mount)
+                self.assertTrue(out.getvalue().startswith(f"{prof.name:16} {'locked' if locked else 'OPEN'}"))
+
+    def test_nulavio_run_starts_no_engine_on_another_file_system_at_a_protected_profiles_folder(self):
+        # `locked = ... not container.mounted()`: with SSHFS at P, `nulavio run` took the profile for open and started
+        # the engine on that file system. It now says so in one line and starts nothing; nothing is unmounted.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        cases = {**self._other_mounts(prof), "the volume alone": [self._gocryptfs_row(prof)], "nothing mounted": []}
+        for name, rows in cases.items():
+            stderr = io.StringIO()
+            with (
+                self.subTest(name),
+                mock.patch.dict(os.environ, self.fake_engine()),
+                self._mount_table(*rows) as fusermount,
+                mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                mock.patch.object(launcher_cli, "_run_encrypted", return_value=0) as run_encrypted,
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = launcher_cli.main(["run", "--profile", prof.name])
+                self.assertEqual(fusermount, [])
+                if name == "the volume alone":
+                    self.assertEqual((code, run.call_count, run_encrypted.call_count), (0, 1, 0))  # open: run as it is
+                elif name == "nothing mounted":
+                    self.assertEqual((code, run.call_count, run_encrypted.call_count), (0, 0, 1))  # locked: unlock first
+                else:
+                    self.assertEqual((code, run.call_count, run_encrypted.call_count), (1, 0, 0))
+                    message = stderr.getvalue().strip().splitlines()
+                    self.assertEqual(len(message), 1, message)
+                    self.assertIn("another file system is mounted", message[0])
+
+    # -- #1013: `nulavio run` looks at the mount table again right before it starts the engine ---------------------
+
+    @contextlib.contextmanager
+    def _cover_during_the_audit(self, prof: profile.Profile, *, when: str = "audit", change: str = "cover"):
+        """The real mount table, plus another file system (SSHFS) mounted over P from the Guard's audit on: after
+        cmd_run's look at P, while `_run` prepares the start. Its fusermount takes the cover away and runs nothing;
+        any other command runs as it is. Yields (the fusermount command lines run, the engine starts asked for: an
+        os.execve or a supervised Popen, neither of which runs).
+
+        `when="in-use check"`: the cover comes later, in `_run`'s last look at whether the profile is in use, after the
+        audit (#1042 review). `change="lock"`: no cover; once the audit is done, `nulavio vault lock` unmounts the
+        volume instead (#1042 review)."""
+        from nulavio_launcher import cli as launcher_cli
+
+        real_lines, real_run, real_popen = storage.mountinfo_lines, subprocess.run, subprocess.Popen
+        cover: list[bytes] = []
+        calls: list[list[str]] = []
+        starts: list[list[str]] = []
+        audited: list[bool] = []
+        real_guard, real_in_use = launcher_cli._guard_allows, profile.Profile.require_not_running
+
+        def add_cover():
+            if not cover:
+                volume = next(line for line in real_lines() if b" " + mount_field(prof.path) + b" " in line)
+                cover.append(
+                    b"9999 " + volume.split(b" ")[0] + b" 0:99 / " + mount_field(prof.path) + b" rw - fuse.sshfs host:/home rw"
+                )
+
+        def audit_then_cover(*args, **kwargs):
+            if change == "cover" and when == "audit":
+                add_cover()
+            allowed = real_guard(*args, **kwargs)
+            audited.append(True)
+            if change == "lock":
+                profiles.lock(prof)
+            return allowed
+
+        def in_use_check(self_):
+            if change == "cover" and when == "in-use check" and audited:
+                add_cover()
+            return real_in_use(self_)
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name.startswith("fusermount") and cover:
+                calls.append([str(a) for a in argv[1:]])
+                cover.pop()
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            return real_run(argv, *args, **kwargs)
+
+        def popen(argv, *args, **kwargs):
+            if kwargs.get("start_new_session"):  # the supervised engine (#1013); nothing else starts one
+                starts.append(list(argv))
+                return mock.Mock(returncode=0, wait=mock.Mock(return_value=0))
+            return real_popen(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **kw: real_lines(**kw) + cover),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+            mock.patch.object(launcher_cli, "_guard_allows", side_effect=audit_then_cover),
+            mock.patch.object(profile.Profile, "require_not_running", autospec=True, side_effect=in_use_check),
+            mock.patch.object(launcher_cli.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(launcher_cli.os, "execve", side_effect=lambda _path, argv, _env: starts.append(list(argv))),
+        ):
+            yield calls, starts
+
+    def test_nulavio_run_looks_again_before_it_starts_the_engine_of_an_open_profile(self):
+        # cmd_run looked at P once, and `_run` then prepared the profile and started the engine on whatever was at P
+        # by then: SSHFS mounted over the open volume meanwhile was what the engine opened. `_run` now asks the mount
+        # table again as its last step, and refuses in the same one line; the volume and the cover stay as they are.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            self._cover_during_the_audit(prof) as (fusermount, starts),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output"])
+            self.assertEqual(profiles.container(prof).mount_kinds(), (True, True))  # nothing was unmounted
+        self.assertEqual((code, starts, fusermount), (1, [], []))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn("another file system is mounted", message[0])
+        self.assertTrue(profiles.container(prof).gocryptfs_mounted())
+
+    def test_nulavio_run_looks_again_before_it_starts_the_engine_after_a_supervised_unlock(self):
+        # A locked profile: `_run_encrypted` unlocked it and handed P to `_run` without asking the mount table again.
+        # The same last look refuses a cover that came after the unlock, in the same one line, and the supervised
+        # run's lock follows as for any run: it unmounts the top mount at P, the cover (#1001).
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        self.assertEqual(profiles.container(prof).mount_kinds(), (False, False))  # locked: the supervised route
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            self._cover_during_the_audit(prof) as (fusermount, starts),
+            mock.patch.object(sys, "stdin", io.StringIO(PASSWORD + "\n")),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--password-stdin", "--engine-output"])
+        self.assertEqual((code, starts), (1, []))
+        self.assertEqual(fusermount, [["-u", str(prof.path)]])
+        # Only the top mount went: the volume under it stays open, without an engine (vault-and-unlock.md, #1013).
+        self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn("another file system is mounted", message[0])
+
+    def test_nulavio_run_looks_at_the_mount_table_after_its_last_in_use_check(self):
+        # #1042 review: the last look came before `_run`'s last check that the profile is not in use, which reads the
+        # lock under P: a cover mounted during that check was not seen. The look now comes after it, right before the
+        # launch is logged and the engine started.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            self._cover_during_the_audit(prof, when="in-use check") as (fusermount, starts),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output"])
+            self.assertEqual(profiles.container(prof).mount_kinds(), (True, True))  # nothing was unmounted
+        self.assertEqual((code, starts, fusermount), (1, [], []))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn("another file system is mounted", message[0])
+
+    def test_nulavio_run_starts_no_engine_on_a_profile_locked_since_it_looked(self):
+        # #1042 review: the last look read only whether another file system was at P. A `nulavio vault lock` after
+        # the audit left P bare and read-only (0500), and the engine was started on it (a dry run printed its
+        # command). The look now also asks for the volume, and refuses in one line without it.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        for dry_run in ([], ["--dry-run"]):
+            with self.subTest(dry_run=dry_run):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                stderr, stdout = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, self.fake_engine()),
+                    self._cover_during_the_audit(prof, change="lock") as (fusermount, starts),
+                    contextlib.redirect_stderr(stderr),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output", *dry_run])
+                self.assertEqual((code, starts, fusermount, stdout.getvalue()), (1, [], [], ""))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (False, False))
+                message = stderr.getvalue().strip().splitlines()
+                self.assertEqual(len(message), 1, message)
+                self.assertIn("was locked", message[0])
+
+    def test_nulavio_run_starts_no_engine_on_a_profile_locked_since_a_supervised_unlock(self):
+        # The same refusal on the other route: `_run_encrypted` unlocked the profile, and a `nulavio vault lock` after
+        # the audit took the volume away. No engine starts; the supervised run's own lock finds nothing to unmount and
+        # adds no second line (#1042 review).
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            self._cover_during_the_audit(prof, change="lock") as (fusermount, starts),
+            mock.patch.object(sys, "stdin", io.StringIO(PASSWORD + "\n")),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--password-stdin", "--engine-output"])
+        self.assertEqual((code, starts, fusermount), (1, [], []))
+        self.assertEqual(profiles.container(prof).mount_kinds(), (False, False))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn("was locked", message[0])
+
+    @contextlib.contextmanager
+    def _last_look_fails(self, prof: profile.Profile, failure: str):
+        """`_run`'s last look at P fails once, right after its last in-use check: `failure="mount table"`, reading
+        /proc/self/mountinfo raises ENOMEM (as paths.mountinfo_lines reads it); `failure="link loop"`, resolving P
+        raises RuntimeError, as Python 3.11 and 3.12 do on a symbolic link loop. Only that one read fails: a supervised
+        run's lock then reads as it would. Yields the engine starts asked for (an os.execve or a supervised Popen,
+        neither of which runs)."""
+        from nulavio_launcher import cli as launcher_cli
+
+        armed: list[bool] = []
+        starts: list[list[str]] = []
+        real_in_use, real_read, real_resolve, real_popen = (
+            profile.Profile.require_not_running, Path.read_bytes, Path.resolve, subprocess.Popen,
+        )  # fmt: skip
+
+        def in_use_check(self_):
+            result = real_in_use(self_)
+            armed.append(True)
+            return result
+
+        def read_bytes(path):
+            if failure == "mount table" and armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        def resolve(path, *args, **kwargs):
+            if failure == "link loop" and armed and path == prof.path:
+                armed.clear()
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        def popen(argv, *args, **kwargs):
+            if kwargs.get("start_new_session"):  # the supervised engine; nothing else starts one
+                starts.append(list(argv))
+                return mock.Mock(returncode=0, wait=mock.Mock(return_value=0))
+            return real_popen(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(profile.Profile, "require_not_running", autospec=True, side_effect=in_use_check),
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            mock.patch.object(launcher_cli.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(launcher_cli.os, "execve", side_effect=lambda _path, argv, _env: starts.append(list(argv))),
+        ):
+            yield starts
+
+    def test_nulavio_run_says_when_its_last_look_cannot_be_made(self):
+        # #1042 review, round 2: the last look read the mount table leniently, so a table that could not be read
+        # (ENOMEM) was taken for no volume, and the refusal said the profile "was locked" while it was still open; and
+        # P resolving into a link loop (RuntimeError on Python 3.11 and 3.12) ended in a traceback. Both are now one
+        # line that says the folder could not be checked; no engine starts, and the volume is left as the route leaves
+        # it: open (nothing unmounted) after `nulavio vault unlock`, locked again by a supervised run's own lock.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        for failure in ("mount table", "link loop"):
+            for route in ("open", "supervised"):
+                with self.subTest(failure=failure, route=route):
+                    if route == "open":
+                        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                    stdin = io.StringIO(PASSWORD + "\n")
+                    stderr, stdout = io.StringIO(), io.StringIO()
+                    password = ["--password-stdin"] if route == "supervised" else []
+                    with (
+                        mock.patch.dict(os.environ, self.fake_engine()),
+                        self._last_look_fails(prof, failure) as starts,
+                        mock.patch.object(sys, "stdin", stdin),
+                        contextlib.redirect_stderr(stderr),
+                        contextlib.redirect_stdout(stdout),
+                    ):
+                        code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output", *password])
+                    self.assertEqual((code, starts, stdout.getvalue()), (1, [], ""))
+                    message = stderr.getvalue().strip().splitlines()
+                    self.assertEqual(len(message), 1, message)
+                    self.assertIn("could not check the folder", message[0])
+                    self.assertNotIn("was locked", message[0])
+                    self.assertEqual(profiles.container(prof).mount_kinds(), (route == "open", False))
+                    if route == "open":
+                        profiles.lock(prof)
+
+    # -- #1050: the first look and the lock read the mount table strictly, and P is resolved strictly by run's looks --
+
+    @contextlib.contextmanager
+    def _first_look_fails(self, prof: profile.Profile, failure: str):
+        """cmd_run's first look at P fails once, on entry to it (not in container()'s lenient look before it, which
+        a failure would otherwise meet first): `failure="mount table"`, reading /proc/self/mountinfo raises ENOMEM;
+        `"link loop"`, resolving P raises RuntimeError, as Python 3.11 and 3.12 do; `"unreachable"`, P cannot be
+        resolved strictly (EACCES: its folder lost its search permission after container() looked) and resolves
+        leniently to itself, as Python does then. Yields the engine starts asked for (none of which runs)."""
+        from nulavio_launcher import cli as launcher_cli
+
+        armed: list[bool] = []
+        starts: list[list[str]] = []
+        real_kinds, real_read, real_resolve, real_popen = (
+            storage.Container.mount_kinds, Path.read_bytes, Path.resolve, subprocess.Popen,
+        )  # fmt: skip
+
+        def mount_kinds(box, *args, **kwargs):
+            if not starts and not getattr(mount_kinds, "seen", False):
+                mount_kinds.seen = True
+                armed.append(True)
+            return real_kinds(box, *args, **kwargs)
+
+        def read_bytes(path):
+            if failure == "mount table" and armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        def resolve(path, strict=False):
+            if failure != "mount table" and armed and path == prof.path:
+                armed.clear()
+                if failure == "link loop":
+                    raise RuntimeError(f"Symlink loop from {str(path)!r}")
+                if strict:
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                return path
+            return real_resolve(path, strict=strict)
+
+        def popen(argv, *args, **kwargs):
+            if kwargs.get("start_new_session"):  # the supervised engine; nothing else starts one
+                starts.append(list(argv))
+                return mock.Mock(returncode=0, wait=mock.Mock(return_value=0))
+            return real_popen(argv, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage.Container, "mount_kinds", autospec=True, side_effect=mount_kinds),
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            mock.patch.object(launcher_cli.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(launcher_cli.os, "execve", side_effect=lambda _path, argv, _env: starts.append(list(argv))),
+        ):
+            yield starts
+
+    def test_nulavio_run_says_when_its_first_look_cannot_be_made(self):
+        # #1050: the first look read the mount table leniently, so a table that could not be read (ENOMEM) was taken
+        # for no volume and the run went to the supervised unlock, of a profile that was open or not; P resolving into
+        # a link loop (RuntimeError on Python 3.11 and 3.12) ended in a traceback; and a P that could not be resolved
+        # (EACCES) resolved to itself and was looked up as it was. Each is now the last look's one line, before any
+        # unlock: no password is asked for, no engine starts, and the volume is left as it was.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        for failure in ("mount table", "link loop", "unreachable"):
+            for route in ("open", "locked"):
+                with self.subTest(failure=failure, route=route):
+                    if route == "open":
+                        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                    stdin = io.StringIO(PASSWORD + "\n")
+                    stderr, stdout = io.StringIO(), io.StringIO()
+                    with (
+                        mock.patch.dict(os.environ, self.fake_engine()),
+                        self._first_look_fails(prof, failure) as starts,
+                        mock.patch.object(sys, "stdin", stdin),
+                        contextlib.redirect_stderr(stderr),
+                        contextlib.redirect_stdout(stdout),
+                    ):
+                        code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output", "--password-stdin"])
+                    self.assertEqual((code, starts, stdout.getvalue()), (1, [], ""))
+                    message = stderr.getvalue().strip().splitlines()
+                    self.assertEqual(len(message), 1, message)
+                    self.assertIn(f"could not check the folder of protected profile '{prof.name}'", message[0])
+                    self.assertIn("nothing was started", message[0])
+                    self.assertEqual(stdin.tell(), 0)  # no unlock was tried
+                    self.assertEqual(profiles.container(prof).mount_kinds(), (route == "open", False))
+                    if route == "open":
+                        profiles.lock(prof)
+
+    @unittest.skipIf(os.geteuid() == 0, "root looks into every folder")
+    def test_nulavio_run_refuses_a_folder_its_last_look_cannot_reach(self):
+        # #1050 (OpenCodeReview's round-3 review of #1042): the last look resolved P leniently. With the profiles
+        # folder made unreachable (mode 0) after preparing, P resolved to itself, the volume's row there matched, and
+        # the engine was started on a path it could not open. That look now resolves P strictly and refuses in its
+        # one line. The folder is at mode 0 for that look only, so a supervised run's own lock then reads as it would
+        # and adds no line.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        folder = prof.path.parent
+        folder_mode = mode(folder)
+        real_in_use, real_resolve, real_popen = profile.Profile.require_not_running, Path.resolve, subprocess.Popen
+        for route in ("open", "supervised"):
+            with self.subTest(route=route):
+                if route == "open":
+                    profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                armed: list[bool] = []
+                starts: list[list[str]] = []
+
+                def in_use_check(self_, armed=armed):
+                    result = real_in_use(self_)
+                    armed.append(True)
+                    return result
+
+                def resolve(path, strict=False, armed=armed):
+                    if armed and path == prof.path:  # the last look, after the last in-use check
+                        armed.clear()
+                        os.chmod(folder, 0)
+                        try:
+                            return real_resolve(path, strict=strict)  # the real resolve, with the folder at mode 0
+                        finally:
+                            os.chmod(folder, folder_mode)
+                    return real_resolve(path, strict=strict)
+
+                def popen(argv, *args, starts=starts, **kwargs):
+                    if kwargs.get("start_new_session"):  # the supervised engine; nothing else starts one
+                        starts.append(list(argv))
+                        return mock.Mock(returncode=0, wait=mock.Mock(return_value=0))
+                    return real_popen(argv, *args, **kwargs)
+
+                stdin = io.StringIO(PASSWORD + "\n")
+                stderr, stdout = io.StringIO(), io.StringIO()
+                password = ["--password-stdin"] if route == "supervised" else []
+                try:
+                    with (
+                        mock.patch.dict(os.environ, self.fake_engine()),
+                        mock.patch.object(profile.Profile, "require_not_running", autospec=True, side_effect=in_use_check),
+                        mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+                        mock.patch.object(launcher_cli.subprocess, "Popen", side_effect=popen),
+                        mock.patch.object(
+                            launcher_cli.os,
+                            "execve",
+                            side_effect=lambda _path, argv, _env, starts=starts: starts.append(list(argv)),
+                        ),
+                        mock.patch.object(sys, "stdin", stdin),
+                        contextlib.redirect_stderr(stderr),
+                        contextlib.redirect_stdout(stdout),
+                    ):
+                        code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output", *password])
+                finally:
+                    os.chmod(folder, folder_mode)
+                self.assertEqual((code, starts, stdout.getvalue()), (1, [], ""))
+                message = stderr.getvalue().strip().splitlines()
+                self.assertEqual(len(message), 1, message)
+                self.assertIn(f"could not check the folder of protected profile '{prof.name}' before it started", message[0])
+                self.assertIn(os.strerror(errno.EACCES), message[0])
+                self.assertEqual(profiles.container(prof).mount_kinds(), (route == "open", False))
+                if route == "open":
+                    profiles.lock(prof)
+
+    @contextlib.contextmanager
+    def _mount_table_unreadable(self):
+        """Every read of /proc/self/mountinfo raises ENOMEM while this lasts, as paths.mountinfo_lines reads it."""
+        real_read = Path.read_bytes
+
+        def read_bytes(path):
+            if path == Path("/proc/self/mountinfo"):
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes):
+            yield
+
+    def test_a_lock_that_cannot_read_the_mount_table_says_so(self):
+        # #1050: lock() asked mounted() first and returned when it said no; with the mount table unreadable at that
+        # moment (ENOMEM) it read as empty, the lock did nothing, and the caller was told the profile was locked
+        # (`nulavio vault lock`, the helper's `lock`) while its decrypted volume stayed mounted. It reads the table
+        # strictly now and raises a storage error that says so; the volume stays mounted, as the caller is told.
+        prof, _ = self.encrypted_profile()
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+        for name, request in requests.items():
+            with self.subTest(name):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                with self._mount_table_unreadable(), self.assertRaises(storage.StorageError) as ctx:
+                    request(prof)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+                self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
+    def test_a_lock_whose_folder_resolves_into_a_link_loop_says_so(self):
+        # #1050: P met as a link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) in the lock's look at
+        # the mount table ended in that RuntimeError, a traceback for `nulavio vault lock`. It is the same storage
+        # error now. Only the lock's own strict look fails: container()'s lenient look before it reads as it would.
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        armed: list[bool] = []
+        real_mounted, real_resolve = storage.Container.mounted, Path.resolve
+
+        def mounted(box, *args, **kwargs):
+            if kwargs.get("strict"):
+                armed.append(True)
+            return real_mounted(box, *args, **kwargs)
+
+        def resolve(path, strict=False):
+            if armed and path == prof.path:
+                armed.clear()
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, strict=strict)
+
+        with (
+            mock.patch.object(storage.Container, "mounted", autospec=True, side_effect=mounted),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            profiles.lock(prof)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn(f"could not check whether profile '{prof.name}' is mounted (Symlink loop from", str(ctx.exception))
+        self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))
+        profiles.lock(prof)
+
+    def _lock_requests(self) -> dict:
+        return {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+
+    def test_a_lock_whose_unmount_cannot_read_the_mount_table_says_so(self):
+        # #1050 review, round 1: the lock's first look read the table strictly, but unmount() looked again leniently
+        # before it tried fusermount. A table unreadable at that second read (ENOMEM) read as nothing mounted: no
+        # unmount was tried, and the caller was told the profile was locked while its volume stayed mounted. That read
+        # is strict for a lock now. The failure is one read only, on entry to unmount(), after the first look passed.
+        prof, _ = self.encrypted_profile()
+        armed: list[bool] = []
+        real_unmount, real_read = storage.Container.unmount, Path.read_bytes
+
+        def unmount(box, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(box, *args, **kwargs)
+
+        def read_bytes(path):
+            if armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        for name, request in self._lock_requests().items():
+            with self.subTest(name):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                with (
+                    mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                    mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+                    self.assertRaises(VaultError) as ctx,
+                ):
+                    request(prof)
+                armed.clear()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+                self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
+    def test_a_lock_whose_lazy_detach_cannot_be_checked_says_so(self):
+        # #1050 review, round 1: at the end of a supervised run, a volume fusermount could not unmount in time is
+        # detached (fusermount -u -z) and looked at again. A table unreadable at that look read as unmounted, and the
+        # run said nothing while the volume stayed mounted. That look is strict for a lock now. fusermount fails here
+        # both times, and the wait is 0, so the detach comes at once; the table fails at the look after it only.
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        armed: list[bool] = []
+        real_unmount, real_read, real_run = storage.Container.unmount, Path.read_bytes, subprocess.run
+
+        def unmount(box, *args, **kwargs):
+            return real_unmount(box, *args, **{**kwargs, "wait": 0})
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name in ("fusermount3", "fusermount"):
+                if "-z" in argv:
+                    armed.append(True)
+                return subprocess.CompletedProcess(argv, 1, b"", b"Device or resource busy")
+            return real_run(argv, *args, **kwargs)
+
+        def read_bytes(path):
+            if armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        with (
+            mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+            self.assertRaises(VaultError) as ctx,
+        ):
+            profiles.lock(prof, after_exit=True)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+        self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
+    def test_a_lazy_detach_that_cannot_be_checked_still_makes_the_bare_folder_read_only(self):
+        # #1050 review, round 3: the look after a lazy detach became strict, and its storage-failed went out before
+        # unmount() made the folder under the volume 0500 again. On main that look read an unreadable table as
+        # unmounted and went on to that repair. A detach that did happen then left a bare folder made writable before
+        # (a crash, a version before U-T23) writable (I8), when no state lock could be had to repair it on release:
+        # P.vault renamed away while the profile is open. Here fusermount -u fails, the wait is 0, the real
+        # fusermount -u -z detaches the volume, and the table fails at the look after it only.
+        prof, _ = self.encrypted_profile()
+        root = storage.Container(prof.path).root
+        aside = root.with_name(root.name + ".aside")
+        bare = os.open(prof.path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)  # the folder under the volume
+        self.addCleanup(os.close, bare)
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        os.chmod(f"/proc/self/fd/{bare}", 0o700)  # writable underneath, as an older version left it
+        armed: list[bool] = []
+        real_unmount, real_read, real_run = storage.Container.unmount, Path.read_bytes, subprocess.run
+
+        def unmount(box, *args, **kwargs):
+            return real_unmount(box, *args, **{**kwargs, "wait": 0})
+
+        def run(argv, *args, **kwargs):
+            if Path(argv[0]).name in ("fusermount3", "fusermount") and "-z" not in argv:
+                return subprocess.CompletedProcess(argv, 1, b"", b"Device or resource busy")
+            result = real_run(argv, *args, **kwargs)
+            if "-z" in argv:
+                armed.append(True)
+            return result
+
+        def read_bytes(path):
+            if armed and path == Path("/proc/self/mountinfo"):
+                armed.clear()
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real_read(path)
+
+        os.rename(root, aside)
+        try:
+            with (
+                mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                mock.patch.object(storage.subprocess, "run", side_effect=run),
+                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+                self.assertRaises(VaultError) as ctx,
+            ):
+                profiles.lock(prof, after_exit=True)
+            # Read before any other launcher call: container() repairs the folder too (secure_if_locked).
+            mode = os.stat(prof.path).st_mode & 0o777
+        finally:
+            os.rename(aside, root)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+        self.assertFalse(storage.Container(prof.path).mounted())  # the detach happened
+        self.assertEqual(mode, storage.LOCKED_MODE)
+
+    def test_the_repair_before_a_failed_look_in_unmount_does_not_replace_its_error(self):
+        # #1050 review, round 3: unmount() makes the folder 0500 before a strict look's storage-failed goes out. That
+        # repair, outside the state lock, takes the lock, and the lock's release looks at the table again with a
+        # lenient resolve of P: a link loop there (RuntimeError, Python 3.11 and 3.12) must still end in
+        # storage-failed, not in that RuntimeError. P loops from unmount() on. The end of a supervised run is not
+        # here: it holds the state lock around unmount(), and that lock's release raised the RuntimeError before
+        # this repair too (#1071).
+        prof, _ = self.encrypted_profile()
+        armed: list[bool] = []
+        real_unmount, real_resolve = storage.Container.unmount, Path.resolve
+
+        def unmount(box, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(box, *args, **kwargs)
+
+        def resolve(path, strict=False):
+            if armed and path == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, strict=strict)
+
+        requests = self._lock_requests()
+        del requests["the end of a supervised run"]
+        for name, request in requests.items():
+            with self.subTest(name):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                with (
+                    mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                    mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+                    self.assertRaises(VaultError) as ctx,
+                ):
+                    request(prof)
+                armed.clear()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted (Symlink loop from", str(ctx.exception))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
+    def test_a_lock_of_an_open_profile_whose_vault_folder_is_gone_says_when_it_cannot_read_the_mount_table(self):
+        # #1050 review, round 1: with P.vault renamed away while the profile is open, a lock looks for a gocryptfs
+        # volume at P before it calls the profile plain (#970 review). That look read the table leniently: unreadable
+        # (ENOMEM), it found no volume, and the lock answered not-encrypted ("not protected: nothing to lock") while
+        # the decrypted volume stayed mounted. It reads strictly now and says it could not check.
+        prof, _ = self.encrypted_profile()
+        root = storage.Container(prof.path).root
+        aside = root.with_name(root.name + ".aside")
+        for name, request in self._lock_requests().items():
+            with self.subTest(name):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                os.rename(root, aside)
+                try:
+                    with self._mount_table_unreadable(), self.assertRaises(VaultError) as ctx:
+                        request(prof)
+                finally:
+                    os.rename(aside, root)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+                self.assertIn(os.strerror(errno.ENOMEM), str(ctx.exception))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
+    def test_nulavio_vault_lock_does_not_say_locked_when_it_cannot_read_the_mount_table(self):
+        # What `nulavio vault lock` says: no longer "is locked" for a volume it left mounted (#1050).
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with (
+            self._mount_table_unreadable(),
+            mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = vault_cli.cmd(argparse.Namespace(vault_cmd="lock", name=prof.name, path=None, force=False))
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        self.assertEqual(stderr.getvalue().strip().splitlines(), [f"nulavio: {vault_cli.MESSAGES['storage-failed']}"])
+        self.assertTrue(profiles.container(prof).gocryptfs_mounted())
+        profiles.lock(prof)
+
+    def test_a_supervised_run_says_when_its_lock_cannot_read_the_mount_table(self):
+        # #1050: the end of a supervised run locks the profile; with the mount table unreadable by then, the lock did
+        # nothing and the run said nothing, and the decrypted volume stayed mounted. The run now says so in its
+        # "could not lock" line.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        starts: list[list[str]] = []
+        unreadable = contextlib.ExitStack()
+        real_popen = subprocess.Popen
+
+        def popen(argv, *args, **kwargs):
+            if kwargs.get("start_new_session"):  # the supervised engine: the table is unreadable once it has exited
+                starts.append(list(argv))
+                return mock.Mock(returncode=0, wait=mock.Mock(side_effect=lambda: unreadable.enter_context(
+                    self._mount_table_unreadable()) and 0))  # fmt: skip
+            return real_popen(argv, *args, **kwargs)
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            mock.patch.object(launcher_cli.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(sys, "stdin", io.StringIO(PASSWORD + "\n")),
+            contextlib.redirect_stderr(stderr),
+            unreadable,
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--password-stdin", "--engine-output"])
+        self.assertEqual((code, len(starts)), (0, 1))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn(
+            f"could not lock profile '{prof.name}': could not check whether profile '{prof.name}' is mounted", message[0]
+        )
+        self.assertTrue(profiles.container(prof).gocryptfs_mounted())  # left open, as the line says
+        profiles.lock(prof)
+
+    def test_an_unlock_never_says_a_profile_with_another_file_system_at_its_folder_is_open(self):
+        # The "already unlocked" shortcut in mount() took any mount at P for the profile's checked volume: with SSHFS
+        # at P, an unlock said the profile was open and wrote nothing, checked nothing. It refuses now, and leaves that
+        # file system and the bare folder as they were.
+        prof, _ = self.encrypted_profile()
+        for name, rows in self._other_mounts(prof).items():
+            with (
+                self.subTest(name),
+                self._mount_table(*rows) as fusermount,
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.unlock(prof, password=PASSWORD)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn("another file system", str(ctx.exception))
+            self.assertEqual(fusermount, [])
+            self.assertEqual(list(prof.path.iterdir()), [])
+            self.assertEqual(mode(prof.path), 0o500)
+        profiles.unlock(prof, password=PASSWORD).lock()  # nothing mounted: a fresh unlock, as before
+        self.assertTrue(profiles.container(prof).gocryptfs_mounted())
+        profiles.lock(prof)
+
+    def test_an_unlock_of_an_open_profile_checks_its_volumes_generation_as_a_fresh_unlock_does(self):
+        # A volume whose generation check failed and that the clean-up could not unmount (another file system covered
+        # it for a moment) stayed mounted; once the cover was gone, the next unlock took the shortcut and said the
+        # profile was open, without the check (U-T21). The shortcut now makes the check, and a volume it refuses is
+        # unmounted as a fresh unlock's is.
+        records = {
+            "rollback": lambda record: {**record, "generation": record["generation"] + 1},
+            "wrong-container": lambda record: {**record, "profile_id": "another profile"},
+        }
+        for number, (code, changed) in enumerate(records.items()):
+            with self.subTest(code):
+                box, vault = self.new_container(f"work-{number}")
+                box.mount(vault)
+                vault.lock()
+                box.state_path.write_text(json.dumps(changed(json.loads(box.state_path.read_text()))))
+                again = box.load_vault()
+                again.unlock_password(PASSWORD)
+                self.addCleanup(again.lock)
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(again)
+                self.assertEqual(ctx.exception.code, code)
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_an_open_profile_whose_generation_check_fails_is_never_pulled_from_under_open_files(self):
+        # The shortcut refuses, but a volume with a file held open (an engine using it) is not detached: unmounting it
+        # is tried as a fresh unlock tries, and it stays mounted while that file is open.
+        box, vault = self.new_container()
+        box.mount(vault)
+        vault.lock()
+        record = json.loads(box.state_path.read_text())
+        box.state_path.write_text(json.dumps({**record, "generation": record["generation"] + 1}))
+        again = box.load_vault()
+        again.unlock_password(PASSWORD)
+        self.addCleanup(again.lock)
+        with open(box.mountpoint / "prefs.js", "w") as held:
+            held.write("inside")
+            with self.assertRaises(storage.StorageError) as ctx:
+                box.mount(again)
+            self.assertEqual(ctx.exception.code, "rollback")
+            self.assertTrue(box.gocryptfs_mounted())
+        box.unmount()
+        self.assertFalse(box.mounted())
+
+    def test_status_reads_the_mount_table_once(self):
+        # `locked` and `other_mount` came from two reads of the mount table: a volume locked and SSHFS mounted at P
+        # between them gave `locked: false` with `other_mount: true`, a covered volume that was never there
+        # (#1011 review, round 1). Both come from one read now: the first one here.
+        prof, _ = self.encrypted_profile()
+        reads = iter([[(b"40", b"35", b"fuse.gocryptfs", b"cipher")]])
+        with mock.patch.object(
+            storage.Container,
+            "_mounts_at_mountpoint",
+            autospec=True,
+            side_effect=lambda _box, **_kw: next(reads, [(b"36", b"35", b"fuse.sshfs", b"host:/home")]),
+        ):
+            state = profiles.status(prof)
+        self.assertEqual((state["locked"], state.get("other_mount", False)), (False, False))
+
+    def test_an_unlock_of_an_open_profile_checks_the_folder_it_holds_against_the_mount_table(self):
+        # The shortcut read the mount table and then opened P for the generation check: a file system mounted over the
+        # volume in between was the one checked, and with an old key file (no `recorded`) the record was written on
+        # it (#1011 review, round 1). The handle is taken first, then the table read: a cover put there before the
+        # handle is seen, and one put there after it is not what the handle reaches.
+        box, vault = self.new_container()
+        box.mount(vault)
+        self.addCleanup(lambda: box.mounted() and box.unmount())
+        vault.lock()
+        again = box.load_vault()
+        again.unlock_password(PASSWORD)
+        self.addCleanup(again.lock)
+        cover = b"999 998 0:99 / " + mount_field(box.mountpoint) + b" rw,nosuid - fuse.sshfs host:/home rw"
+        covered, real_open, real_lines = [], os.open, storage.mountinfo_lines
+
+        def opening(path, flags, *args, **kwargs):  # the cover comes as P is opened for the check
+            if os.fspath(path) == os.fspath(box.mountpoint) and flags & os.O_DIRECTORY and not flags & os.O_PATH:
+                covered.append(True)
+            return real_open(path, flags, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage.os, "open", side_effect=opening),
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **kw: real_lines(**kw) + [cover] * bool(covered)),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            box.mount(again)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("another file system", str(ctx.exception))
+        self.assertTrue(box.gocryptfs_mounted())  # the cover is not the profile's: nothing is unmounted
+
+    def test_an_unlock_refuses_a_record_nested_too_deep_to_read(self):
+        # A record nested too deep made the JSON decoder raise RecursionError, which no storage error mapped: the
+        # helper ended without its JSON answer. It is a damaged record now (`storage-failed`), for a fresh unlock as
+        # for one of an open profile (#1011 review, round 1), and the volume is unmounted.
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, vault = self.new_container(f"deep-{number}")
+                box.mount(vault)
+                box.state_path.write_text("[" * 100_000 + "]" * 100_000)
+                if not already_open:
+                    box.unmount()
+                vault.lock()
+                again = box.load_vault()
+                again.unlock_password(PASSWORD)
+                self.addCleanup(again.lock)
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(again)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "RecursionError"))
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def _reopened(self, name: str) -> tuple[storage.Container, Vault]:
+        """A real volume mounted once (its record written) and left open, and its key file read again and unlocked:
+        what a second unlock request holds."""
+        box, vault = self.new_container(name)
+        box.mount(vault)
+        self.addCleanup(lambda: box.mounted() and box.unmount())
+        vault.lock()
+        again = box.load_vault()
+        again.unlock_password(PASSWORD)
+        self.addCleanup(again.lock)
+        return box, again
+
+    def test_an_unlock_of_an_open_profile_with_its_record_in_step_writes_nothing(self):
+        # The shortcut's check wrote the record again even when it already said the key file's generation: with the
+        # disk full (here, a folder that takes no new file), the write failed and an open, valid volume was unmounted
+        # (#1011 review, round 2). A record in step is left as it is; one behind is still brought up to date.
+        box, again = self._reopened("in-step")
+        record = box.state_path.read_text()
+        os.chmod(box.state_path.parent, 0o500)
+        self.addCleanup(lambda: box.mounted() and os.chmod(box.state_path.parent, 0o700))
+        box.mount(again)
+        self.assertTrue(box.gocryptfs_mounted())
+        self.assertEqual(box.state_path.read_text(), record)
+        os.chmod(box.state_path.parent, 0o700)
+        behind = json.loads(record)
+        box.state_path.write_text(json.dumps({**behind, "generation": behind["generation"] - 1}))
+        box.mount(again)
+        self.assertEqual(json.loads(box.state_path.read_text()), behind)
+
+    def test_an_unlock_refuses_a_record_whose_generation_is_not_finite(self):
+        # A generation of 1e999 reads as infinity, and int() of it raised OverflowError, which no storage error
+        # mapped: the helper ended without its JSON answer (#1011 review, round 2). It is a damaged record now.
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, again = self._reopened(f"inf-{number}")
+                box.state_path.write_text(json.dumps({"profile_id": again.profile_id}).replace("}", ', "generation": 1e999}'))
+                if not already_open:
+                    box.unmount()
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(again)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "OverflowError"))
+                self.assertFalse(box.mounted())
+
+    def test_an_unlock_refuses_a_record_that_is_not_a_regular_file_without_waiting_on_it(self):
+        # A FIFO where the record goes (state.json's encrypted name given to a FIFO in cipher/): the check opened it to
+        # read, and waited for a writer that never came, with the state lock held (#1011 review, round 2). It is
+        # refused at once now, on a fresh unlock and on one of an open profile.
+        class Hung(BaseException):
+            pass
+
+        def hung(_signum, _frame):
+            raise Hung
+
+        previous = signal.signal(signal.SIGALRM, hung)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, again = self._reopened(f"fifo-{number}")
+                box.state_path.unlink()
+                os.mkfifo(box.state_path, 0o600)
+                if not already_open:
+                    box.unmount()
+                signal.alarm(10)
+                try:
+                    with self.assertRaises(storage.StorageError) as ctx:
+                        box.mount(again)
+                finally:
+                    signal.alarm(0)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertFalse(box.mounted())
+
+    def test_an_unlock_refuses_a_temporary_record_file_that_is_not_a_regular_file_without_waiting_on_it(self):
+        # The record is written through state.<pid>.tmp, which was opened to write without O_NONBLOCK: a FIFO at that
+        # name made the open wait for a reader that never came, with the state lock held (#1014). It is refused at
+        # once now, on a fresh unlock and on one of an open profile; one with a reader is refused once open, and
+        # nothing is written into it.
+        class Hung(BaseException):
+            pass
+
+        def hung(_signum, _frame):
+            raise Hung
+
+        previous = signal.signal(signal.SIGALRM, hung)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        for number, (already_open, with_reader) in enumerate(((False, False), (True, False), (True, True))):
+            with self.subTest(already_open=already_open, with_reader=with_reader):
+                box, again = self._reopened(f"tmp-fifo-{number}")
+                record = json.loads(box.state_path.read_text())
+                behind = json.dumps({**record, "generation": record["generation"] - 1})
+                box.state_path.write_text(behind)  # behind, so the check writes the record again
+                tmp = box.state_path.with_name(f"state.{os.getpid()}.tmp")
+                os.mkfifo(tmp, 0o600)
+                reader = None
+                if with_reader:
+                    reader = os.open(tmp, os.O_RDONLY | os.O_NONBLOCK)
+                    self.addCleanup(os.close, reader)
+                if not already_open:
+                    box.unmount()
+                signal.alarm(10)
+                try:
+                    with self.assertRaises(storage.StorageError) as ctx:
+                        box.mount(again)
+                finally:
+                    signal.alarm(0)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                if reader is None:
+                    self.assertFalse(box.mounted())
+                else:
+                    # Held open by the reader, the volume stays mounted (the shortcut never detaches one).
+                    self.assertEqual(str(ctx.exception), "the record's temporary file is not a regular file")
+                    self.assertEqual(os.read(reader, 64), b"")  # no writer left and nothing written into the FIFO
+                    self.assertEqual(box.state_path.read_text(), behind)
+
+    @unittest.skipIf(os.geteuid() == 0, "root opens every folder")
+    def test_an_open_profile_whose_folder_cannot_be_opened_is_refused_and_unmounted(self):
+        # The shortcut could not take its handle on P (cipher/, whose mode the volume's top folder takes, made
+        # unreadable): it refused, but left the volume mounted, unchecked, for the next request to find (#1011 review,
+        # round 2). An idle gocryptfs volume alone at P is unmounted now, as every other refusal of the shortcut does.
+        box, again = self._reopened("unreadable")
+        self.addCleanup(os.chmod, box.cipher, 0o700)
+        os.chmod(box.cipher, 0)  # the volume's top folder has the mode of the folder it is made from
+        with self.assertRaises(storage.StorageError) as ctx:
+            box.mount(again)
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "PermissionError"))
+        self.assertFalse(box.mounted())
+
+    def test_an_unlock_after_a_change_whose_record_folder_was_not_synced_syncs_it(self):
+        # A change of the unlock methods whose record was renamed into place but whose folder sync failed says
+        # "not-recorded": unlock once to record it. With the record in step, the check returned without syncing, so
+        # that unlock left the rename as the failed change had, for a power loss to undo (#1011 review, round 3). The
+        # folder is synced now on both paths, also when nothing is written.
+        real_fsync = os.fsync
+
+        def folder(fd: int) -> tuple[int, int] | None:
+            st = os.fstat(fd)
+            return (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+
+        def failing(fd: int) -> None:
+            if folder(fd):
+                raise OSError(errno.EIO, "the folder sync failed")
+            real_fsync(fd)
+
+        synced = []
+
+        def syncing(fd: int) -> None:
+            synced.append(folder(fd))
+            real_fsync(fd)
+
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, again = self._reopened(f"sync-{number}")
+                record = json.loads(box.state_path.read_text())
+                box.state_path.write_text(json.dumps({**record, "generation": record["generation"] - 1}))
+                with mock.patch.object(storage.os, "fsync", side_effect=failing), self.assertRaises(OSError):
+                    box._check_state(again)
+                self.assertEqual(json.loads(box.state_path.read_text()), record)  # renamed into place, not synced
+                if not already_open:
+                    box.unmount()
+                synced.clear()
+                with mock.patch.object(storage.os, "fsync", side_effect=syncing):
+                    box.mount(again)
+                st = os.stat(box.state_path.parent)
+                self.assertIn((st.st_dev, st.st_ino), synced)
+                self.assertTrue(box.gocryptfs_mounted())
+
+    def test_an_unlock_refuses_another_file_system_at_the_folder_without_opening_it(self):
+        # The shortcut opened P before it read the mount table: a FUSE mount there whose directory open does not answer
+        # held the state lock, and one whose open failed gave the error's name, not the reason (#1011 review, round 3).
+        # Another file system already at P is refused now without P being opened.
+        prof, _ = self.encrypted_profile()
+        opened, real_open = [], os.open
+
+        def opening(path, flags, *args, **kwargs):
+            if os.fspath(path) == os.fspath(prof.path) and flags & os.O_DIRECTORY and not flags & os.O_PATH:
+                opened.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        for name, rows in self._other_mounts(prof).items():
+            opened.clear()
+            with (
+                self.subTest(name),
+                self._mount_table(*rows) as fusermount,
+                mock.patch.object(storage.os, "open", side_effect=opening),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.unlock(prof, password=PASSWORD)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn("another file system", str(ctx.exception))
+            self.assertEqual((opened, fusermount), ([], []))
+
+    def test_an_open_profile_whose_record_is_a_folder_is_refused_and_unmounted(self):
+        # A folder where the record goes: fdopen() refused the handle before the check that it is a regular file, and
+        # the handle stayed open, so the volume stayed busy and the shortcut's unmount (which does not detach) left the
+        # refused volume mounted (#1011 review, round 3). The handle is closed now and the idle volume unmounted.
+        box, again = self._reopened("folder-record")
+        box.state_path.unlink()
+        box.state_path.mkdir()
+        before = len(os.listdir("/proc/self/fd"))
+        with self.assertRaises(storage.StorageError) as ctx:
+            box.mount(again)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertFalse(box.mounted())
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+    # -- #1003: settling an interrupted protection with another file system at P -------------------------------------
+
+    def _interrupted_protection(self, name: str, *, key_file: bool) -> tuple[profile.Profile, Path]:
+        """A protection stopped after the profile's files moved to P.plaintext-migrating: with no P.vault yet, or
+        with its key file and no volume (a stop between the two, #411). P is there again, as the folder the user
+        mounts another file system on."""
+        prof = profile.create(name)
+        (prof.path / "bookmarks.txt").write_text(MARKER)
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        os.rename(prof.path, staging)
+        prof.path.mkdir(mode=0o700)
+        if key_file:
+            box = storage.Container(prof.path)
+            box.root.mkdir(mode=0o700)
+            vault = Vault.create(box.vault_path)
+            vault.add_password(PASSWORD, FAST)
+            vault.save()
+        return prof, staging
+
+    def test_settling_an_interrupted_protection_leaves_another_file_system_at_the_profiles_folder(self):
+        # The protection stopped with the files in staging, and the user mounted SSHFS at a new folder P. The next call
+        # through profiles.container() (a lock request, the watcher, `nulavio run`, the chooser, an unlock) asked only
+        # whether something was mounted at P: it unmounted that file system, deleted P and put the profile back there.
+        # The undo now goes by the mount table's type: another file system at P, alone or over a gocryptfs volume, is
+        # refused and left mounted, and the staged files, P and P.vault stay as they are. So is a second gocryptfs
+        # volume over the first (round 2): only one of the two can be the protection's, and once the top one is
+        # unmounted P's clean-up would delete files through the one under it.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        number = 0
+        for key_file in (False, True):
+            for call_name, call in calls.items():
+                for mounts in ("alone", "over the volume", "a second volume over the volume"):
+                    number += 1
+                    prof, staging = self._interrupted_protection(f"cut-{number}", key_file=key_file)
+                    root = storage.Container(prof.path).root
+                    second = self._gocryptfs_row(prof, mount_id=b"41", parent=b"40")
+                    rows = {**self._other_mounts(prof), "a second volume over the volume": [self._gocryptfs_row(prof), second]}[
+                        mounts
+                    ]
+                    with (
+                        self.subTest(call_name, mounts=mounts, key_file=key_file),
+                        self._mount_table(*rows) as fusermount,
+                    ):
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            call(prof)
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertIn("another file system", str(ctx.exception))
+                        self.assertEqual(fusermount, [])
+                        self.assertEqual(storage.mountinfo_lines(), rows)
+                        self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                        self.assertTrue(prof.path.is_dir())
+                        self.assertEqual(root.is_dir(), key_file)
+                        self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
+
+    def test_another_file_system_at_the_profiles_folder_is_refused_before_its_engine_lock_is_read(self):
+        # #1043 review: with another file system at P (the user's bind mount of another open profile, say), P/lock is
+        # that profile's engine's. Read first, it made the settling refuse with "in-use", which a lock request goes on
+        # past (`closing`), to the engine named there and the unmount. The mount table is read first again: refused
+        # with "storage-failed" as before #1033, nothing unmounted, no process signalled, everything left as it is.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+        }
+        number = 0
+        for key_file in (False, True):
+            for call_name, call in calls.items():
+                for mounts in ("alone", "over the volume"):
+                    number += 1
+                    prof, staging = self._interrupted_protection(f"bound-{number}", key_file=key_file)
+                    (prof.path / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # a live engine's, by its lock
+                    rows = self._other_mounts(prof)[mounts]
+                    with (
+                        self.subTest(call_name, mounts=mounts, key_file=key_file),
+                        self._mount_table(*rows) as fusermount,
+                        mock.patch.object(os, "kill", wraps=os.kill) as kill,
+                    ):
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            call(prof)
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertIn("another file system", str(ctx.exception))
+                        self.assertEqual(fusermount, [])
+                        self.assertFalse([c for c in kill.call_args_list if c.args[1] != 0], kill.call_args_list)
+                        self.assertEqual(storage.mountinfo_lines(), rows)
+                        self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                        self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
+
+    def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
+        # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
+        # profile put back, as before (with a real volume: InterruptedMigrationTest.test_a_killed_copy_is_undone_...).
+        prof, staging = self._interrupted_protection("killed-copy", key_file=True)
+        with self._mount_table(self._gocryptfs_row(prof)) as fusermount:
+            self.assertEqual(storage.recover_interrupted(prof.path), "undone")
+            self.assertEqual(fusermount, [["-u", str(prof.path)]])
+            self.assertEqual(storage.mountinfo_lines(), [])
+        self.assertFalse(staging.exists())
+        self.assertFalse(storage.Container(prof.path).root.exists())
+        self.assertEqual((prof.path / "bookmarks.txt").read_text(), MARKER)
+
+
 class OverlappingUnlockTest(StorageCase):
     """Two unlocks of one profile at once (#620): two unlock tabs, the chooser and a tab, a phone approval during a
     password unlock, `nulavio vault unlock` beside the browser. gocryptfs keeps the mode of the volume's root as the
@@ -490,6 +2717,28 @@ class OverlappingUnlockTest(StorageCase):
         self.assertTrue(box.mounted())  # the other unlock's profile stays open
         self.assertEqual(mode(box.cipher), 0o700)
 
+    def test_a_key_file_whose_generation_was_rewritten_as_another_number_type_meanwhile_opens_nothing(self):
+        # Read with a whole-number generation, then the file on disk got the same value as 1.0 or true while the unlock
+        # waited (for the phone): a fresh load reads that file as damaged (#1022), so the mount must not take it for
+        # the file it read because Python counts 1, 1.0 and true as equal (#1027 review, round 1).
+        box, vault = self.new_container()
+        meta = json.loads(box.vault_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["generation"], 1)
+        for rewritten in (1.0, True):
+            with self.subTest(generation=rewritten):
+                waiting = box.load_vault()
+                waiting.unlock_password(PASSWORD)
+                self.addCleanup(waiting.lock)
+                box.vault_path.write_text(json.dumps({**meta, "generation": rewritten}), encoding="utf-8")
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(waiting)
+                self.assertEqual(ctx.exception.code, "changed")
+                self.assertFalse(box.mounted())
+                box.vault_path.write_text(json.dumps(meta), encoding="utf-8")
+        box.mount(vault)  # the file as it was read still opens the profile
+        self.addCleanup(box.unmount)
+        self.assertTrue(box.mounted())
+
     def test_an_unlock_restores_an_encrypted_folder_left_read_only(self):
         # What the overlapping unlocks of earlier versions left behind: P.vault/cipher at 0500.
         box, vault = self.new_container()
@@ -531,6 +2780,214 @@ class OverlappingUnlockTest(StorageCase):
         (box.mountpoint / "prefs.js").write_text("inside")
         box.unmount()
         self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def call_while_mounting(self, box: storage.Container, call) -> list[int]:
+        """Runs `call` in the middle of box's next mount, after its fchmod to 0700 and before fusermount mounts there:
+        another launcher call on the profile at that moment. Returns the folder's mode as fusermount then finds it."""
+        real = storage.Container._gocryptfs
+        seen = []
+
+        def gocryptfs(container, args, password, *rest, **kwargs):
+            if container is box and args[-1:] == [str(box.mountpoint)]:  # the mount, not -init
+                call()
+                seen.append(mode(box.mountpoint))
+            return real(container, args, password, *rest, **kwargs)
+
+        patcher = mock.patch.object(storage.Container, "_gocryptfs", gocryptfs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def test_a_launcher_call_while_an_unlock_mounts_leaves_the_folder_to_it(self):
+        # `status`, the chooser or another unlock reach secure_if_locked() (profiles.container) while this unlock has
+        # made the bare folder writable for fusermount: nothing is mounted yet, but the folder is the unlock's (#800).
+        box, vault = self.new_container()
+        seen = self.call_while_mounting(box, lambda: storage.Container(box.mountpoint).secure_if_locked())
+        box.mount(vault)
+        self.assertEqual(seen, [0o700])
+        self.assertTrue(box.mounted())
+        (box.mountpoint / "prefs.js").write_text("inside")
+        box.unmount()
+        self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_the_end_of_a_lock_while_an_unlock_mounts_leaves_the_folder_to_it(self):
+        # A lock that ends (its unmount is done; it makes the bare folder read-only) just as an unlock starts (#800).
+        box, vault = self.new_container()
+        seen = self.call_while_mounting(box, lambda: storage.Container(box.mountpoint).unmount())
+        box.mount(vault)
+        self.assertEqual(seen, [0o700])
+        self.assertTrue(box.mounted())
+        box.unmount()
+        self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_a_lock_under_the_state_lock_still_makes_the_folder_read_only(self):
+        # The lock after an engine exits holds the state lock itself (profiles._unmount_unless_taken), and so does an
+        # unlock that takes away a volume its check refused: their own lock never keeps the folder writable.
+        box, vault = self.new_container()
+        box.mount(vault)
+        with box._state_lock(wait=0):
+            box.unmount()
+        self.assertEqual(mode(box.mountpoint), 0o500)
+        os.chmod(box.mountpoint, 0o700)  # left writable, as by a crash between fchmod and fusermount
+        with box._state_lock(wait=0):
+            box.unmount()
+        self.assertEqual(mode(box.mountpoint), 0o500)
+        os.chmod(box.mountpoint, 0o700)
+        storage.Container(box.mountpoint).secure_if_locked()  # nothing holds the lock: made read-only, as before
+        self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_a_change_that_holds_the_lock_leaves_the_folder_read_only_when_it_ends(self):
+        # A launcher call or the end of a lock that finds the state lock held by a change to the unlock methods (not
+        # an unlock) leaves the folder alone; the change makes it read-only before it lets the lock go. Here the
+        # folder is writable, as a version before U-T23's handle left it underneath its volume (#926 review).
+        box, vault = self.new_container()
+        box.mount(vault)
+        box.unmount()
+        os.chmod(box.mountpoint, 0o700)
+        with box.recording(vault) as record:
+            storage.Container(box.mountpoint).secure_if_locked()
+            storage.Container(box.mountpoint).unmount()
+            self.assertEqual(mode(box.mountpoint), 0o700)  # left to the change, which holds the lock
+            record()
+        self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_a_lock_just_after_a_holder_looked_still_makes_the_folder_read_only(self):
+        # A change to the unlock methods ends: it looks at the folder while the volume is still mounted (nothing to
+        # repair), and `nulavio vault lock` unmounts before the change lets the lock go. The lock waits for it rather
+        # than leave a folder writable underneath, as a version before U-T23's handle mounted it (#926 review, 2).
+        box, vault = self.new_container()
+        bare = os.open(box.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            box.mount(vault)
+            os.chmod(f"/proc/self/fd/{bare}", 0o700)  # the bare folder underneath the volume, writable
+        finally:
+            os.close(bare)
+        holder = storage.Container(box.mountpoint)
+        holder._lock_bare_if_locked = lambda: None  # its look came while the volume was still mounted
+        held, done = threading.Event(), threading.Event()
+
+        def change() -> None:
+            with holder._state_lock(wait=0):
+                held.set()
+                deadline = time.monotonic() + 20
+                while box.mounted() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.3)  # the unmount below is done and has found the lock held
+            done.set()
+
+        thread = threading.Thread(target=change, daemon=True)
+        thread.start()
+        self.assertTrue(held.wait(10))
+        storage.Container(box.mountpoint).unmount()
+        thread.join(30)
+        self.assertTrue(done.is_set())
+        self.assertFalse(box.mounted())
+        self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_the_repair_when_the_lock_goes_never_takes_the_holders_place(self):
+        # The look at the mount table when the lock goes is a repair: what it raises does not replace what the holder
+        # did, nor stop the AI Bridge closing its other engines (ProfileTarget.stop, #926 review, round 2).
+        box, _vault = self.new_container()
+        with mock.patch.object(storage, "mounted_paths", side_effect=UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "bad")):
+            with box._state_lock(wait=0):
+                pass
+            with self.assertRaises(KeyError), box._state_lock(wait=0):
+                raise KeyError("the holder's own error")
+
+    def test_a_mount_point_name_in_another_encoding_neither_raises_nor_hides_the_profile(self):
+        # Another disk mounted under a name that is not UTF-8, or with a non-breaking space: the mount table is read
+        # as paths are, and split on the spaces the kernel escapes only (#926 review, round 2).
+        odd = Path(os.fsdecode(os.fsencode(str(self.tmp)) + b"/caf\xe9"))
+        odd.mkdir()
+        spaced = self.tmp / "a\xa0b c"
+        spaced.mkdir()
+        table = (
+            b"36 35 98:0 / /mnt/disk\xe9 rw,noatime - ext4 /dev/sdb1 rw\n"
+            + b"37 35 98:0 / " + mount_field(odd) + b" rw - fuse.gocryptfs /x\xff rw\n"
+            + b"38 35 98:0 / " + mount_field(spaced) + b" rw - fuse.gocryptfs /y rw\n"
+        )  # fmt: skip
+        real = Path.read_bytes
+
+        def read_bytes(path):
+            return table if str(path) == "/proc/self/mountinfo" else real(path)
+
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            paths = storage.mounted_paths()
+            self.assertIn(os.fsdecode(b"/mnt/disk\xe9"), paths)
+            self.assertTrue(storage.Container(odd).mounted())
+            self.assertTrue(storage.Container(spaced).mounted())
+            self.assertFalse(storage.Container(self.tmp / "work").mounted())
+
+    def test_an_escaped_byte_inside_a_multibyte_character_is_unescaped_before_decoding(self):
+        # In a filesystem encoding whose second byte of a character may be a backslash (GBK, Big5, Shift-JIS: 83 5c),
+        # the kernel escapes that byte as \134. Decoding the row first took the escape's backslash into the character
+        # and left "134" in the name: a mounted profile and its volume's FUSE source were missed. The fields are
+        # unescaped as bytes, then decoded (#951 review, round 2). The paths are synthetic, under a fixed ASCII
+        # prefix, and resolve to themselves: the host's TMPDIR (an emoji, a space) and its filesystem encoding stay
+        # out of the GBK rows (#951 review, round 3).
+        def fsdecode(value):
+            return value.decode("gbk", "surrogateescape") if isinstance(value, bytes) else value
+
+        def escaped(path):
+            return str(path).encode("gbk", "surrogateescape").replace(b"\\", b"\\134")
+
+        prefix = "/nulavio-synthetic"
+        box = storage.Container(Path(prefix + fsdecode(b"/\x83\\")))
+        moved = storage.Container(Path(prefix + fsdecode(b"/\x83\\x")))
+        table = (
+            b"36 35 98:0 / " + escaped(box.mountpoint) + b" rw - fuse.gocryptfs " + escaped(box.cipher) + b" rw\n"
+            + b"37 35 98:0 / /elsewhere rw - fuse.gocryptfs " + escaped(moved.cipher) + b" rw\n"
+        )  # fmt: skip
+        real_bytes, real_iterdir, real_resolve = Path.read_bytes, Path.iterdir, Path.resolve
+
+        def read_bytes(path):
+            return table if str(path) == "/proc/self/mountinfo" else real_bytes(path)
+
+        def iterdir(path):
+            return iter([]) if str(path) == "/proc" else real_iterdir(path)
+
+        def resolve(path, strict=False):
+            return path if str(path).startswith(prefix + "/") else real_resolve(path, strict)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(Path, "iterdir", iterdir),
+            mock.patch.object(Path, "resolve", resolve),
+            mock.patch("os.fsdecode", fsdecode),
+        ):
+            self.assertIn(str(box.mountpoint), storage.mounted_paths())
+            self.assertTrue(box.mounted())
+            self.assertTrue(storage._volume_in_use(moved))  # its volume served at another mount point
+            self.assertFalse(storage._volume_in_use(storage.Container(Path(prefix) / "other")))
+
+    def test_a_detached_volume_under_a_name_in_another_encoding_is_still_in_use(self):
+        # A profile chosen by --path under a name that is not UTF-8, its volume detached with a file open (gone from
+        # the mount table, still served by gocryptfs), and another disk with such a name: a new key still waits for
+        # it. Before the mount table was read as paths are, that other disk stopped the new key with an error; the
+        # gocryptfs command line must be read the same way, or nothing would stop it now (#926 review, round 3).
+        box = storage.Container(Path(os.fsdecode(os.fsencode(str(self.tmp)) + b"/caf\xe9")))
+        table = b"36 35 98:0 / /mnt/disk\xe9 rw,noatime - ext4 /dev/sdb1 rw\n"
+        served = b"\0".join([b"/usr/bin/gocryptfs", b"-fg", os.fsencode(str(box.cipher)), os.fsencode(str(box.mountpoint))])
+        fake = {"/proc/self/mountinfo": table, "/proc/4242/cmdline": served + b"\0"}
+        real_bytes, real_text, real_iterdir = Path.read_bytes, Path.read_text, Path.iterdir
+
+        def read_bytes(path):
+            return fake[str(path)] if str(path) in fake else real_bytes(path)
+
+        def read_text(path, *args, **kwargs):  # as the kernel's file reads in UTF-8
+            return fake[str(path)].decode() if str(path) in fake else real_text(path, *args, **kwargs)
+
+        def iterdir(path):
+            return iter([Path("/proc/4242")]) if str(path) == "/proc" else real_iterdir(path)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(Path, "read_text", read_text),
+            mock.patch.object(Path, "iterdir", iterdir),
+        ):
+            self.assertTrue(storage._volume_in_use(box))
+            fake["/proc/4242/cmdline"] = served.replace(b"gocryptfs", b"sshfs", 1) + b"\0"
+            self.assertFalse(storage._volume_in_use(box))
 
     def test_a_second_unlock_waits_for_the_first_ones_generation_check(self):
         # The second request finds the volume mounted while the first is still checking its generation: it says
@@ -625,46 +3082,6 @@ class OverlappingUnlockTest(StorageCase):
         (box.mountpoint / "prefs.js").write_text("inside")
         box.unmount()
         self.assertEqual(mode(box.mountpoint), 0o500)
-
-
-INTERRUPTED_MIGRATION = """
-import os, shutil, signal, sys
-sys.path.insert(0, sys.argv[1])
-from pathlib import Path
-from nulavio_launcher.vault import storage
-from nulavio_launcher.vault.core import Vault
-path, how, password = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
-vault = Vault.create(storage.Container(path).vault_path)
-vault.add_password(password, {"ops": 1, "mem": 8 * 1024 * 1024})
-copied = []
-real_copy, real_rmtree, real_rename, real_init = shutil.copy2, shutil.rmtree, os.rename, storage.Container.init
-def rename(source, target, *args, **kwargs):
-    if how == "kill-before-rename" and str(target).endswith(".plaintext-migrating"):
-        os.kill(os.getpid(), signal.SIGKILL)
-    return real_rename(source, target, *args, **kwargs)
-def init(self, vault):
-    if how == "kill-before-volume":  # the key file is saved, the volume is not made yet (#411)
-        os.kill(os.getpid(), signal.SIGKILL)
-    return real_init(self, vault)
-os.rename, storage.Container.init = rename, init
-if len(sys.argv) > 5:  # two runs at once: say "ready", then wait for the parent's word
-    import time
-    go = Path(sys.argv[5])
-    go.with_name(f"{go.name}.{os.getpid()}").write_text("")
-    while not go.exists():
-        time.sleep(0.01)
-def copy(*args, **kwargs):
-    copied.append(args[0])
-    if len(copied) == 3 and how in ("kill-mid-copy", "term-mid-copy"):
-        os.kill(os.getpid(), signal.SIGKILL if how == "kill-mid-copy" else signal.SIGTERM)
-    return real_copy(*args, **kwargs)
-def rmtree(target, *args, **kwargs):
-    if how == "kill-after-copy" and str(target).endswith(".plaintext-migrating"):
-        os.kill(os.getpid(), signal.SIGKILL)
-    return real_rmtree(target, *args, **kwargs)
-shutil.copy2, shutil.rmtree = copy, rmtree
-storage.encrypt_existing(path, vault)
-"""
 
 
 class InterruptedMigrationTest(StorageCase):
@@ -781,6 +3198,244 @@ class InterruptedMigrationTest(StorageCase):
         )
         box.unmount()
         vault.lock()
+
+    def chooser_status(self, path: Path) -> dict:
+        """What the engine's chooser asks the Vault helper before it starts a profile with a staged protection (#1023)."""
+        with contextlib.redirect_stderr(io.StringIO()):
+            return vault_cli.api_request({"op": "status", "path": str(path)})
+
+    def test_the_chooser_s_status_settles_a_protection_stopped_before_its_key_file(self):
+        """#1023, window 1: the files moved to staging, no P and no P.vault, so the chooser read the profile as plain and
+        started the engine on P. Its `status` call puts the profile back first, and the profile then reads as plain."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        box = storage.Container(path)
+        self.assertTrue(self.staging(path).exists())
+        self.assertFalse(path.exists())
+        self.assertFalse(box.root.exists())
+        self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_the_chooser_s_status_settles_a_protection_killed_during_its_copy(self):
+        """#1023, window 2: a launcher killed during the copy leaves its volume mounted at P with the volume's record
+        visible, so the chooser read the profile as unlocked and started the engine on the half-copied volume. Its
+        `status` call unmounts it and puts the profile back first."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        box = storage.Container(path)
+        self.assertTrue(self.staging(path).exists())
+        self.assertTrue(box.vault_path.exists())
+        self.assertEqual(box.mount_kinds(), (True, False))  # the chooser's two reads: mounted, and state.json there
+        self.assertTrue((path / storage.STATE_DIR / "state.json").exists())
+        self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(box.mount_kinds(), (False, False))
+        self.assertFalse(box.root.exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_the_chooser_s_status_leaves_a_protection_that_is_still_running(self):
+        """With the protection's lock held by the run that is copying, `status` settles nothing and the staged files stay:
+        the chooser then refuses, since it finds them still there (browser/shell/chooser/chooser.mjs)."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        fd = storage._migration_lock(path, wait=False)  # as the copying run holds it
+        self.assertIsNotNone(fd)
+        try:
+            answer = self.chooser_status(path)
+        finally:
+            storage._release(path, fd)
+        self.assertEqual((answer["encrypted"], answer["locked"]), (True, False), answer)
+        self.assertTrue(self.staging(path).exists())
+        self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})  # settled once it is free
+        self.assertFalse(self.staging(path).exists())
+
+    def engine_on(self, path: Path, pid: int | None = None) -> Path:
+        """The engine's lock in P, "<ip>:+<pid>", as an engine on the profile makes it. By default it names this test's
+        own process, which started before the lock was made, so it is taken for a live engine (Profile.running_pid)."""
+        lock = path / "lock"
+        lock.symlink_to(f"127.0.1.1:+{pid or os.getpid()}")
+        return lock
+
+    def assert_left(self, path: Path, written: Path, *, mounted: bool) -> None:
+        """Nothing undone: the staged files, what the session wrote in P, P.vault, and the volume when there was one."""
+        box = storage.Container(path)
+        self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertEqual(written.read_text(), "written by the session")
+        self.assertEqual(box.mount_kinds(), (mounted, False))
+        self.assertEqual(box.vault_path.exists(), mounted)
+
+    def test_a_protection_stopped_before_its_key_file_is_not_undone_under_an_engine(self):
+        """#1033, window 1: an engine started on P (the Shell's profile menus read it as plain) has it open. The undo
+        would delete P under it; it refuses, under the migration lock, and leaves everything as it is. Once the
+        engine is gone, the next use undoes it."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()  # the engine's new, empty profile
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        prof = profile.Profile(name="work", path=path)
+        for attempt in (lambda: profiles.is_encrypted(prof), lambda: self.chooser_status(path)):
+            with self.assertRaises(storage.StorageError) as ctx:
+                attempt()
+            self.assertEqual(ctx.exception.code, "in-use")
+            self.assertIn("Close the profile's windows", str(ctx.exception))
+            self.assert_left(path, written, mounted=False)
+        self.assertFalse(path.with_name(path.name + ".migrating.lock").exists())  # the migration lock is let go
+        said = self.nulavio("vault", "status", "--path", str(path))  # what a command says
+        self.assertEqual(said.returncode, 1, said.stderr)
+        self.assertIn(vault_cli.MESSAGES["in-use"], said.stderr)
+        self.assert_left(path, written, mounted=False)
+        lock.unlink()  # the engine is gone
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_a_protection_killed_during_its_copy_is_not_undone_under_an_engine(self):
+        """#1033, window 2: an engine started on the half-copied volume at P (read as unlocked) has it open. The undo
+        would unmount it (a lazy detach when busy) and delete P.vault and P; it refuses instead. A lock request or the
+        watcher (`closing`) goes on without settling anything, so the open profile can still be closed."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        written = path / "session.txt"  # in the volume
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        prof = profile.Profile(name="work", path=path)
+        with self.assertRaises(storage.StorageError) as ctx:
+            profiles.is_encrypted(prof)
+        self.assertEqual(ctx.exception.code, "in-use")
+        self.assert_left(path, written, mounted=True)
+        log_lines = []
+        with mock.patch.object(log, "event", lambda name, **fields: log_lines.append((name, fields))):
+            box = profiles.container(prof, closing=True)
+        self.assertTrue(box.mounted())
+        self.assertIn(("vault.migration-not-settled", {"profile": "work", "code": "in-use"}), log_lines)
+        self.assert_left(path, written, mounted=True)
+        lock.unlink()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_an_engine_lock_that_cannot_be_read_is_not_taken_for_none(self):
+        """#1043 review: an I/O error reading P/lock (a damaged volume, say) made Profile.running_pid() answer as for no
+        lock, and the undo ran under whatever engine had P open. A lock that is there and cannot be read now refuses
+        ("storage-failed"), and leaves everything as it is; a lock request or the watcher still goes on."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        real = os.readlink
+
+        def readlink(target, *args, **kwargs):
+            if Path(target) == lock:
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
+            return real(target, *args, **kwargs)
+
+        prof = profile.Profile(name="work", path=path)
+        with mock.patch.object(os, "readlink", readlink):
+            for attempt in (lambda: profiles.is_encrypted(prof), lambda: self.chooser_status(path)):
+                with self.assertRaises(storage.StorageError) as ctx:
+                    attempt()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn("lock could not be read", str(ctx.exception))
+                self.assert_left(path, written, mounted=False)
+            log_lines = []
+            with mock.patch.object(log, "event", lambda name, **fields: log_lines.append((name, fields))):
+                profiles.container(prof, closing=True)
+            self.assertIn(("vault.migration-not-settled", {"profile": "work", "code": "storage-failed"}), log_lines)
+            self.assert_left(path, written, mounted=False)
+            self.assertIsNone(prof.running_pid())  # unchanged without `strict`: an unreadable lock is still none there
+
+    def test_a_volume_whose_daemon_died_is_undone_as_before(self):
+        """#1043 review, round 3: the protection's volume left mounted at P and its gocryptfs daemon gone, P/lock reads
+        ENOTCONN. That was taken for a lock that cannot be read and the undo refused, until the dead mount was removed
+        by hand; on main the undo detached it. Nothing in such a mount can be used, so it is undone as on main; an
+        ENOTCONN with no volume of the protection's at P still refuses."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
+
+        def daemons() -> list[int]:  # the gocryptfs serving this test's own folder: the one the killed run started
+            found = []
+            for entry in Path("/proc").iterdir():
+                try:
+                    argv = (entry / "cmdline").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                if entry.name.isdigit() and Path(os.fsdecode(argv[0])).name == "gocryptfs" and os.fsencode(path) in argv:
+                    found.append(int(entry.name))
+            return found
+
+        found = daemons()
+        self.assertEqual(len(found), 1, found)
+        # Killed through a handle on that process (a pidfd), checked again once it is held: a PID that another process
+        # got after the daemon exited is never signalled (as test_profile_chooser.py does; #1043 review, round 4).
+        handle = os.pidfd_open(found[0])
+        try:
+            self.assertEqual(daemons(), found)
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+        finally:
+            os.close(handle)
+
+        def disconnected() -> bool:
+            try:
+                os.readlink(path / "lock")
+            except OSError as exc:
+                return exc.errno == errno.ENOTCONN
+            return False
+
+        wait_for(disconnected)  # the mount stays in the table, and nothing serves it
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
+        prof = profile.Profile(name="work", path=path)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+        other = self.tmp / "plain"  # ENOTCONN with nothing of the protection's mounted at P: refused as any unreadable lock
+        other.mkdir()
+        for index in range(10):
+            (other / f"file{index}.txt").write_text(f"{MARKER} {index}")
+        self.assertEqual(self.interrupt(other, "kill-after-rename").returncode, -signal.SIGKILL)
+        other.mkdir()
+        written = other / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(other)
+        real = os.readlink
+
+        def readlink(target, *args, **kwargs):
+            if Path(target) == lock:
+                raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN), str(target))
+            return real(target, *args, **kwargs)
+
+        with mock.patch.object(os, "readlink", readlink), self.assertRaises(storage.StorageError) as ctx:
+            profiles.is_encrypted(profile.Profile(name="plain", path=other))
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assert_left(other, written, mounted=False)
+
+    def test_a_lock_whose_pid_another_process_got_does_not_hold_the_undo_back(self):
+        """The engine crashed and a later process that is no engine got its PID (Profile.running_pid, audit V7): the
+        lock is stale, and the undo goes on."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()
+        other = subprocess.Popen(["sleep", "infinity"])  # never a zombie before it is looked at (#1043 review, round 3)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        lock = self.engine_on(path, other.pid)
+        made = time.time() - 3600  # the lock was made an hour before that process started
+        os.utime(lock, (made, made), follow_symlinks=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(profile.Profile(name="work", path=path)))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
 
     def test_a_stop_before_the_files_are_moved_leaves_no_key_file(self):
         path = self.plain_profile()
@@ -1426,6 +4081,189 @@ class EncryptedProfileTest(StorageCase):
             profiles.unlock(prof, keyring=Keyring(str(tool))).lock()
             profiles.lock(prof)
 
+    def test_status_never_shows_a_copy_that_stood_in_for_a_key_file_cut_short(self):
+        # #1048: a vault.json cut short fell back to any vault.json.bak, and `vault status` (the CLI and the helper's,
+        # which the unlock page and the chooser read) listed another profile's methods under this profile's name.
+        # Such a copy is now unreadable there; the other profiles are still listed. An unlock still tries it: another
+        # profile's copy opens nothing here, and the profile's own copy still opens it.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")  # the same password as a's
+        box_a, box_b = storage.Container(prof_a.path), storage.Container(prof_b.path)
+        own = box_a.vault_path.read_text()
+        backup = box_a.vault_path.with_suffix(".json.bak")
+        box_a.vault_path.write_text(own[: len(own) // 2])
+        for name, copy in (("another profile's copy", box_b.vault_path.read_text()), ("its own copy", own)):
+            with self.subTest(name):
+                backup.write_text(copy)
+                with self.assertRaises(VaultError) as ctx:
+                    profiles.status(prof_a)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof_a.path)}))
+                self.assertEqual(json.loads(answer.stdout), {"error": "unreadable"}, answer.stderr)
+                listed = self.nulavio("vault", "status", "--json")
+                self.assertEqual(listed.returncode, 1, listed.stderr)
+                items = {item["profile"]: item for item in json.loads(listed.stdout)}
+                self.assertEqual(items["a"], {"profile": "a", "error": "unreadable"})
+                self.assertEqual(sorted(m["method"] for m in items["b"]["methods"]), ["password", "recovery-code"])
+                named = self.nulavio("vault", "status", "a")
+                self.assertEqual(named.returncode, 1, named.stdout)
+                self.assertIn("does not say which profile it belongs to", named.stderr)
+                self.assertRegex(self.nulavio("vault", "status").stdout, r"(?m)^a +unreadable$")
+        backup.write_text(box_b.vault_path.read_text())
+        with self.assertRaises((VaultError, storage.StorageError)):
+            profiles.unlock(prof_a, password=PASSWORD)
+        refused = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertFalse(box_a.mounted())
+        backup.write_text(own)
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertTrue(box_a.mounted())
+        self.assertEqual(self.nulavio("vault", "lock", "a").returncode, 0)
+        self.assertFalse(box_a.mounted())
+        # A change to the unlock methods (checked against the volume's record) writes both files again.
+        changed = self.nulavio("vault", "add-password", "a", "--password-stdin", stdin=f"{PASSWORD}\nsecond password\n")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        json.loads(box_a.vault_path.read_text())
+        methods = sorted(m["method"] for m in profiles.status(prof_a)["methods"])
+        self.assertEqual(methods, ["password", "password", "recovery-code"])
+
+    def test_status_shows_the_copy_of_an_open_profile_whose_volume_records_it(self):
+        # #1061 review (OpenCodeReview round 1): with the profile open, the volume's record (S5) says which profile and
+        # generation it is, so its own copy is shown, and the unlock page reloaded after a CLI unlock takes its "not
+        # locked" branch. Another profile's copy, an older one, or a volume with no record still read as unreadable.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")
+        box_a, box_b = storage.Container(prof_a.path), storage.Container(prof_b.path)
+        older = box_a.vault_path.read_text()
+        changed = self.nulavio("vault", "add-password", "a", "--password-stdin", stdin=f"{PASSWORD}\nsecond password\n")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        own = box_a.vault_path.read_text()
+        backup = box_a.vault_path.with_suffix(".json.bak")
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        box_a.vault_path.write_text(own[: len(own) // 2])
+        backup.write_text(own)
+        state = profiles.status(prof_a)
+        self.assertFalse(state["locked"])
+        self.assertEqual(sorted(m["method"] for m in state["methods"]), ["password", "password", "recovery-code"])
+        answer = json.loads(self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof_a.path)})).stdout)
+        self.assertIs(answer["locked"], False, answer)
+        self.assertEqual(len(answer["methods"]), 3, answer)
+        for name, copy in (("another profile's copy", box_b.vault_path.read_text()), ("an older copy", older)):
+            with self.subTest(name):
+                backup.write_text(copy)
+                with self.assertRaises(VaultError) as ctx:
+                    profiles.status(prof_a)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof_a.path)}))
+                self.assertEqual(json.loads(answer.stdout), {"error": "unreadable"}, answer.stderr)
+        backup.write_text(own)
+        (prof_a.path / storage.STATE_DIR / "state.json").unlink()
+        with self.assertRaises(VaultError) as ctx:
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        profiles.lock(prof_a)
+        with self.assertRaises(VaultError) as ctx:  # locked: nothing to check the copy against, as before
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
+    def open_with_older_copy(self) -> tuple[profile.Profile, dict]:
+        """Profile "a", open, with vault.json cut short and an older copy of it (before an add-password) as its .bak."""
+        prof, _ = self.encrypted_profile("a")
+        box = storage.Container(prof.path)
+        older = json.loads(box.vault_path.read_text())
+        changed = self.nulavio("vault", "add-password", "a", "--password-stdin", stdin=f"{PASSWORD}\nsecond password\n")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        own = box.vault_path.read_text()
+        box.vault_path.write_text(own[: len(own) // 2])
+        box.vault_path.with_suffix(".json.bak").write_text(json.dumps(older))
+        return prof, older
+
+    def test_status_takes_a_record_that_states_no_generation_for_no_record(self):
+        # #1061 review, round 2 (OpenCodeReview): a record with no generation, or one that is no whole number, read as
+        # generation 0 or rounded down, so it vouched for an older copy with a method since removed.
+        prof, older = self.open_with_older_copy()
+        generation = older["generation"]
+        self.assertGreaterEqual(generation, 1)  # so that true (1) is no newer than the copy
+        record = prof.path / storage.STATE_DIR / "state.json"
+        record.write_text(json.dumps({"profile_id": older["profile_id"], "generation": generation}))
+        self.assertEqual(len(profiles.status(prof)["methods"]), 2)  # a record the copy is as new as: shown
+        for name, value in (("no generation", None), ("negative", -1), ("a fraction", generation + 0.5), ("true", True)):
+            with self.subTest(name):
+                written = {"profile_id": older["profile_id"]}
+                if value is not None:
+                    written["generation"] = value
+                record.write_text(json.dumps(written))
+                with self.assertRaises(VaultError) as ctx:
+                    profiles.status(prof)
+                self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_status_reads_no_more_of_the_record_than_nulavio_writes(self):
+        # #1061 review, round 3 (OpenCodeReview): status read the volume's record whole to check the copy, so a huge
+        # one could end `nulavio vault status` with a MemoryError before the other profiles were listed. A record over
+        # the limit vouches for nothing, and the others are still listed.
+        prof, older = self.open_with_older_copy()
+        self.encrypted_profile("b")
+        record = prof.path / storage.STATE_DIR / "state.json"
+        written = json.dumps({"profile_id": older["profile_id"], "generation": older["generation"]})
+        record.write_text(written)
+        self.assertEqual(len(profiles.status(prof)["methods"]), 2)  # vouched: shown
+        record.write_text(" " * (1 << 20) + written)  # valid JSON, larger than any record Nulavio writes
+        whole = AssertionError("the record was read whole")
+        with mock.patch.object(storage.json, "load", side_effect=whole), self.assertRaises(VaultError) as ctx:
+            profiles.status(prof)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        listed = self.nulavio("vault", "status", "--json")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        items = {item["profile"]: item for item in json.loads(listed.stdout)}
+        self.assertEqual(items["a"], {"profile": "a", "error": "unreadable"})
+        self.assertTrue(items["b"]["locked"])
+
+    def test_status_never_shows_a_vouched_copy_as_a_locked_profiles(self):
+        # #1061 review, round 2 (OpenCodeReview, CodeRabbit): a lock between the record's check and the mount table's
+        # read gave `locked: true` with the copy's methods. The copy is shown only when that read finds the volume.
+        prof_a, _ = self.encrypted_profile("a")
+        box = storage.Container(prof_a.path)
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        own = box.vault_path.read_text()
+        box.vault_path.write_text(own[: len(own) // 2])
+        box.vault_path.with_suffix(".json.bak").write_text(own)
+        records = storage.Container.records
+
+        def then_locked(container, vault):
+            vouched = records(container, vault)
+            profiles.lock(prof_a)
+            return vouched
+
+        with mock.patch.object(storage.Container, "records", then_locked), self.assertRaises(VaultError) as ctx:
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        self.assertFalse(box.mounted())
+
+    def test_status_takes_only_the_profiles_own_volume_for_its_record(self):
+        # #1061 review, round 2 (OpenCodeReview): another profile's volume mounted at this profile's folder, with that
+        # profile's key file as the copy, vouched for itself, and status listed its methods under this profile's name.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")
+        box_a, box_b = storage.Container(prof_a.path), storage.Container(prof_b.path)
+        vault_b = box_b.load_vault()
+        vault_b.unlock_password(PASSWORD)
+        self.addCleanup(vault_b.lock)
+        os.chmod(prof_a.path, 0o700)
+        box_b._gocryptfs(["-q", "-nosyslog", str(box_b.cipher), str(prof_a.path)], storage.storage_password(vault_b))
+        self.addCleanup(subprocess.run, ["fusermount3", "-u", "-z", str(prof_a.path)], check=False, capture_output=True)
+        self.assertEqual(box_a.mount_kinds(), (True, False))
+        own = box_a.vault_path.read_text()
+        box_a.vault_path.write_text(own[: len(own) // 2])
+        box_a.vault_path.with_suffix(".json.bak").write_text(box_b.vault_path.read_text())
+        with self.assertRaises(VaultError) as ctx:
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
     def test_cli_create_and_status(self):
         result = self.nulavio("vault", "create", "home", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1680,6 +4518,46 @@ class HelperApiTest(StorageCase):
             json.loads(box.state_path.read_text())["generation"], json.loads(box.vault_path.read_text())["generation"]
         )
         profiles.lock(prof)
+
+    def test_a_saved_change_whose_temporary_record_file_is_not_a_regular_file_is_not_recorded(self):
+        # After the save, a FIFO at state.<pid>.tmp (#1014) leaves the change without its record: "not-recorded", what
+        # the callback says for any record it cannot write, with a reader on the FIFO or without one (#1019 review).
+        class Hung(BaseException):
+            pass
+
+        def hung(_signum, _frame):
+            raise Hung
+
+        previous = signal.signal(signal.SIGALRM, hung)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous)
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.addCleanup(profiles.lock, prof)
+        tmp = box.state_path.with_name(f"state.{os.getpid()}.tmp")
+        for number, with_reader in enumerate((False, True)):
+            with self.subTest(with_reader=with_reader):
+                vault = box.load_vault()
+                vault.unlock_password(PASSWORD)
+                self.addCleanup(vault.lock)
+                with box.recording(vault) as record:
+                    vault.add_password(f"another password {number}", FAST)
+                    vault.save()
+                    os.mkfifo(tmp, 0o600)
+                    self.addCleanup(tmp.unlink, missing_ok=True)
+                    reader = os.open(tmp, os.O_RDONLY | os.O_NONBLOCK) if with_reader else None
+                    if reader is not None:
+                        self.addCleanup(os.close, reader)
+                    signal.alarm(10)
+                    try:
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            record()
+                    finally:
+                        signal.alarm(0)
+                    tmp.unlink()
+                self.assertEqual(ctx.exception.code, "not-recorded")
+                if reader is not None:
+                    self.assertEqual(os.read(reader, 64), b"")  # nothing written into the FIFO
 
     def test_a_change_that_was_saved_is_reported_even_when_its_record_failed(self):
         # The new recovery code exists only in the answer: it must arrive once the key file is saved.
@@ -2211,8 +5089,8 @@ class HelperApiTest(StorageCase):
     def short_lived_engine(self, path: Path, *, killed: bool) -> None:
         """An engine that takes the lock and is gone again within a tenth of a second: killed (the lock
         stays behind) or quitting (it removes the lock), between two looks of the watcher (#277)."""
-        script = f'ln -s "127.0.0.1:+$$" "{path}/lock"; sleep 0.1; ' + ("kill -9 $$" if killed else f'rm -f "{path}/lock"')
-        subprocess.run(["/bin/sh", "-c", script], check=False, timeout=10)
+        script = 'ln -s "127.0.0.1:+$$" "$1/lock"; sleep 0.1; ' + ("kill -9 $$" if killed else 'rm -f "$1/lock"')
+        subprocess.run(["/bin/sh", "-c", script, "sh", str(path)], check=False, timeout=10)  # the path as $1 (#1004)
 
     def watch(self, path: Path, name: str, grace: float = 30.0) -> tuple[list, threading.Thread]:
         """The watcher, started and past its first look before the engine comes. It looks every 5 s, so an

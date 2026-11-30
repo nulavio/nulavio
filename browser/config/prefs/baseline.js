@@ -18,7 +18,7 @@
 // Rules for contributors (enforced by tests/unit/test_prefs.py):
 //   * never weaken sandboxing, TLS, signature checks, Safe Browsing or updates;
 //   * every pref must exist in the supported engine (integration test);
-//   * no pref may send data to a Nulavio server (there is none).
+//   * no pref may make the browser, on its own, contact a Nulavio server.
 // Values like "@STARTPAGE_URL@" are substituted by the launcher.
 
 // --- Data collection: nothing leaves the machine unless the user opts in ---
@@ -300,3 +300,9 @@ user_pref("browser.shell.checkDefaultBrowser", false);
 // @why Skip the upstream "what's new" tab so the Nulavio start page is shown.
 // @tradeoff Release notes are still reachable from Help > About.
 user_pref("browser.startup.homepage_override.mstone", "ignore");
+
+// @mode seed
+// @category ui
+// @why No feature tips from Mozilla's messaging system (Settings' "Recommend features as you browse"): since Firefox 161 the tab group tips come back with Mozilla's artwork from its CDN.
+// @tradeoff No tip the first time a tab group is made, nor after a restart with saved groups; changeable in Settings > Tabs and browsing.
+user_pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false);

@@ -186,6 +186,19 @@ class LookalikeLoginsTest(unittest.TestCase):
         self.assertEqual((case["answer"], case["otherAfter"]), ({"dismissed": True}, {"suspicious": False}), case)
         self.assertEqual(case["kept"], ["paypa1.example paypal.example", "examp1e.example example.example"], case)
 
+    def test_an_entry_with_a_tab_or_other_whitespace_confirms_nothing(self):
+        """#899: a field that is whitespace, a tab as the separator, whitespace at the end of a site: the warning stays
+        (also if the engine's IDN service dropped that whitespace), Settings does not list it, Continue and Remove drop it."""
+        case = self.cases["dismissed_with_whitespace_fields"]
+        warned = {"suspicious": True, "site": "examp1e.example", "similar": "example.example"}
+        self.assertEqual(case["confirmed"], {"suspicious": False}, case)
+        self.assertEqual((case["other"], case["otherStripped"]), (warned, warned), case)
+        self.assertEqual(case["listed"], [{"site": "paypa1.example", "similar": "paypal.example"}], case)
+        self.assertEqual((case["answer"], case["otherAfter"]), ({"dismissed": True}, {"suspicious": False}), case)
+        self.assertEqual(case["kept"], ["paypa1.example paypal.example", "examp1e.example example.example"], case)
+        self.assertEqual((case["listedAfterRemove"], case["keptAfterRemove"]), ([], None), case)
+        self.assertEqual(case["otherAfterRemove"], warned, case)
+
     def test_continue_does_not_go_through_the_whole_list_again(self):
         case = self.cases["dismiss_does_not_reread_the_list"]
         self.assertEqual(case["at100"], case["at20"], case)
