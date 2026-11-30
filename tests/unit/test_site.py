@@ -1039,10 +1039,18 @@ class SiteTest(unittest.TestCase):
         width = {f["width"] / f["scale"] for f in json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))["files"]
                  if re.fullmatch(r"window-(pt-BR|en-US)-(light|dark)\.webp", f["file"])}  # fmt: skip
         self.assertEqual(width, {1366})
-        floors = {}
-        for media, selector, decls in css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8")):
+        floors, rules = {}, css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        for media, selector, decls in rules:
             if selector == ".hero-shot" and (match := re.search(r"\* (0\.\d+)\)$", decls.get("height", ""))):
                 floors[media] = float(match.group(1)) * 1366
+        # From 520 to 599 px the floor reads the column's width, not 100vw, which a classic scrollbar widens by
+        # 15 px: that moved the cut to 556-558 css px, through the next row's text.
+        narrow = "@media (min-width: 520px) and (max-width: 599px)"
+        heights = [d["height"] for m, s, d in rules if m == narrow and s == ".hero-shot"]
+        self.assertEqual(len(heights), 1)
+        self.assertNotIn("vw", heights[0])
+        self.assertIn("100cqw", heights[0])
+        self.assertIn((narrow, ".hero-water-inner", {"container-type": "inline-size"}), rules)
         self.assertEqual(
             set(floors), {"@media (min-width: 520px) and (max-width: 599px)", "@media (min-width: 960px) and (max-width: 1099px)"}
         )
