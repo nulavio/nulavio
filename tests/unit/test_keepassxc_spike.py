@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2175,6 +2176,117 @@ class Issue1065Test(unittest.TestCase):
         self.assertIsInstance(error, RuntimeError)
         self.assertIn("report_write_error", json.loads(self.printed.getvalue()))
         self.assertEqual(seen["left"], [])
+
+
+class Pr1118RoundOneTest(unittest.TestCase):
+    """Round 1 of #1118 (OpenCodeReview on 49a87553): the atomic write of report.json keeps what the in-place write did
+    and opens no entry that is already there. Each test fails on 49a87553."""
+
+    run_main = RoundOneReviewTest.run_main
+
+    def run_capturing(self, look, prepare=None, extra=(), raises=True):
+        """run_main; `look(artifacts)` runs when main() prints the report, before run_main removes the folder."""
+        seen = {}
+        real_print = print
+
+        def keep(artifacts):
+            seen["artifacts"] = artifacts
+            if prepare:
+                prepare(artifacts)
+
+        def print_and_look(*args, **kwargs):
+            seen["looked"] = look(seen["artifacts"])
+            real_print(*args, **kwargs)
+
+        error, _ = self.run_main(
+            raises=raises,
+            prepare=keep,
+            extra=[*extra, lambda tmp: mock.patch("builtins.print", print_and_look)],
+        )
+        return error, json.loads(self.printed.getvalue()), seen["looked"]
+
+    @staticmethod
+    def earlier_report(mode):
+        def prepare(artifacts):
+            artifacts.mkdir(parents=True)
+            path = artifacts / "report.json"
+            path.write_text(json.dumps({"steps": {}, "earlier": True}))
+            path.chmod(mode)
+
+        return prepare
+
+    def test_an_entry_at_the_temporary_name_is_never_opened(self):
+        # A hard link to another file at the temporary name (the earlier PID-only name, and the new name with its random
+        # part pinned): the write must neither truncate nor publish that file.
+        def prepare(artifacts):
+            artifacts.mkdir(parents=True)
+            victim = artifacts.parent / "victim"
+            victim.write_text("not the report")
+            for name in (f".report.json.{os.getpid()}.part", f".report.json.{os.getpid()}.feedface.part"):
+                os.link(victim, artifacts / name)
+
+        error, printed, victim = self.run_capturing(
+            lambda artifacts: (artifacts.parent / "victim").read_text(),
+            prepare=prepare,
+            extra=[lambda tmp: mock.patch("secrets.token_hex", lambda n=None: "feedface")],
+        )
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(victim, "not the report")
+        self.assertIn("FileExistsError", printed["report_write_error"])
+
+    def test_an_earlier_report_keeps_its_mode(self):
+        old_umask = os.umask(0o022)
+        try:
+            error, printed, mode = self.run_capturing(
+                lambda artifacts: (artifacts / "report.json").stat().st_mode & 0o777,
+                prepare=self.earlier_report(0o600),
+            )
+        finally:
+            os.umask(old_umask)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertNotIn("report_write_error", printed)
+        self.assertEqual(mode, 0o600)  # as the in-place write left it, not 0644 from the umask
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_a_read_only_earlier_report_is_not_replaced(self):
+        error, printed, looked = self.run_capturing(
+            lambda artifacts: ((artifacts / "report.json").read_text(), Issue1065Test.leftovers(None, artifacts)),
+            prepare=self.earlier_report(0o444),
+        )
+        text, left = looked
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(json.loads(text), {"steps": {}, "earlier": True})
+        self.assertIn("PermissionError", printed["report_write_error"])
+        self.assertEqual(left, [])
+
+    def test_an_interruption_after_the_rename_is_not_a_failed_write(self):
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):  # the folder's sync, after the rename
+                raise KeyboardInterrupt
+            return real_fsync(fd)
+
+        error, printed, text = self.run_capturing(
+            lambda artifacts: (artifacts / "report.json").read_text(),
+            extra=[lambda tmp: mock.patch.object(spike.os, "fsync", fsync)],
+            raises=KeyboardInterrupt,
+        )
+        self.assertIsInstance(error, KeyboardInterrupt)  # still raised, after the report is printed
+        self.assertNotIn("report_write_error", printed)
+        self.assertIn("boom", json.loads(text)["error"])  # the file is this run's report
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes in every folder")
+    def test_an_artifacts_folder_that_cannot_take_new_files_fails_at_setup(self):
+        def prepare(artifacts):
+            self.earlier_report(0o644)(artifacts)
+            artifacts.chmod(0o555)
+
+        # The mode is given back when the report is printed, so run_main can remove the folder.
+        error, printed, _ = self.run_capturing(lambda artifacts: artifacts.chmod(0o755), prepare=prepare)
+        self.assertIsInstance(error, PermissionError)
+        self.assertIn("--artifacts folder cannot take new files", printed["error"])
+        self.assertIn("report_write_error", printed)
 
 
 if __name__ == "__main__":

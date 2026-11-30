@@ -28,10 +28,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -776,16 +779,30 @@ def passed(steps: dict) -> bool:
     )
 
 
-def write_atomically(path: Path, text: str) -> None:
+def write_atomically(path: Path, text: str) -> BaseException | None:
     """Writes `text` to `path` whole or not at all (#1065): into a temporary file in the same folder, synced, then
     renamed onto `path`. A write that fails or that an interruption ends removes that file and leaves `path` as it was:
-    absent, or a complete earlier report. The file gets the mode Path.write_text gave it (0666 less the umask), since
-    CI uploads it as another user than the step's. The temporary name does not end in .json, and O_NOFOLLOW with
-    O_TRUNC refuses a link and replaces a file that an earlier interrupted run left."""
+    absent, or a complete earlier report.
+
+    It keeps what the in-place write did: a report that is a regular file and cannot be written is not replaced
+    (PermissionError), and one that can keeps its mode; a new one gets 0666 less the umask, since CI uploads it as
+    another user than the step's. The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an
+    entry already there, a link or a file of another run sharing the folder, is never opened (round 1 of #1118).
+
+    The rename publishes the report. An interruption of the folder's sync after it is returned, not raised: the caller
+    raises it after printing the report, which is not a failed write."""
     data = text.encode("utf-8")  # before any file exists: an encoding error leaves nothing behind
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.part")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o666)
     try:
+        earlier = os.lstat(path)
+    except FileNotFoundError:
+        earlier = None
+    if earlier is not None and stat.S_ISREG(earlier.st_mode) and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, "report.json is read-only: it is left as it is", str(path))
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.part")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    try:
+        if earlier is not None and stat.S_ISREG(earlier.st_mode):
+            os.fchmod(fd, stat.S_IMODE(earlier.st_mode))
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
@@ -796,12 +813,17 @@ def write_atomically(path: Path, text: str) -> None:
             temporary.unlink()
         raise
     # The rename itself survives a crash of the machine too; a folder that cannot be synced changes nothing above.
-    with contextlib.suppress(OSError):
+    try:
         folder = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(folder)
         finally:
             os.close(folder)
+    except OSError:
+        pass
+    except BaseException as exc:  # the report is already published
+        return exc
+    return None
 
 
 def main() -> int:
@@ -831,6 +853,10 @@ def main() -> int:
             if args.artifacts is None:
                 args.artifacts = Path(tempfile.gettempdir()) / "kpx-artifacts"
             args.artifacts.mkdir(parents=True, exist_ok=True)
+            # report.json is replaced through a new file beside it (#1065), and the pictures are new files too: a
+            # folder that cannot take one fails here, with its reason, not at the report (round 1 of #1118).
+            if not os.access(args.artifacts, os.W_OK | os.X_OK):
+                raise PermissionError(errno.EACCES, "the --artifacts folder cannot take new files", str(args.artifacts))
             work = Path(tempfile.mkdtemp(prefix="nulavio-kpx-"))
             # A desktop session always has XDG_RUNTIME_DIR (KeePassXC puts its browser
             # socket there). Containers usually do not; give KeePassXC and the browser
@@ -1136,7 +1162,9 @@ def main() -> int:
                     report["report_write_error"] = "no artifacts folder: the temporary folder could not be found"
                 else:
                     try:
-                        write_atomically(args.artifacts / "report.json", json.dumps(report, indent=2, ensure_ascii=False))
+                        late = write_atomically(args.artifacts / "report.json", json.dumps(report, indent=2, ensure_ascii=False))
+                        if late is not None:  # after the report was published: raised below, not a failed write
+                            interruptions.append(late)
                     except BaseException as exc:
                         if not isinstance(exc, Exception):
                             interruptions.append(exc)
