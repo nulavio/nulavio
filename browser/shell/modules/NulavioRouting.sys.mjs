@@ -395,7 +395,7 @@ class NulavioRoutingClass {
 
   /**
    * How a link may reach this profile, read as the Shell's other launches read it (#1040): first an interrupted
-   * protection beside it (NulavioProfiles.settledForLaunch, the chooser's and the engine's menus' reading: a folder
+   * protection beside it (NulavioProfiles.settledForLaunch, the engine's menus' reading; the chooser reads on its own since #1080: a folder
    * at `P.plaintext-migrating` is settled by the Vault helper's `status`, an open profile is only reached, anything
    * else there is refused without the helper, #1032), then its lock state. "start" or "reuse" (open already: only
    * through the remote service), or "locked": no engine on it, the caller refuses or offers the unlock page. Fails
