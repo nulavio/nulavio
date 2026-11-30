@@ -64,8 +64,11 @@ return {popup: action.default_popup ? ext.baseURI.resolve(action.default_popup) 
 """
 
 
-def run(cmd: list[str], stdin: str = "", env: dict | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=env, timeout=60, check=False)
+def run(cmd: list[str], stdin: str = "", env: dict | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=env, timeout=timeout, check=False)
+
+
+CONFIRM_WAIT = 15.0  # how long the watcher waits for a dialog it confirmed to close
 
 
 class DialogWatcher(threading.Thread):
@@ -83,6 +86,15 @@ class DialogWatcher(threading.Thread):
         self.started = time.monotonic()
         self.timeline: list[str] = []  # when each window opened, was renamed or closed, and what was done (#815)
         self.screenshot = None  # callable(label): a picture of the X screen at a failure, set by main()
+        # Held while the watcher takes a dialog, and by the Connect loop while it looks at the count and presses
+        # Connect or Reload or opens the popup: a dialog is then taken either before that look or after the press,
+        # never in between (#1015, points 1 and 2).
+        self.claims = threading.Lock()
+        # Why the last query() could not ask the X display, so a failure that repeats is noted once (round 2 of #1030).
+        self.query_failure: str | None = None
+        # The xdotool command of each dialog that could not run (it timed out or could not start): the commands after
+        # it were not sent, so the dialog's action does not say it was named and confirmed (round 2 of #1030).
+        self.keys_failed: dict[str, str] = {}
 
     def note(self, text: str) -> None:
         self.timeline.append(f"{time.monotonic() - self.started:6.1f}s {text}")
@@ -97,44 +109,101 @@ class DialogWatcher(threading.Thread):
         "closed", "stayed open", or "outcome unknown" when the X display could not be asked.
 
         Nothing else runs between the name and Return: the main thread waits for the stored key from the moment the
-        dialog is taken, so a picture of the screen here would spend that wait's time (round 3 of #1012)."""
-        run(["xdotool", "windowfocus", "--sync", wid], env=self.env)
-        for key in keys[:-1]:
-            run(["xdotool", "type", "--window", wid, "--delay", "40", key], env=self.env)
-        run(["xdotool", "key", "--window", wid, keys[-1]], env=self.env)
+        dialog is taken, so a picture of the screen here would spend that wait's time (round 3 of #1012).
+
+        An xdotool command that times out, or that exits with an error status, is noted and the dialog is still looked
+        at (#1015, point 7; round 1 of #1030). One that times out or cannot start also ends the key presses: it is kept
+        in `keys_failed[wid]`, and the dialog's action then says so instead of "confirmed" (round 2 of #1030).
+
+        Each look gets what is left of the dialog's wait, and at least 1 s so the look after the wait can still ask the
+        display: the watcher records the dialog's outcome about 2 s after the wait at the latest, and goes on."""
+        commands = [["xdotool", "windowfocus", "--sync", wid]]
+        commands += [["xdotool", "type", "--window", wid, "--delay", "40", key] for key in keys[:-1]]
+        commands += [["xdotool", "key", "--window", wid, keys[-1]]]
+        try:
+            for cmd in commands:
+                done = run(cmd, env=self.env)
+                if done.returncode != 0:
+                    said = (done.stderr.strip().splitlines() or [""])[-1]
+                    self.note(f"window {wid}: xdotool {cmd[1]} exited with status {done.returncode} {said}"[:200])
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.keys_failed[wid] = cmd[1]
+            self.note(f"window {wid}: a key press failed: {exc!r}"[:200])
+        deadline = time.monotonic() + CONFIRM_WAIT
+
+        def left() -> float:
+            return max(deadline - time.monotonic(), 1.0)
 
         def closed():
-            current = self.query()
+            current = self.query(timeout=left())
             return current is not None and wid not in current
 
-        if harness.wait_until(closed, timeout=15, interval=0.3):
+        if harness.wait_until(closed, timeout=CONFIRM_WAIT, interval=0.3):
             outcome = "closed"
         else:
             # One more look decides, by what it shows: the dialog may have closed just after the wait's last poll.
-            final = self.query()
+            final = self.query(timeout=left())
             outcome = "outcome unknown" if final is None else "closed" if wid not in final else "stayed open"
         said = {
-            "stayed open": "still open 15 s after it was confirmed",
+            "stayed open": f"still open {CONFIRM_WAIT:.0f} s after it was confirmed",
             "outcome unknown": "outcome unknown: the X display could not be asked",
         }
         self.note(f"window {wid} {said.get(outcome, outcome)}")
         return outcome
 
-    def query(self) -> dict[str, str] | None:
+    def action(self, wid: str, dialog: str, done: str, outcome: str) -> str:
+        """What was done in a dialog, for the report: `done` only when every key press ran (round 2 of #1030)."""
+        if wid in self.keys_failed:
+            done = f"xdotool {self.keys_failed[wid]} timed out or could not start, and no key after it was sent"
+        return f"{dialog}: {done}" + ("" if outcome == "closed" else f", {outcome}")
+
+    def query(self, timeout: float = 60) -> dict[str, str] | None:
         """The visible windows and their titles, or None when xdotool could not ask the X display (it says why on
-        stderr; a search that only finds nothing says nothing): that is not a window that closed."""
-        search = run(["xdotool", "search", "--onlyvisible", "--name", "."], env=self.env)
-        if search.returncode != 0 and search.stderr.strip():
-            return None
-        names = {}
-        for wid in search.stdout.split():
-            names[wid] = run(["xdotool", "getwindowname", wid], env=self.env).stdout.strip()
+        stderr; a search that only finds nothing says nothing): that is not a window that closed. A look that takes
+        longer than `timeout` seconds in all, or an xdotool that cannot start, is a display that could not be asked
+        too (#1015, point 7), also when its last command ends past that time.
+
+        Why the display could not be asked is noted the first time and whenever it changes, and so is the display
+        answering again: a watcher that polls a display it cannot ask says so in its timeline (round 2 of #1030)."""
+        deadline = time.monotonic() + timeout
+        command = "search"
+        try:
+            search = run(["xdotool", "search", "--onlyvisible", "--name", "."], env=self.env, timeout=timeout)
+            if search.returncode != 0 and search.stderr.strip():
+                return self.unasked(f"xdotool search exited with status {search.returncode}")
+            names = {}
+            command = "getwindowname"
+            for wid in search.stdout.split():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return self.unasked(f"the look took longer than {timeout:.0f} s")
+                names[wid] = run(["xdotool", "getwindowname", wid], env=self.env, timeout=left).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            return self.unasked(f"xdotool {command}: {type(exc).__name__}")
+        if time.monotonic() > deadline:
+            return self.unasked(f"the look took longer than {timeout:.0f} s")
+        if self.query_failure is not None:
+            self.query_failure = None
+            self.note("the X display answers again")
         return names
+
+    def unasked(self, cause: str) -> None:
+        """query()'s None, with its cause noted when it is not the one noted last (round 2 of #1030)."""
+        if cause != self.query_failure:
+            self.query_failure = cause
+            self.note(f"the X display could not be asked: {cause}"[:200])
+        return None
 
     def windows(self) -> dict[str, str]:
         return self.query() or {}
 
     def run(self) -> None:
+        try:
+            self.watch()
+        except Exception as exc:  # the timeline says why the watcher ended (#1015, point 7)
+            self.note(f"watcher ended: {exc!r}"[:200])
+
+    def watch(self) -> None:
         while not self.stop.is_set():
             current = self.query()
             if current is None:
@@ -157,55 +226,75 @@ class DialogWatcher(threading.Thread):
                 lowered = name.lower()
                 if wid in self.answered:
                     continue
-                if "association" in lowered or "associate" in lowered:
+                association = "association" in lowered or "associate" in lowered
+                if not association and not ("access" in lowered or "request" in lowered):
+                    continue
+                with self.claims:  # stop_watcher sets `stop` under it too
+                    if self.stop.is_set():
+                        # Told to stop while this list was read: the dialog is noted, not taken (#1015, point 6).
+                        self.note(f"window {wid} not answered: the watcher was told to stop")
+                        continue
                     self.answered.add(wid)
+                if association:
                     time.sleep(0.8)
                     outcome = self.confirm(wid, [KEY_NAME, "Return"])
-                    self.actions.append(
-                        f"association dialog '{name}': named key and confirmed" + ("" if outcome == "closed" else f", {outcome}")
-                    )
-                elif "access" in lowered or "request" in lowered:
-                    self.answered.add(wid)
+                    self.actions.append(self.action(wid, f"association dialog '{name}'", "named key and confirmed", outcome))
+                else:
                     time.sleep(0.8)
                     outcome = self.confirm(wid, ["Return"])
-                    self.actions.append(
-                        f"access dialog '{name}': pressed default button" + ("" if outcome == "closed" else f", {outcome}")
-                    )
+                    self.actions.append(self.action(wid, f"access dialog '{name}'", "pressed default button", outcome))
             time.sleep(0.4)
 
 
-def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: int = 4, wait: float = 25.0) -> dict:
+def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: int = 4, wait: float = 25.0, claims=None) -> dict:
     """Presses the popup's Connect button until KeePassXC shows (and the watcher answers) the association dialog.
 
     One press can be lost on a slow machine: the popup may not have its Connect button yet, or the extension's
     key exchange with KeePassXC may not have finished, and then no dialog ever opens (#498). The dialog is
     waited for, not slept for, and when it does not come the popup is opened again and the button pressed again,
-    as a person would. `open_popup()` returns the popup's state, `click_connect(state)` presses Connect (False
+    as a person would. `open_popup(guard)` returns the popup's state, `click_connect(state)` presses Connect (False
     when the popup has no such button) and `dialogs_answered()` is how many dialogs the watcher has answered so
     far. It is a count: a dialog answered before the first attempt does not satisfy any press. A dialog that an
     earlier press brought only after its wait ends the loop before another popup is opened and before Connect is
     pressed again, so neither a status request nor a second association runs while it is confirmed (#815).
+
+    `claims` is the lock the watcher takes a dialog under (`DialogWatcher.claims`). The count is read and Connect
+    pressed while it is held, and `open_popup(guard)` is given a `guard(action, *args)` that runs a Reload or the
+    popup's opening the same way, only while no dialog has been taken since the loop started (False when one has):
+    once the watcher has taken a dialog, nothing presses Connect or Reload or opens the popup again (#1015), and a
+    dialog taken after the count was first read stops the first press as well (round 1 of #1030).
     """
     log: list[str] = []
+    claims = claims or threading.Lock()
     first_count = dialogs_answered()
+
+    def guard(action, *args) -> bool:
+        with claims:
+            if dialogs_answered() > first_count:
+                return False
+            action(*args)
+            return True
 
     def late(attempt: int, when: str):
         if dialogs_answered() > first_count:
-            log.append(f"attempt {attempt}: a dialog came after the last wait, {when}")
+            since = "after the last wait" if attempt > 1 else "before any press"
+            log.append(f"attempt {attempt}: a dialog came {since}, {when}")
             return {"answered": True, "attempts": attempt - 1, "log": log}  # an earlier press brought it
         return None
 
     for attempt in range(1, attempts + 1):
         if attempt > 1 and (done := late(attempt, "before the popup")):
             return done
-        state = open_popup()
+        state = open_popup(guard)
         if "is connected" in state["text"]:
             log.append(f"attempt {attempt}: already connected")
             return {"answered": dialogs_answered() > first_count, "attempts": attempt, "log": log}
-        if attempt > 1 and (done := late(attempt, "before Connect")):
-            return done
-        before_press = dialogs_answered()
-        if not click_connect(state):
+        with claims:  # the watcher cannot take a dialog between this look and the press (#1015, point 1)
+            if done := late(attempt, "before Connect"):
+                return done
+            before_press = dialogs_answered()
+            pressed = click_connect(state)
+        if not pressed:
             log.append(f"attempt {attempt}: no Connect button, popup says {state['text'][:80]!r}")
             continue
         if harness.wait_until(lambda start=before_press: dialogs_answered() > start, timeout=wait, interval=0.5):
@@ -216,13 +305,21 @@ def connect_until_dialog(open_popup, click_connect, dialogs_answered, attempts: 
 
 
 def settle_popup(
-    open_popup, press_reload, close_popup, max_reloads: int = 4, pause: float = 4.0, deadline: float | None = None
+    open_popup,
+    press_reload,
+    close_popup,
+    max_reloads: int = 4,
+    pause: float = 4.0,
+    deadline: float | None = None,
+    guard=None,
 ) -> dict:
     """Opens the popup and, while it says "Cannot connect" with a Reload button, presses Reload and opens it again.
 
     A press of Connect that got lost leaves the popup in that state too (#498), so the retry in
     `connect_until_dialog` needs it as much as the first opening. No Reload is pressed once `deadline` (a
     time.monotonic() value) has passed: the popup is returned as it is. Returns the popup's state plus `reloads`.
+    Reload is pressed through `guard(press_reload, id)` (see `connect_until_dialog`); a guard that refuses ends the
+    settling there, with the popup as it is (#1015, point 2).
     """
     reloads = 0
     while True:
@@ -232,7 +329,10 @@ def settle_popup(
         late = deadline is not None and time.monotonic() >= deadline
         if has_connect or "is connected" in state["text"] or not reload_button or reloads >= max_reloads or late:
             return {**state, "reloads": reloads}
-        press_reload(reload_button["id"])
+        if guard is None:
+            press_reload(reload_button["id"])
+        elif not guard(press_reload, reload_button["id"]):
+            return {**state, "reloads": reloads}
         reloads += 1
         time.sleep(pause)
         close_popup()
@@ -351,6 +451,12 @@ def lost_connection(state: dict) -> bool:
     )
 
 
+def says_not_configured(text: str) -> bool:
+    """True when the popup says the extension is not configured ("KeePassXC-Browser has not been configured." in
+    1.10.4.1), the only popup `not_configured_cause` explains (#1015, point 12)."""
+    return bool(re.search(r"\bnot (been )?configured\b", text, re.IGNORECASE))
+
+
 def not_configured_cause(state: dict) -> str:
     """Why KeePassXC-Browser's popup says "not configured" with the key stored, in the terms of its own code (#815).
 
@@ -384,16 +490,22 @@ POPUP_STATE = (
 )
 
 
-def popup_state(m, url: str, label: str, artifacts: Path, settle: float = 30.0) -> dict:
+def popup_state(m, url: str, label: str, artifacts: Path, settle: float = 30.0, guard=None) -> dict:
     """The extension's popup once it has an answer from KeePassXC.
 
     The popup opens on "Checking status..." with neither a Connect nor a Reload button, and says what it found
     a moment later. How long that takes depends on the machine, so the answer is waited for, not slept for;
     a popup still checking after `settle` seconds is returned as it is, and the report shows it.
+
+    The popup is loaded through `guard(m.navigate, url)` when one is given (see `connect_until_dialog`); a guard
+    that refuses leaves the new tab blank, and the state says so (#1015, point 2).
     """
     handle = m.new_tab()
     m.switch_to(handle)
-    m.navigate(url)
+    if guard is None:
+        m.navigate(url)
+    elif not guard(m.navigate, url):
+        return {"handle": handle, "text": "", "buttons": [], "not_opened": "a dialog was taken"}
 
     def answered():
         state = m.execute(POPUP_STATE)
@@ -564,7 +676,8 @@ def stop_watcher(watcher: DialogWatcher, timeout: float = 20) -> dict:
     """Stops the watcher and waits for a dialog it is confirming (at most its 15 s wait), before the X server is
     stopped: the report then has that dialog's outcome, not a window that vanished with the display. A watcher
     still busy after `timeout` (an xdotool command that hangs) is reported as such: its timeline is not final."""
-    watcher.stop.set()
+    with watcher.claims:  # a dialog the watcher has not taken by now is left alone (#1015, point 6)
+        watcher.stop.set()
     if watcher.is_alive():
         watcher.join(timeout=timeout)
     running = watcher.is_alive()
@@ -608,17 +721,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.x_screenshot:  # the capture process of save_x_screenshot
         return capture_x_screen(args.x_screenshot[0], Path(args.x_screenshot[1]))
-    args.artifacts.mkdir(parents=True, exist_ok=True)
     report: dict = {"steps": {}}
-    work = Path(tempfile.mkdtemp(prefix="nulavio-kpx-"))
-    # A desktop session always has XDG_RUNTIME_DIR (KeePassXC puts its browser
-    # socket there). Containers usually do not; give KeePassXC and the browser
-    # (hence keepassxc-proxy) the same private one so both resolve one path.
     report["xdg_runtime_dir_preset"] = "XDG_RUNTIME_DIR" in os.environ
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.mkdtemp(prefix="nulavio-xdg-runtime-"))
-    runtime.chmod(0o700)
-    os.environ["XDG_RUNTIME_DIR"] = str(runtime)
-    os.environ["NULAVIO_TEST_ENGINE_LOG"] = str(work / "engine.log")
+    work: Path | None = None
+    runtime: Path | None = None
     procs: list[subprocess.Popen] = []
     session = None
     watcher = None
@@ -626,6 +732,17 @@ def main() -> int:
     teardown_errors: list[BaseException] = []
     with contextlib.ExitStack() as stack:
         try:
+            # Set up inside the `try`, so a folder that cannot be made (`--artifacts` naming a file, a preset
+            # XDG_RUNTIME_DIR that cannot be changed) still leaves a report with the reason (#1015, point 3).
+            args.artifacts.mkdir(parents=True, exist_ok=True)
+            work = Path(tempfile.mkdtemp(prefix="nulavio-kpx-"))
+            # A desktop session always has XDG_RUNTIME_DIR (KeePassXC puts its browser
+            # socket there). Containers usually do not; give KeePassXC and the browser
+            # (hence keepassxc-proxy) the same private one so both resolve one path.
+            runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.mkdtemp(prefix="nulavio-xdg-runtime-"))
+            runtime.chmod(0o700)
+            os.environ["XDG_RUNTIME_DIR"] = str(runtime)
+            os.environ["NULAVIO_TEST_ENGINE_LOG"] = str(work / "engine.log")
             server = stack.enter_context(harness.FixtureServer())  # a server that cannot start is reported too
             login_url = server.url("/login")
             # 1. throwaway database
@@ -700,28 +817,35 @@ def main() -> int:
                 m.send("WebDriver:CloseWindow")
                 m.switch_to(m.window_handles()[0])
 
+            reload_count = ["popup_reloads"]  # the report's count for this phase's popups
+            report["steps"]["popup_reloads"] = 0
+
             def reload_status(button_id):
+                # Counted as it is sent, before Marionette is asked: an exception later in the same opening keeps it in
+                # the report (#1015, 5), and so does a click whose reply Marionette loses (round 2 of #1030).
+                report["steps"][reload_count[0]] += 1
                 m.execute("document.getElementById(arguments[0]).click();", [button_id])
 
-            reloads = 0
-
-            def open_ready_popup():
-                nonlocal reloads
-                state = settle_popup(lambda: popup_state(m, info["popup"], "before", args.artifacts), reload_status, close_popup)
-                reloads += state.pop("reloads")
+            def open_ready_popup(guard=None):
+                state = settle_popup(
+                    lambda: popup_state(m, info["popup"], "before", args.artifacts, guard=guard),
+                    reload_status,
+                    close_popup,
+                    guard=guard,
+                )
+                state.pop("reloads")  # counted as each one is sent, in reload_status
                 return state
 
             before = open_ready_popup()
             connect = next((b for b in before["buttons"] if "connect" in b["text"].lower()), None)
-            report["steps"]["popup_reloads"] = reloads
             report["steps"]["popup_before_association"] = {k: before[k] for k in ("text", "buttons")}
             report["extension_state_before"] = extension_state(m)
             report["diagnostics_before_association"] = diagnostics(runtime, work)
 
-            def reopen():
+            def reopen(guard):
                 """Close the popup that is open and open a fresh one: its state is what Connect depends on."""
                 close_popup()
-                return open_ready_popup()
+                return open_ready_popup(guard)
 
             def press_connect(state):
                 button = next((b for b in state["buttons"] if "connect" in b["text"].lower()), None)
@@ -732,102 +856,123 @@ def main() -> int:
 
             first = [before]
 
-            def open_popup():
+            def open_popup(guard):
                 # The popup opened above is used for the first attempt; later attempts open a new one.
-                return first.pop() if first else reopen()
+                return first.pop() if first else reopen(guard)
 
             if connect or "is connected" not in before["text"]:
                 # KeePassXC asks for the key's name in a dialog of its own (the watcher answers it).
                 # The popup stays open until then, as it would in front of a person.
-                report["steps"]["association"] = connect_until_dialog(open_popup, press_connect, watcher.dialogs_taken)
-                # Reloads pressed while retrying Connect count too: the report shows every recovery step.
-                report["steps"]["popup_reloads"] = reloads
+                report["steps"]["association"] = connect_until_dialog(
+                    open_popup, press_connect, watcher.dialogs_taken, claims=watcher.claims
+                )
             # The association is done when the extension has stored the key named in the dialog. The popup that
             # pressed Connect stays open until then, as it would in front of a person (#815).
             watcher.note("waiting for the extension to store the key")
             report["steps"]["association_stored"] = wait_until_stored(lambda: stored_keys(m))
             watcher.note(f"stored keys: {report['steps']['association_stored']['keys']}")
-            # The popup tab is closed, as a person would: with it open, the tab opened next is a background one
-            # (the harness switches without focus) and its login page is not filled (#498).
-            close_popup()
-            # A newly opened popup asks KeePassXC for its status, and the extension gives each answer 500 ms. On a
-            # slow runner one can miss it even with the key stored; the extension then says "Cannot connect" with a
-            # Reload button, and stays so until Reload is pressed (#815, seen in 3 of 10 runs at half a CPU). It is
-            # pressed, as before the association, and counted in the report; the popup must still say "connected"
-            # and the login page must still be filled. A login page loaded before the popup says "connected" is not
-            # filled.
-            reloads = reconnects = 0
-            deadline = time.monotonic() + 60
-            while True:
-                after = settle_popup(
-                    lambda: popup_state(m, info["popup"], "after", args.artifacts), reload_status, close_popup, deadline=deadline
-                )
-                reloads += after.pop("reloads")
-                watcher.note(f"popup after: {after['text'][:60]!r}")
-                states = report.setdefault("extension_state_after", [])
-                if (state := extension_state(m)) not in states[-1:]:
-                    states.append(state)  # each change of the extension's own view, in order
-                # "Not configured" while the extension has marked its connection lost (see `lost_connection`): its
-                # popup shows no Reload button then, so the step sends what that button sends, as for "Cannot
-                # connect", bounded and counted. Any other "not configured" is left as it is and fails the step.
-                lost = "is connected" not in after["text"] and lost_connection(state)
-                if lost and reconnects < 4 and time.monotonic() <= deadline:
-                    m.execute_async(RECONNECT)
-                    reconnects += 1
-                    watcher.note("reconnect sent: the extension had marked its connection lost")
+            if not report["steps"]["association_stored"]["stored"]:
+                # The verdict cannot pass now, and the popups and the autofill would ask KeePassXC for its status:
+                # they are skipped, and the failure's diagnostics read the state the failed store left (#1015, 13).
+                report["steps"]["skipped_after_association"] = "the key named in the dialog was not stored"
+                watcher.note("key not stored: the popups after the association and the autofill are skipped")
+            else:
+                # The popup tab is closed, as a person would: with it open, the tab opened next is a background one
+                # (the harness switches without focus) and its login page is not filled (#498).
                 close_popup()
-                if "is connected" in after["text"] or time.monotonic() > deadline:
-                    break
-                time.sleep(2)
-            report["steps"]["popup_after_association"] = {k: after[k] for k in ("text", "buttons")}
-            report["steps"]["popup_reloads_after_association"] = reloads
-            report["steps"]["reconnects_after_association"] = reconnects
-            if "is connected" not in after["text"] and report["extension_state_after"]:
-                report["not_configured_cause"] = not_configured_cause(report["extension_state_after"][-1])
+                # A newly opened popup asks KeePassXC for its status, and the extension gives each answer 500 ms. On a
+                # slow runner one can miss it even with the key stored; the extension then says "Cannot connect" with a
+                # Reload button, and stays so until Reload is pressed (#815, seen in 3 of 10 runs at half a CPU). It is
+                # pressed, as before the association, and counted in the report; the popup must still say "connected"
+                # and the login page must still be filled. A login page loaded before the popup says "connected" is not
+                # filled.
+                reload_count[0] = "popup_reloads_after_association"
+                report["steps"]["popup_reloads_after_association"] = 0
+                report["steps"]["reconnects_after_association"] = 0
+                # What each reconnect got back: "delivered", or the extension's rejection (#1015, point 11).
+                reconnects = report["steps"]["reconnect_results"] = []
+                deadline = time.monotonic() + 60
+                while True:
+                    after = settle_popup(
+                        lambda: popup_state(m, info["popup"], "after", args.artifacts),
+                        reload_status,
+                        close_popup,
+                        deadline=deadline,
+                    )
+                    after.pop("reloads")  # counted as each one is sent, in reload_status
+                    watcher.note(f"popup after: {after['text'][:60]!r}")
+                    states = report.setdefault("extension_state_after", [])
+                    if (state := extension_state(m)) not in states[-1:]:
+                        states.append(state)  # each change of the extension's own view, in order
+                    # "Not configured" while the extension has marked its connection lost (see `lost_connection`): its
+                    # popup shows no Reload button then, so the step sends what that button sends, as for "Cannot
+                    # connect", bounded and counted. Any other "not configured" is left as it is and fails the step.
+                    lost = "is connected" not in after["text"] and lost_connection(state)
+                    sent = False
+                    if lost and len(reconnects) < 4 and time.monotonic() <= deadline:
+                        # Recorded before it is sent: a Marionette call that raises may still have reached the
+                        # extension, and the report keeps that attempt (round 1 of #1030).
+                        reconnects.append("sent, outcome unknown")
+                        report["steps"]["reconnects_after_association"] = len(reconnects)
+                        sent = True
+                        result = m.execute_async(RECONNECT)
+                        reconnects[-1] = "delivered" if result is True else f"rejected: {result}"[:200]
+                        watcher.note(f"reconnect {reconnects[-1]}: the extension had marked its connection lost")
+                    close_popup()
+                    # A reconnect sent within the budget gets one more look at the popup, even past the deadline; nothing
+                    # is pressed or sent after the deadline (#1015, point 10).
+                    if "is connected" in after["text"] or (time.monotonic() > deadline and not sent):
+                        break
+                    time.sleep(2)
+                report["steps"]["popup_after_association"] = {k: after[k] for k in ("text", "buttons")}
+                # The cause is named only for a popup that says "not configured": one still checking, or one that says
+                # the database is closed, is reported as it is (#1015, point 12).
+                if says_not_configured(after["text"]) and report["extension_state_after"]:
+                    report["not_configured_cause"] = not_configured_cause(report["extension_state_after"][-1])
 
-            # 6. autofill on the fixture page (enable "auto-fill single entry" in the extension's own options)
-            if info.get("options"):
-                option = (
-                    "const el = [...document.querySelectorAll('input[type=checkbox]')]"
-                    ".find(i => /autoFillSingleEntry|autoFillSingle/i.test(i.id + ' ' + (i.name || '')));"
+                # 6. autofill on the fixture page (enable "auto-fill single entry" in the extension's own options)
+                if info.get("options"):
+                    option = (
+                        "const el = [...document.querySelectorAll('input[type=checkbox]')]"
+                        ".find(i => /autoFillSingleEntry|autoFillSingle/i.test(i.id + ' ' + (i.name || '')));"
+                    )
+
+                    def ticked():
+                        """True once the options page, opened again, shows the option ticked: it reads it from storage.
+
+                        A click made before the page has set itself up ticks the box and saves nothing, so the box
+                        is clicked only after the page had five seconds to show the stored value, and the next
+                        opening of the page is what tells whether that click was saved.
+                        """
+                        m.navigate(info["options"])
+                        if harness.wait_until(lambda: m.execute(option + "return el ? el.checked : null;"), timeout=5):
+                            return True
+                        report["steps"]["autofill_single_entry_option"] = m.execute(
+                            option + "if (!el) return null; if (!el.checked) el.click(); return el.id;"
+                        )
+                        return False
+
+                    # A login page loaded before the option is saved is not filled.
+                    report["steps"]["autofill_option_saved"] = bool(harness.wait_until(ticked, timeout=60, interval=1.0))
+                m.navigate(login_url)
+                filled = harness.wait_until(
+                    lambda: (lambda v: v if v and v.get("user") else None)(
+                        m.execute(
+                            "return {user: document.getElementById('username').value,"
+                            " pass: document.getElementById('password').value};"
+                        )
+                    ),
+                    timeout=30,
+                    interval=1.0,
                 )
-
-                def ticked():
-                    """True once the options page, opened again, shows the option ticked: it reads it from storage.
-
-                    A click made before the page has set itself up ticks the box and saves nothing, so the box
-                    is clicked only after the page had five seconds to show the stored value, and the next
-                    opening of the page is what tells whether that click was saved.
-                    """
-                    m.navigate(info["options"])
-                    if harness.wait_until(lambda: m.execute(option + "return el ? el.checked : null;"), timeout=5):
-                        return True
-                    report["steps"]["autofill_single_entry_option"] = m.execute(
-                        option + "if (!el) return null; if (!el.checked) el.click(); return el.id;"
-                    )
-                    return False
-
-                # A login page loaded before the option is saved is not filled.
-                report["steps"]["autofill_option_saved"] = bool(harness.wait_until(ticked, timeout=60, interval=1.0))
-            m.navigate(login_url)
-            filled = harness.wait_until(
-                lambda: (lambda v: v if v and v.get("user") else None)(
-                    m.execute(
-                        "return {user: document.getElementById('username').value,"
-                        " pass: document.getElementById('password').value};"
-                    )
-                ),
-                timeout=30,
-                interval=1.0,
-            )
-            report["steps"]["autofill"] = {
-                "username_filled": bool(filled) and filled["user"] == ENTRY_USER,
-                "password_filled": bool(filled) and filled["pass"] == ENTRY_PASSWORD,
-            }
-            (args.artifacts / "keepassxc-autofill.png").write_bytes(m.screenshot_png())
-            # KeePassXC's side of the association, from the file it saved: compared with the extension's (#815).
-            report["keepassxc_saved_keys_at_end"] = saved_browser_keys(db)
-            completed = True
+                report["steps"]["autofill"] = {
+                    "username_filled": bool(filled) and filled["user"] == ENTRY_USER,
+                    "password_filled": bool(filled) and filled["pass"] == ENTRY_PASSWORD,
+                }
+                (args.artifacts / "keepassxc-autofill.png").write_bytes(m.screenshot_png())
+                # KeePassXC's side of the association, from the file it saved: compared with the extension's (#815).
+                report["keepassxc_saved_keys_at_end"] = saved_browser_keys(db)
+                completed = True
         except BaseException as exc:  # recorded in the report, then raised as it was
             report["error"] = repr(exc)[:300]
             raise
@@ -841,7 +986,7 @@ def main() -> int:
                     teardown_errors.append(exc)
                     report.setdefault("teardown_errors", []).append(repr(exc)[:200])
 
-            if not completed or not passed(report["steps"]):
+            if (not completed or not passed(report["steps"])) and work is not None and runtime is not None:
                 # Read while KeePassXC, the proxy and the browser still run: after they are stopped below, the
                 # sockets are gone whatever happened (#815). A probe that fails is noted and the teardown goes on.
                 try:
@@ -856,16 +1001,26 @@ def main() -> int:
                 attempt(session.cleanup)
             for proc in reversed(procs):
                 attempt(stop_process, proc)
-            shutil.rmtree(work, ignore_errors=True)
-            if not report["xdg_runtime_dir_preset"]:
-                shutil.rmtree(runtime, ignore_errors=True)
-            # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file that
-            # cannot be written is said in the log, which shows the report either way.
+            # The fixture server is shut down here, before the report is written, so a failure to is in it (#1015, 4).
+            # An interruption there (Ctrl-C) is noted and raised after the report, which `main` wrote before the
+            # server's shutdown (round 3 of #1030).
             try:
-                (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
-            except OSError as exc:
-                report["report_write_error"] = repr(exc)[:200]
-            print(json.dumps(report, indent=2, ensure_ascii=False))
+                attempt(stack.close)
+            except BaseException as exc:
+                report.setdefault("teardown_errors", []).append(repr(exc)[:200])
+                raise
+            finally:
+                if work is not None:
+                    shutil.rmtree(work, ignore_errors=True)
+                if runtime is not None and not report["xdg_runtime_dir_preset"]:
+                    shutil.rmtree(runtime, ignore_errors=True)
+                # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
+                # that cannot be written is said in the log, which shows the report either way.
+                try:
+                    (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+                except OSError as exc:
+                    report["report_write_error"] = repr(exc)[:200]
+                print(json.dumps(report, indent=2, ensure_ascii=False))
     if teardown_errors:  # after a failure of the step itself, that failure is the one raised above
         raise teardown_errors[0]
     return 0 if passed(report["steps"]) else 1
