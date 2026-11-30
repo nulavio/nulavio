@@ -204,7 +204,8 @@ class Profile:
 
 
 def validate_name(name: str) -> str:
-    if not NAME_RE.match(name):
+    # fullmatch: `$` also matches before one final line feed, and "work\n" split one-line messages (#1053).
+    if not NAME_RE.fullmatch(name):
         raise ProfileError("profile names: 1-32 chars, lowercase letters, digits and '-', not starting with '-'")
     return name
 
@@ -218,7 +219,7 @@ def list_profiles() -> list[Profile]:
     root = paths.profiles_root()
     if not root.is_dir():
         return []
-    return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.match(p.name)]
+    return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.fullmatch(p.name)]
 
 
 def baseline_prefs() -> list[prefs.Pref]:

@@ -555,6 +555,15 @@ class PolicyTest(Home):
         with self.assertRaises(registry.RegistryError):
             registry.set_autonomy(agent["id"], "full_control")
 
+    def test_an_agent_name_with_a_trailing_line_feed_is_refused(self):
+        # #1053: `$` also matches before one final line feed, so "agent\n" passed and split one-line messages.
+        for bad in ("agent\n", "agent\r\n", "\n"):
+            with self.subTest(name=bad), self.assertRaises(registry.RegistryError):
+                registry.add(bad, "other", "restricted")
+        with self.assertRaises(registry.RegistryError):
+            ai_cli.api_request({"op": "add", "name": "agent\n", "client": "other", "autonomy": "restricted"})
+        self.assertEqual(ai_cli.api_request({"op": "overview"})["agents"], [])
+
     def test_raw_automation_is_gone_and_no_agent_gets_the_internal_pages(self):
         """#463: no tool hands the endpoint over, and nothing turns the internal pages on: no level, grant, session
         answer, or the opt-in an earlier version recorded."""

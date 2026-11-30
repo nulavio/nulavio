@@ -128,6 +128,20 @@ class ProfileTest(TempHome):
             with self.subTest(name=bad), self.assertRaises(profile.ProfileError):
                 profile.get(bad)
 
+    def test_a_name_with_a_trailing_line_feed_is_refused(self):
+        # #1053: `$` also matches before one final line feed, so "work\n" passed and split one-line messages.
+        for bad in ("work\n", "work\r\n", "\n"):
+            with self.subTest(name=bad), self.assertRaises(profile.ProfileError):
+                profile.get(bad)
+        with self.assertRaises(profile.ProfileError):
+            profile.create("work\n")
+        self.assertFalse(paths.profiles_root().joinpath("work\n").exists())
+
+    def test_profile_list_skips_a_folder_named_with_a_trailing_line_feed(self):
+        self.make("work")
+        paths.profiles_root().joinpath("work\n").mkdir(mode=0o700)
+        self.assertEqual([p.name for p in profile.list_profiles()], ["work"])
+
     def test_create_is_private_and_isolated(self):
         prof = self.make()
         self.assertEqual(mode(prof.path), 0o700)
@@ -900,6 +914,15 @@ class DoctorGuardTest(TempHome):
     def test_a_pending_pref_prefs_js_cannot_hold_is_reported(self):
         settings = self.prof.load_settings()
         settings["pending_prefs"] = {"browser.startup page": 1}
+        self.prof.save_settings(settings)
+        self.assert_refused("invalid pref name")
+        with self.assertRaises(prefs.PrefFileError):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+
+    def test_a_pending_pref_named_with_a_trailing_line_feed_is_reported(self):
+        # #1053: settings.json is the profile's own file; a name ending in a line feed would split the prefs.js line.
+        settings = self.prof.load_settings()
+        settings["pending_prefs"] = {"browser.startup.page\n": 1}
         self.prof.save_settings(settings)
         self.assert_refused("invalid pref name")
         with self.assertRaises(prefs.PrefFileError):
