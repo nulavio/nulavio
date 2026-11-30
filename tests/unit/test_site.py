@@ -1172,9 +1172,10 @@ class SiteTest(unittest.TestCase):
                 self.assertIn(undo[locale], said)
                 self.assertIn(undo[locale][:-1], c13[1] if locale == "en-US" else c13[2])  # C13 goes on: «…: <the list>»
                 self.assertNotRegex(said, r"(?i)decide whether to undo|decide se desfaz")
-                # The cut ends on the review's first finding: its alt text names it, from the capture's own words.
+                # The plate's floor hides the first finding (its title is the cut's last 50 px): the alt text says
+                # what the page shows, not that finding.
                 img = next(n for n in guard.walk() if n.tag == "img")
-                self.assertIn(manifest["figures"]["fig-5"][locale]["cards"][0], img.attrs["alt"])
+                self.assertNotIn(manifest["figures"]["fig-5"][locale]["cards"][0], img.attrs["alt"])
 
     def test_the_landing_is_short_and_says_alfa_in_portuguese(self):
         """The maintainer's decisions of 2026-11-28 and 2026-11-30 on the landing (#173), as far as a test can
