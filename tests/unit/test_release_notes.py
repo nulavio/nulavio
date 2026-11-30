@@ -230,9 +230,9 @@ class ReleaseNotesTest(unittest.TestCase):
             "]https://example.invalid/x" * 20_000: ("\\]" + link) * 20_000,
         }
         for tail, expected in cases.items():
-            started = time.monotonic()
+            started = time.process_time()  # CPU time: a loaded machine does not make it fail
             self.assertEqual(release_notes.safe_text("https://example.invalid/x" + tail), link + expected)
-            self.assertLess(time.monotonic() - started, 3, tail[:4])
+            self.assertLess(time.process_time() - started, 3, tail[:4])
 
     def test_annotated_numeric_boundary_and_side_branch_tag(self):
         self.git("tag", "-a", "v160.0-0.9", "-m", "release", self.target)
