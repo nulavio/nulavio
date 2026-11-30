@@ -2517,6 +2517,10 @@ class InterruptedMigrationTest(StorageCase):
             self.assertIn("Close the profile's windows", str(ctx.exception))
             self.assert_left(path, written, mounted=False)
         self.assertFalse(path.with_name(path.name + ".migrating.lock").exists())  # the migration lock is let go
+        said = self.nulavio("vault", "status", "--path", str(path))  # what a command says
+        self.assertEqual(said.returncode, 1, said.stderr)
+        self.assertIn(vault_cli.MESSAGES["in-use"], said.stderr)
+        self.assert_left(path, written, mounted=False)
         lock.unlink()  # the engine is gone
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertFalse(profiles.is_encrypted(prof))
