@@ -647,7 +647,10 @@ td .icon { display: inline-block; vertical-align: -3px; margin-right: var(--nv-s
 .scene { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-4); max-width: 46rem; margin-top: var(--nv-space-4); }
 .scene picture { display: block; }
 .scene .shot { border: 1px solid var(--nv-color-border-subtle); background: var(--nv-color-bg-surface); }
-.scene picture .shot { width: 100%; height: auto; border-radius: var(--nv-radius-md); box-shadow: var(--nv-elevation-2); }
+/* A still fills the column up to its own CSS size (800 px; the narrow one, chosen below 47.9375rem, 448 px):
+   never an upscaled raster, as for .shot img above. */
+.scene picture .shot { width: 100%; max-width: 800px; height: auto; border-radius: var(--nv-radius-md); box-shadow: var(--nv-elevation-2); }
+@media (max-width: 47.9375rem) { .scene picture .shot { max-width: 448px; } }
 .scene figcaption { display: grid; gap: var(--nv-space-4); margin-top: 0; }
 /* What a recording is: its build and the start of its hash, stamped by the build; what was done to it
    afterwards is words, set as the caption. */

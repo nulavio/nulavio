@@ -1026,6 +1026,28 @@ class SiteTest(unittest.TestCase):
                             self.assertIn(sel.replace(" img", " picture"), caps)
         self.assertGreaterEqual(len(seen), 5, seen)
 
+    def test_no_scene_still_is_drawn_wider_than_its_true_size(self):
+        # The engineering pages' scene stills: the narrow one (448 css px) is chosen below 47.9375rem and the wide
+        # one (800 css px) above. `width: 100%` alone drew the narrow one up to about 1.6 times its size from 480
+        # to 767 px, and a column of 46rem under a larger root font would do the same to the wide one.
+        stills = json.loads((CLIPS / "stills.json").read_text(encoding="utf-8"))["stills"]
+        sizes = {
+            kind: {s["crop_css"]["w"] for name, s in stills.items() if name.endswith(f"-still{suffix}.webp")}
+            for kind, suffix in (("wide", ""), ("narrow", "-narrow"))
+        }
+        self.assertEqual({k: len(v) for k, v in sizes.items()}, {"wide": 1, "narrow": 1})
+        narrow_media = "@media (max-width: 47.9375rem)"
+        for page in DOCUMENT:
+            self.assertIn('<source media="(max-width: 47.9375rem)" srcset="/assets/clips/', self.read(page))
+        bounds = {}
+        for media, selector, decls in css_rules((ROOT / "site" / "site.css").read_text(encoding="utf-8")):
+            if ".scene picture .shot" in (s.strip() for s in selector.split(",")):
+                for key in ("width", "max-width"):
+                    if (bound := css_px_bound(decls.get(key, ""))) is not None:
+                        bounds[media] = min(bound, bounds.get(media, bound))
+        self.assertLessEqual(bounds.get("", 1e9), sizes["wide"].pop())
+        self.assertLessEqual(bounds.get(narrow_media, 1e9), sizes["narrow"].pop())
+
     def test_the_landing_has_one_column_sized_in_rem_and_it_is_the_heros_text(self):
         # The old landing capped the columns it sized in rem (".hero-grid", ".feature", ".scene": min(<n>rem, <n>%)),
         # so that a reader whose own style sheet makes the rem larger still had room for the text beside them.
