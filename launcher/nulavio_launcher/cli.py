@@ -345,6 +345,9 @@ def cmd_profile(args: argparse.Namespace) -> int:
             _out(
                 f"{prof.name:16} provider={settings.get('provider', '?'):12} {'running' if running else 'stopped':8} {prof.path}"
             )
+        for folder in profile.refused_folders():  # made by an older launcher; not listed above, but not hidden either
+            _err(profile.refused_folder_message(folder))
+            damaged = True
         return 1 if damaged else 0
     prof = profile.get(args.name)
     if args.profile_cmd == "path":
