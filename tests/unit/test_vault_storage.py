@@ -580,7 +580,7 @@ class VaultFolderTest(StorageCase):
         self.assertTrue(box.mounted())
         engine = profiles._Engine(prof, box, grace=5.0)
         with self._failing_repair("state.lock"):
-            self.assertEqual(profiles._unmount_unless_taken(box, prof, engine, wait=5.0), "locked")
+            self.assertEqual(profiles._unmount_unless_taken(box, prof, engine, wait=5.0)[0], "locked")
         self.assertFalse(box.mounted())
         self.assertEqual(mode(prof.path), 0o500)
 
@@ -4607,6 +4607,131 @@ class UnreadableEngineLockTest(StorageCase):
         self.assertEqual(waits[0], 15.0)
         self.assertEqual(len(waits), 2)
         self.assertLessEqual(waits[1], 14.2)
+
+    def unmount_waits(self) -> list:
+        """Container.unmount's `wait` at each call; each call unmounts."""
+        waits: list = []
+        real = storage.Container.unmount
+
+        def unmount(box, wait=15.0, lazy_after=False, unless=None, strict=False):
+            waits.append(wait)
+            return real(box, wait=wait, lazy_after=lazy_after, unless=unless, strict=strict)
+
+        patcher = mock.patch.object(storage.Container, "unmount", unmount)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return waits
+
+    def held_state_lock(self, prof: profile.Profile, seconds: float, run) -> None:
+        """`run` in a thread while another holder (a Vault change) keeps the profile's state lock for `seconds`; the
+        engine's lock cannot be read from just before that holder lets it go."""
+        holder = storage.Container(prof.path)._state_lock()
+        holder.__enter__()
+        try:
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            time.sleep(seconds)
+            self.failing.set()
+        finally:
+            holder.__exit__(None, None, None)
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+
+    def test_lock_on_exit_keeps_its_time_for_open_files_across_a_wait_for_the_state_lock(self):
+        """#1076 review, round 2: the time taken from an unmount cut short by a lock that cannot be read included the
+        wait for the state lock, before any unmount had started; held long enough, the unmount after the grace period
+        had no time left for files still held open and detached the volume at once."""
+        prof, _lock = self.open_profile("held", engine=False)
+        box = storage.Container(prof.path)
+        waits = self.unmount_waits()
+        with mock.patch.object(profiles, "AUTOLOCK_GRACE", 0.5):
+            self.held_state_lock(prof, 2.0, lambda: profiles.lock(prof, after_exit=True))
+        self.assertTrue(self.failed.is_set())
+        self.assertFalse(box.mounted())
+        self.assertEqual(waits, [60.0])
+
+    def test_the_watcher_keeps_its_time_for_open_files_across_a_wait_for_the_state_lock(self):
+        """#1076 review, round 2: the same for the watcher (an unused profile: 15 s)."""
+        prof, _lock = self.open_profile("held-unused", engine=False)
+        box = storage.Container(prof.path)
+        waits = self.unmount_waits()
+        result: list = []
+        self.held_state_lock(prof, 2.0, lambda: result.append(profiles.autolock(prof, grace=0.5, poll=0.05)))
+        self.assertTrue(self.failed.is_set())
+        self.assertEqual(result, ["unused"])
+        self.assertFalse(box.mounted())
+        self.assertEqual(waits, [15.0])
+
+    def test_lock_on_exit_makes_the_bare_folder_read_only_when_the_volume_goes_meanwhile(self):
+        """#1076 review, round 2: the volume unmounted by hand while "lock on exit" waits for a lock that cannot be
+        read, its bare folder left writable (an older launcher, an interrupted mount). The wait ended as locked and
+        skipped the repair the end of an unmount makes: the folder stayed writable for an engine started on it."""
+        prof, _lock = self.open_profile("by-hand", engine=False)
+        box = storage.Container(prof.path)
+        self.failing.set()
+        tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
+        real = profiles._unmount_unless_taken
+
+        def unmount_unless_taken(*args, **kwargs):
+            outcome = real(*args, **kwargs)
+            if box.mounted():  # in "lock on exit"'s own thread, between two of its looks
+                subprocess.run([tool, "-u", str(box.mountpoint)], check=True, capture_output=True)
+                os.chmod(box.mountpoint, 0o700)
+            return outcome
+
+        with (
+            mock.patch.object(profiles, "_unmount_unless_taken", unmount_unless_taken),
+            mock.patch.object(profiles, "AUTOLOCK_GRACE", 30.0),
+        ):
+            started = time.monotonic()
+            profiles.lock(prof, after_exit=True)
+        self.assertLess(time.monotonic() - started, 20)  # ended by the unmount, not by the grace period
+        self.assertFalse(box.mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
+
+    def test_an_infinite_wait_for_an_engine_does_not_keep_an_unreadable_lock_for_ever(self):
+        """#1076 review, round 2: `--grace inf` (wait for ever for an engine to start, as on main) also made the
+        period for a lock that cannot be read endless, and the volume of an engine seen running stayed decrypted. That
+        period is AUTOLOCK_GRACE at most."""
+        prof, _lock = self.open_profile("endless")
+        box = storage.Container(prof.path)
+        with mock.patch.object(profiles, "AUTOLOCK_GRACE", 1.0):
+            result, thread = self.watcher(prof, float("inf"))
+            started = time.monotonic()
+            self.failing.set()
+            thread.join(15)
+        self.assertEqual(result, ["closed"])
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)
+        self.assertFalse(box.mounted())
+
+    def test_a_lock_seen_made_ends_the_watchers_wait_also_when_it_cannot_be_read(self):
+        """#1076 review, round 2 (a question): a lock seen made (inotify) ends the watcher's wait for an engine, as on
+        main (#277), also when it cannot be read: an engine took the profile. The lock then counts as that engine for
+        the grace period, and the profile is locked as "closed", not left to the end of the wait as "unused"."""
+        prof, lock = self.open_profile("made", engine=False)
+        box = storage.Container(prof.path)
+        result: list = []
+        thread = threading.Thread(target=lambda: result.append(profiles.autolock(prof, grace=2.0, poll=0.05)), daemon=True)
+        thread.start()
+        self.failing.set()  # unreadable first, then made: no look reads it live in between
+        self.assertTrue(self.failed.wait(10), "the watcher never looked at the lock")
+        lock.symlink_to(f"127.0.1.1:+{os.getpid()}")
+        self.assert_mounted_for(box, 1.0)
+        thread.join(30)
+        self.assertEqual(result, ["closed"])
+        self.assertFalse(box.mounted())
+        self.assertEqual(self.unreadable_events(), [{"profile": "made", "code": "EIO"}])
+
+    def test_the_bare_folder_of_a_live_engine_loses_a_special_bit(self):
+        """#1076 review, round 2: only bits for others took the folder through the repair; a sticky, setgid or setuid
+        bit stayed, which the 0500 took away (I9)."""
+        prof, _ = self.encrypted_profile("special")
+        box = storage.Container(prof.path)
+        os.chmod(box.mountpoint, 0o1700)
+        self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o1700)
+        (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # a live engine's, this test's process
+        profiles.container(prof)
+        self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o700)
 
     def test_the_bare_folder_of_a_live_engine_keeps_its_owner_bits_only(self):
         """#1076 review: the bare folder of a live engine is no longer made 0500, but bits for others (a folder put

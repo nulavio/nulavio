@@ -317,8 +317,9 @@ class Container:
             held = os.fstat(bare)
             if held.st_dev == os.stat(self.mountpoint.parent).st_dev:
                 if self._engine_in_bare(held):
-                    # Its owner keeps what it had, nobody else anything (I9), as the 0500 took away (#1076 review).
-                    if stat.S_IMODE(held.st_mode) & 0o077:
+                    # Its owner keeps what it had, nobody else anything, nor a setuid, setgid or sticky bit (I9), as
+                    # the 0500 took away (#1076 review, rounds 1 and 2).
+                    if stat.S_IMODE(held.st_mode) & ~0o700:
                         os.chmod(f"/proc/self/fd/{bare}", stat.S_IMODE(held.st_mode) & 0o700)
                     log.event("vault.bare-folder-in-use")
                     return
