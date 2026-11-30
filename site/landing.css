@@ -42,12 +42,14 @@ a { color: inherit; }
 }
 
 .skip {
-  position: absolute; left: var(--gutter); top: -100px; z-index: 10;
+  position: absolute; left: var(--gutter); top: var(--nv-space-4); z-index: 10;
+  /* Out of view by its own height, whatever the text size makes that height. */
+  transform: translateY(-200%);
   background: var(--nv-color-accent-default); color: var(--nv-color-accent-on);
   padding: var(--nv-space-3) var(--nv-space-5); border-radius: var(--nv-radius-sm);
   font-weight: var(--nv-font-weight-semibold); text-decoration: none;
 }
-.skip:focus { top: var(--nv-space-4); outline-color: var(--nv-color-focusOnAccent); }
+.skip:focus { transform: none; outline-color: var(--nv-color-focusOnAccent); }
 
 .wrap { width: min(100% - 2 * var(--gutter), var(--measure)); margin-inline: auto; }
 
@@ -154,9 +156,9 @@ a { color: inherit; }
   --shown: calc(100% + max(var(--gutter), (100vw - var(--measure)) / 2));
   position: absolute; left: 0; top: 0; z-index: 1; display: block;
   /* The right edge cuts the window at about three quarters of its width, in the gap after the statement's
-     amounts, so no figure is cut in half; never narrower than 760 px, never wider than the capture's true size
-     (1366 css px, never enlarged). */
-  width: clamp(760px, var(--shown) / 0.7525, 1366px);
+     amounts, so no figure is cut in half; never wider than the capture's true size (1366 css px, never
+     enlarged). No floor: the hero stacks before the column gets too narrow for a readable window. */
+  width: min(var(--shown) / 0.7525, 1366px);
 }
 /* Past 1816 px the window has reached its true size: it is tied to the viewport's right edge and keeps running
    338 px past it (its right border, shadow and corner never show). */
@@ -513,15 +515,23 @@ select.field { appearance: auto; }
   .cmp td:nth-child(n+5) { border-top: 0; }
 }
 
-/* Below 960 px the hero stacks: the copy, then the window. From 520 px up it is the wide capture,
-   cut by the right edge as on a wide screen. */
-@media (max-width: 959px) {
+/* Below 1100 px the hero stacks: the copy, then the window (beside the copy, the window would be smaller
+   than 760 px there, too small to read). From 520 px up it is the wide capture, cut by the right edge as on
+   a wide screen. */
+@media (max-width: 1099px) {
   .hero-water-inner { grid-template-columns: minmax(0, 1fr); gap: 0; min-height: 0; }
   .hero-copy { padding: 28px 0 40px; }
   .hero-shot { height: 300px; }
   .hero-water { background:
       radial-gradient(90% 46% at 85% 104%, var(--nv-color-ambience-to), transparent 100%),
       var(--nv-color-ambience-from); }
+  /* A window already at its true size moves right instead of growing, so the cut stays in the same gap. */
+  .hero-shot picture { left: max(0px, var(--shown) - 1366px * 0.7525); }
+}
+/* From 960 px the stacked window is close to its true size, so the stage's floor follows its width: it cuts
+   the statement on the line under its second row, never through a row. */
+@media (min-width: 960px) and (max-width: 1099px) {
+  .hero-shot { height: calc(min((100vw - var(--gutter)) / 0.7525, 1366px) * 0.3082); }
 }
 
 @media (max-height: 819px) { .top-inner { min-height: 64px; } }
