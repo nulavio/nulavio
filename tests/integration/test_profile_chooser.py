@@ -251,6 +251,51 @@ class ProfileChooserTest(unittest.TestCase):
         self.stop_instance(path)
         self.assert_locks_again(path)
 
+    def test_01b_an_unlocked_profile_reads_as_unlocked_and_starts_without_its_secret(self):
+        """#1080. The chooser read the mount table with IOUtils.readUTF8, which reads as many bytes as the file's size,
+        and /proc's files have none: no volume was ever seen at a profile's folder. An unlocked protected profile then
+        read as locked, its card said so, and choosing it did not start it."""
+        profile_id = self.create_protected("Aberto")
+        path = self.profile_path(profile_id)
+        helper = "const { helper } = ChromeUtils.importESModule(args[0] + '/NulavioVault.sys.mjs');"
+
+        def lock() -> None:
+            if storage.Container(path).mounted():
+                self.call(helper + "await helper({op: 'lock', path: args[1]}); return true;", SHELL, str(path))
+
+        def stop() -> None:
+            if self.instances(path):
+                self.stop_instance(path)
+
+        self.addCleanup(lock)
+        self.addCleanup(stop)  # run first (last in, first out): never locked under its engine
+        # Unlocked as the Vault's unlock page does it, without its watcher: nothing locks it again during the test.
+        unlocked = self.call(
+            helper + "return helper({op: 'unlock', path: args[1], method: 'password', secret: args[2], autolock: false});",
+            SHELL,
+            str(path),
+            PASSWORD,
+        )
+        self.assertEqual(unlocked.get("unlocked"), True, unlocked)
+        self.assertTrue(storage.Container(path).mounted())
+        self.open_chooser()
+        card = self.cards()[str(profile_id)]
+        self.call("card(args[0]).click(); return true;", profile_id)
+        harness.wait_until(lambda: self.instances(path) or (self.dialog() or {}).get("open"), timeout=90)
+        seen = {
+            "lock": card["lock"],
+            "described as locked": card["description"] == self.word("locked"),
+            "dialog": (self.dialog() or {}).get("headline"),
+            "started": bool(self.instances(path)),
+        }
+        # Its card has no lock, and chosen it starts as it is: no unlock step, no notice.
+        self.assertEqual(seen, {"lock": None, "described as locked": False, "dialog": None, "started": True})
+        self.assertTrue(harness.wait_until(lambda: self.call("return !W();"), timeout=10), "the chooser stayed open")
+        self.assertTrue(
+            harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take the profile"
+        )
+        self.stop_instance(path)
+
     def test_02_going_back_starts_nothing_and_the_recovery_code_is_offered(self):
         profile_id = self.create_protected("Trabalho")
         path = self.profile_path(profile_id)
@@ -595,6 +640,52 @@ class ProfileChooserTest(unittest.TestCase):
         self.assertTrue(harness.wait_until(lambda: (path / "lock").is_symlink(), timeout=60), "the engine did not take P")
         self.stop_instance(path)
         self.assertFalse(staging.exists())
+
+    def test_02g_anything_but_a_folder_at_the_staging_path_is_refused_and_kept(self):
+        """#1032. A file or a link at `P.plaintext-migrating` is not a protection's staged files: the launcher's undo took
+        it for them, deleted P and put the entry in its place. The chooser refuses it with the notice and hands it to no
+        helper, and the launcher refuses it too. A link that leads nowhere is read with lstat on both sides: refused,
+        not taken for nothing. Read by the engine's own nsIFile here (exists() follows links, isSymlink() does not)."""
+        profile_id = self.call("return P.create({name: 'Sobra'});")
+        path = self.profile_path(profile_id)
+        (path / "kept.txt").write_text("the profile's own file")
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        elsewhere = self.session.tmp / "sobra-elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (elsewhere / "theirs.txt").write_text("another folder's file")
+
+        def leave(kind: str) -> None:
+            if kind == "file":
+                staging.write_text("a file a sync tool left")
+            elif kind == "link to a folder":
+                staging.symlink_to(elsewhere)
+            else:
+                staging.symlink_to(self.session.tmp / "sobra-gone")
+
+        self.open_chooser()
+        try:
+            for kind in ("file", "link to a folder", "link that leads nowhere"):
+                with self.subTest(kind):
+                    leave(kind)
+                    try:
+                        self.call("card(args[0]).click(); return true;", profile_id)
+                        said = harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30)
+                        self.assertTrue(said, "nothing was said")
+                        notice = self.dialog()
+                        expected = (self.word("migrating-headline"), self.word("migrating"))
+                        self.assertEqual((notice["headline"], notice["status"]), expected)
+                        self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
+                        self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
+                        time.sleep(2)
+                        self.assertEqual(self.instances(path), [], "started beside the entry")
+                        self.assertTrue(os.path.lexists(staging))
+                        self.assertEqual((path / "kept.txt").read_text(), "the profile's own file")
+                        self.assertEqual((elsewhere / "theirs.txt").read_text(), "another folder's file")
+                    finally:
+                        if os.path.lexists(staging):
+                            staging.unlink()
+        finally:
+            self.close_chooser()
 
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it
