@@ -476,7 +476,8 @@ class DocsTest(unittest.TestCase):
                     f"  curl -fsSLO --proto '=https' {release['apt_sources']} &&\n"
                     f"  echo '{digest}  nulavio.sources' | sha256sum --check &&\n"
                     "  sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&\n"
-                    "  sudo apt-get -o APT::Update::Error-Mode=any update &&\n"
+                    "  sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/nulavio.sources -o Dir::Etc::sourceparts=-"
+                    " -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update &&\n"
                     "  sudo apt install nulavio)\n",
                     text,
                 )

@@ -1600,8 +1600,9 @@ class DownloadPagesTest(unittest.TestCase):
 
     def test_the_ubuntu_steps_install_nothing_unless_the_file_checks_out(self):
         # #897: pasted whole, the steps put nulavio.sources where apt reads it only once its SHA-256 matched, and
-        # install the package only once apt refreshed every repository. Run as bash runs a paste, with curl and sudo
-        # faked: curl writes the file it would download, sudo records what it was asked to do.
+        # install the package only once apt refreshed Nulavio's repository (only that one since #1084, so another
+        # source that fails does not stop the install). Run as bash runs a paste, with curl and sudo faked: curl writes
+        # the file it would download, sudo records what it was asked to do.
         on = build_site.release_values(self.source("apt-run", "159.0.1-0.1", self.fpr, self.armored, apt=True))
         served = (self.tmp / "apt-run" / build_site.SOURCES_FILE).read_bytes()
         out = self.tmp / "apt-run-site"
@@ -1641,7 +1642,7 @@ class DownloadPagesTest(unittest.TestCase):
             # cannot break them. curl writes the file it would download; sudo records what it was asked to do and
             # checks that the file installed is the one checked.
             curl = 'cat "$FAKE_BODY" > nulavio.sources' if curl_ok else "return 22"
-            fail = 'if [ "$4" = update ]; then return 100; fi; ' if not update_ok else ""
+            fail = 'if [ "${!#}" = update ]; then return 100; fi; ' if not update_ok else ""
             sudo = f'echo "$*" >> "$FAKE_LOG"; {fail}if [ "$1" = install ]; then cmp -s "$4" "$FAKE_BODY"; fi'
             fakes = f"curl() {{ {curl}; }}\nsudo() {{ {sudo}; }}\n"
             fakes += "".join(f'{name}() {{ "$TOOL_{name.upper()}" "$@"; }}\n' for name in tools)
@@ -1657,7 +1658,10 @@ class DownloadPagesTest(unittest.TestCase):
             return log.read_text(encoding="ascii").splitlines() if log.exists() else []
 
         install = "install -m 0644 nulavio.sources /etc/apt/sources.list.d/"
-        update = "apt-get -o APT::Update::Error-Mode=any update"
+        update = (
+            "apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/nulavio.sources -o Dir::Etc::sourceparts=-"
+            " -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update"
+        )
         for page in build_site.DOWNLOAD_PAGES:
             with self.subTest(page=page):
                 self.assertEqual(run(page, "good", served), [install, update, "apt install nulavio"])

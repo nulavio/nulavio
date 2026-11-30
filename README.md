@@ -69,11 +69,11 @@ On Ubuntu 24.04 or later, x86_64:
   curl -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources &&
   echo 'f77857a1515bcf9cb07a5e213f0525e36784e1d47bafb700f9d3e158fc537745  nulavio.sources' | sha256sum --check &&
   sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&
-  sudo apt-get -o APT::Update::Error-Mode=any update &&
+  sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/nulavio.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update &&
   sudo apt install nulavio)
 ```
 
-The steps run in a subshell, so your terminal stays where it was. They run in a new folder only your account can open (`mktemp -d`; they stop if it cannot be made), so no other account can swap the file between the check and the install. `sha256sum --check` stops them unless the file has exactly that SHA-256, and `Error-Mode=any` stops them when apt cannot refresh a repository, instead of installing from the list it had. The file carries the public key named just below, and apt accepts from Nulavio's repository only what that key signed; like any apt source, though, another repository you added that offers a newer `nulavio` would win ([R83](docs/security/residual-risks.md)).
+The steps run in a subshell, so your terminal stays where it was. They run in a new folder only your account can open (`mktemp -d`; they stop if it cannot be made), so no other account can swap the file between the check and the install. `sha256sum --check` stops them unless the file has exactly that SHA-256. `apt-get update` then refreshes Nulavio's repository only: `sourcelist` names its file and `sourceparts=-` leaves the others out, so another repository that fails, such as one whose signing key expired, does not stop the install. `List-Cleanup=0` keeps the lists apt already had for the others, and `Error-Mode=any` stops the steps when Nulavio's index cannot be fetched, instead of installing from the list apt had before. If apt then cannot find a package that Nulavio needs, run `sudo apt update`, which refreshes the other repositories. The file carries the public key named just below, and apt accepts from Nulavio's repository only what that key signed; like any apt source, though, another repository you added that offers a newer `nulavio` would win ([R83](docs/security/residual-risks.md)).
 
 Packages and the repository metadata are signed with the OpenPGP key `298A 9093 BAAB B26F 79BB  29F4 BF47 E5FA 9EDB 8DB1` ([public key](https://nulavio.net/keys/nulavio-packages.asc)). Every [release](https://github.com/nulavio/nulavio/releases) comes with a CycloneDX SBOM and a signed `SHA256SUMS`. Other systems: [join the waitlist](https://nulavio.net/en/) and you get an e-mail when yours is supported.
 
