@@ -317,6 +317,30 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
                 self.assertEqual(case["reads"], 1, case)  # the files are read once: the card is from one look
 
+    def test_a_mount_table_that_cannot_be_read_leaves_a_protected_profile_protected(self):
+        """#1096 review, round 2: a read of the mount table that fails (the engine's rejection, with no word of the
+        profile) dropped the profile from the cards, as one whose files could not be read, so a group of protected
+        profiles could have the start-up checkbox turned off. Its files said it is protected: it stays so, its lock
+        state unknown, and it is not started."""
+        case = self.cases["cards_table_unreadable"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        case = self.cases["unlocked_table_unreadable"]
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+
+    def test_the_mount_table_is_compared_byte_for_byte_as_the_launcher_does(self):
+        """#1096 review, round 2: decoded with replacement, a name whose byte is not UTF-8 read as one with U+FFFD in
+        its place. Byte for byte, as the launcher's os.fsdecode: a tmpfs at that other folder does not stop the
+        profile's open volume from being started, and a volume there does not make the profile read as open, so it
+        is asked for its secret."""
+        case = self.cases["unlocked_twin_other"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["unlocked_twin_volume"]
+        self.assertEqual(case["helper"], ["status"], case)
+        asked = [{"headline": "nulavio-chooser-headline", "password": True}]
+        self.assertEqual((case["answer"], case["dialogs"]), (False, asked), case)
+
     def test_an_interrupted_protection_is_settled_by_the_helper_before_the_profile_starts(self):
         """#1023: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
         written) or as unlocked (a launcher killed during the copy, its volume still mounted at P) went straight to the
