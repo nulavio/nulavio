@@ -319,6 +319,24 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
                 self.assertEqual(case["reads"], 1, case)  # the files are read once: the card is from one look
 
+    def test_two_volumes_at_the_folder_read_as_open_as_the_launcher_has_it(self):
+        """#1096 review, round 3: one gocryptfs volume over another at P is open for the launcher's mount_kinds, so for
+        `status` and `nulavio run`; the chooser reads it so too. Only the undo of an interrupted protection asks for
+        one volume alone, and the helper enforces that itself."""
+        case = self.cases["unlocked_two_volumes"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+
+    def test_a_folder_whose_name_has_a_space_is_found_and_settled_where_it_is(self):
+        """#1096 review, round 3: the mount table escapes a space in a mount point (\\040); the driver wrote it raw, and
+        put the staging folder beside the usual profile whatever the case's path. An unlocked profile there starts, and
+        a staged one is handed to the helper."""
+        case = self.cases["unlocked_spaced"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["staged_spaced_refused"]
+        self.assertEqual(case["helper"], ["status"], case)
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"], case["staged"]), (False, migrating, True), case)
+
     def test_a_mount_table_that_cannot_be_read_leaves_a_protected_profile_protected(self):
         """#1096 review, round 2: a read of the mount table that fails (the engine's rejection, with no word of the
         profile) dropped the profile from the cards, as one whose files could not be read, so a group of protected
@@ -395,11 +413,9 @@ class ChooserLaunchTest(unittest.TestCase):
         """#1028 review, round 2: with the profile open already (the Shell's menus started it, #1033), `status` undid the
         protection under the live engine: it unmounted and deleted P and lost what the session wrote. On main the click
         only reused the instance; it does so again, and the helper is not asked. A lock left by a crash is no engine."""
-        for name in ("staged_plain_open", "staged_unlocked_open"):
-            with self.subTest(name):
-                case = self.cases[name]
-                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
-                self.assertTrue(case["staged"], case)
+        case = self.cases["staged_plain_open"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        self.assertTrue(case["staged"], case)
         case = self.cases["staged_plain_stale_lock"]
         self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
         self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
@@ -411,6 +427,20 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual(case["helper"], ["status"], case)
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
         self.assertEqual(case["answer"], False, case)  # the person went back
+
+    def test_an_unfinished_copy_s_volume_is_never_started_on_a_lock_that_names_a_live_process(self):
+        """#1096 review, round 3: read as unlocked beside staging, P is the protection's copy, still mounted. A lock
+        copied into it from a crashed engine whose PID another process got (#1052) read as an open engine, and once the
+        mount table was read the chooser started the engine on the unfinished volume, whose undo would later drop what
+        it wrote. On main the table read as empty, so the profile went to the helper, which tells an engine from a
+        reused PID (Profile.running_pid). It goes there again: refused while an engine has it open, undone otherwise."""
+        case = self.cases["staged_unlocked_open"]
+        self.assertEqual(case["helper"], ["status"], case)
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"], case["staged"]), (False, migrating, True), case)
+        case = self.cases["staged_unlocked_reused_pid"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and
