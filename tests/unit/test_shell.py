@@ -536,6 +536,16 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         create = self.assert_errortext_only_in("create.js", ["failureText"])
         self.assertIn('t("vaultCreateGone")', create)
 
+    def test_the_unlock_page_says_why_its_open_button_was_refused(self):
+        """#1043 review, round 3: the "Open" button of a profile that is not locked only followed a success, so a
+        refusal (switchTo's "migrating", for a protection it cannot settle) left the page with no word of it."""
+        unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
+        start = unlock.index("const open = () =>")
+        handler = unlock[start : unlock.index(";\n", start)]
+        self.assertIn("browser.nulavioProfiles.switchTo(profileId)", handler)
+        refused = r'async e => setState\("error", await failureText\(e\), "error"\)'
+        self.assertRegex(handler, r"\.then\(\s*closeSoon,\s*" + refused + r"\s*\)")
+
     def test_the_words_exist_in_both_languages_and_say_nothing_about_a_refreshed_list(self):
         for name in ("en", "pt_BR"):
             with self.subTest(locale=name):

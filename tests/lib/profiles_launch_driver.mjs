@@ -1,8 +1,11 @@
 // Runs the Shell's check in front of the engine's own profile launches (NulavioProfiles.guardLaunches, in
 // browser/shell/modules/NulavioProfiles.sys.mjs) against stand-ins for the engine's profile service, the lock
-// state and the agent's environment, and prints, as JSON, what each case did: whether the engine's own
-// launchInstance ran, which command lines went to a running instance or started a new one, whether the unlock
-// page opened, and which error code was logged. Used by
+// state, the Vault helper and the agent's environment, and prints, as JSON, what each case did: whether the engine's
+// own launchInstance ran, which command lines went to a running instance or started a new one, whether the unlock
+// page opened, what the Vault helper was asked, and which error code was logged. The profile panel's switchTo() runs
+// against the same stand-ins: what it answered, or the code it failed with. A profile can have an interrupted
+// protection's staged files beside it (#1023, #1033), and the helper's `status` then settles it (the launcher's
+// recover_interrupted), leaves it (a protection still running), or refuses. Used by
 // tests/unit/test_profiles_launch.py; the real engine is exercised by tests/integration/test_vault_profiles.py
 // and tests/integration/test_routing.py.
 //
@@ -14,16 +17,25 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
 // -- stand-ins for what the engine and the other Shell modules give the module ------------------------
 
-const state = { driven: false, lock: "plain", running: true };
+// running: an instance of the profile answers the remote service. files: path -> "folder", "file" or "link" (a link
+// to a folder), and "/proc/<pid>" for a process that is there; targets: a link's path -> what it points to (the
+// engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once.
+// exitOnSend: the profile's engine exits as a command line is sent to it (it does not answer, and its process is gone).
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), settle: null };
 
 const service = {
   currentProfile: { id: "current" },
+  isEnabled: true,
+  getProfile: async id => ({ id, path: PROFILE }),
   // The engine's own SelectableProfileService.launchInstance.
   launchInstance(profile, urls) {
     state.launched.push({ id: profile.id, urls });
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
+    if (state.exitOnSend) {
+      state.files.delete("/proc/4242");
+    }
     if (!state.running) {
       throw new Error("no running instance");
     }
@@ -47,6 +59,15 @@ const stand = {
       state.unlockPages.push({ id, url });
     },
   },
+  vaultHelper: async request => {
+    state.helper.push(request.op);
+    if (request.op === "status" && state.settle) {
+      const settle = state.settle;
+      state.settle = null; // once: a later `status` sees the profile as it is then
+      return settle();
+    }
+    throw Object.assign(new Error("not here"), { code: "helper-failed" });
+  },
   SelectableProfileService: service,
   ROUTED_FLAG: process.argv[3],
   ROUTE_BY_FLAG: process.argv[4],
@@ -68,28 +89,104 @@ globalThis.ChromeUtils = {
   generateQI: () => () => {},
 };
 
+globalThis.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 0 } };
+globalThis.IOUtils = { exists: async path => state.files.has(path) };
+globalThis.Ci = { nsIFile: {} };
+globalThis.Cc = {
+  "@mozilla.org/file/local;1": {
+    createInstance: () => ({
+      initWithPath(path) {
+        this.path = path;
+      },
+      exists() {
+        return state.files.has(this.path);
+      },
+      isSymlink() {
+        return state.files.get(this.path) === "link";
+      },
+      isDirectory() {
+        return ["folder", "link"].includes(state.files.get(this.path));
+      },
+      get target() {
+        return state.targets.get(this.path) ?? "";
+      },
+    }),
+  },
+};
+globalThis.PathUtils = {
+  join: (...parts) => parts.join("/"),
+  parent: path => path.split("/").slice(0, -1).join("/"),
+  filename: path => path.split("/").pop(),
+};
+
 console.error = (...args) => {
   state.logged.push(args.map(a => a?.code ?? String(a)).join(" "));
 };
 
 const { NulavioProfiles } = await import(pathToFileURL(process.argv[2]).href);
 NulavioProfiles.guardLaunches();
+NulavioProfiles.ensureStore = async () => {}; // the group's store is the engine's: nothing to set up here
+
+const PROFILE = "/profiles/other";
+const switchTo = () => NulavioProfiles.switchTo(7);
+const STAGING = `${PROFILE}.plaintext-migrating`;
 
 /** A launch through the engine's own path (its menus call service.launchInstance), in the given conditions. */
-async function launch({ driven = false, lock = "plain", running = true, urls = [] } = {}) {
-  Object.assign(state, { driven, lock, running, launched: [], sent: [], started: [], unlockPages: [], logged: [] });
-  service.launchInstance({ id: "other", path: "/profiles/other" }, urls);
-  for (let i = 0; i < 5; i++) {
+// staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
+// profile open (its lock names a process that is there), "gone" when the lock was left by a crash.
+async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
+  const { driven = false, lock = "plain", running = true, exitOnSend = false, staged = false, settle = null, engine = null } = conditions;
+  Object.assign(state, { driven, lock, running, exitOnSend, settle, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
+  state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
+  state.targets = new Map();
+  if (engine) {
+    state.files.set(`${PROFILE}/lock`, "link");
+    state.targets.set(`${PROFILE}/lock`, "127.0.1.1:+4242");
+    if (engine === "running") {
+      state.files.set("/proc/4242", "folder");
+    }
+  }
+  const outcome = {};
+  try {
+    const answer = await start();
+    if (answer !== undefined) {
+      outcome.answer = answer;
+    }
+  } catch (e) {
+    outcome.error = e.code ?? String(e);
+  }
+  for (let i = 0; i < 10; i++) {
     await flush();
   }
   return {
+    ...outcome,
     launched: state.launched.length,
     sent: state.sent,
     started: state.started,
     unlockPages: state.unlockPages.length,
     logged: state.logged,
+    helper: state.helper,
+    staged: state.files.has(STAGING),
   };
 }
+
+// What the launcher's `status` does with a staged protection: undone (the files back at P, no P.vault), finished (the
+// staged copy deleted, the profile locked), left as it is (another run holds the protection's lock), or refused
+// (another file system at P; or "in-use", an engine has the profile open, #1033).
+const undone = () => {
+  state.files.delete(STAGING);
+  state.lock = "plain";
+  return { encrypted: false };
+};
+const finished = () => {
+  state.files.delete(STAGING);
+  state.lock = "locked";
+  return { encrypted: true, locked: true, methods: [] };
+};
+const left = () => ({ encrypted: state.lock !== "plain", locked: state.lock === "locked", methods: [] });
+const refused = () => {
+  throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
+};
 
 const cases = {
   plain: () => launch(),
@@ -102,6 +199,50 @@ const cases = {
   agent_plain: () => launch({ driven: true }),
   agent_unlocked: () => launch({ driven: true, lock: "unlocked", urls: ["https://example.org/moved"] }),
   agent_locked: () => launch({ driven: true, lock: "locked", urls: ["https://example.org/moved"] }),
+  // #1033: a protection left unsettled beside the profile. Window 1 (#1023): stopped before P.vault was written, the
+  // profile reads as plain; window 2: a launcher killed during the copy, the volume still mounted, it reads as unlocked.
+  // Settled by the helper's `status` first, then read again; never started while the staged files are there.
+  staged_plain_undone: () => launch({ staged: true, settle: undone }),
+  staged_unlocked_undone: () => launch({ lock: "unlocked", staged: true, settle: undone }),
+  staged_unlocked_finished: () => launch({ lock: "unlocked", staged: true, settle: finished }),
+  staged_unreadable_undone: () => launch({ lock: "unreadable", staged: true, settle: undone }),
+  staged_plain_left: () => launch({ staged: true, settle: left }),
+  staged_unlocked_left: () => launch({ lock: "unlocked", staged: true, settle: left }),
+  staged_plain_refused: () => launch({ staged: true, settle: refused }),
+  staged_tools_missing: () => launch({ staged: true }),
+  // "Move tab to profile" to a staged profile: no command line is sent or started before it is settled.
+  staged_moved_cold_left: () => launch({ running: false, staged: true, settle: left, urls: ["https://example.org/moved"] }),
+  staged_moved_cold_undone: () => launch({ running: false, staged: true, settle: undone, urls: ["https://example.org/moved"] }),
+  // Not a folder at P.plaintext-migrating: not a protection's, and not handed to the helper's undo (#1032).
+  staged_file: () => launch({ staged: "file" }),
+  staged_link: () => launch({ staged: "link", lock: "unlocked" }),
+  // Already open (an earlier launch from these menus, say): reused as on main, as the chooser does (#1028), so the
+  // helper's undo never runs under its engine. A lock left by a crash is no engine: that profile is settled as any.
+  staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
+  staged_moved_open: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running", urls: ["https://example.org/moved"] }),
+  staged_file_open: () => launch({ staged: "file", engine: "running" }),
+  staged_plain_stale_lock: () => launch({ staged: true, settle: undone, engine: "gone" }),
+  // #1043 review: open when it was looked at, its engine does not answer when it is reached (it exited, or its remote
+  // service is not there). Nothing is started beside a lock that still names a live process; once the process is
+  // gone, the profile is settled as any.
+  staged_plain_open_silent: () => launch({ staged: true, settle: undone, engine: "running", running: false }),
+  staged_moved_open_silent: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running", running: false, urls: ["https://example.org/moved"] }),
+  staged_plain_open_exits: () => launch({ staged: true, settle: undone, engine: "running", running: false, exitOnSend: true }),
+  staged_moved_open_exits_left: () => launch({ staged: true, settle: left, engine: "running", running: false, exitOnSend: true, urls: ["https://example.org/moved"] }),
+  // #1043 review, round 3: a lock that names a live process beside a profile that reads as locked or cannot be read
+  // is no engine on it; no unlock page opens either, whose `status` would reach the undo (#1032).
+  staged_file_open_locked: () => launch({ lock: "locked", staged: "file", engine: "running" }),
+  staged_plain_open_locked: () => launch({ lock: "locked", staged: true, settle: undone, engine: "running" }),
+  staged_plain_open_unreadable: () => launch({ lock: "unreadable", staged: true, settle: undone, engine: "running" }),
+  // The profile panel and Settings (switchTo): settled before the lock state is read, and a refusal is an error they
+  // show, not "launched" (#1043 review).
+  switch_plain: () => launch({}, switchTo),
+  switch_locked: () => launch({ lock: "locked" }, switchTo),
+  switch_staged_locked_undone: () => launch({ lock: "locked", staged: true, settle: undone }, switchTo),
+  switch_staged_left: () => launch({ staged: true, settle: left }, switchTo),
+  switch_staged_tools_missing: () => launch({ staged: true }, switchTo),
+  switch_staged_file: () => launch({ staged: "file" }, switchTo),
+  switch_staged_open_silent: () => launch({ staged: true, settle: undone, engine: "running", running: false }, switchTo),
 };
 
 const results = {};

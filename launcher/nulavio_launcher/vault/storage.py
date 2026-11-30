@@ -36,7 +36,7 @@ import threading
 import time
 from pathlib import Path
 
-from .. import log, paths
+from .. import log, paths, profile
 from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
 from .core import Vault, VaultError, kdf
@@ -55,6 +55,27 @@ UNMOUNT_LOCK_WAIT = 2.0
 
 class StorageError(VaultError):
     pass
+
+
+class EngineOnProfile(StorageError):
+    """An interrupted protection that is not undone while an engine has the profile open (#1033): "in-use", as the
+    helper's answer and the Shell's words have it. Or while one may have it open: its lock is there and cannot be
+    read (`pid` None, "storage-failed", #1043 review). Only a lock request or the watcher goes on past it
+    (profiles.container's `closing`)."""
+
+    def __init__(self, pid: int | None):
+        if pid is None:
+            super().__init__(
+                "storage-failed",
+                "protecting this profile was interrupted, and its engine lock could not be read, so Nulavio may have it "
+                "open: it is not undone, and nothing was changed",
+            )
+            return
+        super().__init__(
+            "in-use",
+            f"protecting this profile was interrupted, and Nulavio has it open now (pid {pid}): it is not undone while "
+            "the profile is open, and nothing was changed. Close the profile's windows, then use it again",
+        )
 
 
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
@@ -923,6 +944,17 @@ def _mark_complete(root: Path) -> None:
         os.close(dir_fd)
 
 
+def _protection_volume(container: Container) -> bool:
+    """Whether a gocryptfs volume alone is mounted at P, which the undo takes for the protection's (#1003); False with
+    nothing there. Another file system at P, or a second volume over the first, refuses ("storage-failed"): see _undo."""
+    kinds = [kind for _mount, _parent, kind, _source in container._mounts_at_mountpoint()]
+    if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
+        raise StorageError(
+            "storage-failed", "another file system is mounted at the profile's folder: the interrupted protection is not undone"
+        )
+    return bool(kinds)
+
+
 def _undo(path: Path, staging: Path) -> None:
     """Put the profile back from staging: the new volume unmounted, P.vault and P removed, staging renamed to P.
 
@@ -935,12 +967,7 @@ def _undo(path: Path, staging: Path) -> None:
     mounts, P, P.vault and the staged files as they are. Unmounting the top one of two would leave P's clean-up
     deleting files through the one under it."""
     container = Container(path)
-    kinds = [kind for _mount, _parent, kind, _source in container._mounts_at_mountpoint()]  # one read (#1011 review)
-    if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
-        raise StorageError(
-            "storage-failed", "another file system is mounted at the profile's folder: the interrupted protection is not undone"
-        )
-    if kinds:
+    if _protection_volume(container):  # one read of the mount table for the check and the unmount (#1011 review)
         container.unmount(lazy_after=True)
     shutil.rmtree(container.root, ignore_errors=True)
     if path.exists():
@@ -957,6 +984,16 @@ def recover_interrupted(path: Path) -> str | None:
     profile was reported as protected. A complete copy is finished (the plaintext is
     deleted); anything else is undone (the profile is back as it was, unprotected).
     Returns "finished", "undone", or None (nothing to do, or a migration is running).
+
+    Never undone while an engine has the profile open (#1033): one started on P (the profile's menus in the Shell,
+    say) is using what the undo deletes, P itself or the volume mounted there. This refuses then (EngineOnProfile,
+    "in-use"), under the migration lock, and leaves the staged files, P, P.vault and any volume as they are; the next
+    use once the engine is gone undoes it. What that engine wrote to P or the volume is still not kept by that undo.
+    The engine is read from its lock (Profile.running_pid: a PID another process got is no engine), after the mount
+    table (another file system at P refuses first, "storage-failed"); a lock that is there and cannot be read refuses
+    too, as one that may name an engine (#1043 review), except through the protection's own volume left with no daemon
+    (ENOTCONN), which nothing can use: undone, as on main. One that starts after this look is not seen (#1037).
+    Finishing deletes only the staged copy, which no engine uses.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
@@ -976,6 +1013,19 @@ def recover_interrupted(path: Path) -> str | None:
             shutil.rmtree(staging)
             marker.unlink()
             return "finished"
+        # The mount table before P/lock is read (#1043 review): with another file system at P, its lock is not this
+        # profile's engine, and the refusal stays "storage-failed", which a lock request does not go on past.
+        volume = _protection_volume(Container(path))
+        try:
+            pid = profile.Profile(name=path.name, path=path).running_pid(strict=True)
+        except OSError as exc:
+            # The protection's volume is there and its daemon is gone (ENOTCONN: a FUSE mount nothing serves any more):
+            # nothing in it can be used by an engine, and the undo detaches it, as on main (#1043 review, round 3).
+            if not (volume and exc.errno == errno.ENOTCONN):
+                raise EngineOnProfile(None) from None  # a lock that cannot be read is not taken for none (#1043 review)
+            pid = None
+        if pid:
+            raise EngineOnProfile(pid)
         _undo(path, staging)
         return "undone"
     finally:
