@@ -878,7 +878,7 @@ class NulavioRoutingClass {
 
   /**
    * What a decided link (null: the profile service or the decision failed) leaves for this window, once it went where
-   * it goes: null when it was sent to or started in another profile, { site: url } for a link that stays, or
+   * it goes: null when it was sent to or started in another profile, { site: true } for a link that stays, or
    * { page, params } for the page that holds it here. Never rejects, so its destination's chain goes on.
    */
   async #outcome(url, decision, source) {
@@ -887,7 +887,7 @@ class NulavioRoutingClass {
         return { page: "routing/blocked.html", params: { u: url, why: "error", src: source } };
       }
       if (decision.action === "stay") {
-        return { site: url }; // held at start-up; it belongs here after all
+        return { site: true };
       }
       return await this.#handOffOutcome(url, decision, source);
     } catch (e) {
@@ -903,7 +903,7 @@ class NulavioRoutingClass {
     }
     try {
       if (here.site) {
-        await this.#openInNormalWindow(here.site);
+        await this.#openInNormalWindow(url); // held at start-up; it belongs here after all
       } else {
         await this.#openPage(here.page, here.params);
       }
