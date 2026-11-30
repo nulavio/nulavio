@@ -55,10 +55,15 @@ python3 -I "$repo/scripts/upstream/fetch_firefox_l10n.py" --source "$src" \
     --dest "$work/mozbuild/l10n-central" --git-dir "$work/l10n-git" "${locales[@]}"
 # The icons are rendered in the pinned Fedora image on every machine (ImageMagick 7 with
 # librsvg), so they do not depend on the host's tools: the same bytes on the laptop and in CI.
+# dnf in the container retries a passing network error (retries=10, each try bounded by a 30 s timeout: the image's
+# defaults, made explicit) and, when it still fails, the step fails with dnf's own lines, which say which repository
+# and why (#1094, as make_deb.sh does for apt, #1090).
 podman run --rm --security-opt label=disable -v "$repo:/repo:ro" -v "$src:/src" \
     "$("$repo/scripts/release/base_image.sh" fedora-build)" bash -euc '
-    dnf -y -q --setopt=install_weak_deps=False install python3 ImageMagick >/dev/null 2>&1 ||
-        { echo "nulavio-build: dnf failed (branding)" >&2; exit 1; }
+    net=(--setopt=retries=10 --setopt=timeout=30)
+    dnf_log=$(mktemp)
+    dnf -y -q --setopt=install_weak_deps=False "${net[@]}" install python3 ImageMagick >"$dnf_log" 2>&1 ||
+        { echo "nulavio-build: dnf failed (branding):" >&2; tail -n 25 "$dnf_log" >&2; exit 1; }
     python3 -I /repo/scripts/build/make_branding.py --source /src'
 python3 -I "$repo/scripts/build/apply_patches.py" --source "$src"
 cp "$repo/browser/build/mozconfig" "$src/mozconfig"
