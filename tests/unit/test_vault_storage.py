@@ -1339,7 +1339,7 @@ class VaultFolderTest(StorageCase):
                 aside = root.with_name(root.name + ".aside")
                 os.rename(root, aside)
 
-                def mount_table(aside=aside, root=root):
+                def mount_table(aside=aside, root=root, **_kw):
                     # Read after the lookup that found no P.vault: by then P.vault is back and the watcher has
                     # unmounted the volume, so the table has no row at P.
                     if aside.exists():
