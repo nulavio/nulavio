@@ -1235,11 +1235,11 @@ class VaultFolderTest(StorageCase):
     # -- #970: a lock request on a plain profile --------------------------------------------------------------------
 
     @contextlib.contextmanager
-    def _mount_table(self, *rows: bytes):
+    def _mount_table(self, *rows: bytes, live: list[bytes] | None = None):
         """A faked mount table holding `rows`, and a fusermount that unmounts as the real one does: only the top mount
         at its target, the last row there, goes. Yields the list of fusermount command lines run; any other command
-        runs as it is."""
-        table, calls, real = list(rows), [], subprocess.run
+        runs as it is. `live`: that list is the table itself, which the test may change while it is in use."""
+        table, calls, real = (live if live is not None else list(rows)), [], subprocess.run
 
         def run(argv, *args, **kwargs):
             if Path(argv[0]).name.startswith("fusermount"):
@@ -1334,6 +1334,9 @@ class VaultFolderTest(StorageCase):
             "SSHFS alone": ([b"36 35 0:99 / {P}" + sshfs], False),
             "a gocryptfs volume alone": ([b"40 35 0:98 / {P}" + volume], True),
             "SSHFS over a gocryptfs volume": ([b"40 35 0:98 / {P}" + volume, b"41 40 0:99 / {P}" + sshfs], False),
+            # Refused too, by #1111's "alone" (on main its top mount, the volume, was unmounted): the message says that
+            # an unmount at P closes the volume first (#1127 review).
+            "a gocryptfs volume over SSHFS": ([b"36 35 0:99 / {P}" + sshfs, b"40 36 0:98 / {P}" + volume], False),
             "nothing": ([], False),
         }
         number = 0
@@ -1366,6 +1369,13 @@ class VaultFolderTest(StorageCase):
                                 self.assertEqual(getattr(error, "code", None), "storage-failed")
                                 self.assertIn("fuse.sshfs", str(error))
                                 self.assertNotIn("fuse.gocryptfs", str(error))
+                                on_top = "an unmount at the folder closes that volume first"
+                                if what == "a gocryptfs volume over SSHFS":
+                                    self.assertIn(on_top, str(error))
+                                    self.assertNotIn("Unmount it yourself", str(error))
+                                else:
+                                    self.assertIn("Unmount it yourself", str(error))
+                                    self.assertNotIn(on_top, str(error))
                                 self.assertEqual(fusermount, [])
                                 self.assertEqual(storage.mountinfo_lines(), table)
                                 self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
@@ -1374,6 +1384,45 @@ class VaultFolderTest(StorageCase):
                                 self.assertEqual(fusermount, [])
                         if staged:
                             self.assertEqual(staging.read_text(), "a file a sync tool left")
+
+    def test_a_lock_with_its_vault_folder_refused_looks_at_its_folder_again_before_it_unmounts(self):
+        # #1127 review: with P.vault refused, the lock read the mount table at P once, before it ended the engine
+        # (--force) or waited for its helpers (the end of a supervised run). SSHFS mounted over the volume meanwhile
+        # was then the top mount it unmounted: the user's file system went, the decrypted volume stayed, and the lock
+        # said the profile was locked. The stack is read again before every unmount attempt and the detach.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        for number, (name, force) in enumerate((("nulavio vault lock --force", True), ("the end of a supervised run", False))):
+            with self.subTest(name):
+                prof, _ = self.encrypted_profile(f"raced-{number}")
+                root = storage.Container(prof.path).root
+                os.rename(root, root.with_name(root.name + ".aside"))
+                os.symlink(self.tmp / "nowhere", root)
+                os.chmod(prof.path, 0o700)
+                table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]  # the volume alone, when the lock starts
+                pids = [4242] if force else []
+
+                def running_pid(_prof, *, strict=False, table=table, pids=pids, prof=prof):
+                    if pids:
+                        return pids.pop()  # the engine, which --force ends
+                    if len(table) == 1:  # SSHFS mounted over the volume while the lock waits
+                        table.append(b"41 40 0:99 / " + mount_field(prof.path) + sshfs)
+                    return None
+
+                with (
+                    self._mount_table(live=table) as fusermount,
+                    mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+                    mock.patch.object(profiles.os, "kill") as kill,
+                    self.assertRaises(profiles.OtherFileSystem) as ctx,
+                ):
+                    profiles.lock(prof, force=force, after_exit=not force)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn("fuse.sshfs", str(ctx.exception))
+                self.assertEqual(fusermount, [])
+                self.assertEqual(len(table), 2)  # both still mounted: the user's SSHFS was not unmounted
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+                if force:
+                    kill.assert_called_once_with(4242, signal.SIGTERM)
 
     def test_nulavio_vault_lock_names_the_file_system_it_leaves_at_a_folder_whose_vault_folder_is_refused(self):
         # `nulavio vault lock` says every storage-failed in one generic line; this refusal names what is mounted at P,
