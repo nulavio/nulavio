@@ -1207,8 +1207,9 @@ class GeckoProfileSession:
     def unmount_volumes(self) -> list[str]:
         """Unmounts each file system mounted under the session's folder (the Vault volumes its profiles made), deepest
         first, found in the mount table: a volume whose `P.vault` a test renamed is still found, and nothing is walked
-        through a mount. A plain unmount is tried first; it is detached lazily only while no process of the session is
-        left (`unless`), so never under an engine still on it. Returns those still mounted."""
+        through a mount. Nothing is tried while a process of the session is left (`unless`, asked before each attempt
+        and before the detach), so never under an engine still on it; otherwise a plain unmount, then a lazy detach if
+        that keeps failing. Returns those still mounted."""
         from nulavio_launcher.vault import storage
 
         top = str(self.tmp.resolve())
