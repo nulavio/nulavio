@@ -128,16 +128,25 @@ def cmd_run(args: argparse.Namespace) -> int:
         # A P.vault that is a link or not a folder is refused here, never run as a plain profile (#954).
         # The second look too: one put back in between is said the same way (#964 review).
         box = vault_profiles.container(prof) if vault_profiles.is_encrypted(prof) else None
-        # Open only with a gocryptfs volume alone at P, by the mount table's type field, from one read of it (#984):
-        # the engine is never started on another file system mounted there (SSHFS, say), alone or over the volume.
-        gocryptfs, other = box.mount_kinds() if box is not None else (False, False)
-        if other:
-            _refuse_other_mount(prof)
-            return 1
-        locked = box is not None and not gocryptfs
     except StorageError as exc:
         _err(vault_cli.MESSAGES.get(exc.code, str(exc)))
         return 1
+    gocryptfs = other = False
+    if box is not None:
+        try:
+            # Open only with a gocryptfs volume alone at P, by the mount table's type field, from one read of it
+            # (#984): the engine is never started on another file system mounted there (SSHFS, say), alone or over the
+            # volume. A strict read, as the last look's: a mount table that cannot be read (ENOMEM) is not taken for a
+            # locked profile, and a P that cannot be resolved (EACCES, ENOENT, a link loop) is not looked up as given
+            # nor a traceback (#1050).
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError) as exc:
+            _refuse_unchecked(prof, exc)
+            return 1
+    if other:
+        _refuse_other_mount(prof)
+        return 1
+    locked = box is not None and not gocryptfs
     if locked:
         return _run_encrypted(args, eng, prof, box)
     return _run(args, eng, prof, box=box)
@@ -145,6 +154,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def _refuse_other_mount(prof) -> None:
     _err(f"another file system is mounted at the folder of protected profile '{prof.name}'; nothing was started")
+
+
+def _refuse_unchecked(prof, exc: Exception, when: str = "") -> None:
+    """A look at P that could not be made: the mount table unreadable, or P unresolvable (#1042 review, #1050)."""
+    detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+    _err(f"could not check the folder of protected profile '{prof.name}'{when} ({detail}); nothing was started")
 
 
 def _run_encrypted(args: argparse.Namespace, eng, prof, box) -> int:
@@ -264,13 +279,13 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
         # supervised unlock too, each in one line. This narrows the gap to the engine's own start, it does not close
         # it: the engine gets a path, not the volume (vault-and-unlock.md, #1013, #1042 review).
         try:
-            # A strict read: a mount table that cannot be read (ENOMEM) is not taken for a locked profile, and P met as
-            # a link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) is no traceback (round 2).
+            # A strict read: a mount table that cannot be read (ENOMEM) is not taken for a locked profile, P met as a
+            # link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) is no traceback (round 2), and a P
+            # that cannot be resolved (its folder made unreachable after preparing: EACCES) is not looked up as given
+            # (#1050).
             gocryptfs, other = box.mount_kinds(strict=True)
         except (OSError, RuntimeError) as exc:
-            detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
-            _err(f"could not check the folder of protected profile '{prof.name}' before it started ({detail}); "
-                 "nothing was started")  # fmt: skip
+            _refuse_unchecked(prof, exc, " before it started")
             return 1
         if other:
             _refuse_other_mount(prof)
@@ -330,6 +345,9 @@ def cmd_profile(args: argparse.Namespace) -> int:
             _out(
                 f"{prof.name:16} provider={settings.get('provider', '?'):12} {'running' if running else 'stopped':8} {prof.path}"
             )
+        for folder in profile.refused_folders():  # made by an older launcher; not listed above, but not hidden either
+            _err(profile.refused_folder_message(folder))
+            damaged = True
         return 1 if damaged else 0
     prof = profile.get(args.name)
     if args.profile_cmd == "path":

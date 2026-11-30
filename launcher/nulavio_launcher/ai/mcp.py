@@ -13,11 +13,15 @@ keeps the server from reading stdin (#886). When stdin ends, every call in
 progress or queued is cancelled and the workspace closes; so it is when a write
 meets a closed stdout (an idle server writes nothing, so it notices only at its
 next answer or at the end of stdin), or when more than BACKLOG bytes of answers
-wait for a client that reads nothing.
+wait for a client that reads nothing. The tool calls queued behind the one in
+progress are bounded by count (QUEUED_CALLS) and by the bytes of the lines that
+carried them (QUEUED_BYTES): a call past either limit is refused at once with a
+JSON-RPC error, so the reader never waits and the client may send it again (#1036).
 """
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import queue
@@ -33,6 +37,9 @@ LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26")
 MAX_LINE = 4 * 1024 * 1024
 DRAIN = 5.0  # seconds the end of stdin waits for what is still to be written before it abandons it (#886)
 BACKLOG = MAX_LINE  # bytes of answers to the client's own messages (ping, errors) that may wait for it to read (#886)
+QUEUED_CALLS = 64  # tool calls that may wait behind the one in progress (#1036)
+QUEUED_BYTES = MAX_LINE  # bytes of the lines that carried them; one call alone always queues, however large (#1036)
+BUSY = -32000  # JSON-RPC's implementation-defined server error: a tool call refused because too many wait (#1036)
 SERVER_INFO = {"name": "nulavio", "title": "Nulavio AI Bridge", "version": __version__}
 INSTRUCTIONS = (
     "Tools to drive the user's Nulavio AI Workspace: an isolated browser profile for this agent. "
@@ -55,7 +62,15 @@ class Server:
         self._outbox: queue.Queue = queue.Queue()  # (line, cancel, written) in send order; None ends the writer
         self._backlog = 0  # bytes of the answers without a call's cancel that are queued or being written
         self._backlog_lock = threading.Lock()
-        self._jobs: queue.Queue = queue.Queue()
+        # Unbounded on purpose: _end() appends its None here and must never wait. What it holds is bounded by the counts
+        # below. It and they change under _queued_lock only: the reader checks the counts and appends a call in one hold,
+        # the worker takes a call and releases its place in another, so no call is refused for a place already free
+        # (#1036). The worker waits on _job_ready, which lets the lock go while it waits.
+        self._jobs: collections.deque = collections.deque()
+        self._queued = 0  # tool calls in _jobs that the worker has not taken yet
+        self._queued_bytes = 0  # bytes of the lines that carried them
+        self._queued_lock = threading.Lock()
+        self._job_ready = threading.Condition(self._queued_lock)
         self._cancels: dict[object, threading.Event] = {}
         # The client went away: stdin ended (#646), or it can no longer be answered (its stdout closed, or it left more
         # than BACKLOG unread, #886). No call starts and no tool result goes out any more.
@@ -116,7 +131,9 @@ class Server:
             try:
                 for event in list(self._cancels.values()):
                     event.set()
-                self._jobs.put(None)
+                with self._job_ready:  # after the calls still queued, which the worker takes and drops (_gone)
+                    self._jobs.append(None)
+                    self._job_ready.notify()
                 if self._worker.ident is not None:
                     self._worker.join(timeout=30)
                 self.bridge.end()
@@ -234,7 +251,7 @@ class Server:
         if not isinstance(params, dict):
             self._error(request_id, -32602, "params must be an object")
             return
-        self._request(request_id, method, params)
+        self._request(request_id, method, params, len(line))
 
     def _notification(self, method: str, params: dict) -> None:
         if method == "notifications/cancelled":
@@ -242,7 +259,8 @@ class Server:
             if event is not None:
                 event.set()
 
-    def _request(self, request_id, method: str, params: dict) -> None:
+    def _request(self, request_id, method: str, params: dict, size: int) -> None:
+        """Answer one request; `size` is the length of the line that carried it, what a queued tool call counts."""
         meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
         modern = META_VERSION in meta
         if method == "initialize":
@@ -293,18 +311,36 @@ class Server:
                 # away from notifications/cancelled and from the end of stdin (#646).
                 self._error(request_id, -32600, "a request with this id is still in progress")
                 return
+            # The calls waiting behind the one in progress are bounded by count and by bytes; past either limit the call
+            # is refused at once, never waited for, and the client may send it again once one has finished (#1036).
+            # The refusal is an answer like any other: a client that sends calls while it reads nothing still meets
+            # BACKLOG. One call alone always queues, however large (a line of up to MAX_LINE).
             cancel = threading.Event()
-            self._cancels[request_id] = cancel
-            self._jobs.put((request_id, name, arguments, cancel, modern))
+            with self._job_ready:
+                busy = self._queued >= QUEUED_CALLS or (self._queued > 0 and self._queued_bytes + size > QUEUED_BYTES)
+                if not busy:
+                    self._queued += 1
+                    self._queued_bytes += size
+                    self._cancels[request_id] = cancel  # before the worker can see the call, whose end removes it
+                    self._jobs.append((request_id, name, arguments, cancel, modern, size))
+                    self._job_ready.notify()
+            if busy:  # answered outside the lock: an answer may end the session (_went_away)
+                self._error(request_id, BUSY, "too many tool calls are waiting: send it again once one has finished",
+                            {"maxQueuedCalls": QUEUED_CALLS, "maxQueuedBytes": QUEUED_BYTES})  # fmt: skip
         else:
             self._error(request_id, -32601, f"method not found: {method[:64]}")
 
     def _work(self) -> None:
         while True:
-            job = self._jobs.get()
-            if job is None:
-                return
-            request_id, name, arguments, cancel, modern = job
+            with self._job_ready:
+                while not self._jobs:
+                    self._job_ready.wait()
+                job = self._jobs.popleft()
+                if job is None:
+                    return
+                request_id, name, arguments, cancel, modern, size = job
+                self._queued -= 1  # taken: no longer waiting, also when it was cancelled and never starts
+                self._queued_bytes -= size
             try:
                 if cancel.is_set() or self._gone.is_set():
                     continue  # cancelled before it started, or its client went away: no response, as the spec requires
