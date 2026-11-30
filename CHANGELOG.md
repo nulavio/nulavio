@@ -75,7 +75,7 @@ In Portuguese and English: https://nulavio.net/novidades/161.0-0.1/ and https://
 - site: the manual download check matches the key file before importing it (#752) ([cb6eb08805a8](https://github.com/nulavio/nulavio/commit/cb6eb08805a829eefd0fc95afdfb9b10f11b26fa))
 - release: keep package SBOMs valid CycloneDX 1.6 (#767) ([e3ac6558168d](https://github.com/nulavio/nulavio/commit/e3ac6558168d3317b1360cdf0a8313b8e532c28b))
 - assistant: check the items the panel opens with against the selected tab before drawing them (#773) ([c38755b43c52](https://github.com/nulavio/nulavio/commit/c38755b43c5289b910d70dbdd1e2d9c09f0c8e2f))
-- search: keep the assistant's &#64;ia keyword from every search engine (#772) ([5edc45eb991d](https://github.com/nulavio/nulavio/commit/5edc45eb991d4adf2d9d8f56e8f171ebab50a3ec))
+- search: keep the assistant's `@ia` keyword from every search engine (#772) ([5edc45eb991d](https://github.com/nulavio/nulavio/commit/5edc45eb991d4adf2d9d8f56e8f171ebab50a3ec))
 - companion: show 'not a Nulavio code' for a malformed QR code instead of crashing (#769) ([19fdc36f510b](https://github.com/nulavio/nulavio/commit/19fdc36f510b041824c9712d7bc3807c45a05c85))
 - ai: a page\_read or page\_snapshot result of another shape is a tool error (#771) ([37449b9aaae9](https://github.com/nulavio/nulavio/commit/37449b9aaae9c49ee11dd8d182f8cdb2d1f16340))
 - profiles: a tab moved with the engine's own profile menus keeps the profile chosen (#785) ([b64a4c293695](https://github.com/nulavio/nulavio/commit/b64a4c293695058bab9ccb60732d169d018bd6df))
