@@ -38,9 +38,34 @@ def version_key(tag: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
     return tuple(int(n) for n in match[1].split(".")), tuple(int(n) for n in match[2].split("."))
 
 
+# "@name" or "@org/team" where GitHub would read a mention, with the author's own backticks around it. Not
+# next to a "$" or a stray backtick: GitHub reads "$`...`$" as math (even with "\$") and links a name in it.
+# A team handle that fails this never shrinks to its org: "@org" before a "/team" is not a match.
+HANDLE = re.compile(
+    r"(?<![$`])(`?)(?<![A-Za-z0-9_])(@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)(?![A-Za-z0-9_-]|/[A-Za-z0-9_-])\1(?![$`])"
+)
+
+
 def safe_text(text: str) -> str:
-    text = html.escape(text, quote=False).replace("@", "&#64;")
-    return re.sub(r"([\\`*_[\]<>])", r"\\\1", text)
+    # GitHub links "@name", "@org/team" and the entity "&#64;name" as mentions, notifies the account and
+    # lists it under the release's Contributors (v161.0-0.1). Such a word goes in a code span, which is
+    # not linked and copies as written (the assistant's "@ia" keyword is looked up exactly as typed). Any
+    # other "@" gets a word joiner (U+2060) after it, invisible and not linked either. Both checked with
+    # test renders through GitHub's markdown API (2026-11-30).
+    # Handles with nothing between them ("@a-@b") share one span: two spans side by side would leave a
+    # double backtick that Markdown shows as text inside a single span.
+    parts, run = [], ""
+    pieces = HANDLE.split(text)
+    for index, part in enumerate(pieces):
+        if index % 3 == 2:
+            run += part
+        elif index % 3 == 0 and (part or index == len(pieces) - 1):
+            if run:
+                parts.append(f"`{run}`")  # only "@", "/" and name characters: nothing needs escaping
+                run = ""
+            part = html.escape(part, quote=False).replace("@", "@\u2060")
+            parts.append(re.sub(r"([\\`*_[\]<>])", r"\\\1", part))
+    return "".join(parts)
 
 
 def changes(repo: Path, commit: str, tag: str, repository: str) -> str:
