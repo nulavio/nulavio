@@ -1209,8 +1209,21 @@ class RoutingTest(unittest.TestCase):
         work = self.receiver()
         destination = self.ids["Destino"]
         add = "return R.addRule({site: '127.0.0.1', match: 'host', action: 'open-in', profileId: args[0]});"
-        rule = self.call(add, destination)
         read = "return Services.prefs.getStringPref('nulavio.routing.rules', '[]');"
+        # A rule's action can change ("Remember" on the ask page): the directory stays; "stay" has no destination and
+        # drops it, and it is not guessed again from the id afterwards.
+        first = self.call(add, destination)
+        here = lambda: [(r["action"], r.get("profilePath")) for r in json.loads(self.call(read))]  # noqa: E731
+        try:
+            self.call("await R.setRuleAction(args[0], 'ask');", first)
+            self.assertEqual(here(), [("ask", str(self.paths["Destino"]))])
+            self.call("await R.setRuleAction(args[0], 'stay');", first)
+            self.assertEqual(here(), [("stay", None)])
+            self.call("await R.setRuleAction(args[0], 'open-in');", first)
+            self.assertEqual(here(), [("open-in", None)])
+        finally:
+            self.call("await R.removeRule(args[0]);", first)
+        rule = self.call(add, destination)
         write = "Services.prefs.setStringPref('nulavio.routing.rules', arguments[0]);"
         try:
             self.assertTrue(harness.wait_until(lambda: rule in work.chrome(read), timeout=15))
