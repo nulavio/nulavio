@@ -73,7 +73,8 @@ this.nulavioRouting = class extends ExtensionAPI {
         setRuleAction: call((id, action) => routing.setRuleAction(id, action)),
         ruleFor: call(url => routing.ruleFor(url)),
         openIn: call((profileId, url) => routing.openIn(profileId, url)),
-        // #1067: from the background page, the link menu's refusal, in the window of the tab the menu was opened in.
+        // #1067: from the background page, the link menu's refusal, in the window the menu's tab is in now: a tab moved
+        // meanwhile takes it to its new window; a tab closed meanwhile throws here, and the refusal is only logged.
         showRefusal: call((tabId, code) => {
           const win = context.extension.tabManager.get(tabId).window;
           return routing.showRefusal(win, code, key => context.extension.localizeMessage(key));

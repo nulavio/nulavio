@@ -399,8 +399,8 @@ class NulavioRoutingClass {
   /**
    * Why the link menu's "Open link in profile" opened nothing (#1067): openIn refused (`migrating`, `agent-route`,
    * `invalid-profile`, a failed launch as `unexpected`...) and the person's click would otherwise do nothing. A bar in
-   * `win`, the window of the tab the menu was opened in (never another), as the Shell's other bars are shown
-   * (NulavioAccountRules, NulavioWhatsNew); a second refusal replaces the first. Its text is the message the pages show
+   * `win`, the window the menu's tab is in when the refusal comes (never another: the bridge reads it from the tab), as
+   * the Shell's other bars are shown (NulavioAccountRules, NulavioWhatsNew); a second refusal replaces the first. Its text is the message the pages show
    * for that code (lib/ui.js errorText: `err_<code>`, or `err_unexpected` for a code the Shell has no message for),
    * from `localize`, the extension's own messages. True when the bar is shown. One at a time per window: the engine's
    * appendNotification waits before it inserts a window's first bar (it defines the bar's element then), and a second

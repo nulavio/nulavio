@@ -21,7 +21,7 @@ export async function openOrUnlock(profileId, href) {
 
 /* The link menu's "Open link in profile" (background.js, #1067): the same send, so a profile routing refuses gets no
    unlock page there either. A refusal was only logged, and the person's click did nothing: it is shown now in the
-   window of the tab the menu was opened in, with the message the pages show for it (err_*, lib/ui.js errorText). A
+   window that tab is in by then (only logged if it was closed meanwhile), with the message the pages show for it (err_*, lib/ui.js errorText). A
    message that is not one of the Shell's codes is sent as "unexpected", which showRefusal's schema takes. */
 
 const CODE = /^[a-z][a-z-]{0,63}$/;
