@@ -2877,6 +2877,35 @@ class InterruptedMigrationTest(StorageCase):
             self.assert_left(path, written, mounted=False)
             self.assertIsNone(prof.running_pid())  # unchanged without `strict`: an unreadable lock is still none there
 
+    def test_a_lock_request_leaves_the_bare_folder_of_an_engine_writable(self):
+        """#1054, the last comment: a protection stopped after mount() made the bare folder P writable (0700) for
+        fusermount and before the volume was mounted, and an engine started on that P took its lock. A lock request
+        goes on past the undo's refusal (`in-use`), and Container.secure_if_locked() made P 0500 under that engine,
+        which could then no longer create or replace a file in its profile folder. Now the folder stays as it is while
+        its lock names a live engine, and is made read-only once that engine is gone."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        subprocess.run(["fusermount3", "-u", str(path)], check=True, capture_output=True)
+        os.chmod(path, 0o700)  # as mount() leaves it for fusermount, before the volume is there
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        prof = profile.Profile(name="work", path=path)
+        events = []
+        with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
+            for request in (lambda: profiles.container(prof, closing=True), lambda: profiles.lock(prof)):
+                request()
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+                self.assertEqual(written.read_text(), "written by the session")
+                self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+                self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+        self.assertIn(("vault.bare-folder-in-use", {}), events)
+        lock.unlink()
+        lock.symlink_to("127.0.1.1:+999999")  # the engine is gone, and its lock stays behind (a crash)
+        with mock.patch.object(profiles, "recover_interrupted", return_value=None):  # the folder's mode alone
+            box = profiles.container(prof, closing=True)
+        self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
+
     def test_a_volume_whose_daemon_died_is_undone_as_before(self):
         """#1043 review, round 3: the protection's volume left mounted at P and its gocryptfs daemon gone, P/lock reads
         ENOTCONN. That was taken for a lock that cannot be read and the undo refused, until the dead mount was removed
@@ -3613,6 +3642,157 @@ class EncryptedProfileTest(StorageCase):
         status = json.loads(self.nulavio("vault", "status", "home", "--json").stdout)[0]
         self.assertTrue(status["locked"])
         self.assertEqual(self.nulavio("vault", "unlock", "home", "--password-stdin", stdin="nope\n").returncode, 1)
+
+
+class UnreadableEngineLockTest(StorageCase):
+    """#1054: an engine's lock in the mounted volume that cannot be read (os.readlink of P/lock failing with EIO, as in
+    a damaged volume). The watcher and "lock on exit" took it for no engine and detached the volume under the engine
+    still using it. Now it counts as an engine for one more grace period, and then the volume is detached as before,
+    with `vault.autolock-unreadable-lock` logged once (option 3, the maintainer's decision)."""
+
+    GRACE = 1.5
+
+    def setUp(self):
+        super().setUp()
+        self.failing = threading.Event()  # set: os.readlink of the profile's lock fails
+        self.code = errno.EIO
+        self.events: list = []
+
+    def open_profile(self, name: str) -> tuple[profile.Profile, Path]:
+        """A protected profile, unlocked, with a live engine's lock in its volume: this test's own process, which
+        started before the lock was made (Profile.running_pid). Its lock reads until `failing` is set."""
+        prof, _ = self.encrypted_profile(name)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        lock = prof.path / "lock"
+        lock.symlink_to(f"127.0.1.1:+{os.getpid()}")
+        real = os.readlink
+
+        def readlink(target, *args, **kwargs):
+            if self.failing.is_set() and Path(target) == lock:
+                raise OSError(self.code, os.strerror(self.code), str(target))
+            return real(target, *args, **kwargs)
+
+        for patcher in (
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(log, "event", lambda name, **fields: self.events.append((name, fields))),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return prof, lock
+
+    def watcher(self, prof: profile.Profile, grace: float) -> tuple[list, threading.Thread]:
+        """The watcher, started and past a look that saw the engine."""
+        seen = threading.Event()
+        real_running_pid = prof.running_pid
+
+        def running_pid(**kwargs):
+            pid = real_running_pid(**kwargs)
+            if pid:
+                seen.set()
+            return pid
+
+        prof.running_pid = running_pid
+        result: list = []
+        thread = threading.Thread(target=lambda: result.append(profiles.autolock(prof, grace=grace, poll=0.05)), daemon=True)
+        thread.start()
+        self.assertTrue(seen.wait(10), "the watcher never saw the engine")
+        return result, thread
+
+    def assert_mounted_for(self, box: storage.Container, seconds: float) -> None:
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            self.assertTrue(box.mounted(), "the volume was detached while the engine's lock could not be read")
+            time.sleep(0.05)
+
+    def unreadable_events(self) -> list:
+        return [fields for name, fields in self.events if name == "vault.autolock-unreadable-lock"]
+
+    def test_the_watcher_waits_one_more_grace_period_then_detaches(self):
+        prof, _lock = self.open_profile("damaged")
+        box = storage.Container(prof.path)
+        result, thread = self.watcher(prof, self.GRACE)
+        self.failing.set()
+        started = time.monotonic()
+        self.assert_mounted_for(box, self.GRACE * 0.7)
+        thread.join(30)
+        self.assertEqual(result, ["closed"])
+        self.assertGreaterEqual(time.monotonic() - started, self.GRACE)
+        self.assertFalse(box.mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        self.assertEqual(self.unreadable_events(), [{"profile": "damaged", "code": "EIO"}])
+
+    def test_a_lock_that_reads_again_keeps_the_volume_while_its_engine_runs(self):
+        prof, lock = self.open_profile("passing")
+        box = storage.Container(prof.path)
+        result, thread = self.watcher(prof, self.GRACE)
+        self.failing.set()
+        self.assert_mounted_for(box, self.GRACE * 0.5)
+        self.failing.clear()  # a passing read error: the engine is still there
+        self.assert_mounted_for(box, self.GRACE)
+        self.assertTrue(thread.is_alive())
+        lock.unlink()  # the engine is gone
+        thread.join(30)
+        self.assertEqual(result, ["closed"])
+        self.assertFalse(box.mounted())
+        self.assertEqual(self.unreadable_events(), [])
+
+    def test_lock_on_exit_waits_one_more_grace_period_then_detaches(self):
+        prof, _lock = self.open_profile("on-exit")
+        box = storage.Container(prof.path)
+        self.failing.set()
+        outcome: list = []
+
+        def lock_on_exit():
+            try:
+                profiles.lock(prof, after_exit=True)
+                outcome.append("locked")
+            except Exception as exc:  # what the end of a supervised run would print (cli.py)
+                outcome.append(exc)
+
+        with mock.patch.object(profiles, "AUTOLOCK_GRACE", self.GRACE):
+            started = time.monotonic()
+            thread = threading.Thread(target=lock_on_exit, daemon=True)
+            thread.start()
+            self.assert_mounted_for(box, self.GRACE * 0.7)
+            thread.join(30)
+        self.assertEqual(outcome, ["locked"])  # not "opened again while it was being locked"
+        self.assertGreaterEqual(time.monotonic() - started, self.GRACE)
+        self.assertFalse(box.mounted())
+        self.assertEqual(self.unreadable_events(), [{"profile": "on-exit", "code": "EIO"}])
+
+    def test_a_volume_whose_daemon_died_is_detached_at_once(self):
+        """ENOTCONN through the profile's own volume alone at P: its gocryptfs daemon is gone and nothing in it can be
+        used, so no grace period is waited (as recover_interrupted() takes it, #1043 review, round 3)."""
+        prof, _lock = self.open_profile("dead")
+        box = storage.Container(prof.path)
+        self.code = errno.ENOTCONN
+        result, thread = self.watcher(prof, 60.0)
+        started = time.monotonic()
+        self.failing.set()
+        thread.join(30)
+        self.assertEqual(result, ["closed"])
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertFalse(box.mounted())
+        self.assertEqual(self.unreadable_events(), [])
+
+    def test_an_unreadable_lock_in_the_bare_folder_does_not_keep_it_writable(self):
+        """secure_if_locked() cannot wait a grace period: a lock in the bare folder that cannot be read is no engine
+        there, and the folder is made read-only as before (#1054)."""
+        prof, _ = self.encrypted_profile("bare")
+        box = storage.Container(prof.path)
+        os.chmod(box.mountpoint, 0o700)
+        lock = box.mountpoint / "lock"
+        lock.symlink_to(f"127.0.1.1:+{os.getpid()}")
+        real = os.readlink
+
+        def readlink(target, *args, **kwargs):
+            if Path(target) == lock:
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
+            return real(target, *args, **kwargs)
+
+        with mock.patch.object(os, "readlink", readlink):
+            profiles.container(prof)
+        self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
 
 
 class SupervisedRunTest(StorageCase):
@@ -4365,9 +4545,9 @@ class HelperApiTest(StorageCase):
         looks = []
         real_running_pid = prof.running_pid
 
-        def running_pid():
+        def running_pid(**kwargs):
             looks.append(1)
-            return real_running_pid()
+            return real_running_pid(**kwargs)
 
         prof.running_pid = running_pid
         unmounting = threading.Event()
@@ -4442,8 +4622,8 @@ class HelperApiTest(StorageCase):
         first_look = threading.Event()
         real_running_pid = prof.running_pid
 
-        def running_pid():
-            pid = real_running_pid()
+        def running_pid(**kwargs):
+            pid = real_running_pid(**kwargs)
             first_look.set()
             return pid
 

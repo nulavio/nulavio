@@ -274,10 +274,19 @@ class Container:
         the mode of P.vault/cipher: a chmod by path just after another request unlocked the profile would leave its
         encrypted folder read-only, and every later unlock a profile the engine cannot write to (#620). With a volume
         mounted, nothing is changed: mount() left the folder underneath it read-only. A path handle (O_PATH), changed
-        through /proc: it needs no read permission on the folder, as a chmod by path did not (#783 review)."""
+        through /proc: it needs no read permission on the folder, as a chmod by path did not (#783 review).
+
+        Nor while an engine's lock in the bare folder names a live engine (Profile.running_pid): one started on the
+        folder while it was writable (a protection stopped between making it writable for fusermount and the mount)
+        would no longer create or replace a file in its profile, and the session breaks; the folder is made read-only
+        once that engine is gone, at the next launcher call (#1054). A lock that cannot be read is no engine here: a
+        single look cannot wait a grace period, so the folder is made read-only as before."""
         bare = os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev:
+                if profile.Profile(name=self.mountpoint.name, path=self.mountpoint).running_pid():
+                    log.event("vault.bare-folder-in-use")
+                    return
                 os.chmod(f"/proc/self/fd/{bare}", LOCKED_MODE)  # the handle's folder, also if a volume is mounted on it now
         finally:
             os.close(bare)
