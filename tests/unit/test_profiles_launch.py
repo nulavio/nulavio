@@ -130,6 +130,97 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-agent-headline", "password": False}], case)
                 self.assertEqual(case["logged"], ["Nulavio chooser: launch agent-window"], case)
 
+    def test_an_unlocked_profile_with_nothing_staged_starts_without_the_vault_s_tools(self):
+        case = self.cases["unlocked"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+
+    def test_an_interrupted_protection_is_settled_by_the_helper_before_the_profile_starts(self):
+        """#1023: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
+        written) or as unlocked (a launcher killed during the copy, its volume still mounted at P) went straight to the
+        engine. The helper's `status` settles the protection first; once undone, the profile is read again and starts."""
+        for name in ("staged_plain_undone", "staged_unlocked_undone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["helper"], ["status"], case)
+                self.assertFalse(case["staged"], case)
+                self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+
+    def test_an_interrupted_protection_the_helper_does_not_settle_is_never_started(self):
+        """Left as it was (another run holds the protection's lock), refused (another file system at P) or with the
+        Vault's tools missing: a notice, and no engine on P or on the half-copied volume."""
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        expected = {
+            "staged_plain_running": migrating,
+            "staged_unlocked_running": migrating,
+            "staged_plain_refused": migrating,
+            "staged_unlocked_refused": migrating,
+            "staged_tools_missing": [{"headline": "nulavio-chooser-unavailable-headline", "password": False}],
+        }
+        for name, dialogs in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["helper"], ["status"], case)
+                self.assertEqual((case["answer"], case["dialogs"]), (False, dialogs), case)
+                self.assertTrue(case["staged"], case)
+
+    def test_a_protection_stopped_before_its_key_file_was_written_is_settled_too(self):
+        """#1028 review: `P.vault` made, its key file not yet written, the files in staging. The lock state cannot be read
+        there, and the chooser refused before it looked for staging, every time; staging is looked for first now."""
+        case = self.cases["staged_keyless_undone"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+
+    def test_a_protection_that_finishes_while_the_chooser_looks_never_starts_the_locked_folder(self):
+        """#1028 review: read as unlocked (the copy's volume mounted), then finished (unmounted, staging removed) before
+        staging was looked for, the profile started on its locked folder. Finished during `status`, the stale unlocked
+        answer then sent the person back as unreadable: the profile is read again and its secret asked for."""
+        case = self.cases["staged_unlocked_finished_on_read"]
+        self.assertEqual(case["answer"], False, case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-migrating-headline", "password": False}], case)
+        case = self.cases["staged_unlocked_finished_meanwhile"]
+        self.assertEqual((case["helper"], case["staged"]), (["status", "status"], False), case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
+        self.assertEqual(case["answer"], False, case)  # the person went back
+
+    def test_a_staged_profile_that_is_already_open_is_reused_without_the_helper(self):
+        """#1028 review, round 2: with the profile open already (the Shell's menus started it, #1033), `status` undid the
+        protection under the live engine: it unmounted and deleted P and lost what the session wrote. On main the click
+        only reused the instance; it does so again, and the helper is not asked. A lock left by a crash is no engine."""
+        for name in ("staged_plain_open", "staged_unlocked_open"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+                self.assertTrue(case["staged"], case)
+        case = self.cases["staged_plain_stale_lock"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+        case = self.cases["staged_file_open"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        # Only the staged step is skipped: read as locked, it is asked for its secret as on main.
+        case = self.cases["staged_locked_open"]
+        self.assertEqual(case["helper"], ["status"], case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
+        self.assertEqual(case["answer"], False, case)  # the person went back
+
+    def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
+        """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and
+        renames it there. A file or a link there is not a protection's: refused with the notice, the helper not asked."""
+        for name in ("staged_file", "staged_link"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["reads"]), (False, [], 0), case)
+                self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-migrating-headline", "password": False}], case)
+                self.assertTrue(case["staged"], case)
+
+    def test_the_unfinished_protection_notice_names_no_command_that_misses_the_profile(self):
+        """#1028 review: bare `nulavio vault status` settles only the launcher's own profiles, not one made in the browser,
+        and run on a staging path that is not a folder it would undo through it. The notice names no command."""
+        for locale in ("en-US", "pt-BR"):
+            with self.subTest(locale):
+                text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+                line = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-migrating ="))
+                self.assertNotIn("nulavio vault", line)
+
 
 @requires_node
 class AgentEngineProfilePagesTest(unittest.TestCase):
