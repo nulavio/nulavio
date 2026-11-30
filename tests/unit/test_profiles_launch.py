@@ -559,6 +559,30 @@ class ChooserLaunchTest(unittest.TestCase):
         case = self.cases["staged_plain_fork_child"]
         self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
 
+    def test_another_executable_is_dropped_only_when_it_names_no_profile_and_reads_whole(self):
+        """#1074 review, round 4. On main the Shell took any live process for the engine. Another executable (a renamed
+        engine, a wrapper) that started after the lock stays the engine now unless it shows it is not this profile's:
+        kept when an argument is not UTF-8 (an alias of P whose name has such a byte), when it spells P another way
+        (`P/.`, `P/`, a link to P), and when it names another profile (that profile may be P under a link, and keeping
+        it fails closed, as main did). Only one that names no profile, every argument decoded, is a later process, and
+        the staged profile is settled: a dangling `--profile` names none."""
+        for name in (
+            "staged_plain_renamed_lossy",
+            "staged_plain_renamed_dot",
+            "staged_plain_renamed_slash",
+            "staged_plain_renamed_link",
+            "staged_plain_renamed_other",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        for name in ("staged_plain_renamed_no_profile", "staged_plain_renamed_dangling"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
+
     def test_an_unfinished_copy_s_volume_is_never_started_on_a_lock_that_names_a_live_process(self):
         """#1096 review, round 3: read as unlocked beside staging, P is the protection's copy, still mounted. A lock
         copied into it from a crashed engine whose PID another process got (#1052) read as an open engine, and once the

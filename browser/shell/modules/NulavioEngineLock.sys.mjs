@@ -7,7 +7,8 @@
    The engine's lock in the profile's folder, a symbolic link "<ip>:+<pid>" on Linux, names the process that made
    it, and outlives an engine that crashed. The Shell's two readers of that lock, the chooser's (chooser.mjs) and the
    profile menus' (NulavioProfiles), both ask this module, so they cannot read it apart. It reads it as the launcher
-   does (launcher/nulavio_launcher/profile.py: Profile.running_pid, _exited, _reused_pid), from /proc:
+   does (launcher/nulavio_launcher/profile.py: Profile.running_pid, _exited, _reused_pid), from /proc, except for an
+   executable that is not an engine's, which it keeps more often (laterProcess):
 
    - no lock, a lock that cannot be read, or one naming a process that is not there: no engine;
    - a process that exited and was not reaped yet (a zombie, state Z) is gone, unless it is a thread-group leader
@@ -18,13 +19,18 @@
      the engine of another profile (its
      command line names another existing profile folder, an absolute path, the first `-profile` or `--profile` as the
      engine reads it, and that folder's own lock names this same process and was made after it started), or any other
-     executable that names this profile's folder. The start time alone is not enough: a step of the wall clock moves
-     it. The command line alone is not either: a link it names may lead elsewhere now, and XRE_PROFILE_PATH (a
-     restart) overrides it.
+     executable (a renamed engine, a wrapper) whose command line may open a profile: one that names any profile, this
+     one or another, by `-profile` or `--profile` or as this folder's own argument, or that has an argument that is
+     not UTF-8 (it cannot be compared). The start time alone is not enough: a step of the wall clock moves it. The
+     command line alone is not either: a link it names may lead elsewhere now, and XRE_PROFILE_PATH (a restart)
+     overrides it.
 
    Whatever cannot be read about a live process keeps it for the engine, as the launcher does: a live engine is
    never taken for gone. An engine started without its profile in its command line (the engine's start-up chooser,
-   its default profile) cannot be told apart from one of another profile, so either stays this profile's engine. */
+   its default profile) cannot be told apart from one of another profile, so either stays this profile's engine.
+   Another executable that names no profile, every argument decoded, is the one case dropped on what its command
+   line lacks: a program that got the crashed engine's PID (#1052). A renamed engine on its default profile, or one
+   started by a profile's name (`-P`), reads so too: `-P` is not looked for, as any program's `-p` would match it. */
 
 /** The executable names of the engine, as the launcher's ENGINE_NAMES. */
 const ENGINE_NAMES = new Set(["nulavio", "nulavio-bin", "firefox", "firefox-bin"]);
@@ -216,15 +222,18 @@ function executablePath(target) {
 }
 
 /** Whether a process that started after the lock was made (at `started`, in ms) is a later one: not this profile's
-    engine. `fields`: its /proc/<pid>/stat (statFields). Any other executable is this profile's when its command line
-    names the folder: as an argument of its own, or as the value of its first `--profile=` (#1074 review). */
+    engine. `fields`: its /proc/<pid>/stat (statFields). Any other executable is a later one only on positive evidence
+    that it is not this profile's engine: every argument decoded, and none names a profile. One that names this folder
+    (an argument of its own, its first `--profile=`), names it another way (`P/.`, a link to it), names another
+    profile, or has an argument that is not UTF-8 stays the engine, as any live process did on main (#1074 review,
+    round 4). The launcher's `_reused_pid` still compares the folder literally, as on main (#1083). */
 async function laterProcess(pid, path, started, fields) {
   const exe = executablePath(file(`/proc/${pid}/exe`).target);
   const argv = await commandLine(pid);
   if (ENGINE_NAMES.has(PathUtils.filename(exe))) {
     return engineChild(argv, exe, fields[6]) || anotherProfilesEngine(argv, path, pid, started);
   }
-  return !argv.includes(path) && profileArgument(argv) !== path;
+  return !argv.includes(null) && !argv.includes(path) && profileArgument(argv) === null;
 }
 
 /**

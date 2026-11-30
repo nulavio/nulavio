@@ -378,6 +378,8 @@ const INSTALLED = "/opt/my -contentproc build/nulavio-bin";
 const REMOVED = "/opt/old -contentproc build/nulavio-bin"; // an engine's executable that an update removed
 const TITLE = `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27103 -parentBuildID 20261127145149 4000 tab`;
 const PERSONAL_LOSSY = "/profiles/personal\uFFFD";
+const RENAMED = "/opt/custom/mybrowser"; // an engine built or installed under another executable name
+const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
 const PROCESSES_OTHER = () => ({
   comm: "nulavio-bin",
   state: "S",
@@ -455,6 +457,25 @@ const PROCESSES = {
   // A Firefox on its default profile whose executable an update replaced, beside a file named "firefox (deleted)":
   // the Shell cannot tell it from that file's own process, and keeps it for the engine.
   deleted_beside_literal: { comm: "firefox", state: "S", threads: 60, age: later, exe: "/opt/tools/firefox (deleted)", argv: ["firefox"] },
+  // #1074 review, round 4. Another executable (a renamed engine) stays the engine unless it shows it is not P's: as on
+  // main, which kept any live process. Kept: an argument that is not UTF-8 (here its profile's, an alias of P whose
+  // name has the byte 0xFF), P spelled another way (`P/.`, `P/`, a link to P), another profile Q named. Not kept: no
+  // profile named, every argument decoded, a dangling `--profile` included (it names none).
+  renamed_lossy: {
+    comm: "mybrowser",
+    state: "S",
+    threads: 60,
+    age: later,
+    exe: RENAMED,
+    argv: [],
+    cmdline: new Uint8Array([...new TextEncoder().encode("mybrowser\0--profile\0/profiles/caf"), 0xff, 0]),
+  },
+  renamed_dot: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", `--profile=${profile.path}/.`] },
+  renamed_slash: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "--profile", `${profile.path}/`] },
+  renamed_link: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "-profile", LINK_TO_PATH] },
+  renamed_other: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "--profile", "/profiles/personal"] },
+  renamed_no_profile: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "--new-window", "https://example.org"] },
+  renamed_dangling: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "--profile"] },
   // An engine whose second argument is U+FEFF then "-contentproc": no child process (decoded, the mark was dropped).
   bom: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [ENGINE, "\uFEFF-contentproc", "4000", "tab"] },
   // The engine itself, reaped while its /proc files are read (they are gone by then).
@@ -491,6 +512,7 @@ async function launch({
   state.files.set(PERSONAL_LOSSY, "folder"); // and one whose name ends in U+FFFD
   state.files.set("/opt/tools/firefox (deleted)", "file");
   state.files.set(INSTALLED, "file");
+  state.files.set(LINK_TO_PATH, "link");
   state.files.set(profile.path, "folder");
   if (keyless) {
     state.files.set(`${profile.path}.vault`, "folder"); // P.vault made, its key file not written yet
@@ -655,6 +677,14 @@ const cases = {
   staged_plain_custom_inline: () => launch({ staged: true, settle: undone, engine: "custom_inline" }),
   staged_plain_deleted_beside_literal: () => launch({ staged: true, settle: undone, engine: "deleted_beside_literal" }),
   staged_plain_bom: () => launch({ staged: true, settle: undone, engine: "bom" }),
+  // #1074 review, round 4.
+  staged_plain_renamed_lossy: () => launch({ staged: true, settle: undone, engine: "renamed_lossy" }),
+  staged_plain_renamed_dot: () => launch({ staged: true, settle: undone, engine: "renamed_dot" }),
+  staged_plain_renamed_slash: () => launch({ staged: true, settle: undone, engine: "renamed_slash" }),
+  staged_plain_renamed_link: () => launch({ staged: true, settle: undone, engine: "renamed_link" }),
+  staged_plain_renamed_other: () => launch({ staged: true, settle: undone, engine: "renamed_other" }),
+  staged_plain_renamed_no_profile: () => launch({ staged: true, settle: undone, engine: "renamed_no_profile" }),
+  staged_plain_renamed_dangling: () => launch({ staged: true, settle: undone, engine: "renamed_dangling" }),
   staged_unreadable_open: () => launch({ staged: "unreadable", engine: "running" }),
 };
 
