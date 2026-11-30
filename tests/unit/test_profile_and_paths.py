@@ -594,23 +594,34 @@ class ProfileTest(TempHome):
         os.utime(lock, (made, made), follow_symlinks=False)
         self.assertEqual(prof.running_pid(), engine.pid)
 
-    def later_process(self, exe: str, argv: list[str], profile_dir: Path) -> bool:
-        """_reused_pid for a process started after the lock, whose executable and command line are these."""
+    def later_process(self, exe: str, argv: list[str], profile_dir: Path, *, exe_file: str | None = None) -> bool:
+        """_reused_pid for a process started after the lock, a minute ago, whose executable (/proc/<pid>/exe's target,
+        and the file it is: `exe_file`, or a deleted one) and command line are these."""
         lock = Path(self._tmp.name) / "lock"
         lock.touch()
         cmdline = b"\0".join(os.fsencode(arg) for arg in argv) + b"\0"
         real = Path.read_bytes
         real_readlink = os.readlink
+        real_stat = os.stat
 
         def read_bytes(path):
             return cmdline if str(path) == "/proc/4242/cmdline" else real(path)
 
-        def readlink(path):
-            return exe if str(path) == "/proc/4242/exe" else real_readlink(path)
+        def readlink(path, *args, **kwargs):
+            return exe if str(path) == "/proc/4242/exe" else real_readlink(path, *args, **kwargs)
+
+        def stat(path, *args, **kwargs):
+            if str(path) == "/proc/4242/exe":
+                if exe_file is None:
+                    raise FileNotFoundError(path)
+                return real_stat(exe_file)
+            return real_stat(path, *args, **kwargs)
 
         with (
             mock.patch.object(profile, "_started_after", return_value=True),
+            mock.patch.object(profile, "_start_time", return_value=time.time() - 60),
             mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "stat", stat),
             mock.patch.object(Path, "read_bytes", read_bytes),
         ):
             return profile._reused_pid(4242, lock, profile_dir)
@@ -683,10 +694,87 @@ class ProfileTest(TempHome):
         # An executable whose own name ends in " (deleted)" is there: it is no engine an update replaced.
         literal = base / "firefox (deleted)"
         literal.touch()
-        self.assertTrue(self.later_process(str(literal), ["firefox (deleted)"], mine))
+        self.assertTrue(self.later_process(str(literal), ["firefox (deleted)"], mine, exe_file=str(literal)))
         # A process that is no engine stays another one unless it runs on this profile (audit V7, #942), as before.
         self.assertTrue(self.later_process("/usr/bin/python3", ["python3", "--profile", str(other)], mine))
         self.assertFalse(self.later_process("/usr/bin/wrapper", ["wrapper", "--profile", str(mine)], mine))
+
+    def test_only_positive_evidence_makes_a_live_engine_another_one(self):
+        """#1074 review, round 2: what made a live engine no engine of this profile was the absence of something, and
+        the undo of an interrupted protection then ran under it (I9). It stays the engine now when:
+        - it was run with no argument by a path holding " -contentproc " that is not its executable's path (a relative
+          one, resolved in another folder; one an update removed): a fork server's child's one string starts with its
+          own executable's path, as the engine starts its children by it;
+        - another profile's lock names its PID but was made before it started: a stale lock of the crashed process
+          that had the PID before;
+        - the link its command line names leads to another folder while that folder is compared and back to this one
+          when the lock is read: the lock is read in the folder that was compared;
+        - it is a Firefox whose executable an update replaced, beside a file named "firefox (deleted)": that file is not
+          its executable (compared as files).
+        Any other executable is this profile's by `--profile=<folder>` too."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        mine.mkdir()
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        installed = base / "my -contentproc build" / "nulavio-bin"
+        installed.parent.mkdir()
+        installed.touch()
+        removed = str(base / "old -contentproc build" / "nulavio-bin")
+        with self.subTest("run by a relative path"):
+            self.assertFalse(self.later_process(str(installed), ["./my -contentproc build/nulavio-bin"], mine))
+        with self.subTest("run by a path an update removed"):
+            self.assertFalse(self.later_process(f"{removed} (deleted)", [removed], mine))
+        # A fork server's child of an engine an update replaced is still a child.
+        with self.subTest("a child of a replaced engine"):
+            self.assertTrue(self.later_process(f"{engine} (deleted)", [f"{engine} -contentproc -childID 3 4242 tab"], mine))
+
+        stale = base / "stale"
+        stale.mkdir()
+        (stale / "lock").symlink_to("127.0.0.1:+4242")
+        made = time.time() - 3600  # an hour ago; the process started a minute ago
+        os.utime(stale / "lock", (made, made), follow_symlinks=False)
+        with self.subTest("another profile's stale lock"):
+            self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(stale)], mine))
+
+        (mine / "lock").symlink_to("127.0.0.1:+4242")  # this profile's engine's own lock
+        elsewhere = base / "elsewhere"
+        elsewhere.mkdir()
+        alias = base / "alias"
+        alias.symlink_to(elsewhere)
+        real_samefile, real_fstat = os.path.samefile, os.fstat
+
+        def back_to_mine():
+            alias.unlink()
+            alias.symlink_to(mine)
+
+        def samefile(*args):
+            try:
+                return real_samefile(*args)
+            finally:
+                back_to_mine()
+
+        def fstat(*args):
+            try:
+                return real_fstat(*args)
+            finally:
+                back_to_mine()
+
+        with (
+            self.subTest("a link retargeted while it is read"),
+            mock.patch.object(os.path, "samefile", samefile),
+            mock.patch.object(os, "fstat", fstat),
+        ):
+            self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(alias)], mine))
+
+        literal = base / "firefox (deleted)"
+        literal.touch()
+        replaced = base / "replaced"
+        replaced.touch()
+        with self.subTest("replaced, beside a file of the literal name"):
+            self.assertFalse(self.later_process(str(literal), ["firefox"], mine, exe_file=str(replaced)))
+        # Not an engine's name: this profile's by `--profile=` (#1074 review; already so on main for the other forms).
+        with self.subTest("another name, --profile="):
+            self.assertFalse(self.later_process("/opt/custom/mybrowser", ["mybrowser", f"--profile={mine}"], mine))
 
     def wait_for_state(self, pid: int, state: str, threads: int) -> None:
         """Waits until /proc shows `pid` in that state with that many threads (it gets there on its own)."""

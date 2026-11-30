@@ -58,7 +58,8 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
 
     An engine executable (`ENGINE_NAMES`) is taken for this profile's engine unless it shows it is not (#1052): a
     browser's child process (`-contentproc`: the engine that made the lock is its parent, never a child), or the engine
-    of another profile (`_another_profiles_engine`: its command line names that folder, whose own lock names it). One
+    of another profile (`_another_profiles_engine`: its command line names that folder, whose own lock names it and was
+    made after it started). One
     that names no profile (started by the engine's own start-up chooser, or on its default profile) or a path that
     cannot be told apart from this one stays the engine: a Firefox or Nulavio of another profile started that way
     still holds the undo of an interrupted protection back until it exits.
@@ -66,36 +67,49 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
     if not _started_after(pid, lock):
         return False
     try:
-        exe = _executable_name(os.readlink(f"/proc/{pid}/exe"))
+        exe = _executable_path(pid)
         # Read as paths are: a profile directory whose name is not UTF-8 keeps its bytes (#942).
         argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).split("\0")
     except OSError:
         return False
-    if exe in ENGINE_NAMES:
-        return _engine_child(argv) or _another_profiles_engine(argv, profile_dir, pid)
-    return str(profile_dir) not in argv
+    if Path(exe).name in ENGINE_NAMES:
+        return _engine_child(argv, exe) or _another_profiles_engine(argv, profile_dir, pid)
+    # Any other executable is this profile's when it names the folder, as an argument or by `--profile=` (#1074 review).
+    return str(profile_dir) not in argv and _profile_argument(argv) != str(profile_dir)
 
 
 _DELETED = " (deleted)"
 
 
-def _executable_name(target: str) -> str:
-    """The name of a process's executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable was
-    replaced (a package update) while the process ran; an executable whose own name ends so is still there."""
-    if target.endswith(_DELETED) and not os.path.lexists(target):
-        target = target.removesuffix(_DELETED)
-    return Path(target).name
+def _executable_path(pid: int) -> str:
+    """The path of process `pid`'s executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable
+    was replaced (a package update) while the process ran, and is taken off, unless the file of that literal name is
+    the process's executable (compared as files): an executable whose own name ends so. A file of that name beside a
+    replaced executable is not (#1074 review)."""
+    exe = f"/proc/{pid}/exe"
+    target = os.readlink(exe)
+    if target.endswith(_DELETED):
+        try:
+            literal, running = os.stat(target), os.stat(exe)
+            if (literal.st_dev, literal.st_ino) == (running.st_dev, running.st_ino):
+                return target
+        except OSError:
+            pass
+        return target.removesuffix(_DELETED)
+    return target
 
 
-def _engine_child(argv: list[str]) -> bool:
+def _engine_child(argv: list[str], exe: str) -> bool:
     """Whether an engine's command line is one of its child processes' (content, the fork server's), never the
-    parent that holds a profile's lock. The engine starts them as `<executable> -contentproc ...`; a child forked by
-    the fork server rewrites its title to that same line, as one string with nothing after it (SetProcessTitle), which
-    is no file. An engine installed in a folder whose name holds " -contentproc " is not one (#1074 review)."""
+    parent that holds a profile's lock. The engine starts them as `<executable> -contentproc ...`, by its own
+    executable's path (GetPathToBinary, from /proc/self/exe); a child forked by the fork server rewrites its title to
+    that same line, as one string with nothing after it (SetProcessTitle), which is no file. So the one string starts
+    with `exe`, the process's executable, and " -contentproc ": an engine run by another path (relative, removed, in a
+    folder whose name holds " -contentproc ") is not one (#1074 review)."""
     if len(argv) > 1 and argv[1] == "-contentproc":
         return True
     title = argv[0]
-    return " -contentproc " in f"{title} " and not any(argv[1:]) and not os.path.lexists(title)
+    return f"{title} ".startswith(f"{exe} -contentproc ") and not any(argv[1:]) and not os.path.lexists(title)
 
 
 def _profile_argument(argv: list[str]) -> str | None:
@@ -118,20 +132,32 @@ def _profile_argument(argv: list[str]) -> str | None:
 def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int) -> bool:
     """Whether process `pid` is the engine of another profile than `profile_dir`: its command line opens an existing
     folder (an absolute path) that is not this one (compared as files, so a link or another spelling of this folder is
-    this one), and that folder's own lock names `pid`. The command line alone is not enough (#1074 review): a link it
-    names may lead to another folder now than when the engine started, and an engine restarted with XRE_PROFILE_PATH
-    runs that profile whatever its command line says. Anything less certain (no profile named, a relative path, one
-    that cannot be read, a lock that names another process) is not."""
+    this one), and that folder's own lock names `pid` and was made after it started (with the same slack as
+    `_started_after`). The command line alone is not enough (#1074 review): a link it names may lead to another folder
+    now than when the engine started, and an engine restarted with XRE_PROFILE_PATH runs that profile whatever its
+    command line says. The PID alone is not either: that folder's lock may be a stale one, made by the crashed process
+    that had the PID before. The folder is opened once, and its lock read in what was opened: a link retargeted
+    meanwhile does not change which folder's lock it is. Anything less certain (no profile named, a relative path, one
+    that cannot be read, a lock that names another process or is older than it, a time that cannot be read) is not."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
         return False
     try:
-        if not Path(named).is_dir() or os.path.samefile(named, profile_dir):
-            return False
-        match = re.search(r":\+(\d+)$", os.readlink(Path(named) / "lock"))
+        folder = os.open(named, os.O_PATH | os.O_DIRECTORY)
     except OSError:
         return False
-    return bool(match) and int(match.group(1)) == pid
+    try:
+        there, mine = os.fstat(folder), os.stat(profile_dir)
+        if (there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino):
+            return False
+        match = re.search(r":\+(\d+)$", os.readlink("lock", dir_fd=folder))
+        made = os.stat("lock", dir_fd=folder, follow_symlinks=False).st_mtime
+        started = _start_time(pid)
+    except (OSError, ValueError, IndexError):
+        return False
+    finally:
+        os.close(folder)
+    return bool(match) and int(match.group(1)) == pid and started <= made + 2.0
 
 
 def _stat_fields(pid: int) -> list[str]:
@@ -140,13 +166,17 @@ def _stat_fields(pid: int) -> list[str]:
     return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
 
 
+def _start_time(pid: int) -> float:
+    """When process `pid` started, in seconds since the epoch by the wall clock now; raises what reading /proc raises."""
+    started_ticks = int(_stat_fields(pid)[19])  # field 22, starttime, in clock ticks after boot
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    return time.time() - uptime + started_ticks / os.sysconf("SC_CLK_TCK")
+
+
 def _started_after(pid: int, lock: Path) -> bool:
     """Whether process `pid` started after the lock was made (by the wall clock)."""
     try:
-        started_ticks = int(_stat_fields(pid)[19])  # field 22, starttime, in clock ticks after boot
-        uptime = float(Path("/proc/uptime").read_text().split()[0])
-        started = time.time() - uptime + started_ticks / os.sysconf("SC_CLK_TCK")
-        return started > os.lstat(lock).st_mtime + 2.0  # slack for clock rounding
+        return _start_time(pid) > os.lstat(lock).st_mtime + 2.0  # slack for clock rounding
     except (OSError, ValueError, IndexError):
         return False
 

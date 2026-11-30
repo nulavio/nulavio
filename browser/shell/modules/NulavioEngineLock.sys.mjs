@@ -14,11 +14,12 @@
      whose other threads still run (its thread count says so);
    - a process that started after the lock was made (by the wall clock, with 2 s of slack) is a later one that got
      the engine's PID, unless it may be this profile's engine: an engine executable that is not a child process
-     (`-contentproc`) and is not the engine of another profile (its command line names another existing profile
-     folder, an absolute path, the first `-profile` or `--profile` as the engine reads it, and that folder's own lock
-     names this same process), or any other executable that names this profile's folder. The start time alone is not
-     enough: a step of the wall clock moves it. The command line alone is not either: a link it names may lead
-     elsewhere now, and XRE_PROFILE_PATH (a restart) overrides it.
+     (`<executable> -contentproc`, its own executable's path first) and is not the engine of another profile (its
+     command line names another existing profile folder, an absolute path, the first `-profile` or `--profile` as the
+     engine reads it, and that folder's own lock names this same process and was made after it started), or any other
+     executable that names this profile's folder. The start time alone is not enough: a step of the wall clock moves
+     it. The command line alone is not either: a link it names may lead elsewhere now, and XRE_PROFILE_PATH (a
+     restart) overrides it.
 
    Whatever cannot be read about a live process keeps it for the engine, as the launcher does: a live engine is
    never taken for gone. An engine started without its profile in its command line (the engine's start-up chooser,
@@ -59,12 +60,11 @@ async function statFields(pid) {
   return text.slice(text.lastIndexOf(")") + 1).trim().split(/\s+/);
 }
 
-/** Whether the process started after the lock was made (`made`, in ms since the epoch); false when unknown. */
-async function startedAfter(fields, made) {
+/** When the process started, in ms since the epoch by the wall clock now; NaN when a field is not a number. */
+async function startTime(fields) {
   const ticks = Number(fields[19]); // field 22, starttime, in clock ticks after boot
   const uptime = Number((await procText("/proc/uptime", UPTIME_BYTES)).trim().split(/\s+/)[0]);
-  const started = Date.now() - uptime * 1000 + (ticks * 1000) / CLOCK_TICKS;
-  return started > made + SLACK_MS; // NaN (a field that is not a number) is never after
+  return Date.now() - uptime * 1000 + (ticks * 1000) / CLOCK_TICKS;
 }
 
 /** A command line, one string per argument, as /proc/<pid>/cmdline holds it (NUL after each). An argument that is
@@ -75,7 +75,8 @@ async function commandLine(pid) {
   if (bytes.length >= CMDLINE_BYTES) {
     throw new Error(`the command line of ${pid} is longer than read`);
   }
-  const strict = new TextDecoder("utf-8", { fatal: true });
+  // ignoreBOM: a leading U+FEFF is part of the argument, as the launcher reads it (#1074 review).
+  const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const argv = [];
   let start = 0;
   while (start <= bytes.length) {
@@ -98,15 +99,17 @@ async function commandLine(pid) {
 
 /** A child process of the engine (content, the fork server's): started as `<executable> -contentproc ...`, or
     retitled to that line as one string with nothing after it (the fork server's SetProcessTitle), which is no file.
-    It never holds a profile's lock. An engine installed in a folder whose name holds " -contentproc " is none. */
-function engineChild(argv) {
+    It never holds a profile's lock. The engine starts a child by its own executable's path (GetPathToBinary, from
+    /proc/self/exe), so the one string starts with `exe`, the process's executable, and " -contentproc ": an engine
+    run by another path (a relative one, one whose folder's name holds " -contentproc ") is none (#1074 review). */
+function engineChild(argv, exe) {
   if (argv.length > 1 && argv[1] === "-contentproc") {
     return true;
   }
   const title = argv[0];
   return (
     typeof title === "string" &&
-    `${title} `.includes(" -contentproc ") &&
+    `${title} `.startsWith(`${exe} -contentproc `) &&
     argv.slice(1).every(arg => arg === "") &&
     !isFile(title)
   );
@@ -159,11 +162,13 @@ function real(path) {
 }
 
 /** Whether process `pid` is the engine of another profile than `path`: its command line opens an existing profile
-    folder (an absolute path) that is not this one, links followed, and that folder's own lock names `pid`. The
-    command line alone is not enough: a link it names may lead to another folder now than when the engine started,
-    and an engine restarted with XRE_PROFILE_PATH runs that profile whatever its command line says. Anything less
-    certain is not. */
-function anotherProfilesEngine(argv, path, pid) {
+    folder (an absolute path) that is not this one, links followed, and that folder's own lock names `pid` and was
+    made after it started (`started`, in ms; with the same slack as above). The command line alone is not enough: a
+    link it names may lead to another folder now than when the engine started, and an engine restarted with
+    XRE_PROFILE_PATH runs that profile whatever its command line says. The PID alone is not either: that folder's lock
+    may be a stale one, made by the crashed process that had the PID before (#1074 review). Anything less certain,
+    and a time that cannot be read, is not. */
+function anotherProfilesEngine(argv, path, pid, started) {
   const named = profileArgument(argv);
   if (!named?.startsWith("/")) {
     return false;
@@ -175,7 +180,7 @@ function anotherProfilesEngine(argv, path, pid) {
   }
   try {
     const lock = file(PathUtils.join(there, "lock"));
-    return lock.isSymlink() && lockPid(lock.target) === pid;
+    return lock.isSymlink() && lockPid(lock.target) === pid && started <= lock.lastModifiedTimeOfLink + SLACK_MS;
   } catch {
     return false;
   }
@@ -183,23 +188,25 @@ function anotherProfilesEngine(argv, path, pid) {
 
 const DELETED = " (deleted)";
 
-/** The name of a process's executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable was
-    replaced (a package update) while the process ran; an executable whose own name ends so is still there. */
-function executableName(target) {
-  if (target.endsWith(DELETED) && !isFile(target)) {
-    return PathUtils.filename(target.slice(0, -DELETED.length));
-  }
-  return PathUtils.filename(target);
+/** The path of a process's executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable was
+    replaced (a package update) while the process ran, and is taken off. An executable whose own name ends so reads
+    the same, and a file of that name beside a replaced one does not tell them apart: only the files' identity could,
+    and the Shell's file APIs do not give it (the launcher compares them). Read as replaced, the process may still be
+    an engine, and is kept for one (#1074 review). */
+function executablePath(target) {
+  return target.endsWith(DELETED) ? target.slice(0, -DELETED.length) : target;
 }
 
-/** Whether a process that started after the lock was made is a later one: not this profile's engine. */
-async function laterProcess(pid, path) {
-  const exe = executableName(file(`/proc/${pid}/exe`).target);
+/** Whether a process that started after the lock was made (at `started`, in ms) is a later one: not this profile's
+    engine. Any other executable is this profile's when its command line names the folder: as an argument of its own,
+    or as the value of its first `--profile=` (#1074 review). */
+async function laterProcess(pid, path, started) {
+  const exe = executablePath(file(`/proc/${pid}/exe`).target);
   const argv = await commandLine(pid);
-  if (ENGINE_NAMES.has(exe)) {
-    return engineChild(argv) || anotherProfilesEngine(argv, path, pid);
+  if (ENGINE_NAMES.has(PathUtils.filename(exe))) {
+    return engineChild(argv, exe) || anotherProfilesEngine(argv, path, pid, started);
   }
-  return !argv.includes(path);
+  return !argv.includes(path) && profileArgument(argv) !== path;
 }
 
 /**
@@ -232,10 +239,11 @@ export async function engineOnProfile(path) {
     }
     // Unreadable, it throws: kept for the engine, as the launcher's _started_after keeps it.
     const made = lock.lastModifiedTimeOfLink;
-    if (!(await startedAfter(fields, made))) {
-      return true;
+    const started = await startTime(fields);
+    if (!(started > made + SLACK_MS)) {
+      return true; // NaN (a field that is not a number) is never after
     }
-    return !(await laterProcess(pid, path));
+    return !(await laterProcess(pid, path, started));
   } catch {
     // Gone meanwhile (reaped since it was seen, and its /proc files with it): no engine (#1074 review).
     try {

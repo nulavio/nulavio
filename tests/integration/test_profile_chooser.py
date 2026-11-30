@@ -654,6 +654,19 @@ class ProfileChooserTest(unittest.TestCase):
         self.assertTrue(children, "the engine runs no content process")
         self.assertEqual(readings(children[0], before()), (False, False), "a browser's child process")
         self.assertTrue(Path(f"/proc/{children[0]}").exists(), "the content process ended while it was read")
+
+        # #1074 round 2: a fork server's child is retitled to one string, which must start with its own executable's
+        # path for either reader to take it for a child. The fork server is on by default on Linux.
+        def retitled(pid: int) -> bool:
+            try:
+                return b"\0" not in Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0")
+            except OSError:
+                return False
+
+        forked = [pid for pid in children if retitled(pid)]
+        self.assertTrue(forked, "no fork server's child among the engine's content processes")
+        self.assertEqual(readings(forked[0], before()), (False, False), "a fork server's child")
+        self.assertTrue(Path(f"/proc/{forked[0]}").exists(), "the content process ended while it was read")
         other = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)

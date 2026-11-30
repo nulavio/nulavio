@@ -22,7 +22,7 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once.
 // exitOnSend: the profile's engine exits as a command line is sent to it (it does not answer, and its process is gone).
 // processes: pid -> what /proc says of it (see PROCESSES), read by the real NulavioEngineLock.
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), settle: null };
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), made: new Map(), settle: null };
 
 const service = {
   currentProfile: { id: "current" },
@@ -161,7 +161,7 @@ globalThis.Cc = {
         return state.targets.get(this.path) ?? "";
       },
       get lastModifiedTimeOfLink() {
-        return Date.now() - LOCK_AGE;
+        return state.made.get(this.path) ?? Date.now() - LOCK_AGE;
       },
     }),
   },
@@ -195,7 +195,8 @@ const PROCESSES = {
   zombie_leader: { comm: "nulavio-bin", state: "Z", threads: 59, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", PROFILE] },
   // Later processes that got the crashed engine's PID: no engine, another profile's engine, a browser's child.
   reused: { comm: "python3", state: "S", threads: 1, age: later, exe: "/usr/bin/python3.14", argv: ["python3", "-m", "http.server"] },
-  // holds: the other profile folder whose own lock names this process (it is that profile's engine).
+  // holds: the other profile folder whose own lock names this process (it is that profile's engine), made after it
+  // started.
   other_profile: {
     comm: "firefox",
     state: "S",
@@ -221,6 +222,7 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
+  state.made = new Map();
   state.files.set("/profiles/personal", "folder"); // another profile's folder
   state.files.set(PROFILE, "folder");
   if (engine) {
@@ -229,10 +231,11 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
     if (engine !== "gone") {
       state.files.set("/proc/4242", "folder");
       state.processes.set(4242, PROCESSES[engine]);
-      const holds = PROCESSES[engine].holds;
+      const { holds, age } = PROCESSES[engine];
       if (holds) {
         state.files.set(`${holds}/lock`, "link");
         state.targets.set(`${holds}/lock`, "127.0.1.1:+4242");
+        state.made.set(`${holds}/lock`, Date.now() - (age - 30e3));
       }
     }
   }

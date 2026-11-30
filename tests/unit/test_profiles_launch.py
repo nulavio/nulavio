@@ -430,8 +430,7 @@ class ChooserLaunchTest(unittest.TestCase):
         onto this profile), one installed in a folder whose name holds " -contentproc ", a wrapper whose command line
         is longer than the bound read (cut, it hid the profile), an engine whose profile argument is not UTF-8 (decoded
         with a stand-in character it named another folder), and a later process whose lock's time cannot be read. Not
-        kept: a process whose executable's own name ends in " (deleted)" (no engine that an update replaced), and the
-        engine reaped while it was read (it was kept, and the staged profile started unsettled)."""
+        kept: the engine reaped while it was read (it was kept, and the staged profile started unsettled)."""
         for name in (
             "staged_plain_retargeted",
             "staged_plain_install_path",
@@ -442,12 +441,38 @@ class ChooserLaunchTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
-        for name in ("staged_plain_literal_deleted", "staged_plain_reaped"):
+        case = self.cases["staged_plain_reaped"]
+        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
+
+    def test_only_positive_evidence_makes_a_live_process_another_one(self):
+        """#1074 review, round 2: what made a live process no engine of this profile was the absence of something, and a
+        live engine read so had its staged profile settled (the launcher's undo) under it. Kept now:
+        - an engine run with no argument by a path holding " -contentproc " that is not its executable's path (a
+          relative one, one an update removed), taken for a fork server's child; a child's one string starts with its
+          own executable's path (the engine starts its children by it), and is no file;
+        - an engine whose command line names another profile whose lock names its PID but was made before it started
+          (a stale lock of the crashed process that had that PID);
+        - an executable of another name on this profile by `--profile=<folder>`;
+        - a Firefox on its default profile whose executable an update replaced, beside a file named "firefox (deleted)".
+          The Shell cannot tell it from that file's own process (its file APIs give no file identity), so an executable
+          whose own name ends in " (deleted)" is kept too: it was settled in round 1;
+        - an engine whose second argument is U+FEFF then "-contentproc" (decoded per argument, the mark was dropped).
+        A fork server's child is still none."""
+        for name in (
+            "staged_plain_relative_title",
+            "staged_plain_removed_title",
+            "staged_plain_title_file",
+            "staged_plain_stale_other",
+            "staged_plain_custom_inline",
+            "staged_plain_deleted_beside_literal",
+            "staged_plain_literal_deleted",
+            "staged_plain_bom",
+        ):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual(
-                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
-                )
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        case = self.cases["staged_plain_fork_child"]
+        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and
