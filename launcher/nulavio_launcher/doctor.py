@@ -538,6 +538,19 @@ def check_profiles() -> list[Check]:
             )
     for folder in profile.refused_folders():  # made by an older launcher, which took a name ending in a line feed
         checks.append(Check("profile", repr(folder.name), "warn", profile.refused_folder_message(folder)))
+        if not os.path.lexists(folder):
+            continue  # only its interrupted protection's staging folder is there: said above
+        # Its ownership, mode or link still fail the check, as they did while it was listed (#1056 review, round 2);
+        # the path is given as bash reads it, so that its line feed splits nothing.
+        quoted = profile.shell_quoted(folder)
+        try:
+            problems = paths.check_private(folder, paths.PRIVATE_DIR_MODE)
+        except paths.UnsafePathError as exc:
+            checks.append(Check("profile", f"{folder.name!r} permissions", "fail", str(exc).replace(str(folder), quoted)))
+            continue
+        if problems:
+            detail = "; ".join(problems).replace(str(folder), quoted)
+            checks.append(Check("profile", f"{folder.name!r} permissions", "fail", detail))
     if not checks:
         checks.append(
             Check("profile", "profiles", "info", "no launcher profile; the browser's own profiles are not read by this check")

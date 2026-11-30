@@ -1155,11 +1155,13 @@ class MalformedInputTest(TempHome):
         # it is and how to get it back, as one line, in every place that would otherwise leave it out unseen.
         folder = paths.profiles_root() / "work\n"
         folder.mkdir(mode=0o700)
-        shown = repr(str(folder))
+        shown = profile.shell_quoted(folder)  # as bash reads it back (round 2)
         with self.subTest("profile list"):
             code, out, said = self.cli("profile", "list")
             self.assertEqual(code, 1, said)
-            self.assertOneLineError(said, shown, "rename", "nulavio vault lock --path", "'.vault'")
+            self.assertOneLineError(said, shown, "rename", f"nulavio vault lock --path {shown}", "'.vault'")
+            # A name to rename to is one with nothing of a profile there yet, its protection's staging folder too.
+            self.assertIn("no NEW, NEW.vault or NEW.plaintext-migrating exists yet", said)
             self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
         for argv in (("profile", "path", "work\n"), ("run", "--dry-run", "--profile", "work\n")):
             with self.subTest(argv=argv):
@@ -1183,6 +1185,77 @@ class MalformedInputTest(TempHome):
         code, out, said = self.cli("profile", "path", "work\n")
         self.assertNotEqual(code, 0, said)
         self.assertOneLineError(said, "profile names: 1-32 chars")
+
+    def test_a_refused_folder_is_quoted_as_bash_reads_it_back(self):
+        # Round 2 of the #1056 review: a repr pasted into a shell is another path, with a backslash and an "n".
+        for name in ("work\n", "it's\n", "a\\b\n", "tab\there\n", "caf\u00e9\n", "raw\udcff\n"):
+            with self.subTest(name=name):
+                path = self.home / name
+                quoted = profile.shell_quoted(path)
+                self.assertNotIn("\n", quoted)
+                said = subprocess.run(["bash", "-c", f"printf %s {quoted}"], capture_output=True, check=True).stdout
+                self.assertEqual(said, os.fsencode(path))
+
+    def test_a_refused_name_whose_protection_was_interrupted_is_settled_by_path_first(self):
+        # Round 2 of the #1056 review: an older launcher stopped while it protected "work\n" left the profile's files
+        # in "work\n.plaintext-migrating", with no "work\n" beside it. That is said, with `vault status --path` first,
+        # and that command, typed as said, puts the files back.
+        folder = paths.profiles_root() / "work\n"
+        staging = paths.profiles_root() / "work\n.plaintext-migrating"
+        staging.mkdir(mode=0o700)
+        (staging / "prefs.js").write_text("// the person's own\n")
+        step = f"nulavio vault status --path {profile.shell_quoted(folder)}"
+        for argv in (("profile", "list"), ("profile", "path", "work\n"), ("vault", "status")):
+            with self.subTest(argv=argv):
+                code, _out, said = self.cli(*argv)
+                self.assertEqual(code, 1, said)
+                self.assertOneLineError(said, step, "interrupted")
+                self.assertNotIn("rename", said)
+        with self.subTest("doctor"):
+            said = [c for c in doctor.check_profiles() if c.name == "'work\\n'"]
+            self.assertEqual([(c.status, step in c.detail) for c in said], [("warn", True)])
+        argv = shlex.split(step.replace(profile.shell_quoted(folder), "PATH"))
+        code, _out, said = self.cli(*[str(folder) if a == "PATH" else a for a in argv[1:]])
+        self.assertEqual(code, 0, said)
+        self.assertEqual((folder / "prefs.js").read_text(), "// the person's own\n")
+        self.assertFalse(staging.exists())
+        # Put back, it is a refused folder again, with the rename that gets it back.
+        code, _out, said = self.cli("profile", "list")
+        self.assertOneLineError(said, "rename")
+        # Its folder still there beside the staging folder (a copy stopped half way): the same step first.
+        staging.mkdir(mode=0o700)
+        code, _out, said = self.cli("vault", "status")
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, step)
+
+    def test_a_refused_name_that_is_a_link_is_never_followed(self):
+        # Round 2 of the #1056 review: a lock through it would lock what it leads to, and a rename would move only
+        # the link. It is said as a link, with no lock or rename of a profile, and doctor still fails it.
+        link = paths.profiles_root() / "work\n"
+        link.symlink_to(self.prof.path)
+        code, out, said = self.cli("profile", "list")
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, profile.shell_quoted(link), "is a link")
+        self.assertNotIn("vault lock", said)
+        self.assertNotIn("NEW", said)
+        self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
+        failed = [c for c in doctor.check_profiles() if c.status == "fail"]
+        self.assertEqual([c.name for c in failed], ["'work\\n' permissions"])
+        self.assertIn("symlink", failed[0].detail)
+        self.assertNotIn("\n", failed[0].detail)
+
+    def test_doctor_still_fails_a_refused_folder_open_to_others(self):
+        # Round 2 of the #1056 review: listed by the older launcher, its mode failed doctor; refused, it still does.
+        folder = paths.profiles_root() / "work\n"
+        folder.mkdir(mode=0o700)
+        os.chmod(folder, 0o755)
+        failed = [c for c in doctor.check_profiles() if c.status == "fail"]
+        self.assertEqual([c.name for c in failed], ["'work\\n' permissions"])
+        self.assertIn("0755", failed[0].detail)
+        self.assertIn(profile.shell_quoted(folder), failed[0].detail)
+        self.assertNotIn("\n", failed[0].detail)
+        os.chmod(folder, 0o700)
+        self.assertEqual([c for c in doctor.check_profiles() if c.status == "fail"], [])
 
     def test_a_lock_with_a_pid_no_process_can_have_is_not_running(self):
         os.symlink("127.0.0.1:+99999999999999999999", self.prof.path / "lock")

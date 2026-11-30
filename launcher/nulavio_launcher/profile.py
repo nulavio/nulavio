@@ -224,7 +224,7 @@ def get(name: str) -> Profile:
         validate_name(name)
     except ProfileError:
         # A folder an older launcher made under such a name is said, with the way back to it (#1056 review).
-        if isinstance(name, str) and NAME_RE.match(name) and (paths.profiles_root() / name).is_dir():
+        if isinstance(name, str) and NAME_RE.match(name) and _refused_state(paths.profiles_root() / name):
             raise ProfileError(refused_folder_message(paths.profiles_root() / name)) from None
         raise
     return Profile(name=name, path=paths.profiles_root() / name)
@@ -237,23 +237,77 @@ def list_profiles() -> list[Profile]:
     return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.fullmatch(p.name)]
 
 
+_STAGING = ".plaintext-migrating"  # vault/storage.py: where a protection keeps the profile's files while it copies them
+
+
+def _refused_state(path: Path) -> str | None:
+    """What is there under a refused name: a "link" (never followed), an "interrupted" protection (its staging folder
+    is there, with or without the folder itself), a "folder", or None (#1056 review, round 2)."""
+    if path.is_symlink():
+        return "link"
+    staging = path.with_name(path.name + _STAGING)
+    if staging.is_dir() and not staging.is_symlink():
+        return "interrupted"
+    return "folder" if path.is_dir() else None
+
+
 def refused_folders() -> list[Path]:
     """Profile folders that a launcher before #1053 made and listed, and this one no longer opens: a name that ends
     in one line feed (`NAME_RE.match` took it, `fullmatch` does not). Their data is still there, so `profile list`,
-    doctor and `vault status` say where each one is instead of leaving it out unseen (#1056 review)."""
+    doctor and `vault status` say where each one is instead of leaving it out unseen (#1056 review). A protection
+    interrupted while the folder itself was moved aside leaves only `<name>.plaintext-migrating`: that is found too."""
     root = paths.profiles_root()
     if not root.is_dir():
         return []
-    return [p for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.match(p.name) and not NAME_RE.fullmatch(p.name)]
+    found = set()
+    for entry in root.iterdir():
+        name = entry.name.removesuffix(_STAGING)
+        if NAME_RE.match(name) and not NAME_RE.fullmatch(name) and _refused_state(root / name):
+            found.add(root / name)
+    return sorted(found)
+
+
+def shell_quoted(path: Path) -> str:
+    """The path as bash reads it back, in one line: `$'...'` turns `\\n` into the line feed again. A plain repr pasted
+    into a shell is a different path, with a backslash and an `n` (#1056 review, round 2)."""
+    out = []
+    for char in str(path):
+        code = ord(char)
+        if char in "\\'":
+            out.append("\\" + char)
+        elif char in "\n\t\r":
+            out.append({"\n": "\\n", "\t": "\\t", "\r": "\\r"}[char])
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif 0xDC80 <= code <= 0xDCFF:  # a byte that is not UTF-8, kept by the file system encoding
+            out.append(f"\\x{code - 0xDC00:02x}")
+        else:
+            out.append(char)
+    return "$'" + "".join(out) + "'"
 
 
 def refused_folder_message(path: Path) -> str:
-    """One line: the folder is quoted with repr, so its line feed is shown as `\\n` and splits nothing (#1053)."""
+    """One line for a refused name, with the path as bash reads it, and the way back that fits what is there."""
+    quoted = shell_quoted(path)
+    state = _refused_state(path)
+    if state == "link":
+        # Never followed: a lock through it would lock what it leads to, and a rename would move only the link.
+        return (
+            f"the profile entry {quoted} is a link whose name ends in a line feed: this launcher does not open it, "
+            "nor what it leads to through it; remove or rename the link itself if you no longer need it"
+        )
+    if state == "interrupted":
+        # Settled first, by path: until then the profile's files may be only in the staging folder beside it.
+        return (
+            f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and a protection of it was interrupted: with Nulavio closed, run `nulavio vault status --path {quoted}` "
+            "first, which settles it, then `nulavio profile list` again"
+        )
     return (
-        f"the profile folder {str(path)!r} has a name that ends in a line feed, which this launcher no longer opens; "
-        "its data is still there. With Nulavio closed (and the profile locked with `nulavio vault lock --path` if it "
-        "is protected), rename that folder to a name no other profile uses, NEW, and the '.vault' folder beside it, "
-        "if there is one, to NEW.vault"
+        f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens; "
+        f"its data is still there. With Nulavio closed (and the profile locked with `nulavio vault lock --path {quoted}` "
+        "if it is protected), rename that folder to a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating "
+        "exists yet, and the '.vault' folder beside it, if there is one, to NEW.vault"
     )
 
 
