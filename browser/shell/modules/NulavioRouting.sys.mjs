@@ -840,8 +840,8 @@ class NulavioRoutingClass {
     }
     // Each link is decided first, then sent along one chain per destination (#1066 review, F6): a profile whose
     // interrupted protection takes a while to settle holds only its own links, not the others of the same command
-    // line. The links of one destination stay in order, one after the other, so its protection is settled once for
-    // them all (#1093 is about two command lines, not one); every link opened here shares one chain, in tab order.
+    // line. The links of one destination still go one after the other, as before: two of them never ask the helper
+    // side by side, nor start its engine at once (#1093). Every link opened here shares one chain, in tab order.
     const chains = new Map();
     for (const url of urls) {
       let decision = null;
