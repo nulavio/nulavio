@@ -1896,6 +1896,37 @@ class VaultFolderTest(StorageCase):
         profiles.lock(prof)
         self.assertFalse(profiles.container(prof).mounted())
 
+    def test_a_lock_whose_folder_resolves_into_a_link_loop_says_so(self):
+        # #1050: P met as a link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) in the lock's look at
+        # the mount table ended in that RuntimeError, a traceback for `nulavio vault lock`. It is the same storage
+        # error now. Only the lock's own strict look fails: container()'s lenient look before it reads as it would.
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        armed: list[bool] = []
+        real_mounted, real_resolve = storage.Container.mounted, Path.resolve
+
+        def mounted(box, *args, **kwargs):
+            if kwargs.get("strict"):
+                armed.append(True)
+            return real_mounted(box, *args, **kwargs)
+
+        def resolve(path, strict=False):
+            if armed and path == prof.path:
+                armed.clear()
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, strict=strict)
+
+        with (
+            mock.patch.object(storage.Container, "mounted", autospec=True, side_effect=mounted),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            profiles.lock(prof)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn(f"could not check whether profile '{prof.name}' is mounted (Symlink loop from", str(ctx.exception))
+        self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))
+        profiles.lock(prof)
+
     def test_nulavio_vault_lock_does_not_say_locked_when_it_cannot_read_the_mount_table(self):
         # What `nulavio vault lock` says: no longer "is locked" for a volume it left mounted (#1050).
         prof, _ = self.encrypted_profile()
