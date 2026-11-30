@@ -536,6 +536,8 @@ def check_profiles() -> list[Check]:
             checks.append(
                 Check("extensions", f"{prof.name}: {ext['name']}", "info", f"{ext['version'] or '?'} - {state} - {origin}")
             )
+    for folder in profile.refused_folders():  # made by an older launcher, which took a name ending in a line feed
+        checks.append(Check("profile", repr(folder.name), "warn", profile.refused_folder_message(folder)))
     if not checks:
         checks.append(
             Check("profile", "profiles", "info", "no launcher profile; the browser's own profiles are not read by this check")

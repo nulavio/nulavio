@@ -211,7 +211,13 @@ def validate_name(name: str) -> str:
 
 
 def get(name: str) -> Profile:
-    validate_name(name)
+    try:
+        validate_name(name)
+    except ProfileError:
+        # A folder an older launcher made under such a name is said, with the way back to it (#1056 review).
+        if isinstance(name, str) and NAME_RE.match(name) and (paths.profiles_root() / name).is_dir():
+            raise ProfileError(refused_folder_message(paths.profiles_root() / name)) from None
+        raise
     return Profile(name=name, path=paths.profiles_root() / name)
 
 
@@ -220,6 +226,26 @@ def list_profiles() -> list[Profile]:
     if not root.is_dir():
         return []
     return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.fullmatch(p.name)]
+
+
+def refused_folders() -> list[Path]:
+    """Profile folders that a launcher before #1053 made and listed, and this one no longer opens: a name that ends
+    in one line feed (`NAME_RE.match` took it, `fullmatch` does not). Their data is still there, so `profile list`,
+    doctor and `vault status` say where each one is instead of leaving it out unseen (#1056 review)."""
+    root = paths.profiles_root()
+    if not root.is_dir():
+        return []
+    return [p for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.match(p.name) and not NAME_RE.fullmatch(p.name)]
+
+
+def refused_folder_message(path: Path) -> str:
+    """One line: the folder is quoted with repr, so its line feed is shown as `\\n` and splits nothing (#1053)."""
+    return (
+        f"the profile folder {str(path)!r} has a name that ends in a line feed, which this launcher no longer opens; "
+        "its data is still there. With Nulavio closed (and the profile locked with `nulavio vault lock --path` if it "
+        "is protected), rename that folder, and the '.vault' folder beside it if there is one, to a name no other "
+        "profile uses"
+    )
 
 
 def baseline_prefs() -> list[prefs.Pref]:

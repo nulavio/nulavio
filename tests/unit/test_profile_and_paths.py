@@ -1150,6 +1150,40 @@ class MalformedInputTest(TempHome):
         self.assertOneLineError(said, "symlink", str(settings))
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
+    def test_a_folder_an_older_launcher_named_with_a_trailing_line_feed_is_reported_not_hidden(self):
+        # #1056 review: a launcher before #1053 made and listed "work\n". This one no longer opens it, but says where
+        # it is and how to get it back, as one line, in every place that would otherwise leave it out unseen.
+        folder = paths.profiles_root() / "work\n"
+        folder.mkdir(mode=0o700)
+        shown = repr(str(folder))
+        with self.subTest("profile list"):
+            code, out, said = self.cli("profile", "list")
+            self.assertEqual(code, 1, said)
+            self.assertOneLineError(said, shown, "rename", "nulavio vault lock --path", "'.vault'")
+            self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
+        for argv in (("profile", "path", "work\n"), ("run", "--dry-run", "--profile", "work\n")):
+            with self.subTest(argv=argv):
+                code, out, said = self.cli(*argv)
+                self.assertNotEqual(code, 0, said)
+                self.assertOneLineError(said, shown, "rename")
+                self.assertEqual(out, "")
+        with self.subTest("doctor"):
+            warned = [c for c in doctor.check_profiles() if c.area == "profile" and c.status == "warn"]
+            self.assertEqual(len(warned), 1, warned)
+            self.assertEqual(warned[0].name, "'work\\n'")
+            self.assertIn(shown, warned[0].detail)
+            self.assertNotIn("\n", warned[0].detail)
+        with self.subTest("vault status"):
+            code, out, said = self.cli("vault", "status", "--json")
+            self.assertEqual(code, 1, said)
+            self.assertOneLineError(said, shown, "rename")
+            self.assertEqual([item["profile"] for item in json.loads(out)], ["work"])
+        # A name ending in a line feed is still refused where no such folder is there.
+        folder.rmdir()
+        code, out, said = self.cli("profile", "path", "work\n")
+        self.assertNotEqual(code, 0, said)
+        self.assertOneLineError(said, "profile names: 1-32 chars")
+
     def test_a_lock_with_a_pid_no_process_can_have_is_not_running(self):
         os.symlink("127.0.0.1:+99999999999999999999", self.prof.path / "lock")
         self.assertIsNone(self.prof.running_pid())
