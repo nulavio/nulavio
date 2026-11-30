@@ -169,6 +169,13 @@ class RedactionTest(TempHome):
         self.assertEqual(record["url"], "<url:https>")
         self.assertEqual(record["count"], 2)
 
+    def test_a_name_that_is_not_utf8_is_written_escaped(self):
+        # #1076 review, round 2: a profile folder named with bytes that are not UTF-8 (a surrogate in Python) raised
+        # UnicodeEncodeError from the writer, which is no OSError, and stopped the watcher before it unmounted.
+        log.event("unit", profile="caf\udce9")
+        record = json.loads(log.log_path().read_text().splitlines()[-1])
+        self.assertEqual(record["profile"], "caf\udce9")
+
 
 class ProfileTest(TempHome):
     def make(self, name: str = "work", **kwargs) -> profile.Profile:

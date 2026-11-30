@@ -93,11 +93,39 @@ function real(path) {
   return file.path;
 }
 
-/** Whether a volume is mounted at `path` (/proc/self/mountinfo, whose paths escape spaces and the like). */
+// /proc's files stat as empty, and without maxBytes IOUtils reads no more than a file's size: nothing (#1080).
+// A mount table line is about 100 bytes, a container's overlay a few thousand: room for thousands of mounts.
+const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Whether a gocryptfs volume is mounted at `path`, with no other file system there (/proc/self/mountinfo, whose paths
+ * escape spaces and the like), by the mount table's type field, as the launcher's mount_kinds (#984): another file
+ * system there (SSHFS, a bind mount), alone or over or under a volume, is never the profile's open volume, and this
+ * throws. Two volumes there read as open, as for `status` and `nulavio run`; only the helper's undo of an interrupted
+ * protection asks for one alone (#1096 review, round 3). A table that fills the bound, which may have been cut short,
+ * and one that cannot be read throw too.
+ */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
-  const wanted = real(path);
-  return (await IOUtils.readUTF8("/proc/self/mountinfo")).split("\n").some(line => unescape(line.split(" ")[4] ?? "") === wanted);
+  // Names compared byte for byte, as the launcher's (os.fsdecode): windows-1252 gives each of the 256 bytes its own
+  // character, where UTF-8 would read a byte that is not UTF-8 as U+FFFD, as a name with U+FFFD in it (#1096 review).
+  const bytewise = new TextDecoder("windows-1252");
+  const wanted = bytewise.decode(new TextEncoder().encode(real(path)));
+  const table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
+  if (table.length >= MOUNT_TABLE_BYTES) {
+    throw new Error("the mount table is larger than it is read");
+  }
+  const kinds = [];
+  for (const line of bytewise.decode(table).split("\n")) {
+    const [head, after = ""] = line.split(" - ");
+    if (unescape(head.split(" ")[4] ?? "") === wanted) {
+      kinds.push(after.split(" ")[0]);
+    }
+  }
+  if (kinds.some(kind => kind !== "fuse.gocryptfs")) {
+    throw new Error("another file system is mounted at the profile's folder");
+  }
+  return kinds.length > 0;
 }
 
 /**
@@ -114,7 +142,17 @@ async function lockState(path) {
     }
     return PLAIN;
   }
-  return state === UNLOCKED && !(await mounted(path)) ? LOCKED : state;
+  if (state !== UNLOCKED) {
+    return state;
+  }
+  let open;
+  try {
+    open = await mounted(path);
+  } catch (e) {
+    // Whatever stopped it, its files said it is a protected profile: the error says so (#1096 review, round 2).
+    throw Object.assign(new Error("its folder could not be checked", { cause: e }), { protected: true });
+  }
+  return open ? UNLOCKED : LOCKED;
 }
 
 /**
@@ -164,7 +202,11 @@ async function status(profile) {
   return helper({ op: "status", path: profile.path });
 }
 
-/** id -> { protected, locked, label }, from each profile's files; one that could not be read is left out. */
+/**
+ * id -> { protected, locked, label }, from each profile's files; one that could not be read is left out, except a
+ * protected one whose mount table could not be read or has another file system at its folder: protected, its lock
+ * state unknown (locked null, no label), so it still keeps the start-up checkbox from being a choice (mustChoose).
+ */
 export async function lockStates(profiles) {
   await loadWords().catch(e => console.error("Nulavio chooser: words", e)); // the cards are drawn either way
   const states = new Map();
@@ -175,6 +217,9 @@ export async function lockStates(profiles) {
         states.set(profile.id, { protected: state !== PLAIN, locked: state === LOCKED, label: state === LOCKED ? t("locked") : null });
       } catch (e) {
         console.error("Nulavio chooser: lock state", e);
+        if (e?.protected) {
+          states.set(profile.id, { protected: true, locked: null, label: null });
+        }
       }
     })
   );
@@ -471,11 +516,16 @@ export async function beforeLaunch(document, profile) {
       await loadWords();
       return await noticeDialog(document, t("unread-headline"), t("unexpected"));
     }
-    if (staged && (await running(profile.path))) {
+    if (staged && (await running(profile.path)) && (await profileLockState(profile.path).catch(() => null)) !== UNLOCKED) {
       // Already open (the Shell's profile menus started it, say): reused as on main, never settled here. The helper's
       // undo would unmount and delete P under that engine and lose what the session wrote; the launcher refuses it then
       // too (#1033). The same reading as the Shell's own profile menus (NulavioProfiles' #settled). Not atomic with the
-      // launch: it covers a profile that is open now.
+      // launch: it covers a profile that is open now. Except when it reads as unlocked: P is then the copy's volume, and
+      // its lock may be a crashed engine's, copied in, whose PID another process got (#1052). Read as locked on main,
+      // it went to the helper, which tells an engine from a reused PID: it still does (#1096 review, round 3). Kept with
+      // NulavioEngineLock (#1052): it still takes for the engine what it cannot tell apart, and the launcher, under the
+      // protection's lock, tells more (a file's identity); a wrong reuse here starts the engine on the unfinished
+      // copy, while the helper only refuses (`in-use`) an open one.
       staged = null;
     }
     if (staged) {
