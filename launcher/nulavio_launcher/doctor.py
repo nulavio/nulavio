@@ -537,9 +537,11 @@ def check_profiles() -> list[Check]:
                 Check("extensions", f"{prof.name}: {ext['name']}", "info", f"{ext['version'] or '?'} - {state} - {origin}")
             )
     for folder in profile.refused_folders():  # made by an older launcher, which took a name ending in a line feed
-        checks.append(Check("profile", repr(folder.name), "warn", profile.refused_folder_message(folder)))
+        # A fail, not a warning: what the checks above would find in it (its settings, the Guard's audit of an engine
+        # an older launcher still has open on it) is not looked at, and doctor must not pass it unseen (round 3).
+        checks.append(Check("profile", repr(folder.name), "fail", profile.refused_folder_message(folder)))
         if not os.path.lexists(folder):
-            continue  # only its interrupted protection's staging folder is there: said above
+            continue  # only its interrupted protection's staging folder, or its P.vault, is there: said above
         # Its ownership, mode or link still fail the check, as they did while it was listed (#1056 review, round 2);
         # the path is given as bash reads it, so that its line feed splits nothing.
         quoted = profile.shell_quoted(folder)

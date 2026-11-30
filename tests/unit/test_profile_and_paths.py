@@ -23,6 +23,18 @@ sys.path.insert(0, str(ROOT / "launcher"))
 
 from nulavio_launcher import cli, confine, doctor, extensions, guard, log, paths, prefs, profile  # noqa: E402
 from nulavio_launcher import engine as engine_mod  # noqa: E402
+from nulavio_launcher.vault import sodium  # noqa: E402
+
+
+def without_libsodium(test):
+    """For a test of `nulavio vault` on plain profiles, which uses no cryptography: it runs on a machine without
+    libsodium too, as there the library is missing past the CLI's check, and any call into it fails the test
+    (#1056 review, round 3)."""
+
+    def missing():
+        raise sodium.SodiumUnavailable("libsodium not found (this test makes no call into it)")
+
+    return mock.patch.object(sodium, "available", new=lambda: True)(mock.patch.object(sodium, "lib", new=missing)(test))
 
 
 def mode(path: Path) -> int:
@@ -1150,6 +1162,7 @@ class MalformedInputTest(TempHome):
         self.assertOneLineError(said, "symlink", str(settings))
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
+    @without_libsodium
     def test_a_folder_an_older_launcher_named_with_a_trailing_line_feed_is_reported_not_hidden(self):
         # #1056 review: a launcher before #1053 made and listed "work\n". This one no longer opens it, but says where
         # it is and how to get it back, as one line, in every place that would otherwise leave it out unseen.
@@ -1170,11 +1183,12 @@ class MalformedInputTest(TempHome):
                 self.assertOneLineError(said, shown, "rename")
                 self.assertEqual(out, "")
         with self.subTest("doctor"):
-            warned = [c for c in doctor.check_profiles() if c.area == "profile" and c.status == "warn"]
-            self.assertEqual(len(warned), 1, warned)
-            self.assertEqual(warned[0].name, "'work\\n'")
-            self.assertIn(shown, warned[0].detail)
-            self.assertNotIn("\n", warned[0].detail)
+            # A fail: what doctor checks in a listed profile is not looked at in it (round 3).
+            failed = [c for c in doctor.check_profiles() if c.area == "profile" and c.status == "fail"]
+            self.assertEqual(len(failed), 1, failed)
+            self.assertEqual(failed[0].name, "'work\\n'")
+            self.assertIn(shown, failed[0].detail)
+            self.assertNotIn("\n", failed[0].detail)
         with self.subTest("vault status"):
             code, out, said = self.cli("vault", "status", "--json")
             self.assertEqual(code, 1, said)
@@ -1196,6 +1210,7 @@ class MalformedInputTest(TempHome):
                 said = subprocess.run(["bash", "-c", f"printf %s {quoted}"], capture_output=True, check=True).stdout
                 self.assertEqual(said, os.fsencode(path))
 
+    @without_libsodium
     def test_a_refused_name_whose_protection_was_interrupted_is_settled_by_path_first(self):
         # Round 2 of the #1056 review: an older launcher stopped while it protected "work\n" left the profile's files
         # in "work\n.plaintext-migrating", with no "work\n" beside it. That is said, with `vault status --path` first,
@@ -1213,7 +1228,7 @@ class MalformedInputTest(TempHome):
                 self.assertNotIn("rename", said)
         with self.subTest("doctor"):
             said = [c for c in doctor.check_profiles() if c.name == "'work\\n'"]
-            self.assertEqual([(c.status, step in c.detail) for c in said], [("warn", True)])
+            self.assertEqual([(c.status, step in c.detail) for c in said], [("fail", True)])
         argv = shlex.split(step.replace(profile.shell_quoted(folder), "PATH"))
         code, _out, said = self.cli(*[str(folder) if a == "PATH" else a for a in argv[1:]])
         self.assertEqual(code, 0, said)
@@ -1240,9 +1255,9 @@ class MalformedInputTest(TempHome):
         self.assertNotIn("NEW", said)
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
         failed = [c for c in doctor.check_profiles() if c.status == "fail"]
-        self.assertEqual([c.name for c in failed], ["'work\\n' permissions"])
-        self.assertIn("symlink", failed[0].detail)
-        self.assertNotIn("\n", failed[0].detail)
+        self.assertEqual([c.name for c in failed], ["'work\\n'", "'work\\n' permissions"])
+        self.assertIn("symlink", failed[1].detail)
+        self.assertNotIn("\n", failed[1].detail)
 
     def test_doctor_still_fails_a_refused_folder_open_to_others(self):
         # Round 2 of the #1056 review: listed by the older launcher, its mode failed doctor; refused, it still does.
@@ -1250,12 +1265,47 @@ class MalformedInputTest(TempHome):
         folder.mkdir(mode=0o700)
         os.chmod(folder, 0o755)
         failed = [c for c in doctor.check_profiles() if c.status == "fail"]
-        self.assertEqual([c.name for c in failed], ["'work\\n' permissions"])
-        self.assertIn("0755", failed[0].detail)
-        self.assertIn(profile.shell_quoted(folder), failed[0].detail)
-        self.assertNotIn("\n", failed[0].detail)
+        self.assertEqual([c.name for c in failed], ["'work\\n'", "'work\\n' permissions"])
+        self.assertIn("0755", failed[1].detail)
+        self.assertIn(profile.shell_quoted(folder), failed[1].detail)
+        self.assertNotIn("\n", failed[1].detail)
         os.chmod(folder, 0o700)
-        self.assertEqual([c for c in doctor.check_profiles() if c.status == "fail"], [])
+        self.assertEqual([c.name for c in doctor.check_profiles() if c.status == "fail"], ["'work\\n'"])
+
+    def test_doctor_fails_a_refused_folder_whose_settings_it_does_not_read(self):
+        # Round 3 of the #1056 review: listed by the older launcher, a folder of the user's with mode 000 failed
+        # doctor at its settings, and an open one at the Guard's audit. Refused, those are not looked at, and doctor
+        # still fails (it passed with a warning before).
+        folder = paths.profiles_root() / "work\n"
+        folder.mkdir(mode=0o700)
+        os.chmod(folder, 0)
+        try:
+            # A fail makes `nulavio doctor` exit 1 (cmd_doctor).
+            self.assertEqual([c.name for c in doctor.check_profiles() if c.status == "fail"], ["'work\\n'"])
+        finally:
+            os.chmod(folder, 0o700)
+
+    def test_a_refused_name_with_only_its_vault_folder_says_how_to_get_it_back(self):
+        # Round 3 of the #1056 review: a protected profile restored as its one P.vault folder, with no P, which a
+        # launcher before #1053 showed by name (`vault status`). It is said, with its own way back: no lock or
+        # rename of a P that is not there, and the empty folder NEW its volume is opened at.
+        vault_folder = paths.profiles_root() / "work\n.vault"
+        vault_folder.mkdir(mode=0o700)
+        folder = paths.profiles_root() / "work\n"
+        for argv in (("profile", "list"), ("profile", "path", "work\n")):
+            with self.subTest(argv=argv):
+                code, _out, said = self.cli(*argv)
+                self.assertEqual(code, 1, said)
+                self.assertOneLineError(
+                    said, profile.shell_quoted(folder), profile.shell_quoted(vault_folder), "NEW.vault", "mkdir -m 700 NEW"
+                )
+                self.assertNotIn("vault lock", said)
+        failed = [c for c in doctor.check_profiles() if c.status == "fail"]
+        self.assertEqual([c.name for c in failed], ["'work\\n'"])
+        # A link there is not taken for it.
+        vault_folder.rmdir()
+        vault_folder.symlink_to(self.prof.path)
+        self.assertEqual(profile.refused_folders(), [])
 
     def test_a_lock_with_a_pid_no_process_can_have_is_not_running(self):
         os.symlink("127.0.0.1:+99999999999999999999", self.prof.path / "lock")

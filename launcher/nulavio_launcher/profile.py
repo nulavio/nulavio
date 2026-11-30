@@ -242,26 +242,31 @@ _STAGING = ".plaintext-migrating"  # vault/storage.py: where a protection keeps 
 
 def _refused_state(path: Path) -> str | None:
     """What is there under a refused name: a "link" (never followed), an "interrupted" protection (its staging folder
-    is there, with or without the folder itself), a "folder", or None (#1056 review, round 2)."""
+    is there, with or without the folder itself), a "folder", a protected profile's "vault" folder restored alone,
+    with no folder to mount it at (round 3), or None (#1056 review, round 2)."""
     if path.is_symlink():
         return "link"
     staging = path.with_name(path.name + _STAGING)
     if staging.is_dir() and not staging.is_symlink():
         return "interrupted"
-    return "folder" if path.is_dir() else None
+    if path.is_dir():
+        return "folder"
+    vault = path.with_name(path.name + ".vault")
+    return "vault" if not os.path.lexists(path) and vault.is_dir() and not vault.is_symlink() else None
 
 
 def refused_folders() -> list[Path]:
     """Profile folders that a launcher before #1053 made and listed, and this one no longer opens: a name that ends
     in one line feed (`NAME_RE.match` took it, `fullmatch` does not). Their data is still there, so `profile list`,
     doctor and `vault status` say where each one is instead of leaving it out unseen (#1056 review). A protection
-    interrupted while the folder itself was moved aside leaves only `<name>.plaintext-migrating`: that is found too."""
+    interrupted while the folder itself was moved aside leaves only `<name>.plaintext-migrating`, and a backup restored
+    without the folder its volume mounts at leaves only `<name>.vault`: those are found too."""
     root = paths.profiles_root()
     if not root.is_dir():
         return []
     found = set()
     for entry in root.iterdir():
-        name = entry.name.removesuffix(_STAGING)
+        name = entry.name.removesuffix(_STAGING).removesuffix(".vault")
         if NAME_RE.match(name) and not NAME_RE.fullmatch(name) and _refused_state(root / name):
             found.add(root / name)
     return sorted(found)
@@ -302,6 +307,14 @@ def refused_folder_message(path: Path) -> str:
             f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
             f"and a protection of it was interrupted: with Nulavio closed, run `nulavio vault status --path {quoted}` "
             "first, which settles it, then `nulavio profile list` again"
+        )
+    if state == "vault":
+        # Only P.vault (a backup restored as one folder, docs/architecture/vault-and-unlock.md): no P to lock or rename.
+        return (
+            f"the protected profile {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and only its encrypted folder {shell_quoted(path.with_name(path.name + '.vault'))} is there: rename that "
+            "folder to NEW.vault, for a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating exists yet, "
+            "and make an empty folder NEW beside it (`mkdir -m 700 NEW`), where its files are opened"
         )
     return (
         f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens; "
