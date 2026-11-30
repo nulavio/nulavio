@@ -27,8 +27,8 @@ Mutations each test below must catch (rerun them after a change to the scripts):
      path inserted unquoted or quoted for the wrong context (a TMPDIR with a space splits it), a shebang that holds
      the interpreter's path, a tool linked by a relative path, a class fixture removed only by tearDownClass, the
      gpg-agent signer run without gpg-connect-agent or without gpgconf
-  7. in this file's stand-ins (round 3): a stand-in `podman` that cannot run (a noexec TMPDIR) not turned into a skip,
-     so the host's podman would run instead; the loader's variables (LD_LIBRARY_PATH) dropped from the container's
+  7. in this file's stand-ins (round 3): a stand-in `podman` that cannot run (a noexec TMPDIR) not turned into a
+     failure, so the host's podman would run instead; the loader's variables (LD_LIBRARY_PATH) dropped from the container's
      environment; the spaced rerun's folder not kept short enough for gpg-agent's socket path
 """
 
@@ -238,7 +238,8 @@ class Stubs:
             script(self.bin / "podman", PODMAN)
             if not os.access(self.bin / "podman", os.X_OK):
                 # A shell skips a file it cannot run and goes on along PATH: the scripts would reach the host's podman.
-                raise unittest.SkipTest("the temporary folder cannot run the stand-ins (mounted noexec?)")
+                # A failure, not a skip (I12): set TMPDIR to a folder that can run programs.
+                raise RuntimeError("the temporary folder cannot run the stand-ins (mounted noexec?): set TMPDIR")
             script(self.jail / "apt-get", APT)
             script(self.jail / "dnf", DNF)
             for tool in ("mktemp", "grep", "tail"):
@@ -562,16 +563,16 @@ class StandInsTest(unittest.TestCase):
                 self.assertEqual((result.errors, result.failures), ([], []))
                 self.assertEqual([reason for _, reason in result.skipped], [f"needs {', '.join(lacking)}"])
 
-    def test_a_folder_that_cannot_run_the_stand_ins_skips_rather_than_reach_the_host_podman(self):
+    def test_a_folder_that_cannot_run_the_stand_ins_fails_rather_than_reach_the_host_podman(self):
         """A noexec TMPDIR, modelled by a stand-in left without its execute bit: a shell would skip it and run the
-        next `podman` on PATH (here a sentinel), so the stand-ins are not made and the case is skipped."""
+        next `podman` on PATH (here a sentinel), so the stand-ins are not made and the case fails, saying why."""
         tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         with mock.patch.object(Path, "chmod", lambda path, mode: None), mock.patch.object(tempfile, "tempdir", str(tmp)):
             try:
                 stubs = Stubs()
-            except unittest.SkipTest as skip:
-                self.assertIn("cannot run the stand-ins", str(skip))
+            except RuntimeError as error:
+                self.assertIn("cannot run the stand-ins", str(error))
                 self.assertEqual(list(tmp.iterdir()), [])  # nothing left behind
                 return
         self.addCleanup(stubs.close)
@@ -640,8 +641,7 @@ class StandInsTest(unittest.TestCase):
         if os.environ.get("NULAVIO_TEST_SPACED_TMPDIR"):
             self.skipTest("already the run in a spaced folder")
         tmp = short_temporary_folder()
-        if tmp is None:
-            self.skipTest("no writable temporary folder short enough for gpg-agent's socket path")
+        self.assertIsNotNone(tmp, "no writable temporary folder short enough for gpg-agent's socket path")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         spaced = tmp / "t mp"
         spaced.mkdir()
