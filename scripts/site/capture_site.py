@@ -90,11 +90,13 @@ WINDOW_CROP = {"x": 0, "y": 0, "w": 600, "h": 420}  # CSS px of the 900x640 wind
 CORNER, CORNER_GAP = (438, 260), 8  # CSS px of the 1366x768 window: the phone hero's corner crop, at most
 # The landing's cuts of a composed picture: name -> (the picture it is cut from, the rectangle per language in CSS
 # px of that picture). One rectangle, never scaled. The Guard review's top: from the line that names the profile
-# to the edge of the first finding, whose details (a certificate's fingerprint, a loopback proxy) stay out.
+# to the edge of the first finding, whose details (a certificate's fingerprint, a loopback proxy) stay out. A
+# width of None is the picture's whole width: the narrow review is as wide as the window went (394 css px in the
+# run of 2026-11-27; 390 if a build lets the window reach the width asked for).
 CUTS = {
     "guard-top-narrow-{locale}-{theme}": (
         "guard-review-{locale}-narrow-{theme}",
-        {"pt-BR": {"x": 0, "y": 60, "w": 394, "h": 247.5}, "en-US": {"x": 0, "y": 60, "w": 394, "h": 226}},
+        {"pt-BR": {"x": 0, "y": 60, "w": None, "h": 247.5}, "en-US": {"x": 0, "y": 60, "w": None, "h": 226}},
     ),
 }
 SEALS = {"private": "nv-band-private", "temporary": "nv-band-temporary"}
@@ -303,14 +305,20 @@ class Fixtures:
     Served on 127.0.0.1 over plain HTTP (the band scenes), and as https://<host>/... for the hero window: that
     reserved .example name (RFC 2606) reaches this server only in the capture profile that loads `pac_url`, a
     proxy script sending that one host to this server, which answers CONNECT for it with a certificate of a
-    throwaway test CA that only that profile trusts. No loopback address appears in that window's address bar."""
+    throwaway test CA that only that profile trusts. No loopback address appears in that window's address bar.
+    Only the hero window needs that CA: with `tls` false (a run of the bands or the Guard review alone) none is
+    made, openssl is not needed, and a CONNECT is refused. What a failed start made is removed before it raises."""
 
-    def __init__(self, locale: str):
+    def __init__(self, locale: str, tls: bool = True):
         outer = self
         self.locale = locale
         self.host = TEXT[locale]["host"]
         self.tmp = Path(tempfile.mkdtemp(prefix="nulavio-capture-tls-"))
-        self.tls, self.ca_b64 = test_tls(self.host, self.tmp)
+        try:
+            self.tls, self.ca_b64 = test_tls(self.host, self.tmp) if tls else (None, None)
+        except BaseException:
+            shutil.rmtree(self.tmp, ignore_errors=True)  # the test CA's files, its key among them if not yet deleted
+            raise
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def answer(self, body: bytes | None, kind: str = "text/html; charset=utf-8"):
@@ -330,7 +338,7 @@ class Fixtures:
                 self.answer(fixture_page(outer.locale, path))
 
             def do_CONNECT(self):
-                if self.path != f"{outer.host}:443":
+                if outer.tls is None or self.path != f"{outer.host}:443":
                     self.send_error(403)
                     return
                 self.send_response(200, "Connection established")
@@ -357,7 +365,11 @@ class Fixtures:
             def do_CONNECT(self):
                 self.send_error(405)
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        try:
+            self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        except BaseException:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -877,6 +889,16 @@ def build_info(engine_path: Path) -> dict:
     return {"buildid": ini["App"]["BuildID"], "version": ini["App"]["Version"], "vendor": ini["App"]["Vendor"]}
 
 
+PATH = re.compile(r"(?<![\w.~])(?:~|/)[^\s'\"]*")  # an absolute or home-relative path in an error's message
+
+
+def left_out_reason(label: str, error: BaseException) -> str:
+    """What the record says of a scene that failed. The record goes into the served manifest, possibly composed on
+    another machine than the capture's, so a path in the message (a home folder, a user or host name) is left
+    out; the whole message is in the capture's log."""
+    return f"{label}: {type(error).__name__}: {PATH.sub('<path>', str(error))}"
+
+
 def capture(raw: Path, locales: list[str], only: set[str]) -> int:
     """Step 1: run the scenes, leave the screenshots and ``captures.json`` in ``raw``. No Pillow, no git."""
     if raw.exists():
@@ -912,14 +934,14 @@ def capture(raw: Path, locales: list[str], only: set[str]) -> int:
             if scene(*scene_args) is False:
                 left_out.append(f"{label}: not available in this environment")
         except Exception as e:  # a figure that cannot be made real is left out, never faked
-            left_out.append(f"{label}: {type(e).__name__}: {e}")
-            print(f"  {label} left out: {e}", flush=True)
+            left_out.append(left_out_reason(label, e))
+            print(f"  {label} left out: {e}", flush=True)  # the whole message, in this machine's log only
             out.entries, out.figures = entries, figures  # nor half made: what it saved before failing goes too
         write(complete=False)
 
     for locale in locales:
         print(f"[{locale}]", flush=True)
-        fixtures = Fixtures(locale)
+        fixtures = Fixtures(locale, tls="window" in only)
         try:
             if "bands" in only:
                 run(f"bands {locale}", scene_first_profile, out, locale, fixtures, meta)
@@ -1023,6 +1045,9 @@ def cut_entries(files: list[dict], picture) -> tuple[list[dict], dict[str, tuple
                 if parent is None:
                     continue
                 name, scale = pattern.format(locale=locale, theme=theme), parent["scale"]
+                if box["w"] is None:  # to the picture's right edge, in CSS px (a whole number stays one)
+                    width = parent["width"] / scale - box["x"]
+                    box = {**box, "w": int(width) if float(width).is_integer() else width}
                 left, top = round(box["x"] * scale), round(box["y"] * scale)
                 rect = (left, top, left + round(box["w"] * scale), top + round(box["h"] * scale))
                 if rect[0] < 0 or rect[1] < 0 or rect[2] > parent["width"] or rect[3] > parent["height"]:

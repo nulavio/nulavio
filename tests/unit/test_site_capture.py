@@ -9,7 +9,9 @@ import contextlib
 import io
 import json
 import os
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -267,6 +269,17 @@ class ComposeTest(unittest.TestCase):
             self.assertEqual({f["buildid"] for f in self.manifest()["files"]}, {"20261130000000"})
             self.assertIn("top-en-US-light.webp", {f["file"] for f in self.manifest()["files"]})
 
+    def test_a_narrow_review_at_the_width_asked_for_is_cut_whole(self):
+        # The run of 2026-11-27 gave a 394 css px narrow review (the window went no narrower); a build that reaches
+        # the 390 px asked for is composed too, its cut the review's whole width, not refused as leaving it.
+        (self.raw / ("1" * 20 + ".png")).write_bytes(png(780, 600))
+        review = {**shot("guard-review-en-US-narrow-light", raw="1" * 20 + ".png"), "crop_css": None}
+        review["meta"] = {"figure": "fig-5"}
+        self.record([review])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        top = {f["file"]: f for f in self.manifest()["files"]}["guard-top-narrow-en-US-light.webp"]
+        self.assertEqual((top["width"], top["crop_css"]["w"]), (780, 390))
+
 
 # An earlier set: a picture, the landing's cut of it, and another picture.
 EARLIER = (
@@ -302,6 +315,61 @@ class CaptureCommandTest(unittest.TestCase):
                         capture_site.main(["--only", only])
                     self.assertEqual(raised.exception.code, 2)
             capture.assert_not_called()
+
+
+class FixturesTest(unittest.TestCase):
+    """The capture's page server, which needs no build. Only the hero window loads https://<host>/: a run of the
+    bands or the Guard review alone makes no test CA and needs no openssl, and a start that fails keeps nothing."""
+
+    def folder(self) -> Path:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        parent = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(unittest.mock.patch.object(capture_site.tempfile, "mkdtemp", lambda **_: str(parent / "tls")))
+        (parent / "tls").mkdir()
+        return parent / "tls"
+
+    def test_without_the_window_no_openssl_runs_and_no_tunnel_is_opened(self):
+        folder = self.folder()
+        with unittest.mock.patch.object(capture_site.subprocess, "run", side_effect=FileNotFoundError("openssl")) as run:
+            fixtures = capture_site.Fixtures("en-US", tls=False)
+        try:
+            run.assert_not_called()
+            self.assertIsNone(fixtures.ca_b64)
+            with socket.create_connection(("127.0.0.1", fixtures.port), timeout=5) as conn:
+                conn.sendall(f"CONNECT {fixtures.host}:443 HTTP/1.1\r\nHost: {fixtures.host}\r\n\r\n".encode())
+                answer = b"".join(iter(lambda: conn.recv(4096), b""))  # to the end: the server closes it
+            self.assertIn(b" 403 ", answer.split(b"\r\n")[0])
+        finally:
+            fixtures.close()
+        self.assertFalse(folder.exists())
+
+    def test_a_test_ca_that_fails_half_way_leaves_no_key_behind(self):
+        folder = self.folder()
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:  # the CA and its key are made, then the next openssl step fails
+                (folder / "ca.key").write_text("key")
+                (folder / "ca.pem").write_text("ca")
+                return subprocess.CompletedProcess(args, 0)
+            raise subprocess.CalledProcessError(1, args)
+
+        with unittest.mock.patch.object(capture_site.subprocess, "run", run), self.assertRaises(subprocess.CalledProcessError):
+            capture_site.Fixtures("en-US")
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(folder.exists(), "the test CA's key stayed on disk")
+
+
+class LeftOutReasonTest(unittest.TestCase):
+    def test_a_path_in_the_error_is_not_written_into_the_record(self):
+        error = FileNotFoundError(2, "No such file or directory", "/home/someone/nulavio/bin/vault-helper")
+        said = capture_site.left_out_reason("fig-1 en-US", error)
+        self.assertNotIn("/home", said)
+        self.assertNotIn("someone", said)
+        self.assertEqual(said, "fig-1 en-US: FileNotFoundError: [Errno 2] No such file or directory: '<path>'")
+        self.assertEqual(capture_site.left_out_reason("x", RuntimeError("no Guard bar")), "x: RuntimeError: no Guard bar")
 
 
 @requires_pillow
