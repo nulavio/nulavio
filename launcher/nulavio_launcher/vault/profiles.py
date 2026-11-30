@@ -192,6 +192,11 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
             try:
                 mounted = box.mounted(strict=True)  # strict, as every look of a lock (#1050)
             except (OSError, RuntimeError) as exc:
+                # The volume may be gone by then (unmounted by hand) and the state lock is not held here, so nothing
+                # else repairs its bare folder: the same guarded repair as below first, which checks through its
+                # handle that nothing is mounted there, and then the error (#1076 review, round 3).
+                with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
+                    box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
                 raise storage.mount_check_failed(prof.name, exc) from None
             if not mounted:
                 # Unmounted meanwhile (`nulavio vault lock`, or by hand): the bare folder is still made read-only, as
@@ -517,6 +522,11 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     read counts as an engine for one more `grace` at most, and never more than
     AUTOLOCK_GRACE (_Engine, #1054): a `--grace inf` waits for ever for an engine
     to start, as on main, not for a lock that cannot be read (#1076 review, round 2).
+    That bound is for an engine followed, or a lock seen made: before an engine
+    has taken the profile, only a lock read live ends the wait for one, so a lock
+    that cannot be read and was already there when the watcher started waits as
+    no lock does, until `grace` (for ever with `inf`, as on main, where such a
+    lock read as none; #1076 review, round 3).
     Returns what happened, for the log.
     """
     box = container(prof, closing=True)

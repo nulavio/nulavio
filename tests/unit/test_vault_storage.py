@@ -94,6 +94,38 @@ def contains(directory: Path, needle: bytes) -> bool:
     return any(needle in p.read_bytes() for p in directory.rglob("*") if p.is_file())
 
 
+_HOLD_PARENTLOCK = """import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.lockf(fd, fcntl.LOCK_EX)
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+
+def hold_parentlock(case: unittest.TestCase, folder: Path) -> tuple[int, object]:
+    """A stand-in engine's hold on the profile in `folder`: a child process that takes the fcntl lock of its
+    `.parentlock`, as an engine holds it for its whole session (#1076 review, round 3). A child, not this process:
+    F_GETLK does not report the asking process's own lock. Returns its PID and a function that ends it (the engine is
+    gone); the test's end does too."""
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", _HOLD_PARENTLOCK, str(folder / ".parentlock")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+    def end() -> None:
+        if child.stdin and not child.stdin.closed:
+            child.stdin.close()
+        child.wait(10)
+        if child.stdout and not child.stdout.closed:
+            child.stdout.close()
+
+    case.addCleanup(end)
+    case.assertEqual(child.stdout.readline(), "held\n")
+    return child.pid, end
+
+
 def escape_mount_field(field: bytes) -> bytes:
     """A name as the kernel writes it in a field of the mount table: a backslash, space, tab or newline as an octal
     escape, any other byte as it is. A fixture row built from a path under the host's TMPDIR goes through this, or a
@@ -3366,6 +3398,7 @@ class InterruptedMigrationTest(StorageCase):
         written = path / "session.txt"
         written.write_text("written by the session")
         lock = self.engine_on(path)
+        _pid, engine_ends = hold_parentlock(self, path)  # and holds its .parentlock, as an engine does
         prof = profile.Profile(name="work", path=path)
         events = []
         with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
@@ -3378,6 +3411,7 @@ class InterruptedMigrationTest(StorageCase):
         self.assertIn(("vault.bare-folder-in-use", {}), events)
         lock.unlink()
         lock.symlink_to("127.0.1.1:+999999")  # the engine is gone, and its lock stays behind (a crash)
+        engine_ends()  # and the kernel let go of its .parentlock
         with mock.patch.object(profiles, "recover_interrupted", return_value=None):  # the folder's mode alone
             box = profiles.container(prof, closing=True)
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
@@ -4500,10 +4534,12 @@ class UnreadableEngineLockTest(StorageCase):
         os.chmod(box.mountpoint, 0o700)
         lock = box.mountpoint / "lock"
         lock.symlink_to(f"127.0.1.1:+{os.getpid()}")
+        hold_parentlock(self, box.mountpoint)  # an engine there in every other way
         real = os.readlink
 
         def readlink(target, *args, **kwargs):
-            if Path(target) == lock:
+            # By path, or through the folder's handle (dir_fd), as the repair reads it since round 3.
+            if Path(target) == lock or (kwargs.get("dir_fd") is not None and str(target) == "lock"):
                 raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
             return real(target, *args, **kwargs)
 
@@ -4689,6 +4725,41 @@ class UnreadableEngineLockTest(StorageCase):
         self.assertFalse(box.mounted())
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
 
+    def test_lock_on_exit_repairs_the_bare_folder_before_a_mount_table_it_cannot_read(self):
+        """#1076 review, round 3: as above, and the next look cannot read the mount table (ENOMEM). The lock fails with
+        storage-failed, as it did, but makes the bare folder read-only first: the state lock is not held between two
+        looks, and nothing else would have repaired it."""
+        prof, _lock = self.open_profile("no-table", engine=False)
+        box = storage.Container(prof.path)
+        self.failing.set()
+        tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
+        real, real_mounted = profiles._unmount_unless_taken, storage.Container.mounted
+        gone = threading.Event()
+
+        def unmount_unless_taken(*args, **kwargs):
+            outcome = real(*args, **kwargs)
+            if box.mounted():  # in "lock on exit"'s own thread, between two of its looks
+                subprocess.run([tool, "-u", str(box.mountpoint)], check=True, capture_output=True)
+                os.chmod(box.mountpoint, 0o700)
+                gone.set()
+            return outcome
+
+        def mounted(this, *, strict=False):
+            if strict and gone.is_set():
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM))
+            return real_mounted(this, strict=strict)
+
+        with (
+            mock.patch.object(profiles, "_unmount_unless_taken", unmount_unless_taken),
+            mock.patch.object(storage.Container, "mounted", mounted),
+            mock.patch.object(profiles, "AUTOLOCK_GRACE", 30.0),
+            self.assertRaises(storage.StorageError) as caught,
+        ):
+            profiles.lock(prof, after_exit=True)
+        self.assertEqual(caught.exception.code, "storage-failed")
+        self.assertTrue(gone.is_set())
+        self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
+
     def test_an_infinite_wait_for_an_engine_does_not_keep_an_unreadable_lock_for_ever(self):
         """#1076 review, round 2: `--grace inf` (wait for ever for an engine to start, as on main) also made the
         period for a lock that cannot be read endless, and the volume of an engine seen running stayed decrypted. That
@@ -4733,6 +4804,7 @@ class UnreadableEngineLockTest(StorageCase):
         os.chmod(box.mountpoint, 0o1700)
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o1700)
         (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # a live engine's, this test's process
+        hold_parentlock(self, box.mountpoint)
         profiles.container(prof)
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o700)
 
@@ -4743,29 +4815,84 @@ class UnreadableEngineLockTest(StorageCase):
         box = storage.Container(prof.path)
         os.chmod(box.mountpoint, 0o755)
         (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # a live engine's, this test's process
+        hold_parentlock(self, box.mountpoint)
         profiles.container(prof)
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o700)
 
     def test_a_lock_read_from_another_folder_at_p_does_not_keep_the_bare_folder_writable(self):
-        """#1076 review: the lock is read by path, the folder made 0500 through a handle. When P is no longer the
-        folder that handle holds by the time the lock is read (something mounted over it, or put in its place), a lock
-        found there is not this folder's engine: the folder is made read-only as before."""
-        prof, _ = self.encrypted_profile("covered")
+        """#1076 review, rounds 1 and 3: the folder is made 0500 through a handle. Another folder put at P for a while
+        after that handle was opened, with a live engine in it, is not the held folder's engine, whether it is put
+        back before the end or not: the held folder is made read-only as before. Round 1 read the lock by path and
+        then checked that P was still the held folder, which a folder put back before that check got past; the lock
+        is read through the handle now."""
+        real = os.stat
+        for put_back in (False, True):
+            with self.subTest(put_back=put_back):
+                prof, _ = self.encrypted_profile(f"covered-{put_back}".lower())
+                box = storage.Container(prof.path)
+                os.chmod(box.mountpoint, 0o700)
+                aside, other = (box.mountpoint.with_name(f"{prof.name}-{end}") for end in ("aside", "other"))
+                other.mkdir(mode=0o700)
+                (other / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # a live engine's, this test's process
+                hold_parentlock(self, other)
+                steps: list = []
+
+                def stat_(target, *args, _box=box, _aside=aside, _other=other, _back=put_back, _steps=steps, **kwargs):
+                    if isinstance(target, (str, os.PathLike)) and "dir_fd" not in kwargs:
+                        if not _steps and Path(target) == _box.mountpoint.parent:  # just after the handle's open
+                            _box.mountpoint.rename(_aside)
+                            _other.rename(_box.mountpoint)  # P is the other folder now
+                            _steps.append("swapped")
+                        elif _back and _steps == ["swapped"] and Path(target) == _box.mountpoint:
+                            _box.mountpoint.rename(_other)
+                            _aside.rename(_box.mountpoint)  # and the held folder is put back
+                            _steps.append("put back")
+                    return real(target, *args, **kwargs)
+
+                with mock.patch.object(os, "stat", stat_):
+                    box._lock_bare_mountpoint()
+                self.assertEqual(steps[0], "swapped")
+                if aside.exists():
+                    box.mountpoint.rename(other)
+                    aside.rename(box.mountpoint)
+                self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
+
+    def test_a_lock_naming_a_process_that_does_not_hold_the_folder_does_not_keep_it_writable(self):
+        """#1076 review, round 3: a lock left behind by a crash can name a process that got its number later. Another
+        user's (process 1 here: Profile.running_pid takes a PID that os.kill may not signal for the engine), or an
+        engine on another profile (an engine's executable), was taken for an engine on the bare folder, which then
+        stayed writable. Only a process that holds this folder's .parentlock is one now."""
+        other = self.tmp / "another-profile"
+        other.mkdir(mode=0o700)
+        engine_elsewhere, _end = hold_parentlock(self, other)  # alive, on another profile's folder
+        for pid in (1, engine_elsewhere):
+            with self.subTest(pid=pid):
+                prof, _ = self.encrypted_profile(f"reused-{pid}")
+                box = storage.Container(prof.path)
+                os.chmod(box.mountpoint, 0o700)
+                (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{pid}")
+                self.assertEqual(profile.Profile(name=prof.name, path=box.mountpoint).running_pid(), pid)  # read as live
+                profiles.container(prof)
+                self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
+
+    def test_the_bare_folder_of_a_live_engine_loses_bits_given_during_the_look(self):
+        """#1076 review, round 3: the folder's mode was read before the look for an engine and used after it, so bits
+        for others given meanwhile (0755) were left as they were."""
+        prof, _ = self.encrypted_profile("meanwhile")
         box = storage.Container(prof.path)
         os.chmod(box.mountpoint, 0o700)
-        moved = box.mountpoint.with_name("covered.bare")
-        real = profile.Profile.running_pid
+        (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")
+        hold_parentlock(self, box.mountpoint)
+        real = storage._engine_in_bare
 
-        def running_pid(this, **kwargs):
-            if this.path == box.mountpoint and not moved.exists():
-                box.mountpoint.rename(moved)  # P is another folder now, with a live engine's lock in it
-                box.mountpoint.mkdir(mode=0o700)
-                (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")
-            return real(this, **kwargs)
+        def engine_in_bare(folder):
+            found = real(folder)
+            os.chmod(box.mountpoint, 0o755)  # during the look
+            return found
 
-        with mock.patch.object(profile.Profile, "running_pid", running_pid):
+        with mock.patch.object(storage, "_engine_in_bare", engine_in_bare):
             box._lock_bare_mountpoint()
-        self.assertEqual(stat.S_IMODE(os.stat(moved).st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o700)
 
 
 class SupervisedRunTest(StorageCase):
