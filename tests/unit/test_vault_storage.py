@@ -1599,6 +1599,27 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual(len(message), 1, message)
                 self.assertIn("was locked", message[0])
 
+    def test_nulavio_run_starts_no_engine_on_a_profile_locked_since_a_supervised_unlock(self):
+        # The same refusal on the other route: `_run_encrypted` unlocked the profile, and a `nulavio vault lock` after
+        # the audit took the volume away. No engine starts; the supervised run's own lock finds nothing to unmount and
+        # adds no second line (#1042 review).
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            self._cover_during_the_audit(prof, change="lock") as (fusermount, starts),
+            mock.patch.object(sys, "stdin", io.StringIO(PASSWORD + "\n")),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--password-stdin", "--engine-output"])
+        self.assertEqual((code, starts, fusermount), (1, [], []))
+        self.assertEqual(profiles.container(prof).mount_kinds(), (False, False))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn("was locked", message[0])
+
     def test_an_unlock_never_says_a_profile_with_another_file_system_at_its_folder_is_open(self):
         # The "already unlocked" shortcut in mount() took any mount at P for the profile's checked volume: with SSHFS
         # at P, an unlock said the profile was open and wrote nothing, checked nothing. It refuses now, and leaves that
