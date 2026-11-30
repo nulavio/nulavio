@@ -3693,6 +3693,81 @@ class EncryptedProfileTest(StorageCase):
             profiles.status(prof_a)
         self.assertEqual(ctx.exception.code, "unreadable")
 
+    def open_with_older_copy(self) -> tuple[profile.Profile, dict]:
+        """Profile "a", open, with vault.json cut short and an older copy of it (before an add-password) as its .bak."""
+        prof, _ = self.encrypted_profile("a")
+        box = storage.Container(prof.path)
+        older = json.loads(box.vault_path.read_text())
+        changed = self.nulavio("vault", "add-password", "a", "--password-stdin", stdin=f"{PASSWORD}\nsecond password\n")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        own = box.vault_path.read_text()
+        box.vault_path.write_text(own[: len(own) // 2])
+        box.vault_path.with_suffix(".json.bak").write_text(json.dumps(older))
+        return prof, older
+
+    def test_status_takes_a_record_that_states_no_generation_for_no_record(self):
+        # #1061 review, round 2 (OpenCodeReview): a record with no generation, or one that is no whole number, read as
+        # generation 0 or rounded down, so it vouched for an older copy with a method since removed.
+        prof, older = self.open_with_older_copy()
+        generation = older["generation"]
+        self.assertGreaterEqual(generation, 1)  # so that true (1) is no newer than the copy
+        record = prof.path / storage.STATE_DIR / "state.json"
+        record.write_text(json.dumps({"profile_id": older["profile_id"], "generation": generation}))
+        self.assertEqual(len(profiles.status(prof)["methods"]), 2)  # a record the copy is as new as: shown
+        for name, value in (("no generation", None), ("negative", -1), ("a fraction", generation + 0.5), ("true", True)):
+            with self.subTest(name):
+                written = {"profile_id": older["profile_id"]}
+                if value is not None:
+                    written["generation"] = value
+                record.write_text(json.dumps(written))
+                with self.assertRaises(VaultError) as ctx:
+                    profiles.status(prof)
+                self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_status_never_shows_a_vouched_copy_as_a_locked_profiles(self):
+        # #1061 review, round 2 (OpenCodeReview, CodeRabbit): a lock between the record's check and the mount table's
+        # read gave `locked: true` with the copy's methods. The copy is shown only when that read finds the volume.
+        prof_a, _ = self.encrypted_profile("a")
+        box = storage.Container(prof_a.path)
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        own = box.vault_path.read_text()
+        box.vault_path.write_text(own[: len(own) // 2])
+        box.vault_path.with_suffix(".json.bak").write_text(own)
+        records = storage.Container.records
+
+        def then_locked(container, vault):
+            vouched = records(container, vault)
+            profiles.lock(prof_a)
+            return vouched
+
+        with mock.patch.object(storage.Container, "records", then_locked), self.assertRaises(VaultError) as ctx:
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        self.assertFalse(box.mounted())
+
+    def test_status_takes_only_the_profiles_own_volume_for_its_record(self):
+        # #1061 review, round 2 (OpenCodeReview): another profile's volume mounted at this profile's folder, with that
+        # profile's key file as the copy, vouched for itself, and status listed its methods under this profile's name.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")
+        box_a, box_b = storage.Container(prof_a.path), storage.Container(prof_b.path)
+        vault_b = box_b.load_vault()
+        vault_b.unlock_password(PASSWORD)
+        self.addCleanup(vault_b.lock)
+        os.chmod(prof_a.path, 0o700)
+        box_b._gocryptfs(["-q", "-nosyslog", str(box_b.cipher), str(prof_a.path)], storage.storage_password(vault_b))
+        self.addCleanup(subprocess.run, ["fusermount3", "-u", "-z", str(prof_a.path)], check=False, capture_output=True)
+        self.assertEqual(box_a.mount_kinds(), (True, False))
+        own = box_a.vault_path.read_text()
+        box_a.vault_path.write_text(own[: len(own) // 2])
+        box_a.vault_path.with_suffix(".json.bak").write_text(box_b.vault_path.read_text())
+        with self.assertRaises(VaultError) as ctx:
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
     def test_cli_create_and_status(self):
         result = self.nulavio("vault", "create", "home", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
         self.assertEqual(result.returncode, 0, result.stderr)

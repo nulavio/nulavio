@@ -39,7 +39,7 @@ from pathlib import Path
 from .. import log, paths, profile
 from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
-from .core import Vault, VaultError, kdf
+from .core import Vault, VaultError, _generation, kdf
 
 LOCKED_MODE = 0o500
 # What reading or writing the record inside the volume can raise besides a StorageError: the
@@ -699,27 +699,35 @@ class Container:
         return state
 
     def records(self, vault: Vault) -> bool:
-        """Whether the profile's open volume has a record that names `vault`'s profile and is no newer than it: what
-        an unlock of the open profile checks (_already_open), read only, with no lock and nothing written or unmounted
-        (`status`, #1061 review). False when no gocryptfs volume alone is at P, as _already_open refuses then, and on
-        any failure to read the record: the caller then reads the copy as unchecked. Like _already_open, the mount
-        table is read before P is opened, so another file system there is never opened, and again after, so the
-        handle reaches the volume."""
-        if self.mount_kinds() != (True, False):
+        """Whether the profile's own open volume has a record that names `vault`'s profile, states its generation as a
+        whole number, and is no newer than it: what an unlock of the open profile checks (_already_open), read only,
+        with no lock and nothing written or unmounted (`status`, #1061 review). False unless gocryptfs alone is at P
+        and serves it from this profile's own P.vault/cipher (serves_own_volume: another profile's volume mounted
+        there would vouch for its own key file, round 2), and on any failure to read the record: the caller then
+        reads the copy as unchecked. A record with no generation, or one that is no counter Nulavio writes (a
+        fraction, a negative number, a bool), vouches for nothing: _refuse_older would read it as 0 or round it down
+        (round 2). Like _already_open, the mount table is read before P is opened, so another file system there is
+        never opened, and again after, so the handle reaches the volume."""
+
+        def own_volume() -> bool:
+            return self.mount_kinds() == (True, False) and self.serves_own_volume()
+
+        if not own_volume():
             return False
         try:
             volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError:
             return False
         try:
-            if self.mount_kinds() != (True, False) or not vault.profile_id:
+            if not own_volume() or not vault.profile_id:
                 return False
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             state_dir = os.open(STATE_DIR, flags, dir_fd=volume)
             try:
-                return self._refuse_older(vault, state_dir) is not None
+                state = self._refuse_older(vault, state_dir)
             finally:
                 os.close(state_dir)
+            return isinstance(state, dict) and "generation" in state and _generation(state) is not None
         except (StorageError, *RECORD_ERRORS):
             return False
         finally:

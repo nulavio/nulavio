@@ -368,8 +368,8 @@ class Vault:
         file names the profile while it is locked (its id and generation are recorded inside its volume), so such a
         copy may be another profile's key file, or an older one with methods since removed or replaced. An unlock
         still tries it: the profile's key, the MAC and the volume's record (S5) refuse those there. While the profile
-        is open, `status` asks the volume's record first, and does not call this when the record vouches for the copy
-        (Container.records, #1061 review)."""
+        is open, `status` asks the volume's record first, and does not call this when the profile's own volume has a
+        record that vouches for the copy and still reads as open (Container.records, #1061 review)."""
         if self.unchecked_copy:
             raise VaultError(
                 "unreadable",
