@@ -760,6 +760,7 @@ class ReconnectLoopTest(unittest.TestCase):
         stored=True,
         popup=None,
         raises=LookupError,
+        reload_error=None,
     ):
         """main() with `state` as the extension's view after the association and a clock that `sleep` moves by `step`
         seconds; the popup says "is connected" once `connected_after` reconnects were sent. Returns (sent, report).
@@ -768,7 +769,8 @@ class ReconnectLoopTest(unittest.TestCase):
         `reconnect_takes` seconds; a popup that is not connected says `after_popup` (NOT_CONFIGURED by default);
         `stored` is what the wait for the stored key finds.
         `popup(label)` replaces popup_state and the real settle_popup runs. `raises` is the exception main() ends
-        with, or None when it must return (its status is then in self.status)."""
+        with, or None when it must return (its status is then in self.status). A Reload's click raises
+        `reload_error` when it is given (Marionette's own failure, after the click may have run)."""
         clock = [0.0]
         sent = []
 
@@ -808,7 +810,8 @@ class ReconnectLoopTest(unittest.TestCase):
                 return reconnect_result
 
             def execute(self, script, args=None):
-                pass  # the Reload button's click
+                if reload_error is not None:  # the Reload button's click
+                    raise reload_error
 
             def navigate(self, url):
                 raise LookupError("stop at the login page")
@@ -1277,6 +1280,145 @@ class Pr1030RoundOneTest(unittest.TestCase):
         self.assertIn("no reply", report["error"])
         self.assertEqual(report["steps"]["reconnect_results"], ["sent, outcome unknown"])
         self.assertEqual(report["steps"]["reconnects_after_association"], 1)
+
+
+class Pr1030RoundTwoTest(unittest.TestCase):
+    """OpenCodeReview's round 2 on #1030 (and CodeRabbit's open threads): each test fails on its head a701358c."""
+
+    run_main = RoundOneReviewTest.run_main
+    run_loop = ReconnectLoopTest.run_loop
+    ASSOCIATION = "KeePassXC - New key association request"
+    ACCESS = "KeePassXC - Access request"
+    SKIPPED = "timed out or could not start, and no key after it was sent"
+
+    def watch_two_dialogs(self, run):
+        """The real watch() and confirm() over an association and an access dialog, with xdotool's commands given to
+        `run`. Returns the watcher."""
+        watcher = spike.DialogWatcher({})
+        looks = []
+
+        def query(timeout=60):
+            looks.append(timeout)
+            if len(looks) == 1:
+                return {"7": self.ASSOCIATION, "8": self.ACCESS}
+            if len(looks) > 3:  # the watcher's next poll, after both dialogs were confirmed
+                watcher.stop.set()
+            return {}
+
+        watcher.query = query
+        with (
+            mock.patch.object(spike, "run", run),
+            mock.patch.object(spike.harness, "wait_until", instant_wait),
+            mock.patch.object(spike.time, "sleep", lambda s: None),
+        ):
+            watcher.run()
+        return watcher
+
+    def test_a_dialog_whose_key_presses_could_not_run_is_not_reported_as_confirmed(self):
+        sent = []
+
+        def run(cmd, stdin="", env=None, timeout=60):
+            sent.append(cmd[1])
+            if (cmd[1], cmd[-1]) in {("type", spike.KEY_NAME), ("windowfocus", "8")}:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return xdotool_done(cmd)
+
+        watcher = self.watch_two_dialogs(run)
+        self.assertEqual(sent, ["windowfocus", "type", "windowfocus"])  # Return was sent to neither
+        self.assertEqual(
+            watcher.actions,
+            [
+                f"association dialog '{self.ASSOCIATION}': xdotool type {self.SKIPPED}",
+                f"access dialog '{self.ACCESS}': xdotool windowfocus {self.SKIPPED}",
+            ],
+        )
+        # An error status is noted only: Return exits 1 in every real run while the key is stored (#1034).
+        failed = lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="X error\n")  # noqa: E731
+        watcher = self.watch_two_dialogs(failed)
+        self.assertEqual(
+            watcher.actions,
+            [
+                f"association dialog '{self.ASSOCIATION}': named key and confirmed",
+                f"access dialog '{self.ACCESS}': pressed default button",
+            ],
+        )
+
+    def test_a_window_query_that_fails_is_noted_by_the_real_query(self):
+        watcher = spike.DialogWatcher({})
+        searches = []
+
+        def run(cmd, stdin="", env=None, timeout=60):
+            searches.append(cmd[1])
+            if len(searches) == 1:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            watcher.stop.set()  # the watcher stops on its next poll
+            return xdotool_done(cmd)
+
+        with mock.patch.object(spike, "run", run), mock.patch.object(spike.time, "sleep", lambda s: None):
+            watcher.run()
+        self.assertEqual(searches, ["search", "search"])
+        self.assertIn("the X display could not be asked: xdotool search: TimeoutExpired", watcher.timeline[0])
+        self.assertIn("the X display answers again", watcher.timeline[1])
+
+    def test_a_failure_that_repeats_is_noted_once_and_each_change_of_cause_again(self):
+        watcher = spike.DialogWatcher({})
+        answers = iter(
+            [
+                subprocess.TimeoutExpired(["xdotool"], 60),
+                subprocess.TimeoutExpired(["xdotool"], 12.5),  # another time budget, the same cause
+                FileNotFoundError("xdotool"),
+                subprocess.CompletedProcess(["xdotool"], 1, stdout="", stderr="serial 27\n"),
+                subprocess.CompletedProcess(["xdotool"], 1, stdout="", stderr="serial 31\n"),  # stderr differs, same cause
+                subprocess.CompletedProcess(["xdotool"], 0, stdout="", stderr=""),
+                subprocess.TimeoutExpired(["xdotool"], 60),
+            ]
+        )
+
+        def run(cmd, stdin="", env=None, timeout=60):
+            answer = next(answers)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        with mock.patch.object(spike, "run", run):
+            results = [watcher.query() for _ in range(7)]
+        self.assertEqual(results, [None] * 5 + [{}, None])
+        self.assertEqual(
+            [line.split("s ", 1)[1] for line in watcher.timeline],
+            [
+                "the X display could not be asked: xdotool search: TimeoutExpired",
+                "the X display could not be asked: xdotool search: FileNotFoundError",
+                "the X display could not be asked: xdotool search exited with status 1",
+                "the X display answers again",
+                "the X display could not be asked: xdotool search: TimeoutExpired",
+            ],
+        )
+
+    def test_a_look_whose_last_command_ends_past_its_time_could_not_ask_the_display(self):
+        watcher = spike.DialogWatcher({})
+        clock = [0.0]
+        for windows, took in (("", {"search": 11}), ("1", {"search": 4, "getwindowname": 7})):
+            with self.subTest(windows=windows):
+                clock[0] = 0.0
+
+                def run(cmd, stdin="", env=None, timeout=60, windows=windows, took=took):
+                    clock[0] += took[cmd[1]]  # a command whose start took long: its own timeout did not bound that
+                    return subprocess.CompletedProcess(cmd, 0, stdout=windows if cmd[1] == "search" else "w", stderr="")
+
+                with mock.patch.object(spike, "run", run), mock.patch.object(spike.time, "monotonic", lambda: clock[0]):
+                    self.assertIsNone(watcher.query(timeout=10))
+
+    def test_a_reload_whose_reply_marionette_loses_is_counted(self):
+        connected = {"text": f"KeePassXC-Browser is connected ... {spike.KEY_NAME}", "buttons": []}
+
+        def popup(label):
+            return dict(connected) if label == "before" else dict(CANNOT_CONNECT)
+
+        _, report = self.run_loop(
+            ReconnectLoopTest.LOST, popup=popup, reload_error=TimeoutError("reply lost"), raises=TimeoutError
+        )
+        self.assertIn("reply lost", report["error"])
+        self.assertEqual(report["steps"]["popup_reloads_after_association"], 1)
 
 
 if __name__ == "__main__":

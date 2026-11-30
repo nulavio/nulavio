@@ -90,6 +90,11 @@ class DialogWatcher(threading.Thread):
         # Connect or Reload or opens the popup: a dialog is then taken either before that look or after the press,
         # never in between (#1015, points 1 and 2).
         self.claims = threading.Lock()
+        # Why the last query() could not ask the X display, so a failure that repeats is noted once (round 2 of #1030).
+        self.query_failure: str | None = None
+        # The xdotool command of each dialog that could not run (it timed out or could not start): the commands after
+        # it were not sent, so the dialog's action does not say it was named and confirmed (round 2 of #1030).
+        self.keys_failed: dict[str, str] = {}
 
     def note(self, text: str) -> None:
         self.timeline.append(f"{time.monotonic() - self.started:6.1f}s {text}")
@@ -107,9 +112,11 @@ class DialogWatcher(threading.Thread):
         dialog is taken, so a picture of the screen here would spend that wait's time (round 3 of #1012).
 
         An xdotool command that times out, or that exits with an error status, is noted and the dialog is still looked
-        at (#1015, point 7; round 1 of #1030). Each look gets what is left of the dialog's wait, and at least 1 s so the
-        look after the wait can still ask the display: the watcher records the dialog's outcome about 2 s after the
-        wait at the latest, and goes on."""
+        at (#1015, point 7; round 1 of #1030). One that times out or cannot start also ends the key presses: it is kept
+        in `keys_failed[wid]`, and the dialog's action then says so instead of "confirmed" (round 2 of #1030).
+
+        Each look gets what is left of the dialog's wait, and at least 1 s so the look after the wait can still ask the
+        display: the watcher records the dialog's outcome about 2 s after the wait at the latest, and goes on."""
         commands = [["xdotool", "windowfocus", "--sync", wid]]
         commands += [["xdotool", "type", "--window", wid, "--delay", "40", key] for key in keys[:-1]]
         commands += [["xdotool", "key", "--window", wid, keys[-1]]]
@@ -120,6 +127,7 @@ class DialogWatcher(threading.Thread):
                     said = (done.stderr.strip().splitlines() or [""])[-1]
                     self.note(f"window {wid}: xdotool {cmd[1]} exited with status {done.returncode} {said}"[:200])
         except (OSError, subprocess.SubprocessError) as exc:
+            self.keys_failed[wid] = cmd[1]
             self.note(f"window {wid}: a key press failed: {exc!r}"[:200])
         deadline = time.monotonic() + CONFIRM_WAIT
 
@@ -143,25 +151,48 @@ class DialogWatcher(threading.Thread):
         self.note(f"window {wid} {said.get(outcome, outcome)}")
         return outcome
 
+    def action(self, wid: str, dialog: str, done: str, outcome: str) -> str:
+        """What was done in a dialog, for the report: `done` only when every key press ran (round 2 of #1030)."""
+        if wid in self.keys_failed:
+            done = f"xdotool {self.keys_failed[wid]} timed out or could not start, and no key after it was sent"
+        return f"{dialog}: {done}" + ("" if outcome == "closed" else f", {outcome}")
+
     def query(self, timeout: float = 60) -> dict[str, str] | None:
         """The visible windows and their titles, or None when xdotool could not ask the X display (it says why on
         stderr; a search that only finds nothing says nothing): that is not a window that closed. A look that takes
         longer than `timeout` seconds in all, or an xdotool that cannot start, is a display that could not be asked
-        too (#1015, point 7)."""
+        too (#1015, point 7), also when its last command ends past that time.
+
+        Why the display could not be asked is noted the first time and whenever it changes, and so is the display
+        answering again: a watcher that polls a display it cannot ask says so in its timeline (round 2 of #1030)."""
         deadline = time.monotonic() + timeout
+        command = "search"
         try:
             search = run(["xdotool", "search", "--onlyvisible", "--name", "."], env=self.env, timeout=timeout)
             if search.returncode != 0 and search.stderr.strip():
-                return None
+                return self.unasked(f"xdotool search exited with status {search.returncode}")
             names = {}
+            command = "getwindowname"
             for wid in search.stdout.split():
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    return None
+                    return self.unasked(f"the look took longer than {timeout:.0f} s")
                 names[wid] = run(["xdotool", "getwindowname", wid], env=self.env, timeout=left).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            return None
+        except (OSError, subprocess.SubprocessError) as exc:
+            return self.unasked(f"xdotool {command}: {type(exc).__name__}")
+        if time.monotonic() > deadline:
+            return self.unasked(f"the look took longer than {timeout:.0f} s")
+        if self.query_failure is not None:
+            self.query_failure = None
+            self.note("the X display answers again")
         return names
+
+    def unasked(self, cause: str) -> None:
+        """query()'s None, with its cause noted when it is not the one noted last (round 2 of #1030)."""
+        if cause != self.query_failure:
+            self.query_failure = cause
+            self.note(f"the X display could not be asked: {cause}"[:200])
+        return None
 
     def windows(self) -> dict[str, str]:
         return self.query() or {}
@@ -207,15 +238,11 @@ class DialogWatcher(threading.Thread):
                 if association:
                     time.sleep(0.8)
                     outcome = self.confirm(wid, [KEY_NAME, "Return"])
-                    self.actions.append(
-                        f"association dialog '{name}': named key and confirmed" + ("" if outcome == "closed" else f", {outcome}")
-                    )
+                    self.actions.append(self.action(wid, f"association dialog '{name}'", "named key and confirmed", outcome))
                 else:
                     time.sleep(0.8)
                     outcome = self.confirm(wid, ["Return"])
-                    self.actions.append(
-                        f"access dialog '{name}': pressed default button" + ("" if outcome == "closed" else f", {outcome}")
-                    )
+                    self.actions.append(self.action(wid, f"access dialog '{name}'", "pressed default button", outcome))
             time.sleep(0.4)
 
 
@@ -794,9 +821,10 @@ def main() -> int:
             report["steps"]["popup_reloads"] = 0
 
             def reload_status(button_id):
-                m.execute("document.getElementById(arguments[0]).click();", [button_id])
-                # Counted as it is pressed: an exception later in the same opening keeps it in the report (#1015, 5).
+                # Counted as it is sent, before Marionette is asked: an exception later in the same opening keeps it in
+                # the report (#1015, 5), and so does a click whose reply Marionette loses (round 2 of #1030).
                 report["steps"][reload_count[0]] += 1
+                m.execute("document.getElementById(arguments[0]).click();", [button_id])
 
             def open_ready_popup(guard=None):
                 state = settle_popup(
@@ -805,7 +833,7 @@ def main() -> int:
                     close_popup,
                     guard=guard,
                 )
-                state.pop("reloads")  # counted as each one is pressed, in reload_status
+                state.pop("reloads")  # counted as each one is sent, in reload_status
                 return state
 
             before = open_ready_popup()
@@ -871,7 +899,7 @@ def main() -> int:
                         close_popup,
                         deadline=deadline,
                     )
-                    after.pop("reloads")  # counted as each one is pressed, in reload_status
+                    after.pop("reloads")  # counted as each one is sent, in reload_status
                     watcher.note(f"popup after: {after['text'][:60]!r}")
                     states = report.setdefault("extension_state_after", [])
                     if (state := extension_state(m)) not in states[-1:]:
