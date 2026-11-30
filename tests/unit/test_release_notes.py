@@ -148,17 +148,20 @@ class ReleaseNotesTest(unittest.TestCase):
     def test_an_at_sign_in_a_subject_never_becomes_a_mention(self):
         # GitHub still links "&#64;name" as a mention (v161.0-0.1 listed an unrelated account under
         # Contributors). "@name" goes in a code span, so the assistant's "@ia" keyword copies as typed;
-        # any other "@" gets a word joiner. Neither is linked: checked with GitHub's markdown API.
+        # any other "@", and one next to a "$" (math), gets a word joiner. Checked with GitHub's markdown API.
         self.commit("fix(search): keep the assistant's @ia keyword from every search engine (#772)")
         self.commit("docs: ask @nulavio/team (or `@ia`), not &#64;someone or a@example.invalid, @_x.")
+        self.commit("docs: GitHub reads $`@ia`$ and $@ia$ as math, and links a name in the first")
         result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("keep the assistant's `@ia` keyword", result.stdout)
         self.assertIn("ask `@nulavio/team` (or `@ia`), not &amp;#64;someone or a@\u2060example.invalid, `@_x`.", result.stdout)
+        self.assertIn("reads $\\`@\u2060ia\\`$ and $@\u2060ia$ as math", result.stdout)
+        span_pattern = re.compile(r"(?<![$\\])`@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?`(?!\$)")
         for sign in re.finditer(r"@|&#64;|&#x40;", result.stdout, re.IGNORECASE):
             self.assertEqual(sign[0], "@")
             joined = result.stdout[sign.end() : sign.end() + 1] == "\u2060"
-            span = re.match(r"`@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?`", result.stdout[sign.start() - 1 :])
+            span = span_pattern.match(result.stdout, sign.start() - 1)
             self.assertTrue(joined or span, result.stdout[sign.start() - 20 : sign.end() + 20])
 
     def test_annotated_numeric_boundary_and_side_branch_tag(self):

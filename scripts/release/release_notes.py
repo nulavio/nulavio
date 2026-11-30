@@ -38,8 +38,9 @@ def version_key(tag: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
     return tuple(int(n) for n in match[1].split(".")), tuple(int(n) for n in match[2].split("."))
 
 
-# "@name" or "@org/team" where GitHub would read a mention, with the author's own backticks around it.
-HANDLE = re.compile(r"(`?)(?<![A-Za-z0-9_])(@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)(?![A-Za-z0-9_-])\1")
+# "@name" or "@org/team" where GitHub would read a mention, with the author's own backticks around it. Not
+# next to a "$" or a stray backtick: GitHub reads "$`...`$" as math (even with "\$") and links a name in it.
+HANDLE = re.compile(r"(?<![$`])(`?)(?<![A-Za-z0-9_])(@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)(?![A-Za-z0-9_-])\1(?![$`])")
 
 
 def safe_text(text: str) -> str:
