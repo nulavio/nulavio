@@ -82,8 +82,11 @@ def storage_password(vault: Vault) -> str:
         sodium.memzero(key)
 
 
-def mounted_paths() -> set[str]:
-    return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in mountinfo_lines()) if len(fields) > 4}
+def mounted_paths(*, strict: bool = False) -> set[str]:
+    """`strict`: a mount table that cannot be read raises its OSError instead of reading as an empty one
+    (paths.mountinfo_lines)."""
+    lines = mountinfo_lines(strict=strict)
+    return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in lines) if len(fields) > 4}
 
 
 class Container:
@@ -111,8 +114,12 @@ class Container:
     def exists(self) -> bool:
         return self.vault_path.exists() and (self.cipher / "gocryptfs.conf").exists()
 
-    def mounted(self) -> bool:
-        return str(self.mountpoint.resolve()) in mounted_paths()
+    def mounted(self, *, strict: bool = False) -> bool:
+        """Whether anything is mounted at the profile's directory. `strict`: a mount table that cannot be read raises
+        its OSError instead of reading as nothing mounted, for a lock, which would otherwise do nothing and say the
+        profile was locked (#1050). The directory is resolved leniently either way, so a lock still tries to unmount
+        a volume whose folder it cannot reach."""
+        return str(self.mountpoint.resolve()) in mounted_paths(strict=strict)
 
     def serves_own_volume(self) -> bool:
         """Whether the profile's directory is mounted by gocryptfs from this profile's own P.vault/cipher, by the
@@ -140,16 +147,18 @@ class Container:
         bind mount or a tmpfs, alone or over or under a volume there). One read, so the two never describe mounts
         that were not there together (#1011 review). Another file system is never read as the profile's open volume:
         `status` does not say unlocked for it alone, `nulavio run` starts no engine on it, and an unlock does not say
-        the profile is open (#984). `strict`: a mount table that cannot be read raises its OSError instead of reading
-        as an empty one (paths.mountinfo_lines)."""
+        the profile is open (#984). `strict`, for `nulavio run`'s looks before it starts the engine: a mount table
+        that cannot be read raises its OSError instead of reading as an empty one (paths.mountinfo_lines), and a
+        directory that cannot be resolved (EACCES, ENOENT, a link loop) raises too, instead of being looked up as the
+        path given (#1050)."""
         kinds = [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint(strict=strict)]
         return b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
 
     def _mounts_at_mountpoint(self, *, strict: bool = False) -> list[tuple[bytes, bytes, bytes, bytes]]:
         """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
         source is the table's field as it is, neither unescaped nor decoded: only serves_own_volume() compares it, and
-        gocryptfs_mounted() reads the type alone (#996 review, round 3)."""
-        target = str(self.mountpoint.resolve())
+        gocryptfs_mounted() reads the type alone (#996 review, round 3). `strict`: as in mount_kinds()."""
+        target = str(self.mountpoint.resolve(strict=strict))
         at_target = []
         for line in mountinfo_lines(strict=strict):
             before, _, after = line.partition(b" - ")

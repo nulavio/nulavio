@@ -151,7 +151,16 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     box = container(prof, closing=True)
     if _plain(box):
         raise VaultError("not-encrypted", f"profile '{prof.name}' is not protected: there is nothing to lock")
-    if not box.mounted():
+    try:
+        # A strict read of the mount table: one that cannot be read (ENOMEM) is not taken for nothing mounted, which
+        # did nothing and told the caller the profile was locked while its volume stayed open (#1050).
+        mounted = box.mounted(strict=True)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
+        detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+        raise storage.StorageError(
+            "storage-failed", f"could not check whether profile '{prof.name}' is mounted ({detail})"
+        ) from None
+    if not mounted:
         return
     pid = prof.running_pid()
     if pid:
