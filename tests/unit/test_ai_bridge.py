@@ -6110,7 +6110,8 @@ class DisconnectTest(Home):
         bridge.release.set()  # the result of call 1 meets the closed stdout
         self.assertTrue(wait_for(server._gone.is_set, timeout=3), "a closed stdout was not seen")
         self.assertFalse(wait_for(lambda: len(bridge.calls) > 1, timeout=0.5), "a call started after stdout closed")
-        writer.write(json.dumps(req(3, "ping")).encode() + b"\n")  # stdin stays open: its next line ends the session
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "a closed stdout left the workspace open")
+        writer.write(json.dumps(req(3, "ping")).encode() + b"\n")  # stdin stays open: serve() returns at its next line
         writer.flush()
         thread.join(mcp.DRAIN + 3)
         self.assertFalse(thread.is_alive(), "serve() goes on reading with nobody to answer")
@@ -6172,6 +6173,61 @@ class DisconnectTest(Home):
         self.assertFalse(thread.is_alive())
         self.assertEqual(calls, [1])
         self.assertLessEqual(server._backlog, 2000)
+
+    def test_a_ping_answer_that_meets_a_closed_stdout_ends_the_session_without_more_input(self):
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError
+
+        bridge = FakeBridge()
+        server_in_r, server_in_w = os.pipe()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), Closed())
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0))
+        thread.start()
+        self.addCleanup(thread.join, mcp.DRAIN + 3)
+        self.addCleanup(writer.close)  # the end of stdin lets serve() return
+        writer.write(json.dumps(req(1, "ping")).encode() + b"\n")  # its answer meets the closed stdout
+        writer.flush()
+        # stdin stays open and nothing more comes: the reader waits in readline, yet the workspace closes.
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "a closed stdout left the workspace open")
+        self.assertTrue(server._gone.is_set())
+
+    def test_one_answer_larger_than_the_backlog_goes_out_when_nothing_else_waits(self):
+        out = io.BytesIO()
+        server = mcp.Server(FakeBridge(), io.BytesIO(b""), out)
+        self.enterContext(mock.patch.object(mcp, "BACKLOG", 100))
+        server._error("i" * 200, -32600, "invalid request")  # an id echoed back, larger than BACKLOG on its own
+        self.assertFalse(server._gone.is_set(), "a lone answer was taken for a client that reads nothing")
+        server._error(1, -32600, "x" * 200)  # behind one still unwritten: the backlog is full
+        self.assertTrue(server._gone.is_set())
+        self.drain(server)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[0])["id"], "i" * 200)
+        self.assertEqual(server._backlog, 0)
+
+    def test_an_answer_being_written_still_counts_in_the_backlog(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class Stalled(io.BytesIO):
+            """A client's stdout that takes the first line and then reads nothing."""
+
+            def write(self, data):
+                entered.set()
+                release.wait(5)
+                return super().write(data)
+
+        server = mcp.Server(FakeBridge(), io.BytesIO(b""), Stalled())
+        self.enterContext(mock.patch.object(mcp, "BACKLOG", 150))
+        writer = threading.Thread(target=server._write_out, daemon=True)
+        writer.start()
+        self.addCleanup(writer.join, 5)
+        self.addCleanup(server._outbox.put, None)
+        self.addCleanup(release.set)
+        server._error(1, -32600, "a" * 80)
+        self.assertTrue(entered.wait(5))  # the writer is inside the write of that answer
+        server._error(2, -32600, "b" * 80)  # together more than BACKLOG wait for the client
+        self.assertTrue(server._gone.is_set(), "an answer being written was not counted")
 
     def test_a_call_cancelled_while_the_registry_is_read_makes_no_workspace(self):
         agent, _ = registry.add("v", "other", "autonomous")

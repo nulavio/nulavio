@@ -9,8 +9,9 @@ to stderr. Tool calls run one at a time on a worker thread so `ping` and
 `notifications/cancelled` are answered while a call is in progress. Messages
 go out through a writer thread, so a client that stops reading stdout never
 keeps the server from reading stdin (#886). When stdin ends, every call in
-progress or queued is cancelled; so it is when stdout closes, or when more
-than BACKLOG bytes of answers wait for a client that reads nothing.
+progress or queued is cancelled and the workspace closes; so it is when stdout
+closes, or when more than BACKLOG bytes of answers wait for a client that reads
+nothing.
 """
 
 from __future__ import annotations
@@ -50,13 +51,15 @@ class Server:
         self.stdout = stdout or sys.stdout.buffer
         self.legacy_version: str | None = None
         self._outbox: queue.Queue = queue.Queue()  # (line, cancel, written) in send order; None ends the writer
-        self._backlog = 0  # bytes of the answers without a call's cancel that are queued and not yet written
+        self._backlog = 0  # bytes of the answers without a call's cancel that are queued or being written
         self._backlog_lock = threading.Lock()
         self._jobs: queue.Queue = queue.Queue()
         self._cancels: dict[object, threading.Event] = {}
         # The client went away: stdin ended (#646), or it can no longer be answered (its stdout closed, or it left more
         # than BACKLOG unread, #886). No call starts and no tool result goes out any more.
         self._gone = threading.Event()
+        self._end_lock = threading.Lock()
+        self._ended = False
         self._worker = threading.Thread(target=self._work, name="mcp-tools", daemon=True)
         self._writer = threading.Thread(target=self._write_out, name="mcp-out", daemon=True)
 
@@ -71,9 +74,10 @@ class Server:
             return None  # a tool's result: its call was cancelled, or its client went away, while it was serialized
         if cancel is None:
             # The worker waits for each result to be written; the reader does not wait for its answers, so a client
-            # that sends while it reads nothing would make them pile up in memory. Past BACKLOG it is treated as gone.
+            # that sends while it reads nothing would make them pile up in memory. Past BACKLOG it is treated as gone;
+            # one answer alone always goes out, however large (an id echoed back from a line of up to MAX_LINE).
             with self._backlog_lock:
-                over = self._backlog + len(line) > BACKLOG
+                over = self._backlog > 0 and self._backlog + len(line) > BACKLOG
                 if not over:
                     self._backlog += len(line)
             if over:
@@ -85,13 +89,31 @@ class Server:
 
     def _went_away(self, why: str) -> None:
         """The client can no longer be answered: every call is cancelled and none starts any more, as at the end of
-        stdin; the reader then stops at its next line and ends the session."""
+        stdin. The reader stops at its next line; from the writer, the session also ends at once (_end)."""
         if not self._gone.is_set():
             self._gone.set()
             for event in list(self._cancels.values()):
                 event.set()
             with contextlib.suppress(Exception):  # a log that cannot be written changes nothing
                 print(f"nulavio-ai: {why}: ending the session", file=sys.stderr)
+
+    def _end(self) -> None:
+        """End the session once: from serve() when the reader stops, or from the writer when stdout closed while the
+        reader may wait in readline for a line that never comes. Every call is cancelled, so one waiting for the
+        person's answer is denied at once and its request removed, and one still queued never starts. A call still
+        running after the wait starts no engine (Bridge.end). The server's own state comes first: the worker may take
+        the next job before the sweep reaches its event."""
+        with self._end_lock:
+            if self._ended:
+                return
+            self._ended = True
+            self._gone.set()
+            for event in list(self._cancels.values()):
+                event.set()
+            self._jobs.put(None)
+            if self._worker.ident is not None:
+                self._worker.join(timeout=30)
+            self.bridge.end()
 
     def _write_out(self) -> None:
         """The writer thread: the only one that writes to stdout. It may block for as long as the client does not read;
@@ -110,10 +132,7 @@ class Server:
                 return
             line, cancel, written = item
             try:
-                if cancel is None:
-                    with self._backlog_lock:
-                        self._backlog -= len(line)
-                elif cancel.is_set() or self._gone.is_set():
+                if cancel is not None and (cancel.is_set() or self._gone.is_set()):
                     continue  # a tool's result whose call was cancelled, or whose client went away, while it waited here
                 if broken:
                     continue  # the client closed its end of stdout: nothing more can reach it
@@ -127,7 +146,11 @@ class Server:
             except (OSError, ValueError) as exc:
                 broken = True
                 self._went_away(f"stdout closed ({type(exc).__name__})")
+                self._end()  # the reader may wait for a line that never comes: the workspace closes now
             finally:
+                if cancel is None:  # an answer counts in the backlog until it is written or dropped
+                    with self._backlog_lock:
+                        self._backlog -= len(line)
                 written.set()
 
     def _result(self, request_id, result: dict, modern: bool, cancel: threading.Event | None = None):
@@ -149,7 +172,7 @@ class Server:
         try:
             while not self._gone.is_set():
                 line = self.stdin.readline(MAX_LINE + 1)
-                if not line:
+                if not line or self._gone.is_set():
                     break
                 if len(line) > MAX_LINE and not line.endswith(b"\n"):
                     self._skip_rest()
@@ -159,16 +182,8 @@ class Server:
                     self.handle_line(line)
         finally:
             # The client is gone (stdin closed, it exited, or it cannot be answered): nothing it asked for may still
-            # happen (#646). Every call is cancelled, so one waiting for the person's answer is denied at once and its
-            # request removed, and one still queued never starts. A call still running after the wait starts no engine
-            # (Bridge.end). The server's own state comes first: the worker may take the next job before the sweep
-            # reaches its event.
-            self._gone.set()
-            for event in list(self._cancels.values()):
-                event.set()
-            self._jobs.put(None)
-            self._worker.join(timeout=30)
-            self.bridge.end()
+            # happen (#646). The writer may have ended the session already, when stdout closed.
+            self._end()
             # What was sent before the end still goes out to a client that reads it; one that does not read keeps the
             # writer blocked, and it is abandoned (#886).
             self._outbox.put(None)
