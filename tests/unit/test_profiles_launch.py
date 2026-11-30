@@ -285,6 +285,18 @@ class ChooserLaunchTest(unittest.TestCase):
         case = self.cases["unlocked"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
 
+    def test_the_mount_table_is_read_with_a_bound_and_one_past_it_is_not_taken_as_read(self):
+        """#1080: /proc's files stat as empty, and without maxBytes the engine reads no more than that, so the chooser
+        never saw a volume mounted and took every unlocked profile for a locked one (the driver reads as the engine does
+        now). A busy table is read in full; one that fills the bound may have been cut short: the profile's state is
+        then not known, and it is not started, as any profile whose state cannot be read."""
+        case = self.cases["unlocked_busy_table"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["unlocked_table_past_bound"]
+        self.assertEqual(case["helper"], [], case)
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"]), (False, unread), case)
+
     def test_an_interrupted_protection_is_settled_by_the_helper_before_the_profile_starts(self):
         """#1023: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
         written) or as unlocked (a launcher killed during the copy, its volume still mounted at P) went straight to the

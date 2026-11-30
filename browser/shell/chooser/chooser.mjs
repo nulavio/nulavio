@@ -91,11 +91,22 @@ function real(path) {
   return file.path;
 }
 
-/** Whether a volume is mounted at `path` (/proc/self/mountinfo, whose paths escape spaces and the like). */
+// /proc's files stat as empty, and without maxBytes IOUtils reads no more than a file's size: nothing (#1080).
+// A mount table line is about 100 bytes, a container's overlay a few thousand: room for thousands of mounts.
+const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Whether a volume is mounted at `path` (/proc/self/mountinfo, whose paths escape spaces and the like). A table that
+ * fills the bound may have been cut short, and then whether it is there is not known: this throws.
+ */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
   const wanted = real(path);
-  return (await IOUtils.readUTF8("/proc/self/mountinfo")).split("\n").some(line => unescape(line.split(" ")[4] ?? "") === wanted);
+  const table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
+  if (table.length >= MOUNT_TABLE_BYTES) {
+    throw new Error("the mount table is larger than it is read");
+  }
+  return new TextDecoder().decode(table).split("\n").some(line => unescape(line.split(" ")[4] ?? "") === wanted);
 }
 
 /**

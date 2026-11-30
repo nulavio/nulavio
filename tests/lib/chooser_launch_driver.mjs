@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 
 // files: path -> "folder", "file" or "link" (a link to a folder), and "/proc/<pid>" for a process that is there.
 // targets: a link's path -> what it points to (the engine's lock, "<ip>:+<pid>"). onRead: run once, just after the
-// mount table is read.
+// mount table is read. filler: how many bytes of other mounts come before the profile's in the mount table.
 const state = {
   driven: false,
   lock: "plain",
@@ -25,6 +25,7 @@ const state = {
   targets: new Map(),
   settle: null,
   onRead: null,
+  filler: 0,
 };
 
 // -- a document just large enough for the chooser's dialogs ------------------------------------------------------
@@ -190,13 +191,26 @@ globalThis.Localization = class {
 };
 globalThis.IOUtils = {
   exists: async path => state.files.has(path),
-  // The mount table: a volume at the profile's folder while its state is "unlocked".
-  readUTF8: async () => {
-    const table = state.lock === "unlocked" ? "36 25 0:40 / /profiles/other rw - fuse.gocryptfs /x rw\n" : "";
+  // The mount table, as bytes: a volume at the profile's folder while its state is "unlocked", after `filler` bytes of
+  // other mounts. /proc's files stat as empty, as in the engine: read without maxBytes, nothing comes back (#1080);
+  // with it, up to that many bytes.
+  read: async (path, { maxBytes } = {}) => {
+    if (path !== "/proc/self/mountinfo") {
+      throw new Error(`no stand-in for ${path}`);
+    }
+    const line = "37 25 0:41 / /mnt/other rw - tmpfs tmpfs rw\n";
+    const other = line.repeat(Math.ceil(state.filler / line.length));
+    const table = other + (state.lock === "unlocked" ? "36 25 0:40 / /profiles/other rw - fuse.gocryptfs /x rw\n" : "");
     const after = state.onRead;
     state.onRead = null;
     after?.();
-    return table;
+    return new TextEncoder().encode(table).slice(0, maxBytes ?? 0);
+  },
+  readUTF8: async path => {
+    if (path.startsWith("/proc/")) {
+      return ""; // its size, as stat gives it: nothing
+    }
+    throw new Error(`no stand-in for ${path}`);
   },
 };
 globalThis.Ci = { nsIFile: {} };
@@ -246,8 +260,8 @@ const STAGING = `${profile.path}.plaintext-migrating`;
 /** One launch from the chooser, in the given conditions. */
 // engine: "running" when an engine has the profile open (its lock names a process that is there), "gone" when the
 // lock was left by a crash (it names a process that is not).
-async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null } = {}) {
-  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead });
+async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null, filler = 0 } = {}) {
+  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead, filler });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   if (keyless) {
@@ -298,6 +312,9 @@ const cases = {
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),
+  // A busy mount table (#1080): read up to its bound, the profile's volume is found; past it, the state is not known.
+  unlocked_busy_table: () => launch({ lock: "unlocked", filler: 1024 * 1024 }),
+  unlocked_table_past_bound: () => launch({ lock: "unlocked", filler: 4 * 1024 * 1024 }),
   // #1023, window 1: stopped before P.vault was written, the profile reads as plain.
   staged_plain_undone: () => launch({ staged: true, settle: undone }),
   // #1023, window 2: a launcher killed during the copy, the volume still mounted at P, the profile reads as unlocked.
