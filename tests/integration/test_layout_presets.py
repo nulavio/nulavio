@@ -524,6 +524,9 @@ class LayoutPresetsTest(unittest.TestCase):
         for preset in ("top", "focus", "lateral", "top", "focus"):
             self.pick(preset)
             self.assertTrue(harness.wait_until(lambda want=preset: self.ui_ready(want), 10))
+            # The picker marks the choice as it is clicked; NulavioLayout.apply() runs after it, queued behind
+            # the previous change (#1089). Wait for the applied state before reading it.
+            self.assertTrue(harness.wait_until(lambda want=preset: self.state()["preset"] == want, 10))
             st = self.state()
             self.assertEqual(st["preset"], preset)
             self.assertFalse(st["choicePending"])

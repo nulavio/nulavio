@@ -151,9 +151,11 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {code}"], case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_from_the_menus_without_the_helper(self):
-        """The helper's undo takes what is at `P.plaintext-migrating` for the profile's files (#1032): a file or a link
-        there is not handed to it, and no unlock page opens, whose `status` would reach the same undo."""
-        for name in ("staged_file", "staged_link"):
+        """The helper's undo took what is at `P.plaintext-migrating` for the profile's files (#1032): a file or a link
+        there is not handed to it, and no unlock page opens, whose `status` would reach the same undo. A link that leads
+        nowhere is one too, read with lstat as the launcher reads it, which refuses all three now. So is an entry whose
+        look-up fails (EIO): only "not found" is nothing there (#1068 review, round 1)."""
+        for name in ("staged_file", "staged_link", "staged_dangling", "staged_unreadable"):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
@@ -166,7 +168,7 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         engine's launchInstance tries first (its window alone: the engine's activation flag), never through the
         engine's own launch, which starts a new engine when that fails (#1043 review). A lock left by a crash is no
         engine."""
-        for name in ("staged_plain_open", "staged_file_open"):
+        for name in ("staged_plain_open", "staged_file_open", "staged_unreadable_open"):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"], case["launched"], case["started"]), ([], True, 0, []), case)
@@ -401,8 +403,9 @@ class ChooserLaunchTest(unittest.TestCase):
         case = self.cases["staged_plain_stale_lock"]
         self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
         self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
-        case = self.cases["staged_file_open"]
-        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        for name in ("staged_file_open", "staged_unreadable_open"):
+            case = self.cases[name]
+            self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
         # Only the staged step is skipped: read as locked, it is asked for its secret as on main.
         case = self.cases["staged_locked_open"]
         self.assertEqual(case["helper"], ["status"], case)
@@ -411,8 +414,10 @@ class ChooserLaunchTest(unittest.TestCase):
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and
-        renames it there. A file or a link there is not a protection's: refused with the notice, the helper not asked."""
-        for name in ("staged_file", "staged_link"):
+        renames it there. A file or a link there is not a protection's: refused with the notice, the helper not asked.
+        A link that leads nowhere is one too, read with lstat as the launcher reads it (#1032), and so is an entry whose
+        look-up fails (EIO): only "not found" is nothing there (#1068 review, round 1)."""
+        for name in ("staged_file", "staged_link", "staged_dangling", "staged_unreadable"):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["reads"]), (False, [], 0), case)
