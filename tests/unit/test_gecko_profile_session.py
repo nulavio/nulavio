@@ -189,8 +189,9 @@ class CleanupOrderTest(unittest.TestCase):
 
     def test_a_volume_still_held_is_never_detached_and_the_folder_is_kept(self):
         self.stubborn = True
-        with self.assertRaisesRegex(RuntimeError, "still mounted"):
+        with self.assertRaisesRegex(RuntimeError, "still mounted") as raised:
             self.cleanup()
+        self.assertIn(str(self.volume.resolve()), str(raised.exception), "the error names the volume left mounted")
         self.assertIn(("unmount", str(self.volume.resolve()), True, True), self.events)
         self.assertNotIn("rmtree", [e if isinstance(e, str) else e[0] for e in self.events])
         self.assertTrue((self.volume / "prefs.js").exists(), "nothing removed through a mounted volume")
