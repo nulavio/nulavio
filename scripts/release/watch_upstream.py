@@ -293,7 +293,7 @@ class Network:
         return advisory_years(json.loads(data))
 
     def advisory_text(self, year: int, name: str) -> str:
-        if not mfsa.NAME_RE.match(name):
+        if not mfsa.NAME_RE.fullmatch(name):
             raise ValueError(name)
         code, data = self.request(MFSA_RAW.format(year=int(year), name=name), limit=1 << 20)
         if code != 200:
@@ -405,7 +405,7 @@ def find_advisories(src, versions: list[str], days: dict[str, str | None], now: 
     names = []
     for year in range(oldest.year, today.year + 1):
         try:
-            listed = [name for name in src.advisory_names(year) if mfsa.NAME_RE.match(name)]
+            listed = [name for name in src.advisory_names(year) if mfsa.NAME_RE.fullmatch(name)]
         except ListingMissing:
             listed = None
         if not listed:
