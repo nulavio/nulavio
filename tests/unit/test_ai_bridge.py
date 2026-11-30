@@ -6592,19 +6592,23 @@ class DisconnectTest(Home):
         self.enterContext(mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": token}))
         server = self.enterContext(mock.patch("nulavio_launcher.ai.mcp.Server"))
         self.enterContext(mock.patch("nulavio_launcher.ai.tools.Bridge"))
-        results: list = []
-        thread = threading.Thread(target=lambda: results.append(main(["ai", "serve", "--headless"])), daemon=True)
-        thread.start()
-        thread.join(5)
-        self.assertFalse(thread.is_alive(), "`nulavio ai serve` waited for a stderr nobody reads")
-        self.assertEqual(results, [0])
+
+        def returns(argv: list[str]) -> int:
+            results: list = []
+            thread = threading.Thread(target=lambda: results.append(main(argv)), daemon=True)
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive(), "`nulavio ai serve` waited for a stderr nobody reads")
+            return results[0]
+
+        self.assertEqual(returns(["ai", "serve", "--headless"]), 0)
         self.assertEqual(log._dropped, 1)  # the line naming the session
         with mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": "nope"}):
-            self.assertEqual(main(["ai", "serve"]), 2)
+            self.assertEqual(returns(["ai", "serve"]), 2)
         self.assertEqual(log._dropped, 2)
         # An error closing the session, which serve() raises again: main's line goes through the log too.
         server.return_value.serve.side_effect = PermissionError("the local-address file could not be removed")
-        self.assertEqual(main(["ai", "serve"]), 1)
+        self.assertEqual(returns(["ai", "serve"]), 1)
         self.assertEqual(log._dropped, 4)  # the session's line and the error
         handlers = {"agents": mock.Mock(side_effect=PermissionError("denied"))}
         with mock.patch.dict(ai_cli.HANDLERS, handlers), mock.patch.object(sys, "stderr", io.StringIO()) as err:
