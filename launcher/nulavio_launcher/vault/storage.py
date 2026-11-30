@@ -39,7 +39,7 @@ from pathlib import Path
 from .. import log, paths, profile
 from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
-from .core import Vault, VaultError, kdf
+from .core import Vault, VaultError, _generation, kdf
 
 LOCKED_MODE = 0o500
 # What reading or writing the record inside the volume can raise besides a StorageError: the
@@ -47,6 +47,9 @@ LOCKED_MODE = 0o500
 # decoder too, #1011 review, and one whose generation reads as infinity, round 2).
 RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError, RecursionError, OverflowError)
 STATE_DIR = ".nulavio-vault"
+# The most `status` reads of that record (Container.records): the record Nulavio writes is a profile id and a counter,
+# well under 100 bytes, and a larger one vouches for nothing instead of being read whole (#1061 review, round 3).
+RECORD_READ_LIMIT = 64 * 1024
 TIMEOUT = 60
 # How long the end of an unmount waits for the state lock before it leaves the bare folder to the holder: longer than
 # a holder takes from its last look to letting the lock go (Container._lock_bare_unless_busy).
@@ -103,8 +106,18 @@ def storage_password(vault: Vault) -> str:
         sodium.memzero(key)
 
 
-def mounted_paths() -> set[str]:
-    return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in mountinfo_lines()) if len(fields) > 4}
+def mounted_paths(*, strict: bool = False) -> set[str]:
+    """`strict`: a mount table that cannot be read raises its OSError instead of reading as an empty one
+    (paths.mountinfo_lines)."""
+    lines = mountinfo_lines(strict=strict)
+    return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in lines) if len(fields) > 4}
+
+
+def mount_check_failed(name: str, exc: OSError | RuntimeError) -> StorageError:
+    """The storage error of a lock that could not read the mount table, or resolve the profile's folder (RuntimeError:
+    a link loop, on Python 3.11 and 3.12), at one of its looks: never read as nothing mounted (#1050)."""
+    detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+    return StorageError("storage-failed", f"could not check whether profile '{name}' is mounted ({detail})")
 
 
 class Container:
@@ -132,8 +145,12 @@ class Container:
     def exists(self) -> bool:
         return self.vault_path.exists() and (self.cipher / "gocryptfs.conf").exists()
 
-    def mounted(self) -> bool:
-        return str(self.mountpoint.resolve()) in mounted_paths()
+    def mounted(self, *, strict: bool = False) -> bool:
+        """Whether anything is mounted at the profile's directory. `strict`: a mount table that cannot be read raises
+        its OSError instead of reading as nothing mounted, for a lock, which would otherwise do nothing and say the
+        profile was locked (#1050). The directory is resolved leniently either way, so a lock still tries to unmount
+        a volume whose folder it cannot reach."""
+        return str(self.mountpoint.resolve()) in mounted_paths(strict=strict)
 
     def serves_own_volume(self) -> bool:
         """Whether the profile's directory is mounted by gocryptfs from this profile's own P.vault/cipher, by the
@@ -148,12 +165,15 @@ class Container:
         visible = [row for row in at_target if row[0] not in covered]
         return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and unescape_mount_field(visible[-1][3]) in sources
 
-    def gocryptfs_mounted(self) -> bool:
+    def gocryptfs_mounted(self, *, strict: bool = False) -> bool:
         """Whether a gocryptfs volume is mounted at the profile's directory, visible there or covered by another file
         system mounted over it, by the mount table's type field alone: its source is not looked at, nothing in P.vault
         is read. A profile whose P.vault is gone (renamed or deleted while the profile is open) still has its
-        decrypted volume mounted there, and a lock runs as for any protected profile (#970 review)."""
-        return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in self._mounts_at_mountpoint())
+        decrypted volume mounted there, and a lock runs as for any protected profile (#970 review). `strict`, for a
+        lock: a mount table that cannot be read raises its OSError instead of reading as no volume; the directory is
+        resolved leniently, as in mounted() (#1050 review)."""
+        rows = self._mounts_at_mountpoint(strict_table=strict)
+        return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in rows)
 
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
         """From one read of the mount table, by its type field alone: (whether a gocryptfs volume is mounted at the
@@ -161,18 +181,24 @@ class Container:
         bind mount or a tmpfs, alone or over or under a volume there). One read, so the two never describe mounts
         that were not there together (#1011 review). Another file system is never read as the profile's open volume:
         `status` does not say unlocked for it alone, `nulavio run` starts no engine on it, and an unlock does not say
-        the profile is open (#984). `strict`: a mount table that cannot be read raises its OSError instead of reading
-        as an empty one (paths.mountinfo_lines)."""
-        kinds = [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint(strict=strict)]
+        the profile is open (#984). `strict`, for `nulavio run`'s looks before it starts the engine: a mount table
+        that cannot be read raises its OSError instead of reading as an empty one (paths.mountinfo_lines), and a
+        directory that cannot be resolved (EACCES, ENOENT, a link loop) raises too, instead of being looked up as the
+        path given (#1050)."""
+        rows = self._mounts_at_mountpoint(strict_table=strict, strict_path=strict)
+        kinds = [kind for _mount, _parent, kind, _source in rows]
         return b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
 
-    def _mounts_at_mountpoint(self, *, strict: bool = False) -> list[tuple[bytes, bytes, bytes, bytes]]:
+    def _mounts_at_mountpoint(
+        self, *, strict_table: bool = False, strict_path: bool = False
+    ) -> list[tuple[bytes, bytes, bytes, bytes]]:
         """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
         source is the table's field as it is, neither unescaped nor decoded: only serves_own_volume() compares it, and
-        gocryptfs_mounted() reads the type alone (#996 review, round 3)."""
-        target = str(self.mountpoint.resolve())
+        gocryptfs_mounted() reads the type alone (#996 review, round 3). `strict_table`: a mount table that cannot be
+        read raises; `strict_path`: so does a directory that cannot be resolved (mount_kinds())."""
+        target = str(self.mountpoint.resolve(strict=strict_path))
         at_target = []
-        for line in mountinfo_lines(strict=strict):
+        for line in mountinfo_lines(strict=strict_table):
             before, _, after = line.partition(b" - ")
             head, fields = before.split(b" "), after.split(b" ")
             if len(head) > 4 and len(fields) > 1 and unescape_mount_field(head[4]) == target:
@@ -680,12 +706,13 @@ class Container:
             raise StorageError("record-missing", "the profile's record of its key file is missing")
 
     @staticmethod
-    def _refuse_older(vault: Vault, state_dir: int, *, new_volume: bool = False) -> object:
+    def _refuse_older(vault: Vault, state_dir: int, *, new_volume: bool = False, limit: int | None = None) -> object:
         """Read the record in the volume (`state_dir`: an open handle on its directory) and refuse a
         vault that is another profile's, or older than the record, or one whose record is missing
         (`_refuse_missing`). Returns the record read, None when there is none. A record that is not a regular file
         (a FIFO, a folder) is refused without waiting on it (#1011 review, round 2) and without keeping a handle on
-        it, which would keep the volume busy (round 3)."""
+        it, which would keep the volume busy (round 3). `limit`: read at most that many characters, and refuse a record
+        longer than that (`status`, #1061 review, round 3); the unlock and mount paths pass none."""
         flags = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open("state.json", os.O_RDONLY | flags, dir_fd=state_dir)
@@ -700,12 +727,55 @@ class Container:
             os.close(fd)
             raise
         with handle:
-            state = json.load(handle)
+            if limit is None:
+                state = json.load(handle)
+            else:
+                text = handle.read(limit + 1)
+                if len(text) > limit:
+                    raise StorageError("storage-failed", "the record is larger than any Nulavio writes")
+                state = json.loads(text)
         if state.get("profile_id") != vault.profile_id:
             raise StorageError("wrong-container")
         if int(state.get("generation", 0)) > int(vault.meta.get("generation", 0)):
             raise StorageError("rollback", "vault.json is older than the profile it protects")
         return state
+
+    def records(self, vault: Vault) -> bool:
+        """Whether the profile's own open volume has a record that names `vault`'s profile, states its generation as a
+        whole number, and is no newer than it: what an unlock of the open profile checks (_already_open), read only,
+        with no lock and nothing written or unmounted (`status`, #1061 review). False unless gocryptfs alone is at P
+        and serves it from this profile's own P.vault/cipher (serves_own_volume: another profile's volume mounted
+        there would vouch for its own key file, round 2), and on any failure to read the record: the caller then
+        reads the copy as unchecked. A record with no generation, or one that is no counter Nulavio writes (a
+        fraction, a negative number, a bool), vouches for nothing: _refuse_older would read it as 0 or round it down
+        (round 2). Like _already_open, the mount table is read before P is opened, so another file system there is
+        never opened, and again after, so the handle reaches the volume. The record is read up to RECORD_READ_LIMIT:
+        a larger one vouches for nothing, and is never read whole, which could end `nulavio vault status` for every
+        profile with a MemoryError (round 3)."""
+
+        def own_volume() -> bool:
+            return self.mount_kinds() == (True, False) and self.serves_own_volume()
+
+        if not own_volume():
+            return False
+        try:
+            volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            if not own_volume() or not vault.profile_id:
+                return False
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            state_dir = os.open(STATE_DIR, flags, dir_fd=volume)
+            try:
+                state = self._refuse_older(vault, state_dir, limit=RECORD_READ_LIMIT)
+            finally:
+                os.close(state_dir)
+            return isinstance(state, dict) and "generation" in state and _generation(state) is not None
+        except (StorageError, *RECORD_ERRORS):
+            return False
+        finally:
+            os.close(volume)
 
     def record_generation(self, vault: Vault) -> None:
         """After saving the vault while mounted: keep the mirror in step."""
@@ -827,7 +897,7 @@ class Container:
                 break
             time.sleep(0.3)
 
-    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None) -> None:
+    def unmount(self, wait: float = 15.0, lazy_after: bool = False, unless=None, strict: bool = False) -> None:
         """Unmount; while files are still open, retry for `wait` seconds.
 
         `lazy_after`: then detach anyway (the volume disappears from the file
@@ -838,6 +908,13 @@ class Container:
         true (an engine took the profile meanwhile), nothing more is tried and this
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
+
+        `strict`, for a lock: every look at whether the volume is still mounted
+        reads the mount table strictly, and one that cannot be read raises
+        "storage-failed" (mount_check_failed), never read as unmounted, which
+        skipped the unmount and told the caller the profile was locked (#1050
+        review). The folder is still made 0500 before that error, as after a
+        lock. Everyone else reads it as before.
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
@@ -846,7 +923,22 @@ class Container:
             if unless is not None and unless():
                 raise StorageError("in-use", "an engine took the profile while it was being locked")
 
-        while self.mounted():
+        def mounted() -> bool:
+            if not strict:
+                return self.mounted()
+            try:
+                return self.mounted(strict=True)
+            except (OSError, RuntimeError) as exc:
+                # The folder 0500 first, as the lenient look did by going on to the repair below: a detach that did
+                # happen must not leave a bare folder made writable before writable (I8), when no state lock was had
+                # to repair it on release (P.vault gone). Through a handle, not the table: with a volume still
+                # mounted there, nothing changes (#1050 review, round 3). A repair never replaces this error: the state
+                # lock's own repair on release resolves P leniently, and a link loop there raises RuntimeError.
+                with contextlib.suppress(OSError, RuntimeError, ValueError, StorageError):
+                    self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
+                raise mount_check_failed(self.mountpoint.name, exc) from None
+
+        while mounted():
             check()
             result = subprocess.run([tool, "-u", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
             if result.returncode == 0:
@@ -855,7 +947,7 @@ class Container:
                 if lazy_after:
                     check()
                     subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
-                    if not self.mounted():
+                    if not mounted():
                         break
                 raise StorageError("busy", result.stderr.decode(errors="replace").strip()[:200])
             time.sleep(0.3)  # engine helper processes still closing files

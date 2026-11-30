@@ -90,6 +90,12 @@ class BaselineTest(unittest.TestCase):
         with self.assertRaises(prefs.PrefFileError):
             prefs.format_pref('bad"); evil("', True)
 
+    def test_a_pref_name_with_a_trailing_line_feed_is_refused(self):
+        # #1053: `$` also matches before one final line feed; the line written would be split in two.
+        for bad in ("a.b\n", "a.b\r\n", "\n"):
+            with self.subTest(name=bad), self.assertRaises(prefs.PrefFileError):
+                prefs.format_pref(bad, True)
+
 
 MOZILLA_AI_OFF = {  # decision D-UX7: the Nulavio assistant (ADR 0007) is the one AI path
     "browser.ml.chat.enabled": False,
