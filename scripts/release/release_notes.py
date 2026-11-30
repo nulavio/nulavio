@@ -72,7 +72,10 @@ def safe_text(text: str) -> str:
         # In a "<...>" destination only a backslash escape and an entity are read: "&amp;" keeps an "&"
         # as typed (a bare link does not decode "&amp;" either), "\\" a backslash.
         target = target.replace("\\", "\\\\").replace("&", "&amp;")
-        parts += [_safe_words(text[start : match.start()]), f"[{_safe_words(url)}](<{target}>)"]
+        before = _safe_words(text[start : match.start()])
+        if before.endswith("!"):  # "![...](...)" would embed the URL as an image
+            before = before[:-1] + "\\!"
+        parts += [before, f"[{_safe_words(url)}](<{target}>)"]
         start = match.start() + len(url)
     parts.append(_safe_words(text[start:]))
     return "".join(parts)

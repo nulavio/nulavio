@@ -198,6 +198,8 @@ class ReleaseNotesTest(unittest.TestCase):
             "docs: `https://example.invalid/a_b`, xhttps://example.invalid/a_b and ftp://example.invalid/a_b": "\\`"
             "[https://example.invalid/a\\_b](<https://example.invalid/a_b>)\\`, xhttps://example.invalid/a\\_b and "
             "ftp://example.invalid/a\\_b",
+            # Not "![...](...)", which GitHub renders as an image of the URL.
+            "docs: wow!https://example.invalid/a_b": "wow\\![https://example.invalid/a\\_b](<https://example.invalid/a_b>)",
         }
         for subject in subjects:
             self.commit(subject)
