@@ -1277,18 +1277,24 @@ class VaultFolderTest(StorageCase):
 
     def test_a_lock_request_on_a_protected_profile_still_unmounts_what_is_mounted_at_its_folder(self):
         # Protected profiles are locked as on main (#970): what is mounted at P is unmounted, with P.vault in order
-        # or refused (a link that leads nowhere).
-        for refused in (False, True):
-            with self.subTest(refused=refused):
-                prof, _ = self.encrypted_profile(f"work-{int(refused)}")
+        # or refused (a link that leads nowhere). P.vault is checked first: refused, nothing beside it is looked at,
+        # a file at P.plaintext-migrating too (#1032), which is left as it is (#1068 review, round 3: as on main).
+        for refused, staged in ((False, False), (True, False), (True, True)):
+            with self.subTest(refused=refused, staged=staged):
+                prof, _ = self.encrypted_profile(f"work-{int(refused)}-{int(staged)}")
+                staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
                 if refused:
                     root = storage.Container(prof.path).root
                     os.rename(root, root.with_name(root.name + ".aside"))
                     os.symlink(self.tmp / "nowhere", root)
+                if staged:
+                    staging.write_text("a file a sync tool left")
                 with self._mount_table(self._sshfs_row(prof)) as fusermount:
                     profiles.lock(prof)
                     self.assertEqual(fusermount, [["-u", str(prof.path)]])
                     self.assertFalse(storage.Container(prof.path).mounted())
+                if staged:
+                    self.assertEqual(staging.read_text(), "a file a sync tool left")
 
     def test_a_lock_request_on_an_open_profile_whose_vault_folder_is_gone_still_unmounts_its_volume(self):
         # The profile is open (its gocryptfs volume mounted at P) and P.vault is renamed away: with no P.vault, the

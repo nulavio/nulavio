@@ -135,10 +135,11 @@ def _staged(path: Path, staging: Path) -> bool:
     be taken. A refusal reads the mount table first, by its type field alone (_protection_volume, #1017): with another
     file system at P it stays "storage-failed" (StorageError), which a lock request does not go on past (#1043 review),
     as the undo refuses it; UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P.
-    That read is strict (#1068 review, round 2): a mount table that cannot be read, or a P that cannot be resolved (a
-    link loop, RuntimeError on Python 3.11 and 3.12), is "storage-failed" too (mount_check_failed), never taken for
-    nothing at P, and never an exception the helper's answer does not read. P itself is resolved leniently, as by the
-    undo: a P that is gone is no reason to refuse otherwise."""
+    That read is strict (#1068 review, round 2): a mount table that cannot be read is "storage-failed" too
+    (mount_check_failed), never taken for nothing at P. So is a P that is a link loop on Python 3.11 and 3.12, whose
+    resolve raises RuntimeError: never an exception the helper's answer does not read. P itself is resolved leniently,
+    as by the undo: a P that is gone is no reason to refuse otherwise. From Python 3.13 that lenient resolve returns a
+    link loop as given, which reads as nothing at P here, as in the lock's own looks (#1109, round 3)."""
     try:
         return _staged_folder(staging)
     except UnsafeStaging:
