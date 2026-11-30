@@ -287,6 +287,80 @@ class ChooserLaunchTest(unittest.TestCase):
         case = self.cases["unlocked"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
 
+    def test_the_mount_table_is_read_with_a_bound_and_one_past_it_is_not_taken_as_read(self):
+        """#1080: /proc's files stat as empty, and without maxBytes the engine reads no more than that, so the chooser
+        never saw a volume mounted and took every unlocked profile for a locked one (the driver reads as the engine does
+        now). A busy table is read in full; one that fills the bound may have been cut short: the profile's state is
+        then not known, and it is not started, as any profile whose state cannot be read."""
+        case = self.cases["unlocked_busy_table"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["unlocked_table_past_bound"]
+        self.assertEqual(case["helper"], [], case)
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"]), (False, unread), case)
+
+    def test_another_file_system_at_the_folder_is_never_taken_for_the_open_volume(self):
+        """#1096 review: with the mount table read, any mount at P with a copy of the volume's record read as unlocked,
+        and the profile started on it. As `nulavio run` (mount_kinds, #984): unlocked only with a gocryptfs volume alone
+        at P; another file system there, alone, over the volume or under it, is not started and not handed to the
+        helper. The card still counts the profile as a protected one, without a lock, as for a table that fills the
+        bound, so the start-up checkbox does not become a choice again."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in ("unlocked_foreign", "unlocked_foreign_over_volume", "unlocked_foreign_under_volume"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+        self.assertEqual(self.cases["cards_unlocked"]["states"], {"other": {"protected": True, "locked": False, "label": None}})
+        self.assertEqual(self.cases["cards_unlocked"]["mustChoose"], "nulavio-chooser-must-choose")
+        for name in ("cards_table_past_bound", "cards_foreign"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+                self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+                self.assertEqual(case["reads"], 1, case)  # the files are read once: the card is from one look
+
+    def test_two_volumes_at_the_folder_read_as_open_as_the_launcher_has_it(self):
+        """#1096 review, round 3: one gocryptfs volume over another at P is open for the launcher's mount_kinds, so for
+        `status` and `nulavio run`; the chooser reads it so too. Only the undo of an interrupted protection asks for
+        one volume alone, and the helper enforces that itself."""
+        case = self.cases["unlocked_two_volumes"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+
+    def test_a_folder_whose_name_has_a_space_is_found_and_settled_where_it_is(self):
+        """#1096 review, round 3: the mount table escapes a space in a mount point (\\040); the driver wrote it raw, and
+        put the staging folder beside the usual profile whatever the case's path. An unlocked profile there starts, and
+        a staged one is handed to the helper."""
+        case = self.cases["unlocked_spaced"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["staged_spaced_refused"]
+        self.assertEqual(case["helper"], ["status"], case)
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"], case["staged"]), (False, migrating, True), case)
+
+    def test_a_mount_table_that_cannot_be_read_leaves_a_protected_profile_protected(self):
+        """#1096 review, round 2: a read of the mount table that fails (the engine's rejection, with no word of the
+        profile) dropped the profile from the cards, as one whose files could not be read, so a group of protected
+        profiles could have the start-up checkbox turned off. Its files said it is protected: it stays so, its lock
+        state unknown, and it is not started."""
+        case = self.cases["cards_table_unreadable"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        case = self.cases["unlocked_table_unreadable"]
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+
+    def test_the_mount_table_is_compared_byte_for_byte_as_the_launcher_does(self):
+        """#1096 review, round 2: decoded with replacement, a name whose byte is not UTF-8 read as one with U+FFFD in
+        its place. Byte for byte, as the launcher's os.fsdecode: a tmpfs at that other folder does not stop the
+        profile's open volume from being started, and a volume there does not make the profile read as open, so it
+        is asked for its secret."""
+        case = self.cases["unlocked_twin_other"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["unlocked_twin_volume"]
+        self.assertEqual(case["helper"], ["status"], case)
+        asked = [{"headline": "nulavio-chooser-headline", "password": True}]
+        self.assertEqual((case["answer"], case["dialogs"]), (False, asked), case)
+
     def test_an_interrupted_protection_is_settled_by_the_helper_before_the_profile_starts(self):
         """#1023: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
         written) or as unlocked (a launcher killed during the copy, its volume still mounted at P) went straight to the
@@ -339,11 +413,9 @@ class ChooserLaunchTest(unittest.TestCase):
         """#1028 review, round 2: with the profile open already (the Shell's menus started it, #1033), `status` undid the
         protection under the live engine: it unmounted and deleted P and lost what the session wrote. On main the click
         only reused the instance; it does so again, and the helper is not asked. A lock left by a crash is no engine."""
-        for name in ("staged_plain_open", "staged_unlocked_open"):
-            with self.subTest(name):
-                case = self.cases[name]
-                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
-                self.assertTrue(case["staged"], case)
+        case = self.cases["staged_plain_open"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        self.assertTrue(case["staged"], case)
         case = self.cases["staged_plain_stale_lock"]
         self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
         self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
@@ -355,6 +427,20 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual(case["helper"], ["status"], case)
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
         self.assertEqual(case["answer"], False, case)  # the person went back
+
+    def test_an_unfinished_copy_s_volume_is_never_started_on_a_lock_that_names_a_live_process(self):
+        """#1096 review, round 3: read as unlocked beside staging, P is the protection's copy, still mounted. A lock
+        copied into it from a crashed engine whose PID another process got (#1052) read as an open engine, and once the
+        mount table was read the chooser started the engine on the unfinished volume, whose undo would later drop what
+        it wrote. On main the table read as empty, so the profile went to the helper, which tells an engine from a
+        reused PID (Profile.running_pid). It goes there again: refused while an engine has it open, undone otherwise."""
+        case = self.cases["staged_unlocked_open"]
+        self.assertEqual(case["helper"], ["status"], case)
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"], case["staged"]), (False, migrating, True), case)
+        case = self.cases["staged_unlocked_reused_pid"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and

@@ -13,7 +13,11 @@ import { pathToFileURL } from "node:url";
 
 // files: path -> "folder", "file" or "link" (a link to a folder), and "/proc/<pid>" for a process that is there.
 // targets: a link's path -> what it points to (the engine's lock, "<ip>:+<pid>"). onRead: run once, just after the
-// mount table is read.
+// mount table is read. filler: how many bytes of other mounts come before the profile's in the mount table. at: the
+// file system types mounted at the profile's folder, in the table's order (the last one is the one seen there); null for
+// a gocryptfs volume while the profile's files read as unlocked, and nothing otherwise. twin: the types mounted at the
+// profile's path with its U+FFFD written as the byte 0xFF, which is not UTF-8 (another folder). unreadable: the mount
+// table's read fails.
 const state = {
   driven: false,
   lock: "plain",
@@ -25,6 +29,10 @@ const state = {
   targets: new Map(),
   settle: null,
   onRead: null,
+  filler: 0,
+  at: null,
+  twin: [],
+  unreadable: false,
 };
 
 // -- a document just large enough for the chooser's dialogs ------------------------------------------------------
@@ -190,13 +198,37 @@ globalThis.Localization = class {
 };
 globalThis.IOUtils = {
   exists: async path => state.files.has(path),
-  // The mount table: a volume at the profile's folder while its state is "unlocked".
-  readUTF8: async () => {
-    const table = state.lock === "unlocked" ? "36 25 0:40 / /profiles/other rw - fuse.gocryptfs /x rw\n" : "";
+  // The mount table, as bytes: a volume at the profile's folder while its state is "unlocked", after `filler` bytes of
+  // other mounts. /proc's files stat as empty, as in the engine: read without maxBytes, nothing comes back (#1080);
+  // with it, up to that many bytes.
+  read: async (path, { maxBytes } = {}) => {
+    if (path !== "/proc/self/mountinfo") {
+      throw new Error(`no stand-in for ${path}`);
+    }
+    if (state.unreadable) {
+      throw new Error("Could not open the file at /proc/self/mountinfo"); // as the engine's rejection, with no flag
+    }
+    const line = "37 25 0:41 / /mnt/other rw - tmpfs tmpfs rw\n";
+    const other = line.repeat(Math.ceil(state.filler / line.length));
+    const at = state.at ?? (state.lock === "unlocked" ? ["fuse.gocryptfs"] : []);
+    // The mount point escaped as the kernel writes it (show_path: a space, tab, newline or backslash as \ooo).
+    const point = profile.path.replace(/[ \t\n\\]/g, c => `\\${c.charCodeAt(0).toString(8).padStart(3, "0")}`);
+    const rows = (kinds, from) => kinds.map((kind, i) => `${from + i} ${i ? from - 1 + i : 25} 0:${from + 4 + i} / ${point} rw - ${kind} /x rw\n`);
+    const twin = rows(state.twin, 60).flatMap(row => row.split("\uFFFD").flatMap((part, i) => [...(i ? [0xff] : []), ...new TextEncoder().encode(part)]));
+    const head = new TextEncoder().encode(other + rows(at, 36).join(""));
+    const table = new Uint8Array(head.length + twin.length);
+    table.set(head);
+    table.set(twin, head.length);
     const after = state.onRead;
     state.onRead = null;
     after?.();
-    return table;
+    return table.slice(0, maxBytes ?? 0);
+  },
+  readUTF8: async path => {
+    if (path.startsWith("/proc/")) {
+      return ""; // its size, as stat gives it: nothing
+    }
+    throw new Error(`no stand-in for ${path}`);
   },
 };
 globalThis.Ci = { nsIFile: {} };
@@ -242,24 +274,38 @@ console.error = (...args) => {
   state.logged.push(args.map(a => a?.code ?? String(a)).join(" "));
 };
 
-const { beforeLaunch } = await import(pathToFileURL(process.argv[2]).href);
+const { beforeLaunch, lockStates, mustChoose } = await import(pathToFileURL(process.argv[2]).href);
 
+const PATH = "/profiles/other";
 const profile = {
   id: "other",
   name: "Other",
-  path: "/profiles/other",
+  path: PATH,
   theme: {},
   getAvatarURL: async () => "chrome://avatar",
 };
 
-const STAGING = `${profile.path}.plaintext-migrating`;
+/** Beside the profile's folder, wherever that is in the case (#1096 review, round 3). */
+const staging = () => `${profile.path}.plaintext-migrating`;
+
+/** The cards of a group whose one profile is this one (lockStates), and what the chooser says of its checkbox. */
+async function cards({ lock = "plain", filler = 0, at = null, unreadable = false } = {}) {
+  Object.assign(state, { driven: false, lock, reads: 0, helper: [], dialogs: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
+  profile.path = PATH;
+  state.files = new Map();
+  state.targets = new Map();
+  const states = await lockStates([profile]);
+  return { states: Object.fromEntries(states), mustChoose: mustChoose([profile], states), reads: state.reads, logged: state.logged };
+}
 
 /** One launch from the chooser, in the given conditions. */
 // engine: "running" when an engine has the profile open (its lock names a process that is there), "gone" when the
 // lock was left by a crash (it names a process that is not).
-async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null } = {}) {
-  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead });
-  state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
+// path: the profile's folder, when not the usual one; twin and unreadable as in `state`.
+async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false, engine = null, filler = 0, at = null, path = PATH, twin = [], unreadable = false } = {}) {
+  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead, filler, at, twin, unreadable });
+  profile.path = path;
+  state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   if (keyless) {
     state.files.set(`${profile.path}.vault`, "folder"); // P.vault made, its key file not written yet
@@ -272,13 +318,13 @@ async function launch({ driven = false, lock = "plain", staged = false, settle =
     }
   }
   const answer = await beforeLaunch(makeDocument(), profile);
-  return { answer, reads: state.reads, helper: state.helper, dialogs: state.dialogs, logged: state.logged, staged: state.files.has(STAGING) };
+  return { answer, reads: state.reads, helper: state.helper, dialogs: state.dialogs, logged: state.logged, staged: state.files.has(staging()) };
 }
 
 // What the launcher's `status` does with a staged protection: undone (the files back at P, nothing mounted, no
 // P.vault), or left as it is (another run holds the protection's lock), or refused (another file system at P).
 const undone = () => {
-  state.files.delete(STAGING);
+  state.files.delete(staging());
   state.files.delete(`${profile.path}.vault`);
   state.lock = "plain";
   return { encrypted: false };
@@ -286,18 +332,22 @@ const undone = () => {
 // Finished while `status` ran (the protection's own run, once its lock was free): staging removed, the volume
 // unmounted, so the profile is locked now; the answer was read before that, with the volume still mounted.
 const finishedMeanwhile = () => {
-  state.files.delete(STAGING);
+  state.files.delete(staging());
   state.lock = "locked";
   return { encrypted: true, locked: false, methods: [] };
 };
 // Finished while the lock state was read: the volume unmounted and staging removed just after the mount table's read.
 const finishOnRead = () => {
-  state.files.delete(STAGING);
+  state.files.delete(staging());
   state.lock = "locked";
 };
 const running = () => ({ encrypted: state.lock !== "plain", locked: state.lock === "locked", methods: [] });
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
+};
+// Refused because an engine has the profile open: its lock names a live process that is an engine (#1033).
+const inUse = () => {
+  throw Object.assign(new Error("an engine has the profile open"), { code: "in-use" });
 };
 const missing = () => {
   throw Object.assign(new Error("no tools"), { code: "storage-unavailable" });
@@ -309,6 +359,33 @@ const cases = {
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),
+  // A busy mount table (#1080): read up to its bound, the profile's volume is found; past it, the state is not known.
+  unlocked_busy_table: () => launch({ lock: "unlocked", filler: 1024 * 1024 }),
+  unlocked_table_past_bound: () => launch({ lock: "unlocked", filler: 4 * 1024 * 1024 }),
+  // Another file system at the profile's folder (SSHFS, a bind mount), with a copy of the volume's record in it: alone,
+  // over the volume or under it. Never the profile's open volume, as the launcher's mount_kinds has it (#1096 review).
+  unlocked_foreign: () => launch({ lock: "unlocked", at: ["fuse.sshfs"] }),
+  unlocked_foreign_over_volume: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.sshfs"] }),
+  unlocked_foreign_under_volume: () => launch({ lock: "unlocked", at: ["fuse.sshfs", "fuse.gocryptfs"] }),
+  // Two gocryptfs volumes at the folder, one over the other: open, as the launcher's mount_kinds and `status` have it
+  // (#1096 review, round 3). Only the helper's undo of an interrupted protection asks for one volume alone.
+  unlocked_two_volumes: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"] }),
+  // A folder whose name has a space: the mount table escapes it (\040), and the chooser reads it back (round 3).
+  unlocked_spaced: () => launch({ lock: "unlocked", path: "/profiles/my other" }),
+  staged_spaced_refused: () => launch({ staged: true, settle: refused, path: "/profiles/my other" }),
+  // The cards: a protected profile whose mount table cannot be read, or has another file system at its folder, is
+  // still a protected one, without a lock on its card (#1096 review).
+  cards_unlocked: () => cards({ lock: "unlocked" }),
+  cards_table_past_bound: () => cards({ lock: "unlocked", filler: 4 * 1024 * 1024 }),
+  cards_foreign: () => cards({ lock: "unlocked", at: ["fuse.sshfs"] }),
+  // The mount table's read fails (the engine's rejection, with no word of the profile): still a protected one (round 2).
+  unlocked_table_unreadable: () => launch({ lock: "unlocked", unreadable: true }),
+  cards_table_unreadable: () => cards({ lock: "unlocked", unreadable: true }),
+  // A folder whose name holds U+FFFD, beside one whose name has the byte 0xFF there, which is not UTF-8: a replacing
+  // decoder reads both names alike. Compared byte for byte, as the launcher does (os.fsdecode), neither is the other
+  // (round 2): a tmpfs at the other one is no foreign mount at P, and a volume there is not P's open volume.
+  unlocked_twin_other: () => launch({ lock: "unlocked", path: "/profiles/caf\uFFFD", twin: ["tmpfs"] }),
+  unlocked_twin_volume: () => launch({ lock: "unlocked", path: "/profiles/caf\uFFFD", at: [], twin: ["fuse.gocryptfs"] }),
   // #1023, window 1: stopped before P.vault was written, the profile reads as plain.
   staged_plain_undone: () => launch({ staged: true, settle: undone }),
   // #1023, window 2: a launcher killed during the copy, the volume still mounted at P, the profile reads as unlocked.
@@ -333,7 +410,10 @@ const cases = {
   // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
   // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
-  staged_unlocked_open: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
+  // Read as unlocked beside staging, with a lock that names a live process: the copy's volume, which only the helper
+  // can tell apart (round 3). It refuses while that process is an engine, and undoes it when the PID went to another.
+  staged_unlocked_open: () => launch({ lock: "unlocked", staged: true, settle: inUse, engine: "running" }),
+  staged_unlocked_reused_pid: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_plain_stale_lock: () => launch({ staged: true, settle: undone, engine: "gone" }),
   // Read as locked with an engine's lock (a stale pid reused, say): read as on main, so `status` and the unlock step.
   staged_locked_open: () => launch({ lock: "locked", staged: true, engine: "running" }),
