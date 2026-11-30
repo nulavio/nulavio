@@ -9,9 +9,11 @@ how many were lost. The descriptor's flags are never changed: O_NONBLOCK belongs
 the client shares. A Unix socket can be writable by poll() and still not take a whole line (a small send buffer), so
 there the line goes out in one send that does not wait (MSG_DONTWAIT, which changes no flag).
 
-The line is encoded as the stream would (its encoding and error handler, one encoder per stream, so a byte-order mark
-goes out once). A write cut short (a file at its size limit, a socket with less room than the line) counts the line as
-lost and keeps the earlier ones counted, and the next line starts on a line of its own.
+The line is encoded as the stream would (its encoding and error handler, through one encoder kept while sys.stderr is
+that stream, so a byte-order mark goes out once). A write cut short (a file at its size limit, a socket with less room
+than the line) counts the line as lost and keeps the earlier ones counted, and the next line starts on a line of its
+own: a cut that splits a character (or a UTF-16 code unit) first sends the bytes that finish it, so the stream still
+decodes.
 
 What it covers: a pipe, which is what an MCP client gives its server, and a Unix socket. What it does not: a terminal
 whose other side nobody reads can still make a write wait after poll() calls it writable (#1049), and another process
@@ -34,6 +36,7 @@ _lock = threading.Lock()  # one poll and one write at a time; neither blocks, so
 _count_lock = threading.Lock()  # held only to count, never across a write
 _dropped = 0
 _open = False  # a write cut short left its line without an end: the next one starts on a new line
+_tail = b""  # the bytes that finish a character such a write cut in two, for the stream in _sink only
 _sink: tuple | None = None  # (stream, encoding, errors, its incremental encoder or None)
 
 
@@ -71,7 +74,7 @@ def _to_stream(stream, text: str) -> None:
 
 
 def _write(fd: int, stream, text: str) -> None:
-    global _dropped, _open
+    global _dropped, _open, _tail
     poller = select.poll()
     poller.register(fd, select.POLLOUT)
     events = poller.poll(0)
@@ -80,16 +83,17 @@ def _write(fd: int, stream, text: str) -> None:
         return
     with _count_lock:
         dropped = _dropped
-    head = ("\n" if _open else "") + _note(dropped)
-    encoder = _encoder(stream)
+    encoder = _encoder(stream)  # first: a stream of its own drops the bytes owed to another
     state = encoder.getstate() if encoder else None
-    data = _encode(encoder, state, head + text + "\n")
+    owed = _tail
+    head = ("\n" if _open else "") + _note(dropped)
+    data = owed + _encode(encoder, state, head + text + "\n")
     if len(data) > LINE:
-        room = LINE - len(_encode(encoder, state, head + "\n"))
+        room = LINE - len(owed) - len(_encode(encoder, state, head + "\n"))
         while len(data) > LINE:  # cut whole characters until it fits
             body = len(data) - (LINE - room)
             text = text[: min(len(text) - 1, len(text) * room // body)]
-            data = _encode(encoder, state, head + text + "\n")
+            data = owed + _encode(encoder, state, head + text + "\n")
     try:
         # One write: no loop that would wait for the rest.
         sent = _send(fd, data) if stat.S_ISSOCK(os.fstat(fd).st_mode) else os.write(fd, data)
@@ -98,13 +102,39 @@ def _write(fd: int, stream, text: str) -> None:
             encoder.setstate(state)  # nothing went out: a byte-order mark is still to come
         raise
     if sent < len(data):
-        _open = _open or sent > 0
+        if sent <= len(owed):  # none of this line went out: what is still owed stays owed
+            _tail = owed[sent:]
+            if encoder:
+                encoder.setstate(state)
+        else:  # a part did: the bytes that finish its last character are owed to the next write
+            _open = True
+            _tail = _rest(encoder, state, head + text + "\n", sent - len(owed))
+            _encode(encoder, state, head + text + "\n")  # the encoder as after the whole line (its mark sent)
         _count()  # cut short: this line counts as lost, and the earlier ones stay counted
         return
-    _open = False
+    _open, _tail = False, b""
     if dropped:
         with _count_lock:
             _dropped -= dropped
+
+
+def _rest(encoder, state, text: str, sent: int) -> bytes:
+    """The bytes after the first `sent` of this text's encoding, up to the end of the character they cut (b"" when
+    they end on one). The text is encoded as _encode did: by the stream's codec, or in UTF-8 if that failed."""
+    if encoder:
+        encoder.setstate(state)
+        try:
+            encoder.encode(text)
+        except (LookupError, UnicodeError):
+            encoder = None
+    low, high = 0, len(text)
+    while low < high:  # the fewest characters whose bytes reach past the cut
+        middle = (low + high) // 2
+        if len(_encode(encoder, state, text[:middle])) < sent:
+            low = middle + 1
+        else:
+            high = middle
+    return _encode(encoder, state, text[:low])[sent:]
 
 
 def _send(fd: int, data: bytes) -> int:
@@ -124,7 +154,7 @@ def _note(dropped: int) -> str:
 def _encoder(stream):
     """The incremental encoder of this stream's codec, kept while sys.stderr is that stream; None when the codec is
     unknown (UTF-8 then). A stream whose encoding or handler cannot be read gets UTF-8 and backslashreplace."""
-    global _sink
+    global _sink, _tail
     try:
         encoding = getattr(stream, "encoding", None) or "utf-8"
         errors = getattr(stream, "errors", None) or "backslashreplace"
@@ -135,7 +165,7 @@ def _encoder(stream):
             encoder = codecs.getincrementalencoder(encoding)(errors)
         except LookupError:
             encoder = None
-        _sink = (stream, encoding, errors, encoder)
+        _sink, _tail = (stream, encoding, errors, encoder), b""
     return _sink[3]
 
 

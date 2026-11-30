@@ -6490,7 +6490,7 @@ class DisconnectTest(Home):
         """The log's state for this test alone: lines lost, a line left open, the encoder of a stream."""
         from nulavio_launcher.ai import log
 
-        for name, value in (("_dropped", dropped), ("_open", False), ("_sink", None)):
+        for name, value in (("_dropped", dropped), ("_open", False), ("_tail", b""), ("_sink", None)):
             self.enterContext(mock.patch.object(log, name, value))
         return log
 
@@ -6629,6 +6629,51 @@ class DisconnectTest(Home):
         log.log("after")  # on a line of its own: a reader of lines still finds the note
         note = b"nulavio-ai: 3 log lines dropped: stderr was not read\n"
         self.assertEqual(self.read_now(read_fd), b"nulavio-ai\n" + note + b"after\n")
+
+    def test_a_log_cut_inside_a_character_finishes_it_first(self):
+        """A cut that splits a character (UTF-8) or a code unit (UTF-16): the next line first sends the bytes that
+        finish it, so a strict reader still decodes the stream and finds the note on a line of its own."""
+        note = "nulavio-ai: 1 log line dropped: stderr was not read\n"
+        for encoding, cuts, want in (
+            ("utf-8", [2], "aç\n" + note + "after\n"),
+            ("utf-16", [5], "aç\n" + note + "after\n"),  # the mark (2 bytes), "a", one byte of "ç"
+            ("utf-8", [2, 1], "a€\n" + "nulavio-ai: 2 log lines dropped: stderr was not read\nafter\n"),  # cut again
+        ):
+            with self.subTest(encoding=encoding, cuts=cuts):
+                read_fd, write_fd = os.pipe()
+                self.addCleanup(os.close, read_fd)
+                self.stderr_on(read_fd, write_fd, encoding=encoding)
+                log = self.fresh_log()
+                left = list(cuts)
+                cut = SimpleNamespace(write=lambda fd, data, left=left: os.write(fd, data[: left.pop(0)]), fstat=os.fstat)
+                with mock.patch.object(log, "os", cut):
+                    log.log("a€" if len(cuts) > 1 else "açaí")  # "€" is 3 bytes: the second cut sends 1 of the 2 owed
+                    if len(cuts) > 1:
+                        log.log("lost")
+                log.log("after")
+                self.assertEqual(self.read_now(read_fd).decode(encoding), want)
+                self.assertEqual((log._dropped, log._tail), (0, b""))
+
+    def test_a_log_owed_bytes_fit_in_one_write_and_stay_with_their_stream(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd)
+        log = self.fresh_log()
+        cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:1]), fstat=os.fstat)
+        with mock.patch.object(log, "os", cut):
+            log.log("ç")  # one byte of "ç" went out: one is owed
+        self.assertEqual(log._tail, b"\xa7")
+        log.log("ç" * log.LINE)  # what is owed counts in the one atomic write
+        line = self.read_now(read_fd)
+        self.assertLessEqual(len(line), log.LINE)
+        self.assertTrue(line.decode().startswith("ç\nnulavio-ai: 1 log line dropped"), line[:80])
+        with mock.patch.object(log, "os", cut):
+            log.log("ç")
+        read2, write2 = os.pipe()
+        self.addCleanup(os.close, read2)
+        self.stderr_on(read2, write2)  # another stream: the byte owed to the first never goes to it
+        log.log("other")
+        self.assertEqual(self.read_now(read2), b"\nnulavio-ai: 1 log line dropped: stderr was not read\nother\n")
 
     def test_a_log_to_a_stream_without_a_descriptor_never_raises(self):
         from nulavio_launcher.ai import log
