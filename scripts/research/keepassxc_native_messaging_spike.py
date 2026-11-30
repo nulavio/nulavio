@@ -776,6 +776,34 @@ def passed(steps: dict) -> bool:
     )
 
 
+def write_atomically(path: Path, text: str) -> None:
+    """Writes `text` to `path` whole or not at all (#1065): into a temporary file in the same folder, synced, then
+    renamed onto `path`. A write that fails or that an interruption ends removes that file and leaves `path` as it was:
+    absent, or a complete earlier report. The file gets the mode Path.write_text gave it (0666 less the umask), since
+    CI uploads it as another user than the step's. The temporary name does not end in .json, and O_NOFOLLOW with
+    O_TRUNC refuses a link and replaces a file that an earlier interrupted run left."""
+    data = text.encode("utf-8")  # before any file exists: an encoding error leaves nothing behind
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.part")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
+    # The rename itself survives a crash of the machine too; a folder that cannot be synced changes nothing above.
+    with contextlib.suppress(OSError):
+        folder = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     # The default is resolved in the guarded setup below: a temporary folder that cannot be found still leaves the
@@ -1102,12 +1130,13 @@ def main() -> int:
                     attempt(shutil.rmtree, runtime, True)
                 # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
                 # that cannot be written, or a write that an interruption ends, is said in the log, which shows the
-                # report either way (round 3 of #1044).
+                # report either way (round 3 of #1044). The write is atomic: an interrupted one leaves no report.json
+                # that does not parse (#1065).
                 if args.artifacts is None:
                     report["report_write_error"] = "no artifacts folder: the temporary folder could not be found"
                 else:
                     try:
-                        (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+                        write_atomically(args.artifacts / "report.json", json.dumps(report, indent=2, ensure_ascii=False))
                     except BaseException as exc:
                         if not isinstance(exc, Exception):
                             interruptions.append(exc)

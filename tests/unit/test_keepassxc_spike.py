@@ -1947,16 +1947,7 @@ class Pr1044RoundThreeTest(unittest.TestCase):
         self.assertIn("KeyboardInterrupt()", report["teardown_errors"])
 
     def test_an_interrupted_write_of_the_report_still_prints_it(self):
-        real_write = Path.write_text
-
-        def write_text(path, *args, **kwargs):
-            if path.name == "report.json":
-                raise KeyboardInterrupt
-            return real_write(path, *args, **kwargs)
-
-        error, written = self.run_main(
-            raises=KeyboardInterrupt, extra=[lambda tmp: mock.patch.object(Path, "write_text", write_text)]
-        )
+        error, written = self.run_main(raises=KeyboardInterrupt, extra=Issue1065Test.half_write())
         self.assertIsInstance(error, KeyboardInterrupt)
         self.assertIsNone(written)
         printed = json.loads(self.printed.getvalue())
@@ -2026,6 +2017,164 @@ class Pr1044RoundFourTest(unittest.TestCase):
             self.assertEqual(watcher.confirm("7", ["Return"]), "outcome unknown")
         self.assertGreater(len(looks), 1)
         self.assertLessEqual(clock[0], spike.CONFIRM_WAIT)
+
+
+class Issue1065Test(unittest.TestCase):
+    """#1065: an interrupted write of report.json never leaves one that does not parse. The interruption tests fail on
+    main 055cfd4f, where report.json was written in place with Path.write_text; the last two guard what that write
+    already did (the file's mode, a report path that is a folder). The files are read when main() prints the report:
+    run_main removes the folder after main() returns."""
+
+    run_main = RoundOneReviewTest.run_main
+
+    @staticmethod
+    def half_write():
+        """Patches (for run_main's `extra`) that write half of the report and then raise KeyboardInterrupt, as a Ctrl-C
+        in the middle of the write: through Path.write_text (the write before #1065) and through the file the atomic
+        write opens (os.fdopen)."""
+        real_write_text, real_fdopen = Path.write_text, os.fdopen
+
+        def write_text(path, data, *args, **kwargs):
+            if path.name.startswith(("report.json", ".report.json")):
+                real_write_text(path, data[: len(data) // 2], *args, **kwargs)
+                raise KeyboardInterrupt
+            return real_write_text(path, data, *args, **kwargs)
+
+        class HalfWriter:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+                return False
+
+            def write(self, data):
+                self.handle.write(data[: len(data) // 2])
+                self.handle.flush()
+                raise KeyboardInterrupt
+
+            def __getattr__(self, name):
+                return getattr(self.handle, name)
+
+        def fdopen(fd, *args, **kwargs):
+            return HalfWriter(real_fdopen(fd, *args, **kwargs))
+
+        return [
+            lambda tmp: mock.patch.object(Path, "write_text", write_text),
+            lambda tmp: mock.patch.object(spike.os, "fdopen", fdopen),
+        ]
+
+    def interrupted_at(self, name):
+        """A patch of spike.os.<name> that raises KeyboardInterrupt, as a Ctrl-C at that point of the write."""
+
+        def interrupt(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        return lambda tmp: mock.patch.object(spike.os, name, interrupt)
+
+    def leftovers(self, artifacts):
+        return sorted(p.name for p in artifacts.iterdir() if p.name != "report.json") if artifacts.is_dir() else []
+
+    def run_and_look(self, extra, prepare=None):
+        """run_main, interrupted by `extra`: returns (report.json as text or None, files left besides it)."""
+        seen = {}
+
+        def keep(artifacts):
+            seen["artifacts"] = artifacts
+            if prepare:
+                prepare(artifacts)
+
+        captured = {}
+        real_print = print
+
+        def print_and_capture(*args, **kwargs):
+            artifacts = seen["artifacts"]
+            path = artifacts / "report.json"
+            captured["text"] = path.read_text() if path.is_file() else None
+            captured["left"] = self.leftovers(artifacts)
+            real_print(*args, **kwargs)
+
+        error, _ = self.run_main(
+            raises=KeyboardInterrupt,
+            prepare=keep,
+            extra=[*extra, lambda tmp: mock.patch("builtins.print", print_and_capture)],
+        )
+        self.assertIsInstance(error, KeyboardInterrupt)
+        printed = json.loads(self.printed.getvalue())  # the log still has the whole report
+        self.assertEqual(printed["report_write_error"], "KeyboardInterrupt()")  # the interruption hit the write
+        self.assertIn("boom", printed["error"])
+        return captured["text"], captured["left"]
+
+    def test_a_write_interrupted_halfway_leaves_no_report_that_does_not_parse(self):
+        text, left = self.run_and_look(self.half_write())
+        self.assertIsNone(text)
+        self.assertEqual(left, [])  # the temporary file is removed too
+
+    def test_an_interruption_at_each_later_point_leaves_no_report_that_does_not_parse(self):
+        # fsync and replace only exist in the atomic write: on main the write ends without them, so the half write
+        # stands in for the before (the test above).
+        for name in ("fsync", "replace"):
+            with self.subTest(interrupted_at=name):
+                text, left = self.run_and_look([self.interrupted_at(name)])
+                self.assertIsNone(text)
+                self.assertEqual(left, [])
+
+    def test_an_interrupted_write_keeps_an_earlier_complete_report(self):
+        earlier = {"steps": {}, "earlier": True}
+
+        def prepare(artifacts):
+            artifacts.mkdir(parents=True)
+            (artifacts / "report.json").write_text(json.dumps(earlier))
+
+        text, left = self.run_and_look(self.half_write(), prepare=prepare)
+        self.assertEqual(json.loads(text), earlier)  # the step's log says the write failed; the file is the old one
+        self.assertEqual(left, [])
+
+    def test_a_written_report_parses_leaves_no_temporary_file_and_is_readable_by_others(self):
+        seen = {}
+        real_print = print
+
+        def print_and_capture(*args, **kwargs):
+            path = seen["artifacts"] / "report.json"
+            seen["mode"] = path.stat().st_mode & 0o777
+            seen["left"] = self.leftovers(seen["artifacts"])
+            real_print(*args, **kwargs)
+
+        old_umask = os.umask(0o022)
+        try:
+            error, report = self.run_main(
+                prepare=lambda artifacts: seen.update(artifacts=artifacts),
+                extra=[lambda tmp: mock.patch("builtins.print", print_and_capture)],
+            )
+        finally:
+            os.umask(old_umask)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("boom", report["error"])
+        self.assertNotIn("report_write_error", report)
+        self.assertEqual(seen["left"], [])
+        # As Path.write_text made it (0666 less the umask): CI uploads it as another user than the step's (#1065).
+        self.assertEqual(seen["mode"], 0o644)
+
+    def test_a_report_path_that_is_a_folder_leaves_no_temporary_file(self):
+        seen = {}
+
+        def prepare(artifacts):
+            seen["artifacts"] = artifacts
+            (artifacts / "report.json").mkdir(parents=True)
+
+        real_print = print
+
+        def print_and_capture(*args, **kwargs):
+            seen["left"] = self.leftovers(seen["artifacts"])
+            real_print(*args, **kwargs)
+
+        error, _ = self.run_main(prepare=prepare, extra=[lambda tmp: mock.patch("builtins.print", print_and_capture)])
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("report_write_error", json.loads(self.printed.getvalue()))
+        self.assertEqual(seen["left"], [])
 
 
 if __name__ == "__main__":
