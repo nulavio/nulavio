@@ -1146,21 +1146,101 @@ class GeckoProfileSession:
                 self.process.wait(timeout=10)
             self.process = None
 
+    STOP_WAIT = 30.0  # seconds for the session's processes to be gone after SIGKILL
+
     def cleanup(self) -> None:
-        self.stop()
+        """Ends the session, in this order (#1038): its processes stopped, those the browser started too (other
+        profiles, an engine on a Vault volume) and their child processes; then each volume mounted under its folder
+        unmounted; only then its temporary tree removed. A volume unmounted first was refused as busy under an engine
+        still on it, and a kill that came after never retried it: the volume stayed mounted (its gocryptfs daemon has
+        the runner's HOME, not the session's, so no kill reaches it). A volume still mounted at the end is not removed
+        through: the tree is left and this raises, naming it. An error of `stop()` (an engine that no longer answers)
+        does not skip the rest."""
+        try:
+            self.stop()
+        finally:
+            self.client = None
+            self.stop_processes()
+            left = self.unmount_volumes()
+            if left:
+                raise RuntimeError(f"still mounted after the session's clean-up, so its folder is kept: {left}")
+            for dirpath, _dirs, _files in os.walk(self.tmp):
+                os.chmod(dirpath, 0o700)  # a locked volume's folder is 0500
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def is_session_process(self, pid: int) -> bool:
+        """Whether `pid` runs with this session's HOME (an exact entry of its environment); never this process."""
+        if pid == os.getpid():
+            return False
+        try:
+            environ = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            return False  # gone, or not ours to read
+        return f"HOME={self.env['HOME']}".encode() in environ.split(b"\0")
+
+    def session_processes(self) -> list[int]:
+        """Every process with this session's HOME: the engines it started, those the browser started itself, their
+        child processes and the private bus."""
+        return sorted(int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and self.is_session_process(int(e.name)))
+
+    def stop_processes(self) -> None:
+        """SIGKILL to every process of the session, each through a handle checked to be that process (`signal_checked`),
+        again at each look until none is left or `STOP_WAIT` passes; the ones this object started are then reaped."""
         if self.bus is not None:
             self.bus.kill()
-            self.bus.wait(timeout=10)
-            self.bus = None
-        for entry in Path("/proc").iterdir():  # instances started by the browser itself
-            if not entry.name.isdigit():
-                continue
+
+        def gone() -> bool:
+            pids = self.session_processes()
+            if pids:
+                signal_checked(pids, signal.SIGKILL, self.is_session_process)
+            return not pids
+
+        wait_until(gone, timeout=self.STOP_WAIT)
+        for started in (self.bus, self.process):
+            if started is not None:
+                try:
+                    started.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.bus = self.process = None
+
+    def unmount_volumes(self) -> list[str]:
+        """Unmounts each file system mounted under the session's folder (the Vault volumes its profiles made), deepest
+        first, found in the mount table: a volume whose `P.vault` a test renamed is still found, and nothing is walked
+        through a mount. A plain unmount is tried first; it is detached lazily only while no process of the session is
+        left (`unless`), so never under an engine still on it. Returns those still mounted."""
+        from nulavio_launcher.vault import storage
+
+        top = str(self.tmp.resolve())
+        found = sorted((p for p in storage.mounted_paths() if p.startswith(top + os.sep)), key=len, reverse=True)
+        for mountpoint in found:
             try:
-                if f"HOME={self.env['HOME']}".encode() in (entry / "environ").read_bytes():
-                    os.kill(int(entry.name), signal.SIGKILL)
-            except OSError:
-                continue
-        shutil.rmtree(self.tmp, ignore_errors=True)
+                storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.session_processes()))
+            except (storage.StorageError, OSError, subprocess.SubprocessError):
+                continue  # judged below, from the mount table
+        mounted = storage.mounted_paths()
+        return [mountpoint for mountpoint in found if mountpoint in mounted]
+
+
+def signal_checked(pids, sig: int, is_it) -> list[int]:
+    """Sends `sig` to each of `pids` through a handle on its process (a pidfd), and only when `is_it(pid)` still holds
+    once the handle is held: a PID that another process got after the one meant exited is never signalled (#1028
+    review, round 3; #1038). One that exits meanwhile is what was wanted. Returns the PIDs signalled."""
+    signalled = []
+    for pid in pids:
+        try:
+            handle = os.pidfd_open(pid)
+        except ProcessLookupError:
+            continue
+        try:
+            if is_it(pid):
+                signal.pidfd_send_signal(handle, sig)
+                signalled.append(pid)
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(handle)
+    return signalled
 
 
 def descendants(pid: int) -> list[int]:
