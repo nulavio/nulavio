@@ -128,6 +128,7 @@ globalThis.Ci = {
   nsITimer: { TYPE_ONE_SHOT: 0 },
   nsICommandLine: { STATE_INITIAL_LAUNCH: 0, STATE_REMOTE_AUTO: 1 },
 };
+globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
   "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {} }) },
   "@mozilla.org/file/local;1": {
@@ -138,7 +139,11 @@ globalThis.Cc = {
       exists() {
         return state.files.has(this.path);
       },
+      // As the engine's nsLocalFileUnix: isSymlink() is lstat, which throws when nothing is there (#1068).
       isSymlink() {
+        if (!state.files.has(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: Cr.NS_ERROR_FILE_NOT_FOUND });
+        }
         return state.files.get(this.path) === "link";
       },
       isDirectory() {
