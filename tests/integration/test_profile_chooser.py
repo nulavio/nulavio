@@ -596,7 +596,53 @@ class ProfileChooserTest(unittest.TestCase):
         self.stop_instance(path)
         self.assertFalse(staging.exists())
 
-    def test_02g_the_shell_reads_an_engine_s_lock_as_the_launcher_does(self):
+    def test_02g_anything_but_a_folder_at_the_staging_path_is_refused_and_kept(self):
+        """#1032. A file or a link at `P.plaintext-migrating` is not a protection's staged files: the launcher's undo took
+        it for them, deleted P and put the entry in its place. The chooser refuses it with the notice and hands it to no
+        helper, and the launcher refuses it too. A link that leads nowhere is read with lstat on both sides: refused,
+        not taken for nothing. Read by the engine's own nsIFile here (exists() follows links, isSymlink() does not)."""
+        profile_id = self.call("return P.create({name: 'Sobra'});")
+        path = self.profile_path(profile_id)
+        (path / "kept.txt").write_text("the profile's own file")
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        elsewhere = self.session.tmp / "sobra-elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (elsewhere / "theirs.txt").write_text("another folder's file")
+
+        def leave(kind: str) -> None:
+            if kind == "file":
+                staging.write_text("a file a sync tool left")
+            elif kind == "link to a folder":
+                staging.symlink_to(elsewhere)
+            else:
+                staging.symlink_to(self.session.tmp / "sobra-gone")
+
+        self.open_chooser()
+        try:
+            for kind in ("file", "link to a folder", "link that leads nowhere"):
+                with self.subTest(kind):
+                    leave(kind)
+                    try:
+                        self.call("card(args[0]).click(); return true;", profile_id)
+                        said = harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30)
+                        self.assertTrue(said, "nothing was said")
+                        notice = self.dialog()
+                        expected = (self.word("migrating-headline"), self.word("migrating"))
+                        self.assertEqual((notice["headline"], notice["status"]), expected)
+                        self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
+                        self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
+                        time.sleep(2)
+                        self.assertEqual(self.instances(path), [], "started beside the entry")
+                        self.assertTrue(os.path.lexists(staging))
+                        self.assertEqual((path / "kept.txt").read_text(), "the profile's own file")
+                        self.assertEqual((elsewhere / "theirs.txt").read_text(), "another folder's file")
+                    finally:
+                        if os.path.lexists(staging):
+                            staging.unlink()
+        finally:
+            self.close_chooser()
+
+    def test_02h_the_shell_reads_an_engine_s_lock_as_the_launcher_does(self):
         """#1052. The chooser and the profile menus took any live process an engine's lock named for that engine. They
         read it now as the launcher does (NulavioEngineLock against profile.Profile.running_pid), from the real /proc
         through the engine's own file APIs: a process started after the lock that is no engine, a browser's child

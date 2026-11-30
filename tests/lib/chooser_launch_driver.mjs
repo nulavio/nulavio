@@ -250,6 +250,7 @@ globalThis.IOUtils = {
   },
 };
 globalThis.Ci = { nsIFile: {} };
+globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
@@ -257,11 +258,21 @@ globalThis.Cc = {
         this.path = path;
       },
       normalize() {},
+      // As the engine's nsLocalFileUnix: exists() is access(F_OK), which follows a link (one that leads nowhere is
+      // not found); isSymlink() is lstat, which reads the link itself and throws when nothing is there.
+      // "unreadable": an entry whose look-up fails otherwise (EIO, a FUSE mount whose daemon is gone), access(F_OK) and
+      // lstat alike.
       exists() {
-        return state.files.has(this.path);
+        return state.files.has(this.path) && !["dangling", "unreadable"].includes(state.files.get(this.path));
       },
       isSymlink() {
-        return state.files.get(this.path) === "link";
+        if (!state.files.has(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
+        }
+        if (state.files.get(this.path) === "unreadable") {
+          throw Object.assign(new Error("NS_ERROR_FAILURE"), { result: 0x80004005 });
+        }
+        return ["link", "dangling"].includes(state.files.get(this.path));
       },
       isDirectory() {
         return ["folder", "link"].includes(state.files.get(this.path));
@@ -474,6 +485,10 @@ const cases = {
   // Not a folder at P.plaintext-migrating: not a protection's, and not handed to the helper's undo (#1028 review).
   staged_file: () => launch({ staged: "file" }),
   staged_link: () => launch({ staged: "link" }),
+  // A link that leads nowhere is an entry there too, read with lstat as the launcher reads it (#1032).
+  staged_dangling: () => launch({ staged: "dangling" }),
+  // An entry whose look-up fails (EIO): refused, as the launcher refuses it, never taken for nothing (#1068 review).
+  staged_unreadable: () => launch({ staged: "unreadable" }),
   // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
   // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
@@ -511,6 +526,7 @@ const cases = {
   staged_plain_custom_inline: () => launch({ staged: true, settle: undone, engine: "custom_inline" }),
   staged_plain_deleted_beside_literal: () => launch({ staged: true, settle: undone, engine: "deleted_beside_literal" }),
   staged_plain_bom: () => launch({ staged: true, settle: undone, engine: "bom" }),
+  staged_unreadable_open: () => launch({ staged: "unreadable", engine: "running" }),
 };
 
 const results = {};
