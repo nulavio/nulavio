@@ -256,7 +256,6 @@ class ComposeTest(unittest.TestCase):
                 capture_site.compose(self.raw)
             self.assertEqual(self.tree(), before)
 
-
     def test_a_whole_set_on_a_new_build_makes_its_cuts_again(self):
         cuts = {"top-{locale}-{theme}": ("whole-{locale}-{theme}", {"en-US": {"x": 0, "y": 5, "w": 30, "h": 10}})}
         with unittest.mock.patch.object(capture_site, "CUTS", cuts):
@@ -270,27 +269,29 @@ class ComposeTest(unittest.TestCase):
             self.assertIn("top-en-US-light.webp", {f["file"] for f in self.manifest()["files"]})
 
 
+# An earlier set: a picture, the landing's cut of it, and another picture.
+EARLIER = (
+    {"file": "whole-en-US-light.webp"},
+    {"file": "top-en-US-light.webp", "cut_of": "whole-en-US-light.webp"},
+    {"file": "other-en-US-light.webp"},
+)
+
+
 class KeptFilesTest(unittest.TestCase):
     """What of the earlier set stays beside a run's pictures; no picture is read, so this runs without Pillow."""
 
-    OLD = [
-        {"file": "whole-en-US-light.webp"},
-        {"file": "top-en-US-light.webp", "cut_of": "whole-en-US-light.webp"},
-        {"file": "other-en-US-light.webp"},
-    ]
-
     def test_the_cuts_of_a_picture_made_again_do_not_stay(self):
-        kept = capture_site.kept_files(self.OLD, {"whole-en-US-light.webp"}, "A", "A")
+        kept = capture_site.kept_files(list(EARLIER), {"whole-en-US-light.webp"}, "A", "A")
         self.assertEqual([f["file"] for f in kept], ["other-en-US-light.webp"])
 
     def test_a_whole_set_on_a_new_build_leaves_nothing_of_the_old_one(self):
         names = {"whole-en-US-light.webp", "other-en-US-light.webp"}
-        self.assertEqual(capture_site.kept_files(self.OLD, names, "A", "B"), [])
+        self.assertEqual(capture_site.kept_files(list(EARLIER), names, "A", "B"), [])
 
     def test_a_picture_of_the_old_build_left_in_place_is_refused(self):
         for names in ({"whole-en-US-light.webp"}, {"other-en-US-light.webp"}):
             with self.subTest(names=names), self.assertRaises(SystemExit):
-                capture_site.kept_files(self.OLD, names, "A", "B")
+                capture_site.kept_files(list(EARLIER), names, "A", "B")
 
 
 class CaptureCommandTest(unittest.TestCase):

@@ -224,9 +224,7 @@ def css_rules(css: str) -> list[tuple[str, str, dict[str, str]]]:
             if not prelude.startswith("@"):
                 end = css.index("}", match.end())
                 body = css[match.end() : end]
-                decls = dict(
-                    (k.strip(), v.strip()) for k, _, v in (d.partition(":") for d in body.split(";")) if v.strip()
-                )
+                decls = dict((k.strip(), v.strip()) for k, _, v in (d.partition(":") for d in body.split(";")) if v.strip())
                 outer = next((m for m in reversed(media[:-1]) if m), "")
                 rules.append((outer, prelude, decls))
         else:
