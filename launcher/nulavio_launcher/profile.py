@@ -243,8 +243,8 @@ def refused_folder_message(path: Path) -> str:
     return (
         f"the profile folder {str(path)!r} has a name that ends in a line feed, which this launcher no longer opens; "
         "its data is still there. With Nulavio closed (and the profile locked with `nulavio vault lock --path` if it "
-        "is protected), rename that folder, and the '.vault' folder beside it if there is one, to a name no other "
-        "profile uses"
+        "is protected), rename that folder to a name no other profile uses, NEW, and the '.vault' folder beside it, "
+        "if there is one, to NEW.vault"
     )
 
 
