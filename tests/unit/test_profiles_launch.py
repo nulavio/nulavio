@@ -563,15 +563,17 @@ class ChooserLaunchTest(unittest.TestCase):
         """#1074 review, round 4. On main the Shell took any live process for the engine. Another executable (a renamed
         engine, a wrapper) that started after the lock stays the engine now unless it shows it is not this profile's:
         kept when an argument is not UTF-8 (an alias of P whose name has such a byte), when it spells P another way
-        (`P/.`, `P/`, a link to P), and when it names another profile (that profile may be P under a link, and keeping
-        it fails closed, as main did). Only one that names no profile, every argument decoded, is a later process, and
-        the staged profile is settled: a dangling `--profile` names none."""
+        (`P/.`, `P/`, a link to P, P as a bare argument), and when it names another profile (that profile may be P under
+        a link). Kept, the chooser reuses the staged profile as it is, as main did. Only one that names no profile,
+        every argument decoded, is a later process, and the staged profile is settled: a dangling `--profile` names
+        none."""
         for name in (
             "staged_plain_renamed_lossy",
             "staged_plain_renamed_dot",
             "staged_plain_renamed_slash",
             "staged_plain_renamed_link",
             "staged_plain_renamed_other",
+            "staged_plain_renamed_positional",
         ):
             with self.subTest(name):
                 case = self.cases[name]

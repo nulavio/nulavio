@@ -459,8 +459,8 @@ const PROCESSES = {
   deleted_beside_literal: { comm: "firefox", state: "S", threads: 60, age: later, exe: "/opt/tools/firefox (deleted)", argv: ["firefox"] },
   // #1074 review, round 4. Another executable (a renamed engine) stays the engine unless it shows it is not P's: as on
   // main, which kept any live process. Kept: an argument that is not UTF-8 (here its profile's, an alias of P whose
-  // name has the byte 0xFF), P spelled another way (`P/.`, `P/`, a link to P), another profile Q named. Not kept: no
-  // profile named, every argument decoded, a dangling `--profile` included (it names none).
+  // name has the byte 0xFF), P spelled another way (`P/.`, `P/`, a link to P), P as a bare argument, another profile Q
+  // named. Not kept: no profile named, every argument decoded, a dangling `--profile` included (it names none).
   renamed_lossy: {
     comm: "mybrowser",
     state: "S",
@@ -474,6 +474,7 @@ const PROCESSES = {
   renamed_slash: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "--profile", `${profile.path}/`] },
   renamed_link: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "-profile", LINK_TO_PATH] },
   renamed_other: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "--profile", "/profiles/personal"] },
+  renamed_positional: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", profile.path] },
   renamed_no_profile: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "--new-window", "https://example.org"] },
   renamed_dangling: { comm: "mybrowser", state: "S", threads: 60, age: later, exe: RENAMED, argv: ["mybrowser", "--profile"] },
   // An engine whose second argument is U+FEFF then "-contentproc": no child process (decoded, the mark was dropped).
@@ -683,6 +684,7 @@ const cases = {
   staged_plain_renamed_slash: () => launch({ staged: true, settle: undone, engine: "renamed_slash" }),
   staged_plain_renamed_link: () => launch({ staged: true, settle: undone, engine: "renamed_link" }),
   staged_plain_renamed_other: () => launch({ staged: true, settle: undone, engine: "renamed_other" }),
+  staged_plain_renamed_positional: () => launch({ staged: true, settle: undone, engine: "renamed_positional" }),
   staged_plain_renamed_no_profile: () => launch({ staged: true, settle: undone, engine: "renamed_no_profile" }),
   staged_plain_renamed_dangling: () => launch({ staged: true, settle: undone, engine: "renamed_dangling" }),
   staged_unreadable_open: () => launch({ staged: "unreadable", engine: "running" }),
