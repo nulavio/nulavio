@@ -61,7 +61,7 @@ def format_value(value: PrefValue) -> str:
 
 
 def format_pref(name: str, value: PrefValue) -> str:
-    if not _VALID_NAME.match(name):
+    if not _VALID_NAME.fullmatch(name):  # not `match`: `$` also matches before one final line feed (#1053)
         raise PrefFileError(f"invalid pref name: {name!r}")
     return f'user_pref("{name}", {format_value(value)});'
 

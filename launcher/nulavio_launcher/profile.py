@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -213,13 +214,20 @@ class Profile:
 
 
 def validate_name(name: str) -> str:
-    if not NAME_RE.match(name):
+    # fullmatch: `$` also matches before one final line feed, and "work\n" split one-line messages (#1053).
+    if not NAME_RE.fullmatch(name):
         raise ProfileError("profile names: 1-32 chars, lowercase letters, digits and '-', not starting with '-'")
     return name
 
 
 def get(name: str) -> Profile:
-    validate_name(name)
+    try:
+        validate_name(name)
+    except ProfileError:
+        # A folder an older launcher made under such a name is said, with the way back to it (#1056 review).
+        if isinstance(name, str) and NAME_RE.match(name) and _refused_state(paths.profiles_root() / name):
+            raise ProfileError(refused_folder_message(paths.profiles_root() / name)) from None
+        raise
     return Profile(name=name, path=paths.profiles_root() / name)
 
 
@@ -227,7 +235,115 @@ def list_profiles() -> list[Profile]:
     root = paths.profiles_root()
     if not root.is_dir():
         return []
-    return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.match(p.name)]
+    return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.fullmatch(p.name)]
+
+
+_STAGING = ".plaintext-migrating"  # vault/storage.py: where a protection keeps the profile's files while it copies them
+
+
+def _refused_state(path: Path) -> str | None:
+    """What is there under a refused name: a "link" (never followed), an "interrupted" protection (its staging folder
+    is there, with or without the folder itself), an "unreachable" folder (P cannot be looked at, as a protection's
+    volume left at P with no daemon: ENOTCONN), a "folder", a protected profile's "vault" folder restored alone, with
+    no folder to mount it at (round 3), or None (#1056 review, round 2)."""
+    staging = path.with_name(path.name + _STAGING)
+    interrupted = staging.is_dir() and not staging.is_symlink()
+    try:
+        # os.lstat itself: Path.is_symlink() raises on Python 3.11 to 3.13 for an errno other than ENOENT, ENOTDIR,
+        # EBADF or ELOOP, and on 3.14 it, is_dir() and lexists() return False, which made a dead volume at P look
+        # like no P at all (#1056 review, round 5).
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError:
+        # With its staging folder there, it is the interrupted protection `vault status --path` settles: on main this
+        # name reached recover_interrupted(), which handles that (round 4). Without it, never "vault": P is there.
+        return "interrupted" if interrupted else "unreachable"
+    if mode is not None and stat.S_ISLNK(mode):
+        return "link"
+    if interrupted:
+        return "interrupted"
+    if mode is not None and stat.S_ISDIR(mode):
+        return "folder"
+    vault = path.with_name(path.name + ".vault")
+    return "vault" if mode is None and vault.is_dir() and not vault.is_symlink() else None
+
+
+def refused_folders() -> list[Path]:
+    """Profile folders that a launcher before #1053 made and listed, and this one no longer opens: a name that ends
+    in one line feed (`NAME_RE.match` took it, `fullmatch` does not). Their data is still there, so `profile list`,
+    doctor and `vault status` say where each one is instead of leaving it out unseen (#1056 review). A protection
+    interrupted while the folder itself was moved aside leaves only `<name>.plaintext-migrating`, and a backup restored
+    without the folder its volume mounts at leaves only `<name>.vault`: those are found too."""
+    root = paths.profiles_root()
+    if not root.is_dir():
+        return []
+    found = set()
+    for entry in root.iterdir():
+        name = entry.name.removesuffix(_STAGING).removesuffix(".vault")
+        if NAME_RE.match(name) and not NAME_RE.fullmatch(name) and _refused_state(root / name):
+            found.add(root / name)
+    return sorted(found)
+
+
+def shell_quoted(path: Path) -> str:
+    """The path as bash reads it back, in one line: `$'...'` turns `\\n` into the line feed again. A plain repr pasted
+    into a shell is a different path, with a backslash and an `n` (#1056 review, round 2)."""
+    out = []
+    for char in str(path):
+        code = ord(char)
+        if char in "\\'":
+            out.append("\\" + char)
+        elif char in "\n\t\r":
+            out.append({"\n": "\\n", "\t": "\\t", "\r": "\\r"}[char])
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif 0xDC80 <= code <= 0xDCFF:  # a byte that is not UTF-8, kept by the file system encoding
+            out.append(f"\\x{code - 0xDC00:02x}")
+        else:
+            out.append(char)
+    return "$'" + "".join(out) + "'"
+
+
+def refused_folder_message(path: Path) -> str:
+    """One line for a refused name, with the path as bash reads it, and the way back that fits what is there."""
+    quoted = shell_quoted(path)
+    state = _refused_state(path)
+    if state == "link":
+        # Never followed: a lock through it would lock what it leads to, and a rename would move only the link.
+        return (
+            f"the profile entry {quoted} is a link whose name ends in a line feed: this launcher does not open it, "
+            "nor what it leads to through it; remove or rename the link itself if you no longer need it"
+        )
+    if state == "interrupted":
+        # Settled first, by path: until then the profile's files may be only in the staging folder beside it.
+        return (
+            f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and a protection of it was interrupted: with Nulavio closed, run `nulavio vault status --path {quoted}` "
+            "first, which settles it, then `nulavio profile list` again"
+        )
+    if state == "unreachable":
+        # Something at P cannot be looked at (a protection's volume left mounted with no daemon, ENOTCONN): unmounted
+        # first, then settled by path. Never the "vault" way back, which would have a folder made beside a mount.
+        return (
+            f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and it cannot be read (a protected profile's volume left mounted?): close Nulavio, unmount it with "
+            f"`fusermount -u {quoted}` (or `fusermount3 -u`), then run `nulavio vault status --path {quoted}`"
+        )
+    if state == "vault":
+        # Only P.vault (a backup restored as one folder, docs/architecture/vault-and-unlock.md): no P to lock or rename.
+        return (
+            f"the protected profile {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and only its encrypted folder {shell_quoted(path.with_name(path.name + '.vault'))} is there: rename that "
+            "folder to NEW.vault, for a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating exists yet, "
+            "and make an empty folder NEW beside it (`mkdir -m 700 NEW`), where its files are opened"
+        )
+    return (
+        f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens; "
+        f"its data is still there. With Nulavio closed (and the profile locked with `nulavio vault lock --path {quoted}` "
+        "if it is protected), rename that folder to a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating "
+        "exists yet, and the '.vault' folder beside it, if there is one, to NEW.vault"
+    )
 
 
 def baseline_prefs() -> list[prefs.Pref]:
