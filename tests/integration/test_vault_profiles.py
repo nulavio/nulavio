@@ -152,11 +152,7 @@ class LockedGroupProfileTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         try:
-            if cls.box.mounted():
-                cls.box.unmount()
-            for top in (cls.box.root, cls.path):
-                for dirpath, _d, _f in os.walk(top):
-                    os.chmod(dirpath, 0o700)
+            # The engines first, those on a volume too, then each volume, then the folder (harness, #1038).
             cls.session.cleanup()
         finally:
             cls.server.__exit__(None, None, None)

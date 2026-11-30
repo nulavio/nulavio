@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import errno
 import fcntl
 import hashlib
 import html
@@ -171,12 +172,20 @@ class Profile:
     def exists(self) -> bool:
         return self.settings_path.exists()
 
-    def running_pid(self) -> int | None:
-        """PID of the engine using this profile, from the engine's lock symlink."""
+    def running_pid(self, *, strict: bool = False) -> int | None:
+        """PID of the engine using this profile, from the engine's lock symlink.
+
+        `strict`: a lock that is there and cannot be read (an I/O error, no permission) raises that OSError instead of
+        being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none.
+        """
         lock = self.path / "lock"
         try:
             target = os.readlink(lock)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            if strict and exc.errno != errno.EINVAL:  # EINVAL: there, and not a link
+                raise
             return None
         # Firefox on Linux: "<ip>:+<pid>"
         match = re.search(r":\+(\d+)$", target)
