@@ -12,6 +12,7 @@ import { localize, t } from "../lib/i18n.js";
 import { wireSettingsLinks } from "../lib/settings.js";
 import { closeOwnTab } from "../lib/tabs.js";
 import { announce, chip, errorText, h, profileStates, stateBadge } from "../lib/ui.js";
+import { openOrUnlock } from "./reach.js";
 
 const routing = browser.nulavioRouting;
 const mode = document.body.dataset.mode;
@@ -53,11 +54,13 @@ async function openHere(url, rule, remember) {
   await browser.tabs.update(tab.id, { url: url.href });
 }
 
+// "Open in …", "Try again" and "Unlock and open": routing reads the profile first, and only a locked one gets its
+// unlock page, which opens the link there once unlocked (reach.js); nothing loads here.
 async function openThere(url, rule, remember) {
   if (remember && rule && rule.action === "ask") {
     await routing.setRuleAction(rule.id, "open-in");
   }
-  await routing.openIn(rule.profileId, url.href);
+  await openOrUnlock(rule.profileId, url.href);
   sent = true;
   await closeThisTab();
 }
@@ -74,16 +77,6 @@ function button(label, kind, action) {
     }
   });
   return el;
-}
-
-async function unlockThere(url, rule, remember) {
-  if (remember && rule && rule.action === "ask") {
-    await routing.setRuleAction(rule.id, "open-in");
-  }
-  // The Vault's own page unlocks it and then opens the link there; nothing loads here.
-  await browser.nulavioVault.openUnlockPage(rule.profileId, url.href);
-  sent = true;
-  await closeThisTab();
 }
 
 function routeEnd(profile, note) {
@@ -133,7 +126,7 @@ async function render() {
   const here = current ? t(mode === "ask" ? "routingOpenIn" : "routingOpenInAnyway", [current.name]) : null;
   // A locked target is unlocked first, from here (SPA-08): never a dead end that pushes "open here".
   const toTarget = record?.locked
-    ? button(t("routingUnlockAndOpen", [target.name]), "button--primary", () => unlockThere(url, rule, mode === "ask" && remember()))
+    ? button(t("routingUnlockAndOpen", [target.name]), "button--primary", () => openThere(url, rule, mode === "ask" && remember()))
     : null;
   if (mode === "ask") {
     const explain = { typed: "routingAskExplainTyped", page: "routingAskExplainPage" }[held.src] ?? "routingAskExplain";
@@ -163,7 +156,7 @@ async function render() {
     }
     if (launch) {
       actions.push(button(t("routingTryAgain", [chosen.name]), "button--primary", async () => {
-        await routing.openIn(chosen.id, url.href);
+        await openOrUnlock(chosen.id, url.href);
         sent = true;
         await closeThisTab();
       }));

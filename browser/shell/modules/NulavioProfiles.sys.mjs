@@ -1000,7 +1000,7 @@ class NulavioProfilesClass {
    * when the staged files are still there afterwards (a protection is running now), or when anything but a folder is
    * there, which is not handed to the helper: its undo took that entry for the profile's files, and the launcher
    * refuses it now ("storage-failed", #1032). The engine's menus show no notice for it (the chooser does; switchTo()
-   * fails with "migrating").
+   * and routing fail with "migrating").
    */
   async #settled(profile) {
     let staged;
@@ -1034,6 +1034,15 @@ class NulavioProfilesClass {
     }
     console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
     return null;
+  }
+
+  /**
+   * #settled for the Shell's other way of starting a profile, routing (NulavioRouting: "Open link in profile", the
+   * ask and blocked pages, rules, the unlock page's held-back link; #1040), so that every launch reads an
+   * interrupted protection the same way: "start", "reuse" or null (refused, logged).
+   */
+  settledForLaunch(profile) {
+    return this.#settled(profile);
   }
 
   /** Whether something was done: a profile started or reached, or its unlock page opened; false when refused. */
