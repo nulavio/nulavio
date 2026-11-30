@@ -324,6 +324,35 @@ class CommandLineDestinationsTest(unittest.TestCase):
         self.assertEqual(links, ["https://bank.example/page", "https://bank.example/other"], case)
         self.assertEqual((case["pages"], case["logged"]), ([], []), case)
 
+    # #1066 review, round 6: with one chain per destination, the unlock and blocked pages that a destination's chain
+    # opened here came out after the sites that stay ([a, b, unlock, unlock, c, d]); on main every tab opened here
+    # follows the command line's order.
+    MIXED_ORDER = ("https://a.example/1", "{page}", "https://b.example/2", "{page}", "https://c.example/3", "https://d.example/4")
+
+    def assert_order(self, name, page, why):
+        case = self.cases[name]
+        expected = [entry.format(page=page) for entry in self.MIXED_ORDER]
+        self.assertEqual(case["opened"], expected, case)
+        self.assertEqual(case["why"][1::2][:2], [why, why], case)
+        self.assertEqual((case["sent"], case["started"], case["logged"]), ([], [], []), case)
+
+    def test_unlock_pages_open_in_command_line_order(self):
+        self.assert_order("order_locked", "vault/unlock.html", None)
+
+    def test_blocked_pages_open_in_command_line_order_in_an_agents_engine(self):
+        self.assert_order("order_driven", "routing/blocked.html", "agent")
+
+    def test_blocked_pages_open_in_command_line_order_for_deleted_destinations(self):
+        self.assert_order("order_missing", "routing/blocked.html", "missing")
+
+    def test_a_held_status_delays_later_tabs_here_but_not_another_destinations_send(self):
+        case = self.cases["order_held"]
+        self.assertEqual(case["while_held"], ["helper status", "send /profiles/third"], case)
+        self.assertEqual(case["opened_while_held"], ["https://a.example/1"], case)
+        self.assertEqual(case["opened"], ["https://a.example/1", "vault/unlock.html", "https://b.example/2"], case)
+        sent = [s["path"] for s in case["sent"]]
+        self.assertEqual((sent, case["started"], case["logged"]), (["/profiles/third"], [], []), case)
+
 
 @requires_node
 class HeldLinkPageSendTest(unittest.TestCase):

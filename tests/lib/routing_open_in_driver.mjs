@@ -165,11 +165,13 @@ const RULES = JSON.stringify([
 ]);
 const PREFS = { "browser.profiles.created": true, "nulavio.routing.rules": RULES };
 
-// The window Nulavio pages open in: which of them opened (the unlock page, the blocked page).
+// The window Nulavio pages open in: which of them opened (the unlock page, the blocked page), and every tab opened
+// there in order (opened: a Nulavio page by its path, a site by its address).
 const window = {
   delayedStartupPromise: Promise.resolve(),
   openTrustedLinkIn(url) {
     const page = new URL(url);
+    state.opened.push(page.protocol === "moz-extension:" ? page.pathname.slice(1) : url);
     state.pages.push(page.pathname.slice(1));
     const id = page.searchParams.get("h"); // why the link is held there (the blocked page's reason), if it is
     state.why.push(id ? NulavioRouting.held(id, page.pathname.slice(1)).why : null);
@@ -202,12 +204,15 @@ globalThis.Services = {
   },
 };
 
-/** The engine's nsICommandLine for a command line the remote service delivered, as far as the module uses it. */
-function commandLine(args) {
+/**
+ * The engine's nsICommandLine for a command line the remote service delivered (or, with initial, the one that started
+ * this instance), as far as the module uses it.
+ */
+function commandLine(args, { initial = false } = {}) {
   const list = [...args];
   const at = name => list.findIndex(a => a === `-${name}` || a === `--${name}`);
   return {
-    state: Ci.nsICommandLine.STATE_REMOTE_AUTO,
+    state: initial ? Ci.nsICommandLine.STATE_INITIAL_LAUNCH : Ci.nsICommandLine.STATE_REMOTE_AUTO,
     get length() {
       return list.length;
     },
@@ -273,6 +278,7 @@ function reset(conditions = {}) {
   const { staged = false, engine = null, ...rest } = conditions;
   Object.assign(state, { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null }, rest, {
     calls: [],
+    opened: [],
     sent: [],
     started: [],
     enumerated: [],
@@ -439,7 +445,7 @@ results.rule = {
  * helper's `status` for the staged protection beside profile 2 is held until the case lets it end: what was asked,
  * sent and started (in order) before it ended, and in all.
  */
-async function commandLineWhileHeld(urls, conditions = {}) {
+async function commandLineWhileHeld(urls, conditions = {}, { initial = false } = {}) {
   let release;
   const gate = new Promise(resolve => (release = resolve));
   const settled = conditions.settle ?? undone;
@@ -448,16 +454,28 @@ async function commandLineWhileHeld(urls, conditions = {}) {
     return settled();
   };
   reset({ ...conditions, staged: true, settle });
-  NulavioRouting.handleCommandLine(commandLine(urls));
+  NulavioRouting.handleCommandLine(commandLine(urls, { initial }));
   for (let i = 0; i < 40; i++) {
     await flush();
   }
   const whileHeld = [...state.calls];
+  const openedWhileHeld = [...state.opened];
   release();
   for (let i = 0; i < 40; i++) {
     await flush();
   }
-  return { while_held: whileHeld, calls: state.calls, ...outcome() };
+  return { while_held: whileHeld, opened_while_held: openedWhileHeld, calls: state.calls, opened: state.opened, ...outcome() };
+}
+
+/** The command line that starts this instance, with these links, in the given conditions: every tab it opened here. */
+async function startedWith(urls, conditions = {}, meanwhile = () => {}) {
+  reset(conditions);
+  NulavioRouting.handleCommandLine(commandLine(urls, { initial: true }));
+  meanwhile();
+  for (let i = 0; i < 60; i++) {
+    await flush();
+  }
+  return { opened: state.opened, calls: state.calls, ...outcome() };
 }
 
 // #1066 review, F6: one command line with links for two destinations. Profile 2's protection is staged and its
@@ -470,6 +488,31 @@ results.command_line = {
   }),
   same_destination: await commandLineWhileHeld(["https://bank.example/page", "https://bank.example/other"], { running: false }),
 };
+// #1066 review, round 6: the tabs a command line opens here (the sites that stay, and the unlock or blocked page that
+// holds a link for another profile) open in command-line order, as on main, while the sends still go at once.
+const MIXED = [
+  "https://a.example/1",
+  "https://bank.example/page",
+  "https://b.example/2",
+  "https://mail.example/inbox",
+  "https://c.example/3",
+  "https://d.example/4",
+];
+Object.assign(results.command_line, {
+  order_locked: await startedWith(MIXED, { lock: "locked", runningPaths: new Set() }),
+  order_driven: await startedWith(MIXED, { driven: true }),
+  // Both destinations deleted after the command line was taken, before their links are sent.
+  order_missing: await startedWith(MIXED, {}, () => {
+    profiles.delete(2);
+    profiles.delete(3);
+  }),
+  // Profile 2's protection finishes (locked) after a slow `status`; profile 3 is open and gets its link meanwhile.
+  order_held: await commandLineWhileHeld(
+    ["https://a.example/1", "https://bank.example/page", "https://b.example/2", "https://mail.example/inbox"],
+    { running: false, runningPaths: new Set(["/profiles/third"]), settle: finished },
+    { initial: true },
+  ),
+});
 const link = ["-new-tab", "https://bank.example/page"];
 results.received = {
   // What openIn sent, as the other profile's engine receives it.

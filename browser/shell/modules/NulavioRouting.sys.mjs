@@ -838,11 +838,17 @@ class NulavioRoutingClass {
       console.error("Nulavio routing: profile service unavailable", e);
       failed = true;
     }
-    // Each link is decided first, then sent along one chain per destination (#1066 review, F6): a profile whose
-    // interrupted protection takes a while to settle holds only its own links, not the others of the same command
-    // line. The links of one destination still go one after the other, as before: two of them never ask the helper
-    // side by side, nor start its engine at once (#1093). Every link opened here shares one chain, in tab order.
+    // Each link is decided first, then reaches its destination along one chain per destination profile (#1066 review,
+    // F6): a profile whose interrupted protection takes a while to settle holds only its own links, and the links for
+    // another profile are sent or started as soon as their own chain allows. The links of one destination still go
+    // one after the other, as before: two of them never ask the helper side by side, nor start its engine at once
+    // (#1093). Each link ends in an outcome (sent elsewhere, or what opens here: the site that stays, or the unlock,
+    // ask or blocked page that holds it), and one pass then opens these tabs in command-line order, each after the
+    // outcomes of the links before it, as on main: a tab here may wait for an earlier link's status, a send to
+    // another profile never does. (In a running instance the sites that stay are left to the engine, which opens
+    // them at once: only at start-up are they in this pass.)
     const chains = new Map();
+    const outcomes = [];
     for (const url of urls) {
       let decision = null;
       if (!failed) {
@@ -852,43 +858,82 @@ class NulavioRoutingClass {
           console.error("Nulavio routing: could not route a link", e);
         }
       }
-      const key = decision?.action === "open-in" ? `profile:${decision.profileId}` : "here";
-      chains.set(key, (chains.get(key) ?? Promise.resolve()).then(() => this.#dispatchOne(url, decision)));
+      let outcome;
+      if (decision?.action === "open-in") {
+        const key = decision.profileId;
+        outcome = (chains.get(key) ?? Promise.resolve()).then(() => this.#outcome(url, decision, "app"));
+        chains.set(key, outcome); // the next link of this destination waits for this one's send, not for any tab here
+      } else {
+        outcome = this.#outcome(url, decision, "app");
+      }
+      outcomes.push({ url, decision, outcome });
     }
-    await Promise.all(chains.values());
+    for (const { url, decision, outcome } of outcomes) {
+      await this.#openHere(url, decision, await outcome, "app");
+    }
     if (initial) {
       this.#notify();
     }
   }
 
-  /** One decided link (null: the profile service or the decision failed); never throws, so its chain goes on. */
-  async #dispatchOne(url, decision) {
+  /**
+   * What a decided link (null: the profile service or the decision failed) leaves for this window, once it went where
+   * it goes: null when it was sent to or started in another profile, { site: url } for a link that stays, or
+   * { page, params } for the page that holds it here. Never rejects, so its destination's chain goes on.
+   */
+  async #outcome(url, decision, source) {
     try {
       if (!decision) {
-        await this.#openPage("routing/blocked.html", { u: url, why: "error", src: "app" });
-      } else if (decision.action === "stay") {
-        await this.#openInNormalWindow(url); // held at start-up; it belongs here after all
+        return { page: "routing/blocked.html", params: { u: url, why: "error", src: source } };
+      }
+      if (decision.action === "stay") {
+        return { site: url }; // held at start-up; it belongs here after all
+      }
+      return await this.#handOffOutcome(url, decision, source);
+    } catch (e) {
+      console.error("Nulavio routing: could not route a link", e);
+      return { page: "routing/blocked.html", params: { u: url, why: "error", src: source } };
+    }
+  }
+
+  /** Opens a link's outcome here; never throws, so the tabs after it still open. */
+  async #openHere(url, decision, here, source) {
+    if (!here) {
+      return;
+    }
+    try {
+      if (here.site) {
+        await this.#openInNormalWindow(here.site);
       } else {
-        await this.#handOff(url, decision, "app");
+        await this.#openPage(here.page, here.params);
       }
     } catch (e) {
       console.error("Nulavio routing: could not route a link", e);
-      if (decision) {
-        await this.#openPage("routing/blocked.html", { u: url, why: "error", src: "app" }).catch(console.error);
+      if (decision && here.params?.why !== "error") {
+        await this.#openPage("routing/blocked.html", { u: url, why: "error", src: source }).catch(console.error);
       }
     }
   }
 
   /** Send a navigation where a rule says: ask first, or the target profile; never here by default. */
   async #handOff(url, decision, source) {
+    const here = await this.#handOffOutcome(url, decision, source);
+    if (here) {
+      await this.#openPage(here.page, here.params);
+    }
+  }
+
+  /**
+   * Where a rule sends a navigation: sent to or started in the target profile (null), or the page that holds it here
+   * ({ page, params }: the ask page, the unlock page, or the blocked page and why).
+   */
+  async #handOffOutcome(url, decision, source) {
     if (lazy.NulavioAgentNetwork.driven()) {
       // No other profile is started or answered from an engine an agent drives (refuseInAgentEngine): say so here.
-      await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "agent", src: source });
-      return;
+      return { page: "routing/blocked.html", params: { u: url, r: decision.ruleId, why: "agent", src: source } };
     }
     if (decision.action === "ask") {
-      await this.#openPage("routing/ask.html", { u: url, r: decision.ruleId, src: source });
-      return;
+      return { page: "routing/ask.html", params: { u: url, r: decision.ruleId, src: source } };
     }
     // UX6: the default destination says so on the pages it may lead to.
     const by = decision.reason === "fallback" ? "default" : null;
@@ -897,8 +942,7 @@ class NulavioRoutingClass {
       profile = null; // a new profile that reuses the deleted destination's id never gets its links
     }
     if (!profile) {
-      await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "missing", src: source, by });
-      return;
+      return { page: "routing/blocked.html", params: { u: url, r: decision.ruleId, why: "missing", src: source, by } };
     }
     // An interrupted protection beside it is settled first, or the link is held here: never an engine on its folder
     // while one is staged (#1040). Refused, the blocked page says the profile could not be opened.
@@ -907,23 +951,21 @@ class NulavioRoutingClass {
       const reach = await this.#reachable(profile);
       if (reach !== "locked") {
         await this.#launchRouted(profile, url, by, reach);
-        return;
+        return null;
       }
     } catch (e) {
       failed = e;
     }
     if (failed instanceof RoutingError && failed.code === "invalid-profile") {
       // Deleted while it was settled or read (#1066 review, round 2): held as for a destination that is gone.
-      await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "missing", src: source, by });
-      return;
+      return { page: "routing/blocked.html", params: { u: url, r: decision.ruleId, why: "missing", src: source, by } };
     }
     if (!failed || (failed instanceof RoutingError && failed.code === "locked")) {
       // Never start an engine on a locked profile: offer to unlock it here, without loading the site.
-      await this.#openPage("vault/unlock.html", { p: profile.id, u: url, src: source });
-      return;
+      return { page: "vault/unlock.html", params: { p: profile.id, u: url, src: source } };
     }
     console.error("Nulavio routing: could not open the target profile", failed);
-    await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id });
+    return { page: "routing/blocked.html", params: { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id } };
   }
 
   /** Any browser window, private or not, once there is one (at start-up the first may not be open yet). */
