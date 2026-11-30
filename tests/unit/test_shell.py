@@ -1090,8 +1090,12 @@ class LastTabCloseTest(unittest.TestCase):
         # "Open in …", "Try again" and "Unlock and open" send the link, then close the tab. When only the close
         # fails, the buttons that send it stay off for good; "Don't open" (which only closes) comes back.
         text = (SHELL / "routing" / "page.js").read_text(encoding="utf-8")
-        sends = [m.start() for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage)\(", text)]
-        self.assertEqual(len(sends), 3)
+        # Each sends through openOrUnlock (routing/reach.js, #1040 review): openIn, then the unlock page when locked.
+        sends = [
+            m.start()
+            for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage|openOrUnlock)\(", text)
+        ]
+        self.assertEqual(len(sends), 2)
         for start in sends:
             after = text[start:]
             with self.subTest(call=after[: after.index("(")]):

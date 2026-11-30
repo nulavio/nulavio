@@ -29,6 +29,8 @@ from node_tool import requires_node  # noqa: E402
 MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioRouting.sys.mjs"
 ROUTER = ROOT / "browser" / "shell" / "modules" / "NulavioRouter.sys.mjs"
 PROFILES = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
+REACH = ROOT / "browser" / "shell" / "routing" / "reach.js"
+PAGE = ROOT / "browser" / "shell" / "routing" / "page.js"
 ROUTED_FLAG = re.search(r'export const ROUTED_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
 ROUTE_BY_FLAG = re.search(r'export const ROUTE_BY_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
 EXPLICIT = [f"--{ROUTED_FLAG}", f"--{ROUTE_BY_FLAG}", "explicit"]
@@ -236,6 +238,76 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
         case = self.cases["staged_open"]
         self.assertEqual((case["helper"], case["staged"], case["started"], case["pages"]), ([], True, [], []), case)
         self.assertEqual([s["args"] for s in case["sent"]], [[f"--{ROUTED_FLAG}", *LINK]], case)
+
+
+# routing/reach.js against a fake `browser`: openIn answers each case's way; what was asked is recorded. The module is
+# read as a data: address, which is always a module.
+REACH_DRIVER = r"""
+const { readFileSync } = await import("node:fs");
+const source = readFileSync(process.argv[1], "utf8");
+const { openOrUnlock } = await import("data:text/javascript;charset=utf-8," + encodeURIComponent(source));
+const out = {};
+for (const [name, answer, withVault] of [
+  ["sent", null, true], ["migrating", "migrating", true], ["locked", "locked", true], ["locked_no_vault", "locked", false],
+]) {
+  const calls = [];
+  globalThis.browser = {
+    nulavioRouting: { async openIn(id, href) { calls.push(["openIn", id, href]); if (answer) throw new Error(answer); } },
+    nulavioVault: withVault ? { async openUnlockPage(id, href) { calls.push(["openUnlockPage", id, href]); } } : undefined,
+  };
+  let error = null;
+  try { await openOrUnlock(7, "https://bank.example/page"); } catch (e) { error = e.message; }
+  out[name] = { calls, error };
+}
+console.log(JSON.stringify(out));
+"""
+
+
+@requires_node
+class HeldLinkPageSendTest(unittest.TestCase):
+    """#1040 review (OpenCodeReview, round 1): the ask and blocked pages' "Unlock and open" opened the unlock page
+    without routing's reading, so a profile routing refused (a file or a link at its staging path, #1032) reached the
+    Vault helper's `status` and its undo there; and the default destination's "Try again" failed `locked` with no way
+    on once a protection held there finished. Every send now goes through openIn, and only `locked` opens the unlock
+    page."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            ["node", "--input-type=module", "-e", REACH_DRIVER, str(REACH)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.cases = json.loads(done.stdout)
+
+    def test_a_link_routing_takes_opens_no_unlock_page(self):
+        self.assertEqual(self.cases["sent"], {"calls": [["openIn", 7, "https://bank.example/page"]], "error": None})
+
+    def test_a_refusal_is_the_pages_to_show_and_opens_no_unlock_page(self):
+        self.assertEqual(self.cases["migrating"], {"calls": [["openIn", 7, "https://bank.example/page"]], "error": "migrating"})
+        self.assertEqual(self.cases["locked_no_vault"]["error"], "locked")
+
+    def test_only_a_profile_routing_reads_as_locked_gets_its_unlock_page_with_the_link(self):
+        self.assertEqual(
+            self.cases["locked"]["calls"],
+            [["openIn", 7, "https://bank.example/page"], ["openUnlockPage", 7, "https://bank.example/page"]],
+        )
+        self.assertIsNone(self.cases["locked"]["error"])
+
+
+class HeldLinkPageSourceTest(unittest.TestCase):
+    """page.js itself runs only in the engine (tests/integration/test_routing.py): that every send of a held link goes
+    through openOrUnlock, and none opens the unlock page on its own, is read from its source."""
+
+    def test_the_pages_send_only_through_it(self):
+        page = PAGE.read_text(encoding="utf-8")
+        self.assertIn('import { openOrUnlock } from "./reach.js";', page)
+        self.assertNotIn("openUnlockPage", page)
+        self.assertNotIn("routing.openIn(", page)
+        self.assertIn("await openOrUnlock(rule.profileId, url.href);", page)  # "Open in …", "Try again", "Unlock and open"
+        self.assertIn("await openOrUnlock(chosen.id, url.href);", page)  # the default destination's "Try again"
 
 
 if __name__ == "__main__":
