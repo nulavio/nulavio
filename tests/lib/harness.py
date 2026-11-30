@@ -1146,21 +1146,150 @@ class GeckoProfileSession:
                 self.process.wait(timeout=10)
             self.process = None
 
+    STOP_WAIT = 30.0  # seconds for the session's processes to be gone after SIGKILL
+
     def cleanup(self) -> None:
-        self.stop()
+        """Ends the session, in this order (#1038): its processes stopped, those the browser started too (other
+        profiles, an engine on a Vault volume) and their child processes; then each volume mounted under its folder
+        unmounted; only then its temporary tree removed. A volume unmounted first was refused as busy under an engine
+        still on it, and a kill that came after never retried it: the volume stayed mounted (its gocryptfs daemon has
+        the runner's HOME, not the session's, so no kill reaches it). A volume still mounted at the end, or a process
+        of the session still there, is not removed under: the tree is left and this raises, naming them. An error of
+        `stop()` (an engine that no longer answers) does not skip the rest."""
+        try:
+            self.stop()
+        finally:
+            self.client = None
+            processes = self.stop_processes()
+            mounts = self.unmount_volumes()
+            if processes or mounts:
+                raise RuntimeError(
+                    f"the session's clean-up left processes {processes} and still mounted {mounts}, so its folder is kept"
+                )
+            for dirpath, _dirs, _files in os.walk(self.tmp):
+                os.chmod(dirpath, 0o700)  # a locked volume's folder is 0500
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def is_session_process(self, pid: int) -> bool:
+        """Whether `pid` runs with this session's HOME (an exact entry of its environment); never this process."""
+        if pid == os.getpid():
+            return False
+        try:
+            environ = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            return False  # gone, or not ours to read
+        return f"HOME={self.env['HOME']}".encode() in environ.split(b"\0")
+
+    def session_processes(self) -> list[int]:
+        """Every process with this session's HOME: the engines it started, those the browser started itself, their
+        child processes and the private bus."""
+        return sorted(int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and self.is_session_process(int(e.name)))
+
+    def processes_left(self) -> list[int]:
+        """The session's processes (`session_processes`), and those this object started whose handle it still holds,
+        not reaped: one whose environment cannot be read is still left (#1046 review, round 2). A process of the
+        session that is not dumpable (a Vault helper) and that this object did not start is not seen (#1055)."""
+        kept = {started.pid for started in (self.bus, self.process) if started is not None}
+        return sorted(set(self.session_processes()) | kept)
+
+    def stop_processes(self) -> list[int]:
+        """SIGKILL to every process of the session, each through a handle checked to be that process (`signal_checked`),
+        again at each look until none is left or `STOP_WAIT` passes; the ones this object started are then reaped. A
+        handle is let go only once its process is reaped, so a later clean-up can still reap it. Returns the processes
+        left: those of the session, and those this object started and could not reap (#1046 review, round 1)."""
         if self.bus is not None:
             self.bus.kill()
-            self.bus.wait(timeout=10)
-            self.bus = None
-        for entry in Path("/proc").iterdir():  # instances started by the browser itself
-            if not entry.name.isdigit():
+
+        def gone() -> bool:
+            pids = self.session_processes()
+            if pids:
+                signal_checked(pids, signal.SIGKILL, self.is_session_process)
+            return not pids
+
+        wait_until(gone, timeout=self.STOP_WAIT)
+        for name in ("bus", "process"):
+            started = getattr(self, name)
+            if started is None:
                 continue
             try:
-                if f"HOME={self.env['HOME']}".encode() in (entry / "environ").read_bytes():
-                    os.kill(int(entry.name), signal.SIGKILL)
-            except OSError:
-                continue
-        shutil.rmtree(self.tmp, ignore_errors=True)
+                started.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                continue  # kept, not reaped
+            setattr(self, name, None)
+        return self.processes_left()
+
+    UNMOUNT_PASSES = 4  # passes over the volumes under the session's folder, while each one unmounts something
+
+    def unmount_volumes(self) -> list[str]:
+        """Unmounts each file system mounted under the session's folder (the Vault volumes its profiles made), deepest
+        first, found in the mount table: a volume whose `P.vault` a test renamed is still found, and nothing is walked
+        through a mount. Nothing is tried while a process of the session is left (`processes_left`, asked before each
+        attempt and before the detach), so never under an engine still on it; otherwise a plain unmount, then a lazy detach if
+        that keeps failing. The table is read again after each pass, and another pass made while the last one took a
+        mount away: one mounted over another at the same place, or one mounted meanwhile, gets its own attempt
+        (#1046 review, round 1). Returns every mount point still under the folder in the last read; a table that
+        cannot be read raises (`mount_rows`)."""
+        from nulavio_launcher.vault import storage
+
+        top = str(self.tmp.resolve()) + os.sep
+
+        def under() -> list[tuple[int, str]]:
+            return [(mount_id, point) for mount_id, point in mount_rows() if point.startswith(top)]
+
+        rows = under()
+        for _ in range(self.UNMOUNT_PASSES):
+            if not rows:
+                break
+            for mountpoint in sorted({point for _id, point in rows}, key=len, reverse=True):
+                try:
+                    storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.processes_left()))
+                except (storage.StorageError, OSError, subprocess.SubprocessError):
+                    continue  # judged below, from the mount table
+            before, rows = rows, under()
+            if not {mount_id for mount_id, _p in before} - {mount_id for mount_id, _p in rows}:
+                break  # nothing went: another pass would only wait as long again
+        return sorted({point for _id, point in rows}, key=len, reverse=True)
+
+
+MOUNTINFO = Path("/proc/self/mountinfo")
+
+
+def mount_rows() -> list[tuple[int, str]]:
+    """(mount ID, mount point) of each row of the mount table, the point decoded as the Vault decodes it. Unlike the
+    launcher's reader, which is empty when the table cannot be read, a read that fails raises here, and so does an
+    empty table: a session's clean-up must not take that for "nothing mounted" and remove its folder through a live
+    volume (#1046 review, round 1)."""
+    from nulavio_launcher.paths import unescape_mount_field
+
+    rows = []
+    for line in MOUNTINFO.read_bytes().split(b"\n"):
+        fields = line.split(b" ")
+        if len(fields) > 4:
+            rows.append((int(fields[0]), unescape_mount_field(fields[4])))
+    if not rows:
+        raise OSError(f"{MOUNTINFO} has no mount")
+    return rows
+
+
+def signal_checked(pids, sig: int, is_it) -> list[int]:
+    """Sends `sig` to each of `pids` through a handle on its process (a pidfd), and only when `is_it(pid)` still holds
+    once the handle is held: a PID that another process got after the one meant exited is never signalled (#1028
+    review, round 3; #1038). One that exits meanwhile is what was wanted. Returns the PIDs signalled."""
+    signalled = []
+    for pid in pids:
+        try:
+            handle = os.pidfd_open(pid)
+        except ProcessLookupError:
+            continue
+        try:
+            if is_it(pid):
+                signal.pidfd_send_signal(handle, sig)
+                signalled.append(pid)
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(handle)
+    return signalled
 
 
 def descendants(pid: int) -> list[int]:
