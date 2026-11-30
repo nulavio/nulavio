@@ -3410,14 +3410,28 @@ class EncryptedProfileTest(StorageCase):
                 items = {item["profile"]: item for item in json.loads(listed.stdout)}
                 self.assertEqual(items["a"], {"profile": "a", "error": "unreadable"})
                 self.assertEqual(sorted(m["method"] for m in items["b"]["methods"]), ["password", "recovery-code"])
+                named = self.nulavio("vault", "status", "a")
+                self.assertEqual(named.returncode, 1, named.stdout)
+                self.assertIn("does not say which profile it belongs to", named.stderr)
+                self.assertRegex(self.nulavio("vault", "status").stdout, r"(?m)^a +unreadable$")
         backup.write_text(box_b.vault_path.read_text())
         with self.assertRaises((VaultError, storage.StorageError)):
             profiles.unlock(prof_a, password=PASSWORD)
+        refused = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(refused.returncode, 1, refused.stdout)
         self.assertFalse(box_a.mounted())
         backup.write_text(own)
-        profiles.unlock(prof_a, password=PASSWORD).lock()
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
         self.assertTrue(box_a.mounted())
-        profiles.lock(prof_a)
+        self.assertEqual(self.nulavio("vault", "lock", "a").returncode, 0)
+        self.assertFalse(box_a.mounted())
+        # A change to the unlock methods (checked against the volume's record) writes both files again.
+        changed = self.nulavio("vault", "add-password", "a", "--password-stdin", stdin=f"{PASSWORD}\nsecond password\n")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        json.loads(box_a.vault_path.read_text())
+        methods = sorted(m["method"] for m in profiles.status(prof_a)["methods"])
+        self.assertEqual(methods, ["password", "password", "recovery-code"])
 
     def test_cli_create_and_status(self):
         result = self.nulavio("vault", "create", "home", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
