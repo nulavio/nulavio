@@ -2640,6 +2640,109 @@ class VaultFolderTest(StorageCase):
                         self.assertTrue(os.path.lexists(staging))
                         self.assertTrue(storage.Container(prof.path).vault_path.exists())
 
+    def test_a_mount_table_that_cannot_be_read_beside_anything_but_a_folder_at_the_staging_path_stops_a_lock(self):
+        # #1068 review, round 2: the refusal of what is at P.plaintext-migrating read the mount table leniently, so a
+        # read that failed once (ENOMEM) was taken for nothing at P, and the refusal stayed UnsafeStaging, which a lock
+        # request and the watcher go on past: the lock's own strict read (#1050) then found the user's SSHFS at P and
+        # unmounted it. That read is strict now, and a failure is "storage-failed" (StorageError, not UnsafeStaging),
+        # which nothing goes on past. Only the first read fails here: every later one shows SSHFS at P.
+        for number, kind in enumerate(("a file", "a link that leads nowhere")):
+            prof, staging = self._interrupted_protection(f"enomem-{number}", key_file=True)
+            shutil.rmtree(staging)
+            if kind == "a file":
+                staging.write_text("a file a sync tool left")
+            else:
+                staging.symlink_to(self.tmp / "gone")
+            rows = self._other_mounts(prof)["alone"]
+            with self.subTest(kind), self._mount_table(*rows) as fusermount:
+                faked, failed = storage.mountinfo_lines, []
+
+                def once(*, strict=False, _faked=faked, _failed=failed):
+                    if not _failed:
+                        _failed.append(True)
+                        if strict:
+                            raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                        return []  # as paths.mountinfo_lines reads a table it cannot read, leniently
+                    return _faked(strict=strict)
+
+                with (
+                    mock.patch.object(storage, "mountinfo_lines", side_effect=once),
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    profiles.lock(prof)
+                self.assertNotIsInstance(ctx.exception, storage.UnsafeStaging)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertEqual(fusermount, [])
+                self.assertEqual(storage.mountinfo_lines(), rows)
+                self.assertTrue(os.path.lexists(staging))
+                self.assertTrue(storage.Container(prof.path).vault_path.exists())
+
+    def test_a_link_loop_at_p_beside_anything_but_a_folder_at_the_staging_path_is_the_helpers_storage_failed(self):
+        # #1068 review, round 2: the refusal's look at the mount table resolves P, which raises RuntimeError on a link
+        # loop on Python 3.11 and 3.12 (faked here, for every resolve of P). That escaped the helper's answer, which
+        # reads only the Vault's own errors: `status` ended in a traceback, where on main a link that leads nowhere at
+        # the staging path was taken for nothing there. It is "storage-failed" now, as for a lock (#1050).
+        prof, staging = self._interrupted_protection("loop", key_file=False)
+        shutil.rmtree(staging)
+        staging.symlink_to(self.tmp / "gone")
+        real_resolve = Path.resolve
+
+        def resolve(path, *args, **kwargs):
+            if path == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            vault_cli.api_request({"op": "status", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("Symlink loop", str(ctx.exception))
+        self.assertTrue(os.path.lexists(staging))
+
+    def test_a_file_system_mounted_at_the_staging_path_is_not_settled(self):
+        # #1068 review, round 2: the user's SSHFS mounted at P.plaintext-migrating has a folder of the user's as its
+        # root, which passed the lstat checks of #1032. Without the marker of a complete copy the undo deleted P and
+        # P.vault before the rename of a mount point failed (EBUSY); with it, the "finished" branch deleted the files
+        # inside the mounted file system. A protection never makes a mount point there (the rename of one fails), so
+        # anything mounted there is refused as anything else is (UnsafeStaging, "storage-failed"), before the lock is
+        # asked for and again under it, and P, P.vault, the marker and the entry are left as they are. Only the mount
+        # table's mount point field is read: no type, source or id (#1017). A table that cannot be read is no proof
+        # that nothing is mounted there: refused too.
+        for number, (marker, table) in enumerate(
+            ((False, "a mount"), (True, "a mount"), (False, "unreadable"), (True, "unreadable"))
+        ):
+            prof, staging = self._interrupted_protection(f"mounted-staging-{number}", key_file=True)
+            (prof.path / "kept.txt").write_text("the folder P")
+            root = storage.Container(prof.path).root
+            if marker:
+                (root / storage.MIGRATED).write_text("")
+            row = b"36 35 0:99 / " + mount_field(staging) + b" rw,nosuid - fuse.sshfs host:/home rw"
+            calls = {
+                "the settling itself": lambda path: storage.recover_interrupted(path),
+                "the helper's status": lambda path: vault_cli.api_request({"op": "status", "path": str(path)}),
+            }
+            for call_name, call in calls.items():
+                with self.subTest(call_name, marker=marker, table=table), self._mount_table(row) as fusermount:
+                    context = contextlib.nullcontext()
+                    if table == "unreadable":  # read leniently, as paths.mountinfo_lines does: an empty table
+
+                        def unreadable(*, strict=False):
+                            if strict:
+                                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                            return []
+
+                        context = mock.patch.object(storage, "mountinfo_lines", side_effect=unreadable)
+                    with context, self.assertRaises(storage.StorageError) as ctx:
+                        call(prof.path)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertEqual(fusermount, [])
+                    self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                    self.assertEqual((prof.path / "kept.txt").read_text(), "the folder P")
+                    self.assertTrue(storage.Container(prof.path).vault_path.exists())
+                    self.assertEqual((root / storage.MIGRATED).exists(), marker)
+
     def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
         # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
         # profile put back, as before (with a real volume: InterruptedMigrationTest.test_a_killed_copy_is_undone_...).

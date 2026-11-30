@@ -115,6 +115,17 @@ def _staged_folder(staging: Path) -> bool:
         raise UnsafeStaging("a file")
     if st.st_uid != os.getuid():
         raise UnsafeStaging("a folder of another user's")
+    # A file system mounted there (the user's SSHFS, a bind mount) has a folder of the user's as its root, and the undo
+    # deleted P and P.vault before the rename of that mount point failed (EBUSY), or the "finished" branch deleted the
+    # files in it (#1068 review, round 2). The rename that makes the staged folder fails on a mount point, so a protection
+    # never leaves one there. Read by the mount table's mount point field alone (no type, source or id: #1017), and
+    # strictly: a table that cannot be read is no proof that nothing is mounted there.
+    try:
+        mounted = str(staging.parent.resolve() / staging.name) in mounted_paths(strict=True)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop above it, on Python 3.11 and 3.12
+        raise UnsafeStaging(f"a folder whose mounts cannot be checked ({type(exc).__name__})") from None
+    if mounted:
+        raise UnsafeStaging("a mounted file system")
     return True
 
 
@@ -123,11 +134,18 @@ def _staged(path: Path, staging: Path) -> bool:
     entry that is not a protection's is refused even while another run holds the lock, or when the lock itself cannot
     be taken. A refusal reads the mount table first, by its type field alone (_protection_volume, #1017): with another
     file system at P it stays "storage-failed" (StorageError), which a lock request does not go on past (#1043 review),
-    as the undo refuses it; UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P."""
+    as the undo refuses it; UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P.
+    That read is strict (#1068 review, round 2): a mount table that cannot be read, or a P that cannot be resolved (a
+    link loop, RuntimeError on Python 3.11 and 3.12), is "storage-failed" too (mount_check_failed), never taken for
+    nothing at P, and never an exception the helper's answer does not read. P itself is resolved leniently, as by the
+    undo: a P that is gone is no reason to refuse otherwise."""
     try:
         return _staged_folder(staging)
     except UnsafeStaging:
-        _protection_volume(Container(path))
+        try:
+            _protection_volume(Container(path), strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise mount_check_failed(path.name, exc) from None
         raise
 
 
@@ -1098,10 +1116,11 @@ def _mark_complete(root: Path) -> None:
         os.close(dir_fd)
 
 
-def _protection_volume(container: Container) -> bool:
+def _protection_volume(container: Container, *, strict: bool = False) -> bool:
     """Whether a gocryptfs volume alone is mounted at P, which the undo takes for the protection's (#1003); False with
-    nothing there. Another file system at P, or a second volume over the first, refuses ("storage-failed"): see _undo."""
-    kinds = [kind for _mount, _parent, kind, _source in container._mounts_at_mountpoint()]
+    nothing there. Another file system at P, or a second volume over the first, refuses ("storage-failed"): see _undo.
+    `strict` (_staged): a mount table that cannot be read raises its OSError instead of reading as nothing at P."""
+    kinds = [kind for _mount, _parent, kind, _source in container._mounts_at_mountpoint(strict_table=strict)]
     if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
         raise StorageError(
             "storage-failed", "another file system is mounted at the profile's folder: the interrupted protection is not undone"
