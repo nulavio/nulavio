@@ -3433,6 +3433,46 @@ class EncryptedProfileTest(StorageCase):
         methods = sorted(m["method"] for m in profiles.status(prof_a)["methods"])
         self.assertEqual(methods, ["password", "password", "recovery-code"])
 
+    def test_status_shows_the_copy_of_an_open_profile_whose_volume_records_it(self):
+        # #1061 review (OpenCodeReview round 1): with the profile open, the volume's record (S5) says which profile and
+        # generation it is, so its own copy is shown, and the unlock page reloaded after a CLI unlock takes its "not
+        # locked" branch. Another profile's copy, an older one, or a volume with no record still read as unreadable.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")
+        box_a, box_b = storage.Container(prof_a.path), storage.Container(prof_b.path)
+        older = box_a.vault_path.read_text()
+        changed = self.nulavio("vault", "add-password", "a", "--password-stdin", stdin=f"{PASSWORD}\nsecond password\n")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        own = box_a.vault_path.read_text()
+        backup = box_a.vault_path.with_suffix(".json.bak")
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        box_a.vault_path.write_text(own[: len(own) // 2])
+        backup.write_text(own)
+        state = profiles.status(prof_a)
+        self.assertFalse(state["locked"])
+        self.assertEqual(sorted(m["method"] for m in state["methods"]), ["password", "password", "recovery-code"])
+        answer = json.loads(self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof_a.path)})).stdout)
+        self.assertIs(answer["locked"], False, answer)
+        self.assertEqual(len(answer["methods"]), 3, answer)
+        for name, copy in (("another profile's copy", box_b.vault_path.read_text()), ("an older copy", older)):
+            with self.subTest(name):
+                backup.write_text(copy)
+                with self.assertRaises(VaultError) as ctx:
+                    profiles.status(prof_a)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof_a.path)}))
+                self.assertEqual(json.loads(answer.stdout), {"error": "unreadable"}, answer.stderr)
+        backup.write_text(own)
+        (prof_a.path / storage.STATE_DIR / "state.json").unlink()
+        with self.assertRaises(VaultError) as ctx:
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        profiles.lock(prof_a)
+        with self.assertRaises(VaultError) as ctx:  # locked: nothing to check the copy against, as before
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
     def test_cli_create_and_status(self):
         result = self.nulavio("vault", "create", "home", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
         self.assertEqual(result.returncode, 0, result.stderr)

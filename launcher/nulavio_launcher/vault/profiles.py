@@ -234,7 +234,10 @@ def status(prof: profile.Profile) -> dict:
     if not box.vault_path.exists():
         return {"profile": prof.name, "encrypted": False}
     vault = box.load_vault()
-    vault.check_shown()  # never a copy nothing checked as this profile's methods (#1048)
+    # Never a copy nothing checked as this profile's methods (#1048). While the profile is open, the volume's record
+    # checks it, as an unlock of the open profile does: its own copy is then shown (#1061 review).
+    if vault.unchecked_copy and not box.records(vault):
+        vault.check_shown()
     # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
     # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
     # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.

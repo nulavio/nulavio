@@ -272,7 +272,8 @@ class Vault:
         profile takes only a copy of that profile, and one whose generation is known only a copy as new (#972 review).
         A vault.json nested too deep to parse takes no copy (#1024). One that says nothing of the profile it was (cut
         short, not JSON, not a key file of this format, no profile id) still takes its copy, for an unlock, which
-        checks it under the profile's key and against the volume's record; `unchecked_copy` says so (#1048).
+        checks it under the profile's key and against the volume's record; `unchecked_copy` says so, and
+        `status` shows it only while the profile is open and its volume's record vouches for it (#1048, #1061 review).
         """
         damaged = None  # the generation of a vault.json that reads but is damaged
         owner = None  # and the profile it names, when it names one
@@ -366,7 +367,9 @@ class Vault:
         in for a vault.json saying nothing of the profile it was is unreadable there (#1048). Nothing outside the key
         file names the profile while it is locked (its id and generation are recorded inside its volume), so such a
         copy may be another profile's key file, or an older one with methods since removed or replaced. An unlock
-        still tries it: the profile's key, the MAC and the volume's record (S5) refuse those there."""
+        still tries it: the profile's key, the MAC and the volume's record (S5) refuse those there. While the profile
+        is open, `status` asks the volume's record first, and does not call this when the record vouches for the copy
+        (Container.records, #1061 review)."""
         if self.unchecked_copy:
             raise VaultError(
                 "unreadable",

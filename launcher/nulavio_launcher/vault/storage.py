@@ -677,6 +677,33 @@ class Container:
             raise StorageError("rollback", "vault.json is older than the profile it protects")
         return state
 
+    def records(self, vault: Vault) -> bool:
+        """Whether the profile's open volume has a record that names `vault`'s profile and is no newer than it: what
+        an unlock of the open profile checks (_already_open), read only, with no lock and nothing written or unmounted
+        (`status`, #1061 review). False when no gocryptfs volume alone is at P, as _already_open refuses then, and on
+        any failure to read the record: the caller then reads the copy as unchecked. Like _already_open, the mount
+        table is read before P is opened, so another file system there is never opened, and again after, so the
+        handle reaches the volume."""
+        if self.mount_kinds() != (True, False):
+            return False
+        try:
+            volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            if self.mount_kinds() != (True, False) or not vault.profile_id:
+                return False
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            state_dir = os.open(STATE_DIR, flags, dir_fd=volume)
+            try:
+                return self._refuse_older(vault, state_dir) is not None
+            finally:
+                os.close(state_dir)
+        except (StorageError, *RECORD_ERRORS):
+            return False
+        finally:
+            os.close(volume)
+
     def record_generation(self, vault: Vault) -> None:
         """After saving the vault while mounted: keep the mirror in step."""
         if self.mounted():
