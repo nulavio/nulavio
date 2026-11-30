@@ -2095,6 +2095,39 @@ class VaultFolderTest(StorageCase):
                         self.assertEqual(root.is_dir(), key_file)
                         self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
 
+    def test_another_file_system_at_the_profiles_folder_is_refused_before_its_engine_lock_is_read(self):
+        # #1043 review: with another file system at P (the user's bind mount of another open profile, say), P/lock is
+        # that profile's engine's. Read first, it made the settling refuse with "in-use", which a lock request goes on
+        # past (`closing`), to the engine named there and the unmount. The mount table is read first again: refused
+        # with "storage-failed" as before #1033, nothing unmounted, no process signalled, everything left as it is.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+        }
+        number = 0
+        for key_file in (False, True):
+            for call_name, call in calls.items():
+                for mounts in ("alone", "over the volume"):
+                    number += 1
+                    prof, staging = self._interrupted_protection(f"bound-{number}", key_file=key_file)
+                    (prof.path / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # a live engine's, by its lock
+                    rows = self._other_mounts(prof)[mounts]
+                    with (
+                        self.subTest(call_name, mounts=mounts, key_file=key_file),
+                        self._mount_table(*rows) as fusermount,
+                        mock.patch.object(os, "kill", wraps=os.kill) as kill,
+                    ):
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            call(prof)
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertIn("another file system", str(ctx.exception))
+                        self.assertEqual(fusermount, [])
+                        self.assertFalse([c for c in kill.call_args_list if c.args[1] != 0], kill.call_args_list)
+                        self.assertEqual(storage.mountinfo_lines(), rows)
+                        self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                        self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
+
     def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
         # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
         # profile put back, as before (with a real volume: InterruptedMigrationTest.test_a_killed_copy_is_undone_...).
@@ -2741,6 +2774,193 @@ class InterruptedMigrationTest(StorageCase):
         self.assertTrue(self.staging(path).exists())
         self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})  # settled once it is free
         self.assertFalse(self.staging(path).exists())
+
+    def engine_on(self, path: Path, pid: int | None = None) -> Path:
+        """The engine's lock in P, "<ip>:+<pid>", as an engine on the profile makes it. By default it names this test's
+        own process, which started before the lock was made, so it is taken for a live engine (Profile.running_pid)."""
+        lock = path / "lock"
+        lock.symlink_to(f"127.0.1.1:+{pid or os.getpid()}")
+        return lock
+
+    def assert_left(self, path: Path, written: Path, *, mounted: bool) -> None:
+        """Nothing undone: the staged files, what the session wrote in P, P.vault, and the volume when there was one."""
+        box = storage.Container(path)
+        self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertEqual(written.read_text(), "written by the session")
+        self.assertEqual(box.mount_kinds(), (mounted, False))
+        self.assertEqual(box.vault_path.exists(), mounted)
+
+    def test_a_protection_stopped_before_its_key_file_is_not_undone_under_an_engine(self):
+        """#1033, window 1: an engine started on P (the Shell's profile menus read it as plain) has it open. The undo
+        would delete P under it; it refuses, under the migration lock, and leaves everything as it is. Once the
+        engine is gone, the next use undoes it."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()  # the engine's new, empty profile
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        prof = profile.Profile(name="work", path=path)
+        for attempt in (lambda: profiles.is_encrypted(prof), lambda: self.chooser_status(path)):
+            with self.assertRaises(storage.StorageError) as ctx:
+                attempt()
+            self.assertEqual(ctx.exception.code, "in-use")
+            self.assertIn("Close the profile's windows", str(ctx.exception))
+            self.assert_left(path, written, mounted=False)
+        self.assertFalse(path.with_name(path.name + ".migrating.lock").exists())  # the migration lock is let go
+        said = self.nulavio("vault", "status", "--path", str(path))  # what a command says
+        self.assertEqual(said.returncode, 1, said.stderr)
+        self.assertIn(vault_cli.MESSAGES["in-use"], said.stderr)
+        self.assert_left(path, written, mounted=False)
+        lock.unlink()  # the engine is gone
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_a_protection_killed_during_its_copy_is_not_undone_under_an_engine(self):
+        """#1033, window 2: an engine started on the half-copied volume at P (read as unlocked) has it open. The undo
+        would unmount it (a lazy detach when busy) and delete P.vault and P; it refuses instead. A lock request or the
+        watcher (`closing`) goes on without settling anything, so the open profile can still be closed."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        written = path / "session.txt"  # in the volume
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        prof = profile.Profile(name="work", path=path)
+        with self.assertRaises(storage.StorageError) as ctx:
+            profiles.is_encrypted(prof)
+        self.assertEqual(ctx.exception.code, "in-use")
+        self.assert_left(path, written, mounted=True)
+        log_lines = []
+        with mock.patch.object(log, "event", lambda name, **fields: log_lines.append((name, fields))):
+            box = profiles.container(prof, closing=True)
+        self.assertTrue(box.mounted())
+        self.assertIn(("vault.migration-not-settled", {"profile": "work", "code": "in-use"}), log_lines)
+        self.assert_left(path, written, mounted=True)
+        lock.unlink()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_an_engine_lock_that_cannot_be_read_is_not_taken_for_none(self):
+        """#1043 review: an I/O error reading P/lock (a damaged volume, say) made Profile.running_pid() answer as for no
+        lock, and the undo ran under whatever engine had P open. A lock that is there and cannot be read now refuses
+        ("storage-failed"), and leaves everything as it is; a lock request or the watcher still goes on."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        real = os.readlink
+
+        def readlink(target, *args, **kwargs):
+            if Path(target) == lock:
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
+            return real(target, *args, **kwargs)
+
+        prof = profile.Profile(name="work", path=path)
+        with mock.patch.object(os, "readlink", readlink):
+            for attempt in (lambda: profiles.is_encrypted(prof), lambda: self.chooser_status(path)):
+                with self.assertRaises(storage.StorageError) as ctx:
+                    attempt()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn("lock could not be read", str(ctx.exception))
+                self.assert_left(path, written, mounted=False)
+            log_lines = []
+            with mock.patch.object(log, "event", lambda name, **fields: log_lines.append((name, fields))):
+                profiles.container(prof, closing=True)
+            self.assertIn(("vault.migration-not-settled", {"profile": "work", "code": "storage-failed"}), log_lines)
+            self.assert_left(path, written, mounted=False)
+            self.assertIsNone(prof.running_pid())  # unchanged without `strict`: an unreadable lock is still none there
+
+    def test_a_volume_whose_daemon_died_is_undone_as_before(self):
+        """#1043 review, round 3: the protection's volume left mounted at P and its gocryptfs daemon gone, P/lock reads
+        ENOTCONN. That was taken for a lock that cannot be read and the undo refused, until the dead mount was removed
+        by hand; on main the undo detached it. Nothing in such a mount can be used, so it is undone as on main; an
+        ENOTCONN with no volume of the protection's at P still refuses."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
+
+        def daemons() -> list[int]:  # the gocryptfs serving this test's own folder: the one the killed run started
+            found = []
+            for entry in Path("/proc").iterdir():
+                try:
+                    argv = (entry / "cmdline").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                if entry.name.isdigit() and Path(os.fsdecode(argv[0])).name == "gocryptfs" and os.fsencode(path) in argv:
+                    found.append(int(entry.name))
+            return found
+
+        found = daemons()
+        self.assertEqual(len(found), 1, found)
+        # Killed through a handle on that process (a pidfd), checked again once it is held: a PID that another process
+        # got after the daemon exited is never signalled (as test_profile_chooser.py does; #1043 review, round 4).
+        handle = os.pidfd_open(found[0])
+        try:
+            self.assertEqual(daemons(), found)
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+        finally:
+            os.close(handle)
+
+        def disconnected() -> bool:
+            try:
+                os.readlink(path / "lock")
+            except OSError as exc:
+                return exc.errno == errno.ENOTCONN
+            return False
+
+        wait_for(disconnected)  # the mount stays in the table, and nothing serves it
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
+        prof = profile.Profile(name="work", path=path)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(prof))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+        other = self.tmp / "plain"  # ENOTCONN with nothing of the protection's mounted at P: refused as any unreadable lock
+        other.mkdir()
+        for index in range(10):
+            (other / f"file{index}.txt").write_text(f"{MARKER} {index}")
+        self.assertEqual(self.interrupt(other, "kill-after-rename").returncode, -signal.SIGKILL)
+        other.mkdir()
+        written = other / "session.txt"
+        written.write_text("written by the session")
+        lock = self.engine_on(other)
+        real = os.readlink
+
+        def readlink(target, *args, **kwargs):
+            if Path(target) == lock:
+                raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN), str(target))
+            return real(target, *args, **kwargs)
+
+        with mock.patch.object(os, "readlink", readlink), self.assertRaises(storage.StorageError) as ctx:
+            profiles.is_encrypted(profile.Profile(name="plain", path=other))
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assert_left(other, written, mounted=False)
+
+    def test_a_lock_whose_pid_another_process_got_does_not_hold_the_undo_back(self):
+        """The engine crashed and a later process that is no engine got its PID (Profile.running_pid, audit V7): the
+        lock is stale, and the undo goes on."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        path.mkdir()
+        other = subprocess.Popen(["sleep", "infinity"])  # never a zombie before it is looked at (#1043 review, round 3)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        lock = self.engine_on(path, other.pid)
+        made = time.time() - 3600  # the lock was made an hour before that process started
+        os.utime(lock, (made, made), follow_symlinks=False)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(profiles.is_encrypted(profile.Profile(name="work", path=path)))
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
 
     def test_a_stop_before_the_files_are_moved_leaves_no_key_file(self):
         path = self.plain_profile()
