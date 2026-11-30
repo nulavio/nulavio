@@ -132,18 +132,22 @@ def cmd_run(args: argparse.Namespace) -> int:
         # the engine is never started on another file system mounted there (SSHFS, say), alone or over the volume.
         gocryptfs, other = box.mount_kinds() if box is not None else (False, False)
         if other:
-            _err(f"another file system is mounted at the folder of protected profile '{prof.name}'; nothing was started")
+            _refuse_other_mount(prof)
             return 1
         locked = box is not None and not gocryptfs
     except StorageError as exc:
         _err(vault_cli.MESSAGES.get(exc.code, str(exc)))
         return 1
     if locked:
-        return _run_encrypted(args, eng, prof)
-    return _run(args, eng, prof)
+        return _run_encrypted(args, eng, prof, box)
+    return _run(args, eng, prof, box=box)
 
 
-def _run_encrypted(args: argparse.Namespace, eng, prof) -> int:
+def _refuse_other_mount(prof) -> None:
+    _err(f"another file system is mounted at the folder of protected profile '{prof.name}'; nothing was started")
+
+
+def _run_encrypted(args: argparse.Namespace, eng, prof, box) -> int:
     """Locked profile: unlock, run the engine as a child, lock again when it exits (ADR 0006: lock)."""
     from .vault import cli as vault_cli
     from .vault import profiles as vault_profiles
@@ -163,7 +167,7 @@ def _run_encrypted(args: argparse.Namespace, eng, prof) -> int:
         _err(vault_cli.MESSAGES["not-recorded"])
     vault_cli.restore_core_limit(core_limit)  # the engine keeps the system's own setting
     try:
-        return _run(args, eng, prof, supervise=True)
+        return _run(args, eng, prof, supervise=True, box=box)
     finally:
         try:
             vault_profiles.lock(prof, after_exit=True)
@@ -207,7 +211,9 @@ def _guard_allows(args: argparse.Namespace, prof) -> bool:
     return True
 
 
-def _run(args: argparse.Namespace, eng, prof, supervise: bool = False) -> int:
+def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None) -> int:
+    """Prepare the profile, audit it and start the engine on it. `box`: a protected profile's container, whose folder
+    is looked at once more right before the engine is started (#1013)."""
     if not prof.exists():
         _err(f"profile '{prof.name}' does not exist yet; run `nulavio setup` first")
         return 1
@@ -251,6 +257,28 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False) -> int:
         # Preparing checked the lock, and the audit and the confinement came after it: a profile another start
         # opened meanwhile is refused as in use, as it was when preparing came last.
         prof.require_not_running()
+    if box is not None:
+        # cmd_run looked at P before the unlock, preparing and the audit: another file system mounted over the volume
+        # since (SSHFS, say) is what the engine would open by that path, and a `nulavio vault lock` meanwhile leaves
+        # it the bare, read-only folder. Asked again as the last step before the start, after the in-use check and a
+        # supervised unlock too, each in one line. This narrows the gap to the engine's own start, it does not close
+        # it: the engine gets a path, not the volume (vault-and-unlock.md, #1013, #1042 review).
+        try:
+            # A strict read: a mount table that cannot be read (ENOMEM) is not taken for a locked profile, and P met as
+            # a link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) is no traceback (round 2).
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError) as exc:
+            detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+            _err(f"could not check the folder of protected profile '{prof.name}' before it started ({detail}); "
+                 "nothing was started")  # fmt: skip
+            return 1
+        if other:
+            _refuse_other_mount(prof)
+            return 1
+        if not gocryptfs:
+            _err(f"protected profile '{prof.name}' was locked before it could start; nothing was started")
+            return 1
+    if pid is None:
         log.event(
             "launch", profile=prof.name, engine=eng.label, private=args.private, url_given=bool(args.url), seeded=len(applied),
             confined=confined,
