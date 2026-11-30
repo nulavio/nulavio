@@ -62,8 +62,11 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         return Container(prof.path)
     try:
         outcome = recover_interrupted(prof.path)
-    except (storage.UnsafeVaultPath, storage.EngineOnProfile) as exc:
+    except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile) as exc:
         # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
+        # Or what is at P.plaintext-migrating is not a protection's copy (a file, a link, another user's folder; #1032),
+        # and the undo would put it where P is: P and the entry stay as they are. With another file system at P, that
+        # refusal is the undo's "storage-failed" instead, which nothing goes on past (#1068 review, round 1).
         # Or an engine has the profile open, or its lock cannot be read (#1033, #1043 review), and the undo would
         # delete what it uses: the copy stays until it is gone. Only `closing` (a lock request, the watcher) goes on,
         # so that an open profile is still closed (#952 review, round 3). Every other call refuses: is_encrypted()
