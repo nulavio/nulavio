@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -140,9 +141,20 @@ class ReleaseNotesTest(unittest.TestCase):
         self.commit("Legacy change <script> @someone `code`")
         result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
         self.assertEqual(result.returncode, 0, result.stderr)
-        for text in ("Initial release history", "Other changes", "old feature", "&lt;script&gt;", "&#64;someone"):
+        for text in ("Initial release history", "Other changes", "old feature", "&lt;script&gt;", "@\u2060someone"):
             self.assertIn(text, result.stdout)
         self.assertNotIn("<script>", result.stdout)
+
+    def test_an_at_sign_in_a_subject_never_becomes_a_mention(self):
+        # GitHub still links "&#64;name" as a mention (v161.0-0.1 listed an unrelated account under
+        # Contributors). A word joiner after every "@" is not linked: checked with GitHub's markdown API.
+        self.commit("fix(search): keep the assistant's @ia keyword from every search engine (#772)")
+        self.commit("docs: ask @nulavio/team, not &#64;someone")
+        result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("keep the assistant's @\u2060ia keyword", result.stdout)
+        self.assertIn("ask @\u2060nulavio/team, not &amp;#64;someone", result.stdout)
+        self.assertIsNone(re.search(r"(?:@|&#64;|&#x40;)[A-Za-z0-9_-]", result.stdout, re.IGNORECASE))
 
     def test_annotated_numeric_boundary_and_side_branch_tag(self):
         self.git("tag", "-a", "v160.0-0.9", "-m", "release", self.target)

@@ -39,7 +39,10 @@ def version_key(tag: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
 
 
 def safe_text(text: str) -> str:
-    text = html.escape(text, quote=False).replace("@", "&#64;")
+    # GitHub links "@name", "@org/team" and the entity "&#64;name" as mentions, notifies the account and
+    # lists it under the release's Contributors (v161.0-0.1). A word joiner (U+2060) after every "@" is
+    # invisible on the page and not linked, by a test render through GitHub's markdown API (2026-11-30).
+    text = html.escape(text, quote=False).replace("@", "@\u2060")
     return re.sub(r"([\\`*_[\]<>])", r"\\\1", text)
 
 
