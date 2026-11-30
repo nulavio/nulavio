@@ -96,17 +96,29 @@ function real(path) {
 const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
 
 /**
- * Whether a volume is mounted at `path` (/proc/self/mountinfo, whose paths escape spaces and the like). A table that
- * fills the bound may have been cut short, and then whether it is there is not known: this throws.
+ * Whether a gocryptfs volume is mounted at `path`, alone (/proc/self/mountinfo, whose paths escape spaces and the like),
+ * by the mount table's type field, as the launcher's mount_kinds (#984): another file system there (SSHFS, a bind
+ * mount), alone or over or under a volume, is never the profile's open volume, and this throws. So does a table that
+ * fills the bound, which may have been cut short. Either way the error says the profile is a protected one (#1096).
  */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
   const wanted = real(path);
   const table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
   if (table.length >= MOUNT_TABLE_BYTES) {
-    throw new Error("the mount table is larger than it is read");
+    throw Object.assign(new Error("the mount table is larger than it is read"), { protected: true });
   }
-  return new TextDecoder().decode(table).split("\n").some(line => unescape(line.split(" ")[4] ?? "") === wanted);
+  const kinds = [];
+  for (const line of new TextDecoder().decode(table).split("\n")) {
+    const [head, after = ""] = line.split(" - ");
+    if (unescape(head.split(" ")[4] ?? "") === wanted) {
+      kinds.push(after.split(" ")[0]);
+    }
+  }
+  if (kinds.some(kind => kind !== "fuse.gocryptfs")) {
+    throw Object.assign(new Error("another file system is mounted at the profile's folder"), { protected: true });
+  }
+  return kinds.length > 0;
 }
 
 /**
@@ -178,7 +190,11 @@ async function status(profile) {
   return helper({ op: "status", path: profile.path });
 }
 
-/** id -> { protected, locked, label }, from each profile's files; one that could not be read is left out. */
+/**
+ * id -> { protected, locked, label }, from each profile's files; one that could not be read is left out, except a
+ * protected one whose mount table could not be read or has another file system at its folder: protected, its lock
+ * state unknown (locked null, no label), so it still keeps the start-up checkbox from being a choice (mustChoose).
+ */
 export async function lockStates(profiles) {
   await loadWords().catch(e => console.error("Nulavio chooser: words", e)); // the cards are drawn either way
   const states = new Map();
@@ -189,6 +205,9 @@ export async function lockStates(profiles) {
         states.set(profile.id, { protected: state !== PLAIN, locked: state === LOCKED, label: state === LOCKED ? t("locked") : null });
       } catch (e) {
         console.error("Nulavio chooser: lock state", e);
+        if (e?.protected) {
+          states.set(profile.id, { protected: true, locked: null, label: null });
+        }
       }
     })
   );
