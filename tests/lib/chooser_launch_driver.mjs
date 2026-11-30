@@ -609,10 +609,10 @@ const cases = {
   // Read as unlocked beside staging, with a lock that names a live process: the copy's volume, which only the helper
   // can tell apart (round 3). It refuses while that process is an engine, and undoes it when the PID went to another.
   // Merged with #1074: that one is a later process, and one the Shell keeps for the engine where the launcher does not
-  // (it reads as an engine here, so only the #1096 rule sends it to the helper).
+  // (an executable whose own name ends in " (deleted)": an engine here, so only the #1096 rule sends it to the helper).
   staged_unlocked_open: () => launch({ lock: "unlocked", staged: true, settle: inUse, engine: "running" }),
   staged_unlocked_reused_pid: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "reused" }),
-  staged_unlocked_kept_by_the_shell: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "deleted_beside_literal" }),
+  staged_unlocked_kept_by_the_shell: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "literal_deleted" }),
   staged_plain_stale_lock: () => launch({ staged: true, settle: undone, engine: "gone" }),
   // Read as locked beside a lock naming its live engine: read as on main, so `status` and the unlock step.
   staged_locked_open: () => launch({ lock: "locked", staged: true, engine: "running" }),
