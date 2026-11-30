@@ -1838,6 +1838,10 @@ class Pr1044RoundThreeTest(unittest.TestCase):
         self.assertEqual(outcome, "stayed open")
         self.assertLessEqual(ended, spike.CONFIRM_WAIT)
         self.assertRegex(next(line for line in watcher.timeline if "still open" in line), r"still open 14\.[89] s after")
+        # Declared: a dialog that closes after the last look that fits before the deadline has started is "stayed open".
+        outcome, looks, ended, watcher = self.confirm_on_a_clock(0.02, closes_at=14.96, first_search=14.85)
+        self.assertEqual(outcome, "stayed open")
+        self.assertLessEqual(ended, spike.CONFIRM_WAIT)
 
     def test_a_look_that_takes_no_time_ends_the_looks_without_a_pause(self):
         # The looks without a pause stop on a look that did not move the clock: no endless loop.
@@ -1901,6 +1905,27 @@ class Pr1044RoundThreeTest(unittest.TestCase):
         watcher.join = lambda timeout=None: None
         report = spike.stop_watcher(watcher, timeout=0)
         self.assertTrue(any("the timeline ends unfinished" in line for line in report["timeline"]))
+        self.assertTrue(report["watcher_running_at_teardown"])
+
+    def test_an_interrupted_stop_reports_the_watcher_as_it_was_read(self):
+        # The interrupted stop's note and flag come from one reading too: on 46ab155f the note said the timeline ends
+        # unfinished and the flag that the watcher had stopped.
+        readings = []
+
+        def join(watcher, timeout=None):
+            threading.Thread.join(watcher, 5)  # ended while `run` is still patched
+            readings.extend([True, False])  # still running when read, ended right after
+            raise KeyboardInterrupt
+
+        def is_alive(watcher):
+            return readings.pop(0) if readings else threading.Thread.is_alive(watcher)
+
+        server, extra = started_then_failing()
+        extra.append(lambda tmp: mock.patch.object(spike.DialogWatcher, "join", join))
+        extra.append(lambda tmp: mock.patch.object(spike.DialogWatcher, "is_alive", is_alive))
+        error, report = self.run_main(server=server, extra=extra, raises=KeyboardInterrupt)
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertTrue(any("the timeline ends unfinished" in line for line in report["timeline"]), report)
         self.assertTrue(report["watcher_running_at_teardown"])
 
     def test_an_interrupted_removal_of_the_work_folder_still_leaves_the_report(self):
