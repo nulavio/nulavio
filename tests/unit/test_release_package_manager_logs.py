@@ -10,10 +10,10 @@ Each script that can run here runs for real, with a stand-in `podman` first on P
 script on this machine, with a PATH that holds only a stand-in `apt-get` or `dnf` (failing the way the real one does
 when the archive or the mirrors cannot be reached) and the few tools the failure path needs, so a script that carried
 on past the failure would stop at its next command instead of touching this machine. A mount (`-v src:dst`) whose
-source is in the test's own temporary folder is applied by rewriting `dst` to `src` in the script; any other stays
-out of reach. check_deb.sh's second install (apparmor) runs with the checks between the two installs cut out (they
-need the installed package), and build_nulavio.sh fetches the Firefox source before its container runs, so a text
-test covers its call.
+source is in the test's own temporary folder is applied by rewriting `dst` to `src` in the script, quoted for where it
+stands (the folder may hold a space); any other stays out of reach. check_deb.sh's second install (apparmor) runs
+with the checks between the two installs cut out (they need the installed package), and build_nulavio.sh fetches the
+Firefox source before its container runs, so a text test covers its call.
 
 Mutations each test below must catch (rerun them after a change to the scripts):
 
@@ -22,9 +22,10 @@ Mutations each test below must catch (rerun them after a change to the scripts):
   3. dnf's `retries=` set to 0 (which makes dnf try forever) or above 20, or a timeout above 60 s
   4. `(Reading database` dropped from `apt_said`'s filter (dpkg's database progress back in the failure output)
   5. the update's warnings (`update_warned`) dropped from check_deb.sh's apparmor failure
-  6. in this file's stand-ins: a mount not applied (the container PATH reaches the host's /opt/aws/bin), a shebang
-     that holds the interpreter's path, a tool linked by a relative path, a class fixture removed only by
-     tearDownClass, the gpg-agent signer run without gpg-connect-agent or gpgconf
+  6. in this file's stand-ins: a mount not applied (the container PATH reaches the host's /opt/aws/bin), a mount's
+     path inserted unquoted or quoted for the wrong context (a TMPDIR with a space splits it), a shebang that holds
+     the interpreter's path, a tool linked by a relative path, a class fixture removed only by tearDownClass, the
+     gpg-agent signer run without gpg-connect-agent or without gpgconf
 """
 
 from __future__ import annotations
@@ -57,29 +58,65 @@ NO_MIRRORS = (
 
 # Runs the container's script (`bash -euc '<script>'`) here, with only the stand-ins and a few tools on PATH.
 PODMAN = textwrap.dedent(
-    """\
-    import json, os, re, subprocess, sys
+    r"""
+    import json, os, re, shlex, subprocess, sys
     args = sys.argv[1:]
     with open(os.environ["STUB_LOG"], "a") as log:
-        log.write(json.dumps(["podman", *args]) + "\\n")
+        log.write(json.dumps(["podman", *args]) + "\n")
     if args[:1] != ["run"] or "-euc" not in args:
         sys.exit(3)
     body = args[args.index("-euc") + 1]
+
+    def quoting(body):
+        # The quotes around each character of the script: "" (none, also in a `$(...)`), "'" or '"'. A comment is
+        # read as unquoted text; backquotes and `(` nested in a `$(...)` are not followed (the scripts have none).
+        stack, marks, i = [""], [], 0
+        while i < len(body):
+            c, top, step = body[i], stack[-1], 1
+            if top == "'":
+                if c == "'":
+                    stack.pop()
+            elif c == "\\":
+                step = 2
+            elif body.startswith("$(", i):
+                stack.append("$(")
+                step = 2
+            elif top == '"':
+                if c == '"':
+                    stack.pop()
+            elif c in "'\"":
+                stack.append(c)
+            elif c == ")" and top == "$(":
+                stack.pop()
+            elif c == "#" and (i == 0 or body[i - 1] in " \t\n;"):
+                step = (body.find("\n", i) + 1 or len(body) + 1) - i
+            marks += ["" if top == "$(" else top] * step
+            i += step
+        return marks
+
+    def quoted(path, state):
+        # The path as the shell reads it where it stands: the test's folder may hold a space (TMPDIR="/a b").
+        if state == '"':
+            return re.sub(r'[\\$`"]', lambda m: "\\" + m.group(), path)
+        return ("'" + shlex.quote(path) + "'") if state == "'" else shlex.quote(path)
+
     # A mount from the test's own folder is applied by rewriting its destination in the script, longest first.
     root = os.path.realpath(os.environ["STUB_ROOT"]) + os.sep
     mounts = [args[i + 1].split(":")[:2] for i, arg in enumerate(args[:-1]) if arg == "-v"]
     for src, dst in sorted(mounts, key=lambda mount: -len(mount[1])):
         if os.path.realpath(src).startswith(root):
-            body = re.sub(r"(?<![\\w./-])" + re.escape(dst) + r"(?![\\w.-])", lambda _: src, body)
+            marks = quoting(body)
+            body = re.sub(r"(?<![\w./-])" + re.escape(dst) + r"(?![\w.-])", lambda m: quoted(src, marks[m.start()]),
+                          body)
     # STUB_CUT="<first line>|<last line>": the lines from the first up to, not including, the last are left out.
     if os.environ.get("STUB_CUT"):
         first, last = os.environ["STUB_CUT"].split("|")
-        lines = body.split("\\n")
+        lines = body.split("\n")
         start = next((i for i, line in enumerate(lines) if first in line), None)
         end = next((i for i, line in enumerate(lines) if last in line and start is not None and i > start), None)
         if start is None or end is None:
             sys.exit("podman stub: STUB_CUT matches nothing in the script")
-        body = "\\n".join(lines[:start] + lines[end:])
+        body = "\n".join(lines[:start] + lines[end:])
     jail = os.environ["STUB_JAIL"]
     env = {"PATH": jail, "HOME": jail, "TMPDIR": jail, "LANG": "C.UTF-8",
            "STUB_LOG": os.environ["STUB_LOG"], "STUB_FAILS": os.environ.get("STUB_FAILS", "")}
@@ -94,7 +131,7 @@ PODMAN = textwrap.dedent(
                           check=False)
     sys.exit(done.returncode)
     """
-)
+).lstrip()
 
 # apt-get in a container that cannot reach the Ubuntu archive (#1090), the way apt behaves:
 # "archive": update cannot fetch the indexes, warns and exits 0, then the install cannot resolve the package's
@@ -269,8 +306,10 @@ class CheckDebTest(Retried):
             self.assert_apt_retried(call)
 
 
-# gpg-agent mode of sign_repo.sh also runs these, and the class cleanup gpgconf.
+# gpg-agent mode of sign_repo.sh also runs these, and the class cleanup gpgconf (the one found at import, so a test
+# that hides gpgconf from shutil.which still stops the agent its key generation started).
 AGENT_TOOLS = ("gpg-connect-agent", "gpgconf")
+GPGCONF = shutil.which("gpgconf")
 
 
 @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
@@ -299,8 +338,8 @@ class SignRepoTest(Retried):
 
     @classmethod
     def stop_agent(cls):
-        if shutil.which("gpgconf"):
-            subprocess.run(["gpgconf", "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
+        if GPGCONF:
+            subprocess.run([GPGCONF, "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
                            check=False)  # fmt: skip
 
     def test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines(self):  # mutations 1, 2 and 3
@@ -337,7 +376,7 @@ class SignRepoTest(Retried):
                     self.assertTrue(Path(entry).resolve().is_relative_to(root), path)
 
 
-@unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg")
+@unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg and gpgconf")
 class TestKmsSigningTest(Retried):
     """test_kms_signing.sh (the rehearsal's kms-signing step): dnf's own lines when rpm-build cannot be installed."""
 
@@ -450,7 +489,7 @@ class StandInsTest(unittest.TestCase):
         CheckDeb.doClassCleanups()
         self.assertFalse(CheckDeb.stubs.tmp.exists())
 
-    @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg")
+    @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg and gpgconf")
     def test_a_signing_setup_that_fails_after_the_key_leaves_no_fixture_or_agent(self):
         class SignRepo(SignRepoTest):
             pass
@@ -473,13 +512,43 @@ class StandInsTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
     def test_the_gpg_agent_signer_is_skipped_without_its_tools(self):
+        """Each of the two hidden in turn; the reason also names the other when this machine lacks it."""
         real = shutil.which
-        hidden = mock.patch.object(shutil, "which", lambda name: None if name == "gpg-connect-agent" else real(name))
-        result = unittest.TestResult()
-        with hidden:
-            unittest.TestSuite([SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")]).run(result)
-        self.assertEqual((result.errors, result.failures), ([], []))
-        self.assertEqual([reason for _, reason in result.skipped], ["needs gpg-connect-agent"])
+        for hidden in ("gpg-connect-agent", "gpgconf"):  # not AGENT_TOOLS: a tool dropped from it must still be hidden
+            with self.subTest(hidden=hidden):
+                lacking = [tool for tool in ("gpg-connect-agent", "gpgconf") if tool == hidden or not real(tool)]
+                result = unittest.TestResult()
+                with mock.patch.object(shutil, "which", lambda name, hidden=hidden: None if name == hidden else real(name)):
+                    test = SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")
+                    unittest.TestSuite([test]).run(result)
+                self.assertEqual((result.errors, result.failures), ([], []))
+                self.assertEqual([reason for _, reason in result.skipped], [f"needs {', '.join(lacking)}"])
+
+    def test_a_mount_is_applied_wherever_the_script_quotes_it(self):
+        """The test's folder may hold a space, a quote or a `$` (TMPDIR="/a b"): the rewritten path stays one word."""
+        stubs = Stubs()
+        self.addCleanup(stubs.close)
+        src = stubs.tmp / "a b'c$d\"e"
+        src.mkdir()
+        body = "# it's a comment over /m\nprintf '%s\\n' /m/1 \"/m/2\" '/m/3' \"$(printf %s /m/4)\"\n"
+        run = subprocess.run([str(stubs.bin / "podman"), "run", "-v", f"{src}:/m:ro", UBUNTU, "bash", "-euc", body],
+                             env=stubs.env(), capture_output=True, text=True, timeout=30, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), [f"{src}/{n}" for n in (1, 2, 3, 4)])
+
+    def test_the_cases_pass_where_the_temporary_folder_holds_a_space(self):
+        if os.environ.get("NULAVIO_TEST_SPACED_TMPDIR"):
+            self.skipTest("already the run in a spaced folder")
+        tmp = Path(tempfile.mkdtemp(prefix="nulavio-pm-logs-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        spaced = tmp / "t mp"
+        spaced.mkdir()
+        env = {**os.environ, "TMPDIR": str(spaced), "NULAVIO_TEST_SPACED_TMPDIR": "1"}
+        run = subprocess.run([PYTHON, "-I", __file__], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                             timeout=600, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+        self.assertRegex(run.stderr, r"\nOK")
+        self.assertEqual(list(spaced.iterdir()), [])  # and every case cleaned up after itself
 
 
 if __name__ == "__main__":
