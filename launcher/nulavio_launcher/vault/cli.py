@@ -328,7 +328,12 @@ def _status(args) -> int:
                 items.append({"profile": prof.name, "error": exc.code})
             except OSError:  # settling an interrupted protection or new key met the file system (#964 review, round 2)
                 items.append({"profile": prof.name, "error": "storage-failed"})
-    refused = any("error" in item for item in items)
+    # Folders an older launcher made under a name ending in a line feed: said on stderr, as one line each, so that the
+    # listing (and its JSON) keeps its form (#1056 review).
+    hidden = [] if args.name or args.path else profile.refused_folders()
+    for folder in hidden:
+        _err(profile.refused_folder_message(folder))
+    refused = bool(hidden) or any("error" in item for item in items)
     if args.json:
         print(json.dumps(items, indent=2))
         return 1 if refused else 0
