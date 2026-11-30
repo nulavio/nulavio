@@ -838,30 +838,45 @@ class NulavioRoutingClass {
       console.error("Nulavio routing: profile service unavailable", e);
       failed = true;
     }
+    // Each link is decided first, then sent along one chain per destination (#1066 review, F6): a profile whose
+    // interrupted protection takes a while to settle holds only its own links, not the others of the same command
+    // line. The links of one destination stay in order, one after the other, so its protection is settled once for
+    // them all (#1093 is about two command lines, not one); every link opened here shares one chain, in tab order.
+    const chains = new Map();
     for (const url of urls) {
-      try {
-        await this.#dispatchOne(url, { failed, rules, enabled, current, fallbackProfileId });
-      } catch (e) {
-        console.error("Nulavio routing: could not route a link", e);
-        await this.#openPage("routing/blocked.html", { u: url, why: "error", src: "app" }).catch(console.error);
+      let decision = null;
+      if (!failed) {
+        try {
+          decision = decide({ url, rules, enabled, currentProfileId: current, fallbackProfileId });
+        } catch (e) {
+          console.error("Nulavio routing: could not route a link", e);
+        }
       }
+      const key = decision?.action === "open-in" ? `profile:${decision.profileId}` : "here";
+      chains.set(key, (chains.get(key) ?? Promise.resolve()).then(() => this.#dispatchOne(url, decision)));
     }
+    await Promise.all(chains.values());
     if (initial) {
       this.#notify();
     }
   }
 
-  async #dispatchOne(url, { failed, rules, enabled, current, fallbackProfileId }) {
-    if (failed) {
-      await this.#openPage("routing/blocked.html", { u: url, why: "error", src: "app" });
-      return;
+  /** One decided link (null: the profile service or the decision failed); never throws, so its chain goes on. */
+  async #dispatchOne(url, decision) {
+    try {
+      if (!decision) {
+        await this.#openPage("routing/blocked.html", { u: url, why: "error", src: "app" });
+      } else if (decision.action === "stay") {
+        await this.#openInNormalWindow(url); // held at start-up; it belongs here after all
+      } else {
+        await this.#handOff(url, decision, "app");
+      }
+    } catch (e) {
+      console.error("Nulavio routing: could not route a link", e);
+      if (decision) {
+        await this.#openPage("routing/blocked.html", { u: url, why: "error", src: "app" }).catch(console.error);
+      }
     }
-    const decision = decide({ url, rules, enabled, currentProfileId: current, fallbackProfileId });
-    if (decision.action === "stay") {
-      await this.#openInNormalWindow(url); // held at start-up; it belongs here after all
-      return;
-    }
-    await this.#handOff(url, decision, "app");
   }
 
   /** Send a navigation where a rule says: ask first, or the target profile; never here by default. */

@@ -22,13 +22,15 @@ import { pathToFileURL } from "node:url";
 // running: an instance of the profile answers the remote service. files: path -> "folder", "file" or "link" (a link
 // to a folder), and "/proc/<pid>" for a process that is there; targets: a link's path -> what it points to (the
 // engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once. exitOnSend: the profile's engine exits
-// as a command line is sent to it (it does not answer, and its process is gone).
+// as a command line is sent to it (it does not answer, and its process is gone). runningPaths: when set, only the
+// profiles at these paths answer the remote service (a command line with links for two destinations).
 const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), settle: null };
 
 // The group's profiles, as each case starts with them (reset): a case's `status` may delete one meanwhile.
 const PROFILES = [
   [1, { id: 1, path: "/profiles/current" }],
   [2, { id: 2, path: "/profiles/other" }],
+  [3, { id: 3, path: "/profiles/third" }],
 ];
 const profiles = new Map(PROFILES);
 
@@ -41,6 +43,14 @@ const service = {
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
+    state.calls.push(`send ${path}`);
+    if (state.runningPaths) {
+      if (!state.runningPaths.has(path)) {
+        throw new Error("no running instance");
+      }
+      state.sent.push({ path, args, activate });
+      return;
+    }
     if (state.exitOnSend) {
       state.files.delete("/proc/4242");
     }
@@ -50,6 +60,7 @@ const service = {
     state.sent.push({ path, args, activate });
   },
   execProcess(args) {
+    state.calls.push(`start ${args[1]}`);
     state.started.push(args);
   },
 };
@@ -61,6 +72,7 @@ const stand = {
   PrivateBrowsingUtils: { permanentPrivateBrowsing: false },
   vaultHelper: async request => {
     state.helper.push(request.op);
+    state.calls.push(`helper ${request.op}`);
     if (request.op === "status" && state.settle) {
       const settle = state.settle;
       state.settle = null; // once: a later `status` sees the profile as it is then
@@ -145,8 +157,12 @@ globalThis.PathUtils = {
   filename: path => path.split("/").pop(),
 };
 
-// One rule: bank.example opens in the other profile (id 2). The address bar's navigations are routed by it.
-const RULES = JSON.stringify([{ id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2 }]);
+// The rules: bank.example opens in the other profile (id 2), mail.example in the third (id 3). The address bar's
+// navigations and the command lines from other apps are routed by them.
+const RULES = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2 },
+  { id: "mail", match: "host", value: "mail.example", action: "open-in", profileId: 3 },
+]);
 const PREFS = { "browser.profiles.created": true, "nulavio.routing.rules": RULES };
 
 // The window Nulavio pages open in: which of them opened (the unlock page, the blocked page).
@@ -255,7 +271,8 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // profile open (its lock names a process that is there), "gone" when the lock was left by a crash.
 function reset(conditions = {}) {
   const { staged = false, engine = null, ...rest } = conditions;
-  Object.assign(state, { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null }, rest, {
+  Object.assign(state, { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null }, rest, {
+    calls: [],
     sent: [],
     started: [],
     enumerated: [],
@@ -416,6 +433,42 @@ results.rule = {
   staged_deleted: await routed({ running: false, staged: true, settle: deleted }),
   staged_id_reused: await routed({ running: false, staged: true, settle: reused }),
   staged_deleted_finished: await routed({ staged: true, settle: () => (profiles.delete(2), finished()) }),
+};
+/**
+ * A command line from another app with these links, received by this running instance (handleCommandLine), while the
+ * helper's `status` for the staged protection beside profile 2 is held until the case lets it end: what was asked,
+ * sent and started (in order) before it ended, and in all.
+ */
+async function commandLineWhileHeld(urls, conditions = {}) {
+  let release;
+  const gate = new Promise(resolve => (release = resolve));
+  const settled = conditions.settle ?? undone;
+  const settle = async () => {
+    await gate;
+    return settled();
+  };
+  reset({ ...conditions, staged: true, settle });
+  NulavioRouting.handleCommandLine(commandLine(urls));
+  for (let i = 0; i < 40; i++) {
+    await flush();
+  }
+  const whileHeld = [...state.calls];
+  release();
+  for (let i = 0; i < 40; i++) {
+    await flush();
+  }
+  return { while_held: whileHeld, calls: state.calls, ...outcome() };
+}
+
+// #1066 review, F6: one command line with links for two destinations. Profile 2's protection is staged and its
+// `status` slow; profile 3 is open. Profile 3's link is sent at once, as on main, not after profile 2's `status`.
+// Two links for the same staged profile go one after the other: its `status` runs once (#1093 not made worse).
+results.command_line = {
+  other_destination: await commandLineWhileHeld(["https://bank.example/page", "https://mail.example/inbox"], {
+    running: false,
+    runningPaths: new Set(["/profiles/third"]),
+  }),
+  same_destination: await commandLineWhileHeld(["https://bank.example/page", "https://bank.example/other"], { running: false }),
 };
 const link = ["-new-tab", "https://bank.example/page"];
 results.received = {

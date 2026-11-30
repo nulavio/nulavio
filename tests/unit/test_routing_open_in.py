@@ -301,6 +301,31 @@ console.log(JSON.stringify(out));
 
 
 @requires_node
+class CommandLineDestinationsTest(unittest.TestCase):
+    """#1066 review, F6: the links of one command line from another app were sent one after the other, so a slow
+    `status` for one destination's interrupted protection held the links for every other destination; on main they
+    were all sent at once. Each destination now has its own chain, and one destination's links stay in order."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["command_line"]
+
+    def test_another_destinations_link_is_sent_while_one_status_is_held(self):
+        case = self.cases["other_destination"]
+        self.assertEqual(case["while_held"], ["helper status", "send /profiles/third"], case)
+        self.assertEqual(case["calls"][-2:], ["send /profiles/other", "start /profiles/other"], case)
+        self.assertEqual((case["helper"], case["pages"], case["logged"]), (["status"], [], []), case)
+
+    def test_two_links_to_the_same_staged_profile_settle_it_once_in_order(self):
+        case = self.cases["same_destination"]
+        self.assertEqual(case["while_held"], ["helper status"], case)
+        self.assertEqual(case["helper"], ["status"], case)
+        links = [args[-1] for args in case["started"]]
+        self.assertEqual(links, ["https://bank.example/page", "https://bank.example/other"], case)
+        self.assertEqual((case["pages"], case["logged"]), ([], []), case)
+
+
+@requires_node
 class HeldLinkPageSendTest(unittest.TestCase):
     """#1040 review (OpenCodeReview, round 1): the ask and blocked pages' "Unlock and open" opened the unlock page
     without routing's reading, so a profile routing refused (a file or a link at its staging path, #1032) reached the
