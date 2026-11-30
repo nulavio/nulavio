@@ -25,10 +25,10 @@ The inputs, and the state they are in:
 |---|---|---|
 | Tokens | `browser/startpage/tokens.css` on `main` | Linked, not copied. [Pull request #858](https://github.com/nulavio/nulavio/pull/858) adds one token to it, which no mock-up uses |
 | Lockup ("N" + "ulavio", proposal A of [#175](https://github.com/nulavio/nulavio/issues/175)) | #858 at commit `05dadc39` | The two files copied as they are there, to `mockups/site/brand/`, because `main` had the earlier lockup when the mock-ups were drawn. #858 has since merged, and the copies are byte for byte its files on `main`. Phase 2 uses `docs/brand/assets/logo/` |
-| The window and the band | [site/assets/shots/](../../site/assets/shots/manifest.json) on `main`: commit `f08daf3`, build `20261104050259`, Firefox 159.0 | Linked, not copied |
+| The window and the band | [site/assets/shots/](../../site/assets/shots/manifest.json) on `main`: commit `f08daf3`, build `20261104050259`, Firefox 159.0 | Linked at first; copied to `mockups/site/media/shots/` (the ten the mock-ups use) when [#890](https://github.com/nulavio/nulavio/pull/890) captured the set again, so the mock-ups keep showing the pictures their captions and alt text describe |
 | Two recorded scenes, pt-BR | #859 at commit `83a4e98b`: build `20261119020726`, Firefox 160.0.1 | The loop, the still frame, the WebM and the captions of `profile-opens` and `link-routed`, copied to `mockups/site/media/`, because #859 was not on `main` when the mock-ups were drawn. #859 has since merged with newer recordings (`docs/design/recordings/2026-11/`), which differ from these copies. The MP4 fallback is left out to keep the copy small. Two of their captions are on screen for less than #859's later rule allows (at most 20 characters a second), which #859's later recordings meet. Phase 2 records them again |
 
-The copies, byte for byte the files of those pull requests (SHA-256):
+The copies, byte for byte the files of those pull requests, and of `main` at `f08daf3` for `media/shots/` (SHA-256):
 
 | File | SHA-256 |
 |---|---|
@@ -42,6 +42,16 @@ The copies, byte for byte the files of those pull requests (SHA-256):
 | `media/link-routed-pt-BR.vtt` | `57d050f7ce32491ecbe5cbb4902f9a5627b3d2b986d640503930f4bfa6069ff4` |
 | `brand/nulavio-lockup-horizontal.svg` | `e61554b16564802d49d3db1f76ed6e0bca450ca9a22056c6cdae90733bee861e` |
 | `brand/nulavio-lockup-horizontal-on-dark.svg` | `076f596c5df3f92cc4f49bf731699a4c1a568977eebb2be22628cef4621dac89` |
+| `media/shots/band-personal-pt-BR-dark.webp` | `10bb88805d6e428af477e5a05021dea1987884522206ace2c1e0ef75667ac286` |
+| `media/shots/band-personal-pt-BR-light.webp` | `8e7fce333585e9011d846edf87820612c3a1cae2919ce8165ee2792a49de6e1a` |
+| `media/shots/band-temporary-seal-pt-BR-dark.webp` | `ce7001374b6fc6e96d92e859a4846001c6ccbf213b402f7ae8eaac82306e4540` |
+| `media/shots/band-temporary-seal-pt-BR-light.webp` | `75abcf75a5598046fce81e69f828a50e720677422b0ecf421dae068ce2ea2eba` |
+| `media/shots/band-work-pt-BR-dark.webp` | `d528d17456ae647971ccb5ffd593c9d2780725daecf7c744aaf9aea44787f931` |
+| `media/shots/band-work-pt-BR-light.webp` | `981abfd1bd74a1ccf98e458decd5cd1d80c59bb5c712db73d7fd7fad4639615e` |
+| `media/shots/window-crop-pt-BR-dark.webp` | `4ba4b99949a0abd4f3e1b07d199e5622c03629d869e5d285970b9f3e8584a1e0` |
+| `media/shots/window-crop-pt-BR-light.webp` | `01e5325788959acc830b3758ff9c906e7f0577bf405acacb80872452e1be6971` |
+| `media/shots/window-pt-BR-dark.webp` | `1d9d777f71164c1484f22947b2f31340679d3f015ee6760aff750397e0f203e9` |
+| `media/shots/window-pt-BR-light.webp` | `35931173fd438b799c4c5bd324424965560781dcff3becf735ee105053cc8d95` |
 
 Three things about the captures shape everything below, and none of them is a direction's fault:
 
