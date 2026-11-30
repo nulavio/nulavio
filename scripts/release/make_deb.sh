@@ -107,10 +107,16 @@ Description: Private, calm web browser built on the Gecko engine
  the browser contacts no Nulavio server.
 CONTROL
 
+# apt in the container retries a passing network error (three more tries, each bounded by a 30 s timeout) and, when
+# it still fails, the step fails with apt's own warnings and errors in its log (dpkg's progress lines left out), which
+# say which host and why (#1090).
 podman run --rm --security-opt label=disable -v "$work:/work" -v "$out:/out" "$image" bash -euc '
     export DEBIAN_FRONTEND=noninteractive
-    { apt-get -qq update && apt-get -qq install -y binutils apt-file && apt-file update; } >/dev/null 2>&1 \
-        || { echo "make_deb: apt failed" >&2; exit 1; }
+    net=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+    apt_log=$(mktemp)
+    apt_said() { grep -v -E "^(\(Reading database|Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
+    { apt-get -qq "${net[@]}" update && apt-get -qq "${net[@]}" install -y binutils apt-file && apt-file "${net[@]}" update; } \
+        >"$apt_log" 2>&1 || { echo "make_deb: apt failed:" >&2; apt_said 25 >&2; exit 1; }
     cd /work
     tree=pkg/usr/lib/nulavio
     # Libraries the engine needs that it does not ship itself, mapped to the Ubuntu packages providing them.
@@ -120,7 +126,8 @@ podman run --rm --security-opt label=disable -v "$work:/work" -v "$out:/out" "$i
     for lib in $needed; do
         [ -e "$tree/$lib" ] && continue
         package=$(apt-file search -l -F "/usr/lib/x86_64-linux-gnu/$lib" | head -1)
-        [ -n "$package" ] || { echo "make_deb: no package provides $lib" >&2; exit 1; }
+        # apt-file update warns and exits 0 when a Contents index cannot be fetched: say which, if one could not (#1090).
+        [ -n "$package" ] || { echo "make_deb: no package provides $lib" >&2; grep -E "^[WE]:" "$apt_log" | tail -n 25 >&2; exit 1; }
         deps="$deps $package"
     done
     shlibs=$(printf "%s\n" $deps | sort -u | paste -sd, | sed "s/,/, /g")

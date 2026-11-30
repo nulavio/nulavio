@@ -84,9 +84,14 @@ fpr=$(gpg --homedir "$tmp/gpg" --quiet --with-colons --show-keys "$tmp/key.asc" 
 
 mkdir -p "$out/pool/main/n/nulavio"
 find "$packages" -maxdepth 1 -name 'nulavio_*.deb' -exec cp {} "$out/pool/main/n/nulavio/" \;
+# As in make_deb.sh: a passing network error is retried, and a lasting one fails with apt's own lines (#1090).
 podman run --rm --security-opt label=disable -v "$out:/repo" "$image" bash -euc '
     export DEBIAN_FRONTEND=noninteractive
-    { apt-get -qq update && apt-get -qq install -y apt-utils xz-utils; } >/dev/null 2>&1 || { echo "sign_apt_repo: apt failed" >&2; exit 1; }
+    net=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+    apt_log=$(mktemp)
+    apt_said() { grep -v -E "^(\(Reading database|Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
+    { apt-get -qq "${net[@]}" update && apt-get -qq "${net[@]}" install -y apt-utils xz-utils; } >"$apt_log" 2>&1 \
+        || { echo "sign_apt_repo: apt failed:" >&2; apt_said 25 >&2; exit 1; }
     cd /repo
     index=dists/'"$suite"'/main/binary-amd64
     mkdir -p "$index"

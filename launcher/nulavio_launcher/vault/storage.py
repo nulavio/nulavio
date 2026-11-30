@@ -27,9 +27,11 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import signal
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -201,6 +203,35 @@ def mount_check_failed(name: str, exc: OSError | RuntimeError) -> StorageError:
     return StorageError("storage-failed", f"could not check whether profile '{name}' is mounted ({detail})")
 
 
+def _engine_in_bare(folder: int) -> bool:
+    """Whether an engine runs on the bare folder that `folder`, a handle on it, holds: an engine's lock is there (the link
+    "<ip>:+<pid>"), and the folder's `.parentlock` is locked (fcntl), as the engine holds it for its whole session.
+    The kernel lets that lock go when the process ends, and only a process that opened this folder's file holds it:
+    the PID in the link is not enough, since a lock left by a crash can name a process that got the number later,
+    another user's or an engine on another profile (#1076 review, round 3). Both are read through the handle, never
+    by path: a file system mounted over P, or another folder put there for a while, is never what is read, nor what
+    can make the read wait (round 3, #1087). Nothing here takes a lock: an engine starting meanwhile gets its own.
+    A lock that cannot be read, or a `.parentlock` that is not a file, is no engine here: a single look cannot wait a
+    grace period, so the folder is made read-only as before."""
+    try:
+        if not re.search(r":\+\d+$", os.readlink("lock", dir_fd=folder)):
+            return False
+        held = os.open(".parentlock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=folder)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(held).st_mode):
+            return False
+        # F_GETLK only asks: whether a write lock over the whole file would meet another process's lock (struct flock,
+        # its type first). Room to spare for the kernel's struct.
+        asked = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b"\0")
+        return struct.unpack_from("h", fcntl.fcntl(held, fcntl.F_GETLK, asked))[0] != fcntl.F_UNLCK
+    except OSError:
+        return False
+    finally:
+        os.close(held)
+
+
 class Container:
     def __init__(self, mountpoint: Path):
         self.mountpoint = Path(mountpoint)
@@ -255,6 +286,11 @@ class Container:
         resolved leniently, as in mounted() (#1050 review)."""
         rows = self._mounts_at_mountpoint(strict_table=strict)
         return any(kind == b"fuse.gocryptfs" for _mount, _parent, kind, _source in rows)
+
+    def volume_alone(self) -> bool:
+        """Whether a gocryptfs volume alone is mounted at the profile's directory: one row of the mount table there, of
+        that type, as _protection_volume() takes the protection's own (not a second volume over the first either)."""
+        return [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint()] == [b"fuse.gocryptfs"]
 
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
         """From one read of the mount table, by its type field alone: (whether a gocryptfs volume is mounted at the
@@ -381,10 +417,24 @@ class Container:
         the mode of P.vault/cipher: a chmod by path just after another request unlocked the profile would leave its
         encrypted folder read-only, and every later unlock a profile the engine cannot write to (#620). With a volume
         mounted, nothing is changed: mount() left the folder underneath it read-only. A path handle (O_PATH), changed
-        through /proc: it needs no read permission on the folder, as a chmod by path did not (#783 review)."""
+        through /proc: it needs no read permission on the folder, as a chmod by path did not (#783 review).
+
+        Nor while an engine runs on the bare folder (_engine_in_bare): one started on the folder while it was writable
+        (a protection stopped between making it writable for fusermount and the mount) would no longer create or
+        replace a file in its profile, and the session breaks; the folder is made read-only once that engine is gone,
+        at the next launcher call (#1054)."""
         bare = os.open(self.mountpoint, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             if os.fstat(bare).st_dev == os.stat(self.mountpoint.parent).st_dev:
+                if _engine_in_bare(bare):
+                    # Its owner keeps what it had, nobody else anything, nor a setuid, setgid or sticky bit (I9), as
+                    # the 0500 took away (#1076 review, rounds 1 and 2). The mode as it is after that look: one changed
+                    # meanwhile (0755, say) is not left as it is, nor replaced by an older one (round 3).
+                    mode = stat.S_IMODE(os.fstat(bare).st_mode)
+                    if mode & ~0o700:
+                        os.chmod(f"/proc/self/fd/{bare}", mode & 0o700)
+                    log.event("vault.bare-folder-in-use")
+                    return
                 os.chmod(f"/proc/self/fd/{bare}", LOCKED_MODE)  # the handle's folder, also if a volume is mounted on it now
         finally:
             os.close(bare)
