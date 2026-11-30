@@ -1315,6 +1315,109 @@ class UpgradeTest(VaultTestCase):
                     if copy is not None:
                         self.assertEqual(backup.read_text(), copy)
 
+    def _cut_short(self, path: Path) -> dict[str, str]:
+        """Ways a vault.json says nothing of the profile, generation or format it was (#1048): it does not parse, or
+        it parses as something that is not a key file of this format, or as one without its profile's id."""
+        text = path.read_text()
+        meta = json.loads(text)
+        return {
+            "cut short": text[: len(text) // 2],
+            "not UTF-8": "\udcff",
+            "not JSON": "vault",
+            "a list": "[]",
+            "another format": json.dumps(dict(meta, format="nulavio-vault-2")),
+            "damaged, with no profile id": json.dumps({k: v for k, v in meta.items() if k != "profile_id"}),
+        }
+
+    def assert_copy_not_shown(self, path: Path) -> Vault | None:
+        """The copy that stands in for `path` is not shown: `status` reads the profile as unreadable. A damaged
+        vault.json whose generation is known still turns an older copy away at load, as since the #972 review."""
+        try:
+            loaded = Vault.load(path)
+        except VaultError as exc:
+            self.assertEqual(exc.code, "unreadable")
+            return None
+        self.assertTrue(loaded.from_backup)
+        with self.assertRaises(VaultError) as ctx:
+            loaded.check_shown()
+        self.assertEqual(ctx.exception.code, "unreadable")
+        return loaded
+
+    def test_a_key_file_cut_short_never_shows_another_profiles_copy(self):
+        # #1048: a vault.json that does not parse fell back to any .bak, without the profile check a damaged vault.json
+        # that names its profile gets (#972 review), so `vault status` listed another profile's methods under this
+        # profile's name. Nothing outside the key file names the profile while it is locked, so such a copy cannot be
+        # checked: it is not shown (`unreadable`). An unlock still tries it, and the profile's own key, its MAC and the
+        # record inside its volume (S5) turn another profile's copy away there.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        other, _, _ = self.new_vault("other.json", recovery=True)
+        for _ in range(3):
+            other.save()  # a newer generation than this profile's: no generation check turns it away
+        backup = vault.path.with_suffix(".json.bak")
+        for name, text in self._cut_short(vault.path).items():
+            with self.subTest(name):
+                vault.path.write_text(text, errors="surrogateescape")
+                backup.write_text(other.path.read_text())
+                loaded = self.assert_copy_not_shown(vault.path)
+                # An unlock still tries the copy: it opens with that profile's key, under that profile's id, which the
+                # volume's own key and record refuse (test_vault_storage).
+                self.assertEqual(loaded.profile_id, other.profile_id)
+                self.assertEqual(backup.read_text(), other.path.read_text())  # left for the person
+
+    def test_a_key_file_cut_short_never_shows_an_older_copy(self):
+        # #1048: with a .bak older than vault.json (versions up to 160.0-0.1 kept the previous file there, audit V2),
+        # a vault.json that does not parse showed that copy's methods, a recovery code since removed among them.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        older = vault.path.read_text()
+        vault.remove(vault.envelopes("recovery-code")[0].id)
+        vault.save()
+        backup = vault.path.with_suffix(".json.bak")
+        for name, text in self._cut_short(vault.path).items():
+            with self.subTest(name):
+                vault.path.write_text(text, errors="surrogateescape")
+                backup.write_text(older)
+                self.assert_copy_not_shown(vault.path)
+
+    def test_a_key_file_cut_short_beside_its_own_copy_still_unlocks_and_a_change_repairs_it(self):
+        # #1048: a key file cut short by a disk or a copy outside Nulavio keeps its fallback for an unlock: its own copy
+        # still opens the profile. It is not shown in `status` (nothing says it is the profile's own), until a change
+        # to the unlock methods writes both files again.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = vault.path.read_text()
+        backup = vault.path.with_suffix(".json.bak")
+        self.assertEqual(backup.read_text(), good)
+        vault.lock()
+        vault.path.write_text(good[: len(good) // 2])
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        with self.assertRaises(VaultError):
+            loaded.check_shown()
+        loaded.unlock_password(PASSWORD)
+        self.assertTrue(loaded.unlocked)
+        self.assertFalse(loaded.tampered)
+        loaded.add_password("a second password", FAST, label="second")
+        loaded.save()
+        repaired = Vault.load(vault.path)
+        self.assertFalse(repaired.from_backup)
+        repaired.check_shown()
+        self.assertEqual(len(repaired.envelopes("password")), 2)
+
+    def test_a_damaged_key_file_that_names_its_profile_shows_its_own_copy(self):
+        # #1048: the copy of a damaged vault.json that names its profile is checked against it (profile, generation)
+        # and shown, as since the #972 review: only a copy nothing could be checked against is kept from `status`.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        meta = json.loads(vault.path.read_text())
+        meta["envelopes"][0]["label"] = 1
+        vault.path.write_text(json.dumps(meta))
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        loaded.check_shown()
+        self.assertEqual(loaded.profile_id, meta["profile_id"])
+
     def test_a_copy_with_no_whole_generation_is_kept_next_to_a_good_key_file(self):
         # #1024 review, round 1: with a good vault.json, load drops a .bak older than it (audit V2), comparing with
         # int(), which rounded a hand-restored copy's generation 0.5 down to 0 and read "0" as 0, so such a copy was

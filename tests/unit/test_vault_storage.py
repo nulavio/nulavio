@@ -3386,6 +3386,39 @@ class EncryptedProfileTest(StorageCase):
             profiles.unlock(prof, keyring=Keyring(str(tool))).lock()
             profiles.lock(prof)
 
+    def test_status_never_shows_a_copy_that_stood_in_for_a_key_file_cut_short(self):
+        # #1048: a vault.json cut short fell back to any vault.json.bak, and `vault status` (the CLI and the helper's,
+        # which the unlock page and the chooser read) listed another profile's methods under this profile's name.
+        # Such a copy is now unreadable there; the other profiles are still listed. An unlock still tries it: another
+        # profile's copy opens nothing here, and the profile's own copy still opens it.
+        prof_a, _ = self.encrypted_profile("a")
+        prof_b, _ = self.encrypted_profile("b")  # the same password as a's
+        box_a, box_b = storage.Container(prof_a.path), storage.Container(prof_b.path)
+        own = box_a.vault_path.read_text()
+        backup = box_a.vault_path.with_suffix(".json.bak")
+        box_a.vault_path.write_text(own[: len(own) // 2])
+        for name, copy in (("another profile's copy", box_b.vault_path.read_text()), ("its own copy", own)):
+            with self.subTest(name):
+                backup.write_text(copy)
+                with self.assertRaises(VaultError) as ctx:
+                    profiles.status(prof_a)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof_a.path)}))
+                self.assertEqual(json.loads(answer.stdout), {"error": "unreadable"}, answer.stderr)
+                listed = self.nulavio("vault", "status", "--json")
+                self.assertEqual(listed.returncode, 1, listed.stderr)
+                items = {item["profile"]: item for item in json.loads(listed.stdout)}
+                self.assertEqual(items["a"], {"profile": "a", "error": "unreadable"})
+                self.assertEqual(sorted(m["method"] for m in items["b"]["methods"]), ["password", "recovery-code"])
+        backup.write_text(box_b.vault_path.read_text())
+        with self.assertRaises((VaultError, storage.StorageError)):
+            profiles.unlock(prof_a, password=PASSWORD)
+        self.assertFalse(box_a.mounted())
+        backup.write_text(own)
+        profiles.unlock(prof_a, password=PASSWORD).lock()
+        self.assertTrue(box_a.mounted())
+        profiles.lock(prof_a)
+
     def test_cli_create_and_status(self):
         result = self.nulavio("vault", "create", "home", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
         self.assertEqual(result.returncode, 0, result.stderr)

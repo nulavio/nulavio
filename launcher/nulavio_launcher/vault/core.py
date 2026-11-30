@@ -229,6 +229,10 @@ class Vault:
         self.dek: bytearray | None = None
         self.tampered = False
         self.from_backup = False
+        # The copy stood in for a vault.json that says nothing of the profile it was (it does not parse, is no key
+        # file of this format, or names no profile): nothing checked that the copy is this profile's, or as new as
+        # vault.json was. An unlock still tries it; `status` does not show it (check_shown, #1048).
+        self.unchecked_copy = False
         self.opened_with: str | None = None  # the envelope the last unlock opened
         # What the last mount did with a recovery code replacement left unfinished: "finished", "undone", or
         # "unsettled" (it could not save: both codes still open the profile), "unknown" (it cannot tell whether it
@@ -264,7 +268,11 @@ class Vault:
     def load(cls, path: Path) -> Vault:
         """Read vault.json, falling back to vault.json.bak if the main file is damaged.
 
-        A newer format is refused, never "downgraded" to the backup.
+        A newer version or suite is refused, never "downgraded" to the backup. A damaged vault.json that names its
+        profile takes only a copy of that profile, and one whose generation is known only a copy as new (#972 review).
+        A vault.json nested too deep to parse takes no copy (#1024). One that says nothing of the profile it was (cut
+        short, not JSON, not a key file of this format, no profile id) still takes its copy, for an unlock, which
+        checks it under the profile's key and against the volume's record; `unchecked_copy` says so (#1048).
         """
         damaged = None  # the generation of a vault.json that reads but is damaged
         owner = None  # and the profile it names, when it names one
@@ -298,6 +306,7 @@ class Vault:
                 continue
             vault = cls(path, meta)
             vault.from_backup = candidate != path
+            vault.unchecked_copy = vault.from_backup and owner is None
             if not vault.from_backup:
                 _drop_stale_backup(path, meta)
             return vault
@@ -351,6 +360,18 @@ class Vault:
             return sodium.blake2b(key, canonical(body))
         finally:
             sodium.memzero(key)
+
+    def check_shown(self) -> None:
+        """Before the profile's methods are shown (`nulavio vault status`, the helper's `status`): a copy that stood
+        in for a vault.json saying nothing of the profile it was is unreadable there (#1048). Nothing outside the key
+        file names the profile while it is locked (its id and generation are recorded inside its volume), so such a
+        copy may be another profile's key file, or an older one with methods since removed or replaced. An unlock
+        still tries it: the profile's key, the MAC and the volume's record (S5) refuse those there."""
+        if self.unchecked_copy:
+            raise VaultError(
+                "unreadable",
+                f"{self.path} does not say which profile it belongs to, so its copy is not shown; an unlock still tries the copy",
+            )
 
     # -- state ---------------------------------------------------------------------
 
