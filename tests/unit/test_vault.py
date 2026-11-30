@@ -1164,6 +1164,30 @@ class UpgradeTest(VaultTestCase):
         self.assertTrue(kept.from_backup)
         self.assertEqual(len({e.id for e in kept.envelopes()}), 2)
 
+    def test_add_kek_refuses_an_id_that_an_envelope_already_has(self):
+        # #1027 review round 3: add_kek takes the caller's id. One already in the key file was appended, and save()
+        # wrote both files with two envelopes of one id, which load refuses as unreadable: the profile no longer
+        # opened, not even with its password. The id is refused before anything changes.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        before = json.loads(json.dumps(vault.meta))
+        existing = vault.envelopes()[0].id
+        kek = bytes(range(32))
+        for method in ("os-keyring", "phone", "combined"):
+            with self.subTest(method):
+                with self.assertRaises(VaultError) as ctx:
+                    vault.add_kek(method, kek, {}, "copy", existing)
+                self.assertEqual(ctx.exception.code, "duplicate-id")
+                self.assertEqual(vault.meta, before)
+        added = vault.add_kek("os-keyring", kek, {}, "new")
+        self.assertNotEqual(added.id, existing)
+        vault.save()
+        vault.lock()
+        loaded = Vault.load(vault.path)
+        self.assertFalse(loaded.from_backup)
+        loaded.unlock_password(PASSWORD)
+        self.assertEqual(len({e.id for e in loaded.envelopes()}), 3)
+
     def test_a_generation_that_is_not_a_whole_number_is_refused_as_unreadable(self):
         # #1022: save() writes a whole number there. Anything else loaded, and the next save() either ended in a
         # traceback (ValueError for "x", TypeError for null or a list, OverflowError for 1e309) or counted on from a

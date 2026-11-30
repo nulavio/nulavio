@@ -383,6 +383,10 @@ class Vault:
 
     def _add(self, method: str, kek: bytes | bytearray, data: dict, label: str = "", envelope_id: str | None = None) -> Envelope:
         self._require_unlocked()
+        # An id the key file already has would be saved as two envelopes of one id, which load() refuses (#1022):
+        # the profile would no longer open with any method. Refused before anything changes (#1027 review).
+        if envelope_id is not None and any(e["id"] == envelope_id for e in self.meta["envelopes"]):
+            raise VaultError("duplicate-id", "an envelope already has this id")
         env = Envelope(envelope_id or new_id(), method, data, "", "", _now(), label)
         nonce = bytes(sodium.random_bytes(sodium.NONCE_BYTES))
         env.nonce = b64e(nonce)
