@@ -24,7 +24,7 @@ Every issue gets a first answer, even if only a label or a question; the issue l
 
 ## Development setup
 
-The launcher and test suites use only the Python standard library (≥ 3.11). No virtualenv is needed to run them.
+The launcher and test suites use only the Python standard library (≥ 3.11). No virtualenv is needed to run them. One exception: the site-capture tests (`tests/unit/test_site_capture.py`, and the landing cuts' check in `test_site.py`) need Pillow, a CI dependency recorded in [docs/security/dependency-updates.md](docs/security/dependency-updates.md); without it they are skipped, and CI's `NULAVIO_REQUIRE_PILLOW=1` makes that a failure.
 
 ```sh
 python3 -I tests/run.py unit

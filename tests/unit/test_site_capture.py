@@ -4,8 +4,8 @@ these check what the host does with what it is given, before anything in the tre
 
 from __future__ import annotations
 
+import ast
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -21,8 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts" / "site"), str(ROOT / "tests" / "lib"), str(ROOT / "launcher")]
 
 import capture_site  # noqa: E402
-
-PILLOW = importlib.util.find_spec("PIL") is not None
+from pillow_tool import KNOB, requires_pillow  # noqa: E402
 
 
 def png(width: int, height: int, shade: int = 0x80) -> bytes:
@@ -58,7 +57,7 @@ def shot(name: str, raw: str = "0" * 20 + ".png") -> dict:
     }
 
 
-@unittest.skipUnless(PILLOW, "compose needs Pillow")
+@requires_pillow
 class ComposeTest(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
@@ -305,7 +304,7 @@ class CaptureCommandTest(unittest.TestCase):
             capture.assert_not_called()
 
 
-@unittest.skipUnless(PILLOW, "the stills need Pillow")
+@requires_pillow
 class SceneStillsTest(unittest.TestCase):
     def test_a_frame_of_another_size_or_a_rectangle_outside_it_is_refused(self):
         import scene_stills
@@ -362,6 +361,76 @@ class SceneStillsTest(unittest.TestCase):
                     with unittest.mock.patch.object(scene_stills, "publish") as publish, self.assertRaises(SystemExit):
                         scene_stills.main([str(root)])
                     publish.assert_not_called()
+
+
+def pillow_classes(source: str) -> dict[str, bool]:
+    """The module's top-level classes that reach Pillow, each with whether `requires_pillow` decorates it: a class
+    that imports PIL or scene_stills (which imports it at the top), or calls capture_site's compose or cut (which
+    import it when they run)."""
+    found = {}
+    for cls in (n for n in ast.parse(source).body if isinstance(n, ast.ClassDef)):
+        reaches = False
+        for n in ast.walk(cls):
+            if isinstance(n, ast.Import):
+                reaches |= any(a.name.split(".")[0] in ("PIL", "scene_stills") for a in n.names)
+            elif isinstance(n, ast.ImportFrom):
+                reaches |= (n.module or "").split(".")[0] in ("PIL", "scene_stills")
+            elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "capture_site":
+                reaches |= n.attr in ("compose", "cut")
+        if reaches:
+            found[cls.name] = any(isinstance(d, ast.Name) and d.id == "requires_pillow" for d in cls.decorator_list)
+    return found
+
+
+class PillowGateTest(unittest.TestCase):
+    """#1104: the tests that need Pillow fail, never skip, in CI. No picture is read, so this runs without Pillow."""
+
+    def test_every_class_that_reaches_pillow_is_decorated_with_requires_pillow(self):
+        found = {}
+        for path in sorted((ROOT / "tests" / "unit").glob("test*.py")):
+            for name, gated in pillow_classes(path.read_text(encoding="utf-8")).items():
+                found[f"{path.name}:{name}"] = gated
+        for name in ("test_site_capture.py:ComposeTest", "test_site_capture.py:SceneStillsTest", "test_site.py:LandingCutsTest"):
+            self.assertIn(name, found)
+        self.assertEqual([name for name, gated in found.items() if not gated], [])
+
+    def test_no_unit_test_gates_on_pillow_by_itself(self):
+        for path in sorted((ROOT / "tests" / "unit").glob("test*.py")):
+            with self.subTest(path=path.name):
+                self.assertNotRegex(path.read_text(encoding="utf-8"), r"find_spec\(\s*[\"']PIL")
+
+    def test_the_detector_flags_an_undecorated_class_and_leaves_the_rest(self):
+        source = (
+            "class Direct(unittest.TestCase):\n    def test(self):\n        from PIL import Image\n"
+            "class Stills(unittest.TestCase):\n    def test(self):\n        import scene_stills\n"
+            "class Compose(unittest.TestCase):\n    def test(self):\n        capture_site.compose(raw)\n"
+            "@requires_pillow\nclass Gated(unittest.TestCase):\n    def test(self):\n        capture_site.cut()\n"
+            "class Kept(unittest.TestCase):\n    def test(self):\n        capture_site.kept_files([], set(), 'A', 'A')\n"
+        )
+        self.assertEqual(pillow_classes(source), {"Direct": False, "Stills": False, "Compose": False, "Gated": True})
+
+    def test_without_pillow_a_class_is_skipped_or_under_the_knob_fails(self):
+        def run(env: dict) -> unittest.TestResult:
+            outside = {k: v for k, v in os.environ.items() if k != KNOB}
+            with (
+                unittest.mock.patch.dict(os.environ, outside | env, clear=True),
+                unittest.mock.patch("pillow_tool.available", return_value=False),
+            ):
+
+                class Needs(unittest.TestCase):
+                    def test_it(self):
+                        pass
+
+                gated = requires_pillow(Needs)
+            result = unittest.TestResult()
+            unittest.TestLoader().loadTestsFromTestCase(gated).run(result)
+            return result
+
+        skipped = run({})
+        self.assertEqual((len(skipped.skipped), len(skipped.errors), skipped.testsRun), (1, 0, 1))
+        failed = run({KNOB: "1"})
+        self.assertEqual((len(failed.skipped), len(failed.errors)), (0, 1))
+        self.assertIn(f"{KNOB}=1 but Pillow is not installed", failed.errors[0][1])
 
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import importlib.util
 import itertools
 import html as html_module
 import inspect
@@ -33,6 +32,7 @@ import waitlist_remove  # noqa: E402
 from child_env import child_env  # noqa: E402
 from contrast import ratio  # noqa: E402
 from node_tool import requires_node  # noqa: E402
+from pillow_tool import requires_pillow  # noqa: E402
 
 # The landing (what Nulavio is at launch, the comparison, the waitlist form), the waitlist pages, the
 # link page a sign-up is answered with (site/_worker.js serves it with the key in its address) and
@@ -603,21 +603,8 @@ class SiteTest(unittest.TestCase):
                 self.assertRegex(entry["host"], r"^[a-z]+\.example$")
                 self.assertNotRegex(entry["transcript"], r"127\.0\.0\.1|localhost")
                 self.assertTrue(entry["profile_changes"], "what maps the reserved name is written down")
-        # A cut for the landing is one rectangle of a composed picture, pixel for pixel.
-        cuts = [f for f in manifest["files"] if "cut_of" in f]
-        self.assertTrue(cuts)
-        if importlib.util.find_spec("PIL"):
-            from PIL import Image
-
-            for entry in cuts:
-                parent = entries[entry["cut_of"]]
-                with self.subTest(cut=entry["file"]):
-                    scale, box, origin = entry["scale"], entry["crop_css"], parent["crop_css"] or {"x": 0, "y": 0}
-                    left, top = round((box["x"] - origin["x"]) * scale), round((box["y"] - origin["y"]) * scale)
-                    whole = Image.open(SHOTS / parent["file"]).convert("RGB")
-                    made = Image.open(SHOTS / entry["file"]).convert("RGB")
-                    self.assertEqual((made.width, made.height), (entry["width"], entry["height"]))
-                    self.assertEqual(made.tobytes(), whole.crop((left, top, left + made.width, top + made.height)).tobytes())
+        # A cut for the landing is one rectangle of a composed picture, pixel for pixel: LandingCutsTest, with Pillow.
+        self.assertTrue([f for f in manifest["files"] if "cut_of" in f])
         # The landing shows captures only, each with the size its manifest entry gives, and says nothing of a
         # loopback address in their words.
         for page, locale in LANDING.items():
@@ -1253,6 +1240,28 @@ class SiteTest(unittest.TestCase):
                     self.assertEqual(len(cells), 5, row.text())
                     self.assertTrue(all(c.text().strip() for c in cells), "every cell says something in words, not only an icon")
                 self.assertRegex(self.read(page), r"(novembro de|November) 20\d\d", "the comparison says when it was made")
+
+
+@requires_pillow
+class LandingCutsTest(unittest.TestCase):
+    """A cut for the landing is one rectangle of a composed picture, pixel for pixel (#1104: Pillow is required in CI)."""
+
+    def test_each_cut_is_its_rectangle_of_the_whole_picture(self):
+        from PIL import Image
+
+        manifest = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))
+        entries = {f["file"]: f for f in manifest["files"]}
+        cuts = [f for f in manifest["files"] if "cut_of" in f]
+        self.assertTrue(cuts)
+        for entry in cuts:
+            parent = entries[entry["cut_of"]]
+            with self.subTest(cut=entry["file"]):
+                scale, box, origin = entry["scale"], entry["crop_css"], parent["crop_css"] or {"x": 0, "y": 0}
+                left, top = round((box["x"] - origin["x"]) * scale), round((box["y"] - origin["y"]) * scale)
+                whole = Image.open(SHOTS / parent["file"]).convert("RGB")
+                made = Image.open(SHOTS / entry["file"]).convert("RGB")
+                self.assertEqual((made.width, made.height), (entry["width"], entry["height"]))
+                self.assertEqual(made.tobytes(), whole.crop((left, top, left + made.width, top + made.height)).tobytes())
 
 
 @requires_node
