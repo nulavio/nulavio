@@ -280,7 +280,7 @@ class SiteTest(unittest.TestCase):
             self.assertIn("mailto:security@nulavio.net", (self.out / page).read_text(encoding="utf-8"))
 
     def test_local_references_resolve(self):
-        for page in PAGES:
+        for page in sorted(f for f in self.files if f.endswith(".html")):
             html = (self.out / page).read_text(encoding="utf-8")
             for ref in re.findall(r'(?:src|href|srcset|poster)="(/[^"]*)"', html):
                 target, _, fragment = ref.lstrip("/").partition("#")
@@ -956,13 +956,13 @@ class SiteTest(unittest.TestCase):
         self.assertIn(f".guard-plate picture {{ display: block; width: {widths.pop() + 2}px; max-width: 100%; }}", landing)
         self.assertRegex(landing, r"\.guard-plate img \{\s*width: 100%;[^}]*border: 1px solid")
 
-    def test_no_column_of_the_landing_starves_the_text_beside_it(self):
-        # A reader's own style sheet can make the page's rem larger than the browser's initial size. A column
-        # sized in rem alone then takes the whole row and leaves the text beside it none. The old landing capped
-        # such columns (".hero-grid", ".feature", ".scene": min(<n>rem, <n>%)); those layouts are gone. In the
-        # new one every track is a share of its row (fr), except two kinds that give the room to the text itself:
-        # the hero's text column (the window beside it takes what is left and runs off the page anyway) and the
-        # label columns in em of a row's own text.
+    def test_the_landing_has_one_column_sized_in_rem_and_it_is_the_heros_text(self):
+        # The old landing capped the columns it sized in rem (".hero-grid", ".feature", ".scene": min(<n>rem, <n>%)),
+        # so that a reader whose own style sheet makes the rem larger still had room for the text beside them.
+        # Those layouts are gone, and this test does not carry the rule over: it only keeps a column sized in rem
+        # from coming back unseen. Today the one such track is the hero's text column, which gives the room to
+        # the text (the window beside it takes what is left); every other track is a share of its row, or a label
+        # column in em. What a larger rem does to the cards' drawn visuals is not checked here (#1071).
         css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
         tracks = re.findall(r"grid-template-columns: ([^;]+);", css)
         self.assertGreater(len(tracks), 10)
