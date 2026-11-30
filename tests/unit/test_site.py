@@ -634,6 +634,26 @@ class SiteTest(unittest.TestCase):
                     with self.subTest(page=page, figure=key):
                         self.assertIn(" ".join(transcript.split()), onscreen)
 
+    def test_the_served_recordings_are_the_recorders_last_and_the_page_has_words_for_its_edits(self):
+        """The site serves the recordings record_site.py composed (docs/design/recordings), byte for byte: a copy
+        left behind kept the cut sentence and the captions that #928 corrected (#894). And the page has words for
+        what the recorder writes today, not only for an older manifest."""
+        recorded = ROOT / "docs" / "design" / "recordings" / "2026-11"
+        for source in sorted(recorded.iterdir()):
+            with self.subTest(file=source.name):
+                served, made = (hashlib.sha256(p.read_bytes()).hexdigest() for p in (CLIPS / source.name, source))
+                self.assertEqual(served, made, "copy it again, then run scene_stills.py")
+        import record_site  # the recorder's own sentences (scripts/site is on the path)
+
+        clips = build_site.load_clips(ROOT)
+        for locale in ("pt-BR", "en-US"):
+            with self.subTest(locale=locale):
+                line = build_site.clip_edits({**clips, "_edits": list(record_site.EDITS)}, "link-routed", locale)
+                # The seconds cut hold the script's preparation and a fixed pause too: not called waiting.
+                self.assertNotRegex(line, r"(?i)espera|waiting")
+                cut = clips[f"link-routed-{locale}"]["cuts"][0]["real_seconds_cut"]
+                self.assertIn(build_site.seconds(cut, locale) + (" s cortados" if locale == "pt-BR" else " s cut"), line)
+
     def test_recorded_scenes_match_the_manifest_and_say_what_they_show(self):
         manifest = json.loads((CLIPS / "manifest.json").read_text(encoding="utf-8"))
         self.assertNotIn(str(Path.home()), json.dumps(manifest), "the manifest must not hold personal paths")

@@ -360,8 +360,21 @@ CLIP_EDITS = (
         "digitação em ritmo fixo",
         "typing at a fixed pace",
     ),
-    # Said with each recording's own cuts and their seconds, below.
-    ("cut", r"while a new instance starts, nothing is recorded: the video cuts to its window once it is up", None, None),
+    # Said with each recording's own cuts and their seconds, below. The seconds hold more than waiting (the script
+    # prepares the window, and a routed tab gets a fixed pause), so the page says only that they were cut.
+    (
+        "cut",
+        r"after the last frame of the window the video cuts from, nothing is recorded until the window it cuts to is"
+        r" ready to film; the real seconds cut count from that last frame and hold what comes after it: either the"
+        r" rest of a new instance starting and the script preparing its window \(its size, layout and fixture pages,"
+        r" then at least 2 s in which the content blocker's button did not mark a tab as loaded before the blocker was"
+        r" ready, which does not show that the blocker is installed\), or the rest of one already running opening the"
+        r" link, the script selecting that tab and a fixed [0-9]+(?:\.[0-9]+)? s pause after the page loads, so the"
+        r" tab's loading animation is over; what the browser did while the window the video cuts from was still"
+        r" filmed is not in them",
+        None,
+        None,
+    ),
     (
         "held",
         r"the last frame is held for (?P<n>[0-9]+(?:\.[0-9]+)?) s at the end",
@@ -373,12 +386,12 @@ TYPED = re.compile(r"\bdigitad[ao]\b|\btyped\b")
 CLIP_WORDS = {
     "pt-BR": {
         "edited": "Vídeo editado: ",
-        "cut": "{n} s de espera cortados",
+        "cut": "{n} s cortados",
         "still": "Imagem parada: o quadro dos {n} s, sem cursor.",
     },
     "en-US": {
         "edited": "Edited video: ",
-        "cut": "{n} s of waiting cut",
+        "cut": "{n} s cut",
         "still": "Still picture: the frame at {n} s, no cursor.",
     },
 }
