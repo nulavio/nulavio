@@ -127,6 +127,7 @@ globalThis.IOUtils = {
       if (what === "stat") {
         const ticks = Math.round((BOOT_AGE - held.age) / 10);
         const after = Array.from({ length: 16 }, () => "0"); // fields 4 to 19
+      after[5] = String(held.flags ?? 0); // field 9, the flags: PF_FORKNOEXEC (0x40) for a fork server's child
         text = `4242 (${held.comm}) ${held.state} ${after.join(" ")} ${held.threads} 0 ${ticks} 0 0\n`;
       } else if (what === "cmdline") {
         text = held.argv.map(arg => `${arg}\0`).join("");
@@ -217,7 +218,8 @@ const PROCESSES = {
     argv: ["firefox", "--profile", "/profiles/personal"],
     holds: "/profiles/personal",
   },
-  content: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [`${ENGINE} -contentproc -isForBrowser 4000 tab`] },
+  // A fork server's child: retitled, forked with no exec since (flags: PF_FORKNOEXEC).
+  content: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [`${ENGINE} -contentproc -isForBrowser 4000 tab`], flags: 0x40 },
   // Later ones that may be on this profile stay its engine: one started without its profile in the command line
   // (the engine's start-up chooser).
   unnamed: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [ENGINE] },

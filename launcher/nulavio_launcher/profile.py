@@ -77,7 +77,7 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
     except OSError:
         return False
     if Path(exe).name in ENGINE_NAMES:
-        return _engine_child(argv, exe) or _another_profiles_engine(argv, profile_dir, pid, started)
+        return _engine_child(argv, exe, pid) or _another_profiles_engine(argv, profile_dir, pid, started)
     # Any other executable is this profile's when it names the folder, as an argument or by `--profile=` (#1074 review).
     return str(profile_dir) not in argv and _profile_argument(argv) != str(profile_dir)
 
@@ -103,17 +103,37 @@ def _executable_path(pid: int) -> str:
     return target
 
 
-def _engine_child(argv: list[str], exe: str) -> bool:
+def _engine_child(argv: list[str], exe: str, pid: int) -> bool:
     """Whether an engine's command line is one of its child processes' (content, the fork server's), never the
     parent that holds a profile's lock. The engine starts them as `<executable> -contentproc ...`, by its own
     executable's path (GetPathToBinary, from /proc/self/exe); a child forked by the fork server rewrites its title to
     that same line, as one string with nothing after it (SetProcessTitle), which is no file. So the one string starts
     with `exe`, the process's executable, and " -contentproc ": an engine run by another path (relative, removed, in a
-    folder whose name holds " -contentproc ") is not one (#1074 review)."""
+    folder whose name holds " -contentproc ") is not one (#1074 review). The title alone is not enough: an engine run
+    with no argument by a file of that very name, removed since, shows the same one string. A fork server's child was
+    forked and never ran exec (`_forked_without_exec`); an engine that holds a lock ran it (#1074 review, round 3)."""
     if len(argv) > 1 and argv[1] == "-contentproc":
         return True
     title = argv[0]
-    return f"{title} ".startswith(f"{exe} -contentproc ") and not any(argv[1:]) and not os.path.lexists(title)
+    return (
+        f"{title} ".startswith(f"{exe} -contentproc ")
+        and not any(argv[1:])
+        and not os.path.lexists(title)
+        and _forked_without_exec(pid)
+    )
+
+
+_PF_FORKNOEXEC = 0x40  # include/linux/sched.h: forked but did not exec
+
+
+def _forked_without_exec(pid: int) -> bool:
+    """Whether process `pid` was forked and has not run exec since (PF_FORKNOEXEC in the flags of /proc/<pid>/stat,
+    field 9): a fork server's child is, an engine started from a command line is not. Unreadable, it is not: the
+    process stays the engine."""
+    try:
+        return bool(int(_stat_fields(pid)[6]) & _PF_FORKNOEXEC)
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def _profile_argument(argv: list[str]) -> str | None:

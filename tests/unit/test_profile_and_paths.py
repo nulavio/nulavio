@@ -602,9 +602,12 @@ class ProfileTest(TempHome):
         os.utime(lock, (made, made), follow_symlinks=False)
         self.assertEqual(prof.running_pid(), engine.pid)
 
-    def later_process(self, exe: str, argv: list[str], profile_dir: Path, *, exe_file: str | None = None) -> bool:
+    def later_process(
+        self, exe: str, argv: list[str], profile_dir: Path, *, exe_file: str | None = None, forked: bool = True
+    ) -> bool:
         """_reused_pid for a process started after the lock, a minute ago, whose executable (/proc/<pid>/exe's target,
-        and the file it is: `exe_file`, or a deleted one) and command line are these."""
+        and the file it is: `exe_file`, or a deleted one) and command line are these. `forked`: it was forked and ran
+        no exec since (a fork server's child); an engine started from a command line was not."""
         lock = Path(self._tmp.name) / "lock"
         lock.touch()
         cmdline = b"\0".join(os.fsencode(arg) for arg in argv) + b"\0"
@@ -628,11 +631,55 @@ class ProfileTest(TempHome):
         with (
             mock.patch.object(profile, "_started_after", return_value=True),
             mock.patch.object(profile, "_start_time", return_value=time.time() - 60),
+            mock.patch.object(profile, "_forked_without_exec", return_value=forked),
             mock.patch.object(os, "readlink", readlink),
             mock.patch.object(os, "stat", stat),
             mock.patch.object(Path, "read_bytes", read_bytes),
         ):
             return profile._reused_pid(4242, lock, profile_dir)
+
+    def test_an_engine_run_by_a_removed_file_named_as_a_childs_title_stays_the_engine(self):
+        """#1074 review, round 3: a fork server's child's one-string title (its executable's path, then
+        " -contentproc ...") was taken for a child on its own. An engine run with no argument by a file of that very
+        name beside its executable, removed since, shows the same one string, and was taken for gone, which `main` never
+        did with an engine's name. A child is also forked and ran no exec since (PF_FORKNOEXEC); an engine started from
+        a command line ran one."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        mine.mkdir()
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        title = [f"{engine} -contentproc -childID 3 -isForBrowser 4242 tab"]
+        with self.subTest("an engine run by that removed file"):
+            self.assertFalse(self.later_process(engine, title, mine, forked=False))
+        with self.subTest("a fork server's child"):
+            self.assertTrue(self.later_process(engine, title, mine, forked=True))
+        # A child started as `<executable> -contentproc ...` (its second argument) is one whatever its flags.
+        with self.subTest("a content process"):
+            self.assertTrue(self.later_process(engine, [engine, "-contentproc", "4242", "tab"], mine, forked=False))
+
+    def test_forked_without_exec_reads_the_kernels_flag(self):
+        """_forked_without_exec on real processes: a process started by exec is not, its child forked with no exec is
+        (as a fork server's children are), and one that cannot be read is not (it stays the engine)."""
+        script = "\n".join(
+            [
+                "import os, sys, time",
+                "pid = os.fork()",
+                "if pid == 0:",
+                "    time.sleep(60)",
+                "    os._exit(0)",
+                "print(pid, flush=True)",
+                "sys.stdin.read()",
+                "os.kill(pid, 9)",
+            ]
+        )
+        parent = subprocess.Popen([sys.executable, "-I", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.stdin.close)
+        child = int(parent.stdout.readline())
+        self.assertFalse(profile._forked_without_exec(os.getpid()))
+        self.assertFalse(profile._forked_without_exec(parent.pid))
+        self.assertTrue(profile._forked_without_exec(child))
+        self.assertFalse(profile._forked_without_exec(2**22 + 1))  # above pid_max's limit: no such process
 
     def test_a_browser_of_another_profile_that_got_the_pid_is_not_the_engine(self):
         """#1052: a Firefox or Nulavio started after the lock was taken for this profile's engine whatever it ran, so a

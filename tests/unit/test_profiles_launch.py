@@ -536,12 +536,15 @@ class ChooserLaunchTest(unittest.TestCase):
           after that PID is read, by a recent one naming another PID: the PID of one with the time of the other. That
           case pins the order (time read before the PID);
         - round 4: the other way round, a recent lock naming another PID replaced, just after its time is read, by a
-          stale one naming this PID. That case pins the second read of the time, after the PID.
+          stale one naming this PID. That case pins the second read of the time, after the PID;
+        - round 3 of OpenCodeReview: an engine run with no argument by a file named as a fork server's child's title,
+          removed since: the same one string, but the process ran exec (no PF_FORKNOEXEC), as no child does.
         A fork server's child is still none."""
         for name in (
             "staged_plain_relative_title",
             "staged_plain_removed_title",
             "staged_plain_title_file",
+            "staged_plain_title_exec",
             "staged_plain_stale_other",
             "staged_plain_replaced_other",
             "staged_plain_replaced_early_other",

@@ -14,7 +14,8 @@
      whose other threads still run (its thread count says so);
    - a process that started after the lock was made (by the wall clock, with 2 s of slack) is a later one that got
      the engine's PID, unless it may be this profile's engine: an engine executable that is not a child process
-     (`<executable> -contentproc`, its own executable's path first) and is not the engine of another profile (its
+     (`<executable> -contentproc`, its own executable's path first; retitled so, forked with no exec since) and is not
+     the engine of another profile (its
      command line names another existing profile folder, an absolute path, the first `-profile` or `--profile` as the
      engine reads it, and that folder's own lock names this same process and was made after it started), or any other
      executable that names this profile's folder. The start time alone is not enough: a step of the wall clock moves
@@ -36,6 +37,8 @@ const SLACK_MS = 2000;
 const STAT_BYTES = 4096;
 const UPTIME_BYTES = 256;
 const CMDLINE_BYTES = 65536;
+/* PF_FORKNOEXEC (include/linux/sched.h), in the flags of /proc/<pid>/stat: forked, and no exec since. */
+const FORKED_NO_EXEC = 0x40;
 
 /** A /proc file's bytes, up to `maxBytes`, as text: what is not UTF-8 (a process's own name) does not stop the read. */
 async function procText(path, maxBytes) {
@@ -101,8 +104,11 @@ async function commandLine(pid) {
     retitled to that line as one string with nothing after it (the fork server's SetProcessTitle), which is no file.
     It never holds a profile's lock. The engine starts a child by its own executable's path (GetPathToBinary, from
     /proc/self/exe), so the one string starts with `exe`, the process's executable, and " -contentproc ": an engine
-    run by another path (a relative one, one whose folder's name holds " -contentproc ") is none (#1074 review). */
-function engineChild(argv, exe) {
+    run by another path (a relative one, one whose folder's name holds " -contentproc ") is none (#1074 review). The
+    title alone is not enough: an engine run with no argument by a file of that very name, removed since or a link that
+    leads nowhere now, shows the same one string. A fork server's child was forked and ran no exec since (`flags`,
+    field 9 of /proc/<pid>/stat); an engine that holds a lock ran one (#1074 review, round 3). */
+function engineChild(argv, exe, flags) {
   if (argv.length > 1 && argv[1] === "-contentproc") {
     return true;
   }
@@ -111,7 +117,8 @@ function engineChild(argv, exe) {
     typeof title === "string" &&
     `${title} `.startsWith(`${exe} -contentproc `) &&
     argv.slice(1).every(arg => arg === "") &&
-    !isFile(title)
+    !isFile(title) &&
+    (Number(flags) & FORKED_NO_EXEC) !== 0 // not a number: 0, and the process stays the engine
   );
 }
 
@@ -209,13 +216,13 @@ function executablePath(target) {
 }
 
 /** Whether a process that started after the lock was made (at `started`, in ms) is a later one: not this profile's
-    engine. Any other executable is this profile's when its command line names the folder: as an argument of its own,
-    or as the value of its first `--profile=` (#1074 review). */
-async function laterProcess(pid, path, started) {
+    engine. `fields`: its /proc/<pid>/stat (statFields). Any other executable is this profile's when its command line
+    names the folder: as an argument of its own, or as the value of its first `--profile=` (#1074 review). */
+async function laterProcess(pid, path, started, fields) {
   const exe = executablePath(file(`/proc/${pid}/exe`).target);
   const argv = await commandLine(pid);
   if (ENGINE_NAMES.has(PathUtils.filename(exe))) {
-    return engineChild(argv, exe) || anotherProfilesEngine(argv, path, pid, started);
+    return engineChild(argv, exe, fields[6]) || anotherProfilesEngine(argv, path, pid, started);
   }
   return !argv.includes(path) && profileArgument(argv) !== path;
 }
@@ -254,7 +261,7 @@ export async function engineOnProfile(path) {
     if (!(started > made + SLACK_MS)) {
       return true; // NaN (a field that is not a number) is never after
     }
-    return !(await laterProcess(pid, path, started));
+    return !(await laterProcess(pid, path, started, fields));
   } catch {
     // Gone meanwhile (reaped since it was seen, and its /proc files with it): no engine (#1074 review).
     try {

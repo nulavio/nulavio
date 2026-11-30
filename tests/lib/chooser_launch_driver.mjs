@@ -234,6 +234,7 @@ async function procFile(path, maxBytes) {
     if (what === "stat") {
       const ticks = Math.round((BOOT_AGE - held.age) / 10);
       const after = Array.from({ length: 16 }, () => "0"); // fields 4 to 19
+      after[5] = String(held.flags ?? 0); // field 9, the flags: PF_FORKNOEXEC (0x40) for a fork server's child
       text = `4242 (${held.comm}) ${held.state} ${after.join(" ")} ${held.threads} 0 ${ticks} 0 0\n`;
     } else if (what === "cmdline") {
       text = held.argv.map(arg => `${arg}\0`).join("");
@@ -429,9 +430,13 @@ const PROCESSES = {
     holds: PERSONAL_LOSSY,
   },
   // #1074 round 2. A fork server's child, retitled to its command line as one string that starts with its own
-  // executable's path: a browser's child. The same string that is a file: an engine run by that path, kept.
-  fork_child: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [TITLE] },
-  title_file: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [TITLE] },
+  // executable's path, forked with no exec since (flags: PF_FORKNOEXEC): a browser's child. The same string that is a
+  // file: an engine run by that path, kept.
+  fork_child: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [TITLE], flags: 0x40 },
+  title_file: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [TITLE], flags: 0x40 },
+  // #1074 round 3. The same string, no file now (an engine run with no argument by a file of that name, removed
+  // since), from a process that ran exec: an engine, kept.
+  title_exec: { comm: "nulavio-bin -co", state: "S", threads: 60, age: later, exe: ENGINE, argv: [TITLE] },
   // An engine run with no argument by a path holding " -contentproc " that is not its executable's: a relative one, and
   // one whose executable an update removed since. No child: kept.
   relative_title: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: INSTALLED, argv: ["./my -contentproc build/nulavio-bin"] },
@@ -641,6 +646,7 @@ const cases = {
   // #1074 round 2.
   staged_plain_fork_child: () => launch({ staged: true, settle: undone, engine: "fork_child" }),
   staged_plain_title_file: () => launch({ staged: true, settle: undone, engine: "title_file" }),
+  staged_plain_title_exec: () => launch({ staged: true, settle: undone, engine: "title_exec" }),
   staged_plain_relative_title: () => launch({ staged: true, settle: undone, engine: "relative_title" }),
   staged_plain_removed_title: () => launch({ staged: true, settle: undone, engine: "removed_title" }),
   staged_plain_stale_other: () => launch({ staged: true, settle: undone, engine: "stale_other" }),
