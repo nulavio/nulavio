@@ -41,3 +41,5 @@ nulavio-chooser-agent-headline = An agent uses this window
 nulavio-chooser-agent-window = Open other profiles from one of your own windows. Nothing was changed.
 nulavio-chooser-migrating-headline = Protecting this profile is not finished
 nulavio-chooser-migrating = Its files are still set aside: a protection is running, or one was stopped and could not be settled now. It is not started until that is done. Try again in a moment.
+nulavio-chooser-staging-refused-headline = This profile was not opened
+nulavio-chooser-staging-refused = { $entry } is not this profile's files set aside by a protection (it is a file, a link, or a folder that is another user's or mounted), so it was not used. Nothing was changed. Move it away (or unmount it), then open the profile again.

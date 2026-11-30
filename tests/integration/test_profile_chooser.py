@@ -672,7 +672,14 @@ class ProfileChooserTest(unittest.TestCase):
                         said = harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30)
                         self.assertTrue(said, "nothing was said")
                         notice = self.dialog()
-                        expected = (self.word("migrating-headline"), self.word("migrating"))
+                        # #1069: which entry, and that moving it away lets the profile open, not "migrating".
+                        said = self.call(
+                            "return new Localization(['nulavio/chooser.ftl'])"
+                            ".formatValue('nulavio-chooser-staging-refused', {entry: args[0]});",
+                            str(staging),
+                        )
+                        self.assertIn(str(staging), said)
+                        expected = (self.word("staging-refused-headline"), said)
                         self.assertEqual((notice["headline"], notice["status"]), expected)
                         self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
                         self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))

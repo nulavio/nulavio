@@ -2745,7 +2745,7 @@ class VaultFolderTest(StorageCase):
         # root, which passed the lstat checks of #1032. Without the marker of a complete copy the undo deleted P and
         # P.vault before the rename of a mount point failed (EBUSY); with it, the "finished" branch deleted the files
         # inside the mounted file system. A protection never makes a mount point there (the rename of one fails), so
-        # anything mounted there is refused as anything else is (UnsafeStaging, "storage-failed"), before the lock is
+        # anything mounted there is refused as anything else is (UnsafeStaging, "staging-refused"), before the lock is
         # asked for and again under it, and P, P.vault, the marker and the entry are left as they are. Only the mount
         # table's mount point field is read: no type, source or id (#1017). A table that cannot be read is no proof
         # that nothing is mounted there: refused too.
@@ -2775,7 +2775,9 @@ class VaultFolderTest(StorageCase):
                         context = mock.patch.object(storage, "mountinfo_lines", side_effect=unreadable)
                     with context, self.assertRaises(storage.StorageError) as ctx:
                         call(prof.path)
-                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    # A mount there is not a protection's ("staging-refused", #1069); a table that cannot be read says
+                    # nothing of the folder, which may be the protection's own: not one to move away on a guess.
+                    self.assertEqual(ctx.exception.code, "staging-refused" if table == "a mount" else "storage-failed")
                     self.assertEqual(fusermount, [])
                     self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
                     self.assertEqual((prof.path / "kept.txt").read_text(), "the folder P")
@@ -3746,7 +3748,7 @@ class InterruptedMigrationTest(StorageCase):
         # #1032: the undo took whatever was at P.plaintext-migrating for the profile's files set aside by an interrupted
         # protection: a file or a link a restore or a sync tool left there had P deleted and put in its place by the
         # next `nulavio run`, unlock or `status`. encrypt_existing() only makes a folder of the user's there. Anything
-        # else is refused under the migration lock ("storage-failed"), and P and the entry are left as they are. A link
+        # else is refused under the migration lock ("staging-refused", #1069), and P and the entry are left as they are. A link
         # that leads nowhere is read with lstat, as the Shell's readers read it: refused too, not taken for nothing.
         calls = {
             "the settling itself": lambda path: storage.recover_interrupted(path),
@@ -3763,13 +3765,15 @@ class InterruptedMigrationTest(StorageCase):
                     path, staging, read, before, context = self._beside(f"kept-{number}", kind)
                     with context, self.assertRaises(storage.StorageError) as ctx, contextlib.redirect_stderr(io.StringIO()):
                         call(path)
-                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    # A code of its own since #1069, with the entry that is refused, for the person to move it away.
+                    self.assertEqual(ctx.exception.code, "staging-refused")
                     self.assertIsInstance(ctx.exception, storage.UnsafeStaging)
+                    self.assertEqual(ctx.exception.entry, staging)
                     self.assert_kept(path, staging, read, before)
 
     def test_anything_but_a_folder_of_the_users_is_not_finished_either(self):
         # With the marker of a complete copy in P.vault, the staged copy is deleted ("finished"): only a folder of the
-        # user's is. Anything else is refused ("storage-failed") and left, and so is the marker. On main, rmtree failed on
+        # user's is. Anything else is refused ("staging-refused") and left, and so is the marker. On main, rmtree failed on
         # a file or a link with an error that was not the Vault's own (deleting nothing), and a link that leads nowhere
         # was taken for nothing there.
         for number, kind in enumerate(self.KINDS):
@@ -3780,7 +3784,7 @@ class InterruptedMigrationTest(StorageCase):
                 (root / storage.MIGRATED).write_text("")
                 with context, self.assertRaises(storage.StorageError) as ctx:
                     storage.recover_interrupted(path)
-                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertEqual(ctx.exception.code, "staging-refused")
                 self.assertTrue((root / storage.MIGRATED).exists())
                 self.assert_kept(path, staging, read, before)
 
@@ -3913,6 +3917,83 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(storage.recover_interrupted(path), "undone")
         self.assertFalse(os.path.lexists(self.staging(path)))
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    # -- #1069: the refusal names the entry, for the person to move it away ------------------------------------------
+
+    def test_nulavio_run_and_vault_status_name_the_refused_entry_in_one_line(self):
+        # #1069: since #1032 a plain profile with a link that leads nowhere (or a file) at P.plaintext-migrating is
+        # refused, and `nulavio run` and `nulavio vault status` said only "the profile's encrypted storage could not be
+        # opened or checked": nothing told the person which entry to move away. They say it now, in one line, with the
+        # entry as bash reads it back and what it is; the helper answers the code of its own, which the Shell words.
+        from nulavio_launcher import cli as launcher_cli
+
+        for kind, what in (("link that leads nowhere", "a link"), ("file", "a file")):
+            with self.subTest(kind):
+                name = "dangling" if kind.startswith("link") else "filed"
+                prof = profile.create(name)
+                staging = self.staging(prof.path)
+                if kind == "file":
+                    staging.write_text("a file a sync tool left")
+                else:
+                    staging.symlink_to(self.tmp / f"{name}-gone")
+                said = vault_cli.MESSAGES["staging-refused"].format(entry=profile.shell_quoted(staging), what=what)
+                self.assertNotIn("\n", said)
+                self.assertIn(f"{profile.shell_quoted(staging)} is {what}", said)
+                self.assertIn("move it away", said)
+
+                stderr = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, self.fake_engine()),
+                    mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = launcher_cli.main(["run", "--profile", name])
+                self.assertEqual((code, run.call_count), (1, 0))
+                self.assertEqual(stderr.getvalue(), f"nulavio: {said}\n")
+
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=name, path=None, json=False))
+                self.assertEqual((code, stderr.getvalue()), (1, f"nulavio: {said}\n"))
+
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False))
+                self.assertEqual(code, 1)
+                self.assertIn(f"{name:16} {said}\n", out.getvalue())
+
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+                item = next(i for i in json.loads(out.getvalue()) if i["profile"] == name)
+                self.assertEqual(item, {"profile": name, "error": "staging-refused", "entry": str(staging), "what": what})
+
+                out = io.StringIO()
+                request = io.StringIO(json.dumps({"op": "status", "path": str(prof.path)}))
+                with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+                    vault_cli._api(argparse.Namespace())
+                self.assertEqual(json.loads(out.getvalue()), {"error": "staging-refused"})
+                self.assertTrue(os.path.lexists(staging))
+                staging.unlink()
+
+    def test_an_entry_that_cannot_be_looked_up_is_not_said_to_be_moved_away(self):
+        # #1069: only an entry that is known not to be a protection's is named for moving away. One whose look-up fails
+        # (EIO) may be the protection's own folder: the generic words stay, as the helper's "storage-failed" does.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof = profile.create("eio")
+        staging = self.staging(prof.path)
+        staging.symlink_to(self.tmp / "eio-gone")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+            self._failing_lookup(staging),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", "eio"])
+        self.assertEqual((code, run.call_count), (1, 0))
+        self.assertEqual(stderr.getvalue(), f"nulavio: {vault_cli.MESSAGES['storage-failed']}\n")
 
 
 INTERRUPTED_REKEY = """
