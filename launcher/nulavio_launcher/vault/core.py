@@ -206,15 +206,17 @@ def _drop_stale_backup(path: Path, meta: dict) -> None:
     """Remove a .bak older than vault.json: versions up to 160.0-0.1 kept the previous
     file there, with envelopes that had been removed or replaced (audit V2).
 
-    A copy that is no older one Nulavio wrote is left in place, never an error: a generation of JSON 1e309 (infinity)
-    raises OverflowError from int(), and one nested too deep for the JSON decoder RecursionError (#1024). `load()`
-    never uses such a copy: it does not parse, or its generation is no whole number."""
+    A copy that is no older one Nulavio wrote is left in place, never an error: one nested too deep for the JSON
+    decoder (RecursionError, #1024), or one whose generation is no whole number, such as JSON 1e309 (infinity), 0.5 or
+    "0", which int() rounded or read as a lower one, and so deleted (#1024 review). `load()` never uses such a copy: it
+    does not parse, or its generation is no whole number."""
     backup = path.with_suffix(path.suffix + ".bak")
     try:
         old = json.loads(backup.read_text(encoding="utf-8"))
-        if int(old.get("generation", 0)) < int(meta.get("generation", 0)):
+        generation = _generation(old)
+        if generation is not None and generation < _generation(meta):
             backup.unlink()
-    except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         pass
 
 
@@ -269,7 +271,14 @@ class Vault:
         for candidate in (path, path.with_suffix(path.suffix + ".bak")):
             try:
                 meta = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, ValueError, RecursionError):  # nested too deep for the decoder: does not parse (#1024)
+            except RecursionError:
+                # Nested too deep for the decoder (#1024): neither a crash nor save() writes such a vault.json, and
+                # nothing in it says which profile, generation or format it was, so no copy is checked against it to
+                # stand in for it (#1024 review): it is unreadable. A copy like that is only one that does not parse.
+                if candidate == path:
+                    raise VaultError("unreadable", str(path)) from None
+                continue
+            except (OSError, ValueError):
                 continue
             if not isinstance(meta, dict) or meta.get("format") != FORMAT:
                 continue

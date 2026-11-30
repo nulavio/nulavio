@@ -1285,25 +1285,66 @@ class UpgradeTest(VaultTestCase):
                 loaded.unlock_password(PASSWORD)
                 self.assertTrue(loaded.unlocked)
 
-    def test_a_key_file_nested_too_deep_to_parse_reads_as_damaged(self):
-        # #1024: a vault.json nested too deep for the JSON decoder raised RecursionError out of load, not caught as a
-        # file that does not parse, so `nulavio vault status` stopped with a traceback. It is damaged: its good copy
-        # is used, and with no copy the profile reads as unreadable.
+    def test_a_key_file_nested_too_deep_to_parse_is_unreadable(self):
+        # #1024: a vault.json nested too deep for the JSON decoder raised RecursionError out of load, so `nulavio vault
+        # status` stopped with a traceback. Neither a crash nor Nulavio writes such a file (save() replaces the whole
+        # file; a torn one does not parse as ValueError), and nothing in it can be read to check a copy against: its
+        # profile, its generation, its format (round-1 review). So the profile reads as unreadable, and no copy stands
+        # in for it, neither its own good copy nor an older one nor another profile's.
         vault, _, _ = self.new_vault(recovery=True)
         vault.save()
-        good = vault.path.read_text()
+        good = json.loads(vault.path.read_text())
         backup = vault.path.with_suffix(".json.bak")
+        copies = {
+            "its good copy": json.dumps(good),
+            "an older copy": json.dumps(dict(good, generation=0)),
+            "another profile's copy": json.dumps(dict(good, profile_id="0" * 32)),
+            "no copy": None,
+        }
         for name, text in (("a list", "[" * 100000), ("inside the key file", '{"format": ' + "[" * 100000)):
-            with self.subTest(name):
-                vault.path.write_text(text)
-                backup.write_text(good)
-                kept = Vault.load(vault.path)
-                self.assertTrue(kept.from_backup)
-                self.assertEqual(kept.profile_id, vault.profile_id)
-                backup.unlink()
-                with self.assertRaises(VaultError) as ctx:
-                    Vault.load(vault.path)
-                self.assertEqual(ctx.exception.code, "unreadable")
+            for copy_name, copy in copies.items():
+                with self.subTest(name, copy=copy_name):
+                    vault.path.write_text(text)
+                    if copy is None:
+                        backup.unlink(missing_ok=True)
+                    else:
+                        backup.write_text(copy)
+                    with self.assertRaises(VaultError) as ctx:
+                        Vault.load(vault.path)
+                    self.assertEqual(ctx.exception.code, "unreadable")
+                    if copy is not None:
+                        self.assertEqual(backup.read_text(), copy)
+
+    def test_a_copy_with_no_whole_generation_is_kept_next_to_a_good_key_file(self):
+        # #1024 review, round 1: with a good vault.json, load drops a .bak older than it (audit V2), comparing with
+        # int(), which rounded a hand-restored copy's generation 0.5 down to 0 and read "0" as 0, so such a copy was
+        # deleted. A generation that is no whole number is no copy Nulavio wrote: it is kept, as the copy with 1e309
+        # is, and never used. A copy with a lower whole generation, or none (versions up to 160.0-0.1), is still
+        # removed, and one as new is kept.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        self.assertEqual(good["generation"], 2)
+        backup = vault.path.with_suffix(".json.bak")
+        without = {k: v for k, v in good.items() if k != "generation"}
+        cases = (
+            ("0.5", dict(good, generation=0.5), True),
+            ("1.5", dict(good, generation=1.5), True),
+            ('"0"', dict(good, generation="0"), True),
+            ("true", dict(good, generation=True), True),
+            ("-1", dict(good, generation=-1), True),
+            ("as new", good, True),
+            ("1", dict(good, generation=1), False),
+            ("none", without, False),
+        )
+        for name, copy, kept in cases:
+            with self.subTest(generation=name):
+                vault.path.write_text(json.dumps(good))
+                backup.write_text(json.dumps(copy))
+                loaded = Vault.load(vault.path)
+                self.assertFalse(loaded.from_backup)
+                self.assertEqual(backup.exists(), kept)
 
     def test_a_version_nested_deep_is_refused_as_unsupported(self):
         # #1024: a vault.json that parses, with a version or suite nested just shallow enough for the JSON decoder,
