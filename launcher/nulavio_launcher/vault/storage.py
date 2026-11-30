@@ -78,6 +78,43 @@ class EngineOnProfile(StorageError):
         )
 
 
+class UnsafeStaging(StorageError):
+    """What is at P.plaintext-migrating is not a protection's staged files (#1032): a link (one that leads nowhere
+    too), a file, or a folder of another user's. encrypt_existing() only ever makes a folder of the user's there, by
+    renaming the profile's folder; anything else, taken for that, had the undo delete P and put the entry in its
+    place. "storage-failed", and P and the entry are left as they are. Only a lock request or the watcher goes on past
+    it (profiles.container's `closing`)."""
+
+    def __init__(self, what: str):
+        super().__init__(
+            "storage-failed",
+            f"protecting this profile was interrupted, and {what} is where its files were set aside: it is not taken "
+            "for them, and nothing was changed",
+        )
+
+
+def _staged_folder(staging: Path) -> bool:
+    """Whether a protection's staged files are at `staging` (#1032): False when nothing is there, True for a real
+    folder of this user's; UnsafeStaging for anything else. Read with lstat, so a link is seen as one, a link that leads
+    nowhere too, as the Shell's readers see it (NulavioProfiles' #staging, the chooser's staging()).
+
+    What it does not do: hold the folder for the caller, who goes on by its path. Only a process of the user's could
+    put something else there in between, and that is out of the threat model (TB6), as for Container.check_root()."""
+    try:
+        st = os.lstat(staging)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise UnsafeStaging(f"an entry that cannot be read ({type(exc).__name__})") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise UnsafeStaging("a link")
+    if not stat.S_ISDIR(st.st_mode):
+        raise UnsafeStaging("a file")
+    if st.st_uid != os.getuid():
+        raise UnsafeStaging("a folder of another user's")
+    return True
+
+
 class UnsafeVaultPath(StorageError, paths.UnsafePathError):
     """P.vault, or a file in it, that the Vault would follow to another folder or share with another file (I9, #841).
     A StorageError ("storage-failed") for the helper's answer and `nulavio vault`; a paths.UnsafePathError for the
@@ -994,16 +1031,21 @@ def recover_interrupted(path: Path) -> str | None:
     too, as one that may name an engine (#1043 review), except through the protection's own volume left with no daemon
     (ENOTCONN), which nothing can use: undone, as on main. One that starts after this look is not seen (#1037).
     Finishing deletes only the staged copy, which no engine uses.
+
+    Only a real folder of the user's at P.plaintext-migrating is settled, finished or undone (#1032): the undo took a
+    file or a link there for the profile's files, deleted P and put that entry in its place. Anything else is refused
+    (UnsafeStaging, "storage-failed"), under the migration lock, and P and the entry are left as they are. Read with
+    lstat: a link that leads nowhere is an entry there too, and the Shell's readers refuse it the same way.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
-    if not staging.exists():
+    if not os.path.lexists(staging):
         return None
     fd = _migration_lock(path, wait=False)
     if fd is None:
         return None  # another process is migrating it now
     try:
-        if not staging.exists():
+        if not _staged_folder(staging):
             return None
         # P.vault before its marker is believed (#952 review): through a link to another profile's folder, that
         # profile's marker would delete this profile's only copy of its files. Refused, the copy stays as it is.
@@ -1052,7 +1094,7 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
         # Under the lock: a second run that waited for it must see what the first one made. Checked
         # before, both passed; the second then wrote its key file over the first's and, when making
         # the volume failed, removed the folder that held the only copy of the profile's files.
-        if staging.exists():
+        if os.path.lexists(staging):  # a link that leads nowhere too (#1032): the rename below would fail on it
             raise StorageError("exists", str(staging))
         # Before the key file is looked for or written there (#841): one put back 0644 is made 0700 first, or the
         # look for the key file fails (#952 review, round 2).

@@ -207,11 +207,16 @@ globalThis.Cc = {
         this.path = path;
       },
       normalize() {},
+      // As the engine's nsLocalFileUnix: exists() is access(F_OK), which follows a link (one that leads nowhere is
+      // not found); isSymlink() is lstat, which reads the link itself and throws when nothing is there.
       exists() {
-        return state.files.has(this.path);
+        return state.files.has(this.path) && state.files.get(this.path) !== "dangling";
       },
       isSymlink() {
-        return state.files.get(this.path) === "link";
+        if (!state.files.has(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
+        }
+        return ["link", "dangling"].includes(state.files.get(this.path));
       },
       isDirectory() {
         return ["folder", "link"].includes(state.files.get(this.path));
@@ -315,6 +320,8 @@ const cases = {
   // Not a folder at P.plaintext-migrating: not a protection's, and not handed to the helper's undo (#1028 review).
   staged_file: () => launch({ staged: "file" }),
   staged_link: () => launch({ staged: "link" }),
+  // A link that leads nowhere is an entry there too, read with lstat as the launcher reads it (#1032).
+  staged_dangling: () => launch({ staged: "dangling" }),
   // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
   // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),

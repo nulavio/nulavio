@@ -120,13 +120,19 @@ async function lockState(path) {
  * anything else. A folder there is the profile's files set aside by a protection that was started and not settled
  * (storage.encrypt_existing). Its folder then reads as plain before `P.vault` is written, as unlocked while the copy's
  * volume stays mounted after a killed launcher (#1023), and as unreadable before its key file is: none may be started
- * as it reads. Anything else there is not a protection's, and the helper's undo would take it for the profile's files.
+ * as it reads. Anything else there is not a protection's: the launcher refuses it ("storage-failed", #1032), and it is
+ * not handed to the helper. A link that leads nowhere is an entry there too ("other"), as the launcher reads it with
+ * lstat: `exists()` follows links (access(F_OK)), `isSymlink()` does not (lstat), and throws when nothing is there.
  */
 function staging(path) {
   const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
   file.initWithPath(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
   if (!file.exists()) {
-    return null;
+    try {
+      return file.isSymlink() ? "other" : null;
+    } catch {
+      return null; // nothing there at all
+    }
   }
   return !file.isSymlink() && file.isDirectory() ? "folder" : "other";
 }
