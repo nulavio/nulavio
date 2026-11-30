@@ -92,7 +92,7 @@ class ClientInput(io.BytesIO):
     def readline(self, *args):
         line = super().readline(*args)
         if not line and self.server is not None:
-            wait_for(lambda: self.server._jobs.empty() and not self.server._cancels)
+            wait_for(lambda: not self.server._jobs and not self.server._cancels)
         return line
 
 
@@ -6184,6 +6184,145 @@ class DisconnectTest(Home):
         self.assertFalse(thread.is_alive())
         self.assertEqual(calls, [1])
         self.assertLessEqual(server._backlog, 2000)
+
+    # #1036: calls pipelined behind the one in progress.
+
+    def pipelined(self, bridge) -> tuple[mcp.Server, threading.Thread, io.BufferedWriter, io.BytesIO]:
+        """A server reading a pipe the test writes to, answering into a BytesIO, running on its own thread."""
+        server_in_r, server_in_w = os.pipe()
+        out = io.BytesIO()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(thread.join, 10)  # after the end of stdin below (cleanups run last first), also on a failure
+        self.addCleanup(writer.close)
+        thread.start()
+        return server, thread, writer, out
+
+    @staticmethod
+    def send(writer, *messages) -> None:
+        writer.write(b"".join(json.dumps(message).encode() + b"\n" for message in messages))
+        writer.flush()
+
+    @staticmethod
+    def answers(out: io.BytesIO) -> dict:
+        return {message.get("id"): message for message in map(json.loads, out.getvalue().splitlines())}
+
+    def test_calls_queued_behind_the_one_in_progress_are_bounded_by_count(self):
+        calls: list = []
+
+        class Waiting(FakeBridge):
+            def call(self, name, arguments, cancel):
+                calls.append(arguments.get("n"))
+                if arguments.get("n") == 1:
+                    self.started.set()
+                    cancel.wait()  # in progress (the person's answer, a long navigation) until the end of stdin, however slow
+                return {"content": [{"type": "text", "text": "done"}], "isError": False}
+
+        bridge = Waiting()
+        self.enterContext(mock.patch.object(mcp, "QUEUED_CALLS", 4))
+        server, thread, writer, out = self.pipelined(bridge)
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(bridge.started.wait(5))
+        # While call 1 waits, the client pipelines ten more calls, then a ping: the reader answers it, never waiting.
+        self.send(writer, *[req(n, "tools/call", {"name": "session_state", "arguments": {"n": n}}) for n in range(2, 12)],
+                  req(99, "ping"))  # fmt: skip
+        self.assertTrue(wait_for(lambda: 99 in self.answers(out)), "the reader stopped reading")
+        self.assertEqual(len(server._jobs), 4)
+        self.assertEqual(server._queued, 4)
+        self.assertEqual(sorted(server._cancels), [1, 2, 3, 4, 5])
+        answers = self.answers(out)
+        for n in range(6, 12):
+            self.assertEqual(answers[n]["error"]["code"], mcp.BUSY, answers[n])
+            self.assertEqual(answers[n]["error"]["data"], {"maxQueuedCalls": 4, "maxQueuedBytes": mcp.QUEUED_BYTES})
+        self.assertFalse(set(answers) & {1, 2, 3, 4, 5})
+        writer.close()  # the client's stdin ends with call 1 in progress and four calls queued
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertTrue(bridge.closed)
+        self.assertEqual(calls, [1])  # the queued calls never started
+        self.assertFalse(set(self.answers(out)) & {1, 2, 3, 4, 5})
+        self.assertEqual((server._queued, server._queued_bytes), (0, 0))
+
+    def test_calls_queued_behind_the_one_in_progress_are_bounded_by_bytes_and_free_their_place(self):
+        class Held(FakeBridge):
+            def call(self, name, arguments, cancel):
+                self.started.set()
+                self.release.wait()  # in progress until the test releases it, however slow the test
+                self.calls.append((name, arguments))
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        bridge = Held()
+        bridge.release.clear()
+        self.enterContext(mock.patch.object(mcp, "QUEUED_BYTES", 1000))
+        server, thread, writer, out = self.pipelined(bridge)
+        self.addCleanup(bridge.release.set)  # before the end of stdin, which waits for the call in progress
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(bridge.started.wait(5))
+        large = req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2, "pad": "x" * 3000}})
+        # One call alone always queues, larger than QUEUED_BYTES as it is; nothing more fits behind it.
+        self.send(writer, large, req(3, "tools/call", {"name": "session_state", "arguments": {"n": 3}}),
+                  req(4, "tools/call", {"name": "session_state", "arguments": {"n": 4, "pad": "y" * 3000}}),
+                  req(90, "ping"))  # fmt: skip
+        self.assertTrue(wait_for(lambda: 90 in self.answers(out)), "the reader stopped reading")
+        answers = self.answers(out)
+        self.assertEqual([answers[n]["error"]["code"] for n in (3, 4)], [mcp.BUSY, mcp.BUSY])
+        self.assertNotIn(2, answers)
+        self.assertEqual(len(server._jobs), 1)
+        self.assertEqual((server._queued, server._queued_bytes), (1, len(json.dumps(large)) + 1))
+        # The queued call is cancelled and call 1 ends: the worker takes the cancelled one, which frees its place.
+        self.send(writer, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}})
+        self.assertTrue(wait_for(lambda: server._cancels[2].is_set()))
+        bridge.release.set()
+        self.assertTrue(wait_for(lambda: 1 in self.answers(out)))
+        self.assertTrue(wait_for(lambda: (server._queued, server._queued_bytes) == (0, 0)), "a cancelled call kept its place")
+        self.send(writer, *[req(n, "tools/call", {"name": "session_state", "arguments": {"n": n}}) for n in (5, 6)])
+        self.assertTrue(wait_for(lambda: {5, 6} <= set(self.answers(out))))
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertTrue(bridge.closed)
+        answers = self.answers(out)
+        self.assertEqual([arguments["n"] for _, arguments in bridge.calls], [1, 5, 6])
+        self.assertNotIn(2, answers)
+        self.assertTrue(all("result" in answers[n] for n in (1, 5, 6)), answers)
+
+    def test_a_call_taken_by_the_worker_frees_its_place_in_the_same_step(self):
+        # Round 3 of the review of #1063: the worker took a call off the queue and released its place a step later, so
+        # a call read in between was refused with no call waiting. Taking and releasing are now one step under the lock
+        # the reader checks: with that lock held, the count always matches the calls actually waiting.
+        class Held(FakeBridge):
+            def call(self, name, arguments, cancel):
+                if arguments.get("n") == 1:
+                    self.started.set()
+                    self.release.wait()  # in progress until the test releases it, however slow the test
+                self.calls.append(arguments.get("n"))
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        bridge = Held()
+        bridge.release.clear()
+        self.enterContext(mock.patch.object(mcp, "QUEUED_CALLS", 1))
+        server, thread, writer, out = self.pipelined(bridge)
+        self.addCleanup(bridge.release.set)  # before the end of stdin, which waits for the call in progress
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(bridge.started.wait(5))
+        self.send(writer, req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2}}), req(90, "ping"))
+        self.assertTrue(wait_for(lambda: 90 in self.answers(out)), "the reader stopped reading")
+        self.assertEqual((len(server._jobs), server._queued), (1, 1))
+        with server._queued_lock:  # what the reader holds while it checks the counts
+            bridge.release.set()
+            self.assertTrue(wait_for(lambda: 1 in self.answers(out) and 1 not in server._cancels), "call 1 did not end")
+            # The worker now goes for call 2. Whatever it has done, the count it left is the calls still waiting.
+            self.assertFalse(wait_for(lambda: server._queued != len(server._jobs), 1.0), "a taken call kept its place")
+        self.assertTrue(wait_for(lambda: (server._queued, server._queued_bytes) == (0, 0)))
+        self.send(writer, req(3, "tools/call", {"name": "session_state", "arguments": {"n": 3}}))
+        self.assertTrue(wait_for(lambda: {2, 3} <= set(self.answers(out))))
+        answers = self.answers(out)
+        self.assertTrue(all("result" in answers[n] for n in (1, 2, 3)), answers)
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertEqual(bridge.calls, [1, 2, 3])
 
     def test_a_ping_answer_that_meets_a_closed_stdout_ends_the_session_without_more_input(self):
         class Closed(io.BytesIO):
