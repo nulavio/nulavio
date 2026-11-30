@@ -69,7 +69,8 @@ def run(cmd: list[str], stdin: str = "", env: dict | None = None, timeout: float
 
 
 CONFIRM_WAIT = 15.0  # how long the watcher waits for a dialog it confirmed to close
-LAST_LOOK = 1.0  # the part of that wait kept for the look after it (#1034, point 3)
+LAST_LOOK = 1.0  # the end of that wait: a look before it ends by then, and only a look in it says "stayed open" (#1034)
+SHORTEST_LOOK = 0.1  # no look of that wait is started with less time than this (round 1 of #1044)
 
 
 class DialogWatcher(threading.Thread):
@@ -116,9 +117,12 @@ class DialogWatcher(threading.Thread):
         at (#1015, point 7; round 1 of #1030). One that times out or cannot start also ends the key presses: it is kept
         in `keys_failed[wid]`, and the dialog's action then says so instead of "confirmed" (round 2 of #1030).
 
-        The wait has one deadline, `CONFIRM_WAIT` after the keys: the looks during it end `LAST_LOOK` before that, and
-        the look after it gets what is left, so the watcher records the dialog's outcome by that deadline and goes on
-        (#1034, point 3)."""
+        The wait has one deadline, `CONFIRM_WAIT` after the keys, and the watcher records the dialog's outcome by then
+        and goes on (#1034, point 3). It looks until that deadline (round 1 of #1044): a pause never runs past it, and
+        no look is started with less than `SHORTEST_LOOK` left. A look started earlier than that before the wait's
+        last `LAST_LOOK` ends when that last part starts, so a display that hangs early still leaves a look for it.
+        "stayed open" needs a look in that last part that saw the dialog, and says when that look ended; a display that
+        last answered before it is "outcome unknown"."""
         commands = [["xdotool", "windowfocus", "--sync", wid]]
         commands += [["xdotool", "type", "--window", wid, "--delay", "40", key] for key in keys[:-1]]
         commands += [["xdotool", "key", "--window", wid, keys[-1]]]
@@ -131,30 +135,26 @@ class DialogWatcher(threading.Thread):
         except (OSError, subprocess.SubprocessError) as exc:
             self.keys_failed[wid] = cmd[1]
             self.note(f"window {wid}: a key press failed: {exc!r}"[:200])
-        deadline = time.monotonic() + CONFIRM_WAIT
-        interval = 0.3
-        polls_end = deadline - LAST_LOOK - interval  # wait_until sleeps once more after the last poll
-
-        def closed():
-            left = polls_end - time.monotonic()
-            if left <= 0:  # wait_until looks once more after its time: that look is the one below
-                return False
-            current = self.query(timeout=left)
-            return current is not None and wid not in current
-
-        if harness.wait_until(closed, timeout=max(polls_end - time.monotonic(), 0.0), interval=interval):
-            outcome = "closed"
-        else:
-            # One more look decides, by what it shows: the dialog may have closed just after the wait's last poll.
-            left = deadline - time.monotonic()
-            if left > 0:
-                final = self.query(timeout=left)
-            else:  # a look during the wait ended past the deadline: none is started after it
-                final = None
-                self.note(f"window {wid}: no time left for the look after the wait")
-            outcome = "outcome unknown" if final is None else "closed" if wid not in final else "stayed open"
+        keys_done = time.monotonic()
+        deadline = keys_done + CONFIRM_WAIT
+        last_part = deadline - LAST_LOOK
+        seen_open = None  # when the last look that answered still saw the dialog, in seconds after the keys
+        while True:
+            now = time.monotonic()
+            current = self.query(timeout=last_part - now if last_part - now >= SHORTEST_LOOK else deadline - now)
+            if current is not None and wid not in current:
+                outcome = "closed"
+                break
+            if current is not None:
+                seen_open = time.monotonic() - keys_done
+            pause = min(0.3, deadline - time.monotonic() - SHORTEST_LOOK)
+            if pause <= 0:  # no time left for a pause and another look
+                saw_it_late = seen_open is not None and seen_open >= CONFIRM_WAIT - LAST_LOOK
+                outcome = "stayed open" if saw_it_late else "outcome unknown"
+                break
+            time.sleep(pause)
         said = {
-            "stayed open": f"still open {CONFIRM_WAIT:.0f} s after it was confirmed",
+            "stayed open": f"still open {seen_open or 0.0:.1f} s after it was confirmed",
             "outcome unknown": "outcome unknown: the X display could not be asked",
         }
         self.note(f"window {wid} {said.get(outcome, outcome)}")
@@ -711,14 +711,19 @@ def stop_watcher(watcher: DialogWatcher, timeout: float = 20) -> dict:
         watcher.stop.set()
     if watcher.is_alive():
         watcher.join(timeout=timeout)
-    running = watcher.is_alive()
-    if running:
+    if watcher.is_alive():
         watcher.note(f"watcher still running {timeout:.0f} s after it was told to stop: the timeline ends unfinished")
+    return watcher_report(watcher)
+
+
+def watcher_report(watcher: DialogWatcher) -> dict:
+    """What the watcher saw and did, for the report, as far as it has got: also after a stop that an interruption
+    ended, when the watcher may still run (round 1 of #1044)."""
     return {
         "keepassxc_windows_seen": sorted(watcher.titles),
         "dialog_actions": list(watcher.actions),
         "timeline": list(watcher.timeline),
-        "watcher_running_at_teardown": running,
+        "watcher_running_at_teardown": watcher.is_alive(),
     }
 
 
@@ -1023,26 +1028,37 @@ def main() -> int:
                     (teardown_errors if isinstance(exc, Exception) else interruptions).append(exc)
                     report.setdefault("teardown_errors", []).append(repr(exc)[:200])
 
-            def evidence_at_failure() -> None:
+            def diagnostics_at_failure() -> None:
                 # Read while KeePassXC, the proxy and the browser still run: after they are stopped below, the
                 # sockets are gone whatever happened (#815). A probe that fails is noted and the teardown goes on.
                 try:
                     report["diagnostics_at_failure"] = diagnostics(runtime, work)
                 except Exception as exc:
                     report["diagnostics_at_failure"] = {"error": repr(exc)[:200]}
-                if watcher is not None and watcher.screenshot:
-                    watcher.screenshot("at-failure")
+
+            def stop_watcher_and_report() -> None:
+                try:
+                    report.update(stop_watcher(watcher))
+                except BaseException:
+                    # What the watcher has got so far still goes in the report (round 1 of #1044).
+                    if watcher.is_alive():
+                        watcher.note("the watcher's stop was interrupted: the timeline ends unfinished")
+                    report.update(watcher_report(watcher))
+                    raise
 
             try:
                 if not completed or not passed(report["steps"]):
                     if keepassxc_started:
-                        attempt(evidence_at_failure)
+                        # Two steps: an interruption of the diagnostics still leaves the picture (round 1 of #1044).
+                        attempt(diagnostics_at_failure)
+                        if watcher is not None and watcher.screenshot:
+                            attempt(watcher.screenshot, "at-failure")
                     else:
                         # The sockets under XDG_RUNTIME_DIR and the temporary folder are not this run's then: on a
                         # desktop they are the user's own KeePassXC (#1034, point 5).
                         report["diagnostics_at_failure"] = {"skipped": "this run did not start KeePassXC"}
                 if watcher is not None:
-                    attempt(lambda: report.update(stop_watcher(watcher)))
+                    attempt(stop_watcher_and_report)
                 if session is not None:
                     attempt(session.cleanup)
                 for proc in reversed(procs):
