@@ -29,7 +29,8 @@ import { pathToFileURL } from "node:url";
 // engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once. exitOnSend: the profile's engine exits
 // as a command line is sent to it (it does not answer, and its process is gone). runningPaths: when set, only the
 // profiles at these paths answer the remote service (a command line with links for two destinations).
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), settle: null };
+// processes: pid -> what /proc says of it (ENGINE below), read by the real NulavioEngineLock (#1052).
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), settle: null };
 
 // The group's profiles, as each case starts with them (reset): a case's `status` may delete one meanwhile.
 const PROFILES = [
@@ -58,6 +59,7 @@ const service = {
     }
     if (state.exitOnSend) {
       state.files.delete("/proc/4242");
+      state.processes.delete(4242);
     }
     if (!state.running) {
       throw new Error("no running instance");
@@ -73,7 +75,11 @@ const service = {
   },
 };
 
+// The menus' reading of the engine's lock is the Shell's own module (#1052), run as it is against /proc below.
+const { engineOnProfile } = await import(new URL("NulavioEngineLock.sys.mjs", pathToFileURL(process.argv[4])).href);
+
 const stand = {
+  engineOnProfile,
   NulavioAgentNetwork: { driven: () => state.driven },
   profileLockState: async () => state.lock,
   SelectableProfileService: service,
@@ -162,13 +168,54 @@ globalThis.Cc = {
       isDirectory() {
         return ["folder", "link"].includes(state.files.get(this.path));
       },
+      normalize() {},
       get target() {
+        if (this.path.startsWith("/proc/")) {
+          return proc(this.path).held.exe;
+        }
         return state.targets.get(this.path) ?? "";
+      },
+      get lastModifiedTimeOfLink() {
+        return Date.now() - LOCK_AGE;
       },
     }),
   },
 };
-globalThis.IOUtils = { exists: async path => state.files.has(path) };
+// /proc as the engine's lock reader sees it (as tests/lib/profiles_launch_driver.mjs plays it): booted BOOT_AGE ms
+// ago, the lock made LOCK_AGE ms ago, and the profile's engine started before it, with the profile in its command line.
+const BOOT_AGE = 1e7;
+const LOCK_AGE = 6e5;
+const ENGINE_EXE = "/usr/lib64/nulavio/nulavio-bin";
+const proc = path => {
+  const [, pid, what] = /^\/proc\/(\d+)\/(\w+)$/.exec(path) ?? [];
+  const held = state.processes.get(Number(pid));
+  if (!held) {
+    throw new Error(`no such file: ${path}`);
+  }
+  return { held, what };
+};
+globalThis.IOUtils = {
+  exists: async path => state.files.has(path),
+  // /proc/uptime, /proc/<pid>/stat and /proc/<pid>/cmdline, as bytes, up to maxBytes.
+  read: async (path, { maxBytes } = {}) => {
+    let text;
+    if (path === "/proc/uptime") {
+      text = `${BOOT_AGE / 1000} 1234.5\n`;
+    } else {
+      const { held, what } = proc(path);
+      if (what === "stat") {
+        const ticks = Math.round((BOOT_AGE - held.age) / 10);
+        const after = Array.from({ length: 16 }, () => "0"); // fields 4 to 19
+        text = `4242 (nulavio-bin) S ${after.join(" ")} 60 0 ${ticks} 0 0\n`;
+      } else if (what === "cmdline") {
+        text = held.argv.map(arg => `${arg}\0`).join("");
+      } else {
+        throw new Error(`no stand-in for ${path}`);
+      }
+    }
+    return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
+  },
+};
 globalThis.PathUtils = {
   join: (...parts) => parts.join("/"),
   parent: path => path.split("/").slice(0, -1).join("/"),
@@ -330,11 +377,13 @@ function reset(conditions = {}) {
   }
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
+  state.processes = new Map();
   if (engine) {
     state.files.set(`${PROFILE}/lock`, "link");
     state.targets.set(`${PROFILE}/lock`, "127.0.1.1:+4242");
     if (engine === "running") {
       state.files.set("/proc/4242", "folder");
+      state.processes.set(4242, { age: LOCK_AGE + 5e3, exe: ENGINE_EXE, argv: [ENGINE_EXE, "--profile", PROFILE] });
     }
   }
 }
