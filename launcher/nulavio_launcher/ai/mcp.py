@@ -5,7 +5,7 @@ Dual-era, as the 2026-07-28 specification describes: modern clients send
 `server/discover`); legacy clients start with `initialize` (2025-11-25 and
 earlier) and get those semantics for the life of the process. Only the
 `tools` feature is offered. stdout carries protocol messages only; logs go
-to stderr, and never wait for a client that does not read it (log.py, #1035).
+to stderr, and never wait for a stderr pipe the client does not read (log.py, #1035).
 Tool calls run one at a time on a worker thread so `ping` and
 `notifications/cancelled` are answered while a call is in progress. Messages
 go out through a writer thread, so a client that stops reading stdout never
@@ -95,7 +95,7 @@ class Server:
         """The client can no longer be answered: every call is cancelled and none starts any more, as at the end of
         stdin. Called by the reader (backlog), it leaves its loop after the current line; called by the writer, the writer
         then ends the session itself (_end, which waits at most 30 s for the call in progress). The reason is logged
-        only after the end, and a log never waits for a stderr nobody reads (log.py, #1035)."""
+        only after the end, and a log never waits for a stderr pipe nobody reads (log.py, #1035)."""
         if not self._gone.is_set():
             self._why = why
             self._gone.set()

@@ -584,7 +584,7 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "ai_cmd", None) == "serve":
         from .ai.log import log
 
-        def report(message: str) -> None:  # its client may not read stderr: the line never waits for it (#1035)
+        def report(message: str) -> None:  # a stderr pipe its client leaves unread: the line never waits for it (#1035)
             log(f"nulavio: {message}")
 
     try:

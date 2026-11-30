@@ -55,7 +55,7 @@ def cmd(args: argparse.Namespace) -> int:
         return HANDLERS[args.ai_cmd](args)
     except registry.RegistryError as exc:
         if args.ai_cmd == "serve":
-            log(f"nulavio: {exc}")  # its client may not read stderr (#1035)
+            log(f"nulavio: {exc}")  # its client may leave its stderr pipe unread (#1035)
         else:
             print(f"nulavio: {exc}", file=sys.stderr)
         return 1

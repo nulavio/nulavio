@@ -8,13 +8,17 @@ writable does not block. A line that does not fit is dropped and counted, and th
 how many were lost. The descriptor's flags are never changed: O_NONBLOCK belongs to the open file description, which
 the client shares.
 
-What it does not cover: another process writing to the same pipe between the poll and the write could still make
-that one write wait. The Bridge's own children (the engine, the approval dialog) get /dev/null as their stderr.
+The line is encoded as the stream would (its encoding and error handler). A write cut short (a file at its size
+limit) counts the line as lost and keeps the earlier ones counted.
+
+What it covers: a pipe, which is what an MCP client gives its server, and a Unix stream socket. What it does not:
+a terminal whose other side nobody reads can still make a write wait after poll() calls it writable (#1049), and
+another process writing to the same pipe between the poll and the write could still make that one write wait. The
+Bridge's own children (the engine, the approval dialog) get /dev/null as their stderr.
 """
 
 from __future__ import annotations
 
-import contextlib
 import os
 import select
 import sys
@@ -27,28 +31,33 @@ _dropped = 0
 
 
 def log(text: str) -> None:
-    """Write one line to stderr if it fits now, else drop it. Never blocks on the reader and never raises."""
+    """Write one line to stderr if it fits now, else drop it. Never blocks on a pipe nobody reads and never raises."""
     stream = sys.stderr
     try:
         fd = stream.fileno()
-    except (AttributeError, OSError, ValueError):
-        # Not a file (None, or a test's StringIO): its own write, which a pipe nobody reads cannot block.
-        with contextlib.suppress(Exception):
+    except Exception:
+        # Not a file (None, a test's StringIO, a stream with no descriptor): its own write, which a pipe nobody reads
+        # cannot block. A stream that cannot take it (closed) loses the line, which is counted.
+        try:
             stream.write(text + "\n")
             stream.flush()
+        except Exception:
+            _count()
         return
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    errors = getattr(stream, "errors", None) or "backslashreplace"
     if not _lock.acquire(timeout=1):  # only if a write waited after all (another writer filled the pipe)
         _count()
         return
     try:
-        _write(fd, text)
+        _write(fd, text, encoding, errors)
     except Exception:
         _count()
     finally:
         _lock.release()
 
 
-def _write(fd: int, text: str) -> None:
+def _write(fd: int, text: str, encoding: str, errors: str) -> None:
     global _dropped
     poller = select.poll()
     poller.register(fd, select.POLLOUT)
@@ -59,14 +68,26 @@ def _write(fd: int, text: str) -> None:
     with _count_lock:
         dropped = _dropped
     note = f"nulavio-ai: {dropped} log line{'s' if dropped != 1 else ''} dropped: stderr was not read\n" if dropped else ""
-    head = note.encode()
-    body = (text + "\n").encode(errors="replace")
-    if len(head) + len(body) > LINE:
-        body = body[: LINE - len(head) - 1].decode(errors="ignore").encode() + b"\n"
-    os.write(fd, head + body)  # one write: no loop that would wait for the rest
+    head = _encode(note, encoding, errors)
+    end = _encode("\n", encoding, errors)
+    body = _encode(text, encoding, errors)
+    while len(head) + len(body) + len(end) > LINE:  # cut whole characters until it fits
+        text = text[: min(len(text) - 1, len(text) * (LINE - len(head) - len(end)) // len(body))]
+        body = _encode(text, encoding, errors)
+    data = head + body + end
+    if os.write(fd, data) < len(data):  # one write: no loop that would wait for the rest
+        _count()  # cut short: this line counts as lost, and the earlier ones stay counted
+        return
     if dropped:
         with _count_lock:
             _dropped -= dropped
+
+
+def _encode(text: str, encoding: str, errors: str) -> bytes:
+    try:
+        return text.encode(encoding, errors)
+    except (LookupError, UnicodeError):  # an encoding or handler the codecs do not know, or a strict one that fails
+        return text.encode("utf-8", "backslashreplace")
 
 
 def _count() -> None:
