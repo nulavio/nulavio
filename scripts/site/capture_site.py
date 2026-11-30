@@ -1066,6 +1066,17 @@ def cut() -> int:
     return 0
 
 
+def kept_files(old_files: list[dict], names: set[str], old_build: str | None, build: str) -> list[dict]:
+    """The entries of the earlier set that stay beside a run that makes `names`: every one the run does not make
+    again, less the landing's cuts of a picture it makes again (those follow their picture: cut_entries makes them
+    again from this run's). What stays must be of this run's build, or nothing is composed."""
+    kept = [f for f in old_files if f["file"] not in names and f.get("cut_of") not in names]
+    if kept and old_build != build:
+        # The manifest names one build for every capture, and the pages print it.
+        raise SystemExit(f"this run leaves {len(kept)} captures of build {old_build} in place: capture the whole set")
+    return kept
+
+
 NAME = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")  # a file name of words and hyphens: no separator, no dot
 RAW_FILE = re.compile(r"[0-9a-f]{20}\.png")
 
@@ -1090,10 +1101,7 @@ def compose(raw: Path) -> int:
     strips = strip_boxes(record["entries"])
     entries = [e for e in record["entries"] if not e.get("strip") or e["name"] in strips]  # the landing's states only
     names = {e["name"] + ".webp" for e in entries}
-    kept = [f for f in old.get("files", []) if f["file"] not in names]
-    if kept and old.get("buildid") != record["buildid"]:
-        # The manifest names one build for every capture, and the pages print it.
-        raise SystemExit(f"this run leaves {len(kept)} captures of build {old.get('buildid')} in place: capture the whole set")
+    kept = kept_files(old.get("files", []), names, old.get("buildid"), record["buildid"])
     files, staged, images = [], {}, {}
     for e in entries:
         image = Image.open(raw / e["raw"]).convert("RGB")
@@ -1131,7 +1139,7 @@ def compose(raw: Path) -> int:
         print(f"  {name}.webp {image.width}x{image.height} {len(data) // 1024} KiB", flush=True)
     # The landing's cuts follow the pictures they are cut from: made again from this run's, kept with a kept one.
     cuts, cut_bytes = cut_entries(files, lambda entry: images[entry["file"]])
-    kept = [f for f in kept if f["file"] not in {c["file"] for c in cuts} and f.get("cut_of") not in names]
+    kept = [f for f in kept if f["file"] not in {c["file"] for c in cuts}]
     files += cuts
     staged.update(cut_bytes)
     figures = {key: dict(by_locale) for key, by_locale in old.get("figures", {}).items()} if kept else {}
