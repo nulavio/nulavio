@@ -521,6 +521,17 @@ class ProfileChooserTest(unittest.TestCase):
         files = [f"file{i}.txt" for i in range(10)]
         launcher = Path(storage.__file__).resolve().parents[2]
 
+        def leave_nothing() -> None:
+            # A failure below must not leave an engine on the copy's volume, or the volume (whose gocryptfs daemon has
+            # the runner's HOME, not the session's) mounted: the engine first, then the volume by its mountpoint.
+            for pid in self.instances(path):
+                os.kill(pid, signal.SIGTERM)
+            harness.wait_until(lambda: not self.instances(path), timeout=30)
+            if box.mount_kinds()[0]:
+                box.unmount(lazy_after=True)
+
+        self.addCleanup(leave_nothing)
+
         def interrupt(how: str) -> None:
             for name in files:
                 (path / name).write_text(f"kept {name}")

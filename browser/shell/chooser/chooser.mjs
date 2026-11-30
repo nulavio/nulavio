@@ -21,7 +21,8 @@
    below), not asked of the Vault's tools: they are optional (gocryptfs, FUSE, libsodium), and a profile
    without a password opens the same with or without them. The one exception is a profile with an interrupted
    protection beside it (P.plaintext-migrating, #1023): the helper's `status` settles that first, as the launcher's
-   own commands do, and without the tools, or with the staged files still there afterwards, it is not started.
+   own commands do, and without the tools, or with the staged files still there afterwards, it is not started. That
+   folder is looked for first, and anything but a folder there is not handed to the helper: it is refused.
 
    It talks to the same Vault helper as the unlock page (NulavioVault.helper: `status`, `unlock`), and
    its words are the unlock page's, in Fluent (l10n/<locale>/nulavio/chooser.ftl). The phone is not
@@ -114,12 +115,19 @@ async function lockState(path) {
 }
 
 /**
- * Whether a protection of the profile was started and not settled: its files moved to `P.plaintext-migrating`
- * (storage.encrypt_existing) and still there. Its folder then reads as plain before `P.vault` is written, and as
- * unlocked while the copy's volume stays mounted after a killed launcher (#1023): neither may be started as it reads.
+ * What is at `P.plaintext-migrating`: null when nothing is, "folder" for a real folder (not a link), "other" for
+ * anything else. A folder there is the profile's files set aside by a protection that was started and not settled
+ * (storage.encrypt_existing). Its folder then reads as plain before `P.vault` is written, as unlocked while the copy's
+ * volume stays mounted after a killed launcher (#1023), and as unreadable before its key file is: none may be started
+ * as it reads. Anything else there is not a protection's, and the helper's undo would take it for the profile's files.
  */
-async function interrupted(path) {
-  return IOUtils.exists(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
+function staging(path) {
+  const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+  file.initWithPath(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
+  if (!file.exists()) {
+    return null;
+  }
+  return !file.isSymlink() && file.isDirectory() ? "folder" : "other";
 }
 
 /**
@@ -437,21 +445,57 @@ export async function beforeLaunch(document, profile) {
       await loadWords();
       return await noticeDialog(document, t("agent-headline"), t("agent-window"));
     }
-    let state, staged;
+    let staged;
+    try {
+      // Before the lock state: a protection that finishes while that is read is still seen as one (#1028 review).
+      staged = staging(profile.path);
+    } catch (e) {
+      console.error("Nulavio chooser: lock state", e);
+      await loadWords();
+      return await noticeDialog(document, t("unread-headline"), t("unexpected"));
+    }
+    if (staged) {
+      // A protection left unsettled beside it (#1023): the helper's `status` settles it first (the launcher's
+      // recover_interrupted: undone, or finished) or refuses, as the launcher's own commands do. Never started meanwhile.
+      await loadWords();
+      if (staged !== "folder") {
+        return await noticeDialog(document, t("migrating-headline"), t("migrating")); // not the helper's to undo
+      }
+      try {
+        await status(profile);
+      } catch (e) {
+        console.error("Nulavio chooser: interrupted protection", e);
+        if (UNAVAILABLE.has(e?.code ?? "")) {
+          return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
+        }
+        // It could not be settled (another file system at P, say).
+        return await noticeDialog(document, t("migrating-headline"), t("migrating"));
+      }
+      let still;
+      try {
+        still = staging(profile.path);
+      } catch {
+        still = "other";
+      }
+      if (still) {
+        // Still there after `status`: a protection is running now (its lock was held), or it was left as it was.
+        // Started now, the engine would run on a folder or a half-copied volume that the protection is still to change.
+        return await noticeDialog(document, t("migrating-headline"), t("migrating"));
+      }
+      // Settled: read now, as any profile (undone, it is plain; finished, it is locked and asked for below).
+    }
+    let state;
     try {
       state = await lockState(profile.path); // now, not as it was when the window opened
-      staged = await interrupted(profile.path);
     } catch (e) {
       // Whether it is protected could not be read: not started, since it may be a locked one.
       console.error("Nulavio chooser: lock state", e);
       await loadWords();
       return await noticeDialog(document, t("unread-headline"), t("unexpected"));
     }
-    if (state !== LOCKED && !staged) {
+    if (state !== LOCKED) {
       return true; // no password, or already unlocked: nothing to ask, and nothing needed from the Vault's tools
     }
-    // Locked, or a protection left unsettled beside it (#1023): the helper's `status` settles that protection first
-    // (the launcher's recover_interrupted: undone, or finished) or refuses, as the launcher's own commands do.
     await loadWords();
     let answer;
     try {
@@ -463,17 +507,7 @@ export async function beforeLaunch(document, profile) {
       if (UNAVAILABLE.has(code)) {
         return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
       }
-      if (staged) {
-        // The interrupted protection could not be settled (another file system at P, say): never started meanwhile.
-        console.error("Nulavio chooser: interrupted protection", e);
-        return await noticeDialog(document, t("migrating-headline"), t("migrating"));
-      }
       return await noticeDialog(document, t(code === "not-found" ? "gone-headline" : "unread-headline"), t(code === "not-found" ? "gone" : "unexpected"));
-    }
-    if (await interrupted(profile.path).catch(() => true)) {
-      // Still there after `status`: a protection is running now (its lock was held), or it was left as it was.
-      // Started now, the engine would run on a folder or a half-copied volume that the protection is still to change.
-      return await noticeDialog(document, t("migrating-headline"), t("migrating"));
     }
     if (!answer.encrypted || !answer.locked) {
       // The tools see it otherwise than its files did a moment ago (it was unlocked meanwhile, or asking

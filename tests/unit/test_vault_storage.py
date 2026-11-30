@@ -41,6 +41,8 @@ from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import core, phone_session, profiles  # noqa: E402
 from nulavio_launcher.vault.core import Vault, VaultError  # noqa: E402
 from nulavio_launcher.vault.providers import Keyring  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # run directly too, not only by tests/run.py
 from vault_interrupt import INTERRUPTED_MIGRATION  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]

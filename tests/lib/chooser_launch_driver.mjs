@@ -11,7 +11,8 @@
 
 import { pathToFileURL } from "node:url";
 
-const state = { driven: false, lock: "plain", reads: 0, helper: [], dialogs: [], logged: [], files: new Set(), settle: null };
+// files: path -> "folder", "file" or "link" (a link to a folder). onRead: run once, just after the mount table is read.
+const state = { driven: false, lock: "plain", reads: 0, helper: [], dialogs: [], logged: [], files: new Map(), settle: null, onRead: null };
 
 // -- a document just large enough for the chooser's dialogs ------------------------------------------------------
 
@@ -132,7 +133,9 @@ const modules = {
     helper: async request => {
       state.helper.push(request.op);
       if (request.op === "status" && state.settle) {
-        return state.settle();
+        const settle = state.settle;
+        state.settle = null; // once: a later `status` sees the profile as it is then
+        return settle();
       }
       if (request.op === "status") {
         return { encrypted: true, locked: true, methods: [{ method: "password" }, { method: "recovery-code" }] };
@@ -175,7 +178,13 @@ globalThis.Localization = class {
 globalThis.IOUtils = {
   exists: async path => state.files.has(path),
   // The mount table: a volume at the profile's folder while its state is "unlocked".
-  readUTF8: async () => (state.lock === "unlocked" ? "36 25 0:40 / /profiles/other rw - fuse.gocryptfs /x rw\n" : ""),
+  readUTF8: async () => {
+    const table = state.lock === "unlocked" ? "36 25 0:40 / /profiles/other rw - fuse.gocryptfs /x rw\n" : "";
+    const after = state.onRead;
+    state.onRead = null;
+    after?.();
+    return table;
+  },
 };
 globalThis.Ci = { nsIFile: {} };
 globalThis.Cc = {
@@ -185,6 +194,15 @@ globalThis.Cc = {
         this.path = path;
       },
       normalize() {},
+      exists() {
+        return state.files.has(this.path);
+      },
+      isSymlink() {
+        return state.files.get(this.path) === "link";
+      },
+      isDirectory() {
+        return ["folder", "link"].includes(state.files.get(this.path));
+      },
     }),
   },
 };
@@ -210,9 +228,12 @@ const profile = {
 const STAGING = `${profile.path}.plaintext-migrating`;
 
 /** One launch from the chooser, in the given conditions. */
-async function launch({ driven = false, lock = "plain", staged = false, settle = null } = {}) {
-  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle });
-  state.files = new Set(staged ? [STAGING] : []);
+async function launch({ driven = false, lock = "plain", staged = false, settle = null, onRead = null, keyless = false } = {}) {
+  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead });
+  state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
+  if (keyless) {
+    state.files.set(`${profile.path}.vault`, "folder"); // P.vault made, its key file not written yet
+  }
   const answer = await beforeLaunch(makeDocument(), profile);
   return { answer, reads: state.reads, helper: state.helper, dialogs: state.dialogs, logged: state.logged, staged: state.files.has(STAGING) };
 }
@@ -221,8 +242,21 @@ async function launch({ driven = false, lock = "plain", staged = false, settle =
 // P.vault), or left as it is (another run holds the protection's lock), or refused (another file system at P).
 const undone = () => {
   state.files.delete(STAGING);
+  state.files.delete(`${profile.path}.vault`);
   state.lock = "plain";
   return { encrypted: false };
+};
+// Finished while `status` ran (the protection's own run, once its lock was free): staging removed, the volume
+// unmounted, so the profile is locked now; the answer was read before that, with the volume still mounted.
+const finishedMeanwhile = () => {
+  state.files.delete(STAGING);
+  state.lock = "locked";
+  return { encrypted: true, locked: false, methods: [] };
+};
+// Finished while the lock state was read: the volume unmounted and staging removed just after the mount table's read.
+const finishOnRead = () => {
+  state.files.delete(STAGING);
+  state.lock = "locked";
 };
 const running = () => ({ encrypted: state.lock !== "plain", locked: state.lock === "locked", methods: [] });
 const refused = () => {
@@ -247,6 +281,14 @@ const cases = {
   staged_plain_refused: () => launch({ staged: true, settle: refused }),
   staged_unlocked_refused: () => launch({ lock: "unlocked", staged: true, settle: refused }),
   staged_tools_missing: () => launch({ staged: true, settle: missing }),
+  // Stopped after P.vault was made and before its key file was written: the lock state cannot be read (#1028 review).
+  staged_keyless_undone: () => launch({ staged: true, keyless: true, settle: undone }),
+  // The protection finishes while the chooser looks (#1028 review): never started on the locked folder it leaves.
+  staged_unlocked_finished_on_read: () => launch({ lock: "unlocked", staged: true, settle: running, onRead: finishOnRead }),
+  staged_unlocked_finished_meanwhile: () => launch({ lock: "unlocked", staged: true, settle: finishedMeanwhile }),
+  // Not a folder at P.plaintext-migrating: not a protection's, and not handed to the helper's undo (#1028 review).
+  staged_file: () => launch({ staged: "file" }),
+  staged_link: () => launch({ staged: "link" }),
 };
 
 const results = {};

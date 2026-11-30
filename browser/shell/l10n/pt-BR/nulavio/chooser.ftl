@@ -40,4 +40,4 @@ nulavio-chooser-must-choose = Todos os perfis têm senha: o Nulavio mostra esta 
 nulavio-chooser-agent-headline = Um agente usa esta janela
 nulavio-chooser-agent-window = Abra outros perfis em uma das suas próprias janelas. Nada foi alterado.
 nulavio-chooser-migrating-headline = A proteção deste perfil não terminou
-nulavio-chooser-migrating = Os arquivos dele ainda estão guardados à parte: uma proteção está em andamento, ou uma foi interrompida e não pôde ser resolvida agora. Ele não é aberto até isso terminar. Tente de novo daqui a pouco, ou rode “nulavio vault status” em um terminal.
+nulavio-chooser-migrating = Os arquivos dele ainda estão guardados à parte: uma proteção está em andamento, ou uma foi interrompida e não pôde ser resolvida agora. Ele não é aberto até isso terminar. Tente de novo daqui a pouco.
