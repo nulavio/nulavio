@@ -151,9 +151,18 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     processes time to close files, then detach the volume regardless.
     """
     box = container(prof, closing=True)
-    if _plain(box):
+    try:
+        # Strict reads of the mount table, here and in the unmount below: one that cannot be read (ENOMEM) is not
+        # taken for nothing mounted, which did nothing and told the caller the profile was locked while its volume
+        # stayed open (#1050), nor for no volume at a P.vault that is gone, which said the profile was not protected
+        # (#1050 review).
+        plain = _plain(box, strict=True)
+        mounted = not plain and box.mounted(strict=True)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
+        raise storage.mount_check_failed(prof.name, exc) from None
+    if plain:
         raise VaultError("not-encrypted", f"profile '{prof.name}' is not protected: there is nothing to lock")
-    if not box.mounted():
+    if not mounted:
         return
     pid = prof.running_pid()
     if pid:
@@ -166,17 +175,17 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         if prof.running_pid():
             raise profile.ProfileInUse(f"profile '{prof.name}' did not close in {wait:.0f} s")
     if after_exit:
-        outcome = _unmount_unless_taken(box, prof, wait=60.0)
+        outcome = _unmount_unless_taken(box, prof, wait=60.0, strict=True)
         if outcome == "taken":
             raise profile.ProfileInUse(f"profile '{prof.name}' was opened again while it was being locked; it stays unlocked")
         if outcome == "busy":
             raise storage.StorageError("busy", "another change to this profile is in progress")
     else:
-        box.unmount()
+        box.unmount(strict=True)
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
 
 
-def _plain(box: Container) -> bool:
+def _plain(box: Container, *, strict: bool = False) -> bool:
     """Whether the profile has no P.vault at all: a plain profile, which has nothing to lock. Whatever is mounted at
     its folder then is the user's own file system (SSHFS, say), and a lock request or the watcher leaves it mounted
     and the folder's mode as it is (#970). Only a P.vault that is not there makes a profile plain: one that is there
@@ -185,11 +194,14 @@ def _plain(box: Container) -> bool:
     renamed or deleted while the profile is open leaves its decrypted volume there, and the lock runs as before (#970
     review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
     in P.vault is looked at. P.vault is looked up again after the mount table shows no volume: one put back while a
-    watcher unmounted the volume meanwhile is a protected profile, now locked, not a plain one (#996 review)."""
+    watcher unmounted the volume meanwhile is a protected profile, now locked, not a plain one (#996 review).
+    `strict`, for a lock: a mount table that cannot be read raises its OSError instead of reading as no volume, which
+    called a profile whose P.vault is gone, its volume still open, not protected (#1050 review); the watcher reads it
+    leniently (#1059)."""
     try:
         os.lstat(box.root)
     except FileNotFoundError:
-        if box.gocryptfs_mounted():
+        if box.gocryptfs_mounted(strict=strict):
             return False
         try:
             os.lstat(box.root)
@@ -202,7 +214,7 @@ def _plain(box: Container) -> bool:
     return False
 
 
-def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float) -> str:
+def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float, strict: bool = False) -> str:
     """Lock a profile whose engine has gone, unless one takes it meanwhile: "locked", "taken" (an engine took the
     profile before the volume could go: it stays mounted, and the caller follows that engine or says so), or
     "busy" (the state lock could not be had: a change, or an agent's engine starting, holds it).
@@ -223,7 +235,7 @@ def _unmount_unless_taken(box: Container, prof: profile.Profile, *, wait: float)
         if prof.running_pid():
             return "taken"
         try:
-            box.unmount(wait=wait, lazy_after=True, unless=prof.running_pid)
+            box.unmount(wait=wait, lazy_after=True, unless=prof.running_pid, strict=strict)
         except storage.StorageError as exc:
             if exc.code == "in-use":
                 return "taken"
