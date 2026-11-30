@@ -309,7 +309,11 @@ def _unlock(args) -> int:
 
 def _lock(args) -> int:
     prof = target(args)
-    profiles.lock(prof, force=args.force)
+    try:
+        profiles.lock(prof, force=args.force)
+    except profiles.OtherFileSystem as exc:
+        _err(str(exc))  # it names what is mounted at the folder, which the code's usual line does not (#1111)
+        return 1
     print(f"Profile '{prof.name}' is locked.")
     return 0
 

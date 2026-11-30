@@ -1308,26 +1308,95 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
         self.assertEqual(outcome, "not-encrypted")
 
-    def test_a_lock_request_on_a_protected_profile_still_unmounts_what_is_mounted_at_its_folder(self):
-        # Protected profiles are locked as on main (#970): what is mounted at P is unmounted, with P.vault in order
-        # or refused (a link that leads nowhere). P.vault is checked first: refused, nothing beside it is looked at,
-        # a file at P.plaintext-migrating too (#1032), which is left as it is (#1068 review, round 3: as on main).
-        for refused, staged in ((False, False), (True, False), (True, True)):
-            with self.subTest(refused=refused, staged=staged):
-                prof, _ = self.encrypted_profile(f"work-{int(refused)}-{int(staged)}")
-                staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
-                if refused:
-                    root = storage.Container(prof.path).root
-                    os.rename(root, root.with_name(root.name + ".aside"))
-                    os.symlink(self.tmp / "nowhere", root)
-                if staged:
-                    staging.write_text("a file a sync tool left")
-                with self._mount_table(self._sshfs_row(prof)) as fusermount:
-                    profiles.lock(prof)
-                    self.assertEqual(fusermount, [["-u", str(prof.path)]])
-                    self.assertFalse(storage.Container(prof.path).mounted())
-                if staged:
-                    self.assertEqual(staging.read_text(), "a file a sync tool left")
+    def test_a_lock_request_on_a_protected_profile_unmounts_what_is_mounted_at_its_folder(self):
+        # Protected profiles with P.vault in order are locked as on main (#970): what is mounted at P is unmounted, the
+        # top mount (#1001). P.vault refused: test_a_lock_request_with_its_vault_folder_refused_...(#1111).
+        prof, _ = self.encrypted_profile("work")
+        with self._mount_table(self._sshfs_row(prof)) as fusermount:
+            profiles.lock(prof)
+            self.assertEqual(fusermount, [["-u", str(prof.path)]])
+            self.assertFalse(storage.Container(prof.path).mounted())
+
+    def test_a_lock_request_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_alone_at_its_folder(self):
+        # P.vault refused (a link that leads nowhere): a lock request unmounted whatever was mounted at P (#970), the
+        # user's SSHFS too. It now decides by the mount table's type field alone, as #1017 does (#1111, option 2): a
+        # gocryptfs volume alone at P is unmounted; anything else there (SSHFS alone, or over the volume) is refused
+        # with storage-failed naming it, and nothing is unmounted, the folder's mode left as it is. Nothing beside
+        # P.vault is looked at, a file at P.plaintext-migrating either, which is left as it is (#1032, #1068 review).
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        mounts = {  # what is at P: (rows, whether the lock unmounts it)
+            "SSHFS alone": ([b"36 35 0:99 / {P}" + sshfs], False),
+            "a gocryptfs volume alone": ([b"40 35 0:98 / {P}" + volume], True),
+            "SSHFS over a gocryptfs volume": ([b"40 35 0:98 / {P}" + volume, b"41 40 0:99 / {P}" + sshfs], False),
+            "nothing": ([], False),
+        }
+        number = 0
+        for staged in (False, True):
+            for what, (rows, unmounts) in mounts.items():
+                for name, request in requests.items():
+                    number += 1
+                    with self.subTest(name, mounted=what, staged=staged):
+                        prof, _ = self.encrypted_profile(f"refused-{number}")
+                        root = storage.Container(prof.path).root
+                        os.rename(root, root.with_name(root.name + ".aside"))
+                        os.symlink(self.tmp / "nowhere", root)
+                        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+                        if staged:
+                            staging.write_text("a file a sync tool left")
+                        mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+                        table = [row.replace(b"{P}", mount_field(prof.path)) for row in rows]
+                        with self._mount_table(*table) as fusermount:
+                            try:
+                                request(prof)
+                                error = None
+                            except VaultError as exc:
+                                error = exc
+                            if unmounts:
+                                self.assertIsNone(error)
+                                self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                                self.assertFalse(storage.Container(prof.path).mounted())
+                            elif rows:
+                                self.assertEqual(getattr(error, "code", None), "storage-failed")
+                                self.assertIn("fuse.sshfs", str(error))
+                                self.assertNotIn("fuse.gocryptfs", str(error))
+                                self.assertEqual(fusermount, [])
+                                self.assertEqual(storage.mountinfo_lines(), table)
+                                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+                            else:  # nothing mounted: locked already, as on main
+                                self.assertIsNone(error)
+                                self.assertEqual(fusermount, [])
+                        if staged:
+                            self.assertEqual(staging.read_text(), "a file a sync tool left")
+
+    def test_nulavio_vault_lock_names_the_file_system_it_leaves_at_a_folder_whose_vault_folder_is_refused(self):
+        # `nulavio vault lock` says every storage-failed in one generic line; this refusal names what is mounted at P,
+        # so that the user can unmount it themselves (#1111). A type the table holds is said in printable ASCII only.
+        prof, _ = self.encrypted_profile()
+        root = storage.Container(prof.path).root
+        os.rename(root, root.with_name(root.name + ".aside"))
+        os.symlink(self.tmp / "nowhere", root)
+        row = b"36 35 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.ss\x1b[2Jhfs host:/home rw"
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with (
+            self._mount_table(row) as fusermount,
+            mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = vault_cli.cmd(argparse.Namespace(vault_cmd="lock", name=prof.name, path=None, force=False))
+            self.assertEqual(fusermount, [])
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        said = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(said), 1)
+        self.assertIn("fuse.ss?[2Jhfs", said[0])
+        self.assertNotIn("\x1b", said[0])
+        self.assertIn(f"'{prof.name}'", said[0])
 
     def test_a_lock_request_on_an_open_profile_whose_vault_folder_is_gone_still_unmounts_its_volume(self):
         # The profile is open (its gocryptfs volume mounted at P) and P.vault is renamed away: with no P.vault, the

@@ -49,7 +49,8 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
     # 0700. A link (one that leads nowhere too), not a folder or another user's is refused ("storage-failed"): a
     # broken restore, never a profile that is not protected, whose files `nulavio run` would write (#954). A missing
     # one is a plain profile. Only `closing` (a lock request, the watcher) goes on past a refusal, so that an open
-    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then.
+    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then. A lock
+    # request then unmounts only a gocryptfs volume alone at P (#1111).
     try:
         Container(prof.path).check_root()
     except storage.UnsafeVaultPath as exc:
@@ -160,19 +161,39 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     read holds that back for one more grace period at most (_Engine, #1054).
     """
     box = container(prof, closing=True)
+    refused = _refused(box)
+    others: list[str] = []
     try:
         # Strict reads of the mount table, here and in the unmount below: one that cannot be read (ENOMEM) is not
         # taken for nothing mounted, which did nothing and told the caller the profile was locked while its volume
         # stayed open (#1050), nor for no volume at a P.vault that is gone, which said the profile was not protected
         # (#1050 review).
         plain = _plain(box, strict=True)
-        mounted = not plain and box.mounted(strict=True)
+        if plain:
+            mounted = False
+        elif refused:
+            # P.vault refused (a link, one that leads nowhere too): by the mount table's type field alone, as #1017
+            # decides everywhere else (#1111, option 2). A gocryptfs volume alone at P is unmounted, as before; with
+            # anything else there (SSHFS alone, or over the volume) the lock refuses and unmounts nothing. A file
+            # system that is not gocryptfs is not the profile's decrypted volume, and over the volume the lock only
+            # ever unmounted that cover (#1001), so nothing decrypted is left that the lock would have closed.
+            kinds = [kind for _mount, _parent, kind, _source in box._mounts_at_mountpoint(strict_table=True)]
+            mounted = bool(kinds)
+            if kinds != [b"fuse.gocryptfs"]:
+                if b"fuse.gocryptfs" in kinds:
+                    kinds.remove(b"fuse.gocryptfs")
+                others = list(dict.fromkeys(_mount_type(kind) for kind in kinds))
+        else:
+            mounted = box.mounted(strict=True)
     except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
         raise storage.mount_check_failed(prof.name, exc) from None
     if plain:
         raise VaultError("not-encrypted", f"profile '{prof.name}' is not protected: there is nothing to lock")
     if not mounted:
         return
+    if others:
+        log.event("vault.lock-other-mount", profile=prof.name, types=others)
+        raise OtherFileSystem(prof.name, box.root.name, others)
     pid = prof.running_pid()
     if pid:
         if not force:
@@ -217,12 +238,42 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
 
 
+class OtherFileSystem(storage.StorageError):
+    """A lock request on a profile whose P.vault is refused, with a file system other than a gocryptfs volume alone
+    mounted at its folder (#1111): "storage-failed", and the message names that file system, so that the user can
+    unmount it themselves. `nulavio vault lock` prints this message, not the code's usual line."""
+
+    def __init__(self, name: str, root: str, types: list[str]):
+        super().__init__(
+            "storage-failed",
+            f"profile '{name}': its encrypted folder {root} is refused, and another file system "
+            f"({', '.join(types)}) is mounted at its folder; nothing was unmounted. Unmount it yourself, then lock again",
+        )
+        self.types = types
+
+
+def _mount_type(kind: bytes) -> str:
+    """A mount table's type field, said in printable ASCII only and at most 64 characters: a FUSE file system's
+    subtype is the mounting program's to choose, and the line goes to a terminal."""
+    return "".join(c if " " < c <= "~" else "?" for c in kind[:64].decode("ascii", "replace"))
+
+
+def _refused(box: Container) -> bool:
+    """Whether P.vault is there and refused by Container.check_root (a link, not a folder, another user's)."""
+    try:
+        box.check_root()
+    except storage.UnsafeVaultPath:
+        return True
+    return False
+
+
 def _plain(box: Container, *, strict: bool = False) -> bool:
     """Whether the profile has no P.vault at all: a plain profile, which has nothing to lock. Whatever is mounted at
     its folder then is the user's own file system (SSHFS, say), and a lock request or the watcher leaves it mounted
     and the folder's mode as it is (#970). Only a P.vault that is not there makes a profile plain: one that is there
     in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock as
-    before: the top mount at P is unmounted. Nor does a gocryptfs volume mounted at P, visible or covered: a P.vault
+    before: the top mount at P is unmounted, or, with P.vault refused, a gocryptfs volume alone there (lock(), #1111).
+    Nor does a gocryptfs volume mounted at P, visible or covered: a P.vault
     renamed or deleted while the profile is open leaves its decrypted volume there, and the lock runs as before (#970
     review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
     in P.vault is looked at. P.vault is looked up again after the mount table shows no volume: one put back while a
