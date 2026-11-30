@@ -6194,6 +6194,72 @@ class DisconnectTest(Home):
         self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "a closed stdout left the workspace open")
         self.assertTrue(server._gone.is_set())
 
+    # OpenCodeReview on #1026 (round 3).
+
+    def test_a_blocked_stderr_does_not_keep_a_closed_stdout_from_closing_the_workspace(self):
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError
+
+        unblock = threading.Event()
+
+        class Full(io.StringIO):
+            """A stderr pipe the client never reads: every log blocks."""
+
+            def write(self, text):
+                unblock.wait(10)
+                return len(text)
+
+        bridge = FakeBridge()
+        server_in_r, server_in_w = os.pipe()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), Closed())
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0, create=True))
+        self.enterContext(mock.patch.object(sys, "stderr", Full()))
+        thread.start()
+        self.addCleanup(thread.join, mcp.DRAIN + 3)
+        self.addCleanup(writer.close)
+        self.addCleanup(unblock.set)
+        writer.write(json.dumps(req(1, "ping")).encode() + b"\n")  # its answer meets the closed stdout
+        writer.flush()
+        # stdin stays open: the log of the disconnect may block, but only after the workspace has closed.
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "a blocked log kept the workspace open")
+
+    def test_a_cleanup_error_on_the_writer_still_reaches_the_caller_of_serve(self):
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError
+
+        class Failing(FakeBridge):
+            def end(self):
+                self.closed = True
+                raise PermissionError("the local-address file could not be removed")
+
+        bridge = Failing()
+        server_in_r, server_in_w = os.pipe()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), Closed())
+        raised: list = []
+
+        def serve():
+            try:
+                server.serve()
+            except BaseException as exc:  # the test reads what serve() raised
+                raised.append(exc)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0, create=True))
+        self.enterContext(mock.patch.object(sys, "stderr", io.StringIO()))
+        thread.start()
+        writer.write(json.dumps(req(1, "ping")).encode() + b"\n")  # its answer meets the closed stdout
+        writer.flush()
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3))
+        writer.close()  # then the client closes stdin
+        thread.join(mcp.DRAIN + 3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([type(exc) for exc in raised], [PermissionError], raised)
+
     def test_one_answer_larger_than_the_backlog_goes_out_when_nothing_else_waits(self):
         out = io.BytesIO()
         server = mcp.Server(FakeBridge(), io.BytesIO(b""), out)

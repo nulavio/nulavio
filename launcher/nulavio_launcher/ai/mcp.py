@@ -58,8 +58,10 @@ class Server:
         # The client went away: stdin ended (#646), or it can no longer be answered (its stdout closed, or it left more
         # than BACKLOG unread, #886). No call starts and no tool result goes out any more.
         self._gone = threading.Event()
+        self._why: str | None = None  # why the client counts as gone, logged once the session has ended
         self._end_lock = threading.Lock()
         self._ended = False
+        self._end_error: Exception | None = None  # what the end raised, raised again by serve() whoever ran it
         self._worker = threading.Thread(target=self._work, name="mcp-tools", daemon=True)
         self._writer = threading.Thread(target=self._write_out, name="mcp-out", daemon=True)
 
@@ -89,13 +91,13 @@ class Server:
 
     def _went_away(self, why: str) -> None:
         """The client can no longer be answered: every call is cancelled and none starts any more, as at the end of
-        stdin. The reader stops at its next line; from the writer, the session also ends at once (_end)."""
+        stdin. The reader stops at its next line; from the writer, the session also ends at once (_end). The reason is
+        logged only after the end: a stderr pipe nobody reads blocks the log, never the cleanup."""
         if not self._gone.is_set():
+            self._why = why
             self._gone.set()
             for event in list(self._cancels.values()):
                 event.set()
-            with contextlib.suppress(Exception):  # a log that cannot be written changes nothing
-                print(f"nulavio-ai: {why}: ending the session", file=sys.stderr)
 
     def _end(self) -> None:
         """End the session once: from serve() when the reader stops, or from the writer when stdout closed while the
@@ -108,12 +110,18 @@ class Server:
                 return
             self._ended = True
             self._gone.set()
-            for event in list(self._cancels.values()):
-                event.set()
-            self._jobs.put(None)
-            if self._worker.ident is not None:
-                self._worker.join(timeout=30)
-            self.bridge.end()
+            try:
+                for event in list(self._cancels.values()):
+                    event.set()
+                self._jobs.put(None)
+                if self._worker.ident is not None:
+                    self._worker.join(timeout=30)
+                self.bridge.end()
+            except Exception as exc:
+                self._end_error = exc  # serve() raises it, also when the writer ran the end: the CLI sees the failure
+        if self._why is not None:
+            with contextlib.suppress(Exception):  # a log that cannot be written changes nothing
+                print(f"nulavio-ai: {self._why}: ending the session", file=sys.stderr)
 
     def _write_out(self) -> None:
         """The writer thread: the only one that writes to stdout. It may block for as long as the client does not read;
@@ -152,6 +160,7 @@ class Server:
                     with self._backlog_lock:
                         self._backlog -= len(line)
                 written.set()
+                item = line = view = None  # an idle writer keeps no copy of the last message
 
     def _result(self, request_id, result: dict, modern: bool, cancel: threading.Event | None = None):
         if modern:
@@ -188,6 +197,8 @@ class Server:
             # writer blocked, and it is abandoned (#886).
             self._outbox.put(None)
             self._writer.join(timeout=DRAIN)
+            if self._end_error is not None:
+                raise self._end_error
 
     def _skip_rest(self) -> None:
         while True:
