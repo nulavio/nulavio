@@ -773,10 +773,12 @@ class StartupChooserTest(unittest.TestCase):
             for dirpath, _d, _f in os.walk(self.session.tmp):
                 os.chmod(dirpath, 0o700)
         finally:
-            self.session.cleanup()
-            if self.xvfb is not None:
-                self.xvfb.terminate()
-                self.xvfb.wait(10)
+            try:
+                self.session.cleanup()
+            finally:  # the display goes even when the session's clean-up raises (#1046 review, round 1)
+                if self.xvfb is not None:
+                    self.xvfb.terminate()
+                    self.xvfb.wait(10)
 
     def plain_start(self, env: dict, *addresses: str) -> subprocess.Popen:
         """As the desktop entry starts it: no flags, no profile named; with an address, as a link opened by

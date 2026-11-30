@@ -1153,17 +1153,19 @@ class GeckoProfileSession:
         profiles, an engine on a Vault volume) and their child processes; then each volume mounted under its folder
         unmounted; only then its temporary tree removed. A volume unmounted first was refused as busy under an engine
         still on it, and a kill that came after never retried it: the volume stayed mounted (its gocryptfs daemon has
-        the runner's HOME, not the session's, so no kill reaches it). A volume still mounted at the end is not removed
-        through: the tree is left and this raises, naming it. An error of `stop()` (an engine that no longer answers)
-        does not skip the rest."""
+        the runner's HOME, not the session's, so no kill reaches it). A volume still mounted at the end, or a process
+        of the session still there, is not removed under: the tree is left and this raises, naming them. An error of
+        `stop()` (an engine that no longer answers) does not skip the rest."""
         try:
             self.stop()
         finally:
             self.client = None
-            self.stop_processes()
-            left = self.unmount_volumes()
-            if left:
-                raise RuntimeError(f"still mounted after the session's clean-up, so its folder is kept: {left}")
+            processes = self.stop_processes()
+            mounts = self.unmount_volumes()
+            if processes or mounts:
+                raise RuntimeError(
+                    f"the session's clean-up left processes {processes} and still mounted {mounts}, so its folder is kept"
+                )
             for dirpath, _dirs, _files in os.walk(self.tmp):
                 os.chmod(dirpath, 0o700)  # a locked volume's folder is 0500
             shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1183,9 +1185,11 @@ class GeckoProfileSession:
         child processes and the private bus."""
         return sorted(int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and self.is_session_process(int(e.name)))
 
-    def stop_processes(self) -> None:
+    def stop_processes(self) -> list[int]:
         """SIGKILL to every process of the session, each through a handle checked to be that process (`signal_checked`),
-        again at each look until none is left or `STOP_WAIT` passes; the ones this object started are then reaped."""
+        again at each look until none is left or `STOP_WAIT` passes; the ones this object started are then reaped. A
+        handle is let go only once its process is reaped, so a later clean-up can still reap it. Returns the processes
+        left: those of the session, and those this object started and could not reap (#1046 review, round 1)."""
         if self.bus is not None:
             self.bus.kill()
 
@@ -1196,31 +1200,69 @@ class GeckoProfileSession:
             return not pids
 
         wait_until(gone, timeout=self.STOP_WAIT)
-        for started in (self.bus, self.process):
-            if started is not None:
-                try:
-                    started.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    pass
-        self.bus = self.process = None
+        for name in ("bus", "process"):
+            started = getattr(self, name)
+            if started is None:
+                continue
+            try:
+                started.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                continue  # kept, not reaped
+            setattr(self, name, None)
+        kept = {started.pid for started in (self.bus, self.process) if started is not None}
+        return sorted(set(self.session_processes()) | kept)
+
+    UNMOUNT_PASSES = 4  # passes over the volumes under the session's folder, while each one unmounts something
 
     def unmount_volumes(self) -> list[str]:
         """Unmounts each file system mounted under the session's folder (the Vault volumes its profiles made), deepest
         first, found in the mount table: a volume whose `P.vault` a test renamed is still found, and nothing is walked
         through a mount. Nothing is tried while a process of the session is left (`unless`, asked before each attempt
         and before the detach), so never under an engine still on it; otherwise a plain unmount, then a lazy detach if
-        that keeps failing. Returns those still mounted."""
+        that keeps failing. The table is read again after each pass, and another pass made while the last one took a
+        mount away: one mounted over another at the same place, or one mounted meanwhile, gets its own attempt
+        (#1046 review, round 1). Returns every mount point still under the folder in the last read; a table that
+        cannot be read raises (`mount_rows`)."""
         from nulavio_launcher.vault import storage
 
-        top = str(self.tmp.resolve())
-        found = sorted((p for p in storage.mounted_paths() if p.startswith(top + os.sep)), key=len, reverse=True)
-        for mountpoint in found:
-            try:
-                storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.session_processes()))
-            except (storage.StorageError, OSError, subprocess.SubprocessError):
-                continue  # judged below, from the mount table
-        mounted = storage.mounted_paths()
-        return [mountpoint for mountpoint in found if mountpoint in mounted]
+        top = str(self.tmp.resolve()) + os.sep
+
+        def under() -> list[tuple[int, str]]:
+            return [(mount_id, point) for mount_id, point in mount_rows() if point.startswith(top)]
+
+        rows = under()
+        for _ in range(self.UNMOUNT_PASSES):
+            if not rows:
+                break
+            for mountpoint in sorted({point for _id, point in rows}, key=len, reverse=True):
+                try:
+                    storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.session_processes()))
+                except (storage.StorageError, OSError, subprocess.SubprocessError):
+                    continue  # judged below, from the mount table
+            before, rows = rows, under()
+            if not {mount_id for mount_id, _p in before} - {mount_id for mount_id, _p in rows}:
+                break  # nothing went: another pass would only wait as long again
+        return sorted({point for _id, point in rows}, key=len, reverse=True)
+
+
+MOUNTINFO = Path("/proc/self/mountinfo")
+
+
+def mount_rows() -> list[tuple[int, str]]:
+    """(mount ID, mount point) of each row of the mount table, the point decoded as the Vault decodes it. Unlike the
+    launcher's reader, which is empty when the table cannot be read, a read that fails raises here, and so does an
+    empty table: a session's clean-up must not take that for "nothing mounted" and remove its folder through a live
+    volume (#1046 review, round 1)."""
+    from nulavio_launcher.paths import unescape_mount_field
+
+    rows = []
+    for line in MOUNTINFO.read_bytes().split(b"\n"):
+        fields = line.split(b" ")
+        if len(fields) > 4:
+            rows.append((int(fields[0]), unescape_mount_field(fields[4])))
+    if not rows:
+        raise OSError(f"{MOUNTINFO} has no mount")
+    return rows
 
 
 def signal_checked(pids, sig: int, is_it) -> list[int]:

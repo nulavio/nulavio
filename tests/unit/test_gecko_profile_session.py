@@ -11,6 +11,7 @@ the signal sent through a pidfd.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import signal
@@ -25,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import harness  # noqa: E402
+from child_env import child_env  # noqa: E402
 
 
 class OneArgument(harness.GeckoProfileSession):
@@ -98,7 +100,11 @@ class CleanupOrderTest(unittest.TestCase):
         self.volume.mkdir()
         (self.volume / "prefs.js").write_text("// in the volume")
         self.volume.chmod(0o500)  # as a locked volume's folder is
-        self.mounts = {str(self.volume.resolve())}
+        self.mounts = [(1, "/"), (50, str(self.volume.resolve()))]  # (mount ID, mount point), as the table lists them
+        self.reads = 0
+        self.broken_reads = set()  # the reads of the mount table that fail (1 is the first)
+        self.refused = set()  # mount points whose unmount fails
+        self.on_unmount = lambda mountpoint: None
         self.session = s
 
     @staticmethod
@@ -122,9 +128,25 @@ class CleanupOrderTest(unittest.TestCase):
                 test.events.append(("unmount", str(mountpoint), lazy_after, held))
                 if held:
                     raise test.storage.StorageError("in-use", "an engine took the profile")
-                test.mounts.discard(str(mountpoint))
+                if str(mountpoint) in test.refused:
+                    raise test.storage.StorageError("busy", "device or resource busy")
+                test.on_unmount(str(mountpoint))
+                top = max(i for i, (_id, point) in enumerate(test.mounts) if point == str(mountpoint))
+                del test.mounts[top]  # the mount on top at that place
 
         return Container()
+
+    def read_bytes(self, real):
+        def read_bytes(path):
+            if str(path) != "/proc/self/mountinfo":
+                return real(path)
+            self.reads += 1
+            if self.reads in self.broken_reads:
+                raise OSError(5, "Input/output error", str(path))
+            rows = [f"{i} 1 0:{i} / {point.replace(' ', chr(92) + '040')} rw - fuse.gocryptfs x rw" for i, point in self.mounts]
+            return ("\n".join(rows) + "\n").encode()
+
+        return read_bytes
 
     def cleanup(self):
         real_rmtree = harness.shutil.rmtree
@@ -135,7 +157,7 @@ class CleanupOrderTest(unittest.TestCase):
 
         with (
             mock.patch.object(harness, "signal_checked", side_effect=self.signal_checked, create=True),
-            mock.patch.object(self.storage, "mounted_paths", side_effect=lambda: set(self.mounts)),
+            mock.patch.object(Path, "read_bytes", self.read_bytes(Path.read_bytes)),
             mock.patch.object(self.storage, "Container", side_effect=self.container),
             mock.patch.object(harness.shutil, "rmtree", side_effect=rmtree),
         ):
@@ -174,10 +196,87 @@ class CleanupOrderTest(unittest.TestCase):
         self.assertTrue((self.volume / "prefs.js").exists(), "nothing removed through a mounted volume")
 
     def test_a_session_with_no_volume_still_removes_its_folder(self):
-        self.mounts.clear()
+        del self.mounts[1:]
         self.cleanup()
         self.assertEqual([e if isinstance(e, str) else e[0] for e in self.events], ["stop", "signal", "rmtree"])
         self.assertFalse(self.session.tmp.exists())
+
+    def kinds(self) -> list[str]:
+        return [e if isinstance(e, str) else e[0] for e in self.events]
+
+    def test_a_mount_table_that_cannot_be_read_first_keeps_the_folder(self):
+        """#1046 review, round 1: an empty answer would read as nothing mounted, and the folder go through the volume."""
+        self.broken_reads = {1}
+        with self.assertRaises(OSError):
+            self.cleanup()
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertTrue((self.volume / "prefs.js").exists(), "nothing removed through a mounted volume")
+
+    def test_a_mount_table_that_cannot_be_read_last_keeps_the_folder(self):
+        self.refused = {str(self.volume.resolve())}
+        self.broken_reads = {2, 3, 4}
+        with self.assertRaises(OSError):
+            self.cleanup()
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertTrue((self.volume / "prefs.js").exists(), "nothing removed through a mounted volume")
+
+    def test_a_mount_made_meanwhile_under_the_folder_gets_its_attempt_and_keeps_the_folder_if_it_stays(self):
+        later = str(self.session.tmp.resolve() / "home" / "elsewhere")
+        Path(later).mkdir()
+        self.on_unmount = lambda mountpoint: later not in dict(self.mounts).values() and self.mounts.append((77, later))
+        self.refused = {later}
+        with self.assertRaisesRegex(RuntimeError, "elsewhere"):
+            self.cleanup()
+        self.assertIn(("unmount", later, True, False), self.events)
+        self.assertNotIn("rmtree", self.kinds())
+
+    def test_a_mount_over_another_at_the_same_place_is_unmounted_with_it(self):
+        self.mounts.append((51, str(self.volume.resolve())))  # mounted over the volume
+        self.cleanup()
+        self.assertEqual(self.kinds(), ["stop", "signal", "unmount", "unmount", "rmtree"])
+        self.assertFalse(self.session.tmp.exists())
+
+    def test_a_started_process_that_is_not_reaped_keeps_its_handle_and_the_folder(self):
+        """#1046 review, round 1: the handle let go only once the process is reaped; no folder removed under it."""
+        del self.mounts[1:]
+        engine = mock.Mock(pid=4200)
+        engine.wait.side_effect = subprocess.TimeoutExpired(["nulavio"], 10)
+        self.session.process = engine
+        with self.assertRaisesRegex(RuntimeError, "4200"):
+            self.cleanup()
+        self.assertIs(self.session.process, engine)
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertTrue(self.session.tmp.exists())
+
+    def test_a_process_left_keeps_the_folder_even_with_no_volume(self):
+        del self.mounts[1:]
+        self.stubborn = True
+        with self.assertRaisesRegex(RuntimeError, "4101"):
+            self.cleanup()
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertTrue(self.session.tmp.exists())
+
+
+class StartupChooserCleanTest(unittest.TestCase):
+    """`StartupChooserTest.clean()` stops its private display even when the session's clean-up raises (#1046 review,
+    round 1): the display has the runner's HOME, so no clean-up of the session reaches it."""
+
+    def test_the_display_goes_when_the_session_s_clean_up_raises(self):
+        spec = importlib.util.spec_from_file_location("chooser", ROOT / "tests" / "integration" / "test_profile_chooser.py")
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(harness, "nulavio_engine", lambda: None):  # a unit run starts no browser binary
+            spec.loader.exec_module(module)
+        tmp = tempfile.TemporaryDirectory(prefix="nulavio-gps-unit-")
+        self.addCleanup(tmp.cleanup)
+        test = object.__new__(module.StartupChooserTest)
+        test.engines = []
+        test.session = mock.Mock(tmp=Path(tmp.name))
+        test.session.cleanup.side_effect = RuntimeError("still mounted")
+        test.xvfb = mock.Mock()
+        with self.assertRaisesRegex(RuntimeError, "still mounted"):
+            test.clean()
+        test.xvfb.terminate.assert_called_once_with()
+        test.xvfb.wait.assert_called_once_with(10)
 
 
 class SignalCheckedTest(unittest.TestCase):
@@ -185,7 +284,7 @@ class SignalCheckedTest(unittest.TestCase):
 
     def child(self, **env) -> subprocess.Popen:
         process = subprocess.Popen(
-            [sys.executable, "-I", "-c", "import signal; signal.pause()"], env={"PATH": "/usr/bin:/bin", **env}
+            [sys.executable, "-I", "-c", "import signal; signal.pause()"], env=child_env({"PATH": "/usr/bin:/bin", **env})
         )
         self.addCleanup(lambda: process.poll() is None and (process.kill() or process.wait(10)))
         return process
