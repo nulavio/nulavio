@@ -617,9 +617,15 @@ class ProfileChooserTest(unittest.TestCase):
             )
             return shell, profile.Profile(name="p", path=folder).running_pid() == pid
 
-        before, after = time.time() - 3600, time.time() + 5  # the lock made long after, or just before, the process
-        self.assertEqual(readings(engine_pid, after), (True, True), "the engine that made its lock")
-        self.assertEqual(readings(engine_pid, before), (True, True), "an engine with no profile named stays one")
+        # The lock's mtime, taken when it is made: an hour before (the process started after it), or just after now.
+        def before() -> float:
+            return time.time() - 3600
+
+        def after() -> float:
+            return time.time() + 5
+
+        self.assertEqual(readings(engine_pid, after()), (True, True), "the engine that made its lock")
+        self.assertEqual(readings(engine_pid, before()), (True, True), "an engine with no profile named stays one")
 
         def content_process(entry: Path) -> bool:
             try:
@@ -631,7 +637,7 @@ class ProfileChooserTest(unittest.TestCase):
 
         children = [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit() and content_process(entry)]
         self.assertTrue(children, "the engine runs no content process")
-        self.assertEqual(readings(children[0], before), (False, False), "a browser's child process")
+        self.assertEqual(readings(children[0], before()), (False, False), "a browser's child process")
         other = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
@@ -640,15 +646,15 @@ class ProfileChooserTest(unittest.TestCase):
                 lambda: Path(f"/proc/{other.pid}/cmdline").read_bytes().startswith(sys.executable.encode()), timeout=10
             )
         )
-        self.assertEqual(readings(other.pid, before), (False, False), "a later process that got the PID")
-        self.assertEqual(readings(other.pid, after), (True, True), "started before the lock: taken for its maker")
+        self.assertEqual(readings(other.pid, before()), (False, False), "a later process that got the PID")
+        self.assertEqual(readings(other.pid, after()), (True, True), "started before the lock: taken for its maker")
         other.stdin.close()  # it exits, and nobody reaps it until other.wait()
         self.assertTrue(
             harness.wait_until(
                 lambda: Path(f"/proc/{other.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z", timeout=10
             )
         )
-        self.assertEqual(readings(other.pid, after), (False, False), "exited, not reaped yet")
+        self.assertEqual(readings(other.pid, after()), (False, False), "exited, not reaped yet")
 
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it

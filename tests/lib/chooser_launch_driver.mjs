@@ -389,7 +389,7 @@ const cases = {
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
   staged_unlocked_open: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_plain_stale_lock: () => launch({ staged: true, settle: undone, engine: "gone" }),
-  // Read as locked with an engine's lock (a stale pid reused, say): read as on main, so `status` and the unlock step.
+  // Read as locked beside a lock naming its live engine: read as on main, so `status` and the unlock step.
   staged_locked_open: () => launch({ lock: "locked", staged: true, engine: "running" }),
   // A file at the staging path beside a running profile: reused as on main, never handed to the helper.
   staged_file_open: () => launch({ staged: "file", engine: "running" }),
