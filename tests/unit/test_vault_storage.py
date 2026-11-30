@@ -1446,26 +1446,44 @@ class VaultFolderTest(StorageCase):
     # -- #1013: `nulavio run` looks at the mount table again right before it starts the engine ---------------------
 
     @contextlib.contextmanager
-    def _cover_during_the_audit(self, prof: profile.Profile):
+    def _cover_during_the_audit(self, prof: profile.Profile, *, when: str = "audit", change: str = "cover"):
         """The real mount table, plus another file system (SSHFS) mounted over P from the Guard's audit on: after
         cmd_run's look at P, while `_run` prepares the start. Its fusermount takes the cover away and runs nothing;
         any other command runs as it is. Yields (the fusermount command lines run, the engine starts asked for: an
-        os.execve or a supervised Popen, neither of which runs)."""
+        os.execve or a supervised Popen, neither of which runs).
+
+        `when="in-use check"`: the cover comes later, in `_run`'s last look at whether the profile is in use, after the
+        audit (#1042 review). `change="lock"`: no cover; once the audit is done, `nulavio vault lock` unmounts the
+        volume instead (#1042 review)."""
         from nulavio_launcher import cli as launcher_cli
 
         real_lines, real_run, real_popen = storage.mountinfo_lines, subprocess.run, subprocess.Popen
         cover: list[bytes] = []
         calls: list[list[str]] = []
         starts: list[list[str]] = []
-        real_guard = launcher_cli._guard_allows
+        audited: list[bool] = []
+        real_guard, real_in_use = launcher_cli._guard_allows, profile.Profile.require_not_running
 
-        def audit_then_cover(*args, **kwargs):
+        def add_cover():
             if not cover:
                 volume = next(line for line in real_lines() if b" " + mount_field(prof.path) + b" " in line)
                 cover.append(
                     b"9999 " + volume.split(b" ")[0] + b" 0:99 / " + mount_field(prof.path) + b" rw - fuse.sshfs host:/home rw"
                 )
-            return real_guard(*args, **kwargs)
+
+        def audit_then_cover(*args, **kwargs):
+            if change == "cover" and when == "audit":
+                add_cover()
+            allowed = real_guard(*args, **kwargs)
+            audited.append(True)
+            if change == "lock":
+                profiles.lock(prof)
+            return allowed
+
+        def in_use_check(self_):
+            if change == "cover" and when == "in-use check" and audited:
+                add_cover()
+            return real_in_use(self_)
 
         def run(argv, *args, **kwargs):
             if Path(argv[0]).name.startswith("fusermount") and cover:
@@ -1484,6 +1502,7 @@ class VaultFolderTest(StorageCase):
             mock.patch.object(storage, "mountinfo_lines", side_effect=lambda: real_lines() + cover),
             mock.patch.object(storage.subprocess, "run", side_effect=run),
             mock.patch.object(launcher_cli, "_guard_allows", side_effect=audit_then_cover),
+            mock.patch.object(profile.Profile, "require_not_running", autospec=True, side_effect=in_use_check),
             mock.patch.object(launcher_cli.subprocess, "Popen", side_effect=popen),
             mock.patch.object(launcher_cli.os, "execve", side_effect=lambda _path, argv, _env: starts.append(list(argv))),
         ):
@@ -1534,6 +1553,51 @@ class VaultFolderTest(StorageCase):
         message = stderr.getvalue().strip().splitlines()
         self.assertEqual(len(message), 1, message)
         self.assertIn("another file system is mounted", message[0])
+
+    def test_nulavio_run_looks_at_the_mount_table_after_its_last_in_use_check(self):
+        # #1042 review: the last look came before `_run`'s last check that the profile is not in use, which reads the
+        # lock under P: a cover mounted during that check was not seen. The look now comes after it, right before the
+        # launch is logged and the engine started.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            self._cover_during_the_audit(prof, when="in-use check") as (fusermount, starts),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output"])
+            self.assertEqual(profiles.container(prof).mount_kinds(), (True, True))  # nothing was unmounted
+        self.assertEqual((code, starts, fusermount), (1, [], []))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn("another file system is mounted", message[0])
+
+    def test_nulavio_run_starts_no_engine_on_a_profile_locked_since_it_looked(self):
+        # #1042 review: the last look read only whether another file system was at P. A `nulavio vault lock` after
+        # the audit left P bare and read-only (0500), and the engine was started on it (a dry run printed its
+        # command). The look now also asks for the volume, and refuses in one line without it.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        for dry_run in ([], ["--dry-run"]):
+            with self.subTest(dry_run=dry_run):
+                profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+                stderr, stdout = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, self.fake_engine()),
+                    self._cover_during_the_audit(prof, change="lock") as (fusermount, starts),
+                    contextlib.redirect_stderr(stderr),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output", *dry_run])
+                self.assertEqual((code, starts, fusermount, stdout.getvalue()), (1, [], [], ""))
+                self.assertEqual(profiles.container(prof).mount_kinds(), (False, False))
+                message = stderr.getvalue().strip().splitlines()
+                self.assertEqual(len(message), 1, message)
+                self.assertIn("was locked", message[0])
 
     def test_an_unlock_never_says_a_profile_with_another_file_system_at_its_folder_is_open(self):
         # The "already unlocked" shortcut in mount() took any mount at P for the profile's checked volume: with SSHFS

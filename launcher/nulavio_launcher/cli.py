@@ -253,17 +253,24 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
         except confine.ConfineError as exc:
             _err(str(exc))
             return 1
-    if box is not None and box.mount_kinds()[1]:
-        # cmd_run looked at P before the unlock, preparing and the audit: another file system mounted over the volume
-        # since (SSHFS, say) is what the engine would open by that path. Asked again as the last step before the
-        # start, after a supervised unlock too, in the same one line. This narrows the gap to the engine's own start,
-        # it does not close it: the engine gets a path, not the volume (vault-and-unlock.md, #1013).
-        _refuse_other_mount(prof)
-        return 1
     if pid is None:
         # Preparing checked the lock, and the audit and the confinement came after it: a profile another start
         # opened meanwhile is refused as in use, as it was when preparing came last.
         prof.require_not_running()
+    if box is not None:
+        # cmd_run looked at P before the unlock, preparing and the audit: another file system mounted over the volume
+        # since (SSHFS, say) is what the engine would open by that path, and a `nulavio vault lock` meanwhile leaves
+        # it the bare, read-only folder. Asked again as the last step before the start, after the in-use check and a
+        # supervised unlock too, each in one line. This narrows the gap to the engine's own start, it does not close
+        # it: the engine gets a path, not the volume (vault-and-unlock.md, #1013, #1042 review).
+        gocryptfs, other = box.mount_kinds()
+        if other:
+            _refuse_other_mount(prof)
+            return 1
+        if not gocryptfs:
+            _err(f"protected profile '{prof.name}' was locked before it could start; nothing was started")
+            return 1
+    if pid is None:
         log.event(
             "launch", profile=prof.name, engine=eng.label, private=args.private, url_given=bool(args.url), seeded=len(applied),
             confined=confined,
