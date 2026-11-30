@@ -578,8 +578,9 @@ class VaultFolderTest(StorageCase):
         # An open profile whose engine has gone is locked without the lock, not left open.
         profiles.unlock(prof, password=PASSWORD).lock()
         self.assertTrue(box.mounted())
+        engine = profiles._Engine(prof, box, grace=5.0)
         with self._failing_repair("state.lock"):
-            self.assertEqual(profiles._unmount_unless_taken(box, prof, wait=5.0), "locked")
+            self.assertEqual(profiles._unmount_unless_taken(box, prof, engine, wait=5.0), "locked")
         self.assertFalse(box.mounted())
         self.assertEqual(mode(prof.path), 0o500)
 
@@ -3650,7 +3651,7 @@ class UnreadableEngineLockTest(StorageCase):
     still using it. Now it counts as an engine for one more grace period, and then the volume is detached as before,
     with `vault.autolock-unreadable-lock` logged once (option 3, the maintainer's decision)."""
 
-    GRACE = 1.5
+    GRACE = 3.0
 
     def setUp(self):
         super().setUp()
@@ -3711,9 +3712,9 @@ class UnreadableEngineLockTest(StorageCase):
         prof, _lock = self.open_profile("damaged")
         box = storage.Container(prof.path)
         result, thread = self.watcher(prof, self.GRACE)
-        self.failing.set()
         started = time.monotonic()
-        self.assert_mounted_for(box, self.GRACE * 0.7)
+        self.failing.set()
+        self.assert_mounted_for(box, self.GRACE / 3)
         thread.join(30)
         self.assertEqual(result, ["closed"])
         self.assertGreaterEqual(time.monotonic() - started, self.GRACE)
@@ -3726,7 +3727,7 @@ class UnreadableEngineLockTest(StorageCase):
         box = storage.Container(prof.path)
         result, thread = self.watcher(prof, self.GRACE)
         self.failing.set()
-        self.assert_mounted_for(box, self.GRACE * 0.5)
+        self.assert_mounted_for(box, self.GRACE / 3)
         self.failing.clear()  # a passing read error: the engine is still there
         self.assert_mounted_for(box, self.GRACE)
         self.assertTrue(thread.is_alive())
@@ -3753,12 +3754,57 @@ class UnreadableEngineLockTest(StorageCase):
             started = time.monotonic()
             thread = threading.Thread(target=lock_on_exit, daemon=True)
             thread.start()
-            self.assert_mounted_for(box, self.GRACE * 0.7)
+            self.assert_mounted_for(box, self.GRACE / 3)
             thread.join(30)
         self.assertEqual(outcome, ["locked"])  # not "opened again while it was being locked"
         self.assertGreaterEqual(time.monotonic() - started, self.GRACE)
         self.assertFalse(box.mounted())
         self.assertEqual(self.unreadable_events(), [{"profile": "on-exit", "code": "EIO"}])
+
+    def test_the_grace_period_is_bounded_from_the_first_look_that_could_not_read_the_lock(self):
+        """_Engine alone, its looks scripted: a look that reads no engine does not start the period again, so a lock
+        that reads only now and then does not hold the volume past it; a look that reads a live engine does. The
+        event is logged once per period."""
+        box = mock.Mock()
+        box.mount_kinds.return_value = (True, False)
+        looks: list = []
+        prof = mock.Mock()
+        prof.name = "bounded"
+
+        def running_pid(*, strict):
+            self.assertTrue(strict)
+            look = looks.pop(0)
+            if isinstance(look, OSError):
+                raise look
+            return look
+
+        prof.running_pid = running_pid
+        eio = OSError(errno.EIO, "input/output error")
+        clock = [100.0]
+        with (
+            mock.patch.object(profiles.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(log, "event", lambda name, **fields: self.events.append((name, fields))),
+        ):
+            engine = profiles._Engine(prof, box, grace=10.0)
+            answers = []
+            for at, look in ((100.0, eio), (105.0, None), (109.0, eio), (110.0, eio), (111.0, eio)):
+                clock[0] = at
+                looks.append(look)
+                answers.append((bool(engine()), engine.deferring))
+            self.assertEqual(answers, [(True, True), (False, False), (True, True), (False, False), (False, False)])
+            self.assertEqual(self.unreadable_events(), [{"profile": "bounded", "code": "EIO"}])
+            for at, look in ((112.0, 4242), (113.0, eio), (122.0, eio), (123.0, eio)):
+                clock[0] = at
+                looks.append(look)
+                answers.append((bool(engine()), engine.deferring))
+            self.assertEqual(answers[5:], [(True, False), (True, True), (True, True), (False, False)])
+            self.assertEqual(len(self.unreadable_events()), 2)
+            notconn = OSError(errno.ENOTCONN, "not connected")
+            for kinds, expected in (((True, False), (False, False)), ((True, True), (True, True))):
+                box.mount_kinds.return_value = kinds  # the volume alone at P, or another file system there too
+                engine = profiles._Engine(prof, box, grace=10.0)
+                looks.append(notconn)
+                self.assertEqual((bool(engine()), engine.deferring), expected)
 
     def test_a_volume_whose_daemon_died_is_detached_at_once(self):
         """ENOTCONN through the profile's own volume alone at P: its gocryptfs daemon is gone and nothing in it can be

@@ -259,7 +259,7 @@ class _Engine:
         return False
 
 
-def _unmount_unless_taken(box: Container, prof: profile.Profile, engine: _Engine | None = None, *, wait: float) -> str:
+def _unmount_unless_taken(box: Container, prof: profile.Profile, engine: _Engine, *, wait: float) -> str:
     """Lock a profile whose engine has gone, unless one takes it meanwhile: "locked", "taken" (an engine took the
     profile before the volume could go: it stays mounted, and the caller follows that engine or says so),
     "unreadable" (the same, for an engine's lock that cannot be read, within its grace period: the caller looks
@@ -278,8 +278,6 @@ def _unmount_unless_taken(box: Container, prof: profile.Profile, engine: _Engine
                 return "busy"
             # No lock can be had on this file system: locked without it, as before the lock was asked for.
             log.event("vault.autolock-unlocked-state", code=exc.code)
-        if engine is None:
-            engine = _Engine(prof, box, grace=AUTOLOCK_GRACE)
         if engine():
             return "unreadable" if engine.deferring else "taken"
         try:
