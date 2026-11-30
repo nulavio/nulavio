@@ -4,7 +4,8 @@ The independent review of #214 removed these protections one at a time and every
 test still passed, because the tests read the scripts' text. Here each script runs for
 real, with stand-ins first on PATH where the real thing needs a container, the network
 or a key: a `podman` that writes the APT indexes a container would (or replays an apt
-answer), a `curl` and a `sleep` for check_published.sh, the stand-in `aws` of
+answer, or runs the container's own script here with a stand-in apt that fails the way apt
+does when the Ubuntu archive cannot be reached), a `curl` and a `sleep` for check_published.sh, the stand-in `aws` of
 test_openpgp_sign (the role KMS plays, with a throwaway gpg key), and, beside it, a
 `python3` that runs the real openpgp_sign.py and then spoils what it wrote. That
 `python3` is on the signer's PATH only (sign_apt_repo.sh puts NULAVIO_TEST_AWS_DIR/bin
@@ -37,6 +38,9 @@ check_published.sh
   8. `if matches "$name" "$got"; then` -> `if [[ -n $got ]]; then` (any output accepted)
   9. in matches(), the dnf case loosened to `[[ $2 == "$expected"* ]]` or `"$expected".*`, or the
      APT case to `"$expected".[0-9]*` (a sub-release such as 160.0-0.4.1 passing for 160.0-0.4)
+make_deb.sh, sign_apt_repo.sh and check_published.sh, each (#1090)
+  17. apt's output sent to /dev/null again, or the `tail` of its log dropped from the failure message
+  18. `"${net[@]}"` (Acquire::Retries and the timeouts) dropped from an apt call that fetches from the network
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -74,7 +79,7 @@ DEB_NAME = f"nulavio_{VERSION}_amd64.deb"
 # Writes what the container steps of the release scripts would, or answers for them.
 PODMAN = textwrap.dedent(
     """\
-    import hashlib, json, os, sys
+    import hashlib, json, os, subprocess, sys
     from pathlib import Path
     args = sys.argv[1:]
     mode = os.environ.get("STUB_PODMAN", "")
@@ -83,6 +88,13 @@ PODMAN = textwrap.dedent(
     mounts = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "-v"]
     if any(m.endswith(":/repo:ro") for m in mounts):  # sign_apt_repo.sh: apt update and download
         sys.exit(1 if mode == "apt-refuses" else 0)
+    # make_deb.sh, sign_apt_repo.sh (apt-ftparchive) and check_published.sh (APT): the container's own script, run
+    # here with the stand-in apt first on PATH. Never the :/repo:ro one above, which empties /etc/apt/sources.list.d.
+    if mode == "run-apt" and any(m.endswith((":/work", ":/repo", ":/nulavio.sources:ro")) for m in mounts):
+        body = args[args.index("-euc") + 1]
+        apt_bin = os.environ["STUB_APT_BIN"]
+        env = {**os.environ, "PATH": apt_bin + os.pathsep + os.environ["PATH"], "TMPDIR": os.path.dirname(apt_bin)}
+        sys.exit(subprocess.run(["bash", "-euc", body], env=env, check=False).returncode)
     repo = next((m.rsplit(":", 1)[0] for m in mounts if m.endswith(":/repo")), None)
     if repo:  # sign_apt_repo.sh: apt-ftparchive
         out = Path(repo)
@@ -111,6 +123,47 @@ PODMAN = textwrap.dedent(
     sys.exit(3)
     """
 )
+
+# apt-get and apt-file in a container whose network cannot reach the Ubuntu archive (#1090), the way apt behaves:
+# "archive": update cannot fetch the indexes, warns and exits 0, then install finds no package;
+# "download": the indexes come, a package download times out; "contents": all installs, apt-file update times out.
+APT = textwrap.dedent(
+    """\
+    import json, os, sys
+    from pathlib import Path
+    tool, args = Path(sys.argv[0]).name, sys.argv[1:]
+    with open(os.environ["STUB_LOG"], "a") as log:
+        log.write(json.dumps([tool, *args]) + "\\n")
+    fails = os.environ.get("STUB_APT_FAILS", "archive")
+    action = next((a for a in args if a in ("update", "install")), "")
+    timed_out = "Could not connect to archive.ubuntu.com:80 (185.125.190.83), connection timed out"
+    if (tool, action) == ("apt-get", "update"):
+        if fails == "archive":
+            for suite in ("devel", "devel-updates", "devel-backports"):
+                print(f"W: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/{suite}/InRelease  {timed_out}",
+                      file=sys.stderr)
+            print("W: Some index files failed to download. They have been ignored, or old ones used instead.",
+                  file=sys.stderr)
+        sys.exit(0)
+    if (tool, action) == ("apt-get", "install"):
+        if fails == "archive":
+            print(f"E: Unable to locate package {args[-1]}", file=sys.stderr)
+            sys.exit(100)
+        for n in range(40):
+            print(f"Setting up package-{n} (1.0-1) ...")
+        if fails == "download":
+            print(f"E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/x/xz-utils/xz-utils_5.8.1-1_amd64.deb"
+                  f"  {timed_out}", file=sys.stderr)
+            sys.exit(100)
+        sys.exit(0)
+    if (tool, action) == ("apt-file", "update"):
+        print(f"E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/devel/main/Contents-amd64.lz4  {timed_out}",
+              file=sys.stderr)
+        sys.exit(100)
+    sys.exit(3)
+    """
+)
+TIMED_OUT = "Could not connect to archive.ubuntu.com:80 (185.125.190.83), connection timed out"
 
 # On the signer's PATH only: runs the real openpgp_sign.py, then spoils what STUB_SIGNER says.
 SIGNER = textwrap.dedent(
@@ -148,20 +201,43 @@ class Stubs:
         self.bin.mkdir()
         script(self.bin / "podman", PODMAN)
         script(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # On the PATH of a container script the stand-in podman runs here (STUB_PODMAN=run-apt) only.
+        self.apt_bin = self.tmp / "apt-bin"
+        self.apt_bin.mkdir()
+        for tool in ("apt-get", "apt-file"):
+            script(self.apt_bin / tool, APT)
         # Never the real AWS CLI: a script that reaches for KMS outside the signer's stand-in stops here.
         script(self.bin / "aws", '#!/bin/sh\necho "aws $*" >>"$STUB_LOG"\necho "no AWS in these tests" >&2\nexit 1\n')
         self.log = self.tmp / "calls.log"
         self.log.touch()
 
     def env(self, **extra: str) -> dict[str, str]:
-        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log), **extra}
+        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
+                "STUB_APT_BIN": str(self.apt_bin), **extra}  # fmt: skip
 
     def close(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
+class AptCalls:
+    """What the stand-in apt was asked, from a STUB_LOG of its own."""
+
+    def apt_calls(self, log: Path) -> list[list[str]]:
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        return [call for call in calls if call[0] in ("apt-get", "apt-file")]
+
+    def assert_retried(self, calls: list[list[str]]) -> None:
+        """Each call retries a passing network error a few times, and each try gives up within a minute (#1090)."""
+        self.assertTrue(calls)
+        for call in calls:
+            options = dict(call[i + 1].split("=", 1) for i, arg in enumerate(call[:-1]) if arg == "-o")
+            self.assertIn(options.get("Acquire::Retries"), ("2", "3", "4", "5"), call)
+            for method in ("http", "https"):
+                self.assertLessEqual(int(options.get(f"Acquire::{method}::Timeout", "0")) or 999, 60, call)
+
+
 @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgv"), "needs gpg and gpgv")
-class SignAptRepoTest(unittest.TestCase):
+class SignAptRepoTest(AptCalls, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.stubs = Stubs("nulavio-apt-protections-")
@@ -244,6 +320,86 @@ class SignAptRepoTest(unittest.TestCase):
     def test_a_repository_apt_refuses_is_not_passed_on(self):  # mutation 5
         run, _ = self.run_script("apt-refuses", STUB_PODMAN="apt-refuses")
         self.refused(run, 1, "apt refuses the signed repository")
+
+    def test_apt_failing_in_the_container_fails_the_step_with_its_own_lines(self):  # mutations 17 and 18
+        # #1090: the Ubuntu archive out of reach, or a package download timing out. The step still fails, and its log
+        # (the rehearsal's apt-repository.log, the release's sign step) says why, in apt's words.
+        for fails, said in (("archive", f"dists/devel/InRelease  {TIMED_OUT}"),
+                            ("download", f"xz-utils_5.8.1-1_amd64.deb  {TIMED_OUT}")):  # fmt: skip
+            with self.subTest(fails=fails):
+                log = self.stubs.tmp / f"apt-{fails}.log"
+                log.touch()
+                run, out = self.run_script(f"apt-{fails}", STUB_PODMAN="run-apt", STUB_APT_FAILS=fails, STUB_LOG=str(log))
+                self.refused(run, 1, "apt failed")
+                self.assertIn(said, run.stderr)
+                self.assertFalse((out / "dists").exists())
+                calls = self.apt_calls(log)
+                self.assertEqual([next(a for a in call if a in ("update", "install")) for call in calls], ["update", "install"])
+                self.assert_retried(calls)
+
+
+class MakeDebAptTest(AptCalls, unittest.TestCase):
+    """make_deb.sh: when apt fails in the container, the step fails and deb.log carries apt's own lines (#1090)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stubs = Stubs("nulavio-deb-protections-")
+        cls.tree = cls.stubs.tmp / "install" / "nulavio"
+        (cls.tree / "nulavio-tools").mkdir(parents=True)
+        (cls.tree / "distribution").mkdir()
+        (cls.tree / "distribution" / "policies.json").write_text("{}\n")
+        (cls.tree / "application.ini").write_text("[App]\nVersion=160.0\n")
+        script(cls.tree / "nulavio", "#!/bin/sh\nexit 0\n")
+        icons = cls.tree / "browser" / "chrome" / "icons" / "default"
+        icons.mkdir(parents=True)
+        for size in (16, 32, 48, 64, 128):
+            (icons / f"default{size}.png").write_bytes(b"an icon")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stubs.close()
+
+    def test_apt_failing_in_the_container_fails_the_step_with_its_own_lines(self):  # mutations 17 and 18
+        # The night of #1090 (the Ubuntu archive out of reach), and a later fetch timing out after apt's install noise.
+        cases = {
+            "archive": ([f"dists/devel/InRelease  {TIMED_OUT}", "E: Unable to locate package apt-file"], ["update", "install"]),
+            "contents": ([f"Contents-amd64.lz4  {TIMED_OUT}"], ["update", "install", "update"]),
+        }
+        for fails, (said, actions) in cases.items():
+            with self.subTest(fails=fails):
+                log = self.stubs.tmp / f"calls-{fails}.log"
+                log.touch()
+                out = self.stubs.tmp / f"out-{fails}"
+                env = self.stubs.env(NULAVIO_INSTALL_DIR=str(self.tree), NULAVIO_DEB_IMAGE=IMAGE, TMPDIR=str(self.stubs.tmp),
+                                     STUB_PODMAN="run-apt", STUB_APT_FAILS=fails, STUB_LOG=str(log))  # fmt: skip
+                run = subprocess.run(["bash", str(RELEASE / "make_deb.sh"), str(out)], env=env, capture_output=True,
+                                     text=True, check=False)  # fmt: skip
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("make_deb: apt failed", run.stderr)
+                for line in said:
+                    self.assertIn(line, run.stderr)
+                self.assertEqual(list(out.iterdir()), [])
+                calls = self.apt_calls(log)
+                self.assertEqual([next(a for a in call if a in ("update", "install")) for call in calls], actions)
+                self.assertEqual(calls[-1][0], "apt-file" if fails == "contents" else "apt-get")
+                self.assert_retried(calls)
+
+
+class AptCallsAreRetriedTest(unittest.TestCase):
+    def test_every_apt_call_that_fetches_from_the_network_carries_the_retries(self):  # mutation 18
+        """#1090: also the calls the tests above cannot reach on this machine, such as check_published.sh's install of
+        nulavio from the published repository. Not sign_apt_repo.sh's second container, which reads file:///repo only."""
+        for name in ("make_deb.sh", "sign_apt_repo.sh", "check_published.sh"):
+            text = (RELEASE / name).read_text(encoding="utf-8")
+            if name == "sign_apt_repo.sh":
+                text = text.split(":/repo:ro", 1)[0]
+            self.assertIn("net=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)", text)
+            calls = [part for line in text.splitlines() if not line.lstrip().startswith("#")
+                     for part in re.split(r"&&|\|\||;", line)
+                     if re.search(r"\bapt-(get|file)\b", part) and re.search(r"\b(update|install|download)\b", part)]  # fmt: skip
+            self.assertGreaterEqual(len(calls), 2, name)
+            for call in calls:
+                self.assertIn('"${net[@]}"', call, name)
 
 
 class RehearsalRepo:
@@ -368,7 +524,7 @@ class PublishReleaseTest(RehearsalRepo, unittest.TestCase):
         self.assertTrue((self.tmp / "pairing-apk-stage" / "github").is_dir(), run.stderr)  # past the check
 
 
-class CheckPublishedTest(unittest.TestCase):
+class CheckPublishedTest(AptCalls, unittest.TestCase):
     """check_published.sh passes only when both repositories install exactly the released version."""
 
     @classmethod
@@ -423,6 +579,23 @@ class CheckPublishedTest(unittest.TestCase):
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertIn(f"check_published: the published {failing} ", run.stderr)
                 self.assertIn(f"does not install {VERSION}", run.stderr)
+
+    def test_an_unreachable_ubuntu_archive_fails_with_apts_own_lines(self):  # mutations 17 and 18
+        # #1090: apt's warnings say which host and why; before, every attempt said only "apt failed (Ubuntu archive)".
+        log = self.stubs.tmp / "apt-archive.log"
+        log.touch()
+        env = self.stubs.env(STUB_DNF=VERSION, STUB_PODMAN="run-apt", STUB_APT_FAILS="archive", STUB_LOG=str(log))
+        run = subprocess.run(["bash", str(RELEASE / "check_published.sh"), VERSION], env=env, capture_output=True,
+                             text=True, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("APT (https://nulavio.net/apt/nulavio.sources), attempt 1: apt failed (Ubuntu archive)", run.stderr)
+        self.assertIn(f"dists/devel/InRelease  {TIMED_OUT}", run.stderr)
+        self.assertIn("E: Unable to locate package ca-certificates", run.stderr)
+        self.assertIn(f"the published APT (https://nulavio.net/apt/nulavio.sources) repository does not install {VERSION}",
+                      run.stderr)  # fmt: skip
+        calls = self.apt_calls(log)
+        self.assertEqual(len(calls), 20)  # update and install, ten attempts
+        self.assert_retried(calls)
 
     def test_a_published_source_file_that_is_not_the_reviewed_one_fails(self):
         for mode in ("changed", "fails"):
