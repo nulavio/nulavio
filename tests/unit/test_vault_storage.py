@@ -1277,18 +1277,24 @@ class VaultFolderTest(StorageCase):
 
     def test_a_lock_request_on_a_protected_profile_still_unmounts_what_is_mounted_at_its_folder(self):
         # Protected profiles are locked as on main (#970): what is mounted at P is unmounted, with P.vault in order
-        # or refused (a link that leads nowhere).
-        for refused in (False, True):
-            with self.subTest(refused=refused):
-                prof, _ = self.encrypted_profile(f"work-{int(refused)}")
+        # or refused (a link that leads nowhere). P.vault is checked first: refused, nothing beside it is looked at,
+        # a file at P.plaintext-migrating too (#1032), which is left as it is (#1068 review, round 3: as on main).
+        for refused, staged in ((False, False), (True, False), (True, True)):
+            with self.subTest(refused=refused, staged=staged):
+                prof, _ = self.encrypted_profile(f"work-{int(refused)}-{int(staged)}")
+                staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
                 if refused:
                     root = storage.Container(prof.path).root
                     os.rename(root, root.with_name(root.name + ".aside"))
                     os.symlink(self.tmp / "nowhere", root)
+                if staged:
+                    staging.write_text("a file a sync tool left")
                 with self._mount_table(self._sshfs_row(prof)) as fusermount:
                     profiles.lock(prof)
                     self.assertEqual(fusermount, [["-u", str(prof.path)]])
                     self.assertFalse(storage.Container(prof.path).mounted())
+                if staged:
+                    self.assertEqual(staging.read_text(), "a file a sync tool left")
 
     def test_a_lock_request_on_an_open_profile_whose_vault_folder_is_gone_still_unmounts_its_volume(self):
         # The profile is open (its gocryptfs volume mounted at P) and P.vault is renamed away: with no P.vault, the
@@ -2603,6 +2609,146 @@ class VaultFolderTest(StorageCase):
                         self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
                         self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
 
+    def test_anything_but_a_folder_at_the_staging_path_keeps_the_refusal_of_another_file_system_at_p(self):
+        # #1068 review, round 1: what is at P.plaintext-migrating (#1032) was read before the mount table, and a lock
+        # request and the watcher go on past its refusal (UnsafeStaging, `closing`), on to the unmount at P: with SSHFS
+        # there, over the profile's volume too, they unmounted the user's file system. Before #1032 the undo read the
+        # mount table and refused with "storage-failed", which nothing goes on past (#1043 review). It still does: by the
+        # mount table's type alone (#1017), nothing unmounted, everything left as it is.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        number = 0
+        for kind in ("a file", "a link that leads nowhere"):
+            for call_name, call in calls.items():
+                for mounts in ("alone", "over the volume"):
+                    number += 1
+                    prof, staging = self._interrupted_protection(f"unsafe-{number}", key_file=True)
+                    shutil.rmtree(staging)
+                    if kind == "a file":
+                        staging.write_text("a file a sync tool left")
+                    else:
+                        staging.symlink_to(self.tmp / "gone")
+                    rows = self._other_mounts(prof)[mounts]
+                    with (
+                        self.subTest(call_name, kind=kind, mounts=mounts),
+                        self._mount_table(*rows) as fusermount,
+                    ):
+                        with self.assertRaises(storage.StorageError) as ctx:
+                            call(prof)
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertIn("another file system", str(ctx.exception))
+                        self.assertEqual(fusermount, [])
+                        self.assertEqual(storage.mountinfo_lines(), rows)
+                        self.assertTrue(os.path.lexists(staging))
+                        self.assertTrue(storage.Container(prof.path).vault_path.exists())
+
+    def test_a_mount_table_that_cannot_be_read_beside_anything_but_a_folder_at_the_staging_path_stops_a_lock(self):
+        # #1068 review, round 2: the refusal of what is at P.plaintext-migrating read the mount table leniently, so a
+        # read that failed once (ENOMEM) was taken for nothing at P, and the refusal stayed UnsafeStaging, which a lock
+        # request and the watcher go on past: the lock's own strict read (#1050) then found the user's SSHFS at P and
+        # unmounted it. That read is strict now, and a failure is "storage-failed" (StorageError, not UnsafeStaging),
+        # which nothing goes on past. Only the first read fails here: every later one shows SSHFS at P.
+        for number, kind in enumerate(("a file", "a link that leads nowhere")):
+            prof, staging = self._interrupted_protection(f"enomem-{number}", key_file=True)
+            shutil.rmtree(staging)
+            if kind == "a file":
+                staging.write_text("a file a sync tool left")
+            else:
+                staging.symlink_to(self.tmp / "gone")
+            rows = self._other_mounts(prof)["alone"]
+            with self.subTest(kind), self._mount_table(*rows) as fusermount:
+                faked, failed = storage.mountinfo_lines, []
+
+                def once(*, strict=False, _faked=faked, _failed=failed):
+                    if not _failed:
+                        _failed.append(True)
+                        if strict:
+                            raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                        return []  # as paths.mountinfo_lines reads a table it cannot read, leniently
+                    return _faked(strict=strict)
+
+                with (
+                    mock.patch.object(storage, "mountinfo_lines", side_effect=once),
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    profiles.lock(prof)
+                self.assertNotIsInstance(ctx.exception, storage.UnsafeStaging)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertEqual(fusermount, [])
+                self.assertEqual(storage.mountinfo_lines(), rows)
+                self.assertTrue(os.path.lexists(staging))
+                self.assertTrue(storage.Container(prof.path).vault_path.exists())
+
+    def test_a_link_loop_at_p_beside_anything_but_a_folder_at_the_staging_path_is_the_helpers_storage_failed(self):
+        # #1068 review, round 2: the refusal's look at the mount table resolves P, which raises RuntimeError on a link
+        # loop on Python 3.11 and 3.12 (faked here, for every resolve of P). That escaped the helper's answer, which
+        # reads only the Vault's own errors: `status` ended in a traceback, where on main a link that leads nowhere at
+        # the staging path was taken for nothing there. It is "storage-failed" now, as for a lock (#1050).
+        prof, staging = self._interrupted_protection("loop", key_file=False)
+        shutil.rmtree(staging)
+        staging.symlink_to(self.tmp / "gone")
+        real_resolve = Path.resolve
+
+        def resolve(path, *args, **kwargs):
+            if path == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            vault_cli.api_request({"op": "status", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("Symlink loop", str(ctx.exception))
+        self.assertTrue(os.path.lexists(staging))
+
+    def test_a_file_system_mounted_at_the_staging_path_is_not_settled(self):
+        # #1068 review, round 2: the user's SSHFS mounted at P.plaintext-migrating has a folder of the user's as its
+        # root, which passed the lstat checks of #1032. Without the marker of a complete copy the undo deleted P and
+        # P.vault before the rename of a mount point failed (EBUSY); with it, the "finished" branch deleted the files
+        # inside the mounted file system. A protection never makes a mount point there (the rename of one fails), so
+        # anything mounted there is refused as anything else is (UnsafeStaging, "storage-failed"), before the lock is
+        # asked for and again under it, and P, P.vault, the marker and the entry are left as they are. Only the mount
+        # table's mount point field is read: no type, source or id (#1017). A table that cannot be read is no proof
+        # that nothing is mounted there: refused too.
+        for number, (marker, table) in enumerate(
+            ((False, "a mount"), (True, "a mount"), (False, "unreadable"), (True, "unreadable"))
+        ):
+            prof, staging = self._interrupted_protection(f"mounted-staging-{number}", key_file=True)
+            (prof.path / "kept.txt").write_text("the folder P")
+            root = storage.Container(prof.path).root
+            if marker:
+                (root / storage.MIGRATED).write_text("")
+            row = b"36 35 0:99 / " + mount_field(staging) + b" rw,nosuid - fuse.sshfs host:/home rw"
+            calls = {
+                "the settling itself": lambda path: storage.recover_interrupted(path),
+                "the helper's status": lambda path: vault_cli.api_request({"op": "status", "path": str(path)}),
+            }
+            for call_name, call in calls.items():
+                with self.subTest(call_name, marker=marker, table=table), self._mount_table(row) as fusermount:
+                    context = contextlib.nullcontext()
+                    if table == "unreadable":  # read leniently, as paths.mountinfo_lines does: an empty table
+
+                        def unreadable(*, strict=False):
+                            if strict:
+                                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                            return []
+
+                        context = mock.patch.object(storage, "mountinfo_lines", side_effect=unreadable)
+                    with context, self.assertRaises(storage.StorageError) as ctx:
+                        call(prof.path)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertEqual(fusermount, [])
+                    self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                    self.assertEqual((prof.path / "kept.txt").read_text(), "the folder P")
+                    self.assertTrue(storage.Container(prof.path).vault_path.exists())
+                    self.assertEqual((root / storage.MIGRATED).exists(), marker)
+
     def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
         # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
         # profile put back, as before (with a real volume: InterruptedMigrationTest.test_a_killed_copy_is_undone_...).
@@ -3474,6 +3620,235 @@ class InterruptedMigrationTest(StorageCase):
         profiles.unlock(prof, password=PASSWORD).lock()
         self.assertEqual(len(list(path.iterdir())), 10 + 1)  # and the state directory
         profiles.lock(prof)
+
+    # -- #1032: only a real folder at the staging path is settled ---------------------------------------------------
+
+    KINDS = ("file", "link to a folder", "link that leads nowhere", "folder of another user's")
+
+    def _beside(self, name: str, kind: str):
+        """A plain profile `name` with `kind` at its P.plaintext-migrating. Returns the profile's folder, the entry, how
+        to read the entry as it is, what that reads now (to compare after), and the context to call in (another user's
+        folder is that user's by lstat inside it). A link's target folder holds a file of its own."""
+        path = self.tmp / name
+        path.mkdir()
+        for index in range(10):
+            (path / f"file{index}.txt").write_text(f"{MARKER} {index}")
+        staging = self.staging(path)
+        context = contextlib.nullcontext()
+        if kind == "file":
+            staging.write_text("a file a sync tool left")
+            read = staging.read_text
+        elif kind == "link to a folder":
+            elsewhere = self.tmp / f"{name}-elsewhere"
+            elsewhere.mkdir(mode=0o700)
+            (elsewhere / "theirs.txt").write_text("another folder's file")
+            staging.symlink_to(elsewhere)
+
+            def read():
+                return os.readlink(staging), sorted((p.name, p.read_text()) for p in elsewhere.iterdir())
+
+        elif kind == "link that leads nowhere":
+            staging.symlink_to(self.tmp / f"{name}-gone")
+
+            def read():
+                return os.readlink(staging)
+
+        else:
+            staging.mkdir(mode=0o700)
+            (staging / "theirs.txt").write_text("another user's file")
+            real_lstat = os.lstat
+
+            def lstat(target, *args, **kwargs):
+                st = real_lstat(target, *args, **kwargs)
+                if os.fspath(target) != os.fspath(staging):
+                    return st
+                fields = list(st)
+                fields[stat.ST_UID] = os.getuid() + 1
+                return os.stat_result(fields)
+
+            def read():
+                return sorted((p.name, p.read_text()) for p in staging.iterdir())
+
+            context = mock.patch.object(os, "lstat", lstat)
+        return path, staging, read, read(), context
+
+    def assert_kept(self, path: Path, staging: Path, read, before) -> None:
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertEqual((path / "file3.txt").read_text(), f"{MARKER} 3")
+        self.assertTrue(os.path.lexists(staging))
+        self.assertEqual(read(), before)
+
+    def test_anything_but_a_folder_of_the_users_at_the_staging_path_is_refused_and_the_profile_kept(self):
+        # #1032: the undo took whatever was at P.plaintext-migrating for the profile's files set aside by an interrupted
+        # protection: a file or a link a restore or a sync tool left there had P deleted and put in its place by the
+        # next `nulavio run`, unlock or `status`. encrypt_existing() only makes a folder of the user's there. Anything
+        # else is refused under the migration lock ("storage-failed"), and P and the entry are left as they are. A link
+        # that leads nowhere is read with lstat, as the Shell's readers read it: refused too, not taken for nothing.
+        calls = {
+            "the settling itself": lambda path: storage.recover_interrupted(path),
+            "the helper's status (the chooser, the Shell's menus, the unlock page)": lambda path: vault_cli.api_request(
+                {"op": "status", "path": str(path)}
+            ),
+            "nulavio run": lambda path: profiles.is_encrypted(profile.Profile(name=path.name, path=path)),
+        }
+        number = 0
+        for kind in self.KINDS:
+            for call_name, call in calls.items():
+                number += 1
+                with self.subTest(kind, call=call_name):
+                    path, staging, read, before, context = self._beside(f"kept-{number}", kind)
+                    with context, self.assertRaises(storage.StorageError) as ctx, contextlib.redirect_stderr(io.StringIO()):
+                        call(path)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertIsInstance(ctx.exception, storage.UnsafeStaging)
+                    self.assert_kept(path, staging, read, before)
+
+    def test_anything_but_a_folder_of_the_users_is_not_finished_either(self):
+        # With the marker of a complete copy in P.vault, the staged copy is deleted ("finished"): only a folder of the
+        # user's is. Anything else is refused ("storage-failed") and left, and so is the marker. On main, rmtree failed on
+        # a file or a link with an error that was not the Vault's own (deleting nothing), and a link that leads nowhere
+        # was taken for nothing there.
+        for number, kind in enumerate(self.KINDS):
+            with self.subTest(kind):
+                path, staging, read, before, context = self._beside(f"marked-{number}", kind)
+                root = storage.Container(path).root
+                root.mkdir(mode=0o700)
+                (root / storage.MIGRATED).write_text("")
+                with context, self.assertRaises(storage.StorageError) as ctx:
+                    storage.recover_interrupted(path)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertTrue((root / storage.MIGRATED).exists())
+                self.assert_kept(path, staging, read, before)
+
+    def test_a_lock_request_goes_on_past_anything_but_a_folder_at_the_staging_path(self):
+        # As for a refused P.vault or an open engine (profiles.container's `closing`): a lock request and the watcher
+        # still go on to close the profile, and nothing at the staging path or at P is changed on the way.
+        for number, kind in enumerate(self.KINDS):
+            with self.subTest(kind):
+                path, staging, read, before, context = self._beside(f"closing-{number}", kind)
+                with context:
+                    box = profiles.container(profile.Profile(name=path.name, path=path), closing=True)
+                self.assertEqual(box.mountpoint, path)
+                self.assert_kept(path, staging, read, before)
+
+    def test_a_link_that_leads_nowhere_at_the_staging_path_does_not_start_a_protection(self):
+        # encrypt_existing() looks at the staging path with lstat too: a link that leads nowhere there is "exists",
+        # before anything is moved or written, as a folder there is (the rename onto it failed with ENOTDIR).
+        path, staging, read, before, _context = self._beside("protect", "link that leads nowhere")
+        vault = Vault.create(storage.Container(path).vault_path)
+        vault.add_password(PASSWORD, FAST)
+        with self.assertRaises(storage.StorageError) as ctx:
+            storage.encrypt_existing(path, vault)
+        self.assertEqual(ctx.exception.code, "exists")
+        self.assertFalse(storage.Container(path).root.exists())
+        self.assert_kept(path, staging, read, before)
+        vault.lock()
+
+    def test_a_staging_path_that_cannot_be_looked_up_is_refused_not_taken_for_nothing(self):
+        # #1068 review, round 1: os.path.lexists() reads any failed look-up (EIO, a FUSE mount whose daemon is gone) as
+        # nothing there, so `nulavio run` and `status` went on with the profile as plain, past _staged_folder()'s own
+        # refusal of it. Only "not found" is nothing there now.
+        calls = {
+            "the settling itself": lambda path: storage.recover_interrupted(path),
+            "the helper's status": lambda path: vault_cli.api_request({"op": "status", "path": str(path)}),
+            "nulavio run": lambda path: profiles.is_encrypted(profile.Profile(name=path.name, path=path)),
+        }
+        for number, (call_name, call) in enumerate(calls.items()):
+            with self.subTest(call_name):
+                path, staging, read, before, _context = self._beside(f"eio-{number}", "link that leads nowhere")
+                with self._failing_lookup(staging), self.assertRaises(storage.StorageError) as ctx:
+                    call(path)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assert_kept(path, staging, read, before)
+
+    @contextlib.contextmanager
+    def _failing_lookup(self, entry: Path):
+        real_lstat = os.lstat
+
+        def lstat(target, *args, **kwargs):
+            if os.fspath(target) == os.fspath(entry):
+                raise OSError(errno.EIO, "Input/output error", os.fspath(entry))
+            return real_lstat(target, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", lstat):
+            yield
+
+    def test_anything_but_a_folder_at_the_staging_path_is_refused_while_another_run_holds_the_lock(self):
+        # #1068 review, round 1: the entry was checked only once the migration lock was taken. While another run held it
+        # (`vault status` refusing the same entry, say), `nulavio run` returned "nothing to settle" and read the profile
+        # as plain. It is checked before the lock is asked for now too; a protection's own folder still waits for it.
+        path, staging, read, before, _context = self._beside("held", "link that leads nowhere")
+        held = storage._migration_lock(path, wait=True)
+        try:
+            with self.assertRaises(storage.UnsafeStaging):
+                storage.recover_interrupted(path)
+            with self.assertRaises(storage.UnsafeStaging):
+                profiles.is_encrypted(profile.Profile(name=path.name, path=path))
+            self.assert_kept(path, staging, read, before)
+            os.unlink(staging)
+            os.mkdir(staging, 0o700)  # a protection's: left to the run that holds the lock
+            self.assertIsNone(storage.recover_interrupted(path))
+            self.assertTrue(staging.is_dir())
+        finally:
+            storage._release(path, held)
+
+    def test_a_staging_path_that_cannot_be_looked_up_does_not_start_a_protection(self):
+        # #1068 review, round 1: encrypt_existing() read a failed look-up there as nothing there and went on to the rename,
+        # which replaces an empty folder there. Refused ("storage-failed") before anything is moved or written.
+        path, staging, read, before, _context = self._beside("protect-eio", "link that leads nowhere")
+        vault = Vault.create(storage.Container(path).vault_path)
+        vault.add_password(PASSWORD, FAST)
+        with self._failing_lookup(staging), self.assertRaises(storage.StorageError) as ctx:
+            storage.encrypt_existing(path, vault)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertFalse(storage.Container(path).root.exists())
+        self.assert_kept(path, staging, read, before)
+        vault.lock()
+
+    def test_a_profile_folder_that_is_a_link_or_another_users_is_not_protected_in_place(self):
+        # #1068 review, round 1: encrypt_existing() asked path.is_dir(), which follows a link, and then renamed P: the
+        # link itself went to P.plaintext-migrating (and another user's folder stayed that user's), where an interrupted
+        # protection is now refused (#1032) instead of put back. Read with lstat, both are refused before anything moves.
+        for kind in ("link", "another user's"):
+            with self.subTest(kind):
+                folder = self.tmp / f"real-{kind[:4]}"
+                folder.mkdir()
+                (folder / "file0.txt").write_text(MARKER)
+                path = self.tmp / f"source-{kind[:4]}"
+                context = contextlib.nullcontext()
+                if kind == "link":
+                    path.symlink_to(folder)
+                else:
+                    os.rename(folder, path)
+                    folder = path
+
+                    def lstat(target, *args, _path=path, _real=os.lstat, **kwargs):
+                        st = _real(target, *args, **kwargs)
+                        if os.fspath(target) != os.fspath(_path):
+                            return st
+                        fields = list(st)
+                        fields[stat.ST_UID] = os.getuid() + 1
+                        return os.stat_result(fields)
+
+                    context = mock.patch.object(os, "lstat", lstat)
+                vault = Vault.create(storage.Container(path).vault_path)
+                vault.add_password(PASSWORD, FAST)
+                with context, self.assertRaises(storage.StorageError) as ctx:
+                    storage.encrypt_existing(path, vault)
+                vault.lock()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertFalse(os.path.lexists(self.staging(path)))
+                self.assertFalse(os.path.lexists(storage.Container(path).root))
+                self.assertEqual(path.is_symlink(), kind == "link")
+                self.assertEqual((folder / "file0.txt").read_text(), MARKER)
+
+    def test_a_folder_of_the_users_at_the_staging_path_is_still_settled(self):
+        # The one entry encrypt_existing() makes there: undone as before, the profile's files back at P.
+        path = self.plain_profile()
+        os.rename(path, self.staging(path))
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+        self.assertFalse(os.path.lexists(self.staging(path)))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
 
 
 INTERRUPTED_REKEY = """

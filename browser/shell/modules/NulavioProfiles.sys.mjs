@@ -962,15 +962,21 @@ class NulavioProfilesClass {
    * anything else; the chooser's reading (chooser.mjs, staging). A folder there is the profile's files set aside by a
    * protection that was started and not settled (storage.encrypt_existing): the profile then reads as plain before
    * `P.vault` is written, as unlocked while the copy's volume stays mounted after a killed launcher (#1023), and as
-   * unreadable before its key file is. None may be started as it reads (#1033).
+   * unreadable before its key file is. None may be started as it reads (#1033). Read as the launcher reads it, with
+   * lstat (storage._staged_folder, #1032; `isSymlink()` reads the entry itself): a link that leads nowhere is an entry
+   * there too ("other"), and only NS_ERROR_FILE_NOT_FOUND is nothing there. A look-up that fails otherwise (EIO, a FUSE
+   * mount whose daemon is gone) is "other" too, as the launcher refuses it (#1068 review).
    */
   #staging(path) {
     const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
     file.initWithPath(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
-    if (!file.exists()) {
-      return null;
+    let link;
+    try {
+      link = file.isSymlink();
+    } catch (e) {
+      return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? null : "other";
     }
-    return !file.isSymlink() && file.isDirectory() ? "folder" : "other";
+    return !link && file.isDirectory() ? "folder" : "other";
   }
 
   /**
@@ -981,8 +987,9 @@ class NulavioProfilesClass {
    * is settled first by the Vault helper's `status` (the launcher's recover_interrupted: undone, or finished), and
    * the profile is read again after it. Refused (null), and logged ("migrating"), when the helper fails or refuses,
    * when the staged files are still there afterwards (a protection is running now), or when anything but a folder is
-   * there, which is not handed to the helper: its undo would take that entry for the profile's files (#1032). The
-   * engine's menus show no notice for it (the chooser does; switchTo() fails with "migrating").
+   * there, which is not handed to the helper: its undo took that entry for the profile's files, and the launcher
+   * refuses it now ("storage-failed", #1032). The engine's menus show no notice for it (the chooser does; switchTo()
+   * fails with "migrating").
    */
   async #settled(profile) {
     let staged;
@@ -1068,7 +1075,8 @@ class NulavioProfilesClass {
     }
     if (settled === "reuse") {
       // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,
-      // whose `status` would reach the undo that #settled kept the staged entry from (a file there, #1032; round 3).
+      // whose `status` would reach the undo that #settled kept the staged entry from (round 3); for a file or a link
+      // there, the launcher refuses it as well now (#1032).
       console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
       return false;
     }
