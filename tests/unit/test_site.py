@@ -1590,6 +1590,14 @@ class DownloadPagesTest(unittest.TestCase):
                 # when the block is pasted whole, in a private folder, and a failed refresh stops it too.
                 self.assertIn(readme_block.replace(readme_digest, on["sources_sha256"]), html_module.unescape(on_page))
                 self.assertNotIn("sha256sum nulavio.sources", on_page, "a digest printed for the eye gates nothing")
+                # Only Nulavio's repository is refreshed (#1084): the page gives the README's recovery for a dependency
+                # apt cannot find or cannot download from a stale system index (OCR on #1085).
+                readme = "README.pt-BR.md" if build_site.DOWNLOAD_PAGES[page] == "pt-BR" else "README.md"
+                recovery = re.search(
+                    r"(?:If apt then|Se o apt então) .*? (?:again|de novo)\.", (ROOT / readme).read_text(encoding="utf-8")
+                )
+                self.assertIsNotNone(recovery, readme)
+                self.assertIn(recovery.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
                 self.assertIn("sudo apt remove nulavio\nsudo rm /etc/apt/sources.list.d/nulavio.sources", on_page)
                 self.assertNotIn("apt remove", pages["off"][page])
                 self.assertIn("Ubuntu 24.04", on_page)

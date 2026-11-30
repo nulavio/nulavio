@@ -395,6 +395,20 @@ class AssetsTest(unittest.TestCase):
                     self.assertEqual(generated.read_text(), committed.read_text(), "run scripts/brand/build_logo.py")
 
 
+# The recovery under the Ubuntu install block, as the README and the download pages say it (#1084, OCR on #1085).
+RECOVERY = {
+    "README.md": (
+        "If apt then cannot find a package that Nulavio needs, or cannot download one, run `sudo apt update`, which"
+        " refreshes the other repositories even when one of them fails, and then `sudo apt install nulavio` again."
+    ),
+    "README.pt-BR.md": (
+        "Se o apt então não encontrar um pacote de que o Nulavio precisa, ou não conseguir baixá-lo, rode `sudo apt"
+        " update`, que atualiza os outros repositórios mesmo quando um deles falha, e depois `sudo apt install nulavio`"
+        " de novo."
+    ),
+}
+
+
 class DocsTest(unittest.TestCase):
     REQUIRED = (
         "README.md",
@@ -481,6 +495,10 @@ class DocsTest(unittest.TestCase):
                     "  sudo apt install nulavio)\n",
                     text,
                 )
+                # The block refreshes Nulavio's repository only (#1084), so the other lists may be stale: a dependency
+                # apt cannot find, or cannot download (the cached index names a file the mirror removed, a 404), is
+                # recovered the same way, and apt update refreshes them even while a broken source fails (OCR on #1085).
+                self.assertIn(RECOVERY[readme].replace("`", ""), text.replace("`", ""))
                 # A test count goes stale with the next test; the README names none.
                 self.assertNotRegex(text, r"\b\d+ (tests|testes)\b")
 
