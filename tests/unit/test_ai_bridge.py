@@ -33,7 +33,7 @@ from nulavio_launcher.ai import bidi as bidi_mod
 from nulavio_launcher.ai import cli as ai_cli
 from nulavio_launcher.ai.websocket import GUID, WebSocket, WebSocketError
 from nulavio_launcher.engine import EngineError
-from nulavio_launcher.ai.workspace import OLD_RAW_MARKER, WORKSPACE_PREFS, ProfileTarget, Workspace
+from nulavio_launcher.ai.workspace import GUARD_READY, OLD_RAW_MARKER, TEMPORARY, WORKSPACE_PREFS, ProfileTarget, Workspace
 
 
 def wait_for(predicate, timeout: float = 5.0) -> bool:
@@ -5999,6 +5999,83 @@ class DisconnectTest(Home):
         bridge.end()  # then end()'s close() has the lock
         target.stop.assert_called_once()
         self.assertEqual(bridge.profiles, {})
+
+    # #887: end() while a profile's engine is starting.
+
+    def starting_profile(self, agent_id: str, folder: Path, launch_first: bool):
+        """A real ProfileTarget whose engine start (Workspace.start) is the test's: with `launch_first`, the engine is
+        launched before end() runs on the server's thread, as the start waits for it to come up; otherwise end() runs
+        before the launch. Then another bridge opens the same profile if this engine was stopped (its lines and
+        GUARD_READY), and the start returns an engine."""
+        bridge = tools.Bridge(agent_id, "s-1", approver=registry.Approver())
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), downloads_dir=self.home / "downloads")
+        stops: list[int] = []
+
+        class Counted(ProfileTarget):
+            def stop(self):
+                stops.append(1)
+                super().stop()
+
+        target = Counted(agent_id, "Trabalho", folder, downloads_dir=self.home / "downloads")
+
+        def launch(workspace):
+            workspace._write_prefs()
+            workspace.process = mock.Mock(**{"wait.return_value": 0})
+
+        def start(workspace, timeout=60.0):
+            if launch_first:
+                launch(workspace)
+            ender = threading.Thread(target=bridge.end, daemon=True)  # the server's thread, after its wait
+            ender.start()
+            ender.join(5)
+            self.assertFalse(ender.is_alive())
+            if launch_first:
+                self.assertIsNone(workspace.process)  # end()'s close() stopped this engine
+                ProfileTarget("ag-other", "Trabalho", folder, downloads_dir=self.home / "dl")._write_prefs()
+                (folder / GUARD_READY).write_text("")
+            else:
+                launch(workspace)
+            workspace.bidi = self.connection = mock.Mock()
+            return workspace.bidi
+
+        with (
+            mock.patch.object(tools.Bridge, "require"),
+            mock.patch.object(tools, "ProfileTarget", return_value=target),
+            mock.patch.object(Workspace, "start", start),
+            self.assertRaises(tools.Cancelled),
+        ):
+            bridge._open_profile(registry.get(agent_id), "Trabalho", None, [])
+        self.assertEqual(bridge.profiles, {})
+        return target, stops
+
+    def test_a_profile_stopped_by_the_end_as_its_engine_starts_is_not_stopped_again(self):
+        """end()'s close() stopped the engine as it started; the start then returns. A second stop would take the
+        temporary lines and GUARD_READY of another bridge that opened the profile meanwhile out of it."""
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        target, stops = self.starting_profile(agent["id"], folder, launch_first=True)
+        self.assertEqual(len(stops), 1, "the profile was stopped twice")
+        self.assertIsNone(target.bidi)  # the start's connection to the engine that stop ended closes (review of #1025)
+        self.connection.ws.close.assert_called_once()
+        user_js = (folder / "user.js").read_text()
+        self.assertEqual(user_js.count(TEMPORARY), 4)  # the other bridge's lines stay
+        self.assertIn(f'"ag-other:{os.getpid()}"', user_js)
+        self.assertTrue((folder / GUARD_READY).exists())
+
+    def test_a_profile_launched_after_the_ends_stop_is_still_stopped(self):
+        """end()'s close() came before the engine was launched, so its stop found nothing to end: the call stops the
+        engine that the start left running, and its temporary lines go."""
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        target, stops = self.starting_profile(agent["id"], folder, launch_first=False)
+        self.assertEqual(len(stops), 2)
+        self.assertIsNone(target.process)
+        self.assertIsNone(target.bidi)
+        self.assertFalse((folder / "user.js").exists())
 
     def test_the_end_does_not_wait_for_a_workspace_being_made(self):
         """A workspace's folders and files take long to write (a filesystem that does not answer): end() closes what
