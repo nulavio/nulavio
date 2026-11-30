@@ -1948,6 +1948,28 @@ class OverlappingUnlockTest(StorageCase):
         self.assertTrue(box.mounted())  # the other unlock's profile stays open
         self.assertEqual(mode(box.cipher), 0o700)
 
+    def test_a_key_file_whose_generation_was_rewritten_as_another_number_type_meanwhile_opens_nothing(self):
+        # Read with a whole-number generation, then the file on disk got the same value as 1.0 or true while the unlock
+        # waited (for the phone): a fresh load reads that file as damaged (#1022), so the mount must not take it for
+        # the file it read because Python counts 1, 1.0 and true as equal (#1027 review, round 1).
+        box, vault = self.new_container()
+        meta = json.loads(box.vault_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["generation"], 1)
+        for rewritten in (1.0, True):
+            with self.subTest(generation=rewritten):
+                waiting = box.load_vault()
+                waiting.unlock_password(PASSWORD)
+                self.addCleanup(waiting.lock)
+                box.vault_path.write_text(json.dumps({**meta, "generation": rewritten}), encoding="utf-8")
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(waiting)
+                self.assertEqual(ctx.exception.code, "changed")
+                self.assertFalse(box.mounted())
+                box.vault_path.write_text(json.dumps(meta), encoding="utf-8")
+        box.mount(vault)  # the file as it was read still opens the profile
+        self.addCleanup(box.unmount)
+        self.assertTrue(box.mounted())
+
     def test_an_unlock_restores_an_encrypted_folder_left_read_only(self):
         # What the overlapping unlocks of earlier versions left behind: P.vault/cipher at 0500.
         box, vault = self.new_container()
