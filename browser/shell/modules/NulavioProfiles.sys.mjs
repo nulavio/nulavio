@@ -898,8 +898,9 @@ class NulavioProfilesClass {
     refuseInAgentEngine();
     // Before the lock state, as the guarded launch does (#1033 review): a protection stopped after its key file was
     // written reads as locked until `status` undoes it, and one that cannot be settled now is said, not started.
+    // A file or a link there is no protection's: said as such, for the person to move it away (#1069).
     if (!(await this.#settled(profile))) {
-      fail("migrating");
+      fail(this.#stagingRefused(profile) ? "staging-refused" : "migrating");
     }
     if ((await lazy.profileLockState(profile.path)) === "locked") {
       fail("locked"); // its files are encrypted until the user unlocks it
@@ -950,13 +951,14 @@ class NulavioProfilesClass {
 
   /**
    * What is at `P.plaintext-migrating`: null when nothing is, "folder" for a real folder (not a link), "other" for
-   * anything else; the chooser's reading (chooser.mjs, staging). A folder there is the profile's files set aside by a
+   * anything else, "unreadable" for an entry that cannot be looked up; the chooser's reading (chooser.mjs, staging). A folder there is the profile's files set aside by a
    * protection that was started and not settled (storage.encrypt_existing): the profile then reads as plain before
    * `P.vault` is written, as unlocked while the copy's volume stays mounted after a killed launcher (#1023), and as
    * unreadable before its key file is. None may be started as it reads (#1033). Read as the launcher reads it, with
    * lstat (storage._staged_folder, #1032; `isSymlink()` reads the entry itself): a link that leads nowhere is an entry
    * there too ("other"), and only NS_ERROR_FILE_NOT_FOUND is nothing there. A look-up that fails otherwise (EIO, a FUSE
-   * mount whose daemon is gone) is "other" too, as the launcher refuses it (#1068 review).
+   * mount whose daemon is gone) is "unreadable": refused too, as the launcher refuses it (#1068 review), but never said
+   * to be moved away (#1069), since it may be the protection's own folder.
    */
   #staging(path) {
     const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
@@ -965,9 +967,18 @@ class NulavioProfilesClass {
     try {
       link = file.isSymlink();
     } catch (e) {
-      return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? null : "other";
+      return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? null : "unreadable";
     }
     return !link && file.isDirectory() ? "folder" : "other";
+  }
+
+  /** Whether what is at `P.plaintext-migrating` is known not to be a protection's (#1069): a file or a link. */
+  #stagingRefused(profile) {
+    try {
+      return this.#staging(profile.path) === "other";
+    } catch {
+      return false;
+    }
   }
 
   /**
