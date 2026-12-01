@@ -164,6 +164,16 @@ class AdvisoryReaderTest(unittest.TestCase):
             sorted(names, key=mfsa.sort_key), ["mfsa2025-120.yml", "mfsa2026-9.yml", "mfsa2026-99.yml", "mfsa2026-100.yml"]
         )
 
+    def test_an_advisory_file_name_with_a_trailing_line_feed_is_not_one(self):
+        # Python's "$" also matches before a final line feed (#1058).
+        for name in ("mfsa2026-118.yml\n", "mfsa2026-118.yml\r\n", "mfsa2026-118.yml\nx"):
+            with self.subTest(name=name):
+                self.assertIsNone(mfsa.NAME_RE.fullmatch(name))
+                with self.assertRaises(mfsa.MfsaFormatError):
+                    mfsa.parse(fixture("mfsa/mfsa2026-118.yml"), name)
+                with self.assertRaises(ValueError):
+                    mfsa.sort_key(name)
+
     def test_major_matches_firefox_without_dot_zero(self):
         self.assertTrue(mfsa.applies_to(advisory("mfsa2026-106.yml"), "158.0"))
         self.assertTrue(mfsa.applies_to(advisory("mfsa2026-118.yml"), "159.0"))
@@ -461,6 +471,50 @@ class WatcherTest(TempDirTest):
                 self.assertEqual(target["target_hours"], 24)
                 self.assertEqual(any(e.startswith("advisories unavailable") for e in report["errors"]), status != "found")
                 self.assertEqual(report["exit_code"], 0)
+
+    def test_a_listed_name_with_a_trailing_line_feed_is_skipped(self):
+        """#1058: such a name is not an advisory file; the run reads the real ones as before."""
+        fetched = []
+
+        class Response(io.BytesIO):
+            status = 200
+
+        class Opener:
+            def open(self, request, timeout):
+                fetched.append(request.full_url)
+                return Response((FIXTURES / "mfsa" / request.full_url.rsplit("/", 1)[1]).read_bytes())
+
+        class Listing(watch_upstream.Offline):
+            """The recorded data, with a malformed name in the listing and advisories read through Network."""
+
+            def __init__(self, root):
+                super().__init__(root)
+                self.network = watch_upstream.Network(opener=Opener(), sleep=lambda seconds: None)
+
+            def advisory_names(self, year):
+                names = super().advisory_names(year)
+                return [*names, *(f"{name}\n" for name in names)]
+
+            def advisory_text(self, year, name):
+                return self.network.advisory_text(year, name)
+
+        root = offline_tree(self.tmp, verified={"158.0.1": (D158, SUBKEY), "159.0": (D159, SUBKEY)})
+        report = watch_upstream.check(
+            pinned="158.0.1", pinned_sha256=D158, src=Listing(root), now=at("2026-10-28T00:00:00"), verify=True
+        )
+        target = report["targets"][0]
+        self.assertEqual((target["version"], target["advisory_status"]), ("159.0", "found"))
+        self.assertEqual([a["id"] for a in target["advisories"]], ["mfsa2026-118"])
+        self.assertFalse(report["errors"])
+        self.assertTrue(fetched)
+        self.assertEqual(len(fetched), len(set(fetched)))
+
+        def refuse(request, timeout):
+            raise AssertionError(f"fetched {request.full_url!r}")
+
+        network = watch_upstream.Network(opener=mock.Mock(open=refuse), sleep=lambda seconds: None)
+        with self.assertRaises(ValueError):
+            network.advisory_text(2026, "mfsa2026-118.yml\n")  # urllib strips the line feed and would fetch the real file
 
     def test_only_a_new_years_advisory_listing_may_be_missing(self):
         class Src:

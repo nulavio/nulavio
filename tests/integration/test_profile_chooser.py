@@ -687,6 +687,92 @@ class ProfileChooserTest(unittest.TestCase):
         finally:
             self.close_chooser()
 
+    def test_02h_the_shell_reads_an_engine_s_lock_as_the_launcher_does(self):
+        """#1052. The chooser and the profile menus took any live process an engine's lock named for that engine. They
+        read it now as the launcher does (NulavioEngineLock against profile.Profile.running_pid), from the real /proc
+        through the engine's own file APIs: a process started after the lock that is no engine, a browser's child
+        process and an engine not reaped yet are none; the engine that made the lock, and one that names no profile in
+        its command line (this one: `-P <name>`), are."""
+        folder = self.session.tmp / "lock-reading" / "p"
+        folder.mkdir(parents=True)
+        lock = folder / "lock"
+        engine_pid = self.call("return Services.appinfo.processID;")
+
+        def readings(pid: int, made: float) -> tuple[bool, bool]:
+            lock.unlink(missing_ok=True)
+            os.symlink(f"127.0.0.1:+{pid}", lock)
+            os.utime(lock, (made, made), follow_symlinks=False)
+            shell = self.call(
+                f"return ChromeUtils.importESModule('{SHELL}/NulavioEngineLock.sys.mjs').engineOnProfile(args[0]);",
+                str(folder),
+            )
+            return shell, profile.Profile(name="p", path=folder).running_pid() == pid
+
+        # The lock's mtime, taken when it is made: a minute before this session's engine started (it and every process
+        # it started came after it, however long the session has run; #1074 review), or just after now.
+        def before() -> float:
+            return profile._start_time(engine_pid) - 60
+
+        def after() -> float:
+            return time.time() + 5
+
+        self.assertEqual(readings(engine_pid, after()), (True, True), "the engine that made its lock")
+        self.assertEqual(readings(engine_pid, before()), (True, True), "an engine with no profile named stays one")
+
+        def stat_fields(pid: int) -> list[str]:
+            # As bytes: the process's own name need not be UTF-8; what follows it is ASCII (field 3 first).
+            return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
+
+        def of_this_engine(pid: int) -> bool:
+            # Its parent, or the fork server's child's parent, up to this session's engine (#1074 review): a child
+            # of another browser could be older than the lock.
+            for _ in range(8):
+                pid = int(stat_fields(pid)[1])  # field 4, the parent
+                if pid == engine_pid:
+                    return True
+                if pid <= 1:
+                    return False
+            return False
+
+        def content_process(entry: Path) -> bool:
+            try:
+                exe = Path(os.readlink(entry / "exe")).name
+                argv = (entry / "cmdline").read_bytes().replace(b"\0", b" ").split()
+                return exe in profile.ENGINE_NAMES and b"-contentproc" in argv and of_this_engine(int(entry.name))
+            except (OSError, ValueError, IndexError):
+                return False  # gone since it was listed, or not ours
+
+        children = [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit() and content_process(entry)]
+        self.assertTrue(children, "the engine runs no content process")
+        self.assertEqual(readings(children[0], before()), (False, False), "a browser's child process")
+        self.assertTrue(Path(f"/proc/{children[0]}").exists(), "the content process ended while it was read")
+
+        # #1074 round 2: a fork server's child is retitled to one string, which must start with its own executable's
+        # path for either reader to take it for a child. The fork server is on by default on Linux.
+        def retitled(pid: int) -> bool:
+            try:
+                return b"\0" not in Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0")
+            except OSError:
+                return False
+
+        forked = [pid for pid in children if retitled(pid)]
+        self.assertTrue(forked, "no fork server's child among the engine's content processes")
+        self.assertEqual(readings(forked[0], before()), (False, False), "a fork server's child")
+        self.assertTrue(Path(f"/proc/{forked[0]}").exists(), "the content process ended while it was read")
+        other = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.assertTrue(
+            harness.wait_until(
+                lambda: Path(f"/proc/{other.pid}/cmdline").read_bytes().startswith(os.fsencode(sys.executable)), timeout=10
+            )
+        )
+        self.assertEqual(readings(other.pid, before()), (False, False), "a later process that got the PID")
+        self.assertEqual(readings(other.pid, after()), (True, True), "started before the lock: taken for its maker")
+        other.stdin.close()  # it exits, and nobody reaps it until other.wait()
+        self.assertTrue(harness.wait_until(lambda: stat_fields(other.pid)[0] == "Z", timeout=10))
+        self.assertEqual(readings(other.pid, after()), (False, False), "exited, not reaped yet")
+
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it
         writes the chosen profile's folders there and closes, and the engine then starts that profile. Marionette

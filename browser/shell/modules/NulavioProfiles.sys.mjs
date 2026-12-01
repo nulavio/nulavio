@@ -18,6 +18,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   NulavioAgentNetwork: "resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs",
   callTool: "resource://builtin-addons/nulavio-shell/modules/NulavioTools.sys.mjs",
+  engineOnProfile: "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
   PENDING_FILE: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
   validatePending: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
@@ -655,21 +656,11 @@ class NulavioProfilesClass {
     }
   }
 
-  /** Whether an instance has this profile open now (UX4 profile menu). The engine's lock symlink
-      names its process, "<ip>:+<pid>", on Linux, as the launcher reads it (profile.py); a lock
-      left by a crash names a process that is gone. Elsewhere: not known, so not shown. */
+  /** Whether an instance has this profile open now (UX4 profile menu), from the engine's lock as the launcher reads
+      it (profile.py) and the chooser does: NulavioEngineLock. A lock left by a crash, an engine that exited and was
+      not reaped yet, and a later process that got the crashed engine's PID are none (#1052). */
   async #running(path) {
-    try {
-      const lock = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
-      lock.initWithPath(PathUtils.join(path, "lock"));
-      if (!lock.isSymlink()) {
-        return false;
-      }
-      const pid = /:\+(\d+)$/.exec(lock.target)?.[1];
-      return Boolean(pid) && (await IOUtils.exists(`/proc/${pid}`));
-    } catch {
-      return false;
-    }
+    return lazy.engineOnProfile(path);
   }
 
   async #describe(profile, map, currentId) {
@@ -989,7 +980,7 @@ class NulavioProfilesClass {
    * when the staged files are still there afterwards (a protection is running now), or when anything but a folder is
    * there, which is not handed to the helper: its undo took that entry for the profile's files, and the launcher
    * refuses it now ("storage-failed", #1032). The engine's menus show no notice for it (the chooser does; switchTo()
-   * fails with "migrating").
+   * and routing fail with "migrating").
    */
   async #settled(profile) {
     let staged;
@@ -1023,6 +1014,15 @@ class NulavioProfilesClass {
     }
     console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
     return null;
+  }
+
+  /**
+   * #settled for the Shell's other way of starting a profile, routing (NulavioRouting: "Open link in profile", the
+   * ask and blocked pages, rules, the unlock page's held-back link; #1040), so that every launch reads an
+   * interrupted protection the same way: "start", "reuse" or null (refused, logged).
+   */
+  settledForLaunch(profile) {
+    return this.#settled(profile);
   }
 
   /** Whether something was done: a profile started or reached, or its unlock page opened; false when refused. */

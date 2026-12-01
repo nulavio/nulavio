@@ -572,6 +572,7 @@ class ProfileTest(TempHome):
             return cmdline if str(path) == "/proc/4242/cmdline" else real(path)
 
         with (
+            mock.patch.object(profile, "_start_time", return_value=time.time()),
             mock.patch.object(profile, "_started_after", return_value=True),
             mock.patch.object(os, "readlink", return_value="/usr/bin/wrapper"),
             mock.patch.object(Path, "read_bytes", read_bytes),
@@ -600,6 +601,381 @@ class ProfileTest(TempHome):
         made = time.time() - 3600  # as if the clock had stepped an hour forward since
         os.utime(lock, (made, made), follow_symlinks=False)
         self.assertEqual(prof.running_pid(), engine.pid)
+
+    def later_process(
+        self, exe: str, argv: list[str], profile_dir: Path, *, exe_file: str | None = None, forked: bool = True
+    ) -> bool:
+        """_reused_pid for a process started after the lock, a minute ago, whose executable (/proc/<pid>/exe's target,
+        and the file it is: `exe_file`, or a deleted one) and command line are these. `forked`: it was forked and ran
+        no exec since (a fork server's child); an engine started from a command line was not."""
+        lock = Path(self._tmp.name) / "lock"
+        lock.touch()
+        cmdline = b"\0".join(os.fsencode(arg) for arg in argv) + b"\0"
+        real = Path.read_bytes
+        real_readlink = os.readlink
+        real_stat = os.stat
+
+        def read_bytes(path):
+            return cmdline if str(path) == "/proc/4242/cmdline" else real(path)
+
+        def readlink(path, *args, **kwargs):
+            return exe if str(path) == "/proc/4242/exe" else real_readlink(path, *args, **kwargs)
+
+        def stat(path, *args, **kwargs):
+            if str(path) == "/proc/4242/exe":
+                if exe_file is None:
+                    raise FileNotFoundError(path)
+                return real_stat(exe_file)
+            return real_stat(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(profile, "_started_after", return_value=True),
+            mock.patch.object(profile, "_start_time", return_value=time.time() - 60),
+            mock.patch.object(profile, "_forked_without_exec", return_value=forked),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "stat", stat),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+        ):
+            return profile._reused_pid(4242, lock, profile_dir)
+
+    def test_an_engine_run_by_a_removed_file_named_as_a_childs_title_stays_the_engine(self):
+        """#1074 review, round 3: a fork server's child's one-string title (its executable's path, then
+        " -contentproc ...") was taken for a child on its own. An engine run with no argument by a file of that very
+        name beside its executable, removed since, shows the same one string, and was taken for gone, which `main` never
+        did with an engine's name. A child is also forked and ran no exec since (PF_FORKNOEXEC); an engine started from
+        a command line ran one."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        mine.mkdir()
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        title = [f"{engine} -contentproc -childID 3 -isForBrowser 4242 tab"]
+        with self.subTest("an engine run by that removed file"):
+            self.assertFalse(self.later_process(engine, title, mine, forked=False))
+        with self.subTest("a fork server's child"):
+            self.assertTrue(self.later_process(engine, title, mine, forked=True))
+        # A child started as `<executable> -contentproc ...` (its second argument) is one whatever its flags.
+        with self.subTest("a content process"):
+            self.assertTrue(self.later_process(engine, [engine, "-contentproc", "4242", "tab"], mine, forked=False))
+
+    def test_forked_without_exec_reads_the_kernels_flag(self):
+        """_forked_without_exec on real processes: a process started by exec is not, its child forked with no exec is
+        (as a fork server's children are), and one that cannot be read is not (it stays the engine)."""
+        script = "\n".join(
+            [
+                "import os, sys, time",
+                "pid = os.fork()",
+                "if pid == 0:",
+                "    time.sleep(60)",
+                "    os._exit(0)",
+                "print(pid, flush=True)",
+                "sys.stdin.read()",
+                "os.kill(pid, 9)",
+            ]
+        )
+        parent = subprocess.Popen([sys.executable, "-I", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(parent.wait)
+        self.addCleanup(parent.stdin.close)
+        child = int(parent.stdout.readline())
+        self.assertFalse(profile._forked_without_exec(os.getpid()))
+        self.assertFalse(profile._forked_without_exec(parent.pid))
+        self.assertTrue(profile._forked_without_exec(child))
+        self.assertFalse(profile._forked_without_exec(2**22 + 1))  # above pid_max's limit: no such process
+
+    def test_a_browser_of_another_profile_that_got_the_pid_is_not_the_engine(self):
+        """#1052: a Firefox or Nulavio started after the lock was taken for this profile's engine whatever it ran, so a
+        browser of another profile that got a crashed engine's PID held back an interrupted protection's undo
+        (`in-use`) until it exited. It is the engine only when it may be on this profile."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        other = base / "other"
+        mine.mkdir()
+        other.mkdir()
+        (other / "lock").symlink_to("127.0.0.1:+4242")  # made by the engine of that profile, the process asked about
+        # This profile's lock names the process too, and is as recent: only the comparison of the folders as files
+        # tells a link to this folder, or another spelling of it, from another profile's (#1074 review).
+        (mine / "lock").symlink_to("127.0.0.1:+4242")
+        (base / "alias").symlink_to(mine)
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        another = {
+            "--profile, another folder": ["nulavio-bin", "--profile", str(other), "--profiles-activate"],
+            "-profile=, another folder": ["firefox", "-new-tab", "https://example.org/", f"-profile={other}"],
+            "upper case, as the engine reads it": ["firefox", "-PROFILE", str(other)],
+            # A child process (content, the fork server's) never holds a profile's lock, whatever profile it serves.
+            "a content process": [engine, "-contentproc", "-childID", "3", "-isForBrowser", "4242", "tab"],
+            "a fork server's child, retitled": [f"{engine} -contentproc -childID 3 -isForBrowser 4242 tab"],
+        }
+        for name, argv in another.items():
+            with self.subTest(name):
+                self.assertTrue(self.later_process(engine, argv, mine))
+        # The engine after a package update replaced its executable reads as "(deleted)": still an engine.
+        self.assertTrue(self.later_process(f"{engine} (deleted)", another["a content process"], mine))
+        self.assertFalse(self.later_process(f"{engine} (deleted)", ["nulavio-bin"], mine))
+        # The engine if it may be on this profile: it names it (by another spelling too), it names no profile (the
+        # engine's start-up chooser, its default profile), or what it names cannot be told apart from this one.
+        engine_of_this_one = {
+            "--profile, this folder": ["nulavio-bin", "--profile", str(mine)],
+            "--profile=, this folder": ["nulavio-bin", f"--profile={mine}"],
+            "through a link to this folder": ["nulavio-bin", "--profile", str(base / "alias")],
+            "another spelling of this folder": ["nulavio-bin", "--profile", f"{base}/./mine"],
+            "no profile named": ["nulavio-bin"],
+            "a profile by name": ["firefox", "-P", "work"],
+            "a relative path": ["firefox", "--profile", "other"],
+            "a folder that is not there": ["firefox", "--profile", str(base / "gone")],
+            "a file, not a folder": ["firefox", "--profile", str(base / "lock")],
+            "-profile with no value": ["firefox", "-profile", "-new-tab", "https://example.org/"],
+            # The engine takes the first one: here it is this profile.
+            "this folder first": ["firefox", "--profile", str(mine), "--profile", str(other)],
+        }
+        for name, argv in engine_of_this_one.items():
+            with self.subTest(name):
+                self.assertFalse(self.later_process(engine, argv, mine))
+        # #1074 review: the command line alone does not tell. Another folder whose own lock does not name this process
+        # (a link it was started through that leads there now, a restart onto this profile by XRE_PROFILE_PATH), and
+        # an engine installed in a folder whose name holds " -contentproc ", stay this profile's engine.
+        third = base / "third"
+        third.mkdir()
+        (third / "lock").symlink_to("127.0.0.1:+5353")
+        (base / "retargeted").symlink_to(third)
+        installed = base / "my -contentproc build" / "nulavio-bin"
+        installed.parent.mkdir()
+        installed.touch()
+        may_be_this_one = {
+            "another folder whose lock names another process": ["nulavio-bin", "--profile", str(third)],
+            "a link that leads elsewhere now": ["nulavio-bin", "--profile", str(base / "retargeted")],
+            "another folder with no lock": ["nulavio-bin", "--profile", str(base)],
+            "installed under a -contentproc folder": [str(installed), "--profile", str(mine)],
+            "installed so, with no argument": [str(installed)],
+        }
+        for name, argv in may_be_this_one.items():
+            with self.subTest(name):
+                self.assertFalse(self.later_process(str(installed), argv, mine))
+        # An executable whose own name ends in " (deleted)" is there: it is no engine an update replaced.
+        literal = base / "firefox (deleted)"
+        literal.touch()
+        self.assertTrue(self.later_process(str(literal), ["firefox (deleted)"], mine, exe_file=str(literal)))
+        # A process that is no engine stays another one unless it runs on this profile (audit V7, #942), as before.
+        self.assertTrue(self.later_process("/usr/bin/python3", ["python3", "--profile", str(other)], mine))
+        self.assertFalse(self.later_process("/usr/bin/wrapper", ["wrapper", "--profile", str(mine)], mine))
+
+    def test_only_positive_evidence_makes_a_live_engine_another_one(self):
+        """#1074 review, round 2: what made a live engine no engine of this profile was the absence of something, and
+        the undo of an interrupted protection then ran under it (I9). It stays the engine now when:
+        - it was run with no argument by a path holding " -contentproc " that is not its executable's path (a relative
+          one, resolved in another folder; one an update removed): a fork server's child's one string starts with its
+          own executable's path, as the engine starts its children by it;
+        - another profile's lock names its PID but was made before it started: a stale lock of the crashed process
+          that had the PID before;
+        - the link its command line names leads to another folder while that folder is compared and back to this one
+          when the lock is read: the lock is read in the folder that was compared;
+        - another profile's lock is replaced, or its own time changes, while it is read (round 3, round 4);
+        - it is a Firefox whose executable an update replaced, beside a file named "firefox (deleted)": that file is not
+          its executable (compared as files).
+        Any other executable is this profile's by `--profile=<folder>` too."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        mine.mkdir()
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        installed = base / "my -contentproc build" / "nulavio-bin"
+        installed.parent.mkdir()
+        installed.touch()
+        removed = str(base / "old -contentproc build" / "nulavio-bin")
+        with self.subTest("run by a relative path"):
+            self.assertFalse(self.later_process(str(installed), ["./my -contentproc build/nulavio-bin"], mine))
+        with self.subTest("run by a path an update removed"):
+            self.assertFalse(self.later_process(f"{removed} (deleted)", [removed], mine))
+        # A fork server's child of an engine an update replaced is still a child.
+        with self.subTest("a child of a replaced engine"):
+            self.assertTrue(self.later_process(f"{engine} (deleted)", [f"{engine} -contentproc -childID 3 4242 tab"], mine))
+
+        stale = base / "stale"
+        stale.mkdir()
+        (stale / "lock").symlink_to("127.0.0.1:+4242")
+        made = time.time() - 3600  # an hour ago; the process started a minute ago
+        os.utime(stale / "lock", (made, made), follow_symlinks=False)
+        with self.subTest("another profile's stale lock"):
+            self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(stale)], mine))
+
+        (mine / "lock").symlink_to("127.0.0.1:+4242")  # this profile's engine's own lock
+        elsewhere = base / "elsewhere"
+        elsewhere.mkdir()
+        # Its own engine's lock, as recent: this profile's lock (the PID), read with that one's time, would pass.
+        (elsewhere / "lock").symlink_to("127.0.0.1:+5353")
+        alias = base / "alias"
+        alias.symlink_to(elsewhere)
+        real_samefile, real_fstat = os.path.samefile, os.fstat
+
+        def back_to_mine():
+            alias.unlink()
+            alias.symlink_to(mine)
+
+        def samefile(*args):
+            try:
+                return real_samefile(*args)
+            finally:
+                back_to_mine()
+
+        def fstat(*args):
+            try:
+                return real_fstat(*args)
+            finally:
+                back_to_mine()
+
+        with (
+            self.subTest("a link retargeted while it is read"),
+            mock.patch.object(os.path, "samefile", samefile),
+            mock.patch.object(os, "fstat", fstat),
+        ):
+            self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(alias)], mine))
+
+        # Another profile's lock replaced while it is read, just before or just after its PID is read. Neither lock
+        # passes alone; the PID of one with the time of the other did, whichever was read first. A lock is made with
+        # the wall clock's time, so after a step back a new one can be older than the one it replaces. One of the same
+        # time, to the nanosecond, is another lock still (its inode): kept too, as any change.
+        real_readlink = os.readlink
+        recent = time.time()
+        replacements = {
+            "a stale lock that names it, replaced after its PID is read": (False, ("4242", made), ("5353", recent)),
+            "a recent lock, replaced before its PID is read by a stale one": (True, ("5353", recent), ("4242", made)),
+            "replaced by one of the same time that names it": (True, ("5353", recent), ("4242", recent)),
+        }
+        for number, (name, (first, (old_pid, old_time), (new_pid, new_time))) in enumerate(replacements.items()):
+            swapped = base / f"swapped-{number}"
+            swapped.mkdir()
+            (swapped / "lock").symlink_to(f"127.0.0.1:+{old_pid}")
+            os.utime(swapped / "lock", ns=(int(old_time * 1e9),) * 2, follow_symlinks=False)
+            pending = [swapped]
+
+            def replace(folder=swapped, new_pid=new_pid, new_time=new_time, pending=pending):
+                (folder / "lock.new").symlink_to(f"127.0.0.1:+{new_pid}")
+                os.utime(folder / "lock.new", ns=(int(new_time * 1e9),) * 2, follow_symlinks=False)
+                os.replace(folder / "lock.new", folder / "lock")
+                pending.clear()
+
+            def readlink(path, *args, first=first, replace=replace, pending=pending, **kwargs):
+                if path == "lock" and pending and first:
+                    replace()
+                target = real_readlink(path, *args, **kwargs)
+                if path == "lock" and pending:
+                    replace()
+                return target
+
+            with self.subTest(name), mock.patch.object(os, "readlink", readlink):
+                self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(swapped)], mine))
+                self.assertEqual(pending, [], "the lock was not replaced")
+
+        # The same entry (inode) whose own time changes while it is read, from after the process started to before it
+        # (#1074 round 4): the time is compared too, not only the inode. Kept.
+        touched = base / "touched"
+        touched.mkdir()
+        (touched / "lock").symlink_to("127.0.0.1:+4242")
+        os.utime(touched / "lock", ns=(int(recent * 1e9),) * 2, follow_symlinks=False)
+        inode = os.lstat(touched / "lock").st_ino
+        stepped = []
+
+        def readlink_touched(path, *args, **kwargs):
+            if path == "lock" and not stepped:
+                os.utime(touched / "lock", ns=(int(made * 1e9),) * 2, follow_symlinks=False)
+                stepped.append(path)
+            return real_readlink(path, *args, **kwargs)
+
+        with self.subTest("its time changed while it is read"), mock.patch.object(os, "readlink", readlink_touched):
+            self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(touched)], mine))
+            self.assertEqual((stepped, os.lstat(touched / "lock").st_ino), (["lock"], inode), "the time was not changed alone")
+
+        literal = base / "firefox (deleted)"
+        literal.touch()
+        replaced = base / "replaced"
+        replaced.touch()
+        with self.subTest("replaced, beside a file of the literal name"):
+            self.assertFalse(self.later_process(str(literal), ["firefox"], mine, exe_file=str(replaced)))
+        # Not an engine's name: this profile's by `--profile=` (#1074 review; already so on main for the other forms).
+        with self.subTest("another name, --profile="):
+            self.assertFalse(self.later_process("/opt/custom/mybrowser", ["mybrowser", f"--profile={mine}"], mine))
+
+    def test_the_start_time_is_read_once_for_both_locks(self):
+        """#1074 review: the process's start time was read once against this profile's lock and again against another
+        profile's, and each reading can be off by a pause between /proc/uptime and the wall clock. A first one after
+        this profile's lock and a second one before another profile's stale lock that names the PID made this
+        profile's live engine that profile's. It is read once now: after this profile's lock is after that one's."""
+        base = Path(self._tmp.name)
+        mine, other = base / "mine", base / "other"
+        mine.mkdir()
+        other.mkdir()
+        now = time.time()
+        (mine / "lock").symlink_to("127.0.0.1:+4242")
+        os.utime(mine / "lock", (now - 60, now - 60), follow_symlinks=False)  # made a second after the engine started
+        (other / "lock").symlink_to("127.0.0.1:+4242")
+        os.utime(other / "lock", (now - 63, now - 63), follow_symlinks=False)  # stale: before the engine started
+        cmdline = b"\0".join([b"nulavio-bin", b"--profile", os.fsencode(str(other))]) + b"\0"
+        real_bytes, real_readlink = Path.read_bytes, os.readlink
+
+        def read_bytes(path):
+            return cmdline if str(path) == "/proc/4242/cmdline" else real_bytes(path)
+
+        def readlink(path, *args, **kwargs):
+            return "/usr/lib64/nulavio/nulavio-bin" if str(path) == "/proc/4242/exe" else real_readlink(path, *args, **kwargs)
+
+        with (
+            # Two readings of the same start (now - 61): late by 4 s, then on time.
+            mock.patch.object(profile, "_start_time", side_effect=[now - 57, now - 61]),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+        ):
+            self.assertFalse(profile._reused_pid(4242, mine / "lock", mine))
+
+    def wait_for_state(self, pid: int, state: str, threads: int) -> None:
+        """Waits until /proc shows `pid` in that state with that many threads (it gets there on its own)."""
+        deadline = time.monotonic() + 10
+        while True:
+            # Read as bytes: the process's own name need not be UTF-8; what follows it is ASCII (field 3 first).
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
+            if (fields[0], int(fields[17])) == (state, threads):  # the state, and the thread count (field 20)
+                return
+            self.assertLess(time.monotonic(), deadline, f"pid {pid} never reached {state} with {threads} threads")
+            time.sleep(0.01)
+
+    def test_a_crashed_engine_not_reaped_yet_is_gone(self):
+        """#1052: an engine that exited and that its parent has not reaped yet (a zombie) is still in /proc and still
+        answers kill(pid, 0); it started before its lock, so it read as the profile's engine, and an interrupted
+        protection's undo waited (`in-use`) until it was reaped. It holds nothing: read as gone."""
+        prof = self.make()
+        engine = subprocess.Popen(
+            [sys.executable, "-I", "-c", "import sys; sys.stdin.read()", "--profile", str(prof.path)], stdin=subprocess.PIPE
+        )
+        self.addCleanup(engine.wait)
+        self.addCleanup(engine.kill)
+        self.wait_for_state(engine.pid, "S", 1)
+        lock = prof.path / "lock"
+        os.symlink(f"127.0.0.1:+{engine.pid}", lock)  # made after the engine started, as an engine makes it
+        made = time.time() + 5  # past the start time whatever the clock's rounding
+        os.utime(lock, (made, made), follow_symlinks=False)
+        self.assertEqual(prof.running_pid(), engine.pid)
+        engine.stdin.close()  # it exits; nobody reaps it until engine.wait()
+        self.wait_for_state(engine.pid, "Z", 1)
+        self.assertIsNone(prof.running_pid())
+        self.assertIsNone(prof.running_pid(strict=True))
+
+    def test_an_engine_whose_first_thread_ended_while_others_run_is_not_gone(self):
+        """#1052: a thread-group leader that ended while other threads of its process still run shows Z too; that
+        process is not gone, and is still the profile's engine."""
+        prof = self.make()
+        script = (
+            "import ctypes, sys, threading\n"
+            "threading.Thread(target=sys.stdin.read).start()\n"
+            "ctypes.CDLL(None).pthread_exit(None)\n"  # only the first thread ends; the reader keeps the process alive
+        )
+        engine = subprocess.Popen([sys.executable, "-I", "-c", script, "--profile", str(prof.path)], stdin=subprocess.PIPE)
+        self.addCleanup(engine.wait)
+        self.addCleanup(engine.kill)
+        self.wait_for_state(engine.pid, "Z", 2)
+        lock = prof.path / "lock"
+        os.symlink(f"127.0.0.1:+{engine.pid}", lock)
+        made = time.time() + 5
+        os.utime(lock, (made, made), follow_symlinks=False)
+        self.assertEqual(prof.running_pid(), engine.pid)
+        engine.stdin.close()  # the last thread ends: the process is gone, a zombie until it is reaped
+        self.wait_for_state(engine.pid, "Z", 1)
+        self.assertIsNone(prof.running_pid())
 
     def test_start_page_says_what_is_true_of_the_engine_in_use(self):
         """Audit 2026-11 P-01: the page is static, so the launcher fills in what depends on the engine."""

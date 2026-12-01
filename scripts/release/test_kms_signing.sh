@@ -37,8 +37,13 @@ printf '%s\n' '#!/bin/sh' \
 chmod 755 "$work/aws/bin/aws"
 chmod 644 "$work/aws/kms.json" "$work/aws/fake_aws.py"
 
+# dnf in the container retries a passing network error (retries=10, each try bounded by a 30 s timeout: the image's
+# defaults, made explicit) and, when it still fails, the step fails with dnf's own lines, which say which repository
+# and why (#1094, as make_deb.sh does for apt, #1090).
 podman run --rm --security-opt label=disable -v "$work/packages:/out" "$image" bash -euc '
-    dnf -y -q install rpm-build >/dev/null 2>&1 || { echo "test_kms_signing: dnf failed" >&2; exit 1; }
+    net=(--setopt=retries=10 --setopt=timeout=30)
+    dnf_log=$(mktemp)
+    dnf -y -q "${net[@]}" install rpm-build >"$dnf_log" 2>&1 || { echo "test_kms_signing: dnf failed:" >&2; tail -n 25 "$dnf_log" >&2; exit 1; }
     mkdir -p /tmp/rpmbuild/SPECS
     printf "%s\n" "Name: nulavio-kms-test" "Version: 1" "Release: 1" "Summary: KMS signing test" "License: MPL-2.0" \
         "BuildArch: noarch" "%description" "Test package." "%install" \
