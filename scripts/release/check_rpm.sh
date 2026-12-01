@@ -18,8 +18,10 @@ image=${NULAVIO_CHECK_IMAGE:-$("$here/base_image.sh" fedora-build)}
 podman run --rm --security-opt label=disable -v "$here/sysdir_probe.py:/checks/sysdir_probe.py:ro" -v "$here/doctor_probe.py:/checks/doctor_probe.py:ro" -v "$here/updates_probe.sh:/checks/updates_probe.sh:ro" -v "$here/engine_lookup_probe.py:/checks/engine_lookup_probe.py:ro" -v "$lib:/checks/lib:ro" -v "$rpm:/pkg/nulavio.rpm:ro" "$image" bash -euc '
     net=(--setopt=retries=10 --setopt=timeout=30)
     dnf_log=$(mktemp)
-    dnf -y -q "${net[@]}" install /pkg/nulavio.rpm >"$dnf_log" 2>&1 || { echo "the package could not be installed with dnf:"; tail -n 25 "$dnf_log"; exit 1; }
-    cat "$dnf_log" >&2  # its warnings, when it worked, stay in the log of the step, as before #1102
+    dnf_out=$(mktemp)
+    dnf -y -q "${net[@]}" install /pkg/nulavio.rpm >"$dnf_out" 2>"$dnf_log" \
+        || { echo "the package could not be installed with dnf:"; cat "$dnf_out" "$dnf_log" | tail -n 25; exit 1; }
+    cat "$dnf_log" >&2  # its warnings, when it worked, stay in the log of the step, and its stdout out, as before #1102
     echo "installed: $(rpm -q nulavio)"
     # What the package recommends, as a desktop installs it with the package: each name is one Fedora has, and
     # the codec library the engine loads at run time is among them (#377).

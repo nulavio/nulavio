@@ -36,6 +36,9 @@ Mutations each test below must catch (rerun them after a change to the scripts):
   8. (#1102) check_published.sh's dnf check: its excerpt of dnf's log dropped from the attempt's line, or dnf's output
      printed on success, where it would no longer be only the version
   9. (#1102, round 1) check_rpm.sh: what dnf said about the package it installed no longer replayed into the log
+ 10. (#1102, round 2) check_rpm.sh: dnf's stdout from the package's install replayed into the log when it worked, or
+     left out of the failure's excerpt
+ 11. (#1102, round 2) in this file's stand-ins: a STUB_FAILS or STUB_CUT exported in the shell reaching the cases
 """
 
 from __future__ import annotations
@@ -194,7 +197,8 @@ APT = textwrap.dedent(
 
 # dnf in a container that cannot reach the Fedora mirrors: what dnf 5.4 prints, and its exit code.
 # STUB_FAILS="after-local": the install of a local package (an argument ending in .rpm) succeeds, as it did before
-# the mirrors went away, and any other fails; "nothing": every call succeeds, after a line of its own on each stream.
+# the mirrors went away, and any other fails; "nothing": every call succeeds, after a line of its own on each stream;
+# "stdout-too": every call fails, after a line on stdout.
 DNF = textwrap.dedent(
     f"""\
     import json, os, sys
@@ -207,6 +211,8 @@ DNF = textwrap.dedent(
         print("Installing: nulavio")
         print("warning: a line dnf prints on success", file=sys.stderr)
         sys.exit(0)
+    if fails == "stdout-too":
+        print("Problem: a line dnf prints on stdout when it fails")
     print({NO_MIRRORS!r}, file=sys.stderr)
     sys.exit(1)
     """
@@ -286,6 +292,7 @@ class Stubs:
         self.log.write_text("")
         return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
                 "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), "STUB_LIB": str(ROOT / "tests" / "lib"),
+                "STUB_FAILS": "", "STUB_CUT": "",  # a mode exported in this shell is not the case's (mutation 11)
                 **extra}  # fmt: skip
 
     def calls(self, tool: str) -> list[list[str]]:
@@ -525,11 +532,12 @@ class CheckRpmTest(Retried):
         return subprocess.run(["bash", str(RELEASE / "check_rpm.sh"), str(self.rpm)], env=env, capture_output=True,
                               text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)  # fmt: skip
 
-    def test_the_package_failing_to_install_fails_the_check_with_dnfs_own_lines(self):  # mutations 1, 2 and 3
-        run = self.check()
+    def test_the_package_failing_to_install_fails_the_check_with_dnfs_own_lines(self):  # mutations 1, 2, 3 and 10
+        run = self.check(STUB_FAILS="stdout-too")
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         # The step's log is stdout and stderr together (rehearse_release.sh's step); check_rpm.sh writes stdout.
         self.assertIn("the package could not be installed with dnf:", run.stdout)
+        self.assertIn("Problem: a line dnf prints on stdout when it fails", run.stdout)  # both of dnf's streams
         self.assertIn(NO_MIRRORS, run.stdout)
         self.assertNotIn("installed:", run.stdout)  # stopped at the failure
         calls = self.stubs.calls("dnf")
@@ -555,13 +563,21 @@ class CheckRpmTest(Retried):
             self.assert_dnf_retried(call)
         assert_only_stand_ins(self, self.stubs)
 
-    def test_what_dnf_says_about_a_package_it_installed_stays_in_the_log(self):  # mutation 9
+    def test_what_dnf_says_about_a_package_it_installed_stays_in_the_log(self):  # mutations 9 and 10
         """A warning from an install that worked reaches the step's log, as before #1102, before the next install
         (which here fails, and reuses dnf's log file)."""
         run = self.check(STUB_FAILS="after-local", STUB_CUT='echo "installed: |rpm -q --recommends')
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertEqual(run.stderr.count("warning: a line dnf prints on success"), 1, run.stdout + run.stderr)
+        self.assertNotIn("Installing: nulavio", run.stdout + run.stderr)  # its stdout stays out, as before #1102
         self.assertIn("a package nulavio recommends could not be installed:", run.stdout)
+
+    def test_a_stub_mode_exported_in_this_shell_changes_nothing(self):  # mutation 11
+        """STUB_FAILS or STUB_CUT exported by whoever runs the tests: the cases still see dnf fail as they ask."""
+        with mock.patch.dict(os.environ, {"STUB_FAILS": "nothing", "STUB_CUT": "no such line|nor this one"}):
+            run = self.check()
+        self.assertIn("the package could not be installed with dnf:", run.stdout, run.stdout + run.stderr)
+        self.assertIn(NO_MIRRORS, run.stdout)
 
 
 class TestUpdateKeyTest(Retried):
@@ -736,8 +752,10 @@ class EveryCallTest(Retried):
                     self.assertIn('"${net[@]}"', part, statement)
                     self.assertNotIn("/dev/null", statement, statement)
                     tool = "apt" if "apt-get" in part else "dnf"
-                    self.assertIn(f'"${tool}_log" 2>&1', statement, statement)
-                    said = re.search(r'apt_said \d+|tail -n \d+ "\$dnf_log"', statement)
+                    # Both streams in the log; or (check_rpm.sh's package install) stdout beside it, for the failure.
+                    self.assertRegex(statement, rf'"\${tool}_log" 2>&1|>"\${tool}_out" 2>"\${tool}_log"', statement)
+                    said = re.search(r'apt_said \d+|tail -n \d+ "\$dnf_log"|cat "\$dnf_out" "\$dnf_log" \| tail -n \d+',
+                                     statement)  # fmt: skip
                     self.assertTrue(said, statement)
 
 
