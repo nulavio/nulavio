@@ -4,8 +4,10 @@
    one. The address is shown as text and never loaded here. It is not taken
    from this page's own address, which any installed extension can open with
    parameters of its choosing: the page gets an id (`h`) and reads the link
-   and its profile back from the routing module. A bare `p` names a profile
-   to unlock, with no link. States are on
+   and its profile back from the routing module, with the directory that
+   profile had when the link was held: every Vault call here carries it, so a
+   new profile that got the id since is refused as gone (#1105). A bare `p`
+   names a profile to unlock, with no link. States are on
    <body data-state>: loading, idle, unlocking, unlocked, error,
    device-unavailable, recovery-required, storage-unavailable, not-locked. */
 
@@ -18,6 +20,7 @@ const vault = browser.nulavioVault;
 const params = new URLSearchParams(location.search);
 let profileId = Number(params.get("p"));
 let url = null;
+let profilePath; // the held profile's directory (#1105); undefined with no held link, as the Vault's calls take it
 const byId = id => document.getElementById(id);
 
 let profile = null;
@@ -88,7 +91,7 @@ async function attempt(method, secret = null) {
   setState("unlocking", t("vaultUnlocking"), "progress");
   busy(true);
   try {
-    const result = await vault.unlock(profileId, method, secret ?? undefined, url?.href);
+    const result = await vault.unlock(profileId, method, secret ?? undefined, url?.href, profilePath);
     await unlocked(result.settled, result.warning);
   } catch (e) {
     busy(false);
@@ -146,7 +149,7 @@ async function phonePoll() {
     }
   } else if (status.state === "unlocked") {
     showPhone(false);
-    await vault.phoneOpen(profileId, url?.href);
+    await vault.phoneOpen(profileId, url?.href, profilePath);
     await unlocked(status.settled, status.warning);
   } else if (PHONE_ENDINGS[status.state] || status.state === "failed") {
     showPhone(false);
@@ -160,7 +163,7 @@ async function phonePoll() {
 async function startPhone() {
   setState("unlocking", t("vaultPhoneStarting"), "progress");
   try {
-    const started = await vault.phoneStart(profileId, "unlock");
+    const started = await vault.phoneStart(profileId, "unlock", profilePath === undefined ? undefined : { path: profilePath });
     phoneSession = started.session;
     byId("phone-qr").replaceChildren(qrSvg(started.qr, t("phoneQrLabel"), started.code));
     byId("phone-qr").hidden = false;
@@ -180,6 +183,7 @@ async function heldLink() {
   if (held && Number.isInteger(held.p)) {
     profileId = held.p;
     url = webUrl(held.u);
+    profilePath = typeof held.path === "string" ? held.path : undefined;
   }
 }
 
@@ -190,7 +194,7 @@ async function render() {
     setState("storage-unavailable", t("vaultStorageMissing"), "error");
     return;
   }
-  profile = await vault.status(profileId);
+  profile = await vault.status(profileId, profilePath);
   byId("who").replaceChildren(chip(profile, "lg"), h("span", { class: "popup__name", text: profile.name }));
   if (url) {
     byId("url").textContent = url.href;
@@ -201,7 +205,7 @@ async function render() {
     byId("explain").textContent = t("vaultNotLocked");
     // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043).
     const open = () =>
-      (url ? browser.nulavioRouting.openIn(profileId, url.href) : browser.nulavioProfiles.switchTo(profileId)).then(
+      (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId)).then(
         closeSoon,
         async e => setState("error", await failureText(e), "error")
       );
@@ -260,12 +264,15 @@ byId("phone-cancel").addEventListener("click", () => {
 const UNAVAILABLE = new Set(["tools-missing", "storage-unavailable", "helper-failed"]);
 
 const isGone = e => String(e?.message ?? e) === "not-found";
+// The held link's send refused its profile: deleted, or its id now names a new one (#1105).
+const isRefused = e => String(e?.message ?? e) === "invalid-profile";
 
 /** The words for a failure after the page loaded. `not-found` is the profile or one of its ways to unlock, and the
     code does not say which: the page is read again, and what it finds says. The profile is gone: the page says what
-    it says on load and leaves nothing to type into. A way is gone: the page now shows what is left (#547). */
+    it says on load and leaves nothing to type into. A way is gone: the page now shows what is left (#547). A send
+    the profile was refused for is read again the same way, so a profile that is gone leaves no "Open" to retry. */
 async function failureText(e) {
-  if (!isGone(e)) {
+  if (!isGone(e) && !isRefused(e)) {
     return errorText(e);
   }
   try {
@@ -277,7 +284,7 @@ async function failureText(e) {
     }
     return errorText(again);
   }
-  return t("vaultMethodGone");
+  return isRefused(e) ? errorText(e) : t("vaultMethodGone");
 }
 
 /* The profile could not be read (it was deleted, or the read failed): the page says that, not

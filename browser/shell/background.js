@@ -134,25 +134,49 @@ const LINK_MENU = "nulavio-open-link-in";
 let menuBuild = null;
 let linkMenu = false; // the item exists (there are other profiles)
 
+// Each item names its profile by id and directory in its own id (`<menu>:<id>:<encoded directory>`), and a click sends
+// to that id only with that directory: a new profile that got a listed one's id since is not sent the link, nor offered
+// its unlock page (#1105). Nothing about the items is kept here: this is an event page, and the engine keeps the menu
+// (on disk) while it is suspended, so a click can wake a fresh page that never built it (#1130 check).
+const LINK_ITEM = /^nulavio-open-link-in:(\d+):([^:]+)$/;
+const linkItemId = profile => `${LINK_MENU}:${profile.id}:${encodeURIComponent(profile.path)}`;
+
+/** The profile a link-menu item names, or null for anything else (an item named another way, by an older Shell). */
+function linkItemProfile(id) {
+  const named = LINK_ITEM.exec(id);
+  try {
+    const path = named && decodeURIComponent(named[2]);
+    return path?.startsWith("/") ? { id: Number(named[1]), path } : null;
+  } catch {
+    return null; // not one this page encoded
+  }
+}
+
 async function buildLinkMenu() {
   linkMenu = false;
   await browser.menus.remove(LINK_MENU).catch(() => {}); // only this menu: others (send link) stay
   const state = await browser.nulavioProfiles.list();
-  const others = state.available ? state.profiles.filter(p => !p.isCurrent && p.id !== null) : [];
+  // Every listed profile has a directory; one without could not be named by it, so it is not offered.
+  const others = state.available ? state.profiles.filter(p => !p.isCurrent && p.id !== null && p.path) : [];
   if (!others.length) {
     return;
   }
   const scope = { contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"] };
   browser.menus.create({ id: LINK_MENU, title: t("menuOpenLinkIn"), ...scope });
   for (const profile of others) {
-    browser.menus.create({ id: `${LINK_MENU}:${profile.id}`, parentId: LINK_MENU, title: profile.name, ...scope });
+    browser.menus.create({ id: linkItemId(profile), parentId: LINK_MENU, title: profile.name, ...scope });
   }
   linkMenu = true;
 }
 
+// One build at a time, in order, as the web-services menu draws (#443): a build that waited in list() while the
+// profiles changed would otherwise add the items of that earlier list beside the next build's (#1130 check).
+let linkMenuBuilding = (async () => {})();
 function rebuildLinkMenu() {
   clearTimeout(menuBuild);
-  menuBuild = setTimeout(() => buildLinkMenu().catch(console.error), 100);
+  menuBuild = setTimeout(() => {
+    linkMenuBuilding = linkMenuBuilding.then(buildLinkMenu).catch(console.error);
+  }, 100);
 }
 
 if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {
@@ -161,10 +185,14 @@ if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {
     if (!id.startsWith(`${LINK_MENU}:`) || tab?.incognito) {
       return;
     }
-    const profileId = Number(id.slice(LINK_MENU.length + 1));
-    // Through routing's openIn, as the held-link pages send (#1040); a locked profile gets its unlock page, and any
-    // other refusal is shown in this tab's window (#1067).
-    openFromLinkMenu(profileId, info.linkUrl, tab?.id).catch(console.error);
+    const chosen = linkItemProfile(id);
+    if (!chosen) {
+      return; // never by id alone: its profile may since be another (#1105)
+    }
+    // Through routing's openIn, as the held-link pages send (#1040), with the item's directory (#1105); a locked profile
+    // gets its unlock page, and any other refusal (one for a profile gone, or whose id now names another, too) is shown
+    // in this tab's window (#1067).
+    openFromLinkMenu(chosen.id, info.linkUrl, tab?.id, chosen.path).catch(console.error);
   });
   // A hidden item is left out of onShown's menuIds, so the link context decides here:
   // checking menuIds kept the item hidden everywhere after one private window.

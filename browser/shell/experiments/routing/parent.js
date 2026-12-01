@@ -72,7 +72,7 @@ this.nulavioRouting = class extends ExtensionAPI {
         removeRule: call(id => routing.removeRule(id)),
         setRuleAction: call((id, action) => routing.setRuleAction(id, action)),
         ruleFor: call(url => routing.ruleFor(url)),
-        openIn: call((profileId, url) => routing.openIn(profileId, url)),
+        openIn: call((profileId, url, path) => routing.openIn(profileId, url, path ?? null)),
         // #1067: from the background page, the link menu's refusal, in the window the menu's tab is in now: a tab moved
         // meanwhile takes it to its new window (once that window has adopted it); a tab closed meanwhile shows nothing,
         // and the refusal is only logged.
