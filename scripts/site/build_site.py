@@ -6,9 +6,10 @@
 
 The output is plain files for Cloudflare Pages (direct upload): no build
 tool, no JavaScript in the pages, no third-party resources. The pages are the
-landing (index.html, en/index.html; landing.css), the waitlist pages (lista/,
-en/waitlist/, and the link page under each) and the engineering document
-(engenharia/, en/engineering/; site.css). site/_worker.js is not a page script:
+landing (index.html, en/index.html; landing.css, and inter.css for the brand's face,
+served from assets/fonts/), the waitlist pages (lista/, en/waitlist/, and the link
+page under each; waitlist.css) and the engineering document (engenharia/,
+en/engineering/; site.css). site/_worker.js is not a page script:
 Cloudflare runs it for /api/* and the two link pages only (site/_routes.json),
 to store waitlist sign-ups and to remove one for whoever holds its link.
 
@@ -20,6 +21,14 @@ prefs/baseline.js), {{buildid}} and, per figure, {{onscreen:<id>}},
 {{port:<id>}} and {{wh:<file>}} from site/assets/shots/manifest.json (written
 by scripts/site/capture_site.py), and the two text excerpts {{e1}} (the real
 output of ``prefs explain``) and {{e2}} (the header lines of site/_headers).
+{{shots_firefox}} is the Firefox version the captures' build reports. The
+recorded scenes of the engineering pages (site/assets/clips/, with their own
+manifest.json, written by scripts/site/record_site.py) say what they are the same
+way, per scene and in the page's language: {{clip:<scene>}} is the provenance line (the engine's version, the
+build and the start of the WebM's SHA-256), {{clip_s:<scene>}} its length in whole
+seconds, {{clip_said:<scene>}} its transcript, read from the window at capture time, and
+{{clip_edits:<scene>}} what was done to it afterwards (the manifest's edits and this recording's
+cuts, and which frame its still picture is, from stills.json of scripts/site/scene_stills.py).
 {{shot:<file>}} is the commit a capture was taken at and {{origin}} the
 commit(s) the numbers, excerpts and captures come from; outside --release
 they say so when the tree had changes or the build predates the commit.
@@ -62,6 +71,7 @@ import functools
 import hashlib
 import html
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -84,6 +94,7 @@ ASSETS = {
     "assets/nulavio-symbol-dark-on-light.svg": Path("docs/brand/assets/logo/nulavio-symbol-dark-on-light.svg"),
     "assets/nulavio-lockup-horizontal.svg": Path("docs/brand/assets/logo/nulavio-lockup-horizontal.svg"),
     "assets/nulavio-lockup-horizontal-on-dark.svg": Path("docs/brand/assets/logo/nulavio-lockup-horizontal-on-dark.svg"),
+    "assets/nulavio-tile.svg": Path("docs/brand/assets/logo/nulavio-tile.svg"),
     "assets/favicon.svg": Path("docs/brand/assets/favicon/favicon.svg"),
     "favicon.ico": Path("docs/brand/assets/favicon/favicon.ico"),
 }
@@ -99,7 +110,7 @@ PAGES = {
     "en/engineering/index.html": "en-US",
     "404.html": None,
 }
-STYLESHEETS = ("site.css", "landing.css")  # served from /assets/
+STYLESHEETS = ("site.css", "landing.css", "inter.css", "waitlist.css")  # served from /assets/
 DOWNLOAD_PAGES = {"baixar/index.html": "pt-BR", "en/download/index.html": "en-US"}
 PUBLIC_KEY = Path("site/keys/nulavio-packages.asc")
 REPO_FILE = Path("site/rpm/nulavio.repo")
@@ -318,6 +329,141 @@ def load_manifest(src: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_clips(src: Path) -> dict:
+    """The recorded scenes' manifest: "<scene>-<locale>" -> what record_site.py wrote about that recording."""
+    path = src / "site" / "assets" / "clips" / "manifest.json"
+    if not path.exists():
+        return {}
+    record = json.loads(path.read_text(encoding="utf-8"))
+    clips = record["recordings"]
+    clips["_edits"] = record.get("edits", [])
+    stills = path.with_name("stills.json")
+    clips["_stills"] = json.loads(stills.read_text(encoding="utf-8"))["stills"] if stills.exists() else {}
+    return clips
+
+
+# What was done to a recording after its capture, as the page says it: one phrase for each sentence of the
+# manifest's "edits", matched as a whole sentence. A sentence with no phrase here, or one that says more than
+# the sentence matched here, stops the build: an edit the page does not disclose is not published.
+CLIP_EDITS = (
+    (
+        "cursor",
+        r"cursor and click ripples drawn on the frames afterwards"
+        r" \(a headless window has no pointer; hover states are not shown\)",
+        "cursor e cliques desenhados depois",
+        "cursor and clicks drawn afterwards",
+    ),
+    # Said only of a recording in which something is typed, as its transcript says.
+    (
+        "typing",
+        r"typing shown at a fixed pace of one frame per key, each key really typed into the field",
+        "digitação em ritmo fixo",
+        "typing at a fixed pace",
+    ),
+    # Said with each recording's own cuts and their seconds, below. The seconds hold more than waiting (the script
+    # prepares the window, and a routed tab gets a fixed pause), so the page says only that they were cut.
+    (
+        "cut",
+        r"after the last frame of the window the video cuts from, nothing is recorded until the window it cuts to is"
+        r" ready to film; the real seconds cut count from that last frame and hold what comes after it: either the"
+        r" rest of a new instance starting and the script preparing its window \(its size, layout and fixture pages,"
+        r" then at least 2 s in which the content blocker's button did not mark a tab as loaded before the blocker was"
+        r" ready, which does not show that the blocker is installed\), or the rest of one already running opening the"
+        r" link, the script selecting that tab and a fixed [0-9]+(?:\.[0-9]+)? s pause after the page loads, so the"
+        r" tab's loading animation is over; what the browser did while the window the video cuts from was still"
+        r" filmed is not in them",
+        None,
+        None,
+    ),
+    (
+        "held",
+        r"the last frame is held for (?P<n>[0-9]+(?:\.[0-9]+)?) s at the end",
+        "último quadro mantido por {n} s",
+        "last frame held for {n} s",
+    ),
+)
+TYPED = re.compile(r"\bdigitad[ao]\b|\btyped\b")
+CLIP_WORDS = {
+    "pt-BR": {
+        "edited": "Vídeo editado: ",
+        "cut": "{n} s cortados",
+        "still": "Imagem parada: o quadro dos {n} s, sem cursor.",
+    },
+    "en-US": {
+        "edited": "Edited video: ",
+        "cut": "{n} s cut",
+        "still": "Still picture: the frame at {n} s, no cursor.",
+    },
+}
+
+
+def seconds(value: float | str, locale: str, tenths: bool = False) -> str:
+    """19 for 19.0 and 18.6, 0.8 (0,8 in Portuguese) below ten seconds when it is not whole. With `tenths`, a time
+    that is not whole keeps its tenth at any length (10.1, not 10): a still's time, which must never be said
+    earlier than the frame is on screen."""
+    number = float(value)
+    whole = number == round(number) or (number >= 10 and not tenths)
+    text = f"{number:.0f}" if whole else f"{number:.1f}"
+    return text.replace(".", ",") if locale == "pt-BR" else text
+
+
+def clip_edits(clips: dict, scene: str, locale: str) -> str:
+    """One line: every edit the manifest records for the recordings, this one's cuts, and which frame the still is."""
+    clip, words, said = clips[f"{scene}-{locale}"], CLIP_WORDS[locale], []
+    cut_sentence = False
+    for sentence in clips["_edits"]:
+        for kind, pattern, pt, en in CLIP_EDITS:
+            match = re.fullmatch(pattern, sentence)
+            if not match:
+                continue
+            if kind == "typing" and not TYPED.search(clip["transcript"]):
+                break  # nothing is typed in this recording
+            if pt is None:
+                cut_sentence = True
+                said += [words["cut"].format(n=seconds(c["real_seconds_cut"], locale)) for c in clip["cuts"]]
+            else:
+                phrase = pt if locale == "pt-BR" else en
+                said.append(phrase.format(**{k: seconds(v, locale) for k, v in match.groupdict().items()}))
+            break
+        else:
+            raise BuildError(f"the recordings' manifest records an edit the page has no words for: {sentence!r}")
+    if clip["cuts"] and not cut_sentence:
+        raise BuildError(f"{scene} ({locale}) has cuts and the manifest's edits do not say why")
+    line = words["edited"] + " · ".join(said) + "."
+    still = clips["_stills"].get(f"{scene}-{locale}-still.webp")
+    if still is None:  # the still is served with the scene: which frame it is is said, or nothing is built
+        raise BuildError(f"{scene} ({locale}): its still is not in stills.json, so the page cannot say which frame it is")
+    return line + " " + words["still"].format(n=seconds(still_time(still), locale, tenths=True))
+
+
+def still_time(still: dict) -> float:
+    """The time the page gives for a still: the first tenth of a second at which the video shows it. The capture's
+    own time can be before that (the video takes a capture from its next frame on), and rounded down it pointed
+    at the frame before."""
+    first, end = still["shown_s"]
+    when = math.ceil(first * 10 - 1e-6) / 10
+    if when >= end:
+        raise BuildError(f"{still['frame']} of {still['recording']} is on screen for less than a tenth of a second")
+    return when
+
+
+def clip_stamp(clips: dict, name: str, scene: str, locale: str | None, page: str) -> str:
+    """What a recorded scene says of itself on the page, from its manifest and never typed."""
+    try:
+        clip = clips[f"{scene}-{locale}"]
+        if name == "clip_edits":
+            return html.escape(clip_edits(clips, scene, locale), quote=False)
+        if name == "clip_s":
+            return str(round(clip["duration_s"]))
+        if name == "clip_said":
+            return html.escape(clip["transcript"], quote=False)
+        webm = next(f for f in clip["files"] if f["file"] == f"{scene}-{locale}.webm")
+        capture = clip["capture"]
+        return f"Firefox {capture['firefox']} · build {capture['buildid']} · WebM sha256 {webm['sha256'][:12]}…"
+    except (KeyError, StopIteration):
+        raise BuildError(f"{page}: no recording of {scene} ({locale}) in the clips manifest") from None
+
+
 def stamps(src: Path, commit: str, manifest: dict) -> dict[str, str]:
     date = commit_date(commit)
     buildids = {f["buildid"] for f in manifest["files"]}
@@ -332,6 +478,7 @@ def stamps(src: Path, commit: str, manifest: dict) -> dict[str, str]:
         "ubo": ublock_version(src),
         "defaults": str(default_count(src)),
         "buildid": next(iter(buildids)) if buildids else "",
+        "shots_firefox": manifest.get("firefox", ""),
         "e1": html.escape(excerpt_e1(src), quote=False),
         "e2": html.escape("\n".join(header_lines(src)), quote=False),
     }
@@ -363,7 +510,9 @@ def break_points(text: str) -> str:
     return REF.sub(lambda m: m.group(1) + re.sub(r"([/_])", r"\1<wbr>", m.group(2)) + m.group(3), text)
 
 
-def stamp_page(text: str, values: dict[str, str], manifest: dict, locale: str | None, page: str) -> str:
+def stamp_page(
+    text: str, values: dict[str, str], manifest: dict, locale: str | None, page: str, clips: dict | None = None
+) -> str:
     files = {f["file"]: f for f in manifest["files"]}
 
     def figure(key: str) -> dict:
@@ -390,6 +539,8 @@ def stamp_page(text: str, values: dict[str, str], manifest: dict, locale: str | 
             return describe(entry["commit"], shot_notes(entry, manifest), locale)
         if name == "origin":
             return origin(values, manifest, locale)
+        if name in ("clip", "clip_s", "clip_said", "clip_edits"):
+            return clip_stamp(clips or {}, name, arg, locale, page)
         if name in values:
             return values[name]
         return match.group(0)
@@ -481,6 +632,7 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
     with tempfile.TemporaryDirectory(prefix="nulavio-site-") as tmp:
         src = release_tree(commit, Path(tmp)) if release else ROOT
         manifest = load_manifest(src)
+        clips = load_clips(src)
         if release and manifest["files"]:
             wanted = git("rev-parse", "--short=7", commit)
             found = {f["commit"] for f in manifest["files"]}
@@ -536,7 +688,7 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
                     page_values = {**values, "release_version": released["release_version"]}
             elif "<!--release:" in text:
                 raise BuildError(f"{page}: release blocks belong on the engineering pages only")
-            text = stamp_page(text, page_values, manifest, locale, page)
+            text = stamp_page(text, page_values, manifest, locale, page, clips)
             if "{{" in text:
                 left = sorted(set(re.findall(r"\{\{[^}]*\}\}", text)))
                 raise BuildError(f"{page}: placeholders left: {left}")

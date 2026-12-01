@@ -1,0 +1,264 @@
+/* nulavio.net, the waitlist pages (lista/, en/waitlist/ and the link page under each). Static, no scripts.
+   Every colour, space, radius and font comes from tokens.css (served as /assets/tokens.css), which follows
+   the system light/dark preference. These rules were the old landing's sheet; what only the landing used
+   left with it, and the landing now has its own (landing.css). */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+:root {
+  color-scheme: light dark;
+  --page: 75rem;
+  --gutter: var(--nv-space-5);
+  --section: clamp(4rem, 2.5rem + 6vw, 7.5rem);
+  --hairline: 1px solid var(--nv-color-border-subtle);
+}
+@media (min-width: 48rem) {
+  :root { --gutter: var(--nv-space-7); }
+}
+
+html {
+  background: var(--nv-color-bg-canvas);
+  color: var(--nv-color-text-primary);
+  font-family: var(--nv-font-family-brand);
+  font-size: 100%;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  scroll-padding-top: 5.5rem;
+}
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
+}
+
+body {
+  margin: 0;
+  font-size: 1.0625rem;
+  line-height: 1.55;
+  background: var(--nv-color-bg-canvas);
+  overflow-wrap: break-word;
+}
+
+::selection { background: var(--nv-color-selection-bg); color: var(--nv-color-selection-text); }
+
+h1, h2 { margin: 0; text-wrap: balance; }
+h1 {
+  font-size: clamp(2.625rem, 1.35rem + 5.6vw, 4.75rem);
+  font-weight: 700;
+  line-height: 1.02;
+  letter-spacing: -0.035em;
+}
+h2 {
+  font-size: clamp(1.875rem, 1.4rem + 2.1vw, 2.875rem);
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+}
+
+p { margin: 0 0 var(--nv-space-5); }
+p:last-child { margin-bottom: 0; }
+ul { margin: 0; padding: 0; list-style: none; }
+img, svg { display: block; max-width: 100%; }
+img { height: auto; }
+
+a {
+  color: inherit;
+  text-decoration-line: underline;
+  text-decoration-color: var(--nv-color-accent-default);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+a:hover { text-decoration-thickness: 2px; }
+a:focus-visible,
+[tabindex="0"]:focus-visible {
+  outline: var(--nv-state-focusRingWidth) solid var(--nv-color-focus);
+  outline-offset: var(--nv-state-focusRingOffset);
+  border-radius: var(--nv-radius-xs);
+}
+
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+.ico {
+  flex: none;
+  width: 1.25em;
+  height: 1.25em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: var(--nv-icon-stroke);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.wrap {
+  width: 100%;
+  max-width: calc(var(--page) + 2 * var(--gutter));
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+.skip {
+  position: absolute;
+  left: var(--nv-space-5);
+  top: var(--nv-space-3);
+  z-index: 20;
+  padding: var(--nv-space-3) var(--nv-space-5);
+  background: var(--nv-color-bg-surface);
+  border: 1px solid var(--nv-color-border-control);
+  border-radius: var(--nv-radius-sm);
+  transform: translateY(-200%);
+}
+.skip:focus, .skip:focus-visible { transform: none; }
+
+/* -- controls -------------------------------------------------------------------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--nv-space-3);
+  min-height: 3rem;
+  padding: 0 var(--nv-space-6);
+  border: 1px solid transparent;
+  border-radius: var(--nv-radius-md);
+  font: inherit;
+  font-weight: var(--nv-font-weight-semibold);
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.btn:focus-visible {
+  outline: var(--nv-state-focusRingWidth) solid var(--nv-color-focus);
+  outline-offset: var(--nv-state-focusRingOffset);
+}
+.btn:active { transform: translateY(1px); }
+.btn-primary { background: var(--nv-color-accent-default); color: var(--nv-color-accent-on); }
+.btn-primary:hover { background: color-mix(in oklab, var(--nv-color-accent-default) 86%, var(--nv-color-text-primary)); }
+.btn-quiet { border-color: var(--nv-color-border-control); background: transparent; color: var(--nv-color-text-primary); }
+.btn-quiet:hover { background: color-mix(in oklab, var(--nv-color-text-primary) 8%, transparent); }
+.btn-sm { min-height: 2.5rem; padding-inline: var(--nv-space-5); font-size: 0.9375rem; }
+
+.field {
+  width: 100%;
+  min-height: 3rem;
+  padding: 0 var(--nv-space-5);
+  border: 1px solid var(--nv-color-border-control);
+  border-radius: var(--nv-radius-md);
+  background: var(--nv-color-bg-surface);
+  color: var(--nv-color-text-primary);
+  font: inherit;
+}
+/* The two fades of main's sheet, for whoever did not ask for less motion: main switched them off under reduce. */
+@media (prefers-reduced-motion: no-preference) {
+  .btn {
+    transition:
+      background-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard),
+      border-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard);
+  }
+  .field { transition: border-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard); }
+}
+.field::placeholder { color: var(--nv-color-text-muted); opacity: 1; }
+.field:hover { border-color: var(--nv-color-text-secondary); }
+.field:focus-visible {
+  outline: var(--nv-state-focusRingWidth) solid var(--nv-color-focus);
+  outline-offset: 1px;
+  border-color: var(--nv-color-focus);
+}
+.field:user-invalid { border-color: var(--nv-color-status-critical); }
+select.field { padding-right: var(--nv-space-7); }
+
+/* -- header ---------------------------------------------------------------------------- */
+
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--nv-color-bg-canvas);
+  border-bottom: var(--hairline);
+}
+.top-inner {
+  display: flex;
+  align-items: center;
+  gap: var(--nv-space-5);
+  min-height: 4rem;
+}
+.brand { display: inline-flex; align-items: center; min-height: 44px; margin-right: auto; }
+.brand img { width: 105px; min-width: 89px; height: auto; }
+.lang {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: var(--nv-space-4);
+  border-radius: var(--nv-radius-sm);
+  color: var(--nv-color-text-secondary);
+  font-size: 0.9375rem;
+  font-weight: var(--nv-font-weight-medium);
+  text-decoration: none;
+}
+.lang:hover { color: var(--nv-color-text-primary); background: color-mix(in oklab, var(--nv-color-text-primary) 8%, transparent); }
+.top-actions { display: flex; align-items: center; gap: var(--nv-space-3); }
+.lang-short { display: none; }
+@media (max-width: 26rem) {
+  .top-inner { gap: var(--nv-space-2); }
+  .brand img { width: 89px; }
+  .lang { padding-inline: var(--nv-space-3); }
+  .lang-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .lang-short { display: inline; }
+  .top .btn-sm { padding-inline: var(--nv-space-4); }
+}
+@media (min-width: 60rem) {
+  .brand { margin-right: var(--nv-space-6); }
+  .top-actions { margin-left: auto; }
+}
+.lead {
+  max-width: 34rem;
+  margin-top: var(--nv-space-6);
+  color: var(--nv-color-text-secondary);
+  font-size: 1.125rem;
+  line-height: 1.5;
+}
+
+.join { max-width: 31rem; margin-top: var(--nv-space-7); }
+.join-label { display: block; margin-bottom: var(--nv-space-3); font-size: 0.9375rem; font-weight: var(--nv-font-weight-semibold); }
+.join-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-3); }
+.trap { position: absolute; left: -200vw; width: 1px; height: 1px; overflow: hidden; }
+@media (min-width: 30rem) {
+  .join-row { grid-template-columns: minmax(0, 1fr) auto; }
+}
+@media (min-width: 48rem) {
+  .lead { font-size: 1.3125rem; }
+}
+
+/* -- footer ---------------------------------------------------------------------------- */
+
+.foot { padding-block: var(--nv-space-8); border-top: var(--hairline); color: var(--nv-color-text-secondary); font-size: 0.9375rem; }
+.foot-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-7); }
+.foot .brand { margin: 0 0 var(--nv-space-3); }
+.foot-links { display: flex; flex-wrap: wrap; gap: 0 var(--nv-space-6); }
+.foot-links { margin-block: calc(-1 * var(--nv-space-3)); }
+.foot-links a { display: inline-flex; align-items: center; min-height: 44px; }
+.foot-legal { display: grid; gap: var(--nv-space-3); max-width: 46rem; margin-top: var(--nv-space-7); padding-top: var(--nv-space-6); border-top: var(--hairline); font-size: 0.875rem; }
+.foot-legal p { margin: 0; }
+@media (min-width: 56rem) {
+  .foot-grid { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+}
+
+/* -- waitlist page --------------------------------------------------------------------- */
+
+.sheet { max-width: 40rem; padding-block: clamp(2.5rem, 1.5rem + 5vw, 5rem) var(--section); }
+.sheet h1 { font-size: clamp(2.25rem, 1.6rem + 3vw, 3.25rem); }
+.sheet h2 { margin: var(--nv-space-9) 0 var(--nv-space-5); font-size: 1.5rem; letter-spacing: -0.015em; line-height: 1.2; }
+.sheet .lead { margin-bottom: var(--nv-space-7); }
+.sheet .join { max-width: none; margin-top: 0; }
+.sheet .join-row { grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-5); }
+.sheet ul.plain { display: grid; gap: var(--nv-space-3); margin-bottom: var(--nv-space-5); padding-left: 1.2em; list-style: disc; }
+.sheet .muted { color: var(--nv-color-text-secondary); }
+.notice {
+  display: none;
+  margin-bottom: var(--nv-space-7);
+  padding: var(--nv-space-5) var(--nv-space-6);
+  border: 1px solid var(--nv-color-accent-default);
+  border-radius: var(--nv-radius-lg);
+  background: var(--nv-color-accent-tint);
+}
+.notice:target,
+.notice-on { display: block; } /* -on: the link page's own message, there whatever the fragment */
+.notice b { display: block; margin-bottom: var(--nv-space-2); font-size: 1.125rem; font-weight: var(--nv-font-weight-semibold); }
+.notice-warn { border-color: var(--nv-color-status-warning); background: var(--nv-color-status-warningTint); }
