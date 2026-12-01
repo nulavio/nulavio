@@ -753,7 +753,9 @@ class RoutingTest(unittest.TestCase):
         background = (SHELL / "background.js").read_text(encoding="utf-8")
         self.assertIn('targetUrlPatterns: ["http://*/*", "https://*/*"]', background)
         self.assertIn("tab?.incognito", background)
-        self.assertIn("browser.nulavioRouting.openIn(", background)
+        # Through lib/reach.js since #1067: openIn, the unlock page for a locked profile, a refusal shown.
+        self.assertIn("openFromLinkMenu(profileId, info.linkUrl, tab?.id)", background)
+        self.assertIn("await routing.openIn(profileId, href);", (SHELL / "lib" / "reach.js").read_text(encoding="utf-8"))
 
     def test_handler_only_hands_over(self):
         handler = (self.BRANDING / "NulavioCommandLine.sys.mjs").read_text(encoding="utf-8")
@@ -1099,7 +1101,7 @@ class LastTabCloseTest(unittest.TestCase):
         # "Open in …", "Try again" and "Unlock and open" send the link, then close the tab. When only the close
         # fails, the buttons that send it stay off for good; "Don't open" (which only closes) comes back.
         text = (SHELL / "routing" / "page.js").read_text(encoding="utf-8")
-        # Each sends through openOrUnlock (routing/reach.js, #1040 review): openIn, then the unlock page when locked.
+        # Each sends through openOrUnlock (lib/reach.js, #1040 review): openIn, then the unlock page when locked.
         sends = [
             m.start()
             for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage|openOrUnlock)\(", text)

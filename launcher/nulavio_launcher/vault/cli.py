@@ -7,6 +7,7 @@ import ctypes
 import getpass
 import json
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ from ..log import event as log_event
 from . import profiles, sodium
 from .core import Vault, VaultError, normalize_recovery_code
 from .providers import Keyring, add_os_keyring, remove_os_keyring
-from .storage import REKEY, Container, StorageError, encrypt_existing, rekey_space, tools_available
+from .storage import REKEY, Container, StorageError, UnsafeStaging, encrypt_existing, rekey_space, tools_available
 
 PR_SET_DUMPABLE = 4
 
@@ -40,6 +41,18 @@ MESSAGES = {
     "open, and nothing was changed. Close the profile's windows, then use it again",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
+    # What is at P.plaintext-migrating is not a protection's set-aside files (storage.UnsafeStaging, #1032): said with
+    # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
+    # Unmounting alone is never said to be enough (#1121 review): what is under a mount (a folder, or a file under a
+    # bind-mounted one) is refused again, and a folder of the user's there is taken for a protection's by
+    # recover_interrupted(), which undoes it over P (#1131). So it is moved away and kept too, unless the person knows
+    # an interrupted protection left it: an older copy of the profile "holds this profile's files" as well (round 2).
+    # Moved away and kept, nothing is deleted. Not "nothing was changed" either: P.vault may have been made 0700 first
+    # (Container.check_root).
+    "staging-refused": "{entry} is {what}, not this profile's files set aside by a protection, so it is left as it is "
+    "and not used: move it away, and keep it, and the profile can be used again. If it is mounted, unmount it, then "
+    "also move away and keep what is left at that path (a file or a folder), unless you know that an interrupted "
+    "protection of this profile left it there",
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",
@@ -112,6 +125,25 @@ def _err(message: str) -> None:
     print(f"nulavio: {message}", file=sys.stderr)
 
 
+def staging_refused(entry: str | Path, what: str) -> str:
+    """MESSAGES["staging-refused"] for that entry, as bash reads it back, in one line (#1069)."""
+    return MESSAGES["staging-refused"].format(entry=profile.shell_quoted(Path(entry)), what=what)
+
+
+def _as_text(path: str) -> str:
+    """The path as text that UTF-8 output and a strict JSON parser take: each byte of it that is not UTF-8 (a lone
+    surrogate, PEP 383) is written as \\xNN, as doctor._printable writes it (#963)."""
+    return re.sub("[\\udc80-\\udcff]", lambda m: f"\\x{ord(m.group()) - 0xDC00:02x}", path)
+
+
+def refusal(exc: VaultError | StorageError, fallback: str) -> str:
+    """The words for a refused command: its MESSAGES entry, or `fallback` for a code with none; an entry refused at
+    P.plaintext-migrating names that entry and what it is, so that the person knows what to move away (#1069)."""
+    if isinstance(exc, UnsafeStaging) and exc.code == "staging-refused":
+        return staging_refused(exc.entry, exc.what)
+    return MESSAGES.get(exc.code, fallback)
+
+
 def keyring() -> Keyring:
     # NULAVIO_SECRET_TOOL lets tests use a stand-in; it never weakens anything (same user either way).
     return Keyring(os.environ.get("NULAVIO_SECRET_TOOL") or None)
@@ -153,9 +185,10 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
         try:
             return profiles.unlock(prof, keyring=keyring())
         except VaultError as exc:
-            if "password" not in methods:
+            # An entry refused beside the profile refuses the password the same way: said once (#1121 review).
+            if "password" not in methods or exc.code == "staging-refused":
                 raise
-            _err(f"{MESSAGES.get(exc.code, exc.code)}; asking for the password instead")
+            _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:
         raise VaultError("no-such-method", "unlock with `nulavio vault unlock --recovery`")
     secret = read_secret(f"Password for profile '{prof.name}'", from_stdin=password_stdin)
@@ -185,7 +218,7 @@ def cmd(args: argparse.Namespace) -> int:
     try:
         return HANDLERS[args.vault_cmd](args)
     except (VaultError, StorageError) as exc:
-        _err(MESSAGES.get(exc.code, f"{exc.code}: {exc}"))
+        _err(refusal(exc, f"{exc.code}: {exc}"))
         return 1
     except profile.ProfileError as exc:
         _err(str(exc))
@@ -328,8 +361,10 @@ def _status(args) -> int:
                 items.append(profiles.status(prof))
             except VaultError as exc:
                 # One whose P.vault is refused or whose key file cannot be read is said, and the others are still
-                # listed (#954, #964 review).
+                # listed (#954, #964 review). An entry refused beside it is named, with what it is (#1069).
                 items.append({"profile": prof.name, "error": exc.code})
+                if isinstance(exc, UnsafeStaging) and exc.code == "staging-refused":
+                    items[-1].update(entry=str(exc.entry), what=exc.what)
             except OSError:  # settling an interrupted protection or new key met the file system (#964 review, round 2)
                 items.append({"profile": prof.name, "error": "storage-failed"})
     # Folders an older launcher made under a name ending in a line feed: said on stderr, as one line each, so that the
@@ -339,11 +374,18 @@ def _status(args) -> int:
         _err(profile.refused_folder_message(folder))
     refused = bool(hidden) or any("error" in item for item in items)
     if args.json:
-        print(json.dumps(items, indent=2))
+        # The refused entry's path as text: a byte of it that is not UTF-8 comes as a lone surrogate (PEP 383), which
+        # JSON carries ("\udcff") but a parser that wants text refuses, the whole listing with it. Written as \xNN,
+        # as `doctor` does (#963), here only: the text listing below quotes the real path (#1121 review, round 3).
+        shown = [{**item, "entry": _as_text(item["entry"])} if "entry" in item else item for item in items]
+        print(json.dumps(shown, indent=2))
         return 1 if refused else 0
     for item in items:
         if "error" in item:
-            print(f"{item['profile']:16} {MESSAGES.get(item['error'], item['error'])}")
+            if "entry" in item:
+                print(f"{item['profile']:16} {staging_refused(item['entry'], item['what'])}")
+            else:
+                print(f"{item['profile']:16} {MESSAGES.get(item['error'], item['error'])}")
             continue
         if not item["encrypted"]:
             print(f"{item['profile']:16} not encrypted")
