@@ -630,3 +630,87 @@ td .icon { display: inline-block; vertical-align: -3px; margin-right: var(--nv-s
   .pre-scroll pre { white-space: pre-wrap; }
   a { text-decoration: none; }
 }
+
+/* -- the full comparison (#comparison): cells are sentences, so they wrap ------------------ */
+.cmp td { white-space: normal; min-width: 9.5rem; }
+.cmp th[scope="row"] { min-width: 9rem; }
+/* Its criteria stay beside the values wherever it scrolls sideways, as on main's landing: five 9.5rem columns and the
+   9rem label need 56.5rem, which the column has from 59.5rem (56.5rem and the two 24 px gutters). The hint shows below that. */
+.cmp tbody th, .cmp thead th:first-child { position: sticky; left: 0; z-index: 1; }
+@media (max-width: 59.4375rem) {
+  #comparison .scroll-hint { display: block; }
+}
+.choose { display: grid; gap: var(--nv-space-6); margin-top: var(--nv-space-7); max-width: 60rem; }
+.choose ul { margin: 0; padding-left: 1.25em; }
+.choose li + li { margin-top: var(--nv-space-2); }
+@media (min-width: 48rem) {
+  .choose { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: var(--nv-space-8); }
+}
+
+/* -- the recorded scenes (#captures) -------------------------------------------------------- */
+.scenes { margin-top: var(--nv-space-7); }
+.scenes h3:not(:first-child) { margin-top: var(--nv-space-8); }
+.scene { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-4); max-width: 46rem; margin-top: var(--nv-space-4); }
+.scene picture { display: block; }
+.scene .shot { border: 1px solid var(--nv-color-border-subtle); background: var(--nv-color-bg-surface); }
+/* A still fills the column up to its own CSS size (800 px; the narrow one, chosen below 47.9375rem, 448 px):
+   never an upscaled raster, as for .shot img above. */
+.scene picture .shot { width: 100%; max-width: 800px; height: auto; border-radius: var(--nv-radius-md); box-shadow: var(--nv-elevation-2); }
+@media (max-width: 47.9375rem) { .scene picture .shot { max-width: 448px; } }
+.scene figcaption { display: grid; gap: var(--nv-space-4); margin-top: 0; }
+/* What a recording is: its build and the start of its hash, stamped by the build; what was done to it
+   afterwards is words, set as the caption. */
+.prov {
+  font-family: var(--nv-font-family-mono);
+  font-size: var(--nv-type-caption-size);
+  font-variant-numeric: tabular-nums;
+  color: var(--nv-color-text-secondary);
+  overflow-wrap: anywhere;
+}
+.scene .edits { font-family: inherit; }
+/* The detail: the band of the window the scene ends in, a picture of its own cut from the capture at the
+   capture's scale (1.5x) and shown at the window's real size, its hairline outside its pixels. */
+.detail .shot { display: block; box-sizing: content-box; max-width: calc(100% - 2px); height: auto; border-radius: var(--nv-radius-xs); }
+.detail p { margin-top: var(--nv-space-2); color: var(--nv-color-text-secondary); font-size: var(--nv-type-caption-size); }
+/* The whole scene, on request: nothing of the video is fetched before play is pressed. */
+.whole summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--nv-space-3);
+  width: fit-content;
+  min-height: 2.75rem;
+  font-size: 0.9375rem;
+  font-weight: var(--nv-font-weight-semibold);
+  cursor: pointer;
+  list-style: none;
+}
+.whole summary::-webkit-details-marker { display: none; }
+.whole summary::before {
+  content: "";
+  flex: none;
+  width: 0;
+  height: 0;
+  border-block: 0.35em solid transparent;
+  border-left: 0.55em solid var(--nv-color-accent-default);
+}
+.whole[open] summary::before { rotate: 90deg; }
+.whole .meta { flex-basis: 100%; padding-left: calc(0.55em + var(--nv-space-3)); color: var(--nv-color-text-secondary); font-weight: var(--nv-font-weight-regular); }
+.scene-video {
+  width: 100%;
+  height: auto;
+  margin-top: var(--nv-space-3);
+  border: 1px solid var(--nv-color-border-subtle);
+  border-radius: var(--nv-radius-md);
+  background: var(--nv-color-bg-sunken);
+  aspect-ratio: 1280 / 800;
+}
+.transcript { margin-top: var(--nv-space-4); color: var(--nv-color-text-secondary); font-size: 0.9375rem; }
+@media (min-width: 30rem) {
+  .whole .meta { flex-basis: auto; padding-left: 0; }
+}
+/* The recorded scenes exist in the light theme only. On a dark page they are the brightest things there, and
+   are framed as what they are, pictures of a light window: the control border all round, and no shadow. */
+@media (prefers-color-scheme: dark) {
+  .scene picture .shot, .detail .shot, .scene-video { border-color: var(--nv-color-border-control); box-shadow: none; }
+}
