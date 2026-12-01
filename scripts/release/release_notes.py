@@ -52,8 +52,9 @@ HANDLE = re.compile(
 # only, at the start or after a space or "*_~(". "ftp://" is not linked. No re.IGNORECASE: it folds the long s
 # into "s" and the Kelvin sign into "k", and GitHub links neither "httpſ://" nor "WWW.".
 # Here the first character after either must be a letter or digit ("https://éx" too). GitHub is wider: after
-# "://" it also takes a symbol or a mark ("https://☃x", "https://" + U+0300, but no punctuation or space), and
-# after "www." anything but a space ("www.-x", "www.¿x"). Those are left as text here, as on main.
+# "://" it also takes a symbol outside ASCII or a mark ("https://☃x", "https://" + U+0300; no punctuation or
+# space), and after "www." also "www.-x", "www.!x", "www.¿x", even U+00A0 or U+3000, unless the host has "_" in
+# its last two labels. Those are left as text here, as on main.
 URL = re.compile(r"(?:(?<![A-Za-z])[Hh][Tt][Tt][Pp][Ss]?://|(?<![^\s*_~(])www\.)[^\W_]")
 ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
 
