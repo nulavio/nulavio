@@ -18,7 +18,7 @@ tasks.withType<JavaCompile>().configureEach {
 dependencies {
     // X25519, Ed25519, XChaCha20-Poly1305 (Tink) and keyed BLAKE2b (Bouncy Castle): no cryptography of our own.
     implementation("com.google.crypto.tink:tink-android:1.24.0")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.86")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     testImplementation("junit:junit:4.13.2")
 }
 
