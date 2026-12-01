@@ -1282,6 +1282,41 @@ class SiteTest(unittest.TestCase):
             self.assertRegex(captures.text(), r"ban(co|k)\.example")
             self.assertIn("RFC 2606", captures.text())
 
+    def test_the_ai_card_says_what_is_the_default_and_what_full_control_leaves_closed(self):
+        """#1147: card 05 said an agent's own profile and Full control with no limit. The AI Workspace is the default
+        (an agent given one of the user's profiles works in the user's sessions there), and the browser's internal
+        pages stay closed at every level (policy.PRESETS["full_control"]); the claims sheet (C15) says both."""
+        said = {
+            "en-US": ("By default each agent works in a profile of its own, away from your logins",
+                      "it enters one of your profiles only if you allow it",
+                      "The browser's internal pages stay closed to every agent"),
+            "pt-BR": ("Por padrão, cada agente trabalha num perfil próprio, longe dos seus logins",
+                      "ele só entra num perfil seu se você liberar",
+                      "As páginas internas do navegador continuam fechadas para qualquer agente"),
+        }  # fmt: skip
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        c15 = next(line for line in claims.splitlines() if line.startswith("| C15 |")).split(" | ")
+        for page, locale in LANDING.items():
+            with self.subTest(page=page):
+                ai = next(n for n in self.tree(page).all("section") if n.attrs.get("id") == "ai")
+                default, given, closed = said[locale]
+                texts = [" ".join(n.text().split()) for n in ai.walk() if n.tag == "p"]
+                # The default and its exception are one sentence, and the limit is in the fine line.
+                self.assertTrue(any(default in t and given in t for t in texts), texts)
+                fine = " ".join(next(n for n in ai.walk() if "fine" in n.classes()).text().split())
+                self.assertIn(closed, fine)
+                # The sheet's sentence carries the same limit (its own words for the profile; the fine line's, whole).
+                self.assertIn(closed[0].lower() + closed[1:], c15[1] if locale == "en-US" else c15[2])
+        # The two sentences that said more than the Bridge does are on no page, with or without the default in front.
+        for path in sorted(self.out.rglob("*.html")):
+            page = " ".join(path.read_text(encoding="utf-8").split())
+            with self.subTest(page=str(path.relative_to(self.out))):
+                self.assertNotRegex(page, r"(?i)faz o que você faria|does what you would do")
+                self.assertNotRegex(page, r"(?<!Por padrão, )[Cc]ada agente trabalha num perfil próprio")
+                self.assertNotRegex(page, r"(?<!By default )[Ee]ach agent works in a profile of its own")
+                # Raw automation was removed (ADR 0007, amendment of 2026-11-17): no page offers it as an option.
+                self.assertNotRegex(page, r"(?i)(automação bruta|raw automation)[^.]*(opt-in|à parte|separate)")
+
     def test_the_link_page_is_one_form_that_posts_to_its_own_address(self):
         """What a sign-up is answered with: the worker serves it with the key in the address (?k=…), and
         the key is nowhere in the page. A form with no action posts to the address it is on."""
