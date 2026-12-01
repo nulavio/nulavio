@@ -2117,24 +2117,46 @@ class Issue1065Test(unittest.TestCase):
         self.assertEqual(left, [])  # the temporary file is removed too
 
     def test_an_interruption_at_each_later_point_leaves_no_report_that_does_not_parse(self):
-        # fsync and replace only exist in the atomic write: on main the write ends without them, so the half write
-        # stands in for the before (the test above).
-        for name in ("fsync", "replace"):
+        # fsync and link only exist in the atomic write: on main the write ends without them, so the half write
+        # stands in for the before (the test above). link publishes the new report since round 6 of #1118.
+        for name in ("fsync", "link"):
             with self.subTest(interrupted_at=name):
                 text, left = self.run_and_look([self.interrupted_at(name)])
                 self.assertIsNone(text)
                 self.assertEqual(left, [])
 
-    def test_an_interrupted_write_keeps_an_earlier_complete_report(self):
+    def test_an_interrupted_write_over_an_earlier_report_is_in_place_as_on_main(self):
+        # Round 6 of #1118 (the coordinator's decision, open to the maintainer's veto): a report already there is
+        # written in place, exactly as main did, so everything about that file stays. An interruption in the middle
+        # can therefore leave it partial, as on main (#1161, point 3); the step's log says the write failed and holds
+        # the whole report. Until 7240c95c the writer's own plain report was replaced atomically here.
         earlier = {"steps": {}, "earlier": True}
+        seen = {}
 
         def prepare(artifacts):
             artifacts.mkdir(parents=True)
             (artifacts / "report.json").write_text(json.dumps(earlier))
+            seen["inode"] = (artifacts / "report.json").stat().st_ino
+            seen["artifacts"] = artifacts
 
-        text, left = self.run_and_look(self.half_write(), prepare=prepare)
-        self.assertEqual(json.loads(text), earlier)  # the step's log says the write failed; the file is the old one
-        self.assertEqual(left, [])
+        real_print = print
+
+        def print_and_look(*args, **kwargs):
+            path = seen["artifacts"] / "report.json"
+            seen["looked"] = (path.read_text(), path.stat().st_ino, self.leftovers(seen["artifacts"]))
+            path.unlink()  # run_main parses what is left; this test only reads it
+            real_print(*args, **kwargs)
+
+        error, _ = self.run_main(
+            raises=KeyboardInterrupt,
+            prepare=prepare,
+            extra=[*self.half_write(), lambda tmp: mock.patch("builtins.print", print_and_look)],
+        )
+        text, inode, left = seen["looked"]
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertEqual(json.loads(self.printed.getvalue())["report_write_error"], "KeyboardInterrupt()")
+        self.assertNotEqual(text, json.dumps(earlier))  # written into, not kept
+        self.assertEqual((inode, left), (seen["inode"], []))  # the same file; no temporary one
 
     def test_a_written_report_parses_leaves_no_temporary_file_and_is_readable_by_others(self):
         seen = {}
@@ -2234,7 +2256,8 @@ class Pr1118RoundOneTest(unittest.TestCase):
         )
         self.assertIsInstance(error, RuntimeError)
         self.assertEqual(victim, "not the report")
-        self.assertIn("FileExistsError", printed["report_write_error"])
+        # Since round 6 a temporary file that cannot be made writes the new report in place, as main did.
+        self.assertNotIn("report_write_error", printed)
 
     def test_an_earlier_report_keeps_its_mode(self):
         old_umask = os.umask(0o022)
@@ -2339,7 +2362,9 @@ class Pr1118RoundTwoTest(unittest.TestCase):
             os.umask(old_umask)
         self.assertIsInstance(error, RuntimeError)
         self.assertNotIn("report_write_error", printed)
-        self.assertEqual(modes, [0o600])  # 0644 from the umask on d86f2ed8
+        # 0644 from the umask on d86f2ed8; a 0600 staging file until 7240c95c; since round 6 a report already there is
+        # written in place, so no other file holds its data.
+        self.assertEqual(modes, [])
         self.assertEqual(mode, 0o600)
 
     def test_a_replacement_gets_a_wider_earlier_mode_after_its_data(self):
@@ -2428,15 +2453,15 @@ class Pr1118RoundTwoTest(unittest.TestCase):
         self.assertIn("not a regular file", printed["report_write_error"])
 
     def test_an_interruption_as_the_rename_returns_is_not_a_failed_write(self):
-        real_replace = os.replace
+        real_link = os.link  # the publication since round 6 (os.replace before)
 
-        def replace(source, target, **dir_fds):  # the folder's descriptor since round 3
-            real_replace(source, target, **dir_fds)
+        def link(source, target, **dir_fds):  # the folder's descriptor since round 3
+            real_link(source, target, **dir_fds)
             raise KeyboardInterrupt
 
         error, printed, looked = self.run_capturing(
             self.report_and_left,
-            extra=[lambda tmp: mock.patch.object(spike.os, "replace", replace)],
+            extra=[lambda tmp: mock.patch.object(spike.os, "link", link)],
             raises=KeyboardInterrupt,
         )
         text, left = looked
@@ -2454,8 +2479,12 @@ class Pr1118RoundTwoTest(unittest.TestCase):
                 staged.update(fd=fd, ino=os.fstat(fd).st_ino)
             return fd
 
+        real_fdopen = os.fdopen
+
         def fdopen(fd, *args, **kwargs):
-            raise OSError(errno.ENOMEM, "Cannot allocate memory")
+            if os.readlink(f"/proc/self/fd/{fd}").endswith(".part"):
+                raise OSError(errno.ENOMEM, "Cannot allocate memory")
+            return real_fdopen(fd, *args, **kwargs)
 
         def still_open(artifacts):
             try:
@@ -2475,7 +2504,7 @@ class Pr1118RoundTwoTest(unittest.TestCase):
             if staged and still_open(None):
                 os.close(staged["fd"])  # d86f2ed8 left it open
         self.assertIsInstance(error, RuntimeError)
-        self.assertIn("Cannot allocate memory", printed["report_write_error"])
+        self.assertNotIn("report_write_error", printed)  # since round 6: written in place after the failure, as main
         self.assertFalse(leaked)
 
     @unittest.skipIf(os.geteuid() == 0, "root writes in every folder")
@@ -2543,7 +2572,8 @@ class Pr1118RoundThreeTest(unittest.TestCase):
         text, left = looked
         self.assertIsInstance(error, RuntimeError)
         self.assertEqual(json.loads(text), self.EARLIER)  # 942ba2f3 replaced it; main's write was refused
-        self.assertIn("changed while the new one was written", printed["report_write_error"])
+        # Since round 6 the link finds it (EEXIST) and the write goes in place, where the kernel refuses it, as main.
+        self.assertIn("PermissionError", printed["report_write_error"])
         self.assertEqual(left, [])
 
     def test_a_link_that_appears_while_the_report_is_written_is_neither_followed_nor_replaced(self):
@@ -2561,17 +2591,27 @@ class Pr1118RoundThreeTest(unittest.TestCase):
         )
         self.assertIsInstance(error, RuntimeError)
         self.assertEqual(looked, (True, '{"collected": true}', []))  # 942ba2f3 replaced the link
-        self.assertIn("changed while the new one was written", printed["report_write_error"])
+        self.assertIn("not a regular file", printed["report_write_error"])  # found by the link (EEXIST), round 6
 
-    def test_a_mode_narrowed_while_the_report_is_written_is_not_widened_again(self):
+    def test_a_mode_narrowed_on_an_earlier_report_is_never_widened_again(self):
+        # 942ba2f3 published its report with the mode read before a change made while it wrote (0640 over 0600).
+        # Since round 6 a report already there is written in place, as main, so the mode is the file's own whenever it
+        # was changed; the narrowing here comes as the write opens the file.
+        real_open = os.open
+
+        def narrowing_open(path, flags, *args, **kwargs):
+            if str(path) == "report.json" and flags & os.O_TRUNC:
+                os.chmod(path, 0o600, dir_fd=kwargs.get("dir_fd"))
+            return real_open(path, flags, *args, **kwargs)
+
         error, printed, looked = self.run_capturing(
             lambda artifacts: (artifacts / "report.json").stat().st_mode & 0o777,
             prepare=self.earlier_report(0o640),
-            extra=[self.while_written(lambda artifacts: (artifacts / "report.json").chmod(0o600))],
+            extra=[lambda tmp: mock.patch.object(spike.os, "open", narrowing_open)],
         )
         self.assertIsInstance(error, RuntimeError)
-        self.assertEqual(looked, 0o600)  # 942ba2f3 published the report with the mode read before: 0640
-        self.assertIn("changed while the new one was written", printed["report_write_error"])
+        self.assertNotIn("report_write_error", printed)
+        self.assertEqual(looked, 0o600)
 
     def test_a_folder_renamed_while_the_report_is_written_still_gets_the_report(self):
         def rotate(artifacts):
@@ -2592,38 +2632,37 @@ class Pr1118RoundThreeTest(unittest.TestCase):
         self.assertIn("boom", said)  # as main, which wrote into the file it had opened there
         self.assertEqual((in_rotated, in_fresh), (["report.json"], []))  # 942ba2f3 left its .part in "rotated"
 
-    def test_a_setgid_bit_the_kernel_clears_is_cleared_as_on_main(self):
-        # fchmod clears the setgid bit without an error for a writer outside the file's group. Main's in-place write
-        # clears it too (real probe, kernel 7.3.4: 02640 became 0640 on main). Round 3 of #1118 refused the write
-        # instead. Since round 5 a report of a group the writer is not in is written in place and never reaches
-        # fchmod; this test keeps the atomic path from refusing a mode the kernel narrows (the mock stands in for it).
-        real_fchmod = os.fchmod
+    def test_a_setgid_report_is_written_in_place_as_on_main(self):
+        # Main's in-place write keeps a setgid bit for a writer in the file's group and the kernel clears it for one
+        # outside (real probe, kernel 7.3.4: 02640 stayed for a member, became 0640 otherwise). Round 3 refused the
+        # write where fchmod cleared it; since round 6 the write is in place, so the kernel decides as it did on main.
+        seen = {}
 
-        def fchmod(fd, mode):
-            real_fchmod(fd, mode & ~stat.S_ISGID)
+        def prepare(artifacts):
+            self.earlier_report(0o2640)(artifacts)
+            seen["inode"] = (artifacts / "report.json").stat().st_ino
 
         error, printed, looked = self.run_capturing(
             lambda artifacts: (
                 json.loads((artifacts / "report.json").read_text()),
-                (artifacts / "report.json").stat().st_mode & 0o7777,
+                ((p := (artifacts / "report.json").stat()).st_ino, p.st_mode & 0o7777),
                 Issue1065Test.leftovers(None, artifacts),
             ),
-            prepare=self.earlier_report(0o2640),
-            extra=[lambda tmp: mock.patch.object(spike.os, "fchmod", fchmod)],
+            prepare=prepare,
         )
-        report, mode, left = looked
+        report, status, left = looked
         self.assertIsInstance(error, RuntimeError)
         self.assertNotIn("report_write_error", printed)  # 61130470: "report.json's mode cannot be kept"
-        self.assertNotIn("earlier", report)
         self.assertIn("boom", report["error"])
-        self.assertEqual((mode, left), (0o640, []))
+        self.assertEqual((status, left), ((seen["inode"], 0o2640), []))  # the step's own group: kept, as on main
 
 
 class Pr1118RoundFiveTest(unittest.TestCase):
     """Round 5 of #1118 (the coordinator's decision, open to the maintainer's veto): the atomic publish only for a new
     report or the writer's own plain file; any other existing report is written in place, exactly as main did. Each
-    test fails on 734726f2, which published a new file over the report or left it with report_write_error, but the
-    last, which guards the atomic publish of the writer's own plain report."""
+    test fails on 734726f2, which published a new file over the report or left it with report_write_error. Since round 6
+    every report already there is written in place; the last test, a guard of the atomic publish until then, now pins
+    that."""
 
     run_main = RoundOneReviewTest.run_main
     run_capturing = Pr1118RoundOneTest.run_capturing
@@ -2715,16 +2754,113 @@ class Pr1118RoundFiveTest(unittest.TestCase):
         )
         self.assertNotIn("report_write_error", printed)
 
-    def test_the_own_plain_report_is_still_replaced_atomically(self):
-        seen = {}
+    def test_the_own_plain_report_is_written_in_place_too(self):
+        # Round 6: any report already there is written in place; 7240c95c renamed a new file over this one.
+        self.assertNotIn("report_write_error", self.written_in_place(self.earlier_report(0o640)))
 
+
+class Pr1118RoundSixTest(unittest.TestCase):
+    """Round 6 of #1118 (the coordinator's decision, open to the maintainer's veto): the atomic publish only for a new
+    report, through os.link, which never replaces an entry; a report already there is written in place, as main. The
+    first four tests fail on 7240c95c, which replaced the writer's own report with a new inode or refused; the last
+    guards the fallback for a file system without hard links."""
+
+    run_main = RoundOneReviewTest.run_main
+    run_capturing = Pr1118RoundOneTest.run_capturing
+    earlier_report = staticmethod(Pr1118RoundOneTest.earlier_report)
+    written_in_place = Pr1118RoundFiveTest.written_in_place
+    while_written = staticmethod(Pr1118RoundThreeTest.while_written)
+
+    def test_a_hard_linked_report_is_updated_under_both_names(self):
         def prepare(artifacts):
             self.earlier_report(0o640)(artifacts)
+            os.link(artifacts / "report.json", artifacts.parent / "other-name.json")
+
+        error, printed, (here, there) = self.run_capturing(
+            lambda artifacts: (
+                (artifacts / "report.json").read_text(),
+                (artifacts.parent / "other-name.json").read_text(),
+            ),
+            prepare=prepare,
+        )
+        self.assertIsInstance(error, RuntimeError)
+        self.assertNotIn("report_write_error", printed)
+        self.assertIn("boom", json.loads(there)["error"])  # 7240c95c left the other name with the earlier report
+        self.assertEqual(here, there)
+
+    def test_a_user_attribute_of_the_report_is_kept(self):
+        def prepare(artifacts):
+            self.earlier_report(0o640)(artifacts)
+            try:
+                os.setxattr(artifacts / "report.json", "user.nulavio-test", b"kept")
+            except OSError as exc:
+                if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                    self.skipTest("this file system has no user extended attributes")
+                raise
+
+        error, printed, attribute = self.run_capturing(
+            lambda artifacts: os.getxattr(artifacts / "report.json", "user.nulavio-test"), prepare=prepare
+        )
+        self.assertIsInstance(error, RuntimeError)
+        self.assertNotIn("report_write_error", printed)
+        self.assertEqual(attribute, b"kept")  # 7240c95c published a new file without it
+
+    def test_a_report_that_appears_before_the_publication_is_written_in_place(self):
+        # The link finds it (EEXIST); 7240c95c refused ("changed while the new one was written").
+        seen = {}
+
+        def plant(artifacts):
+            (artifacts / "report.json").write_text('{"planted": true}')
             seen["inode"] = (artifacts / "report.json").stat().st_ino
 
-        _, printed, inode = self.run_capturing(lambda artifacts: (artifacts / "report.json").stat().st_ino, prepare=prepare)
+        error, printed, (report, inode, left) = self.run_capturing(
+            lambda artifacts: (
+                json.loads((artifacts / "report.json").read_text()),
+                (artifacts / "report.json").stat().st_ino,
+                Issue1065Test.leftovers(None, artifacts),
+            ),
+            extra=[self.while_written(plant)],
+        )
+        self.assertIsInstance(error, RuntimeError)
         self.assertNotIn("report_write_error", printed)
-        self.assertNotEqual(inode, seen["inode"])  # a new file, renamed over it
+        self.assertIn("boom", report["error"])
+        self.assertEqual((inode, left), (seen["inode"], []))  # into the file that appeared, as main would have
+
+    def test_a_staged_file_that_cannot_be_synced_is_removed_and_the_report_written_in_place(self):
+        real_fsync = os.fsync
+
+        def fsync(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_fsync(fd)
+
+        error, printed, (report, left) = self.run_capturing(
+            lambda artifacts: (
+                json.loads((artifacts / "report.json").read_text()),
+                Issue1065Test.leftovers(None, artifacts),
+            ),
+            extra=[lambda tmp: mock.patch.object(spike.os, "fsync", fsync)],
+        )
+        self.assertIsInstance(error, RuntimeError)
+        self.assertNotIn("report_write_error", printed)  # 7240c95c: "Input/output error"
+        self.assertIn("boom", report["error"])
+        self.assertEqual(left, [])
+
+    def test_a_file_system_without_hard_links_gets_the_report_through_a_rename(self):
+        def link(*args, **kwargs):
+            raise OSError(errno.EPERM, "Operation not permitted")  # as on a file system without hard links
+
+        error, printed, (report, left) = self.run_capturing(
+            lambda artifacts: (
+                json.loads((artifacts / "report.json").read_text()),
+                Issue1065Test.leftovers(None, artifacts),
+            ),
+            extra=[lambda tmp: mock.patch.object(spike.os, "link", link)],
+        )
+        self.assertIsInstance(error, RuntimeError)
+        self.assertNotIn("report_write_error", printed)
+        self.assertIn("boom", report["error"])
+        self.assertEqual(left, [])
 
 
 if __name__ == "__main__":

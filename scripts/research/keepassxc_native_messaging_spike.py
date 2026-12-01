@@ -22,10 +22,10 @@ Steps:
 
 Only throwaway data is used. The report is printed as JSON, and saved with the
 popup captures and, at a failure, a picture of the X screen in --artifacts.
-report.json is saved through a new file in that folder when that is plainly
-safe: a new report needs a folder that can take new files, as before. Any other
-existing report (not the step's own plain file) is written in place, as before;
-an interruption there can leave it partial (#1161). The printed report is whole.
+A new report.json is saved through a temporary file in that folder, so an
+interruption leaves none or a whole one; a report.json already there is written
+in place, as before, and an interruption can leave it partial (#1161). The
+printed report is whole either way.
 """
 
 from __future__ import annotations
@@ -783,41 +783,30 @@ def passed(steps: dict) -> bool:
     )
 
 
-ACCESS_ACL = "system.posix_acl_access"  # the xattr that holds a file's POSIX access ACL on Linux
-
-
 def write_atomically(path: Path, text: str) -> BaseException | None:
-    """Writes `text` to `path` (#1065). The atomic publish is used only when it is plainly safe; in any doubt the report
-    is written in place, exactly as main's Path.write_text did (round 5 of #1118, the coordinator's decision, open to
-    the maintainer's veto).
+    """Writes `text` to `path` (#1065), atomically only when there is no report there yet (round 6 of #1118, the
+    coordinator's decision, open to the maintainer's veto).
 
-    Atomic publish: into a temporary file in the same folder, synced, then renamed onto `path`. A write that fails or
-    that an interruption ends removes that file and leaves `path` as it was: absent, or a complete earlier report. It is
-    used when `path` is absent (the new report is 0666 less the umask, or what the folder's default ACL gives, as the
-    in-place write made it; CI uploads it as another user than the step's), and when `path` is the writer's own regular
-    file: the same owner and group as the writer and as a new file in this folder, neither of them the kernel's overflow
-    id, and no access ACL. The new file then takes its mode, and an access ACL inherited from the folder is removed. The
-    temporary file is 0600 until its data is written. Not kept: hard links, other extended attributes, the inode.
+    No report yet: the data goes into a temporary file in the same folder, synced, then linked to `path` (os.link, which
+    never replaces an entry) and unlinked. A write that an interruption ends removes that file and leaves no `path`. The
+    new report is 0666 less the umask, or what the folder's default ACL gives, as the in-place write made it; CI uploads
+    it as another user than the step's. A report that appears meanwhile (EEXIST) is written in place, as below. A
+    file system without hard links (any other error of os.link) gets os.replace instead, which can replace an entry
+    that appeared in the microseconds before it (#1161). Any error before the report is published (the temporary file,
+    its data, its sync) removes that file and writes in place, as main did. The temporary name is new for each write
+    (a random part, O_EXCL, O_NOFOLLOW): an entry already there is never opened.
 
-    In place, as main: an existing report that is any other regular file (another owner or group, an overflow id of a
-    user namespace, an access ACL or one that cannot be read), in a folder that cannot take the temporary file, or whose
-    temporary file cannot take its mode or lose an inherited ACL (that file is removed first). Its owner, group, mode and
-    ACL stay. That write is not atomic: an interruption in the middle of it can leave a partial report, as on main
-    (#1161). A link that appeared there meanwhile is not followed.
-
-    Left as it is: a report that is not writable (PermissionError, as main's write was refused), and an entry that is not
-    a regular file (a link, a folder, a FIFO: neither followed nor replaced). A folder that cannot take a new report
-    fails here when there is none yet, as on main; its pictures need the same when they are not there yet.
-    The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an entry already there, a link or a
-    file of another run sharing the folder, is never opened.
+    A report already there: written in place, exactly as main's Path.write_text did, so everything about that file
+    stays (owner, group, mode, ACL, other extended attributes, SELinux label, hard links, a bind mount). That write is
+    not atomic: an interruption in the middle of it can leave a partial report, as on main (#1161). A report that is
+    not writable is refused by the kernel, as on main. Left as it is (round 1): an entry that is not a regular file
+    (a link, a folder, a FIFO): neither followed nor replaced.
 
     Every step goes through one descriptor of the folder, so a folder renamed meanwhile still gets the report and no
-    stray temporary file (round 3). An entry at `path` that changed after it was checked (it appeared, or its mode, ACL,
-    owner or data changed) is left as it is: FileExistsError. The last check comes right before the rename; a change in
-    between is not seen (#1161).
+    stray temporary file (round 3).
 
-    The rename publishes the report. An interruption once it is done (found by the temporary file's inode now being
-    `path`'s) is returned, not raised: the caller raises it after printing the report, which is not a failed write."""
+    The link publishes the report. An interruption once it is done (found by `path` now being the temporary file's
+    inode) is returned, not raised: the caller raises it after printing the report, which is not a failed write."""
     data = text.encode("utf-8")  # before any file exists: an encoding error leaves nothing behind
     # O_PATH needs no read permission on the folder, as the in-place write did not.
     folder = os.open(path.parent, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -830,56 +819,48 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
 def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | None:
     """write_atomically, for the folder open at `folder`; `path` names the report in what it raises."""
     name = path.name
-    earlier = entry_at(folder, name)
-    if earlier is not None and not stat.S_ISREG(earlier.st_mode):
-        raise FileExistsError(errno.EEXIST, "report.json is not a regular file: it is left as it is", str(path))
-    if earlier is not None and not os.access(name, os.W_OK, dir_fd=folder):
-        raise PermissionError(errno.EACCES, "report.json is read-only: it is left as it is", str(path))
-    if earlier is not None and not plainly_own(folder, name, earlier):
-        return write_in_place(folder, name, data)
+    if entry_at(folder, name) is not None:
+        write_existing(folder, path, data)
+        return None
     temporary = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(temporary, flags, 0o666 if earlier is None else 0o600, dir_fd=folder)
+        fd = os.open(temporary, flags, 0o666, dir_fd=folder)
     except OSError:
-        if earlier is not None:
-            return write_in_place(folder, name, data)  # a folder that cannot take the temporary file
-        raise
+        write_existing(folder, path, data)  # a folder that cannot take it: as main, whatever that gives
+        return None
     staged = handle = None
     try:
         staged = os.fstat(fd)
         handle = os.fdopen(fd, "wb")
-        if earlier is not None and (staged.st_uid, staged.st_gid) != (earlier.st_uid, earlier.st_gid):
-            raise InPlace  # a setgid folder of another group gives the new file that group
         handle.write(data)
         handle.flush()
-        if earlier is not None:
-            try:
-                remove_access_acl(fd)  # one inherited from the folder's default ACL; the report has none
-                os.fchmod(fd, stat.S_IMODE(earlier.st_mode))
-            except OSError as exc:
-                raise InPlace from exc
         os.fsync(fd)
         handle.close()
-        if not same_entry(entry_at(folder, name), earlier):
-            said = "report.json changed while the new one was written: it is left as it is"
-            raise FileExistsError(errno.EEXIST, said, str(path))
-        os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
+        try:
+            os.link(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)  # never replaces an entry
+        except FileExistsError:
+            raise  # a report appeared meanwhile: written in place below
+        except OSError:
+            os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)  # no hard links here (#1161)
+        os.unlink(temporary, dir_fd=folder)  # gone after os.replace: FileNotFoundError, handled below
     except BaseException as exc:
         with contextlib.suppress(OSError):
             if handle is None:
                 os.close(fd)  # fdopen never took it
             else:
                 handle.close()
-        if staged is not None and published(entry_at(folder, name, quiet=True), staged):
-            return None if isinstance(exc, Exception) else exc  # only an interruption is raised later
+        now_published = staged is not None and published(entry_at(folder, name, quiet=True), staged)
         with contextlib.suppress(OSError):
-            os.unlink(temporary, dir_fd=folder)
-        if isinstance(exc, InPlace):
-            return write_in_place(folder, name, data)
+            os.unlink(temporary, dir_fd=folder)  # after a link, the report keeps its own name
+        if now_published:
+            return None if isinstance(exc, Exception) else exc  # only an interruption is raised later
+        if isinstance(exc, OSError):
+            write_existing(folder, path, data)  # any error before the report is published: in place, as main
+            return None
         raise
-    # Best effort: a folder that cannot be synced, or an interruption as the rename returns (above), leaves the rename
-    # unsynced, and a crash of the machine may then undo it (#1161). The report is published either way.
+    # Best effort: a folder that cannot be synced, or an interruption as the report is published (above), leaves the
+    # new name unsynced, and a crash of the machine may then undo it (#1161). The report is published either way.
     try:
         synced = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=folder)
         try:
@@ -893,51 +874,22 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
     return None
 
 
-class InPlace(Exception):
-    """The staged file cannot stand for the earlier report: write_in_folder removes it and writes in place instead."""
-
-
-def overflow_ids() -> tuple[int, int]:
-    """The uid and gid the kernel shows for an id that the user namespace does not map (65534 unless set otherwise)."""
-    ids = []
-    for kind in ("uid", "gid"):
-        try:
-            ids.append(int(Path(f"/proc/sys/fs/overflow{kind}").read_text()))
-        except (OSError, ValueError):
-            ids.append(65534)
-    return ids[0], ids[1]
-
-
-def plainly_own(folder: int, name: str, earlier: os.stat_result) -> bool:
-    """Whether the report `name` is the writer's own plain file, which the atomic publish can replace without changing
-    who may read it: the writer's uid and gid, neither an overflow id, and no access ACL (none that can be read)."""
-    if (earlier.st_uid, earlier.st_gid) != (os.geteuid(), os.getegid()):
-        return False
-    overflow_uid, overflow_gid = overflow_ids()
-    if earlier.st_uid == overflow_uid or earlier.st_gid == overflow_gid:
-        return False
+def write_existing(folder: int, path: Path, data: bytes) -> None:
+    """Writes `data` into the report at `path` in place, as main's Path.write_text did (it makes the report when there is
+    none). An entry that is not a regular file is left as it is (round 1): neither followed nor opened."""
+    name = path.name
+    now = entry_at(folder, name)
+    if now is not None and not stat.S_ISREG(now.st_mode):
+        raise FileExistsError(errno.EEXIST, "report.json is not a regular file: it is left as it is", str(path))
+    # O_NOFOLLOW and O_NONBLOCK: a link or a FIFO that appears after that check is not followed or waited on.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, 0o666, dir_fd=folder)
     try:
-        os.getxattr(f"/proc/self/fd/{folder}/{name}", ACCESS_ACL, follow_symlinks=False)
-    except OSError as exc:
-        return exc.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP)  # none; any other error: in doubt
-    return False  # an access ACL
-
-
-def remove_access_acl(fd: int) -> None:
-    """Removes the access ACL of the file open at `fd`, which a new file inherits from its folder's default ACL. A file
-    system without ACLs has none."""
-    try:
-        os.removexattr(fd, ACCESS_ACL)
-    except OSError as exc:
-        if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
-            raise
-
-
-def write_in_place(folder: int, name: str, data: bytes) -> None:
-    """Writes `data` into the report `name` as main's Path.write_text did: in place, so its owner, group, mode and ACL
-    stay. Not atomic, as on main. A link that appeared there meanwhile is not followed."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(name, flags, 0o666, dir_fd=folder), "wb") as handle:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
         handle.write(data)
 
 
@@ -956,15 +908,6 @@ def entry_at(folder: int, name: str, quiet: bool = False) -> os.stat_result | No
 def published(now: os.stat_result | None, staged: os.stat_result) -> bool:
     """Whether `now` is the staged file: the rename has happened."""
     return now is not None and (now.st_dev, now.st_ino) == (staged.st_dev, staged.st_ino)
-
-
-def same_entry(now: os.stat_result | None, then: os.stat_result | None) -> bool:
-    """Whether `now` is still the entry `then` was: both none, or the same inode with no change of its status since
-    (st_ctime moves with any change of its mode, ACL, owner or data)."""
-    if now is None or then is None:
-        return now is then
-    keys = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_ctime_ns")
-    return all(getattr(now, key) == getattr(then, key) for key in keys)
 
 
 def main() -> int:
@@ -1293,9 +1236,9 @@ def main() -> int:
                     attempt(shutil.rmtree, runtime, True)
                 # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
                 # that cannot be written, or a write that an interruption ends, is said in the log, which shows the
-                # report either way (round 3 of #1044). The write is atomic when that is plainly safe: an interrupted
-                # one leaves no report.json that does not parse (#1065). Any other existing report is written in
-                # place, as before, and can still be left partial (#1161).
+                # report either way (round 3 of #1044). A new report is written atomically: an interrupted write
+                # leaves no report.json that does not parse (#1065). One already there is written in place, as
+                # before, and can still be left partial (#1161).
                 if args.artifacts is None:
                     report["report_write_error"] = "no artifacts folder: the temporary folder could not be found"
                 else:
