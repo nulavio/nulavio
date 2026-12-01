@@ -807,33 +807,48 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
     """Writes `text` to `path` whole or not at all (#1065): into a temporary file in the same folder, synced, then
     renamed onto `path`. A write that fails or that an interruption ends removes that file and leaves `path` as it was:
     absent, or a complete earlier report. The folder must therefore be able to take a new file: one that cannot fails
-    here, into report_write_error, and the step runs as before (round 2 of #1118).
+    here, into report_write_error, and the rest of the step is as on main (round 2 of #1118); its pictures need the same
+    when they are not there yet, as on main.
 
     The earlier entry at `path` decides the rest (rounds 1 and 2 of #1118):
-    - none: the new report gets 0666 less the umask, since CI uploads it as another user than the step's;
+    - none: the new report is made as the in-place write made it: 0666 less the umask, or what the folder's default ACL
+      gives. CI uploads it as another user than the step's;
     - a regular file: it is replaced only when it is writable, and the new one keeps its owner, group, mode and access
-      ACL. One whose owner or group cannot be kept (a report of another user, writable through its group) is left as
-      it is: PermissionError. The temporary file is 0600 until its data is written. Not kept: hard links, other
-      extended attributes, the inode;
+      ACL. One whose owner, group or mode cannot be kept (a report of another user, writable through its group; a
+      setgid bit the kernel clears) is left as it is: PermissionError. The temporary file is 0600 until its data is
+      written. Not kept: hard links, other extended attributes, the inode;
     - anything else (a link, a folder, a FIFO): left as it is, neither followed nor replaced.
     The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an entry already there, a link or a
     file of another run sharing the folder, is never opened.
 
+    Round 3 of #1118: every step goes through one descriptor of the folder, so a folder renamed meanwhile still gets the
+    report and no stray temporary file. An entry at `path` that changed after it was checked (it appeared, or its mode,
+    ACL, owner or data changed) is left as it is: FileExistsError. The last check comes right before the rename; a
+    change in between is not seen (#1161).
+
     The rename publishes the report. An interruption once it is done (found by the temporary file's inode now being
     `path`'s) is returned, not raised: the caller raises it after printing the report, which is not a failed write."""
     data = text.encode("utf-8")  # before any file exists: an encoding error leaves nothing behind
+    # O_PATH needs no read permission on the folder, as the in-place write did not.
+    folder = os.open(path.parent, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        earlier = os.lstat(path)
-    except FileNotFoundError:
-        earlier = None
+        return write_in_folder(folder, path, data)
+    finally:
+        os.close(folder)
+
+
+def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | None:
+    """write_atomically, for the folder open at `folder`; `path` names the report in what it raises."""
+    name = path.name
+    earlier = entry_at(folder, name)
     if earlier is not None and not stat.S_ISREG(earlier.st_mode):
         raise FileExistsError(errno.EEXIST, "report.json is not a regular file: it is left as it is", str(path))
-    if earlier is not None and not os.access(path, os.W_OK):
+    if earlier is not None and not os.access(name, os.W_OK, dir_fd=folder):
         raise PermissionError(errno.EACCES, "report.json is read-only: it is left as it is", str(path))
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.part")
+    temporary = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(temporary, flags, 0o666 if earlier is None else 0o600)
+        fd = os.open(temporary, flags, 0o666 if earlier is None else 0o600, dir_fd=folder)
     except PermissionError as exc:
         said = "the --artifacts folder cannot take the new file that replaces report.json"
         raise PermissionError(errno.EACCES, said, str(path.parent)) from exc
@@ -850,29 +865,35 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
         handle.write(data)
         handle.flush()
         if earlier is not None:
-            copy_access_acl(path, fd)
+            copy_access_acl(Path(f"/proc/self/fd/{folder}") / name, fd)
             os.fchmod(fd, stat.S_IMODE(earlier.st_mode))
+            if stat.S_IMODE(os.fstat(fd).st_mode) != stat.S_IMODE(earlier.st_mode):  # a setgid bit fchmod cleared
+                raise PermissionError(errno.EPERM, "report.json's mode cannot be kept: it is left as it is", str(path))
         os.fsync(fd)
         handle.close()
-        os.replace(temporary, path)
+        if not same_entry(entry_at(folder, name), earlier):
+            said = "report.json changed while the new one was written: it is left as it is"
+            raise FileExistsError(errno.EEXIST, said, str(path))
+        os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
     except BaseException as exc:
         with contextlib.suppress(OSError):
             if handle is None:
                 os.close(fd)  # fdopen never took it
             else:
                 handle.close()
-        if staged is not None and published(path, staged):
+        if staged is not None and published(entry_at(folder, name, quiet=True), staged):
             return None if isinstance(exc, Exception) else exc  # only an interruption is raised later
         with contextlib.suppress(OSError):
-            temporary.unlink()
+            os.unlink(temporary, dir_fd=folder)
         raise
-    # The rename itself survives a crash of the machine too; a folder that cannot be synced changes nothing above.
+    # Best effort: a folder that cannot be synced, or an interruption as the rename returns (above), leaves the rename
+    # unsynced, and a crash of the machine may then undo it (#1161). The report is published either way.
     try:
-        folder = os.open(path.parent, os.O_RDONLY)
+        synced = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=folder)
         try:
-            os.fsync(folder)
+            os.fsync(synced)
         finally:
-            os.close(folder)
+            os.close(synced)
     except OSError:
         pass
     except BaseException as exc:  # the report is already published
@@ -880,13 +901,30 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
     return None
 
 
-def published(path: Path, staged: os.stat_result) -> bool:
-    """Whether the file at `path` is the staged one: the rename has happened."""
+def entry_at(folder: int, name: str, quiet: bool = False) -> os.stat_result | None:
+    """The entry `name` in the folder open at `folder`, not followed; None when there is none (or, `quiet`, any error)."""
     try:
-        now = os.lstat(path)
+        return os.lstat(name, dir_fd=folder)
+    except FileNotFoundError:
+        return None
     except OSError:
-        return False
-    return (now.st_dev, now.st_ino) == (staged.st_dev, staged.st_ino)
+        if quiet:
+            return None
+        raise
+
+
+def published(now: os.stat_result | None, staged: os.stat_result) -> bool:
+    """Whether `now` is the staged file: the rename has happened."""
+    return now is not None and (now.st_dev, now.st_ino) == (staged.st_dev, staged.st_ino)
+
+
+def same_entry(now: os.stat_result | None, then: os.stat_result | None) -> bool:
+    """Whether `now` is still the entry `then` was: both none, or the same inode with no change of its status since
+    (st_ctime moves with any change of its mode, ACL, owner or data)."""
+    if now is None or then is None:
+        return now is then
+    keys = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_ctime_ns")
+    return all(getattr(now, key) == getattr(then, key) for key in keys)
 
 
 def main() -> int:

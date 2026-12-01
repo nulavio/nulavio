@@ -2450,8 +2450,8 @@ class Pr1118RoundTwoTest(unittest.TestCase):
     def test_an_interruption_as_the_rename_returns_is_not_a_failed_write(self):
         real_replace = os.replace
 
-        def replace(source, target):
-            real_replace(source, target)
+        def replace(source, target, **dir_fds):  # the folder's descriptor since round 3
+            real_replace(source, target, **dir_fds)
             raise KeyboardInterrupt
 
         error, printed, looked = self.run_capturing(
@@ -2517,6 +2517,117 @@ class Pr1118RoundTwoTest(unittest.TestCase):
         self.assertIn("cannot take the new file that replaces report.json", printed["report_write_error"])
         self.assertEqual(json.loads(text), self.EARLIER)
         self.assertEqual(left, [])
+
+
+class Pr1118RoundThreeTest(unittest.TestCase):
+    """Round 3 of #1118 (OpenCodeReview and CodeRabbit on 942ba2f3): what changes while the new report is written, and
+    a mode the kernel does not keep. Main wrote report.json in place, so it followed such a change; each test fails on
+    942ba2f3, which published its report over it, mixed two states or stranded its temporary file."""
+
+    run_main = RoundOneReviewTest.run_main
+    run_capturing = Pr1118RoundOneTest.run_capturing
+    earlier_report = staticmethod(Pr1118RoundOneTest.earlier_report)
+    report_and_left = Pr1118RoundTwoTest.report_and_left
+    EARLIER: typing.ClassVar[dict] = Pr1118RoundTwoTest.EARLIER
+
+    @staticmethod
+    def while_written(change):
+        """A patch of os.fsync that runs `change(artifacts)` once, at the sync of the staged file: after the checks of
+        the earlier entry, before the rename."""
+        real_fsync = os.fsync
+
+        def make(tmp):
+            artifacts, done = Path(tmp) / "artifacts", []
+
+            def fsync(fd):
+                if not done and stat.S_ISREG(os.fstat(fd).st_mode):
+                    done.append(True)
+                    change(artifacts)
+                return real_fsync(fd)
+
+            return mock.patch.object(spike.os, "fsync", fsync)
+
+        return make
+
+    def test_a_read_only_report_that_appears_while_the_new_one_is_written_is_left(self):
+        def plant(artifacts):
+            (artifacts / "report.json").write_text(json.dumps(self.EARLIER))
+            (artifacts / "report.json").chmod(0o444)
+
+        error, printed, looked = self.run_capturing(self.report_and_left, extra=[self.while_written(plant)])
+        text, left = looked
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(json.loads(text), self.EARLIER)  # 942ba2f3 replaced it; main's write was refused
+        self.assertIn("changed while the new one was written", printed["report_write_error"])
+        self.assertEqual(left, [])
+
+    def test_a_link_that_appears_while_the_report_is_written_is_neither_followed_nor_replaced(self):
+        def plant(artifacts):
+            (artifacts.parent / "collected.json").write_text('{"collected": true}')
+            (artifacts / "report.json").symlink_to(artifacts.parent / "collected.json")
+
+        error, printed, looked = self.run_capturing(
+            lambda artifacts: (
+                (artifacts / "report.json").is_symlink(),
+                (artifacts.parent / "collected.json").read_text(),
+                Issue1065Test.leftovers(None, artifacts),
+            ),
+            extra=[self.while_written(plant)],
+        )
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(looked, (True, '{"collected": true}', []))  # 942ba2f3 replaced the link
+        self.assertIn("changed while the new one was written", printed["report_write_error"])
+
+    def test_a_mode_narrowed_while_the_report_is_written_is_not_widened_again(self):
+        error, printed, looked = self.run_capturing(
+            lambda artifacts: (artifacts / "report.json").stat().st_mode & 0o777,
+            prepare=self.earlier_report(0o640),
+            extra=[self.while_written(lambda artifacts: (artifacts / "report.json").chmod(0o600))],
+        )
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual(looked, 0o600)  # 942ba2f3 published the report with the mode read before: 0640
+        self.assertIn("changed while the new one was written", printed["report_write_error"])
+
+    def test_a_folder_renamed_while_the_report_is_written_still_gets_the_report(self):
+        def rotate(artifacts):
+            artifacts.rename(artifacts.parent / "rotated")
+            artifacts.mkdir()
+
+        def look(artifacts):
+            rotated = artifacts.parent / "rotated"
+            return (
+                json.loads((rotated / "report.json").read_text())["error"],
+                sorted(p.name for p in rotated.iterdir()),
+                sorted(p.name for p in artifacts.iterdir()),
+            )
+
+        error, printed, (said, in_rotated, in_fresh) = self.run_capturing(look, extra=[self.while_written(rotate)])
+        self.assertIsInstance(error, RuntimeError)
+        self.assertNotIn("report_write_error", printed)  # FileNotFoundError on 942ba2f3
+        self.assertIn("boom", said)  # as main, which wrote into the file it had opened there
+        self.assertEqual((in_rotated, in_fresh), (["report.json"], []))  # 942ba2f3 left its .part in "rotated"
+
+    def test_a_mode_the_kernel_does_not_keep_leaves_the_earlier_report(self):
+        # fchmod clears the setgid bit without an error for a writer outside the file's group (a setgid folder's group);
+        # main's in-place write kept the mode.
+        real_fchmod = os.fchmod
+
+        def fchmod(fd, mode):
+            real_fchmod(fd, mode & ~stat.S_ISGID)
+
+        error, printed, looked = self.run_capturing(
+            lambda artifacts: (
+                (artifacts / "report.json").read_text(),
+                (artifacts / "report.json").stat().st_mode & 0o7777,
+                Issue1065Test.leftovers(None, artifacts),
+            ),
+            prepare=self.earlier_report(0o2640),
+            extra=[lambda tmp: mock.patch.object(spike.os, "fchmod", fchmod)],
+        )
+        text, mode, left = looked
+        self.assertIsInstance(error, RuntimeError)
+        self.assertEqual((json.loads(text), mode, left), (self.EARLIER, 0o2640, []))  # 942ba2f3: replaced, 0640
+        self.assertIn("mode cannot be kept", printed["report_write_error"])
 
 
 if __name__ == "__main__":
