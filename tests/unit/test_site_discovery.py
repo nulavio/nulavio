@@ -97,7 +97,10 @@ class DiscoveryTest(unittest.TestCase):
             faq = [n for n in tree.all() if n.attrs.get("itemtype") == "https://schema.org/FAQPage"]
             self.assertEqual(len(faq), 1, page)
             questions = [n for n in faq[0].walk() if n.attrs.get("itemtype") == "https://schema.org/Question"]
+            # Every question of the list is one. The landing keeps two since it became short (#173, the
+            # maintainer's decisions of 2026-11-28 and 2026-11-30): anonymity and price.
             self.assertEqual(len(questions), len(tree.all("details")), page)
+            self.assertEqual([q.attrs.get("id") for q in questions], ["faq-anonymity", "faq-price"], page)
             for question in questions:
                 self.assertEqual(question.attrs.get("itemprop"), "mainEntity")
                 self.assertTrue(question.attrs.get("id"))
