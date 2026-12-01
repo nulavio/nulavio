@@ -323,7 +323,15 @@ class HeldLinksTest(unittest.TestCase):
             self.m.execute("document.querySelector('#actions button').click();")
             self.assertTrue(harness.wait_until(self.calls, timeout=10))
             self.assertEqual(self.calls(), [["openIn", self.other, "https://banco.example/ask", self.paths[self.other]]])
-            time.sleep(1)
+            # The click is over once the page shows the refusal and gives its buttons back: "Remember" was saved
+            # before the send on `main`, so by then a remembered rule would read "open in".
+            refused = (
+                "const s = document.getElementById('status');"
+                " return s?.dataset.level === 'error' && s.textContent === arguments[0]"
+                " && !document.querySelector('#actions button').disabled;"
+            )
+            gone = self.message("err_invalid_profile")
+            self.assertTrue(harness.wait_until(lambda: self.m.execute(refused, [gone]), timeout=10), self.m.execute(PAGE))
             rules = self.call("return (await R.state()).rules;")
             self.assertEqual([r["action"] for r in rules if r["id"] == rule], ["ask"], "a refused send was remembered")
         finally:
