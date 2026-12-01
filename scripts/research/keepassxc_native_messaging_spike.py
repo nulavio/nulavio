@@ -814,9 +814,10 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
     - none: the new report is made as the in-place write made it: 0666 less the umask, or what the folder's default ACL
       gives. CI uploads it as another user than the step's;
     - a regular file: it is replaced only when it is writable, and the new one keeps its owner, group, mode and access
-      ACL. One whose owner, group or mode cannot be kept (a report of another user, writable through its group; a
-      setgid bit the kernel clears) is left as it is: PermissionError. The temporary file is 0600 until its data is
-      written. Not kept: hard links, other extended attributes, the inode;
+      ACL. One whose owner or group cannot be kept (a report of another user, writable through its group) is left as
+      it is: PermissionError. A setgid bit that the kernel clears for a writer outside the file's group is cleared, as
+      the in-place write cleared it. The temporary file is 0600 until its data is written. Not kept: hard links, other
+      extended attributes, the inode;
     - anything else (a link, a folder, a FIFO): left as it is, neither followed nor replaced.
     The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an entry already there, a link or a
     file of another run sharing the folder, is never opened.
@@ -866,9 +867,7 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
         handle.flush()
         if earlier is not None:
             copy_access_acl(Path(f"/proc/self/fd/{folder}") / name, fd)
-            os.fchmod(fd, stat.S_IMODE(earlier.st_mode))
-            if stat.S_IMODE(os.fstat(fd).st_mode) != stat.S_IMODE(earlier.st_mode):  # a setgid bit fchmod cleared
-                raise PermissionError(errno.EPERM, "report.json's mode cannot be kept: it is left as it is", str(path))
+            os.fchmod(fd, stat.S_IMODE(earlier.st_mode))  # setgid, for a writer outside the group: cleared, as on main
         os.fsync(fd)
         handle.close()
         if not same_entry(entry_at(folder, name), earlier):

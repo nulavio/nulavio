@@ -2520,9 +2520,10 @@ class Pr1118RoundTwoTest(unittest.TestCase):
 
 
 class Pr1118RoundThreeTest(unittest.TestCase):
-    """Round 3 of #1118 (OpenCodeReview and CodeRabbit on 942ba2f3): what changes while the new report is written, and
-    a mode the kernel does not keep. Main wrote report.json in place, so it followed such a change; each test fails on
-    942ba2f3, which published its report over it, mixed two states or stranded its temporary file."""
+    """Round 3 of #1118 (OpenCodeReview and CodeRabbit on 942ba2f3): what changes while the new report is written. Main
+    wrote report.json in place, so it followed such a change; each of these tests fails on 942ba2f3, which published its
+    report over it, mixed two states or stranded its temporary file. The last test pins a setgid bit the kernel clears
+    to main's outcome (round 4)."""
 
     run_main = RoundOneReviewTest.run_main
     run_capturing = Pr1118RoundOneTest.run_capturing
@@ -2607,9 +2608,12 @@ class Pr1118RoundThreeTest(unittest.TestCase):
         self.assertIn("boom", said)  # as main, which wrote into the file it had opened there
         self.assertEqual((in_rotated, in_fresh), (["report.json"], []))  # 942ba2f3 left its .part in "rotated"
 
-    def test_a_mode_the_kernel_does_not_keep_leaves_the_earlier_report(self):
-        # fchmod clears the setgid bit without an error for a writer outside the file's group (a setgid folder's group);
-        # main's in-place write kept the mode.
+    def test_a_setgid_bit_the_kernel_clears_is_cleared_as_on_main(self):
+        # fchmod clears the setgid bit without an error for a writer outside the file's group (one in a setgid folder
+        # of that group, so the group itself is kept). Main's in-place write clears it too, so the new report is
+        # published without it. A real probe (user namespace, kernel 7.3.4: file 1000:5 02640, writer 1000 with no
+        # supplementary groups) gave 0640 on main and here, and 02640 on both for a writer in group 5. Round 3 of #1118
+        # refused the write instead, a refusal main does not make; the mock stands in for that kernel.
         real_fchmod = os.fchmod
 
         def fchmod(fd, mode):
@@ -2617,17 +2621,19 @@ class Pr1118RoundThreeTest(unittest.TestCase):
 
         error, printed, looked = self.run_capturing(
             lambda artifacts: (
-                (artifacts / "report.json").read_text(),
+                json.loads((artifacts / "report.json").read_text()),
                 (artifacts / "report.json").stat().st_mode & 0o7777,
                 Issue1065Test.leftovers(None, artifacts),
             ),
             prepare=self.earlier_report(0o2640),
             extra=[lambda tmp: mock.patch.object(spike.os, "fchmod", fchmod)],
         )
-        text, mode, left = looked
+        report, mode, left = looked
         self.assertIsInstance(error, RuntimeError)
-        self.assertEqual((json.loads(text), mode, left), (self.EARLIER, 0o2640, []))  # 942ba2f3: replaced, 0640
-        self.assertIn("mode cannot be kept", printed["report_write_error"])
+        self.assertNotIn("report_write_error", printed)  # 61130470: "report.json's mode cannot be kept"
+        self.assertNotIn("earlier", report)
+        self.assertIn("boom", report["error"])
+        self.assertEqual((mode, left), (0o640, []))
 
 
 if __name__ == "__main__":
