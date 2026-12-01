@@ -1,0 +1,380 @@
+"""The web-services menu items of background.js (#156) across the lives of its event page (#1145).
+
+background.js is an MV3 event page: the engine suspends it when idle (30 s by default) and keeps its menu items
+meanwhile, on disk and across restarts too (ExtensionMenus), then wakes a fresh page for a click or a menu shown.
+Settings writes the services' preference directly, and a suspended page gets no event for it. On `main` at 54e313bd an
+item's id was the drawing's number and the item's place in the list (`nulavio-svc-<drawing>-<i>`), resolved through a
+map kept in the page: a woken page counted from 1 again, removed none of the items an earlier page had drawn, and
+could not create an id that was still there. So an item kept its old label while the new map gave its id to another
+service: "Translate selection with DeepL", once DeepL was removed, sent the selection to Google Translate.
+
+Now an item's id carries the module's item id (service and use), the click asks the module to open that (it refuses
+an id no longer in the list), and each drawing first removes every web-services item the engine holds. The real
+engine runs this in tests/integration/test_web_services.py (test_08).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
+
+from node_tool import requires_node  # noqa: E402
+
+BACKGROUND = ROOT / "browser" / "shell" / "background.js"
+MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioServices.sys.mjs"
+SCHEMA = ROOT / "browser" / "shell" / "experiments" / "services" / "schema.json"
+PARENT = ROOT / "browser" / "shell" / "experiments" / "services" / "parent.js"
+
+# background.js's web-services section (to the end of the file), run under Node with a fake `browser`. Each "life" is
+# a fresh page (a new context: nothing drawn, nothing counted, no map) over the same engine menus, which the engine
+# keeps while the page is suspended. The services' list is the preference, shared by every life; a change made while
+# no page lives fires nothing. The fake module answers as NulavioServices does: `menu()` lists one item per service
+# and use (`<use>|<service id>`), and `check` and `open` refuse an item id that is not in the list now.
+DRIVER = r"""
+const vm = await import("node:vm");
+const { readFileSync } = await import("node:fs");
+const text = readFileSync(process.argv[1], "utf8");
+const section = text.slice(text.indexOf('const SERVICE_MENU = "'));
+const settle = async (n = 60) => { for (let i = 0; i < n; i++) { await new Promise(resolve => setImmediate(resolve)); } };
+const PREFIX = "nulavio-svc-";
+const PRIVATE_TAB = 9;
+const menus = new Map(); // id -> { title, contexts, visible, enabled }, as the engine keeps them across lives
+let services = []; // the preference: { id, name, selection, page }
+
+const LABELS = {
+  menuTranslateSelection: name => `Translate selection with ${name}`,
+  menuTranslatePage: name => `Translate page with ${name}`,
+  menuServiceRefused: ([title, reason]) => `${title} - ${reason}`,
+};
+const t = (key, subs) => (LABELS[key] ? LABELS[key](subs) : key);
+
+function menuItems() {
+  const items = [];
+  for (const s of services) {
+    if (s.selection) {
+      items.push({ id: `translate-selection|${s.id}`, use: "translate-selection", name: s.name, contexts: ["selection"] });
+    }
+    if (s.page) {
+      items.push({ id: `translate-page|${s.id}`, use: "translate-page", name: s.name, contexts: ["page"] });
+    }
+  }
+  return items;
+}
+
+function life({ hold = false } = {}) {
+  const calls = [];
+  const timers = [];
+  const answers = []; // menu() calls held for the driver
+  const on = {};
+  const listen = name => ({ addListener(fn) { on[name] = fn; } });
+  const browser = {
+    runtime: { lastError: null },
+    menus: {
+      create(props, done) {
+        // Made in the parent process, after this call returns; the callback says how it went.
+        setImmediate(() => {
+          const error = menus.has(props.id) ? new Error(`duplicate id ${props.id}`) : null;
+          if (!error) {
+            menus.set(props.id, { title: props.title, contexts: props.contexts, visible: true, enabled: true });
+          }
+          browser.runtime.lastError = error;
+          done?.();
+          browser.runtime.lastError = null;
+        });
+        return props.id;
+      },
+      async remove(id) {
+        if (!menus.delete(id)) { throw new Error(`Cannot find menu item with id ${id}`); }
+      },
+      async update(id, props) {
+        if (!menus.has(id)) { throw new Error(`Cannot find menu item with id ${id}`); }
+        Object.assign(menus.get(id), props);
+      },
+      refresh() { calls.push(["refresh"]); },
+      onShown: listen("shown"),
+      onClicked: listen("clicked"),
+    },
+    nulavioServices: {
+      menu() {
+        const now = menuItems();
+        return hold ? new Promise(resolve => answers.push(() => resolve(now))) : Promise.resolve(now);
+      },
+      async heldMenuIds() { return [...menus.keys()].filter(id => typeof id === "string" && id.startsWith(PREFIX)); },
+      async check(itemId, target, tabId) {
+        const item = menuItems().find(each => each.id === itemId);
+        if (!item) { return { usable: false, reason: "not-found" }; }
+        if (tabId === PRIVATE_TAB) { return { usable: false, reason: "off-in-private", hidden: true }; }
+        if (item.use === "translate-page" && target.startsWith("http://127.")) {
+          return { usable: false, reason: "private-address" };
+        }
+        return { usable: true, reason: null };
+      },
+      async open(itemId, clicked) {
+        calls.push(["open", itemId]);
+        const item = menuItems().find(each => each.id === itemId);
+        if (!item) { throw new Error("not-found"); }
+        calls.push(["sent", item.name, item.use, item.use === "translate-selection" ? clicked.text : clicked.target]);
+        return { done: true };
+      },
+      onChanged: listen("changed"),
+    },
+  };
+  const context = vm.createContext({
+    browser, t, console: { error() {} },
+    setTimeout: fn => timers.push(fn), clearTimeout: () => timers.splice(0),
+  });
+  vm.runInContext(section, context);
+  return {
+    calls,
+    sent: () => calls.filter(call => call[0] === "sent").map(call => call.slice(1)),
+    pending: () => answers.length,
+    // The latest call's answer first: a drawing that started later must not finish before an earlier one.
+    releaseLast: async () => { answers.pop()?.(); await settle(); },
+    // The list changed while this page lives: the module's event, then the drawing it calls for.
+    change: async list => { services = list; on.changed?.(); for (const fn of timers.splice(0)) { fn(); } await settle(); },
+    show: async (contexts, { pageUrl = "https://news.example/", tabId = 1 } = {}) => {
+      const drawn = ([id, m]) => id.startsWith(PREFIX) && m.visible && m.contexts.some(c => contexts.includes(c));
+      const menuIds = [...menus].filter(drawn).map(([id]) => id);
+      await on.shown?.({ contexts, pageUrl, menuIds }, { id: tabId, incognito: tabId === PRIVATE_TAB });
+      await settle();
+    },
+    click: async id => {
+      on.clicked?.({ menuItemId: id, selectionText: "Olá", pageUrl: "https://news.example/a" }, { id: 1, incognito: false });
+      await settle();
+    },
+  };
+}
+
+const deepl = { id: "deepl", name: "DeepL", selection: true, page: false };
+const google = { id: "google", name: "Google Translate", selection: true, page: true };
+const own = { id: "custom:Mine|50% (a)", name: "Mine|50% (a)", selection: true, page: true };
+const held = () => [...menus].filter(([id]) => id.startsWith(PREFIX)).map(([, m]) => m.title).sort();
+const itemFor = title => [...menus].find(([id, m]) => id.startsWith(PREFIX) && m.title === title)?.[0]; // as a person picks it
+const fresh = list => { menus.clear(); services = list; };
+const out = {};
+
+// A click wakes a fresh page before it drew anything: the item says what it is.
+{
+  fresh([deepl, google]);
+  life();
+  await settle();
+  const item = itemFor("Translate selection with DeepL");
+  const woken = life();
+  await woken.click(item);
+  out.woken = { item, sent: woken.sent() };
+}
+
+// Issue scenario A: the list was [DeepL, Google] when a page drew it and was suspended; DeepL was removed in Settings
+// (no event reaches a suspended page); the menu wakes a fresh page and each old item is clicked.
+{
+  fresh([deepl, google]);
+  life();
+  await settle();
+  const ids = [
+    "Translate selection with DeepL", "Translate selection with Google Translate", "Translate page with Google Translate",
+  ].map(itemFor);
+  services = [google];
+  const woken = life();
+  await woken.show(["selection"]);
+  const clicks = [];
+  for (const id of ids) {
+    const before = woken.sent().length;
+    await woken.click(id);
+    clicks.push(woken.sent().slice(before));
+  }
+  out.removed = { clicks, held: held(), refreshed: woken.calls.some(call => call[0] === "refresh") };
+}
+
+// Scenario A, the other way: DeepL removed and added again, so it moved to the end of the list.
+{
+  fresh([deepl, google]);
+  life();
+  await settle();
+  const id = itemFor("Translate selection with DeepL");
+  services = [google, deepl];
+  const woken = life();
+  await settle();
+  await woken.click(id);
+  out.readded = { sent: woken.sent(), held: held() };
+}
+
+// Issue scenario B: the list changes while the page is awake, in two successive lives.
+{
+  fresh([deepl, google]);
+  const first = life();
+  await settle();
+  await first.change([google, own]);
+  services = [deepl, google, own]; // while suspended
+  const second = life();
+  await settle();
+  await second.change([own]);
+  const id = itemFor("Translate selection with Mine|50% (a)");
+  await second.click(id);
+  out.lives = { held: held(), count: [...menus.keys()].filter(each => each.startsWith(PREFIX)).length, sent: second.sent() };
+}
+
+// An item left disabled by an earlier page (a page on this computer) is usable on a public page after a wake.
+{
+  fresh([google]);
+  const first = life();
+  await settle();
+  await first.show(["page"], { pageUrl: "http://127.0.0.1:8000/" });
+  const before = { ...menus.get(itemFor("Translate page with Google Translate - menuServiceReason_private_address")) };
+  const woken = life();
+  await woken.show(["page"]);
+  out.stale = { before, after: menus.get(itemFor("Translate page with Google Translate")) ?? null, held: held() };
+}
+
+// A menu in a private window wakes the page: the items an earlier page drew are hidden there, as the module says.
+{
+  fresh([deepl]);
+  life();
+  await settle();
+  const woken = life();
+  await woken.show(["selection"], { tabId: PRIVATE_TAB });
+  out.private = [...menus.values()].map(m => m.visible);
+}
+
+// Ids an older Shell drew (drawing and index), or malformed: nothing is sent, whatever the list holds now.
+{
+  fresh([deepl, google]);
+  const page = life();
+  await settle();
+  const older = ["nulavio-svc-1-0", "nulavio-svc-1-1", "nulavio-svc-%E0%A4%A", "nulavio-svc-"];
+  for (const id of [...older, "nulavio-svc-translate-selection%7Cgone"]) {
+    await page.click(id);
+  }
+  await page.click("nulavio-open-link-in:2:%2Fprofiles%2Fwork"); // another menu's item
+  out.older = page.calls.filter(call => call[0] !== "refresh");
+}
+
+// Two drawings due at once: the first waits for the module's answer while the list changes again.
+{
+  fresh([deepl, google]);
+  const page = life({ hold: true });
+  await settle();
+  await page.change([google]); // a second drawing is due while the first still waits
+  const waiting = page.pending();
+  while (page.pending()) { await page.releaseLast(); }
+  out.overlap = { held: held(), waiting };
+}
+
+console.log(JSON.stringify(out));
+"""
+
+
+@requires_node
+class ServiceMenuLivesTest(unittest.TestCase):
+    """The web-services section of background.js under Node (DRIVER): each life a fresh page over the same menus."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            ["node", "--input-type=module", "-e", DRIVER, str(BACKGROUND)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if done.returncode:
+            raise AssertionError(done.stderr)
+        cls.out = json.loads(done.stdout)
+
+    def test_a_click_that_wakes_a_fresh_page_sends_to_its_service(self):
+        woken = self.out["woken"]
+        self.assertEqual(woken["sent"], [["DeepL", "translate-selection", "Olá"]], woken)
+        self.assertEqual(woken["item"], "nulavio-svc-translate-selection%7Cdeepl")
+
+    def test_a_removed_service_s_item_sends_nothing_and_the_others_go_where_their_label_says(self):
+        removed = self.out["removed"]
+        self.assertEqual(
+            removed["clicks"],
+            [
+                [],  # "Translate selection with DeepL": DeepL is no longer in the list
+                [["Google Translate", "translate-selection", "Olá"]],
+                [["Google Translate", "translate-page", "https://news.example/a"]],
+            ],
+            removed,
+        )
+        self.assertEqual(
+            removed["held"], ["Translate page with Google Translate", "Translate selection with Google Translate"], removed
+        )
+        # The menu that woke the page showed DeepL's item, which the drawing removed: it is drawn again without it.
+        self.assertTrue(removed["refreshed"], removed)
+
+    def test_a_service_added_again_gets_its_own_item_s_clicks(self):
+        readded = self.out["readded"]
+        self.assertEqual(readded["sent"], [["DeepL", "translate-selection", "Olá"]], readded)
+        self.assertEqual(len(readded["held"]), 3, readded)
+
+    def test_after_two_lives_the_engine_holds_exactly_the_current_list(self):
+        lives = self.out["lives"]
+        self.assertEqual(lives["held"], ["Translate page with Mine|50% (a)", "Translate selection with Mine|50% (a)"], lives)
+        self.assertEqual(lives["count"], 2, lives)
+        self.assertEqual(lives["sent"], [["Mine|50% (a)", "translate-selection", "Olá"]], lives)
+
+    def test_an_item_an_earlier_page_disabled_is_drawn_again_for_this_page(self):
+        stale = self.out["stale"]
+        self.assertFalse(stale["before"]["enabled"], stale)  # the earlier page did disable it
+        self.assertIsNotNone(stale["after"], stale)  # its plain label is back
+        self.assertTrue(stale["after"]["enabled"], stale)
+        self.assertEqual(
+            stale["held"], ["Translate page with Google Translate", "Translate selection with Google Translate"], stale
+        )
+
+    def test_a_private_window_s_menu_that_wakes_the_page_hides_the_items(self):
+        self.assertEqual(self.out["private"], [False])
+
+    def test_an_id_from_an_older_shell_or_malformed_sends_nothing(self):
+        older = self.out["older"]
+        self.assertEqual([call for call in older if call[0] == "sent"], [], older)
+        # Only ids that decode reach the module, which refuses them: "1-0" names no service and use.
+        self.assertEqual([call[1] for call in older if call[0] == "open"], ["1-0", "1-1", "translate-selection|gone"], older)
+
+    def test_overlapping_drawings_leave_only_the_latest_list(self):
+        overlap = self.out["overlap"]
+        self.assertEqual(
+            overlap["held"], ["Translate page with Google Translate", "Translate selection with Google Translate"], overlap
+        )
+        self.assertEqual(overlap["waiting"], 1, overlap)  # the second drawing asks only once the first is done (#443)
+
+
+class ServiceMenuSourceTest(unittest.TestCase):
+    """What the driver cannot see: the module, the experiment and background.js name the same items."""
+
+    def test_the_prefix_is_the_same_in_the_page_and_the_module(self):
+        page = BACKGROUND.read_text(encoding="utf-8")
+        module = MODULE.read_text(encoding="utf-8")
+        self.assertIn('const SERVICE_MENU = "nulavio-svc-";', page)
+        self.assertIn('export const MENU_PREFIX = "nulavio-svc-";', module)
+
+    def test_the_module_lists_only_the_shell_s_own_web_services_items(self):
+        module = MODULE.read_text(encoding="utf-8")
+        self.assertIn('ExtensionMenus: "resource://gre/modules/ExtensionMenus.sys.mjs",', module)
+        self.assertIn(
+            '.filter(id => typeof id === "string" && id.startsWith(MENU_PREFIX));',
+            module[module.index("async heldMenuIds(extension) {") :],
+        )
+        # It only reads: the page removes the items through the menus API, which keeps the engine's two records in step.
+        self.assertNotRegex(module, r"ExtensionMenus\.(?:deleteMenus|deleteAllMenus|addMenu|updateMenu)")
+        self.assertIn("heldMenuIds: call(() => services.heldMenuIds(context.extension)),", PARENT.read_text(encoding="utf-8"))
+        schema = json.loads(SCHEMA.read_text(encoding="utf-8"))[0]
+        held = next(f for f in schema["functions"] if f["name"] == "heldMenuIds")
+        self.assertEqual(held["parameters"], [])
+
+    def test_a_click_needs_nothing_the_page_kept(self):
+        page = BACKGROUND.read_text(encoding="utf-8")
+        handler = page[page.index("browser.menus.onClicked.addListener((info, tab) => {\n    // The item says") :]
+        self.assertNotIn("serviceItems", handler)
+        self.assertNotIn("serviceDrawing", handler)
+        self.assertNotIn("serviceDrawings", page)
+
+
+if __name__ == "__main__":
+    unittest.main()

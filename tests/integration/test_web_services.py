@@ -565,6 +565,66 @@ class WebServicesTest(unittest.TestCase):
         self.assertTrue(self.m.chrome(click, ['#nulavio-translate-added moz-button[data-service="google"]']))
         self.assertTrue(harness.wait_until(lambda: self.ok("return SV.NulavioServices.translators();") == [], 10))
 
+    def test_08_after_the_shell_page_was_suspended_an_item_sends_only_to_the_service_it_names(self):
+        """#1145: the Shell's background is an event page, which the engine suspends when idle and keeps the menu items
+        of meanwhile; Settings writes the list without waking it. The list was [DeepL, Google Translate] when the page
+        drew it; DeepL is removed in Settings while the page is suspended; the menu then wakes a fresh page. On main
+        (54e313bd) "Traduzir seleção com DeepL" kept its label and sent the selection to Google Translate."""
+        self.ok("return SV.NulavioServices.addTranslator({key: 'deepl'});")
+        self.ok("return SV.NulavioServices.addTranslator({key: 'google'});")
+        deepl, google = "Traduzir seleção com DeepL", "Traduzir seleção com Google Translate"
+        self.assertEqual(sorted(i["label"] for i in self.open_menu_on_text(services=[deepl, google])), [deepl, google])
+        self.m.chrome(CLOSE_MENU)
+        self.m.chrome(GUARD_START, [list(WATCHED)])
+        self.addCleanup(self.m.chrome, GUARD_STOP)
+        tabs = self.m.chrome("return gBrowser.tabs.length;")
+        self.addCleanup(
+            self.m.chrome, "while (gBrowser.tabs.length > arguments[0]) gBrowser.removeTab(gBrowser.tabs.at(-1));", [tabs]
+        )
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        stopped = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
+        stop = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
+        )
+        self.assertTrue(harness.wait_until(lambda: self.sv(stop).get("ok") == "stopped", 20), self.sv(stop))
+        # DeepL removed with Settings' own button.
+        DOC = "const d = gBrowser.selectedBrowser.contentDocument;"
+        self.m.navigate("about:preferences#languages")
+        click = DOC + "const el = d?.querySelector(arguments[0]); if (!el) return false; el.click(); return true;"
+        remove = '#nulavio-translate-added moz-button[data-service="deepl"]'
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(click, [remove]), 20))
+        listed = lambda: [t["id"] for t in self.ok("return SV.NulavioServices.translators();")]  # noqa: E731
+        self.assertTrue(harness.wait_until(lambda: listed() == ["google"], 10), listed())
+        # Otherwise the change reached a live page, and this test would check nothing.
+        self.assertEqual(self.m.chrome(stopped), "stopped", "the change woke the Shell's page")
+        # The menu wakes the page; the item the earlier page drew for DeepL is clicked if it is still there.
+        self.show("/service-links")
+        self.m.execute(
+            "const p = document.getElementById('text'); const r = document.createRange(); r.selectNodeContents(p);"
+            "getSelection().removeAllRanges(); getSelection().addRange(r);"
+        )
+        self.addCleanup(self.m.chrome, CLOSE_MENU)
+        self.m.context_click("#text")
+        self.assertTrue(harness.wait_until(self.m.menu_open, 10))
+        harness.wait_until(lambda: self.m.chrome(ACTIVATE, [deepl]), 5)
+        self.assertFalse(
+            harness.wait_until(lambda: self.m.chrome(GUARD_SEEN), 5),
+            f"the DeepL item sent to {self.m.chrome(GUARD_SEEN)}; menu: {self.m.chrome(DRAWN)}",
+        )
+        self.assertEqual(self.m.chrome("return gBrowser.tabs.length;"), tabs, self.m.chrome(DRAWN))
+        # The woken page drew the list as it is now: Google Translate's item only, which sends to Google Translate.
+        self.m.chrome(CLOSE_MENU)
+        self.assertEqual([i["label"] for i in self.open_menu_on_text(services=[google])], [google], self.m.chrome(DRAWN))
+        self.activate(google, self.open_menu_on_text)
+        self.assertTrue(
+            harness.wait_until(lambda: self.m.chrome("return gBrowser.tabs.length;") == tabs + 1, 10), self.m.chrome(DRAWN)
+        )
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(GUARD_SEEN), 10))
+        seen = self.m.chrome(GUARD_SEEN)
+        want = f"https://translate.google.com/?sl=auto&tl=pt&text={enc('Olá & mundo/?#')}&op=translate"
+        self.assertEqual(seen, [want], seen)
+
 
 @unittest.skipUnless(
     harness.nulavio_engine() and os.environ.get("NULAVIO_NETWORK_TESTS") == "1",
