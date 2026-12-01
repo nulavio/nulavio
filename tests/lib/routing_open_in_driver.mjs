@@ -234,6 +234,7 @@ const RULES = JSON.stringify([
 ]);
 const PREFS = { "browser.profiles.created": true, "nulavio.routing.rules": RULES };
 
+let uuids = 0;
 // The window Nulavio pages open in: which of them opened (the unlock page, the blocked page), and every tab opened
 // there in order (opened: a Nulavio page by its path, a site by its address).
 const window = {
@@ -259,7 +260,8 @@ globalThis.Services = {
     getIntPref: (name, fallback) => PREFS[name] ?? fallback,
     getStringPref: (name, fallback) => PREFS[name] ?? fallback,
   },
-  uuid: { generateUUID: () => ({ toString: () => "{00000000-0000-0000-0000-000000000000}" }) },
+  // A new id each time: the held-link store keys its records by it (held_budget).
+  uuid: { generateUUID: () => ({ toString: () => `{00000000-0000-0000-0000-${String(++uuids).padStart(12, "0")}}` }) },
   wm: {
     getMostRecentBrowserWindow: () => window,
     getEnumerator(type) {
@@ -676,6 +678,39 @@ results.vault = {
   ),
   phone_start_reused: await vault({ reused: true }, V => V.phoneStart(2, "unlock", { path: PROFILE })),
   phone_open_reused: await vault({ running: false, reused: true }, V => V.phoneOpen(2, bank, PROFILE)),
+};
+// The held-link store keeps the newest 64 links (HELD_MAX). An unlock page with no link but a directory (the engine's
+// menus) holds that directory, and on main it held nothing: it must not push a link out, and it has a budget of its
+// own (OpenCodeReview round 3 on #1130). `after`: what is done once the store is full of links.
+async function heldAfterFullStore(after) {
+  reset();
+  const page = "routing/ask.html";
+  const links = Array.from({ length: 64 }, (_, i) => NulavioRouting.hold(page, { u: `https://bank.example/${i}` }));
+  const bindings = [];
+  const open = window.openTrustedLinkIn;
+  window.openTrustedLinkIn = url => (bindings.push(new URL(url).searchParams.get("h")), open(url));
+  for (const step of after) {
+    if (step === "binding") {
+      await NulavioVault.openUnlockPage(2, null, null, PROFILE);
+    } else {
+      links.push(NulavioRouting.hold(page, { u: "https://bank.example/newer" }));
+    }
+  }
+  window.openTrustedLinkIn = open;
+  const kept = (ids, where) =>
+    ids.map(id => {
+      try {
+        return Boolean(NulavioRouting.held(id, where));
+      } catch {
+        return false;
+      }
+    });
+  return { links: kept(links, page), bindings: kept(bindings, "vault/unlock.html"), holds: state.holds };
+}
+results.held_budget = {
+  binding: await heldAfterFullStore(["binding"]),
+  bindings_65: await heldAfterFullStore(Array(65).fill("binding")),
+  link: await heldAfterFullStore(["link"]),
 };
 // state() and the Vault's `status` read the group's list too (NulavioProfiles.list, played here with `listed`): the
 // profile each names is the one with the id and the directory, never a newer one that got the id (#1130 review).

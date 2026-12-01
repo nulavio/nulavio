@@ -101,6 +101,12 @@ const ARRIVAL_MS = 60000;
 const HELD_PAGES = new Set(["routing/ask.html", "routing/blocked.html", "vault/unlock.html"]);
 const HELD_MAX = 64;
 
+/** A held record with no link for the unlock page: the directory the engine's menus checked, for a page opened with
+    no link (#1105). On main that page held nothing, so these never push a held link out (#1130 review, round 3). */
+function bindingOnly(record) {
+  return record.page === "vault/unlock.html" && record.u === null;
+}
+
 function siteOrNull(url) {
   try {
     return siteOf(url);
@@ -358,7 +364,8 @@ class NulavioRoutingClass {
    * id the page is opened with. The page reads the link, the rule, the profile and the reason back
    * with held(); no link, rule or profile it offers comes from its own address, which any
    * installed extension can open with parameters of its choosing. Kept in memory for this run of
-   * the browser, the newest HELD_MAX.
+   * the browser, the newest HELD_MAX links, and apart from them the newest HELD_MAX unlock pages
+   * bound to a profile with no link (bindingOnly).
    */
   hold(page, { u, r = null, p = null, path = null, why = null, by = null, src = null }) {
     if (!HELD_PAGES.has(page)) {
@@ -385,11 +392,19 @@ class NulavioRoutingClass {
         src: text(src),
       })
     );
-    for (const old of this.#held.keys()) {
-      if (this.#held.size <= HELD_MAX) {
+    const kind = bindingOnly(this.#held.get(id));
+    let count = 0;
+    for (const record of this.#held.values()) {
+      count += bindingOnly(record) === kind ? 1 : 0;
+    }
+    for (const [old, record] of this.#held) {
+      if (count <= HELD_MAX) {
         break;
       }
-      this.#held.delete(old);
+      if (bindingOnly(record) === kind) {
+        this.#held.delete(old);
+        count -= 1;
+      }
     }
     return id;
   }

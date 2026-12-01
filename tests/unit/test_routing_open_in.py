@@ -370,6 +370,35 @@ class ProfileIdentityTest(unittest.TestCase):
 
 
 @requires_node
+class HeldBudgetTest(unittest.TestCase):
+    """OpenCodeReview round 3 on #1130: the engine's menus open the unlock page with no link but the directory they
+    checked, and that page's binding went into the store of held links (the newest 64). With the store full, it
+    pushed out the oldest held link, so a person who reloaded that ask, blocked or unlock page lost the address; on
+    main that menu held nothing. A binding with no link now has a budget of its own."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["held_budget"]
+
+    def test_an_unlock_page_with_no_link_pushes_no_held_link_out(self):
+        case = self.cases["binding"]
+        self.assertEqual(case["links"], [True] * 64, case["links"])
+
+    def test_the_page_is_still_bound_with_the_store_full(self):
+        case = self.cases["binding"]
+        self.assertEqual((case["bindings"], case["holds"]), ([True], [{"p": 2, "path": "/profiles/other"}]), case)
+
+    def test_bindings_with_no_link_are_capped_among_themselves(self):
+        case = self.cases["bindings_65"]
+        self.assertEqual(case["links"], [True] * 64, case["links"])
+        self.assertEqual(case["bindings"], [False] + [True] * 64, case["bindings"])
+
+    def test_a_newer_link_still_pushes_out_the_oldest_as_before(self):
+        case = self.cases["link"]
+        self.assertEqual(case["links"], [False] + [True] * 64, case["links"])
+
+
+@requires_node
 class UnlockPageIdentityTest(unittest.TestCase):
     """#1105, point 3: the unlock page's held link carried the profile's id only, and the page ran the Vault's
     `status`, the unlock and the link's send on whatever profile had that id. The held link now holds the path of the
@@ -630,6 +659,19 @@ class HeldLinkPageSourceTest(unittest.TestCase):
         self.assertIn('announce(t("routingRememberNotSaved", [name, rule.display]), "error");', guarded)
         self.assertIn('document.querySelector("#actions button[data-close]").textContent = t("warnCloseTab");', guarded)
         self.assertIn("return;", guarded)
+
+    def test_a_choice_not_saved_does_not_say_a_locked_profile_got_the_link(self):
+        """OpenCodeReview round 3: "Unlock and open" (or a profile that locked since the page drew) sends the link to
+        the profile's unlock page, where it waits for the unlock; the words said the profile itself got it."""
+        for locale, words in (
+            ("en", "(to its unlock page, if it is locked)"),
+            ("pt_BR", "(para a página de desbloqueio, se estiver bloqueado)"),
+        ):
+            with self.subTest(locale):
+                messages = json.loads(
+                    (ROOT / "browser" / "shell" / "_locales" / locale / "messages.json").read_text(encoding="utf-8")
+                )
+                self.assertIn(words, messages["routingRememberNotSaved"]["message"])
 
     def test_a_destination_routing_says_is_gone_loses_its_buttons(self):
         """OpenCodeReview round 2: a send refused because the profile is gone gave the same button back, and every

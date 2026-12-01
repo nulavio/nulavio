@@ -1146,7 +1146,7 @@
   "methodsLastConfirmer": {"message": "Fica: é com uma senha ou com o código de recuperação que se confirma qualquer mudança aqui."},
   "methodsNoConfirmer": {"message": "Este perfil não tem mais senha nem código de recuperação, e é com eles que se confirmam as mudanças aqui. Ele ainda abre com os outros jeitos listados aqui."},
   "routingRememberHintLocked": {"message": "Desbloquear e abrir em $TARGET$: da próxima vez abre lá, sem perguntar. Abrir em $CURRENT$: $SITE$ deixa de trocar de perfil.", "placeholders": {"target": {"content": "$1"}, "current": {"content": "$2"}, "site": {"content": "$3"}}},
-  "routingRememberNotSaved": {"message": "O link foi para $PROFILE$, mas sua escolha para $SITE$ não foi salva.", "placeholders": {"profile": {"content": "$1"}, "site": {"content": "$2"}}},
+  "routingRememberNotSaved": {"message": "O link foi enviado para $PROFILE$ (para a página de desbloqueio, se estiver bloqueado), mas sua escolha para $SITE$ não foi salva.", "placeholders": {"profile": {"content": "$1"}, "site": {"content": "$2"}}},
   "momentWhy": {"message": "Por que isto apareceu?"},
   "unlockWhy": {"message": "Este perfil é protegido: os arquivos dele ficam criptografados no disco enquanto ele está bloqueado. Nada dele é lido, nem um link que pediu para abri-lo, até você desbloquear aqui. O Nulavio não tem chave mestra."},
   "phoneWhy": {"message": "Conectar um celular soma mais um jeito de desbloquear este perfil; a senha e o código de recuperação continuam valendo. Os mesmos 6 dígitos nas duas telas mostram que ninguém mais leu o código."},
