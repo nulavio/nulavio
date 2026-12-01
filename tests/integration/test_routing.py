@@ -836,6 +836,30 @@ class RoutingTest(unittest.TestCase):
         self.assertFalse(self.session.processes_for(path), "the refused profile was started")
         self.assertTrue(staging.is_file(), "the entry at the staging path was moved")
 
+    def test_14d_link_menu_sends_after_the_shell_page_was_suspended(self):
+        """#1130 check: the Shell's background is an event page (MV3), which the engine suspends when idle, built-in
+        add-on or not, keeping its menu meanwhile. A click on the menu then wakes a fresh page that never built it:
+        the item itself must say which profile it names, or the link goes nowhere."""
+        work = self.others["Trabalho"]
+        stopped = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); }"
+            " return ext.backgroundState;"
+        )
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        self.assertTrue(harness.wait_until(lambda: self.call(stopped) == "stopped", timeout=20), self.call(stopped))
+        sent = self.hits("/page/from-menu")
+        there = sum(u.endswith("/page/from-menu") for u in self.tabs(work))
+        self.m.navigate(self.server.url("/links"))
+        self.open_from_link_menu("Trabalho")
+        self.assertTrue(harness.wait_until(lambda: self.hits("/page/from-menu") > sent, timeout=30), "nothing was opened")
+
+        def arrived() -> bool:
+            return sum(u.endswith("/page/from-menu") for u in self.tabs(work)) > there
+
+        self.assertTrue(harness.wait_until(arrived, timeout=10), "not opened in Trabalho")
+        self.assertFalse(any("/page/from-menu" in u for u in self.own_tabs()))
+
     # -- M5: links clicked in pages (docs/security/routing-m5-review.md) -------
 
     def m5_setup(self) -> None:
@@ -1245,6 +1269,77 @@ class RoutingTest(unittest.TestCase):
         state = lambda: self.call("return (await R.state()).fallback;")  # noqa: E731
         self.assertTrue(harness.wait_until(lambda: state()["missing"] is False and state()["profileId"] == reused, timeout=10))
         self.call("await R.setFallback(0);")
+
+    def test_29b_a_rule_whose_id_now_names_another_profile_sends_nothing_there(self):
+        """#1105: a rule names its destination by id and directory, as the default destination does. A rule whose id
+        names a profile at another directory (a new profile that got a deleted one's id) holds the link on the blocked
+        page as missing, and the page offers no profile for it. A rule stored before, with no directory, still goes
+        to the profile with the id. The engine does not reuse an id on demand (test_29 skips when it does not), so
+        the rule is stored as one made for a profile that was at another directory."""
+        work = self.receiver()
+        destination = self.ids["Destino"]
+        add = "return R.addRule({site: '127.0.0.1', match: 'host', action: 'open-in', profileId: args[0]});"
+        read = "return Services.prefs.getStringPref('nulavio.routing.rules', '[]');"
+        # A rule's action can change ("Remember" on the ask page): the directory stays; "stay" has no destination and
+        # drops it with the profile, so the rule cannot go back to a profile (as on main). A rule stored without a
+        # directory keeps none when its action changes: it is not guessed from the id afterwards.
+        first = self.call(add, destination)
+        here = lambda: [(r["action"], r.get("profilePath")) for r in json.loads(self.call(read))]  # noqa: E731
+        change = "await R.setRuleAction(args[0], args[1]);"
+        try:
+            self.call(change, first, "ask")
+            self.assertEqual(here(), [("ask", str(self.paths["Destino"]))])
+            self.call(change, first, "open-in")
+            self.assertEqual(here(), [("open-in", str(self.paths["Destino"]))])
+            self.call(change, first, "stay")
+            self.assertEqual(here(), [("stay", None)])
+            self.assertEqual(self.error_of(change, first, "open-in"), "invalid-profile")
+            self.assertEqual(here(), [("stay", None)])
+        finally:
+            self.call("await R.removeRule(args[0]);", first)
+        legacy = {"id": "legacy-ask", "match": "host", "value": "127.0.0.1", "action": "ask", "profileId": destination}
+        self.m.chrome("Services.prefs.setStringPref('nulavio.routing.rules', arguments[0]);", [json.dumps([legacy])])
+        try:
+            self.call(change, "legacy-ask", "open-in")
+            self.assertEqual(here(), [("open-in", None)])
+        finally:
+            self.call("await R.removeRule(args[0]);", "legacy-ask")
+        rule = self.call(add, destination)
+        write = "Services.prefs.setStringPref('nulavio.routing.rules', arguments[0]);"
+        try:
+            self.assertTrue(harness.wait_until(lambda: rule in work.chrome(read), timeout=15))
+            stored = json.loads(work.chrome(read))
+            self.assertEqual([(r["id"], r.get("profilePath")) for r in stored], [(rule, str(self.paths["Destino"]))])
+            stored[0]["profilePath"] = str(self.paths["Destino"].parent / "deleted-profile")
+            work.chrome(write, [json.dumps(stored)])
+            state = chrome_async(work, "return R.state();")["ok"]
+            self.assertEqual([(r["id"], r["missing"], r["profileName"]) for r in state["rules"]], [(rule, True, None)])
+            self.deliver("Trabalho", [self.ip("/page/to-a-replaced-profile")])
+            blocked = harness.wait_until(lambda: self.held_page(work, "blocked", "/page/to-a-replaced-profile"), 20)
+            self.assertTrue(blocked, self.tabs(work))
+            time.sleep(1)
+            self.assertEqual(self.hits("/page/to-a-replaced-profile"), 0, "the link opened in the profile with the id")
+            self.assertFalse(any("/page/to-a-replaced-profile" in u for u in self.tabs(self.instance("Destino"))))
+            self.assertTrue(self.held_page(work, "blocked", "/page/to-a-replaced-profile"))  # self.tabs() moved
+            page = work.execute(
+                "return {route: document.getElementById('route').hidden,"
+                " explain: document.getElementById('explain').textContent,"
+                " buttons: [...document.querySelectorAll('#actions button')].map(b => b.className)};"
+            )
+            self.assertTrue(page["route"], page)  # no profile named as where the link goes
+            self.assertIn("não existe mais", page["explain"])
+            self.assertEqual(page["buttons"], ["button button--secondary", "button button--quiet"], page)  # no "Try again"
+            # The same rule stored before #1105, with no directory: it goes to the profile with the id, as before.
+            del stored[0]["profilePath"]
+            work.chrome(write, [json.dumps(stored)])
+            self.deliver("Trabalho", [self.ip("/page/to-a-rule-without-path")])
+            there = self.instance("Destino")
+            self.assertTrue(
+                harness.wait_until(lambda: any(u.endswith("/page/to-a-rule-without-path") for u in self.tabs(there)), 30)
+            )
+            self.assertFalse(any("/page/to-a-rule-without-path" in u for u in self.tabs(work)), "it opened in Trabalho too")
+        finally:
+            self.assertEqual(chrome_async(work, "await R.removeRule(args[0]); return true;", [rule]), {"ok": True})
 
     # -- an engine the AI Bridge started (its environment names the agent) ------------------------------
 

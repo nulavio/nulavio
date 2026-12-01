@@ -1092,7 +1092,16 @@ class NulavioProfilesClass {
       return false;
     }
     const url = (urls ?? []).find(u => /^https?:/i.test(u)) ?? null;
-    await lazy.NulavioVault.openUnlockPage(profile.id, url);
+    try {
+      await lazy.NulavioVault.openUnlockPage(profile.id, url, null, profile.path); // only this profile (#1105)
+    } catch (e) {
+      if (!url || e?.code !== "not-found") {
+        throw e;
+      }
+      // Deleted (or its id given to a new profile) while its lock was read: the unlock page bound to it says it is
+      // gone, as it did before the link was bound (#1130 review). The moved tab stays where it was.
+      await lazy.NulavioVault.openUnlockPage(profile.id, null, null, profile.path);
+    }
     return true;
   }
 
