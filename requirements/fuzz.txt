@@ -1,5 +1,5 @@
 # Fuzzing only (tests/fuzz/, the weekly fuzz workflow; #149). Never a dependency of the launcher,
-# which stays on the standard library. Hypothesis ships native wheels: these are its Linux x86_64 ones.
+# which stays on the standard library. Hypothesis ships native wheels: every wheel and the sdist are pinned.
 # Install with hash checking:  python3 -m pip install --require-hashes -r requirements/fuzz.txt
 hypothesis==6.170.17 \
     --hash=sha256:0365d7f00ff5ae2a1ee5c1808ad75c78b21cf8c3185fbbc9b1b1be771abcefb0 \
