@@ -2380,23 +2380,37 @@ class Pr1118RoundTwoTest(unittest.TestCase):
         self.assertEqual(owner, (os.geteuid(), SECONDARY_GROUPS[0], 0o660))  # the step's own group on d86f2ed8
 
     @unittest.skipUnless(SECONDARY_GROUPS, "the user has no second group to give the earlier report")
-    def test_a_report_whose_owner_or_group_cannot_be_kept_is_left_as_it_is(self):
+    def test_a_report_whose_owner_or_group_cannot_be_kept_is_written_in_place_as_on_main(self):
+        # Round 4 of #1118: the staged file cannot take the report's group (EPERM, as for a writer outside that group;
+        # mocked, since a unit test cannot be outside a group it can give). Main wrote such a report in place and kept
+        # its owner, group and mode; fd2479b3 left it with "owner or group cannot be kept". A real probe (user
+        # namespace, kernel 7.3.4: report 1000:5 02640 in a folder that is not setgid, writer 1000 outside group 5)
+        # gave written, 0640, 1000:5 on main and with this change.
+        seen = {}
+
         def prepare(artifacts):
             self.earlier_report(0o660)(artifacts)
             os.chown(artifacts / "report.json", -1, SECONDARY_GROUPS[0])
+            seen["inode"] = (artifacts / "report.json").stat().st_ino
 
         def refuse(fd, uid, gid):
             raise PermissionError(errno.EPERM, "Operation not permitted")
 
         error, printed, looked = self.run_capturing(
-            self.report_and_left,
+            lambda artifacts: (
+                json.loads((artifacts / "report.json").read_text()),
+                ((p := (artifacts / "report.json").stat()).st_ino, p.st_uid, p.st_gid, p.st_mode & 0o7777),
+                Issue1065Test.leftovers(None, artifacts),
+            ),
             prepare=prepare,
             extra=[lambda tmp: mock.patch.object(spike.os, "fchown", refuse)],
         )
-        text, left = looked
+        report, status, left = looked
         self.assertIsInstance(error, RuntimeError)
-        self.assertEqual(json.loads(text), self.EARLIER)
-        self.assertIn("owner or group cannot be kept", printed["report_write_error"])
+        self.assertNotIn("report_write_error", printed)
+        self.assertNotIn("earlier", report)
+        self.assertIn("boom", report["error"])
+        self.assertEqual(status, (seen["inode"], os.geteuid(), SECONDARY_GROUPS[0], 0o660))  # the same file, in place
         self.assertEqual(left, [])
 
     def test_a_replacement_keeps_the_earlier_access_acl(self):

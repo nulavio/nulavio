@@ -23,7 +23,8 @@ Steps:
 Only throwaway data is used. The report is printed as JSON, and saved with the
 popup captures and, at a failure, a picture of the X screen in --artifacts.
 report.json is replaced through a new file in that folder, so saving it needs a
-folder that can take new files; the printed report does not.
+folder that can take new files; the printed report does not. A report whose
+owner and group the new file cannot take is written in place, as before.
 """
 
 from __future__ import annotations
@@ -814,10 +815,12 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
     - none: the new report is made as the in-place write made it: 0666 less the umask, or what the folder's default ACL
       gives. CI uploads it as another user than the step's;
     - a regular file: it is replaced only when it is writable, and the new one keeps its owner, group, mode and access
-      ACL. One whose owner or group cannot be kept (a report of another user, writable through its group) is left as
-      it is: PermissionError. A setgid bit that the kernel clears for a writer outside the file's group is cleared, as
-      the in-place write cleared it. The temporary file is 0600 until its data is written. Not kept: hard links, other
-      extended attributes, the inode;
+      ACL. A setgid bit that the kernel clears for a writer outside the file's group is cleared, as the in-place write
+      cleared it. The temporary file is 0600 until its data is written. Not kept: hard links, other extended
+      attributes, the inode. The atomic publish needs a writer that can give the new file the report's owner and group
+      (round 4 of #1118). One that cannot (a report of another user, writable through its group; or the step's own
+      report, of a group the step is not in) writes the report in place, as main did: its owner, group, mode and ACL
+      stay, and an interruption in the middle of that write can leave it partial, as on main;
     - anything else (a link, a folder, a FIFO): left as it is, neither followed nor replaced.
     The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an entry already there, a link or a
     file of another run sharing the folder, is never opened.
@@ -861,8 +864,7 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
             try:
                 os.fchown(fd, earlier.st_uid, earlier.st_gid)  # while it is still 0600
             except PermissionError as exc:
-                said = "report.json's owner or group cannot be kept: it is left as it is"
-                raise PermissionError(errno.EPERM, said, str(path)) from exc
+                raise OwnerNotKept from exc  # written in place below, once the temporary file is gone
         handle.write(data)
         handle.flush()
         if earlier is not None:
@@ -884,6 +886,8 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
             return None if isinstance(exc, Exception) else exc  # only an interruption is raised later
         with contextlib.suppress(OSError):
             os.unlink(temporary, dir_fd=folder)
+        if isinstance(exc, OwnerNotKept):
+            return write_in_place(folder, name, data)
         raise
     # Best effort: a folder that cannot be synced, or an interruption as the rename returns (above), leaves the rename
     # unsynced, and a crash of the machine may then undo it (#1161). The report is published either way.
@@ -898,6 +902,18 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
     except BaseException as exc:  # the report is already published
         return exc
     return None
+
+
+class OwnerNotKept(Exception):
+    """The staged file cannot take the earlier report's owner and group: write_in_folder writes in place instead."""
+
+
+def write_in_place(folder: int, name: str, data: bytes) -> None:
+    """Writes `data` into the report `name` as main's Path.write_text did: in place, so its owner, group, mode and ACL
+    stay (round 4 of #1118). A link that appeared there meanwhile is not followed."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(name, flags, 0o666, dir_fd=folder), "wb") as handle:
+        handle.write(data)
 
 
 def entry_at(folder: int, name: str, quiet: bool = False) -> os.stat_result | None:
