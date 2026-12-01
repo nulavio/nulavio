@@ -2812,6 +2812,40 @@ class VaultFolderTest(StorageCase):
                         storage._staged_folder(staging)
                     self.assertEqual((ctx.exception.code, ctx.exception.what), ("staging-refused", what))
 
+    def test_a_lock_goes_past_a_file_at_the_staging_path_only_once_the_table_at_p_was_read(self):
+        # #1121 review, round 2: a file there now reads the mount table for its label first, and a read that fails
+        # there is not "storage-failed". What a lock request goes on past (UnsafeStaging, profiles.container's
+        # `closing`) is still decided by _staged's strict read of the table at P, as on main: past it only when that
+        # read succeeds and finds nothing, or the protection's volume, at P. A failed read there, or another file
+        # system at P, is "storage-failed" (StorageError), which nothing goes on past.
+        prof, staging = self._interrupted_protection("staging-file-reads", key_file=True)
+        shutil.rmtree(staging)
+        staging.write_text("a file a sync tool left")
+        for at_p, refused in (("nothing", storage.UnsafeStaging), ("unreadable", None), ("another file system", None)):
+            rows = [self._sshfs_row(prof)] if at_p == "another file system" else []
+            strict_reads = []
+
+            def first_fails(*, strict=False, rows=rows, at_p=at_p, strict_reads=strict_reads):
+                if strict:
+                    strict_reads.append(1)
+                    if len(strict_reads) == 1 or at_p == "unreadable":
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                return list(rows)
+
+            with self.subTest(at_p), mock.patch.object(storage, "mountinfo_lines", side_effect=first_fails):
+                with self.assertRaises(storage.StorageError) as ctx:
+                    storage.recover_interrupted(prof.path)
+                self.assertEqual(len(strict_reads), 2)
+                if refused:
+                    self.assertIsInstance(ctx.exception, refused)
+                    self.assertEqual((ctx.exception.code, ctx.exception.what), ("staging-refused", "a file"))
+                else:
+                    self.assertNotIsInstance(ctx.exception, storage.UnsafeStaging)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertEqual(staging.read_text(), "a file a sync tool left")
+            self.assertTrue(prof.path.is_dir())
+            self.assertTrue(storage.Container(prof.path).vault_path.exists())
+
     def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
         # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
         # profile put back, as before (with a real volume: InterruptedMigrationTest.test_a_killed_copy_is_undone_...).
