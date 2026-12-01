@@ -790,11 +790,12 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
     No report yet: the data goes into a temporary file in the same folder, synced, then linked to `path` (os.link, which
     never replaces an entry) and unlinked. A write that an interruption ends removes that file and leaves no `path`. The
     new report is 0666 less the umask, or what the folder's default ACL gives, as the in-place write made it; CI uploads
-    it as another user than the step's. A report that appears meanwhile (EEXIST) is written in place, as below. A
-    file system without hard links (any other error of os.link) gets os.replace instead, which can replace an entry
-    that appeared in the microseconds before it (#1161). Any error before the report is published (the temporary file,
-    its data, its sync) removes that file and writes in place, as main did. The temporary name is new for each write
-    (a random part, O_EXCL, O_NOFOLLOW): an entry already there is never opened.
+    it as another user than the step's. A report that appears meanwhile (EEXIST) is written in place, as below. Any
+    other error of os.link (a file system without hard links, or a policy that denies the link) gets os.replace
+    instead, which can replace an entry that appeared in the microseconds before it (#1161). Any error before the
+    report is published (the temporary file, its data, its sync) removes that file and writes in place, as main did.
+    The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an entry already there is never
+    opened.
 
     A report already there: written in place, exactly as main's Path.write_text did, so everything about that file
     stays (owner, group, mode, ACL, other extended attributes, SELinux label, hard links, a bind mount). That write is
@@ -829,6 +830,10 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
     except OSError:
         write_existing(folder, path, data)  # a folder that cannot take it: as main, whatever that gives
         return None
+    except BaseException:  # an interruption as the open returns: the name is this write's own (O_EXCL, random part)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary, dir_fd=folder)
+        raise
     staged = handle = None
     try:
         staged = os.fstat(fd)
@@ -881,8 +886,10 @@ def write_existing(folder: int, path: Path, data: bytes) -> None:
     now = entry_at(folder, name)
     if now is not None and not stat.S_ISREG(now.st_mode):
         raise FileExistsError(errno.EEXIST, "report.json is not a regular file: it is left as it is", str(path))
-    # O_NOFOLLOW and O_NONBLOCK: a link or a FIFO that appears after that check is not followed or waited on.
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    # O_NOFOLLOW: a link that appears after that check is not followed. No O_NONBLOCK: like main's write, the open
+    # waits for another process's lease on the report to be broken (a FIFO that appears after the check blocks, as on
+    # main).
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(name, flags, 0o666, dir_fd=folder)
     try:
         handle = os.fdopen(fd, "wb")
@@ -906,7 +913,7 @@ def entry_at(folder: int, name: str, quiet: bool = False) -> os.stat_result | No
 
 
 def published(now: os.stat_result | None, staged: os.stat_result) -> bool:
-    """Whether `now` is the staged file: the rename has happened."""
+    """Whether `now` is the staged file: the report is published (by os.link, or os.replace after a link error)."""
     return now is not None and (now.st_dev, now.st_ino) == (staged.st_dev, staged.st_ino)
 
 

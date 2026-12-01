@@ -2863,5 +2863,101 @@ class Pr1118RoundSixTest(unittest.TestCase):
         self.assertEqual(left, [])
 
 
+# Holds a read lease on argv[1] until the kernel asks for it back (SIGIO), then gives it back and exits 0; exits 1 when
+# no one asks within 30 s, and 2 when this file system gives no lease.
+LEASE_HOLDER = """
+import fcntl, os, signal, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+def release(*_):
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+    os._exit(0)
+signal.signal(signal.SIGIO, release)
+try:
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+except OSError as exc:
+    print(f"no lease: {exc}", flush=True)
+    sys.exit(2)
+print("ready", flush=True)
+time.sleep(30)
+sys.exit(1)
+"""
+
+
+class Pr1118RoundSevenTest(unittest.TestCase):
+    """Round 7 of #1118 (independent check of f6cfad0b). Both tests fail on f6cfad0b."""
+
+    run_main = RoundOneReviewTest.run_main
+    run_capturing = Pr1118RoundOneTest.run_capturing
+    earlier_report = staticmethod(Pr1118RoundOneTest.earlier_report)
+
+    def test_a_report_under_another_process_s_read_lease_is_written_once_the_lease_is_broken(self):
+        # Main's Path.write_text waits while the kernel breaks the lease; f6cfad0b opened with O_NONBLOCK and was
+        # refused at once (BlockingIOError, EWOULDBLOCK). A real lease, held by a child that gives it back on SIGIO.
+        holder = {}
+
+        def prepare(artifacts):
+            self.earlier_report(0o640)(artifacts)
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", LEASE_HOLDER, str(artifacts / "report.json")],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            holder["proc"] = proc
+            holder["said"] = proc.stdout.readline().strip()
+
+        try:
+            error, printed, report = self.run_capturing(
+                lambda artifacts: json.loads((artifacts / "report.json").read_text()), prepare=prepare
+            )
+        finally:
+            proc = holder.get("proc")
+            if proc is not None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=10)
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stdout.close()
+        if holder.get("said") != "ready":
+            self.skipTest(f"this file system gives no read lease: {holder.get('said')}")
+        self.assertIsInstance(error, RuntimeError)
+        self.assertNotIn("report_write_error", printed)  # f6cfad0b: BlockingIOError(11, ...)
+        self.assertIn("boom", report["error"])
+        self.assertEqual(proc.returncode, 0)  # the lease was asked back, not timed out
+
+    def test_an_interruption_as_the_temporary_file_is_made_leaves_no_temporary_file(self):
+        real_open = os.open
+
+        def interrupted_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if str(path).endswith(".part"):
+                os.close(fd)
+                raise KeyboardInterrupt  # as a Ctrl-C right as the open returns, before the write's try
+            return fd
+
+        seen = {}
+
+        def keep(artifacts):
+            seen["artifacts"] = artifacts
+
+        real_print = print
+
+        def print_and_look(*args, **kwargs):
+            artifacts = seen["artifacts"]
+            seen["left"] = sorted(p.name for p in artifacts.iterdir()) if artifacts.is_dir() else []
+            real_print(*args, **kwargs)
+
+        error, _ = self.run_main(
+            raises=KeyboardInterrupt,
+            prepare=keep,
+            extra=[
+                lambda tmp: mock.patch.object(spike.os, "open", interrupted_open),
+                lambda tmp: mock.patch("builtins.print", print_and_look),
+            ],
+        )
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertEqual(seen["left"], [])  # f6cfad0b left an empty .report.json.<pid>.<hex>.part
+
+
 if __name__ == "__main__":
     unittest.main()
