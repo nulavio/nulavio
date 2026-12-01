@@ -1237,8 +1237,9 @@ class VaultFolderTest(StorageCase):
     @contextlib.contextmanager
     def _mount_table(self, *rows: bytes, live: list[bytes] | None = None):
         """A faked mount table holding `rows`, and a fusermount that unmounts as the real one does: only the top mount
-        at its target, the last row there, goes. Yields the list of fusermount command lines run; any other command
-        runs as it is. `live`: that list is the table itself, which the test may change while it is in use."""
+        at its target goes, the row there that no other row there has as its parent (the last such row), wherever it
+        is in the table. Yields the list of fusermount command lines run; any other command runs as it is. `live`: that
+        list is the table itself, which the test may change while it is in use."""
         table, calls, real = (live if live is not None else list(rows)), [], subprocess.run
 
         def run(argv, *args, **kwargs):
@@ -1246,8 +1247,10 @@ class VaultFolderTest(StorageCase):
                 calls.append([str(a) for a in argv[1:]])
                 target = str(Path(argv[-1]).resolve())
                 at_target = [i for i, row in enumerate(table) if storage.unescape_mount_field(row.split(b" ")[4]) == target]
-                if at_target:
-                    del table[at_target[-1]]
+                covered = {table[i].split(b" ")[1] for i in at_target}
+                top = [i for i in at_target if table[i].split(b" ")[0] not in covered] or at_target
+                if top:
+                    del table[top[-1]]
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
             return real(argv, *args, **kwargs)
 
@@ -1368,7 +1371,9 @@ class VaultFolderTest(StorageCase):
                                     self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
                             elif rows:
                                 self.assertEqual(getattr(error, "code", None), "storage-failed")
-                                self.assertIn("(fuse.sshfs) is mounted on top", str(error))
+                                # Over the volume it covers a mount; alone it is just mounted there (#1127 review).
+                                where = "mounted on top at its folder" if len(rows) > 1 else "mounted at its folder;"
+                                self.assertIn(f"(fuse.sshfs) is {where}", str(error))
                                 self.assertNotIn("fuse.gocryptfs", str(error))
                                 self.assertIn("Unmount it yourself", str(error))
                                 self.assertEqual(fusermount, [])
@@ -1379,6 +1384,33 @@ class VaultFolderTest(StorageCase):
                                 self.assertEqual(fusermount, [])
                         if staged:
                             self.assertEqual(staging.read_text(), "a file a sync tool left")
+
+    def test_a_lock_with_its_vault_folder_refused_finds_the_visible_mount_by_parent_ids_not_by_table_order(self):
+        # #1127 review: the mount visible at P is the one no other row at P has as its parent, as serves_own_volume()
+        # reads it, wherever it is in the table; the kernel lists mounts in its own order, not always the top one last
+        # (a mount moved there with `mount --move`, say). Here the top mount comes first.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        stacks = {  # the rows at P, the top one first: (rows, whether the lock unmounts its top mount)
+            "a gocryptfs volume over SSHFS": ([b"40 36 0:98 / {P}" + volume, b"36 35 0:99 / {P}" + sshfs], True),
+            "SSHFS over a gocryptfs volume": ([b"41 40 0:99 / {P}" + sshfs, b"40 35 0:98 / {P}" + volume], False),
+        }
+        for number, (what, (rows, unmounts)) in enumerate(stacks.items()):
+            with self.subTest(what):
+                prof = self._refused_vault_folder(f"unordered-{number}")
+                table = [row.replace(b"{P}", mount_field(prof.path)) for row in rows]
+                with self._mount_table(*table) as fusermount:
+                    if unmounts:
+                        profiles.lock(prof)
+                        self.assertEqual(fusermount, [["-u", str(prof.path)]])  # once: the volume, not SSHFS
+                        self.assertEqual(storage.mountinfo_lines(), table[1:])  # the SSHFS under it still mounted
+                    else:
+                        with self.assertRaises(profiles.OtherFileSystem) as ctx:
+                            profiles.lock(prof)
+                        self.assertIn("(fuse.sshfs) is mounted on top at its folder", str(ctx.exception))
+                        self.assertEqual(fusermount, [])
+                        self.assertEqual(storage.mountinfo_lines(), table)
+                        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
 
     def test_a_lock_with_its_vault_folder_refused_looks_at_its_folder_again_before_it_unmounts(self):
         # #1127 review: with P.vault refused, the lock read the mount table at P once, before it ended the engine

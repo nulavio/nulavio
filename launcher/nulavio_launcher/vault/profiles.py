@@ -239,12 +239,13 @@ class OtherFileSystem(storage.StorageError):
     at the folder takes, so that the user can unmount it themselves. `nulavio vault lock` prints this message, not the
     code's usual line."""
 
-    def __init__(self, name: str, root: str, types: list[str]):
+    def __init__(self, name: str, root: str, types: list[str], *, over: bool = False):
+        # `over`: that file system covers another mount at the folder (the volume, say); alone, it is just mounted there
+        where = "mounted on top at its folder" if over else "mounted at its folder"
         super().__init__(
             "storage-failed",
             f"profile '{name}': its encrypted folder {root} is refused, and another file system "
-            f"({', '.join(types)}) is mounted on top at its folder; nothing was unmounted. Unmount it yourself, then "
-            "lock again",
+            f"({', '.join(types)}) is {where}; nothing was unmounted. Unmount it yourself, then lock again",
         )
         self.types = types
 
@@ -270,7 +271,7 @@ def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
     shown = visible[-1:] or [kind for _mount, _parent, kind, _source in rows if kind != b"fuse.gocryptfs"]
     others = list(dict.fromkeys(_mount_type(kind) for kind in shown)) or ["?"]
     log.event("vault.lock-other-mount", profile=prof.name, types=others)
-    raise OtherFileSystem(prof.name, box.root.name, others)
+    raise OtherFileSystem(prof.name, box.root.name, others, over=len(rows) > 1)
 
 
 def _mount_type(kind: bytes) -> str:
