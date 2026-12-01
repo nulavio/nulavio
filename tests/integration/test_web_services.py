@@ -318,7 +318,7 @@ class WebServicesTest(unittest.TestCase):
             self.ok(
                 "const S = SV.NulavioServices; Services.prefs.setStringPref('nulavio.services.translate', args[0]);"
                 " const ids = S.menu().map(item => item.id);"
-                " const hosts = ids.map(id => new URL(S.build(id, {text: 'x'})).host);"
+                " const hosts = ids.map(id => new URL(S.build(id, {text: 'x'}).open).host);"
                 " S.removeTranslator('custom:Mine \\ud800');"
                 " return JSON.stringify([ids, hosts, S.translators().map(t => t.id)]);",
                 saved,
