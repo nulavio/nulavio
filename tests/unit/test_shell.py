@@ -1100,10 +1100,12 @@ class LastTabCloseTest(unittest.TestCase):
         # fails, the buttons that send it stay off for good; "Don't open" (which only closes) comes back.
         text = (SHELL / "routing" / "page.js").read_text(encoding="utf-8")
         # Each sends through openOrUnlock (routing/reach.js, #1040 review): openIn, then the unlock page when locked.
-        sends = [
-            m.start()
-            for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage|openOrUnlock)\(", text)
-        ]
+        # The page calls it in one place, send(), which takes away the buttons of a destination routing says is gone
+        # (#1130 review); the buttons send through send().
+        sender = text[text.index("async function send(") :]
+        sender = sender[: sender.index("\n}\n")]
+        self.assertEqual(text.count("openOrUnlock("), sender.count("openOrUnlock("))
+        sends = [m.start() for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage|send)\(", text)]
         self.assertEqual(len(sends), 2)
         for start in sends:
             after = text[start:]

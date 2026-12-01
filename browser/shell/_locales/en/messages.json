@@ -1145,6 +1145,7 @@
   "methodsLastConfirmer": {"message": "Kept: a password or the recovery code is what confirms any change here."},
   "methodsNoConfirmer": {"message": "This profile no longer has a password or a recovery code, and those are what confirm changes here. It still opens with the other ways listed here."},
   "routingRememberHintLocked": {"message": "Unlock and open $TARGET$: next time it opens there without asking. Open in $CURRENT$: $SITE$ stops switching profiles.", "placeholders": {"target": {"content": "$1"}, "current": {"content": "$2"}, "site": {"content": "$3"}}},
+  "routingRememberNotSaved": {"message": "The link went to $PROFILE$, but your choice for $SITE$ was not saved.", "placeholders": {"profile": {"content": "$1"}, "site": {"content": "$2"}}},
   "momentWhy": {"message": "Why am I seeing this?"},
   "unlockWhy": {"message": "This profile is protected: its files stay encrypted on disk while it is locked. Nothing of it is read, not even a link that asked for it, until you unlock it here. Nulavio has no master key."},
   "phoneWhy": {"message": "Connecting a phone adds one more way to unlock this profile; the password and the recovery code keep working. The same 6 digits on both screens show that nobody else read the code."},

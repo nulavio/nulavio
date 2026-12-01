@@ -57,6 +57,8 @@ WINDOWS = (
     " tabs: w.gBrowser.browsers.map(b => b.currentURI.spec)}));"
 )
 TOP_IS_PRIVATE = PBU + "return PBU.isWindowPrivate(Services.wm.getMostRecentBrowserWindow());"
+# The routing pages' buttons that name the link's destination (page.js marks them; routing/blocked.html, ask.html).
+TARGETS = "return document.querySelectorAll('#actions button[data-target]').length;"
 
 
 def chrome_async(m, body: str, args=()):
@@ -290,13 +292,15 @@ class HeldLinksTest(unittest.TestCase):
             self.assertEqual(page["url"], url, page)
             self.assertNotIn("Bancos", page["text"], page)
             self.assertEqual([b[0] for b in page["buttons"]], ["button button--secondary", "button button--quiet"], page)
-            self.press_every_button()
-            self.assertFalse(harness.wait_until(self.calls, timeout=3), self.calls())
+            # No button names a destination: the two left open the link here or close the tab, so none is clicked
+            # (OpenCodeReview round 2: clicking "Open in Pessoal anyway" loaded the address in the test's profile).
+            self.assertEqual(self.m.execute(TARGETS), 0, page)
             self.m.switch_to(self.home)
             url = "https://banco.example/held"
             held = self.call(hold, url, rule, self.other, self.paths[self.other])
             page = self.open_from_another_extension(f"routing/blocked.html?h={held}")
             self.assertIn("Bancos", page["buttons"][0][1], page)  # "try again"
+            self.assertEqual(self.m.execute(TARGETS), 1, page)
             self.m.execute("document.querySelector('#actions button').click();")
             self.m.switch_to(self.home)
             self.assertTrue(harness.wait_until(self.calls, timeout=10))
@@ -334,8 +338,44 @@ class HeldLinksTest(unittest.TestCase):
             self.assertTrue(harness.wait_until(lambda: self.m.execute(refused, [gone]), timeout=10), self.m.execute(PAGE))
             rules = self.call("return (await R.state()).rules;")
             self.assertEqual([r["action"] for r in rules if r["id"] == rule], ["ask"], "a refused send was remembered")
+            # OpenCodeReview round 2: the refusal says the profile is gone, so the button that names it goes too and
+            # a click cannot repeat the refusal; "open here" and "don't open" stay.
+            page = self.m.execute(PAGE)
+            self.assertEqual(self.m.execute(TARGETS), 0, page)
+            self.assertFalse([b for b in page["buttons"] if "Bancos" in b[1]], page)
+            self.assertEqual([b[0] for b in page["buttons"]], ["button button--secondary", "button button--quiet"], page)
         finally:
             self.m.switch_to(self.home)
+            self.call("await R.removeRule(args[0]);", rule)
+
+    def test_07d_a_choice_not_saved_after_the_link_went_is_said_as_such(self):
+        """OpenCodeReview round 2 on #1130: "Remember" is saved after the send, so a rule removed meanwhile made the
+        page show "not found" for a link that had gone, and leave only "Don't open". It now says the link went and
+        the choice was not saved, and its one button left closes the tab."""
+        rule = self.call(
+            "return R.addRule({site: 'banco.example', match: 'host', action: 'ask', profileId: args[0]});", self.other
+        )
+        self.call("R.setRuleAction = async () => { throw Object.assign(new Error('not-found'), {code: 'not-found'}); };")
+        try:
+            held = self.call("return R.hold('routing/ask.html', {u: args[0], r: args[1]});", "https://banco.example/ask", rule)
+            page = self.open_from_another_extension(f"routing/ask.html?h={held}")
+            self.assertIn("Bancos", page["buttons"][0][1], page)  # "Open in Bancos"
+            self.m.execute("document.getElementById('remember').checked = true;")
+            self.m.execute("document.querySelector('#actions button').click();")
+            self.assertTrue(harness.wait_until(self.calls, timeout=10))
+            self.assertEqual(self.calls(), [["openIn", self.other, "https://banco.example/ask", self.paths[self.other]]])
+            said = self.m.execute("return browser.i18n.getMessage('routingRememberNotSaved', ['Bancos', 'banco.example']);")
+            close = self.message("warnCloseTab")
+            shown = (
+                "const s = document.getElementById('status');"
+                " const open = [...document.querySelectorAll('#actions button')].filter(b => !b.disabled);"
+                " return s?.dataset.level === 'error' && s.textContent === arguments[0]"
+                " && open.length === 1 && open[0].textContent === arguments[1];"
+            )
+            self.assertTrue(harness.wait_until(lambda: self.m.execute(shown, [said, close]), timeout=10), self.m.execute(PAGE))
+        finally:
+            self.m.switch_to(self.home)
+            self.call("delete R.setRuleAction;")
             self.call("await R.removeRule(args[0]);", rule)
 
     # -- #670: never in a private window -------------------------------------------------------------

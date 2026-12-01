@@ -571,10 +571,12 @@ class HeldLinkPageSourceTest(unittest.TestCase):
         self.assertIn('import { openOrUnlock } from "./reach.js";', page)
         self.assertNotIn("openUnlockPage", page)
         self.assertNotIn("routing.openIn(", page)
+        self.assertEqual(page.count("openOrUnlock("), 1, "one send, in send()")
+        self.assertIn("    await openOrUnlock(profileId, href, path);", page)
         # "Open in …", "Try again", "Unlock and open": bound to the profile the page named (#1105).
-        self.assertIn("await openOrUnlock(rule.profileId, url.href, targetPath);", page)
+        self.assertIn("await send(rule.profileId, url.href, targetPath);", page)
         # The default destination's "Try again", bound to the profile it was held for (#1075).
-        self.assertIn("await openOrUnlock(chosen.id, url.href, held.path);", page)
+        self.assertIn("await send(chosen.id, url.href, held.path);", page)
 
     def test_the_pages_name_only_the_profile_the_link_was_held_for(self):
         """#1105, #1075: a profile is looked up by its id and its path, and a link held as "missing" offers no profile
@@ -590,7 +592,9 @@ class HeldLinkPageSourceTest(unittest.TestCase):
         )
         self.assertIn("const isTarget = p => p.id === rule.profileId && p.path === targetPath;", page)
         self.assertIn("const record = targetPath ? (people?.profiles.find(isTarget) ?? null) : null;", page)
-        self.assertIn("targetPath && rule.targetPath === targetPath ? { name: rule.profileName,", page)
+        # OpenCodeReview round 2: routing's name only when the list could not be read; a list read without the
+        # profile says it is gone, even if routing's reading a moment before still had it.
+        self.assertIn("people === null && targetPath && rule.targetPath === targetPath", page)
         self.assertIn("const name = target?.name ?? null;", page)
         self.assertIn("const chosen = people?.profiles.find(p => p.id === held.p && p.path === held.path) ?? null;", page)
 
@@ -600,8 +604,34 @@ class HeldLinkPageSourceTest(unittest.TestCase):
         page = PAGE.read_text(encoding="utf-8")
         start = page.index("async function openThere(")
         body = page[start : page.index("\n}\n", start)]
-        sent = body.index("await openOrUnlock(rule.profileId, url.href, targetPath);")
+        sent = body.index("await send(rule.profileId, url.href, targetPath);")
         self.assertLess(sent, body.index('await routing.setRuleAction(rule.id, "open-in");'), body)
+
+    def test_a_choice_not_saved_after_the_link_went_is_said_as_such(self):
+        """OpenCodeReview round 2: with "Remember" saved after the send, a rule removed meanwhile made the page show
+        the bare "not found" error for a link that had gone, and leave only "Don't open". The page now says the link
+        went and the choice was not saved, and names its last button "Close tab"."""
+        page = PAGE.read_text(encoding="utf-8")
+        start = page.index("async function openThere(")
+        body = page[start : page.index("\n}\n", start)]
+        guarded = body[body.index("    try {\n") : body.index("    }\n  }\n")]
+        self.assertIn('await routing.setRuleAction(rule.id, "open-in");', guarded)
+        self.assertIn('announce(t("routingRememberNotSaved", [name, rule.display]), "error");', guarded)
+        self.assertIn('document.querySelector("#actions button[data-close]").textContent = t("warnCloseTab");', guarded)
+        self.assertIn("return;", guarded)
+
+    def test_a_destination_routing_says_is_gone_loses_its_buttons(self):
+        """OpenCodeReview round 2: a send refused because the profile is gone gave the same button back, and every
+        click repeated the refusal. The buttons that name the destination carry `data-target`, and that refusal
+        takes them away; "open here" and "Don't open" stay."""
+        page = PAGE.read_text(encoding="utf-8")
+        start = page.index("async function send(")
+        body = page[start : page.index("\n}\n", start)]
+        self.assertIn('if (e?.message === "invalid-profile" || e?.message === "not-found") {', body)
+        self.assertIn('for (const b of document.querySelectorAll("#actions button[data-target]")) {', body)
+        self.assertIn("throw e;", body)
+        # "Unlock and open", "Open in …", the rule's "Try again" and the default destination's.
+        self.assertEqual(page.count("{ target: true }"), 4, page)
 
 
 class LinkMenuSourceTest(unittest.TestCase):
