@@ -58,7 +58,16 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
     def test_a_profile_without_a_password_starts_as_the_engine_meant(self):
         self.assertEqual(
             self.cases["plain"],
-            {"launched": 1, "sent": [], "started": [], "unlockPages": 0, "logged": [], "helper": [], "staged": False},
+            {
+                "launched": 1,
+                "sent": [],
+                "started": [],
+                "unlockPages": 0,
+                "unlockCalls": [],
+                "logged": [],
+                "helper": [],
+                "staged": False,
+            },
         )
 
     def test_a_moved_tab_reaches_the_running_profile_with_the_routed_flag(self):
@@ -93,6 +102,22 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual(self.cases[name]["sent"], [])
                 self.assertEqual(self.cases[name]["started"], [])
                 self.assertEqual(self.cases[name]["unlockPages"], 1)
+
+    def test_the_unlock_page_names_the_profile_checked_and_says_when_it_is_gone(self):
+        """#1105: the unlock page for a moved tab is bound to the directory whose lock was read. OpenCodeReview round
+        2 on #1130: when that profile was deleted (or its id given to a new one) meanwhile, the Vault refuses the page
+        with the link, and the menu's handoff only logged it; on main the page opened and said the profile was gone.
+        It opens again, bound to that directory with no link, so it says so."""
+        case = self.cases["locked"]
+        self.assertEqual(case["unlockCalls"], [["other", "https://example.org/moved", "/profiles/other"]], case)
+        case = self.cases["locked_gone"]
+        self.assertEqual(
+            case["unlockCalls"],
+            [["other", "https://example.org/moved", "/profiles/other"], ["other", None, "/profiles/other"]],
+            case,
+        )
+        self.assertEqual((case["unlockPages"], case["logged"], case.get("error")), (1, [], None), case)
+        self.assertEqual((case["sent"], case["started"], case["launched"]), ([], [], 0), case)
 
     def test_an_engine_an_agent_drives_starts_no_other_profile_from_the_engines_menus(self):
         """The same refusal as switchTo and openTemporary (agent-window), whatever the other profile's lock state:

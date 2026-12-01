@@ -661,6 +661,10 @@ results.vault = {
   page_checked: await vault({}, V => V.openUnlockPage(2, bank, null, PROFILE)),
   page_reused: await vault({ reused: true }, V => V.openUnlockPage(2, bank, null, PROFILE)),
   page_no_link: await vault({}, V => V.openUnlockPage(2)),
+  // No link, but the directory the engine's menus checked: the page is bound to it, and says a profile that got the id
+  // since is gone (#1130 review).
+  page_no_link_checked: await vault({}, V => V.openUnlockPage(2, null, null, PROFILE)),
+  page_no_link_reused: await vault({ reused: true }, V => V.openUnlockPage(2, null, null, PROFILE)),
   status_reused: await vault({ reused: true }, V => V.status(2, PROFILE)),
   unlock_reused: await vault({ reused: true }, V => V.unlock(2, "password", "secret", bank, PROFILE)),
   unlock_checked: await vault({ running: false }, V => V.unlock(2, "password", "secret", bank, PROFILE)),

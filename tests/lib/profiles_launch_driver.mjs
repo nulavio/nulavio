@@ -61,7 +61,13 @@ const stand = {
     return state.lock;
   },
   NulavioVault: {
-    openUnlockPage: async (id, url) => {
+    // unlockGone: the profile was deleted (or its id given to a new one) while its lock was read, so the Vault
+    // refuses a page with the link for the directory checked ("not-found").
+    openUnlockPage: async (id, url, source = null, expected = null) => {
+      state.unlockCalls.push([id, url, expected]);
+      if (url && state.unlockGone) {
+        throw Object.assign(new Error("not-found"), { code: "not-found" });
+      }
       state.unlockPages.push({ id, url });
     },
   },
@@ -231,7 +237,9 @@ const PROCESSES = {
 // of PROCESSES for what holds that PID.
 async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
   const { driven = false, lock = "plain", running = true, exitOnSend = false, staged = false, settle = null, engine = null } = conditions;
-  Object.assign(state, { driven, lock, running, exitOnSend, settle, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
+  const unlockGone = Boolean(conditions.unlockGone);
+  Object.assign(state, { driven, lock, running, exitOnSend, settle, unlockGone, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
+  state.unlockCalls = [];
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
@@ -270,6 +278,7 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
     sent: state.sent,
     started: state.started,
     unlockPages: state.unlockPages.length,
+    unlockCalls: state.unlockCalls,
     logged: state.logged,
     helper: state.helper,
     staged: state.files.has(STAGING),
@@ -301,6 +310,7 @@ const cases = {
   moved_cold: () => launch({ running: false, urls: ["https://example.org/moved"] }),
   moved_unlocked: () => launch({ lock: "unlocked", urls: ["https://example.org/moved"] }),
   locked: () => launch({ lock: "locked", urls: ["https://example.org/moved"] }),
+  locked_gone: () => launch({ lock: "locked", urls: ["https://example.org/moved"], unlockGone: true }),
   unreadable: () => launch({ lock: "unreadable" }),
   agent_plain: () => launch({ driven: true }),
   agent_unlocked: () => launch({ driven: true, lock: "unlocked", urls: ["https://example.org/moved"] }),

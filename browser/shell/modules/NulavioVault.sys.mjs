@@ -312,7 +312,10 @@ class Vault {
    * With a link, the page is bound to the profile that has the id now, by its directory (#1105): `expected`, the
    * directory its caller checked (routing's reading, the held-link page's button), or else the one read here. A
    * profile with the id at another directory gets no page ("not-found"), and the page refuses a profile that gets the
-   * id later. Read before the window, so nothing waits between holding the link and opening its page.
+   * id later. Read before the window, so nothing waits between holding the link and opening its page. With no link
+   * but an `expected` directory (the engine's menus, which read the profile's lock first), the page is bound to that
+   * directory too, without a read here: a profile deleted, or whose id a new one got, meanwhile is shown as gone, not
+   * as the new profile to unlock (#1130 review).
    */
   async openUnlockPage(profileId, url = null, source = null, expected = null) {
     const profile = url ? (await this.#path(profileId, expected)).profile : null;
@@ -325,6 +328,9 @@ class Vault {
     if (url) {
       // The page gets only an id for the link: it reads the link and the profile from the routing module.
       const held = { u: url, p: Number(profileId), path: profile.path, src: source };
+      params.set("h", lazy.NulavioRouting.hold("vault/unlock.html", held));
+    } else if (expected !== null) {
+      const held = { u: null, p: Number(profileId), path: expected, src: source };
       params.set("h", lazy.NulavioRouting.hold("vault/unlock.html", held));
     }
     const forceNonPrivate = !lazy.PrivateBrowsingUtils.permanentPrivateBrowsing;

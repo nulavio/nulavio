@@ -389,6 +389,17 @@ class UnlockPageIdentityTest(unittest.TestCase):
         case = self.cases["page_no_link"]  # no link: nothing is held, as before
         self.assertEqual((case["error"], case["pages"], case["holds"]), (None, ["vault/unlock.html"], [None]), case)
 
+    def test_with_no_link_the_page_is_bound_to_the_directory_its_caller_checked(self):
+        """OpenCodeReview round 2 on #1130: the engine's menus pass the directory whose lock they read, and with no link
+        the page was opened by id alone, so a profile that got the id meanwhile was offered to unlock. Bound to the
+        directory, the page's `status` refuses it as gone (status_reused)."""
+        for name in ("page_no_link_checked", "page_no_link_reused"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["pages"]), (None, ["vault/unlock.html"]), case)
+                self.assertEqual(case["holds"], [{"p": 2, "path": "/profiles/other"}], case)
+                self.assertEqual(case["tool"], [], case)
+
     def test_no_unlock_page_opens_for_a_profile_that_got_the_id_since(self):
         case = self.cases["page_reused"]
         self.assertEqual((case["error"], case["pages"]), ("not-found", []), case)
