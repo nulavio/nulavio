@@ -24,7 +24,8 @@ Nothing below is **redistributed** by the Track A preview. Nulavio downloads pin
 | KeePassXC-Browser | 1.10.4.1 | GPL-3.0-only | Downloaded on explicit request |
 | Bitwarden extension | 2026.11.0 | Not declared on AMO. The upstream repo mixes GPL-3.0 and the Bitwarden License | Downloaded on explicit request; **must not be bundled** until clarified |
 | 1Password extension | 8.12.46.29 | Proprietary (AMO: All Rights Reserved) | Downloaded from AMO on explicit request; **must not be bundled** |
-| Inter, JetBrains Mono, Noto Sans (fonts) | — | SIL OFL 1.1 | Referenced by CSS only; **not bundled** (system fonts are used if absent) |
+| Inter (font) | 4.1 | SIL OFL 1.1 (© The Inter Project Authors) | **Served by nulavio.net only, not in any package.** `site/assets/fonts/InterVariable.ttf`, the file of Fedora's signed `rsms-inter-vf-fonts-4.1-3.fc44` package, unmodified, with its licence beside it (`site/assets/fonts/OFL.txt`); the landing loads it from the site's own origin. The browser and its pages do not bundle it and use the system's fonts |
+| JetBrains Mono, Noto Sans (fonts) | — | SIL OFL 1.1 | Referenced by CSS only; **not bundled** (system fonts are used if absent) |
 | PrivacyTests.org's fingerprinting probe pages | commit `5e675fa8` (2026-11-16) | MIT (Arthur Edelstein and contributors) | **In the source repository only, not in any package.** Copied unchanged into `tests/fixtures/privacytests/` with their `LICENSE`; the integration tests load them from this machine ([#79](https://github.com/nulavio/nulavio/issues/79)) |
 | ruff (dev tool) | 0.17.2 | MIT | Lint/format in development and CI only; hash-pinned |
 | actionlint, gitleaks, zizmor (dev tools) | 1.7.12, 8.30.1, 1.31.1 | MIT | Security scanners in development and CI only; version and SHA-256 pinned ([code scanning](docs/security/code-scanning.md)) |
