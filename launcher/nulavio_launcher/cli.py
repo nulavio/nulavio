@@ -129,7 +129,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         # The second look too: one put back in between is said the same way (#964 review).
         box = vault_profiles.container(prof) if vault_profiles.is_encrypted(prof) else None
     except StorageError as exc:
-        _err(vault_cli.MESSAGES.get(exc.code, str(exc)))
+        _err(vault_cli.refusal(exc, str(exc)))  # an entry refused beside the profile is named (#1069)
         return 1
     gocryptfs = other = False
     if box is not None:
@@ -173,7 +173,7 @@ def _run_encrypted(args: argparse.Namespace, eng, prof, box) -> int:
     try:
         vault = vault_cli.unlock_for_run(prof, password_stdin=args.password_stdin)
     except (VaultError, StorageError) as exc:
-        _err(vault_cli.MESSAGES.get(exc.code, str(exc)))
+        _err(vault_cli.refusal(exc, str(exc)))
         return 1
     vault.lock()  # the DEK is not needed while the volume is mounted
     if vault.settled:  # a recovery code replacement left unfinished, settled by this unlock (#187)

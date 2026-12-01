@@ -20,11 +20,13 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
 from marionette import Marionette
 
+from nulavio_launcher import profile
 from nulavio_launcher.vault import sodium, storage
 from nulavio_launcher.vault.core import Vault
 
@@ -105,6 +107,35 @@ class EncryptedLauncherProfileTest(unittest.TestCase):
             direct.wait()
         self.assertEqual(list(self.profile_dir.iterdir()), [])
         self.assertFalse(self.box.mounted())
+
+    def test_a_link_where_a_protection_sets_files_aside_is_named_and_moving_it_away_opens_the_profile(self):
+        """#1069: a plain profile with a link that leads nowhere at `P.plaintext-migrating` (left by a restore or a sync
+        tool) is refused since #1032, and `nulavio run` and `nulavio vault status` said only that the encrypted storage
+        could not be opened or checked. They say, in one line, which entry is not a protection's files and that moving
+        it away lets the profile be used; once it is moved, the profile runs."""
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": self.env["NULAVIO_HOME"]}):
+            profile.create("work")  # plain, as `nulavio setup` makes it, without its plan and add-ons
+        (self.profile_dir / "kept.txt").write_text("the profile's own file")
+        staging = self.profile_dir.with_name("work.plaintext-migrating")
+        staging.symlink_to(self.tmp / "gone")
+        quoted = profile.shell_quoted(staging)  # as bash reads it back
+        for args in (("run", "--dry-run", "--profile", "work"), ("vault", "status", "work")):
+            with self.subTest(args[0]):
+                done = self.nulavio(*args)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                lines = done.stderr.splitlines()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith(f"nulavio: {quoted} is a link, "), lines)
+                self.assertIn("move it away", lines[0])
+                self.assertTrue(staging.is_symlink())
+                self.assertEqual((self.profile_dir / "kept.txt").read_text(), "the profile's own file")
+        listed = self.nulavio("vault", "status")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        self.assertIn(f"{quoted} is a link, ", listed.stdout)
+        staging.unlink()
+        done = self.nulavio("run", "--dry-run", "--profile", "work")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.profile_dir / "kept.txt").read_text(), "the profile's own file")
 
 
 SHELL = "resource://builtin-addons/nulavio-shell/modules"

@@ -30,6 +30,13 @@
         "parameters": [{ "name": "profileId", "type": "integer" }, { "name": "url", "type": "string", "maxLength": 8192 }]
       },
       {
+        "name": "showRefusal", "type": "function", "async": true,
+        "parameters": [
+          { "name": "tabId", "type": "integer", "minimum": 0 },
+          { "name": "code", "type": "string", "pattern": "^[a-z][a-z-]{0,63}$" }
+        ]
+      },
+      {
         "name": "held", "type": "function", "async": true,
         "parameters": [
           { "name": "id", "type": "string", "maxLength": 64 },

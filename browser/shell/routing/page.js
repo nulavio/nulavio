@@ -12,7 +12,7 @@ import { localize, t } from "../lib/i18n.js";
 import { wireSettingsLinks } from "../lib/settings.js";
 import { closeOwnTab } from "../lib/tabs.js";
 import { announce, chip, errorText, h, profileStates, stateBadge } from "../lib/ui.js";
-import { openOrUnlock } from "./reach.js";
+import { openOrUnlock } from "../lib/reach.js";
 
 const routing = browser.nulavioRouting;
 const mode = document.body.dataset.mode;
@@ -55,7 +55,7 @@ async function openHere(url, rule, remember) {
 }
 
 // "Open in …", "Try again" and "Unlock and open": routing reads the profile first, and only a locked one gets its
-// unlock page, which opens the link there once unlocked (reach.js); nothing loads here.
+// unlock page, which opens the link there once unlocked (lib/reach.js); nothing loads here.
 async function openThere(url, rule, remember) {
   if (remember && rule && rule.action === "ask") {
     await routing.setRuleAction(rule.id, "open-in");
