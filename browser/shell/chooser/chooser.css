@@ -74,6 +74,13 @@
   }
 }
 
+/* A notice that names a path (#1069): two spaces in a folder's name are drawn as two, and a long name breaks
+   anywhere instead of running out of the dialog (#1121 review, round 2). */
+.nulavio-unlock__path {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .nulavio-unlock__code {
   font-family: monospace;
   letter-spacing: 0.04em;
