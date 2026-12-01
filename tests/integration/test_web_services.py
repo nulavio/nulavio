@@ -570,10 +570,24 @@ class WebServicesTest(unittest.TestCase):
         of meanwhile; Settings writes the list without waking it. The list was [DeepL, Google Translate] when the page
         drew it; DeepL is removed in Settings while the page is suspended; the menu then wakes a fresh page. On main
         (54e313bd) "Traduzir seleção com DeepL" kept its label and sent the selection to Google Translate."""
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        stopped = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
+        stop = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
+        )
+
+        def suspend() -> None:
+            self.assertTrue(harness.wait_until(lambda: self.sv(stop).get("ok") == "stopped", 20), self.sv(stop))
+
+        # Each page below starts afresh, so both draw their first drawing: on main its items had the same ids
+        # (`nulavio-svc-1-<i>`), and the second page's map gave the first page's items to other services.
+        suspend()
         self.ok("return SV.NulavioServices.addTranslator({key: 'deepl'});")
         self.ok("return SV.NulavioServices.addTranslator({key: 'google'});")
         deepl, google = "Traduzir seleção com DeepL", "Traduzir seleção com Google Translate"
         self.assertEqual(sorted(i["label"] for i in self.open_menu_on_text(services=[deepl, google])), [deepl, google])
+        first = self.m.chrome(DRAWN)  # for a failure's message: the first page's items
         self.m.chrome(CLOSE_MENU)
         self.m.chrome(GUARD_START, [list(WATCHED)])
         self.addCleanup(self.m.chrome, GUARD_STOP)
@@ -581,13 +595,7 @@ class WebServicesTest(unittest.TestCase):
         self.addCleanup(
             self.m.chrome, "while (gBrowser.tabs.length > arguments[0]) gBrowser.removeTab(gBrowser.tabs.at(-1));", [tabs]
         )
-        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
-        stopped = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
-        stop = (
-            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
-            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
-        )
-        self.assertTrue(harness.wait_until(lambda: self.sv(stop).get("ok") == "stopped", 20), self.sv(stop))
+        suspend()
         # DeepL removed with Settings' own button.
         DOC = "const d = gBrowser.selectedBrowser.contentDocument;"
         self.m.navigate("about:preferences#languages")
@@ -607,15 +615,18 @@ class WebServicesTest(unittest.TestCase):
         self.addCleanup(self.m.chrome, CLOSE_MENU)
         self.m.context_click("#text")
         self.assertTrue(harness.wait_until(self.m.menu_open, 10))
-        harness.wait_until(lambda: self.m.chrome(ACTIVATE, [deepl]), 5)
+        shown = (first, self.m.chrome(DRAWN))  # for a failure's message: what the menus showed
+        activated = harness.wait_until(lambda: self.m.chrome(ACTIVATE, [deepl]), 5)
         self.assertFalse(
             harness.wait_until(lambda: self.m.chrome(GUARD_SEEN), 5),
-            f"the DeepL item sent to {self.m.chrome(GUARD_SEEN)}; menu: {self.m.chrome(DRAWN)}",
+            f"the DeepL item sent to {self.m.chrome(GUARD_SEEN)}; shown: {shown}; now: {self.m.chrome(DRAWN)}",
         )
-        self.assertEqual(self.m.chrome("return gBrowser.tabs.length;"), tabs, self.m.chrome(DRAWN))
+        clicked = (activated, shown, self.m.chrome(DRAWN))
+        self.assertEqual(self.m.chrome("return gBrowser.tabs.length;"), tabs, clicked)
         # The woken page drew the list as it is now: Google Translate's item only, which sends to Google Translate.
         self.m.chrome(CLOSE_MENU)
-        self.assertEqual([i["label"] for i in self.open_menu_on_text(services=[google])], [google], self.m.chrome(DRAWN))
+        drawn = self.open_menu_on_text(services=[google]) or self.m.chrome(DRAWN)
+        self.assertEqual([i["label"] for i in drawn if isinstance(i, dict)], [google], (drawn, clicked))
         self.activate(google, self.open_menu_on_text)
         self.assertTrue(
             harness.wait_until(lambda: self.m.chrome("return gBrowser.tabs.length;") == tabs + 1, 10), self.m.chrome(DRAWN)
