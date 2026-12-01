@@ -35,6 +35,7 @@ Mutations each test below must catch (rerun them after a change to the scripts):
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -381,7 +382,9 @@ class SignRepoTest(Retried):
     def stop_agent(cls):
         # Run by name, not looked up with shutil.which: a test that hides gpgconf from it still stops the agent its key
         # generation started.
-        with contextlib.suppress(OSError):  # missing, or there but not executable (then shutil.which skips it too)
+        # Missing, or there but not executable (then shutil.which skips it too). Any other failure to start it (the
+        # host's process limit, say) leaves the agent running and reaches unittest, as on main (#1138, round 3).
+        with contextlib.suppress(FileNotFoundError, PermissionError):
             subprocess.run(["gpgconf", "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
                            check=False)  # fmt: skip
 
@@ -568,6 +571,17 @@ class StandInsTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"PATH": tools}):
                 self.assertIn("gpgconf", gpg_tool.missing("gpgconf"))  # the gate counts it as missing
                 SignRepo.stop_agent()
+
+    def test_the_agent_cleanup_still_reports_a_gpgconf_that_could_not_start(self):
+        """Review of #1138, round 3: only a gpgconf that is missing or cannot run is passed over. Any other failure to
+        start it (here the host's process limit, EAGAIN) leaves the agent running and reaches unittest, as on main."""
+
+        class SignRepo(SignRepoTest):
+            home = Path("/nonexistent")
+
+        busy = BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        with mock.patch.object(subprocess, "run", side_effect=busy), self.assertRaises(BlockingIOError):
+            SignRepo.stop_agent()
 
     @requires_gpg
     def test_the_gpg_agent_signer_is_skipped_without_its_tools_or_fails_under_the_knob(self):
