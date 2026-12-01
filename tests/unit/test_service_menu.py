@@ -8,11 +8,11 @@ map kept in the page: a woken page counted from 1 again, removed none of the ite
 could not create an id that was still there. So an item kept its old label while the new map gave its id to another
 service: "Translate selection with DeepL", once DeepL was removed, sent the selection to Google Translate.
 
-Now an item's id is the SHA-256 of the module's item id (service and use) as JSON text, so the engine's record on disk
-holds no service's address (round 3); the click finds the item of the list now with that id and asks the module to
-open it (it refuses an id no longer in the list), and each drawing first removes every web-services item the engine
-holds. The real
-engine runs this in tests/integration/test_web_services.py (test_08).
+Now an item's id is the SHA-256 of the module's item id (service and use) as JSON text, so the id the engine keeps on
+disk carries no service's address (round 3; the item's title still names a LibreTranslate instance's host). The click
+finds the item of the list now with that id and asks the module to open it (it refuses an id no longer in the list), and
+each drawing first removes every web-services item the engine holds. The real engine runs this in
+tests/integration/test_web_services.py (test_08).
 """
 
 from __future__ import annotations
