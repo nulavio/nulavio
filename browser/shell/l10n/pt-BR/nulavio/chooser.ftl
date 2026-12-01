@@ -41,3 +41,5 @@ nulavio-chooser-agent-headline = Um agente usa esta janela
 nulavio-chooser-agent-window = Abra outros perfis em uma das suas próprias janelas. Nada foi alterado.
 nulavio-chooser-migrating-headline = A proteção deste perfil não terminou
 nulavio-chooser-migrating = Os arquivos dele ainda estão guardados à parte: uma proteção está em andamento, ou uma foi interrompida e não pôde ser resolvida agora. Ele não é aberto até isso terminar. Tente de novo daqui a pouco.
+nulavio-chooser-staging-refused-headline = Este perfil não foi aberto
+nulavio-chooser-staging-refused = { $entry } não é o conjunto de arquivos deste perfil guardado à parte por uma proteção (é um arquivo, um link, uma pasta de outro usuário ou algo montado ali), então foi deixado como está e não foi usado. Mova-o para outro lugar, sem apagá-lo, e abra o perfil de novo. Se estiver montado, desmonte-o e mova também para outro lugar, sem apagar, o que ficar nesse caminho (um arquivo ou uma pasta), a menos que você saiba que uma proteção deste perfil foi interrompida e o deixou ali.

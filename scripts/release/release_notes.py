@@ -46,7 +46,71 @@ HANDLE = re.compile(
 )
 
 
+# Where a bare URL GitHub links by itself starts, as test renders through its markdown API read them on
+# 2026-11-30 (#1088). "http(s)://" in any ASCII case: GitHub looks back over ASCII letters only for the scheme,
+# so "xhttps://" is no link while "1https://", "_https://" and "éhttps://" link from "https". "www." in lowercase
+# only, at the start or after a space or "*_~(". "ftp://" is not linked. No re.IGNORECASE: it folds the long s
+# into "s" and the Kelvin sign into "k", and GitHub links neither "httpſ://" nor "WWW.".
+# Here the first character after either must be a letter or digit ("https://éx" too). GitHub is wider: after
+# "://" it also takes a symbol outside ASCII or a mark ("https://☃x", "https://" + U+0300; no punctuation or
+# space), and after "www." also "www.-x", "www.!x", "www.¿x", even U+00A0 or U+3000, unless the host has "_" in
+# its last two labels. Those are left as text here, as on main.
+URL = re.compile(r"(?:(?<![A-Za-z])[Hh][Tt][Tt][Pp][Ss]?://|(?<![^\s*_~(])www\.)[^\W_]")
+ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
+
+def _url_end(text: str, start: int) -> int:
+    # The URL ends before a space, "<" or ">", and trailing punctuation, an entity or an unmatched ")" stays
+    # outside, as on GitHub. Unlike GitHub, it also ends before a backtick, which here is the author's code
+    # span around the URL, and at the first unmatched "]": "[url]" is not linked there, "[url]/[url]" would
+    # become one link to both, and a "]" with no "[" is not part of the address the author meant. Brackets
+    # that match stay in. One pass forward and one back, so a long run of either stays linear.
+    end, depth, unmatched = start, 0, 0
+    while end < len(text) and not text[end].isspace() and text[end] not in "<>`":
+        if text[end] == "]":
+            if not depth:
+                break
+            depth -= 1
+        depth += text[end] == "["
+        unmatched += (text[end] == ")") - (text[end] == "(")
+        end += 1
+    while True:
+        last = name = end - 1
+        while text[last] == ";" and name > start and text[name - 1] in ALNUM:  # "&name;": walk back over the name
+            name -= 1
+        if name < last and text[name - 1] == "&":
+            end = name - 1
+        elif text[last] in "?!.,:;*_~'\"" or (text[last] == ")" and unmatched > 0):
+            unmatched -= text[last] == ")"
+            end = last
+        else:
+            return end
+
+
 def safe_text(text: str) -> str:
+    # A bare URL is written as an explicit link: its destination is the URL as written, while its label
+    # gets the treatment of any other text. Escaped in place, the "\_" or code span inside it went into
+    # the autolinked destination and sent the reader elsewhere (#1088).
+    parts, start = [], 0
+    while match := URL.search(text, start):
+        url = text[match.start() : _url_end(text, match.end())]
+        target = f"http://{url}" if url.startswith("www.") else url  # as GitHub links it
+        # In a "<...>" destination only a backslash escape and an entity are read: "&amp;" keeps an "&"
+        # as typed (a bare link does not decode "&amp;" either), "\\" a backslash.
+        target = target.replace("\\", "\\\\").replace("&", "&amp;")
+        before = _safe_words(text[start : match.start()])
+        if before.endswith("!"):  # "![...](...)" would embed the URL as an image
+            before = before[:-1] + "\\!"
+        # A bare link shows its "~" as typed; in a label "~~b~~" or "~b~" would be struck through. The label
+        # has no "~" in a code span ("@" handles hold only name characters), so each one can be escaped.
+        label = _safe_words(url).replace("~", "\\~")
+        parts += [before, f"[{label}](<{target}>)"]
+        start = match.start() + len(url)
+    parts.append(_safe_words(text[start:]))
+    return "".join(parts)
+
+
+def _safe_words(text: str) -> str:
     # GitHub links "@name", "@org/team" and the entity "&#64;name" as mentions, notifies the account and
     # lists it under the release's Contributors (v161.0-0.1). Such a word goes in a code span, which is
     # not linked and copies as written (the assistant's "@ia" keyword is looked up exactly as typed). Any

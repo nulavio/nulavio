@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -154,6 +155,7 @@ class ReleaseNotesTest(unittest.TestCase):
         self.commit("docs: GitHub reads $`@ia`$ and $@ia$ as math, and links a name in the first")
         self.commit("docs: a whole team stays together, @nulavio/team$ and @nulavio/team` too")
         self.commit("docs: a run is one span, @nulavio-@ia and @nulavio/team-@ia-@x, but @x-@ia$ and `@x`@ia")
+        self.commit("docs: a URL keeps its own, https://example.invalid/@ia/a_b and $https://example.invalid/@ia$ (#1088)")
         result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("keep the assistant's `@ia` keyword", result.stdout)
@@ -166,11 +168,87 @@ class ReleaseNotesTest(unittest.TestCase):
         self.assertIn(run, result.stdout)
         span_pattern = re.compile(r"(?<![$\\])`(?:@[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)+`(?![$/])")
         spans = [range(span.start(), span.end()) for span in span_pattern.finditer(result.stdout)]
+        # A URL's "@" stays as written in its link destination, an attribute GitHub never reads as a mention.
+        self.assertIn("own, [https://example.invalid/`@ia/a_b`](<https://example.invalid/@ia/a_b>) and $[", result.stdout)
+        self.assertIn("[https://example.invalid/@\u2060ia$](<https://example.invalid/@ia$>) (#1088)", result.stdout)
+        targets = [range(link.start(), link.end()) for link in re.finditer(r"\]\(<[^\s<>]*>\)", result.stdout)]
         for sign in re.finditer(r"@|&#64;|&#x40;", result.stdout, re.IGNORECASE):
             self.assertEqual(sign[0], "@")
             joined = result.stdout[sign.end() : sign.end() + 1] == "\u2060"
             spanned = any(sign.start() in span for span in spans)
-            self.assertTrue(joined or spanned, result.stdout[sign.start() - 20 : sign.end() + 20])
+            target = any(sign.start() in link for link in targets)
+            self.assertTrue(joined or spanned or target, result.stdout[sign.start() - 20 : sign.end() + 20])
+
+    def test_a_bare_url_keeps_its_destination(self):
+        # GitHub links a bare URL by itself, and the escaping of the rest of the subject used to land in it:
+        # "a_b" linked to "a%5C_b" (#1088). An explicit link keeps the URL as the destination and escapes
+        # only its label. Every expected line was rendered through GitHub's markdown API (2026-11-30):
+        # each link went to the same address as the subject's URL on its own, and no line had a mention.
+        subjects = {
+            "fix: see https://example.invalid/a_b/*c*/@ia/x.": "see [https://example.invalid/a\\_b/\\*c\\*/`@ia/x`]"
+            "(<https://example.invalid/a_b/*c*/@ia/x>).",
+            "docs: (https://example.invalid/wiki/A_(b)) and www.example.invalid/a_b, too": "([https://example.invalid/"
+            "wiki/A\\_(b)](<https://example.invalid/wiki/A_(b)>)) and [www.example.invalid/a\\_b](<http://www."
+            "example.invalid/a_b>), too",
+            "docs: https://example.invalid/?a=1&b=2&amp;c then https://example.invalid/a&amp; end": "[https://example"
+            ".invalid/?a=1&amp;b=2&amp;amp;c](<https://example.invalid/?a=1&amp;b=2&amp;amp;c>) then [https://example"
+            ".invalid/a](<https://example.invalid/a>)&amp;amp; end",
+            "docs: a path https://example.invalid/a\\b\\ and [https://example.invalid/x] here": "a path [https://"
+            "example.invalid/a\\\\b\\\\](<https://example.invalid/a\\\\b\\\\>) and \\[[https://example.invalid/x]"
+            "(<https://example.invalid/x>)\\] here",
+            "docs: `https://example.invalid/a_b`, xhttps://example.invalid/a_b and ftp://example.invalid/a_b": "\\`"
+            "[https://example.invalid/a\\_b](<https://example.invalid/a_b>)\\`, xhttps://example.invalid/a\\_b and "
+            "ftp://example.invalid/a\\_b",
+            # Not "![...](...)", which GitHub renders as an image of the URL.
+            "docs: wow!https://example.invalid/a_b": "wow\\![https://example.invalid/a\\_b](<https://example.invalid/a_b>)",
+            # An unmatched "]" ends a URL, so two in brackets stay two links; brackets that match stay in.
+            "docs: [https://example.invalid/a_b]/[https://example.invalid/c_d], https://example.invalid/e]f and "
+            "https://example.invalid/g[[h]]i": "\\[[https://example.invalid/a\\_b](<https://example.invalid/a_b>)\\]/"
+            "\\[[https://example.invalid/c\\_d](<https://example.invalid/c_d>)\\], [https://example.invalid/e]"
+            "(<https://example.invalid/e>)\\]f and [https://example.invalid/g\\[\\[h\\]\\]i](<https://example.invalid/g[[h]]i>)",
+            # Case is ASCII only, as on GitHub: the long s does not spell "https", "www." is lowercase, and a
+            # letter outside ASCII before "https" or after "://" does not stop the link.
+            "docs: httpſ://example.invalid/a_b, WWW.example.invalid/c_d, ſhttps://example.invalid/e_f, "
+            "https://éx.invalid/g_h and HtTpS://example.invalid/i_j": "httpſ://example.invalid/a\\_b, WWW.example."
+            "invalid/c\\_d, ſ[https://example.invalid/e\\_f](<https://example.invalid/e_f>), [https://éx.invalid/g\\_h]"
+            "(<https://éx.invalid/g_h>) and [HtTpS://example.invalid/i\\_j](<HtTpS://example.invalid/i_j>)",
+            # GitHub looks back over ASCII letters only for the scheme: a digit or "_" before "https" is no part
+            # of it, so the link starts at "https" ("xhttps://" above is no link).
+            "docs: 1https://example.invalid/a_b, a1https://example.invalid/c_d and _https://example.invalid/e_f": "1["
+            "https://example.invalid/a\\_b](<https://example.invalid/a_b>), a1[https://example.invalid/c\\_d](<https://"
+            "example.invalid/c_d>) and \\_[https://example.invalid/e\\_f](<https://example.invalid/e_f>)",
+            # A bare link shows its tildes; in a label "~~b~~" and "~b~" are struck through, so they are escaped.
+            "docs: https://example.invalid/a/~~b~~/c_d and https://example.invalid/~e~f": "[https://example.invalid/a/"
+            "\\~\\~b\\~\\~/c\\_d](<https://example.invalid/a/~~b~~/c_d>) and [https://example.invalid/\\~e\\~f](<https:"
+            "//example.invalid/~e~f>)",
+        }
+        for subject in subjects:
+            self.commit(subject)
+        result = self.notes(commit=self.git("rev-parse", "HEAD").strip())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for expected in subjects.values():
+            self.assertIn(f"- {expected} ([", result.stdout)
+
+    def test_a_long_run_after_a_url_takes_linear_time(self):
+        # Trimming a URL's tail once rescanned and copied the whole URL for each character removed: 200 000
+        # ")" took about 15 s, and a run of entities longer. Too long for one "git commit -m", so the function
+        # is called directly; each case now takes well under a second.
+        # The module puts its own folder on the path when first imported: restore the whole path, not one entry.
+        self.addCleanup(sys.path.__setitem__, slice(None), sys.path[:])
+        sys.path.insert(0, str(SCRIPT.parent))
+        import release_notes
+
+        link = "[https://example.invalid/x](<https://example.invalid/x>)"
+        cases = {
+            ")" * 200_000: ")" * 200_000,
+            "&a;" * 66_666: "&amp;a;" * 66_666,
+            ";" * 200_000: ";" * 200_000,
+            "]https://example.invalid/x" * 20_000: ("\\]" + link) * 20_000,
+        }
+        for tail, expected in cases.items():
+            started = time.process_time()  # CPU time: a loaded machine does not make it fail
+            self.assertEqual(release_notes.safe_text("https://example.invalid/x" + tail), link + expected)
+            self.assertLess(time.process_time() - started, 3, tail[:4])
 
     def test_annotated_numeric_boundary_and_side_branch_tag(self):
         self.git("tag", "-a", "v160.0-0.9", "-m", "release", self.target)
