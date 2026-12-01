@@ -36,6 +36,13 @@ ticks "Oferecer estes serviços também nas janelas privadas"; then the service 
 
 When the page menu has more than one of the Shell's items (two translation services, or one and "Perguntar ao assistente" on a selection), the engine puts them in a submenu named after the Shell, "Nulavio Shell"; with one, it stays at the top level (#483).
 
+The Shell's background page, which draws these items, is an event page: the engine suspends it when idle and keeps its
+menu items meanwhile, on disk and across restarts, and Settings changes the list without waking it. So an item's id
+names its service and use, and a click opens that service only while it is still in the list: an item of a service
+removed since sends nothing, and never goes to the service now in its place. Each drawing first removes every
+web-services item the engine holds, an earlier page's included, read from the engine's own record of the add-on's
+items (`ExtensionMenus`, an engine module that the menus API uses; `test_web_services` test_08 checks it on the build) (#1145).
+
 Names are judged by their form, not resolved: a local host with a name that looks public is not recognised (S23).
 
 What is left, written as residual risk R80: a page's address can still carry a secret in its query (a token a site
