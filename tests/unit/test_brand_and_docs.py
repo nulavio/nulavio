@@ -482,6 +482,22 @@ class DocsTest(unittest.TestCase):
                 broken.append(f"{md.relative_to(ROOT)} -> {target}")
         self.assertEqual(broken, [])
 
+    def test_the_site_mockups_show_the_pictures_they_were_drawn_with(self):
+        # The mock-ups are a dated record (docs/design/site-visual-direction.md): what they load resolves, and comes
+        # from their own folder, so capturing the site's pictures again neither breaks nor changes them.
+        broken, live = [], []
+        for page in sorted((ROOT / "docs" / "design" / "mockups" / "site").glob("*.html")):
+            for target in re.findall(r'(?:src|srcset|href)="([^"#?]+)', page.read_text(encoding="utf-8")):
+                if re.match(r"^[a-z]+:", target) or target.startswith("/"):
+                    continue
+                path = (page.parent / target).resolve()
+                if not path.exists():
+                    broken.append(f"{page.name} -> {target}")
+                if path.is_relative_to(ROOT / "site" / "assets" / "shots"):
+                    live.append(f"{page.name} -> {target}")
+        self.assertEqual(broken, [])
+        self.assertEqual(live, [], "a mock-up loads the site's current captures, which the next capture replaces")
+
     def test_readme_status_names_the_published_release_and_its_systems(self):
         # #857: the status names packaging/release.json's version (release_metadata.py keeps it there), and Ubuntu's
         # steps check the sources file the site serves.
