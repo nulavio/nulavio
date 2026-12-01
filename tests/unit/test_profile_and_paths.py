@@ -1244,7 +1244,90 @@ class ProfileTest(TempHome):
             self.lock_naming(prof, tool.pid, made=time.time())  # the engine's link names it: the engine
             profiles.lock(prof, force=True, wait=10)
             self.assertEqual(tool.wait(10), -signal.SIGTERM)
-            box.unmount.assert_called_once_with(strict=True)
+            box.unmount.assert_called_once_with(strict=True, unless=None)
+
+    def force_lock(self, prof: profile.Profile, **kwargs) -> mock.Mock:
+        from nulavio_launcher.vault import profiles
+
+        box = mock.Mock()
+        box.mounted.return_value = True
+        with (
+            mock.patch.object(profiles, "container", return_value=box),
+            mock.patch.object(profiles, "_plain", return_value=False),
+        ):
+            profiles.lock(prof, force=True, **kwargs)
+        return box
+
+    def test_force_lock_does_not_signal_a_later_process_with_the_links_pid(self):
+        """#1142 review, round 3: a later process got the crashed engine's PID and holds a lock of the engine's shape
+        (a maintenance script keeping browsers off the profile). The link names its PID too, so `vault lock --force`
+        sent it SIGTERM, where `main`'s /proc reading took it for a later process and signalled nothing. It started
+        after the link was made and its command line does not name the profile: it is not signalled, the profile
+        stays in use and nothing is unmounted."""
+        prof = self.make()
+        tool = self.hold_parentlock(prof.path)
+        self.lock_naming(prof, tool.pid, made=time.time() - 3600)  # the crashed engine's link, older than the tool
+        self.assertEqual(prof.running_pid(), tool.pid)  # in use
+        with self.assertRaisesRegex(profile.ProfileInUse, "not signalled") as ctx:
+            self.force_lock(prof, wait=2)
+        self.assertIsNone(tool.poll(), "the tool was signalled")
+        self.assertIn(str(tool.pid), str(ctx.exception))
+
+    def test_force_lock_locks_a_profile_whose_engine_exits_while_it_is_looked_at(self):
+        """#1142 review, round 3: the engine removes its link before it lets its lock go. A `vault lock --force` that
+        saw the holder and then no link refused ("not signalled") and left the volume mounted, where `main` signalled
+        the exiting engine and locked. The profile is looked at once more: no engine any more, so it is locked and
+        nothing is signalled."""
+        prof = self.make()
+        engine = self.hold_parentlock(prof.path, "--profile", str(prof.path))
+        self.lock_naming(prof, engine.pid, made=time.time())
+        real = profile.Profile.running_pid
+        looks = []
+
+        def running_pid(this, *args, **kwargs):
+            found = real(this, *args, **kwargs)
+            looks.append(found)
+            if len(looks) == 1:  # the engine ends right after the first look: its link first
+                (prof.path / "lock").unlink()
+                engine.stdin.close()
+            return found
+
+        with mock.patch.object(profile.Profile, "running_pid", running_pid), mock.patch.object(os, "kill") as kill:
+            box = self.force_lock(prof, wait=2)
+        self.assertEqual(looks[:2], [engine.pid, None])
+        kill.assert_not_called()
+        box.unmount.assert_called_once_with(strict=True, unless=None)
+
+    def test_the_link_and_the_engine_lock_are_read_in_the_same_folder(self):
+        """#1142 review, round 3: `running_pid()` read the link by P's path and then opened P again for the engine's
+        lock, so a folder moved to P in between (by another process of the user) paired this folder's link, naming its
+        live engine, with that folder's free `.parentlock`: no engine, and an interrupted protection's undo could
+        remove the folder its engine still uses once it is back. `main` read the link's PID from /proc and kept it.
+        Both are read through one handle on the folder now."""
+        prof = self.make()
+        replacement = prof.path.parent / "replacement"
+        replacement.mkdir()
+        (replacement / ".parentlock").write_bytes(b"")  # free
+        engine = self.hold_parentlock(prof.path, "--profile", str(prof.path))
+        self.lock_naming(prof, engine.pid, made=time.time())
+        real = os.readlink
+        moved = []
+
+        def readlink(path, *args, **kwargs):
+            target = real(path, *args, **kwargs)
+            if not moved and os.fspath(path).endswith("lock") and not os.fspath(path).startswith("/proc/"):
+                moved.append(True)  # right after the link is read, the replacement is put at P
+                os.rename(prof.path, prof.path.with_name("moved"))
+                os.rename(replacement, prof.path)
+            return target
+
+        with mock.patch.object(os, "readlink", readlink):
+            found = prof.running_pid()
+        os.rename(prof.path, replacement)
+        os.rename(prof.path.with_name("moved"), prof.path)
+        self.assertEqual(moved, [True])
+        self.assertEqual(found, engine.pid)
+        self.assertEqual(prof.running_pid(), engine.pid)
 
     def test_delete_only_inside_profiles_root(self):
         prof = self.make("temp")

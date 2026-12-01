@@ -239,18 +239,6 @@ def parentlock_holder(folder: int) -> tuple[bool, int | None] | None:
     return (True, pid)
 
 
-def _engine_lock(profile_dir: Path) -> tuple[bool, int | None] | None:
-    """`parentlock_holder` for the profile folder at `profile_dir`; None when the folder cannot be opened."""
-    try:
-        folder = os.open(profile_dir, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        return parentlock_holder(folder)
-    finally:
-        os.close(folder)
-
-
 def _stat_fields(pid: int) -> list[str]:
     """The fields of /proc/<pid>/stat after the command name (field 3, the state, comes first). The name is the
     process's own and need not be UTF-8; what follows it is ASCII."""
@@ -385,7 +373,21 @@ class Profile:
         being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none.
         """
         lock = self.path / "lock"
-        pid = self.lock_link_pid(strict=strict)
+        # The link and the engine's lock are read in the same folder, through one handle: a folder moved to P in
+        # between does not pair this folder's link with that one's free lock (#1142 review, round 3). A folder that
+        # cannot be opened otherwise (no permission, a link loop) is read as before, by its path, and from /proc.
+        try:
+            folder: int | None = os.open(self.path, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            folder = None
+        try:
+            pid = self._link_pid(folder, strict=strict)
+            held = parentlock_holder(folder) if pid is not None and folder is not None else None
+        finally:
+            if folder is not None:
+                os.close(folder)
         if pid is None:
             return None
         # The engine's own lock answers first (#1083): nobody holds P/.parentlock, so no engine has this profile,
@@ -397,7 +399,6 @@ class Profile:
         # lock cannot be read is the process read from /proc, as below, and so is it when the lock held there is not
         # one this folder's engine takes (a read lock, part of the file, an open-file-description lock, a hard link:
         # #1142 review).
-        held = _engine_lock(self.path)
         if held is not None and held[1] is not None:
             return (held[1] or pid) if held[0] else None
         try:
@@ -417,8 +418,23 @@ class Profile:
     def lock_link_pid(self, *, strict: bool = False) -> int | None:
         """The PID the engine's `+` lock link names, as it is written (nothing is read from /proc or asked of
         `.parentlock`), or None: no link, not a link, not an engine's, or PID 0. `strict` as in `running_pid`."""
+        return self._link_pid(None, strict=strict)
+
+    def may_signal(self, pid: int) -> bool:
+        """Whether `pid`, which `running_pid()` gave, may be sent a signal as this profile's engine
+        (`nulavio vault lock --force`): the engine's `+` link names it too, and /proc does not show it as a later process
+        that got a crashed engine's PID (`_reused_pid`: started after that link was made, and not this profile's engine
+        by its command line). An engine takes its `.parentlock` lock before it makes the link, so a holder that started
+        after the link is not the engine that made it; when a clock step or a renamed engine misleads that reading,
+        nothing is signalled, the safe side. So `--force` signals no process that the /proc reading takes for gone
+        (#1142 review, rounds 2 and 3)."""
+        return pid == self.lock_link_pid() and not _reused_pid(pid, self.path / "lock", self.path)
+
+    def _link_pid(self, folder: int | None, *, strict: bool) -> int | None:
+        """`lock_link_pid`, with the link read through `folder`, a handle on the profile folder, or by its path when
+        None."""
         try:
-            target = os.readlink(self.path / "lock")
+            target = os.readlink("lock", dir_fd=folder) if folder is not None else os.readlink(self.path / "lock")
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
