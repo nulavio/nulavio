@@ -46,11 +46,15 @@ HANDLE = re.compile(
 )
 
 
-# Where a bare URL GitHub links by itself starts, as its renderer read them on 2026-11-30 (#1088): "http(s)://"
-# in any ASCII case, not after an ASCII letter or digit, "www." in lowercase only, at the start or after a space
-# or "*_~(", then a letter or digit ("https://éx" is linked too). "ftp://" is not linked. No re.IGNORECASE: it
-# folds the long s into "s" and the Kelvin sign into "k", and GitHub links neither "httpſ://" nor "WWW.".
-URL = re.compile(r"(?:(?<![A-Za-z0-9])[Hh][Tt][Tt][Pp][Ss]?://|(?<![^\s*_~(])www\.)[^\W_]")
+# Where a bare URL GitHub links by itself starts, as test renders through its markdown API read them on
+# 2026-11-30 (#1088). "http(s)://" in any ASCII case: GitHub looks back over ASCII letters only for the scheme,
+# so "xhttps://" is no link while "1https://", "_https://" and "éhttps://" link from "https". "www." in lowercase
+# only, at the start or after a space or "*_~(". "ftp://" is not linked. No re.IGNORECASE: it folds the long s
+# into "s" and the Kelvin sign into "k", and GitHub links neither "httpſ://" nor "WWW.".
+# Here the first character after either must be a letter or digit ("https://éx" too). GitHub is wider: after
+# "://" it also takes a symbol or a mark ("https://☃x", "https://" + U+0300, but no punctuation or space), and
+# after "www." anything but a space ("www.-x", "www.¿x"). Those are left as text here, as on main.
+URL = re.compile(r"(?:(?<![A-Za-z])[Hh][Tt][Tt][Pp][Ss]?://|(?<![^\s*_~(])www\.)[^\W_]")
 ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
 
 

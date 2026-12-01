@@ -212,6 +212,11 @@ class ReleaseNotesTest(unittest.TestCase):
             "https://éx.invalid/g_h and HtTpS://example.invalid/i_j": "httpſ://example.invalid/a\\_b, WWW.example."
             "invalid/c\\_d, ſ[https://example.invalid/e\\_f](<https://example.invalid/e_f>), [https://éx.invalid/g\\_h]"
             "(<https://éx.invalid/g_h>) and [HtTpS://example.invalid/i\\_j](<HtTpS://example.invalid/i_j>)",
+            # GitHub looks back over ASCII letters only for the scheme: a digit or "_" before "https" is no part
+            # of it, so the link starts at "https" ("xhttps://" above is no link).
+            "docs: 1https://example.invalid/a_b, a1https://example.invalid/c_d and _https://example.invalid/e_f": "1["
+            "https://example.invalid/a\\_b](<https://example.invalid/a_b>), a1[https://example.invalid/c\\_d](<https://"
+            "example.invalid/c_d>) and \\_[https://example.invalid/e\\_f](<https://example.invalid/e_f>)",
         }
         for subject in subjects:
             self.commit(subject)
