@@ -22,6 +22,8 @@ Steps:
 
 Only throwaway data is used. The report is printed as JSON, and saved with the
 popup captures and, at a failure, a picture of the X screen in --artifacts.
+report.json is replaced through a new file in that folder, so saving it needs a
+folder that can take new files; the printed report does not.
 """
 
 from __future__ import annotations
@@ -779,36 +781,84 @@ def passed(steps: dict) -> bool:
     )
 
 
+ACCESS_ACL = "system.posix_acl_access"  # the xattr that holds a file's POSIX access ACL on Linux
+
+
+def copy_access_acl(source: Path, fd: int) -> None:
+    """Gives the file open at `fd` the access ACL of `source`, or none when `source` has none: a staged file can inherit
+    one from its folder's default ACL. A file system without ACLs has nothing to copy."""
+    try:
+        acl = os.getxattr(source, ACCESS_ACL, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        acl = None
+    if acl is not None:
+        os.setxattr(fd, ACCESS_ACL, acl)
+        return
+    try:
+        os.removexattr(fd, ACCESS_ACL)
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+
+
 def write_atomically(path: Path, text: str) -> BaseException | None:
     """Writes `text` to `path` whole or not at all (#1065): into a temporary file in the same folder, synced, then
     renamed onto `path`. A write that fails or that an interruption ends removes that file and leaves `path` as it was:
-    absent, or a complete earlier report.
+    absent, or a complete earlier report. The folder must therefore be able to take a new file: one that cannot fails
+    here, into report_write_error, and the step runs as before (round 2 of #1118).
 
-    It keeps what the in-place write did: a report that is a regular file and cannot be written is not replaced
-    (PermissionError), and one that can keeps its mode; a new one gets 0666 less the umask, since CI uploads it as
-    another user than the step's. The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an
-    entry already there, a link or a file of another run sharing the folder, is never opened (round 1 of #1118).
+    The earlier entry at `path` decides the rest (rounds 1 and 2 of #1118):
+    - none: the new report gets 0666 less the umask, since CI uploads it as another user than the step's;
+    - a regular file: it is replaced only when it is writable, and the new one keeps its owner, group, mode and access
+      ACL. One whose owner or group cannot be kept (a report of another user, writable through its group) is left as
+      it is: PermissionError. The temporary file is 0600 until its data is written. Not kept: hard links, other
+      extended attributes, the inode;
+    - anything else (a link, a folder, a FIFO): left as it is, neither followed nor replaced.
+    The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an entry already there, a link or a
+    file of another run sharing the folder, is never opened.
 
-    The rename publishes the report. An interruption of the folder's sync after it is returned, not raised: the caller
-    raises it after printing the report, which is not a failed write."""
+    The rename publishes the report. An interruption once it is done (found by the temporary file's inode now being
+    `path`'s) is returned, not raised: the caller raises it after printing the report, which is not a failed write."""
     data = text.encode("utf-8")  # before any file exists: an encoding error leaves nothing behind
     try:
         earlier = os.lstat(path)
     except FileNotFoundError:
         earlier = None
-    if earlier is not None and stat.S_ISREG(earlier.st_mode) and not os.access(path, os.W_OK):
+    if earlier is not None and not stat.S_ISREG(earlier.st_mode):
+        raise FileExistsError(errno.EEXIST, "report.json is not a regular file: it is left as it is", str(path))
+    if earlier is not None and not os.access(path, os.W_OK):
         raise PermissionError(errno.EACCES, "report.json is read-only: it is left as it is", str(path))
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.part")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        if earlier is not None and stat.S_ISREG(earlier.st_mode):
+        fd = os.open(temporary, flags, 0o666 if earlier is None else 0o600)
+    except PermissionError as exc:
+        said = "the --artifacts folder cannot take the new file that replaces report.json"
+        raise PermissionError(errno.EACCES, said, str(path.parent)) from exc
+    staged = handle = None
+    try:
+        staged = os.fstat(fd)
+        handle = os.fdopen(fd, "wb")
+        if earlier is not None and (staged.st_uid, staged.st_gid) != (earlier.st_uid, earlier.st_gid):
+            os.fchown(fd, earlier.st_uid, earlier.st_gid)  # while it is still 0600
+        handle.write(data)
+        handle.flush()
+        if earlier is not None:
+            copy_access_acl(path, fd)
             os.fchmod(fd, stat.S_IMODE(earlier.st_mode))
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        os.fsync(fd)
+        handle.close()
         os.replace(temporary, path)
-    except BaseException:
+    except BaseException as exc:
+        with contextlib.suppress(OSError):
+            if handle is None:
+                os.close(fd)  # fdopen never took it
+            else:
+                handle.close()
+        if staged is not None and published(path, staged):
+            return exc
         with contextlib.suppress(OSError):
             temporary.unlink()
         raise
@@ -824,6 +874,15 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
     except BaseException as exc:  # the report is already published
         return exc
     return None
+
+
+def published(path: Path, staged: os.stat_result) -> bool:
+    """Whether the file at `path` is the staged one: the rename has happened."""
+    try:
+        now = os.lstat(path)
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino) == (staged.st_dev, staged.st_ino)
 
 
 def main() -> int:
@@ -853,10 +912,6 @@ def main() -> int:
             if args.artifacts is None:
                 args.artifacts = Path(tempfile.gettempdir()) / "kpx-artifacts"
             args.artifacts.mkdir(parents=True, exist_ok=True)
-            # report.json is replaced through a new file beside it (#1065), and the pictures are new files too: a
-            # folder that cannot take one fails here, with its reason, not at the report (round 1 of #1118).
-            if not os.access(args.artifacts, os.W_OK | os.X_OK):
-                raise PermissionError(errno.EACCES, "the --artifacts folder cannot take new files", str(args.artifacts))
             work = Path(tempfile.mkdtemp(prefix="nulavio-kpx-"))
             # A desktop session always has XDG_RUNTIME_DIR (KeePassXC puts its browser
             # socket there). Containers usually do not; give KeePassXC and the browser
