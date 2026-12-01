@@ -15,7 +15,7 @@ Everything Nulavio pins, except the Firefox engine, and how it stays current. Th
 | Extensions | `browser/distribution/extensions.lock.json` | version and SHA-256 | `scripts/upstream/refresh_extensions_lock.py`, with review; it also re-copies uBlock Origin's list registry (`browser/distribution/ublock-origin/`), which new profiles start from | the daily watch: Mozilla's blocklist, a replaced or removed file for the pinned version, a published security advisory of the extension's repository that covers the pin, more than 30 days since AMO first published a newer version |
 | Security scanners | `scripts/security/fetch_tools.sh` | version and SHA-256 | by hand ([code scanning](code-scanning.md#updating-a-tool)) | none yet: read the tool's advisories when bumping it (next steps) |
 
-Not pinned by hash, on purpose: libsodium, gocryptfs and fuse3 on the CI runner, the JDK and the Android SDK of the runner image, and the packages `dnf` and `apt` install inside the images. They are signed distribution packages.
+Not pinned by hash, on purpose: libsodium, gocryptfs, fuse3 and Pillow (`python3-pil`, for the site-capture tests, #1104) on the CI runner, the JDK and the Android SDK of the runner image, and the packages `dnf` and `apt` install inside the images. They are signed distribution packages.
 
 The lockfiles make any change to what the APK contains visible in review. Locking is strict: a lockfile that does not match the build fails it (the Android lint tasks resolve both locked classpaths, so the `companion` CI job catches it), and `tests/unit/test_dependency_pins.py` fails earlier, without Gradle, when a version in a build file differs from its lockfile or is missing from the verification metadata.
 

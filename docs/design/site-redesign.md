@@ -2,6 +2,8 @@
 
 Status: phase 1, 2026-11-27 ([#173](https://github.com/nulavio/nulavio/issues/173)). This document and the recording pipeline are done; the pages are not changed yet. Phase 2 rebuilds the pages on the brand chosen in [#175](https://github.com/nulavio/nulavio/issues/175) (proposal A) once that lands, and adds `media-src 'self'` to the site's policy. The maintainer's decision of 2026-11-27: start now, in parallel, without waiting for the Orion features ([#172](https://github.com/nulavio/nulavio/issues/172)); show what exists today with real recordings, and leave room for #172's features as they ship.
 
+**Changed by the maintainer's decisions of 2026-11-28 and 2026-11-30** ([site-landing-adiante.md](site-landing-adiante.md)): the landing no longer keeps its order and ids nor a media slot per feature. It is short, carries no technical data and no recorded scene; the scenes, the full comparison and the captures' provenance are on the engineering pages, and the policy also allows `font-src 'self'` for the brand's face. The motion rules, the media rules and the recording pipeline below hold as written.
+
 Still open, and the maintainer's: the moodboard and the two or three visual directions of #173's plan (steps 1 and 2), and the choice between them. This document fixes what holds whatever direction is chosen: the structure, the motion rules, the media rules, the budgets and the recording pipeline. It does not choose a look.
 
 ## What stays
