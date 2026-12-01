@@ -55,28 +55,168 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
     correction) moves it, and a live engine must never be taken for gone (autolock would
     unmount its profile). A process caught in the middle of exec shows an empty command line and
     is taken for another one: the engine that made the lock is past that point (#280).
+
+    An engine executable (`ENGINE_NAMES`) is taken for this profile's engine unless it shows it is not (#1052): a
+    browser's child process (`-contentproc`: the engine that made the lock is its parent, never a child), or the engine
+    of another profile (`_another_profiles_engine`: its command line names that folder, whose own lock names it and was
+    made after it started). One
+    that names no profile (started by the engine's own start-up chooser, or on its default profile) or a path that
+    cannot be told apart from this one stays the engine: a Firefox or Nulavio of another profile started that way
+    still holds the undo of an interrupted protection back until it exits.
     """
-    if not _started_after(pid, lock):
+    try:
+        started = _start_time(pid)  # read once, for this profile's lock and another's (#1074 review)
+    except (OSError, ValueError, IndexError):
+        return False
+    if not _started_after(started, lock):
         return False
     try:
-        if Path(os.readlink(f"/proc/{pid}/exe")).name in ENGINE_NAMES:
-            return False
+        exe = _executable_path(pid)
         # Read as paths are: a profile directory whose name is not UTF-8 keeps its bytes (#942).
-        if str(profile_dir) in os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).split("\0"):
-            return False
+        argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).split("\0")
     except OSError:
         return False
-    return True
+    if Path(exe).name in ENGINE_NAMES:
+        return _engine_child(argv, exe, pid) or _another_profiles_engine(argv, profile_dir, pid, started)
+    # Any other executable is this profile's when it names the folder, as an argument or by `--profile=` (#1074 review).
+    return str(profile_dir) not in argv and _profile_argument(argv) != str(profile_dir)
 
 
-def _started_after(pid: int, lock: Path) -> bool:
-    """Whether process `pid` started after the lock was made (by the wall clock)."""
+_DELETED = " (deleted)"
+
+
+def _executable_path(pid: int) -> str:
+    """The path of process `pid`'s executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable
+    was replaced (a package update) while the process ran, and is taken off, unless the file of that literal name is
+    the process's executable (compared as files): an executable whose own name ends so. A file of that name beside a
+    replaced executable is not (#1074 review)."""
+    exe = f"/proc/{pid}/exe"
+    target = os.readlink(exe)
+    if target.endswith(_DELETED):
+        try:
+            literal, running = os.stat(target), os.stat(exe)
+            if (literal.st_dev, literal.st_ino) == (running.st_dev, running.st_ino):
+                return target
+        except OSError:
+            pass
+        return target.removesuffix(_DELETED)
+    return target
+
+
+def _engine_child(argv: list[str], exe: str, pid: int) -> bool:
+    """Whether an engine's command line is one of its child processes' (content, the fork server's), never the
+    parent that holds a profile's lock. The engine starts them as `<executable> -contentproc ...`, by its own
+    executable's path (GetPathToBinary, from /proc/self/exe); a child forked by the fork server rewrites its title to
+    that same line, as one string with nothing after it (SetProcessTitle), which is no file. So the one string starts
+    with `exe`, the process's executable, and " -contentproc ": an engine run by another path (relative, removed, in a
+    folder whose name holds " -contentproc ") is not one (#1074 review). The title alone is not enough: an engine run
+    with no argument by a file of that very name, removed since, shows the same one string. A fork server's child was
+    forked and never ran exec (`_forked_without_exec`); an engine that holds a lock ran it (#1074 review, round 3)."""
+    if len(argv) > 1 and argv[1] == "-contentproc":
+        return True
+    title = argv[0]
+    return (
+        f"{title} ".startswith(f"{exe} -contentproc ")
+        and not any(argv[1:])
+        and not os.path.lexists(title)
+        and _forked_without_exec(pid)
+    )
+
+
+_PF_FORKNOEXEC = 0x40  # include/linux/sched.h: forked but did not exec
+
+
+def _forked_without_exec(pid: int) -> bool:
+    """Whether process `pid` was forked and has not run exec since (PF_FORKNOEXEC in the flags of /proc/<pid>/stat,
+    field 9): a fork server's child is, an engine started from a command line is not. Unreadable, it is not: the
+    process stays the engine."""
     try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        started_ticks = int(fields[19])  # field 22, starttime, in clock ticks after boot
-        uptime = float(Path("/proc/uptime").read_text().split()[0])
-        started = time.time() - uptime + started_ticks / os.sysconf("SC_CLK_TCK")
+        return bool(int(_stat_fields(pid)[6]) & _PF_FORKNOEXEC)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _profile_argument(argv: list[str]) -> str | None:
+    """The folder an engine's command line opens, as the engine reads it (CheckArg in CmdLineAndEnvUtils.h): the
+    first `-profile` or `--profile` in any case, with its value in the next argument or after `=`; None without one."""
+    for i, arg in enumerate(argv[1:], start=1):
+        if not arg.startswith("-"):
+            continue
+        option = arg[2:] if arg.startswith("--") else arg[1:]
+        name, eq, value = option.partition("=")
+        if name.lower() != "profile":
+            continue
+        if eq:
+            return value
+        following = argv[i + 1] if i + 1 < len(argv) else ""
+        return following if following and not following.startswith("-") else None
+    return None
+
+
+def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, started: float) -> bool:
+    """Whether process `pid`, started at `started`, is the engine of another profile than `profile_dir`: its command
+    line opens an existing folder (an absolute path) that is not this one (compared as files, so a link or another
+    spelling of this folder is this one), and that folder's own lock names `pid` and was made after it started (with the
+    same slack as `_started_after`). The command line alone is not enough (#1074 review): a link it names may lead to
+    another folder now than when the engine started, and an engine restarted with XRE_PROFILE_PATH runs that profile
+    whatever its command line says. The PID alone is not either: that folder's lock may be a stale one, made by the
+    crashed process that had the PID before. The folder is opened once, and its lock read in what was opened: a link
+    retargeted meanwhile does not change which folder's lock it is. The lock is the same entry (inode and time) before
+    and after its PID is read: a lock replaced meanwhile would give the PID of the old one and the time of the new one,
+    which neither has alone (#1074 review). Anything less certain (no profile named, a relative path, one that cannot be
+    read, a lock that names another process or is older than it, a time that cannot be read) is not."""
+    named = _profile_argument(argv)
+    if not named or not os.path.isabs(named):
+        return False
+    try:
+        folder = os.open(named, os.O_PATH | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:
+        there, mine = os.fstat(folder), os.stat(profile_dir)
+        if (there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino):
+            return False
+        made = os.stat("lock", dir_fd=folder, follow_symlinks=False)
+        match = re.search(r":\+(\d+)$", os.readlink("lock", dir_fd=folder))
+        again = os.stat("lock", dir_fd=folder, follow_symlinks=False)
+    except OSError:
+        return False
+    finally:
+        os.close(folder)
+    if (made.st_ino, made.st_mtime_ns) != (again.st_ino, again.st_mtime_ns):
+        return False  # replaced while it was read
+    return bool(match) and int(match.group(1)) == pid and started <= made.st_mtime + 2.0
+
+
+def _stat_fields(pid: int) -> list[str]:
+    """The fields of /proc/<pid>/stat after the command name (field 3, the state, comes first). The name is the
+    process's own and need not be UTF-8; what follows it is ASCII."""
+    return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
+
+
+def _start_time(pid: int) -> float:
+    """When process `pid` started, in seconds since the epoch by the wall clock now; raises what reading /proc raises."""
+    started_ticks = int(_stat_fields(pid)[19])  # field 22, starttime, in clock ticks after boot
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    return time.time() - uptime + started_ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _started_after(started: float, lock: Path) -> bool:
+    """Whether a process that started at `started` (`_start_time`) started after the lock was made (by the wall
+    clock)."""
+    try:
         return started > os.lstat(lock).st_mtime + 2.0  # slack for clock rounding
+    except OSError:
+        return False
+
+
+def _exited(pid: int) -> bool:
+    """Whether `pid` has exited and is only waiting for its parent to reap it (a zombie, state Z): an engine that
+    crashed is one until then, and holds nothing (#1052). A thread-group leader that ended while other threads of
+    its process still run shows Z too; that process is not gone, and its thread count (field 20) says so."""
+    try:
+        fields = _stat_fields(pid)
+        return fields[0] == "Z" and int(fields[17]) <= 1
     except (OSError, ValueError, IndexError):
         return False
 
@@ -203,6 +343,8 @@ class Profile:
             return None  # a PID no process can have: a damaged lock (#675)
         except PermissionError:
             return pid
+        if _exited(pid):
+            return None  # the engine crashed and was not reaped yet (#1052)
         if _reused_pid(pid, lock, self.path):
             return None  # the engine is gone and another process got its PID (audit V7)
         return pid
