@@ -39,6 +39,9 @@ Mutations each test below must catch (rerun them after a change to the scripts):
  10. (#1102, round 2) check_rpm.sh: dnf's stdout from the package's install replayed into the log when it worked, or
      left out of the failure's excerpt
  11. (#1102, round 2) in this file's stand-ins: a STUB_FAILS or STUB_CUT exported in the shell reaching the cases
+ 12. (#1102, round 3) EveryCallTest: dnf's stdout kept apart (`>"$dnf_out" 2>"$dnf_log"`) in a script other than
+     check_rpm.sh, such as sign_repo.sh or make_rpm.sh; or check_rpm.sh's failure excerpt reduced to
+     `tail -n 25 "$dnf_log"`, without its stdout
 """
 
 from __future__ import annotations
@@ -752,10 +755,14 @@ class EveryCallTest(Retried):
                     self.assertIn('"${net[@]}"', part, statement)
                     self.assertNotIn("/dev/null", statement, statement)
                     tool = "apt" if "apt-get" in part else "dnf"
-                    # Both streams in the log; or (check_rpm.sh's package install) stdout beside it, for the failure.
-                    self.assertRegex(statement, rf'"\${tool}_log" 2>&1|>"\${tool}_out" 2>"\${tool}_log"', statement)
-                    said = re.search(r'apt_said \d+|tail -n \d+ "\$dnf_log"|cat "\$dnf_out" "\$dnf_log" \| tail -n \d+',
-                                     statement)  # fmt: skip
+                    if re.search(rf'>"\${tool}_out" 2>"\${tool}_log"', statement):
+                        # Only check_rpm.sh's install of the package keeps dnf's stdout apart (#1102, round 2), and
+                        # only with both files in the failure's excerpt.
+                        self.assertEqual(path, "scripts/release/check_rpm.sh", statement)
+                        self.assertRegex(statement, r'cat "\$dnf_out" "\$dnf_log" \| tail -n \d+', statement)
+                        continue
+                    self.assertIn(f'"${tool}_log" 2>&1', statement, statement)  # both streams in the log
+                    said = re.search(r'apt_said \d+|tail -n \d+ "\$dnf_log"', statement)
                     self.assertTrue(said, statement)
 
 
