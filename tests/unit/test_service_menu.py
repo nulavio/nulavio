@@ -67,10 +67,11 @@ function menuItems() {
   return items;
 }
 
-function life({ hold = false } = {}) {
+function life({ hold = false, holdChecks = false } = {}) {
   const calls = [];
   const timers = [];
   const answers = []; // menu() calls held for the driver
+  const checks = []; // check() calls held for the driver
   const on = {};
   const listen = name => ({ addListener(fn) { on[name] = fn; } });
   const browser = {
@@ -107,6 +108,7 @@ function life({ hold = false } = {}) {
       },
       async heldMenuIds() { return [...menus.keys()].filter(id => typeof id === "string" && id.startsWith(PREFIX)); },
       async check(itemId, target, tabId) {
+        if (holdChecks) { await new Promise(resolve => checks.push(resolve)); }
         const item = menuItems().find(each => each.id === itemId);
         if (!item) { return { usable: false, reason: "not-found" }; }
         if (tabId === PRIVATE_TAB) { return { usable: false, reason: "off-in-private", hidden: true }; }
@@ -136,6 +138,9 @@ function life({ hold = false } = {}) {
     pending: () => answers.length,
     // The latest call's answer first: a drawing that started later must not finish before an earlier one.
     releaseLast: async () => { answers.pop()?.(); await settle(); },
+    checking: () => checks.length,
+    releaseChecks: async () => { while (checks.length) { checks.shift()(); await settle(); } },
+    refreshed: () => calls.some(call => call[0] === "refresh"),
     // The list changed while this page lives: the module's event, then the drawing it calls for.
     change: async list => { services = list; on.changed?.(); for (const fn of timers.splice(0)) { fn(); } await settle(); },
     show: async (contexts, { pageUrl = "https://news.example/", tabId = 1 } = {}) => {
@@ -228,7 +233,34 @@ const out = {};
   const before = { ...menus.get(itemFor("Translate page with Google Translate - menuServiceReason_private_address")) };
   const woken = life();
   await woken.show(["page"]);
-  out.stale = { before, after: menus.get(itemFor("Translate page with Google Translate")) ?? null, held: held() };
+  out.stale = {
+    before, after: menus.get(itemFor("Translate page with Google Translate")) ?? null, held: held(), refreshed: woken.refreshed(),
+  };
+}
+
+// A service added while the page was suspended: the menu that wakes the page showed only the earlier items, and the
+// drawing made the new one, so the open menu is drawn again with it.
+{
+  fresh([google]);
+  life();
+  await settle();
+  services = [google, deepl];
+  const woken = life();
+  await woken.show(["selection"]);
+  out.added = { held: held(), refreshed: woken.refreshed() };
+}
+
+// A drawing due while an open menu's items are being checked: it waits for that menu, whose update then ends.
+{
+  fresh([deepl, google]);
+  const page = life({ holdChecks: true });
+  await settle();
+  const showing = page.show(["selection"], { tabId: PRIVATE_TAB }).then(() => null, error => String(error));
+  await settle();
+  const checking = page.checking();
+  await page.change([google]); // Settings removed DeepL while the menu is open
+  await page.releaseChecks();
+  out.during = { error: await showing, checking, held: held(), visible: [...menus.values()].map(m => m.visible) };
 }
 
 // A menu in a private window wakes the page: the items an earlier page drew are hidden there, as the module says.
@@ -327,6 +359,29 @@ class ServiceMenuLivesTest(unittest.TestCase):
         self.assertEqual(
             stale["held"], ["Translate page with Google Translate", "Translate selection with Google Translate"], stale
         )
+        # The open menu showed the earlier page's disabled item, made again with the same id: it is drawn again.
+        self.assertTrue(stale["refreshed"], stale)
+
+    def test_a_service_added_while_the_page_slept_reaches_the_menu_that_wakes_it(self):
+        added = self.out["added"]
+        self.assertEqual(
+            added["held"],
+            [
+                "Translate page with Google Translate",
+                "Translate selection with DeepL",
+                "Translate selection with Google Translate",
+            ],
+            added,
+        )
+        self.assertTrue(added["refreshed"], added)
+
+    def test_a_drawing_due_while_a_menu_is_checked_waits_for_it(self):
+        during = self.out["during"]
+        self.assertEqual(during["checking"], 1, during)  # the menu's update had started
+        self.assertIsNone(during["error"], during)  # it ended, though the list changed meanwhile
+        self.assertEqual(
+            during["held"], ["Translate page with Google Translate", "Translate selection with Google Translate"], during
+        )
 
     def test_a_private_window_s_menu_that_wakes_the_page_hides_the_items(self):
         self.assertEqual(self.out["private"], [False])
@@ -343,6 +398,31 @@ class ServiceMenuLivesTest(unittest.TestCase):
             overlap["held"], ["Translate page with Google Translate", "Translate selection with Google Translate"], overlap
         )
         self.assertEqual(overlap["waiting"], 1, overlap)  # the second drawing asks only once the first is done (#443)
+
+
+@requires_node
+class ServiceNameTest(unittest.TestCase):
+    """A custom service's name becomes part of its menu item's id, which background.js encodes for the menus."""
+
+    def test_a_saved_name_with_a_lone_surrogate_still_makes_an_id_the_page_can_encode(self):
+        module = MODULE.read_text(encoding="utf-8")
+        start = module.index("function normalizeName(raw) {")
+        source = module[start : module.index("\n}\n", start) + 3]
+        script = (
+            "const fail = code => { throw new Error(code); };\n"
+            + source
+            + "\nconst name = normalizeName(JSON.parse(process.argv[1]));"
+            + "\nconsole.log(JSON.stringify([name, decodeURIComponent(encodeURIComponent(`custom:${name}`))]));"
+        )
+        done = subprocess.run(
+            ["node", "--input-type=module", "-e", script, '"Mine \\ud800 one"'],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), ["Mine \ufffd one", "custom:Mine \ufffd one"])
 
 
 class ServiceMenuSourceTest(unittest.TestCase):

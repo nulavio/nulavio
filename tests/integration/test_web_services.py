@@ -304,6 +304,15 @@ class WebServicesTest(unittest.TestCase):
         for bad, code in (("http://lt.example.org/", "service-needs-https"), ("https://lt.example.org/?x=1", "invalid-url")):
             self.assertEqual(self.error("return SV.validateInstance(args[0]);", bad), code)
         self.assertEqual(self.ok("return SV.validateInstance('https://lt.example.org');"), "https://lt.example.org/")
+        # A saved name with a lone surrogate (a hand edit): the service stays, its name made well formed, so the Shell
+        # page can encode its items' ids (#1145), and the services after it are drawn too.
+        saved = '[{"key": "custom", "name": "Mine \\ud800", "selection": "https://t.example.org/?q={text}"}, {"key": "deepl"}]'
+        ids = self.ok(
+            "Services.prefs.setStringPref('nulavio.services.translate', args[0]);"
+            " return SV.NulavioServices.menu().map(item => encodeURIComponent(item.id));",
+            saved,
+        )
+        self.assertEqual(ids, [enc("translate-selection|custom:Mine \ufffd"), enc("translate-selection|deepl")])
 
     def test_03_each_service_gets_its_own_address(self):
         text = "Olá & mundo/?#"

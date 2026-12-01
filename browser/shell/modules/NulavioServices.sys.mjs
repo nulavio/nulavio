@@ -145,7 +145,8 @@ export function validateInstance(raw) {
 }
 
 function normalizeName(raw) {
-  const name = String(raw ?? "").trim().replace(/\s+/g, " ");
+  // Well formed: the name is part of the service's id, which background.js encodes into its menu items' ids (#1145).
+  const name = String(raw ?? "").toWellFormed().trim().replace(/\s+/g, " ");
   if (!name || name.length > 60 || /[\u0000-\u001f\u007f]/.test(name)) {
     fail("invalid-name");
   }

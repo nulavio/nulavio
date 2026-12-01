@@ -320,6 +320,7 @@ if (browser.nulavioAI && browser.omnibox) {
 const SERVICE_MENU = "nulavio-svc-";
 const serviceItems = new Map(); // menu id -> the module's item, for the menus shown while this page lives
 const serviceStates = new Map(); // menu id -> what the item shows now ({visible, enabled, title})
+let serviceDrawn = false; // the items were made again since a menu was last shown
 const serviceMenuId = item => `${SERVICE_MENU}${encodeURIComponent(item.id)}`;
 
 /** The module's item id a menu id names, or null for any other id (another menu's, or one an older Shell named). */
@@ -359,6 +360,7 @@ async function drawServiceMenus() {
       browser.menus.create({ id, title: serviceTitle(item), contexts: item.contexts }, () => made(void browser.runtime.lastError));
     });
   }
+  serviceDrawn = true;
 }
 
 // One drawing at a time, in order (#443): several settings changed together (a choice and its clean-up) must not leave
@@ -373,35 +375,43 @@ function redrawServiceMenus() {
   }, 100);
 }
 
+async function updateShownServices(info, tab) {
+  // Every item this menu's contexts call for, not only the ones the engine drew: an item hidden in a private
+  // window is not drawn anywhere until it is made visible again here.
+  const shown = [...serviceItems.keys()].filter(id => serviceItems.get(id).contexts.some(context => info.contexts.includes(context)));
+  // Items made again since the last menu shown (a woken page's, or a changed list's): this menu may show the ones
+  // before (removed since, or an earlier page's state under the same id) and lack one added. It is drawn again.
+  let changed = serviceDrawn;
+  serviceDrawn = false;
+  // Otherwise only an item whose state changes is updated, and the menu drawn again only then: an open menu drawn
+  // again replaces its items under the pointer.
+  for (const id of tab ? shown : []) {
+    const item = serviceItems.get(id);
+    const target = info.pageUrl ?? "";
+    const verdict = await browser.nulavioServices.check(item.id, target, tab.id).catch(() => ({ usable: false, reason: "not-found", hidden: true }));
+    const next = { visible: !verdict.hidden, enabled: verdict.usable, title: serviceTitle(item, verdict.usable ? null : verdict.reason) };
+    const now = serviceStates.get(id);
+    if (now && now.visible === next.visible && now.enabled === next.enabled && now.title === next.title) {
+      continue;
+    }
+    await browser.menus.update(id, next);
+    serviceStates.set(id, next);
+    changed = true;
+  }
+  if (changed) {
+    browser.menus.refresh();
+  }
+}
+
 if (browser.nulavioServices && browser.menus) {
   serviceDrawing = drawServiceMenus().catch(console.error);
   browser.nulavioServices.onChanged.addListener(redrawServiceMenus);
-  browser.menus.onShown.addListener(async (info, tab) => {
-    // A page woken by this menu has drawn nothing yet: the items on screen are an earlier page's, as it left them.
-    await serviceDrawing;
-    // Every item this menu's contexts call for, not only the ones the engine drew: an item hidden in a private
-    // window is not drawn anywhere until it is made visible again here.
-    const shown = [...serviceItems.keys()].filter(id => serviceItems.get(id).contexts.some(context => info.contexts.includes(context)));
-    // An item on screen that the drawing removed (an earlier page's): the menu is drawn again without it.
-    let changed = (info.menuIds ?? []).some(id => serviceItemId(id) !== null && !serviceItems.has(String(id)));
-    // Only an item whose state changes is updated, and the menu drawn again only then: an open menu drawn again
-    // replaces its items under the pointer.
-    for (const id of tab ? shown : []) {
-      const item = serviceItems.get(id);
-      const target = info.pageUrl ?? "";
-      const verdict = await browser.nulavioServices.check(item.id, target, tab.id).catch(() => ({ usable: false, reason: "not-found", hidden: true }));
-      const next = { visible: !verdict.hidden, enabled: verdict.usable, title: serviceTitle(item, verdict.usable ? null : verdict.reason) };
-      const now = serviceStates.get(id);
-      if (now && now.visible === next.visible && now.enabled === next.enabled && now.title === next.title) {
-        continue;
-      }
-      await browser.menus.update(id, next);
-      serviceStates.set(id, next);
-      changed = true;
-    }
-    if (changed) {
-      browser.menus.refresh();
-    }
+  browser.menus.onShown.addListener((info, tab) => {
+    // In the drawings' queue: a page woken by this menu has drawn nothing yet (the items on screen are an earlier
+    // page's, as it left them), and a drawing due while this menu's items are checked waits until they are.
+    const update = serviceDrawing.then(() => updateShownServices(info, tab));
+    serviceDrawing = update.catch(console.error);
+    return update;
   });
   browser.menus.onClicked.addListener((info, tab) => {
     // The item says which service and use; the module opens it only while that service is in the list (`check`).
