@@ -177,6 +177,14 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     if pid:
         if not force:
             raise profile.ProfileInUse(f"profile '{prof.name}' is open (pid {pid}); close it or use --force")
+        # Signalled only when the engine's two marks name it: the `.parentlock` holder and the `+` link the engine
+        # writes with its own PID. A holder the link does not name (another tool that took a lock of the engine's
+        # shape over a crash's link, or an engine starting, before it replaces that link) is left alone (#1142 review).
+        if pid != prof.lock_link_pid():
+            raise profile.ProfileInUse(
+                f"profile '{prof.name}' is held by pid {pid}, which its lock link does not name; it was not signalled: "
+                "close it, or try again in a moment"
+            )
         os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + wait
         while prof.running_pid() and time.monotonic() < deadline:

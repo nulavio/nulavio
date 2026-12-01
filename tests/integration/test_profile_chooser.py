@@ -814,6 +814,7 @@ class ProfileChooserTest(unittest.TestCase):
         later = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
         self.addCleanup(later.wait)
         self.addCleanup(later.kill)
+        self.addCleanup(later.stdin.close)  # its pipe too, not left to the garbage collector (#1142 review)
         self.assertTrue(
             harness.wait_until(
                 lambda: Path(f"/proc/{later.pid}/cmdline").read_bytes().startswith(os.fsencode(sys.executable)), timeout=10

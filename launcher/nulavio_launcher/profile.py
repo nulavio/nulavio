@@ -385,28 +385,18 @@ class Profile:
         being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none.
         """
         lock = self.path / "lock"
-        try:
-            target = os.readlink(lock)
-        except (FileNotFoundError, NotADirectoryError):
+        pid = self.lock_link_pid(strict=strict)
+        if pid is None:
             return None
-        except OSError as exc:
-            if strict and exc.errno != errno.EINVAL:  # EINVAL: there, and not a link
-                raise
-            return None
-        # Firefox on Linux: "<ip>:+<pid>"
-        match = re.search(r":\+(\d+)$", target)
-        if not match:
-            return None
-        pid = int(match.group(1))
-        if pid == 0:
-            return None  # os.kill(0, 0) asks about the launcher's own process group: a damaged lock (#675)
         # The engine's own lock answers first (#1083): nobody holds P/.parentlock, so no engine has this profile,
         # whatever process got the PID and whatever its command line says; someone does, so an engine has it, whatever
         # its executable's name or the spelling of P it was given. Its PID is then the holder's, as the kernel gives it
-        # (the link's, unless a later engine took the lock before it replaced a crashed one's link), or the link's
-        # when the holder is in a PID namespace this process cannot see (0). Only when that lock cannot be read is the
-        # process read from /proc, as below, and so is it when the lock held there is not one this folder's engine
-        # takes (a read lock, part of the file, an open-file-description lock, a hard link: #1142 review).
+        # (the link's, unless a later engine took the lock before it replaced a crashed one's link, or another process
+        # holds a lock of the engine's shape: `vault lock --force` signals only a holder the link names, #1142 review
+        # round 2), or the link's when the holder is in a PID namespace this process cannot see (0). Only when that
+        # lock cannot be read is the process read from /proc, as below, and so is it when the lock held there is not
+        # one this folder's engine takes (a read lock, part of the file, an open-file-description lock, a hard link:
+        # #1142 review).
         held = _engine_lock(self.path)
         if held is not None and held[1] is not None:
             return (held[1] or pid) if held[0] else None
@@ -422,6 +412,26 @@ class Profile:
             return None  # the engine crashed and was not reaped yet (#1052)
         if _reused_pid(pid, lock, self.path):
             return None  # the engine is gone and another process got its PID (audit V7)
+        return pid
+
+    def lock_link_pid(self, *, strict: bool = False) -> int | None:
+        """The PID the engine's `+` lock link names, as it is written (nothing is read from /proc or asked of
+        `.parentlock`), or None: no link, not a link, not an engine's, or PID 0. `strict` as in `running_pid`."""
+        try:
+            target = os.readlink(self.path / "lock")
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            if strict and exc.errno != errno.EINVAL:  # EINVAL: there, and not a link
+                raise
+            return None
+        # Firefox on Linux: "<ip>:+<pid>"
+        match = re.search(r":\+(\d+)$", target)
+        if not match:
+            return None
+        pid = int(match.group(1))
+        if pid == 0:
+            return None  # os.kill(0, 0) asks about the launcher's own process group: a damaged lock (#675)
         return pid
 
     def require_not_running(self) -> None:

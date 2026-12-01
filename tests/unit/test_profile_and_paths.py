@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -1094,7 +1095,8 @@ class ProfileTest(TempHome):
         """#1083: the lock link names a crashed engine's PID, now another process's (this one, which started before the
         link was made, so /proc reads it as the profile's), and a later engine holds .parentlock (it takes that lock
         before it replaces the link). The PID given is the holder's, as the kernel reports it: never the unrelated
-        process, which `nulavio vault lock --force` would signal (audit V7)."""
+        process, which `nulavio vault lock --force` would signal (audit V7; `--force` itself signals only a holder the
+        link names: test_force_lock_signals_only_a_holder_the_lock_link_names)."""
         prof = self.make()
         engine = self.hold_parentlock(prof.path)
         self.lock_naming(prof, os.getpid(), made=time.time() + 5)
@@ -1123,7 +1125,8 @@ class ProfileTest(TempHome):
         (prof.path / ".parentlock").touch(0o600)
         with mock.patch.object(profile.fcntl, "fcntl", side_effect=OSError(errno.ENOLCK, "no locks")):
             self.assertEqual(prof.running_pid(), os.getpid())
-            os.utime(lock, (time.time() - 3600,) * 2, follow_symlinks=False)  # made before this process: a later one
+            # Made before this process started, however long it has run (#1142 review, round 2): a later one.
+            os.utime(lock, (profile._start_time(os.getpid()) - 60,) * 2, follow_symlinks=False)
             self.assertIsNone(prof.running_pid())
         os.utime(lock, (time.time() + 5,) * 2, follow_symlinks=False)
         (prof.path / ".parentlock").unlink()
@@ -1215,6 +1218,33 @@ class ProfileTest(TempHome):
         engine.stdin.close()
         engine.wait(10)
         self.assertFalse(profile._another_profiles_engine(argv, mine, engine.pid, started))  # free, no link: not
+
+    def test_force_lock_signals_only_a_holder_the_lock_link_names(self):
+        """#1142 review, round 2: a crash left the lock link naming a dead PID, and another tool holds a lock of the
+        engine's shape on .parentlock (a maintenance script keeping browsers off the profile). `running_pid()` gives the
+        holder (the profile is in use), and `vault lock --force` sent it SIGTERM. It now signals only a holder the
+        engine's own link names too, and refuses otherwise, signalling nothing; an engine whose link names it is still
+        closed."""
+        from nulavio_launcher.vault import profiles
+
+        prof = self.make()
+        box = mock.Mock()
+        box.mounted.return_value = True
+        tool = self.hold_parentlock(prof.path)
+        self.lock_naming(prof, 999999999, made=time.time())  # the crashed engine's link: no such process here
+        self.assertEqual(prof.running_pid(), tool.pid)  # in use
+        with (
+            mock.patch.object(profiles, "container", return_value=box),
+            mock.patch.object(profiles, "_plain", return_value=False),
+        ):
+            with self.assertRaisesRegex(profile.ProfileInUse, "not signalled"):
+                profiles.lock(prof, force=True, wait=2)
+            self.assertIsNone(tool.poll(), "the tool was signalled")
+            box.unmount.assert_not_called()
+            self.lock_naming(prof, tool.pid, made=time.time())  # the engine's link names it: the engine
+            profiles.lock(prof, force=True, wait=10)
+            self.assertEqual(tool.wait(10), -signal.SIGTERM)
+            box.unmount.assert_called_once_with(strict=True)
 
     def test_delete_only_inside_profiles_root(self):
         prof = self.make("temp")
