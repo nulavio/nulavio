@@ -19,6 +19,7 @@ podman run --rm --security-opt label=disable -v "$here/sysdir_probe.py:/checks/s
     net=(--setopt=retries=10 --setopt=timeout=30)
     dnf_log=$(mktemp)
     dnf -y -q "${net[@]}" install /pkg/nulavio.rpm >"$dnf_log" 2>&1 || { echo "the package could not be installed with dnf:"; tail -n 25 "$dnf_log"; exit 1; }
+    cat "$dnf_log" >&2  # its warnings, when it worked, stay in the log of the step, as before #1102
     echo "installed: $(rpm -q nulavio)"
     # What the package recommends, as a desktop installs it with the package: each name is one Fedora has, and
     # the codec library the engine loads at run time is among them (#377).

@@ -35,6 +35,7 @@ Mutations each test below must catch (rerun them after a change to the scripts):
      environment; the spaced rerun's folder not kept short enough for gpg-agent's socket path
   8. (#1102) check_published.sh's dnf check: its excerpt of dnf's log dropped from the attempt's line, or dnf's output
      printed on success, where it would no longer be only the version
+  9. (#1102, round 1) check_rpm.sh: what dnf said about the package it installed no longer replayed into the log
 """
 
 from __future__ import annotations
@@ -514,7 +515,8 @@ class CheckRpmTest(Retried):
         cls.stubs = Stubs()
         cls.addClassCleanup(cls.stubs.close)  # also when the rest of this setup fails
         script(cls.stubs.jail / "rpm", RPM)  # this class's own jail: the recommends install reads them
-        (cls.stubs.jail / "xargs").symlink_to(os.path.abspath(shutil.which("xargs")))
+        for tool in ("xargs", "cat"):  # the recommends install; the replay of what an install that worked said
+            (cls.stubs.jail / tool).symlink_to(os.path.abspath(shutil.which(tool)))
         cls.rpm = cls.stubs.tmp / "nulavio-160.0-0.4.fc44.x86_64.rpm"
         cls.rpm.write_bytes(b"an rpm, as far as this check goes")
 
@@ -552,6 +554,14 @@ class CheckRpmTest(Retried):
         for call in calls:
             self.assert_dnf_retried(call)
         assert_only_stand_ins(self, self.stubs)
+
+    def test_what_dnf_says_about_a_package_it_installed_stays_in_the_log(self):  # mutation 9
+        """A warning from an install that worked reaches the step's log, as before #1102, before the next install
+        (which here fails, and reuses dnf's log file)."""
+        run = self.check(STUB_FAILS="after-local", STUB_CUT='echo "installed: |rpm -q --recommends')
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(run.stderr.count("warning: a line dnf prints on success"), 1, run.stdout + run.stderr)
+        self.assertIn("a package nulavio recommends could not be installed:", run.stdout)
 
 
 class TestUpdateKeyTest(Retried):
@@ -599,7 +609,9 @@ class CheckPublishedDnfTest(Retried):
     """check_published.sh's dnf check (the release's publish job): each attempt's line carries dnf's last lines."""
 
     VERSION = "160.0-0.4"
-    REPO = "dnf (https://nulavio.net/rpm/nulavio.repo)"
+    REPO_URL = "https://nulavio.net/rpm/nulavio.repo"
+    SOURCES_URL = "https://nulavio.net/apt/nulavio.sources"
+    REPO = f"dnf ({REPO_URL})"
 
     @classmethod
     def setUpClass(cls):
@@ -611,8 +623,9 @@ class CheckPublishedDnfTest(Retried):
 
     def check(self, **extra: str) -> subprocess.CompletedProcess:
         # The copy into /etc/yum.repos.d is cut out: it would write to this machine's.
+        # The published files' addresses are this test's, whatever this shell exports (the stand-in curl serves one).
         env = self.stubs.env(TMPDIR=str(self.stubs.tmp), STUB_CUT="/etc/yum.repos.d/nulavio.repo|install nulavio",
-                             **extra)  # fmt: skip
+                             NULAVIO_REPO_FILE=self.REPO_URL, NULAVIO_SOURCES_FILE=self.SOURCES_URL, **extra)  # fmt: skip
         return subprocess.run(["bash", str(RELEASE / "check_published.sh"), self.VERSION], env=env, capture_output=True,
                               text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)  # fmt: skip
 
@@ -646,6 +659,18 @@ class CheckPublishedDnfTest(Retried):
         # The APT source file is not fetched here, so the APT check, after the dnf one, fails.
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertIn("the published APT", run.stderr)
+
+    def test_a_staging_address_in_this_shell_changes_nothing(self):
+        """A developer's shell may export a staging repository (NULAVIO_REPO_FILE): the check still reads the
+        production one, which the stand-in curl serves and the expected lines name."""
+        staging = {"NULAVIO_REPO_FILE": "https://staging.example.invalid/rpm/nulavio.repo",
+                   "NULAVIO_SOURCES_FILE": "https://staging.example.invalid/apt/nulavio.sources"}  # fmt: skip
+        with mock.patch.dict(os.environ, staging):
+            run = self.check(STUB_FAILS="nothing")
+        self.assertIn(f"check_published: {self.REPO} installed nulavio {self.VERSION}.fc44", run.stdout,
+                      run.stdout + run.stderr)  # fmt: skip
+        fetched = {call[-3] for call in self.stubs.calls("curl")}
+        self.assertEqual(fetched, {self.REPO_URL, self.SOURCES_URL}, self.stubs.calls("curl"))
 
 
 class EveryCallTest(Retried):
