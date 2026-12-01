@@ -341,6 +341,27 @@ class RequiresGpgTest(unittest.TestCase):
                         self.assertIn(f"{KNOB}=1 but gpg not on PATH: ", result.errors[0][1])
             self.assertEqual(cls.ran, [])
 
+    def test_under_the_knob_an_expected_failure_under_the_gate_does_not_absorb_the_refusal(self):
+        """Review of #1138, round 2: functools.wraps also copies `@unittest.expectedFailure`'s marker, and unittest
+        would count the refusal as the expected failure, so the run would pass. With GnuPG there the marker stands, and
+        without the knob the test is skipped."""
+        for lacking, knob, outcome in (({"gpg"}, "1", "error"), (set(), "1", "expected"), ({"gpg"}, None, "skip")):
+            with self.subTest(lacking=lacking, knob=knob), self.environment(knob), self.which(lacking):
+
+                class Probe(unittest.TestCase):
+                    @requires_gpg
+                    @unittest.expectedFailure
+                    def test_it(self):
+                        self.fail("the known failure")
+
+                result = unittest.TestResult()
+                unittest.defaultTestLoader.loadTestsFromTestCase(Probe).run(result)
+                self.assertEqual(len(result.errors), outcome == "error", result.errors)
+                self.assertEqual(len(result.expectedFailures), outcome == "expected", result.expectedFailures)
+                self.assertEqual(len(result.skipped), outcome == "skip", result.skipped)
+                if outcome == "error":
+                    self.assertIn(f"{KNOB}=1 but gpg not on PATH: ", result.errors[0][1])
+
     def test_a_tool_the_gate_does_not_know_fails_at_once(self):
         """A misspelt tool would otherwise never be found, and the test would skip for good."""
         with self.assertRaisesRegex(ValueError, "'gpg2'"):
