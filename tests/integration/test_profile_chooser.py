@@ -23,6 +23,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
@@ -787,6 +788,76 @@ class ProfileChooserTest(unittest.TestCase):
         other.stdin.close()  # it exits, and nobody reaps it until other.wait()
         self.assertTrue(harness.wait_until(lambda: stat_fields(other.pid)[0] == "Z", timeout=10))
         self.assertEqual(readings(other.pid, after()), (False, False), "exited, not reaped yet")
+
+    def test_02i_the_launcher_asks_the_engine_s_own_lock_first(self):
+        """#1083. The launcher (Profile.running_pid) asks the fcntl lock an engine holds on its profile's .parentlock
+        (F_GETLK) before it reads /proc; the Shell keeps reading /proc (NulavioEngineLock, which fails safe). This
+        session's engine 161 holds its own profile's: with its lock link made to name a later process that is no engine
+        (read from /proc, that is no engine at all), the launcher still finds the engine, by the PID the kernel gives
+        for the holder, while the Shell takes the later process for none, and an interrupted protection's undo refuses
+        (`in-use`) instead of deleting the profile under its engine. A folder whose link names the engine but whose
+        .parentlock nobody holds (a crash left both) has no engine for the launcher; the Shell takes the engine for its
+        engine, as it did before."""
+        engine_pid = self.call("return Services.appinfo.processID;")
+        own = Path(self.session.profile_dir)
+        lock = own / "lock"
+        original = os.readlink(lock)
+        self.assertTrue(original.endswith(f":+{engine_pid}"), original)
+        self.assertEqual(profile.Profile(name="own", path=own).running_pid(), engine_pid)
+
+        def shell_reads(folder: Path) -> bool:
+            return self.call(
+                f"return ChromeUtils.importESModule('{SHELL}/NulavioEngineLock.sys.mjs').engineOnProfile(args[0]);",
+                str(folder),
+            )
+
+        later = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(later.wait)
+        self.addCleanup(later.kill)
+        self.addCleanup(later.stdin.close)  # its pipe too, not left to the garbage collector (#1142 review)
+        self.assertTrue(
+            harness.wait_until(
+                lambda: Path(f"/proc/{later.pid}/cmdline").read_bytes().startswith(os.fsencode(sys.executable)), timeout=10
+            )
+        )
+        made = profile._start_time(engine_pid) - 60  # before the engine and every process after it
+        # As if a protection of this profile had been interrupted: the launcher's undo, which deletes P, must refuse
+        # under its engine. It is not let run if it would: the session's profile stays.
+        staging = own.with_name(own.name + ".plaintext-migrating")
+        staging.mkdir(mode=0o700)
+        try:
+            os.replace(self.relinked(own, f"127.0.0.1:+{later.pid}", made), lock)
+            self.assertEqual(profile.Profile(name="own", path=own).running_pid(), engine_pid)
+            self.assertFalse(shell_reads(own))
+            with (
+                mock.patch.object(storage, "_undo", side_effect=AssertionError("undone under the engine")),
+                self.assertRaises(storage.EngineOnProfile),
+            ):
+                storage.recover_interrupted(own)
+        finally:
+            os.replace(self.relinked(own, original, time.time()), lock)
+            staging.rmdir()
+        self.assertEqual(profile.Profile(name="own", path=own).running_pid(), engine_pid)
+
+        crashed = self.session.tmp / "lock-reading" / "crashed"
+        crashed.mkdir(parents=True)
+        os.symlink(f"127.0.0.1:+{engine_pid}", crashed / "lock")
+        os.utime(crashed / "lock", (time.time() + 5,) * 2, follow_symlinks=False)  # made after the engine started
+        (crashed / ".parentlock").touch(0o600)
+        self.assertIsNone(profile.Profile(name="crashed", path=crashed).running_pid())
+        self.assertTrue(shell_reads(crashed))
+        (crashed / ".parentlock").unlink()  # no engine lock to ask: read from /proc, as before, by both
+        self.assertEqual(profile.Profile(name="crashed", path=crashed).running_pid(), engine_pid)
+        self.assertTrue(shell_reads(crashed))
+
+    @staticmethod
+    def relinked(folder: Path, target: str, made: float) -> Path:
+        """A new lock link to `target`, made at `made`, beside `folder`'s, to be put in its place with one rename."""
+        new = folder / "lock.1083"
+        new.unlink(missing_ok=True)
+        os.symlink(target, new)
+        os.utime(new, (made, made), follow_symlinks=False)
+        return new
 
     def test_03_at_start_up_the_unlocked_profile_is_the_one_handed_to_the_engine(self):
         """The start-up chooser is the same page with the engine's parameter block (window.arguments): on launch it

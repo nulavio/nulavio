@@ -203,6 +203,20 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     if pid:
         if not force:
             raise profile.ProfileInUse(f"profile '{prof.name}' is open (pid {pid}); close it or use --force")
+        # Signalled only when the engine's two marks name it, the `.parentlock` holder and the `+` link the engine
+        # writes with its own PID, and /proc does not show a later process that got a crashed engine's PID
+        # (Profile.may_signal). Anything else (another tool that took a lock of the engine's shape over a crash's link,
+        # with that PID or another, or an engine starting, before it replaces that link) is left alone (#1142 review,
+        # rounds 2 and 3). The engine removes its link before it lets its lock go, so a look in between sees a holder
+        # and no link: the profile is looked at once more, and one no engine has any more is locked (round 3).
+        if not prof.may_signal(pid):
+            pid = prof.running_pid()
+            if pid and not prof.may_signal(pid):
+                raise profile.ProfileInUse(
+                    f"profile '{prof.name}' is held by pid {pid}, which is not the engine its lock link names; it was "
+                    "not signalled: close it, or try again in a moment"
+                )
+    if pid:
         os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + wait
         while prof.running_pid() and time.monotonic() < deadline:
