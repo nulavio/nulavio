@@ -126,6 +126,18 @@ def hold_parentlock(case: unittest.TestCase, folder: Path) -> tuple[int, object]
     return child.pid, end
 
 
+def names_lock(target, kwargs: dict, lock: Path) -> bool:
+    """Whether a readlink() call reads the engine's lock link `lock`: by its path, or as "lock" through a handle on its
+    folder (dir_fd), as Profile.running_pid reads it since #1142 review, round 3."""
+    folder = kwargs.get("dir_fd")
+    if folder is None:
+        return Path(target) == lock
+    try:
+        return str(target) == "lock" and os.path.samestat(os.fstat(folder), os.stat(lock.parent))
+    except OSError:
+        return False
+
+
 def escape_mount_field(field: bytes) -> bytes:
     """A name as the kernel writes it in a field of the mount table: a backslash, space, tab or newline as an octal
     escape, any other byte as it is. A fixture row built from a path under the host's TMPDIR goes through this, or a
@@ -1439,6 +1451,8 @@ class VaultFolderTest(StorageCase):
                 with (
                     self._mount_table(live=table) as fusermount,
                     mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+                    # 4242 stands for the engine its lock link names (#1142 review, rounds 2 and 3)
+                    mock.patch.object(profile.Profile, "may_signal", autospec=True, return_value=True),
                     mock.patch.object(profiles.os, "kill") as kill,
                     self.assertRaises(profiles.OtherFileSystem) as ctx,
                 ):
@@ -3865,7 +3879,7 @@ class InterruptedMigrationTest(StorageCase):
         real = os.readlink
 
         def readlink(target, *args, **kwargs):
-            if Path(target) == lock:
+            if names_lock(target, kwargs, lock):
                 raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
             return real(target, *args, **kwargs)
 
@@ -3974,7 +3988,7 @@ class InterruptedMigrationTest(StorageCase):
         real = os.readlink
 
         def readlink(target, *args, **kwargs):
-            if Path(target) == lock:
+            if names_lock(target, kwargs, lock):
                 raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN), str(target))
             return real(target, *args, **kwargs)
 
@@ -5241,7 +5255,7 @@ class UnreadableEngineLockTest(StorageCase):
         self.failed = threading.Event()
 
         def readlink(target, *args, **kwargs):
-            if self.failing.is_set() and Path(target) == lock:
+            if self.failing.is_set() and names_lock(target, kwargs, lock):
                 self.failed.set()
                 raise OSError(self.code, os.strerror(self.code), str(target))
             return real(target, *args, **kwargs)
@@ -5749,7 +5763,9 @@ class UnreadableEngineLockTest(StorageCase):
                 os.chmod(box.mountpoint, 0o700)
                 (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{pid}")
                 (box.mountpoint / ".parentlock").touch(0o600)  # left behind by the engine that crashed, unlocked
-                self.assertEqual(profile.Profile(name=prof.name, path=box.mountpoint).running_pid(), pid)  # read as live
+                # Nobody holds its .parentlock: no engine for Profile.running_pid either since #1083, which read it
+                # as live before.
+                self.assertIsNone(profile.Profile(name=prof.name, path=box.mountpoint).running_pid())
                 profiles.container(prof)
                 self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
 

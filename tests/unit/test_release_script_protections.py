@@ -66,6 +66,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = ROOT / "scripts" / "release"
@@ -78,6 +79,7 @@ from test_openpgp_sign import FAKE_AWS, secret_numbers, spki  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import networking_fixture  # noqa: E402
+from gpg_tool import require, requires_gpg  # noqa: E402
 from verify_firefox_release import SIGNING_SUBKEYS  # noqa: E402
 
 PYTHON = sys.executable
@@ -276,7 +278,7 @@ class AptCalls:
                 self.assertLessEqual(int(options.get(f"Acquire::{method}::Timeout", "0")) or 999, 60, call)
 
 
-@unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgv"), "needs gpg and gpgv")
+@requires_gpg("gpgv", "gpgconf")
 class SignAptRepoTest(AptCalls, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -559,7 +561,7 @@ class PublishReleaseTest(RehearsalRepo, unittest.TestCase):
         command = [self.repo / "scripts/release/publish_release.sh", out, fpr, self.tmp / f"{out.name}-stage"]
         return subprocess.run(["bash", *map(str, command)], env=env, capture_output=True, text=True, check=False)
 
-    @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+    @requires_gpg
     def test_a_rehearsal_without_its_deb_is_refused_before_anything_is_staged(self):  # mutation 7
         run = self.publish(self.rehearsal("no-deb", with_deb=False))
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
@@ -573,7 +575,7 @@ class PublishReleaseTest(RehearsalRepo, unittest.TestCase):
         self.assertTrue((self.tmp / "with-deb-stage" / "github").is_dir(), run.stderr)
         self.assertNotEqual(run.returncode, 0)
 
-    @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+    @requires_gpg
     def test_a_build_that_offers_pairing_is_not_published_without_the_signed_companion(self):  # mutation 10
         # ADR 0005's release order and ADR 0014: the page that offers to pair a phone ships with the app.
         prefs = self.repo / "browser/branding/nulavio/pref/firefox-branding.js"
@@ -706,7 +708,7 @@ class CheckPublishedTest(AptCalls, unittest.TestCase):
                 self.assertIn("the published dnf", run.stderr)
 
 
-@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+@requires_gpg("gpgconf")
 class SignScriptsNeedACheckedRehearsalTest(RehearsalRepo, unittest.TestCase):
     """sign_repo.sh and sign_apt_repo.sh, run by hand, sign only what publish_release.sh would (#292)."""
 
@@ -788,6 +790,9 @@ class SignScriptsNeedACheckedRehearsalTest(RehearsalRepo, unittest.TestCase):
 
     def gpg_home_with(self, *keys: Path) -> Path:
         """A GnuPG home holding only these public keys, its agent started (the gpg-agent mode's set-up)."""
+        # sign_repo.sh's gpg-agent mode starts the agent with gpg-connect-agent before it reads a key: without it each
+        # case would stop there, and the unreadable-key one would pass for the wrong reason (#1138).
+        require(self, "gpg-connect-agent")
         home = Path(tempfile.mkdtemp(prefix="nulavio-gpgmode-", dir=self.tmp))
         home.chmod(0o700)
         for key in keys:
@@ -842,6 +847,40 @@ class SignScriptsNeedACheckedRehearsalTest(RehearsalRepo, unittest.TestCase):
                 run = self.sign(script, f"{name}-other", self.release_fpr(), NULAVIO_TEST_AWS_DIR=str(self.tmp),
                                 NULAVIO_RELEASE_MANIFEST=str(other))  # fmt: skip
                 self.assert_refused_before_signing(run, "is not a rehearsal's manifest.json")
+
+
+@requires_gpg("gpgconf")
+class GpgAgentModeGateTest(unittest.TestCase):
+    """Review of #1138: without gpg-connect-agent, sign_repo.sh's gpg-agent mode stops before it reads a key. Its three
+    cases are then skipped (an error under NULAVIO_REQUIRE_GPG=1), not failed, and not passed for the wrong reason."""
+
+    CASES = (
+        "test_the_gpg_agent_mode_refuses_the_release_key_without_a_manifest",
+        "test_the_gpg_agent_mode_takes_only_a_full_fingerprint",
+        "test_an_unreadable_release_key_stops_the_check_instead_of_passing_it",
+    )
+
+    def test_the_gpg_agent_cases_need_gpg_connect_agent(self):
+        real = shutil.which
+        knob = "NULAVIO_REQUIRE_GPG"
+        outside = {name: value for name, value in os.environ.items() if name != knob}
+        for given in ({}, {knob: "1"}):
+            with self.subTest(knob=given):
+                result = unittest.TestResult()
+                with (
+                    mock.patch.dict(os.environ, outside | given, clear=True),
+                    mock.patch.object(shutil, "which", lambda name: None if name == "gpg-connect-agent" else real(name)),
+                ):
+                    unittest.TestSuite(map(SignScriptsNeedACheckedRehearsalTest, self.CASES)).run(result)
+                self.assertEqual(result.failures, [])
+                if given:
+                    self.assertEqual(result.skipped, [])
+                    self.assertEqual(len(result.errors), len(self.CASES), result.errors)
+                    for _, trace in result.errors:
+                        self.assertIn(f"{knob}=1 but gpg-connect-agent not on PATH", trace)
+                else:
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual([why for _, why in result.skipped], [f"needs gpg-connect-agent (CI sets {knob}=1)"] * 3)
 
 
 if __name__ == "__main__":

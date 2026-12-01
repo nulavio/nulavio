@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import openpgp_sign as ops  # noqa: E402
 from child_env import child_env  # noqa: E402
+from gpg_tool import require, requires_gpg  # noqa: E402
 
 SCRIPT = ROOT / "scripts" / "release" / "openpgp_sign.py"
 
@@ -83,7 +84,7 @@ else:
 """
 
 
-@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+@requires_gpg("gpgconf")
 class OpenPgpSignTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -209,7 +210,8 @@ class OpenPgpSignTest(unittest.TestCase):
         # What gpg hands back is the text as given, last newline included.
         self.gpg("--output", str(self.tmp / "InRelease.txt"), "--yes", "--decrypt", str(path))
         self.assertEqual((self.tmp / "InRelease.txt").read_bytes(), text)
-        if shutil.which("gpgv"):  # what apt calls (or sqv, which reads the same format)
+        with self.subTest("gpgv"):  # what apt calls (or sqv, which reads the same format)
+            require(self, "gpgv")
             keyring = self.tmp / "keyring.gpg"
             keyring.write_bytes(ops.dearmor(self.cert))
             gpgv = subprocess.run(["gpgv", "--keyring", str(keyring), str(path)], capture_output=True, check=False)
