@@ -94,20 +94,26 @@ class Vault {
     }
   }
 
-  async #path(profileId) {
+  /**
+   * The profile with this id, and its directory. `expected`: the directory of the profile the caller was opened for
+   * (the unlock page's held link), or null. A profile with the id at another directory is a new one that reused a
+   * deleted profile's id: "not-found", as for a profile that is gone, before the helper is asked anything (#1105).
+   */
+  async #path(profileId, expected = null) {
     const service = lazy.SelectableProfileService;
     await service.init();
     const profile = await service.getProfile(Number(profileId));
-    if (!profile) {
+    if (!profile || (expected !== null && profile.path !== expected)) {
       fail("not-found");
     }
     return { profile, path: profile.path, isCurrent: profile.id === service.currentProfile?.id };
   }
 
   /** What the unlock page needs: name, colour, methods (ids and kinds only), lock state. */
-  async status(profileId) {
-    const { profile, path, isCurrent } = await this.#path(profileId);
-    const listed = (await lazy.NulavioProfiles.list()).profiles.find(p => p.id === profile.id);
+  async status(profileId, expected = null) {
+    const { profile, path, isCurrent } = await this.#path(profileId, expected);
+    // Its colour from the list by id and directory: never a newer profile's that got the id meanwhile (#1105).
+    const listed = (await lazy.NulavioProfiles.list()).profiles.find(p => p.id === profile.id && p.path === path);
     const state = await helper({ op: "status", path });
     return {
       id: profile.id,
@@ -132,12 +138,15 @@ class Vault {
     };
   }
 
-  /** Unlock with one method, then open the profile (with a held-back address, if any). */
-  async unlock(profileId, method, secret = null, url = null) {
+  /**
+   * Unlock with one method, then open the profile (with a held-back address, if any). `expected`: as for #path. The
+   * held-back address goes only to the profile unlocked here: by the time the unlock is done, the id may name another.
+   */
+  async unlock(profileId, method, secret = null, url = null, expected = null) {
     if (!METHODS.has(method)) {
       fail("no-such-method");
     }
-    const { path } = await this.#path(profileId);
+    const { path } = await this.#path(profileId, expected);
     const request = { op: "unlock", path, method };
     if (method !== "os-keyring") {
       request.secret = checkSecret(secret);
@@ -150,7 +159,7 @@ class Vault {
       note.warning = "not-recorded";
     }
     if (url) {
-      return { opened: (await lazy.NulavioRouting.openIn(Number(profileId), url)).action, ...note };
+      return { opened: (await lazy.NulavioRouting.openIn(Number(profileId), url, path)).action, ...note };
     }
     return { opened: (await lazy.NulavioProfiles.switchTo(Number(profileId))).action, ...note };
   }
@@ -257,11 +266,11 @@ class Vault {
    * ("unlock"). The Nulavio tools run the operation; the page gets the session id and the code to
    * show, as rows of QR modules drawn by the engine's own encoder.
    */
-  async phoneStart(profileId, kind, { current = null } = {}) {
+  async phoneStart(profileId, kind, { current = null, path: expected = null } = {}) {
     if (kind === "pair" && !phonePairing()) {
       fail("phone-not-yet"); // the page does not offer it; a call from elsewhere is refused the same way
     }
-    const { path } = await this.#path(profileId);
+    const { path } = await this.#path(profileId, expected);
     const request = kind === "pair" ? { op: "phone-pair-start", path, current: checkSecret(current) } : { op: "phone-unlock-start", path };
     const answer = await helper(request);
     if (answer.error || typeof answer.qr !== "string") {
@@ -286,10 +295,10 @@ class Vault {
     return answer;
   }
 
-  /** After an unlock with the phone: open the profile, with the held-back address if any. */
-  async phoneOpen(profileId, url = null) {
+  /** After an unlock with the phone: open the profile, with the held-back address if any (only to `expected`, #1105). */
+  async phoneOpen(profileId, url = null, expected = null) {
     if (url) {
-      return { opened: (await lazy.NulavioRouting.openIn(Number(profileId), url)).action };
+      return { opened: (await lazy.NulavioRouting.openIn(Number(profileId), url, expected)).action };
     }
     return { opened: (await lazy.NulavioProfiles.switchTo(Number(profileId))).action };
   }
@@ -299,8 +308,17 @@ class Vault {
    * one when only private ones are open, as routing opens its held-link pages (#670): it may carry a held link, and
    * its caller may have waited (routing reads the profile first), so the last window used may be another, private one
    * (#1066 review, round 2). With permanent private browsing every window is private, and any of them is used.
+   *
+   * With a link, the page is bound to the profile that has the id now, by its directory (#1105): `expected`, the
+   * directory its caller checked (routing's reading, the held-link page's button), or else the one read here. A
+   * profile with the id at another directory gets no page ("not-found"), and the page refuses a profile that gets the
+   * id later. Read before the window, so nothing waits between holding the link and opening its page. With no link
+   * but an `expected` directory (the engine's menus, which read the profile's lock first), the page is bound to that
+   * directory too, without a read here: a profile deleted, or whose id a new one got, meanwhile is shown as gone, not
+   * as the new profile to unlock (#1130 review).
    */
-  async openUnlockPage(profileId, url = null, source = null) {
+  async openUnlockPage(profileId, url = null, source = null, expected = null) {
+    const profile = url ? (await this.#path(profileId, expected)).profile : null;
     const win = Services.wm.getMostRecentBrowserWindow();
     const policy = WebExtensionPolicy.getByID(SHELL_ID);
     if (!win || !policy) {
@@ -309,7 +327,11 @@ class Vault {
     const params = new URLSearchParams({ p: String(profileId) });
     if (url) {
       // The page gets only an id for the link: it reads the link and the profile from the routing module.
-      params.set("h", lazy.NulavioRouting.hold("vault/unlock.html", { u: url, p: Number(profileId), src: source }));
+      const held = { u: url, p: Number(profileId), path: profile.path, src: source };
+      params.set("h", lazy.NulavioRouting.hold("vault/unlock.html", held));
+    } else if (expected !== null) {
+      const held = { u: null, p: Number(profileId), path: expected, src: source };
+      params.set("h", lazy.NulavioRouting.hold("vault/unlock.html", held));
     }
     const forceNonPrivate = !lazy.PrivateBrowsingUtils.permanentPrivateBrowsing;
     win.openTrustedLinkIn(`${policy.getURL("vault/unlock.html")}?${params}`, "tab", { forceNonPrivate });

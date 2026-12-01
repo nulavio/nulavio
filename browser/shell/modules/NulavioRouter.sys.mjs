@@ -135,6 +135,19 @@ export function validateRule({ site, match, action, profileId = null }) {
   return { match, value, action, profileId: action === "stay" ? null : profileId };
 }
 
+/**
+ * A rule's destination path, as stored (#1105): the profile's directory when the rule was made, so that a new profile
+ * that reuses a deleted one's id is not taken for it. null for a rule stored before (or a "stay" rule); undefined for a
+ * value that is not a path, which drops the rule: without its path, it would name whichever profile has the id.
+ */
+function storedPath(rule) {
+  if (rule.action === "stay" || rule.profilePath === undefined || rule.profilePath === null) {
+    return null;
+  }
+  const path = rule.profilePath;
+  return typeof path === "string" && path.startsWith("/") && path.length <= 4096 && !path.includes("\0") ? path : undefined;
+}
+
 /** Rules from the stored JSON; malformed entries are dropped, never guessed. */
 export function parseRules(text) {
   let list;
@@ -155,9 +168,11 @@ export function parseRules(text) {
       typeof r.value === "string" &&
       /^[a-z0-9.:_-]{1,253}$/.test(r.value) &&
       ACTIONS.includes(r.action) &&
-      (r.action === "stay" || (Number.isInteger(r.profileId) && r.profileId > 0))
+      (r.action === "stay" || (Number.isInteger(r.profileId) && r.profileId > 0)) &&
+      storedPath(r) !== undefined
     ) {
-      rules.push({ id: r.id, match: r.match, value: r.value, action: r.action, profileId: r.profileId ?? null });
+      const profilePath = storedPath(r);
+      rules.push({ id: r.id, match: r.match, value: r.value, action: r.action, profileId: r.profileId ?? null, profilePath });
     }
   }
   return rules;
@@ -179,7 +194,8 @@ function stay(reason, rule = null) {
  * @param {?number} [input.explicitProfileId] - The user's explicit choice for this navigation.
  * @param {?number} [input.fallbackProfileId] - UX6: where a link from another app with no rule goes
  *   (ADR 0003 step 4, M4a only). Only the M4a callers pass it; typed addresses and links in pages never do.
- * @returns {{action: "stay"|"open-in"|"ask", profileId: ?number, ruleId: ?string, reason: string}}
+ * @returns {{action: "stay"|"open-in"|"ask", profileId: ?number, ruleId: ?string, reason: string, profilePath?: ?string}}
+ *   profilePath: only for a rule's decision, the directory its destination had when the rule was made (#1105).
  */
 export function decide({
   url,
@@ -233,7 +249,8 @@ export function decide({
   if (rule.profileId === currentProfileId) {
     return stay("already-here", rule);
   }
-  return { action: rule.action, profileId: rule.profileId, ruleId: rule.id, reason: rule.match };
+  // profilePath: the destination's directory the rule was made for (null for a rule stored before #1105).
+  return { action: rule.action, profileId: rule.profileId, ruleId: rule.id, reason: rule.match, profilePath: rule.profilePath ?? null };
 }
 
 /**

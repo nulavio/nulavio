@@ -142,15 +142,18 @@ async function renderSite(state) {
   const rule = site.rule;
   const text = document.getElementById("site-rule");
   const actions = [];
+  // The rule's profile by id and, for a rule that keeps it, its directory: a new profile that reused a deleted one's id
+  // is not it (#1105).
+  const isTarget = p => p.id === rule.profileId && (!rule.profilePath || p.path === rule.profilePath);
   if (rule && rule.action !== "stay") {
-    const target = state.profiles.find(p => p.id === rule.profileId);
+    const target = state.profiles.find(isTarget);
     text.textContent = target ? t("routingSiteOpensIn", [shown, target.name]) : t("routingTargetMissing");
     text.classList.toggle("form-error", !target);
     const remove = h("button", { class: "button button--quiet", type: "button", text: t("routingRemoveRule") });
     remove.addEventListener("click", () => act(() => routing.removeRule(rule.id), t("doneRemoved")));
     actions.push(remove);
   }
-  if (!rule || rule.profileId !== current.id) {
+  if (!rule || !isTarget(current)) {
     const always = h("button", { class: "button button--secondary", type: "button", text: t("routingAlwaysHere", [shown]) });
     always.addEventListener("click", () =>
       act(

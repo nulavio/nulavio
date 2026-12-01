@@ -101,12 +101,23 @@ const ARRIVAL_MS = 60000;
 const HELD_PAGES = new Set(["routing/ask.html", "routing/blocked.html", "vault/unlock.html"]);
 const HELD_MAX = 64;
 
+/** A held record with no link for the unlock page: the directory the engine's menus checked, for a page opened with
+    no link (#1105). On main that page held nothing, so these never push a held link out (#1130 review, round 3). */
+function bindingOnly(record) {
+  return record.page === "vault/unlock.html" && record.u === null;
+}
+
 function siteOrNull(url) {
   try {
     return siteOf(url);
   } catch {
     return null;
   }
+}
+
+/** A stored rule as it was before #1105: no destination path (a "stay" rule, or one made before). */
+function withoutPath({ profilePath: _path, ...rule }) {
+  return rule;
 }
 
 /** The rule that sends a site to this very profile (a decision to stay "already here"), or null. */
@@ -204,7 +215,8 @@ class NulavioRoutingClass {
   }
 
   async #writeRules(rules) {
-    Services.prefs.setStringPref(RULES_PREF, JSON.stringify(rules));
+    // A rule without a destination path (a "stay" rule, or one made before #1105) is stored as before: no field.
+    Services.prefs.setStringPref(RULES_PREF, JSON.stringify(rules.map(r => (r.profilePath ? r : withoutPath(r)))));
     await this.#share(RULES_PREF);
   }
 
@@ -234,12 +246,23 @@ class NulavioRoutingClass {
         protected: Boolean(destination?.encrypted),
       },
       rules: this.rules().map(rule => {
-        const target = byId.get(rule.profileId);
+        // As for the default destination: the same id with another directory is a new profile, not the rule's (#1105).
+        // A rule stored before its path was kept (profilePath null) names the profile with the id, as before.
+        const found = byId.get(rule.profileId);
+        const target = found && (rule.profilePath === null || found.path === rule.profilePath) ? found : null;
         let display = rule.value;
         try {
           display = normalizeHost(rule.value).display;
         } catch {}
-        return { ...rule, display, profileName: target?.name ?? null, profileColor: target?.color ?? null, missing: rule.action !== "stay" && !target };
+        // targetPath: the directory of the profile named here, so a page that shows this name sends only there (#1105).
+        return {
+          ...rule,
+          display,
+          profileName: target?.name ?? null,
+          profileColor: target?.color ?? null,
+          targetPath: target?.path ?? null,
+          missing: rule.action !== "stay" && !target,
+        };
       }),
     };
   }
@@ -283,7 +306,8 @@ class NulavioRoutingClass {
   async addRule(input) {
     this.#requireProfiles();
     const rule = validateRule(input);
-    if (rule.profileId !== null && !(await lazy.SelectableProfileService.getProfile(rule.profileId))) {
+    const profile = rule.profileId === null ? null : await lazy.SelectableProfileService.getProfile(rule.profileId);
+    if (rule.profileId !== null && !profile) {
       fail("invalid-profile");
     }
     const rules = this.rules().filter(r => !(r.match === rule.match && r.value === rule.value));
@@ -291,7 +315,8 @@ class NulavioRoutingClass {
       fail("too-many-rules");
     }
     const id = Services.uuid.generateUUID().toString().slice(1, -1);
-    rules.push({ id, ...rule });
+    // The destination by id and directory (#1105): a new profile that later reuses a deleted one's id is not it.
+    rules.push(profile ? { id, ...rule, profilePath: profile.path } : { id, ...rule });
     await this.#writeRules(rules);
     return id;
   }
@@ -314,6 +339,9 @@ class NulavioRoutingClass {
     }
     const updated = validateRule({ site: rule.value, match: rule.match, action, profileId: rule.profileId });
     Object.assign(rule, updated);
+    if (updated.action === "stay") {
+      rule.profilePath = null; // no destination; a rule stored without a path keeps none (it is not guessed now)
+    }
     await this.#writeRules(rules);
   }
 
@@ -336,9 +364,10 @@ class NulavioRoutingClass {
    * id the page is opened with. The page reads the link, the rule, the profile and the reason back
    * with held(); no link, rule or profile it offers comes from its own address, which any
    * installed extension can open with parameters of its choosing. Kept in memory for this run of
-   * the browser, the newest HELD_MAX.
+   * the browser, the newest HELD_MAX links, and apart from them the newest HELD_MAX unlock pages
+   * bound to a profile with no link (bindingOnly).
    */
-  hold(page, { u, r = null, p = null, why = null, by = null, src = null }) {
+  hold(page, { u, r = null, p = null, path = null, why = null, by = null, src = null }) {
     if (!HELD_PAGES.has(page)) {
       fail("bad-request");
     }
@@ -350,13 +379,32 @@ class NulavioRoutingClass {
     const text = value => (typeof value === "string" ? value : null);
     this.#held.set(
       id,
-      Object.freeze({ page, u: link, r: text(r), p: Number.isInteger(p) ? p : null, why: text(why), by: text(by), src: text(src) })
+      // `path`: the directory of profile `p` when the link was held, so the page never takes a new profile that
+      // reuses the id for it (#1105).
+      Object.freeze({
+        page,
+        u: link,
+        r: text(r),
+        p: Number.isInteger(p) ? p : null,
+        path: Number.isInteger(p) ? text(path) : null,
+        why: text(why),
+        by: text(by),
+        src: text(src),
+      })
     );
-    for (const old of this.#held.keys()) {
-      if (this.#held.size <= HELD_MAX) {
+    const kind = bindingOnly(this.#held.get(id));
+    let count = 0;
+    for (const record of this.#held.values()) {
+      count += bindingOnly(record) === kind ? 1 : 0;
+    }
+    for (const [old, record] of this.#held) {
+      if (count <= HELD_MAX) {
         break;
       }
-      this.#held.delete(old);
+      if (bindingOnly(record) === kind) {
+        this.#held.delete(old);
+        count -= 1;
+      }
     }
     return id;
   }
@@ -376,17 +424,31 @@ class NulavioRoutingClass {
    * Open a web URL in a profile because the user chose it: the link menu's "Open link in profile", a choice on the
    * ask or blocked page, the held-back address after an unlock. Never routed again there, and marked explicit, so the
    * band there credits no rule, even when the profile is the one the site's rule names (#791).
+   *
+   * `path`: the directory of the profile the caller named (the page's button, the menu's item, the held link), or
+   * null. With one, a profile that has the id at another directory (a new one that reused a deleted profile's id) is
+   * refused as "invalid-profile" before anything is read of it: it is not sent the link, not taken for this profile,
+   * and not answered "locked", which would open its unlock page (#1105, #1075).
    */
-  async openIn(profileId, url) {
+  async openIn(profileId, url, path = null) {
     const spec = webUrl(url);
+    if (path !== null && typeof path !== "string") {
+      fail("bad-request");
+    }
     refuseInAgentEngine();
     const service = lazy.SelectableProfileService;
     await service.init();
-    if (profileId === service.currentProfile?.id) {
+    // This profile from the service's own record, as before: no second lookup that could fail (#1130 review). With a
+    // path, a current profile that got the id since is not the caller's either.
+    const current = service.currentProfile;
+    if (profileId === current?.id) {
+      if (path !== null && current.path !== path) {
+        fail("invalid-profile");
+      }
       return { action: "current" };
     }
     const profile = await service.getProfile(profileId);
-    if (!profile) {
+    if (!profile || (path !== null && profile.path !== path)) {
       fail("invalid-profile");
     }
     const reach = await this.#reachable(profile);
@@ -984,7 +1046,10 @@ class NulavioRoutingClass {
     // UX6: the default destination says so on the pages it may lead to.
     const by = decision.reason === "fallback" ? "default" : null;
     let profile = await lazy.SelectableProfileService.getProfile(decision.profileId).catch(() => null);
-    if (by === "default" && profile && profile.path !== Services.prefs.getStringPref(FALLBACK_PATH_PREF, "")) {
+    // The directory the destination had when it was chosen: the default destination's, or the rule's (#1105; a rule
+    // stored before that has none, and goes to the profile with the id, as before).
+    const expected = by === "default" ? Services.prefs.getStringPref(FALLBACK_PATH_PREF, "") : (decision.profilePath ?? null);
+    if (profile && expected !== null && profile.path !== expected) {
       profile = null; // a new profile that reuses the deleted destination's id never gets its links
     }
     if (!profile) {
@@ -1008,10 +1073,11 @@ class NulavioRoutingClass {
     }
     if (!failed || (failed instanceof RoutingError && failed.code === "locked")) {
       // Never start an engine on a locked profile: offer to unlock it here, without loading the site.
-      return { page: "vault/unlock.html", params: { p: profile.id, u: url, src: source } };
+      return { page: "vault/unlock.html", params: { p: profile.id, path: profile.path, u: url, src: source } };
     }
     console.error("Nulavio routing: could not open the target profile", failed);
-    return { page: "routing/blocked.html", params: { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id } };
+    const params = { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id, path: profile.path };
+    return { page: "routing/blocked.html", params };
   }
 
   /** Any browser window, private or not, once there is one (at start-up the first may not be open yet). */
