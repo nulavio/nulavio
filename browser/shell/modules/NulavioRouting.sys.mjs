@@ -406,6 +406,22 @@ class NulavioRoutingClass {
    * appendNotification waits before it inserts a window's first bar (it defines the bar's element then), and a second
    * refusal meanwhile would not see the first one to replace it (OCR review of #1133, round 1).
    */
+  /**
+   * The window the link menu's tab is in now, for showRefusal (#1067). `lookup` is the bridge's
+   * `tabManager.get(tabId, null)`: null for a tab closed meanwhile (nothing to show), undefined while the tab is being
+   * moved to a new window, which wraps it only once it has adopted it (the engine's gBrowserInit.isAdoptingTab). It is
+   * asked again then, every 100 ms for up to 5 s, so the bar goes to the tab's new window (OCR review of #1133, round 2).
+   */
+  async tabWindow(lookup) {
+    for (let tries = 50; ; tries--) {
+      const tab = lookup();
+      if (tab !== undefined || tries <= 1) {
+        return tab?.window ?? null;
+      }
+      await sleep(100);
+    }
+  }
+
   async showRefusal(win, code, localize) {
     const box = win && !win.closed ? win.gNotificationBox : null;
     if (!box) {

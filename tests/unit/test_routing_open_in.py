@@ -565,6 +565,24 @@ class RefusalBarTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual((self.cases[name]["answers"], self.cases[name]["bars"]), ([False], []))
 
+    def test_a_tab_being_moved_gets_the_bar_in_its_new_window(self):
+        """A tab being moved to a new window has no wrapper until that window has adopted it (the engine's
+        gBrowserInit.isAdoptingTab): the bridge read `.window` of nothing then, and the refusal was only logged. The
+        lookup is asked again until the move settles (OCR review of #1133, round 2)."""
+        here, moving = self.cases["tab_here"], self.cases["tab_moving"]
+        self.assertEqual((here["shown"], here["lookups"], here["slept"]), (True, 1, 0), here)
+        self.assertEqual((moving["shown"], moving["lookups"]), (True, 3), moving)
+        self.assertEqual(moving["bars"], [{"label": "That profile was not opened: protection", "closed": False}])
+
+    def test_a_tab_closed_or_never_settled_shows_nothing(self):
+        closed = self.cases["tab_closed"]
+        self.assertEqual((closed["shown"], closed["lookups"], closed["slept"], closed["bars"]), (False, 1, 0, []))
+        # Bounded: a tab that never settles is given up after a few seconds, as a closed one.
+        never = self.cases["tab_never_settles"]
+        self.assertEqual((never["shown"], never["bars"]), (False, []), never)
+        self.assertGreater(never["lookups"], 1)
+        self.assertLessEqual(never["slept"], 5000)
+
 
 class LinkMenuRefusalSourceTest(unittest.TestCase):
     """background.js and the bridge run only in the engine (tests/integration/test_routing.py, test_14c): what they
@@ -578,7 +596,8 @@ class LinkMenuRefusalSourceTest(unittest.TestCase):
 
     def test_the_bridge_takes_the_tabs_window_and_the_extensions_messages(self):
         bridge = ROUTING_PARENT.read_text(encoding="utf-8")
-        self.assertIn("context.extension.tabManager.get(tabId)", bridge)
+        # null for a closed tab, undefined for one being moved: NulavioRouting.tabWindow tells them apart.
+        self.assertIn("routing.tabWindow(() => context.extension.tabManager.get(tabId, null))", bridge)
         self.assertIn("context.extension.localizeMessage(key)", bridge)
         self.assertNotIn("getMostRecentWindow", bridge, "never another window than the menu's")
         schema = json.loads(ROUTING_SCHEMA.read_text(encoding="utf-8"))

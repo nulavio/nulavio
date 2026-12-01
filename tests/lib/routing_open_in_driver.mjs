@@ -626,6 +626,37 @@ async function overlappingRefusals(codes) {
   const bars = win.bars.map(({ label, closed }) => ({ label, closed }));
   return { answers, bars };
 }
+// The bridge's lookup of the menu's tab (tabManager.get(tabId, null)), as NulavioRouting.tabWindow asks it (OCR review of
+// #1133, round 2): `answers` plays it call by call, undefined while a tab being moved to a new window has no wrapper
+// yet (that window has not adopted it), null for a tab closed meanwhile; the last answer repeats. The module's sleep
+// fires at once here, so a lookup that never settles still ends.
+async function refusalForTab(answers) {
+  if (typeof NulavioRouting.tabWindow !== "function") {
+    return { missing: true };
+  }
+  const factory = Cc["@mozilla.org/timer;1"];
+  const createInstance = factory.createInstance;
+  let slept = 0;
+  factory.createInstance = () => ({
+    initWithCallback(callback, ms) {
+      slept += ms;
+      setTimeout(callback, 0);
+    },
+  });
+  let lookups = 0;
+  try {
+    const win = fakeWindow();
+    const lookup = () => {
+      const answer = answers[Math.min(lookups++, answers.length - 1)];
+      return answer === "tab" ? { window: win } : answer;
+    };
+    const localize = key => MESSAGES[key] ?? "";
+    const shown = await NulavioRouting.showRefusal(await NulavioRouting.tabWindow(lookup), "migrating", localize);
+    return { shown, lookups, slept, bars: win.bars.map(({ label, closed }) => ({ label, closed })) };
+  } finally {
+    factory.createInstance = createInstance;
+  }
+}
 results.refusal = {
   migrating: await shownRefusal(["migrating"]),
   agent_route: await shownRefusal(["agent-route"]),
@@ -638,6 +669,10 @@ results.refusal = {
   overlapping: await overlappingRefusals(["migrating", "agent-route"]),
   no_window: await shownRefusal(["migrating"], null),
   closed_window: await shownRefusal(["migrating"], { ...fakeWindow(), closed: true }),
+  tab_here: await refusalForTab(["tab"]),
+  tab_moving: await refusalForTab([undefined, undefined, "tab"]),
+  tab_closed: await refusalForTab([null]),
+  tab_never_settles: await refusalForTab([undefined]),
 };
 
 process.stdout.write(JSON.stringify(results));
