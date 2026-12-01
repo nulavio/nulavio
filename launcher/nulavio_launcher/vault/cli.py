@@ -42,12 +42,16 @@ MESSAGES = {
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
     # What is at P.plaintext-migrating is not a protection's set-aside files (storage.UnsafeStaging, #1032): said with
     # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
-    # Unmounting alone is never said to be enough (#1121 review): the folder under a mount is a folder of the user's,
-    # which recover_interrupted() takes for a protection's and undoes over P. Not "nothing was changed" either: P.vault
-    # may have been made 0700 first (Container.check_root).
+    # Unmounting alone is never said to be enough (#1121 review): what is under a mount (a folder, or a file under a
+    # bind-mounted one) is refused again, and a folder of the user's there is taken for a protection's by
+    # recover_interrupted(), which undoes it over P (#1131). So it is moved away and kept too, unless the person knows
+    # an interrupted protection left it: an older copy of the profile "holds this profile's files" as well (round 2).
+    # Moved away and kept, nothing is deleted. Not "nothing was changed" either: P.vault may have been made 0700 first
+    # (Container.check_root).
     "staging-refused": "{entry} is {what}, not this profile's files set aside by a protection, so it is left as it is "
-    "and not used: move it away and the profile can be used again (if it is mounted, unmount it and move away the "
-    "folder under it too, unless that folder holds this profile's files)",
+    "and not used: move it away, and keep it, and the profile can be used again. If it is mounted, unmount it, then "
+    "also move away and keep what is left at that path (a file or a folder), unless you know that an interrupted "
+    "protection of this profile left it there",
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",

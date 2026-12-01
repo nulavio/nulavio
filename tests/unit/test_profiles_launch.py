@@ -659,10 +659,12 @@ class ChooserLaunchTest(unittest.TestCase):
     def test_the_staging_refused_words_never_say_that_unmounting_alone_is_enough(self):
         """#1121 review: "Move it away (or unmount it)" told the person that unmounting was enough. The folder under a
         mount is a folder of the user's, which the launcher's undo takes for a protection's files and puts in P's place:
-        the words say to move it away too, unless it holds the profile's files. Nor do they say that nothing was
-        changed (the helper's `status` may have made P.vault 0700 first). The chooser's notice and the pages' error."""
-        said = {"en-US": "move away the folder under it too, unless that folder holds this profile's files",
-                "pt-BR": "mova também a pasta que fica por baixo, a menos que ela guarde os arquivos deste perfil"}  # fmt: skip
+        the words say to move away what is left there too. Nor do they say that nothing was changed (the helper's
+        `status` may have made P.vault 0700 first). The chooser's notice and the pages' error."""
+        said = {
+            "en-US": "If it is mounted, unmount it, then also move away and keep what is left at that path",
+            "pt-BR": "estiver montado, desmonte-o e mova também para outro lugar, sem apagar, o que ficar nesse caminho",
+        }
         unsaid = {"en-US": ("or unmount it", "Nothing was changed"), "pt-BR": ("ou desmonte-o", "Nada foi alterado")}
         for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
             text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
@@ -673,6 +675,35 @@ class ChooserLaunchTest(unittest.TestCase):
             for name, line in (("chooser", notice), ("pages", messages["err_staging_refused"]["message"])):
                 with self.subTest(locale, words=name):
                     self.assertIn(said[locale], line)
+                    for words in unsaid[locale]:
+                        self.assertNotIn(words, line)
+
+    def test_the_staging_refused_words_cover_a_mounted_file_and_keep_an_entry_of_unknown_origin(self):
+        """#1121 review, round 2. "Move away the folder under it" missed a bind-mounted file: unmounted, a file is left
+        there, refused again. And "unless that folder holds this profile's files" let an older copy of the profile
+        stay, which the launcher's undo puts in P's place (#1131). The words say "a file or a folder", keep the entry
+        unless the person knows an interrupted protection left it, and say "keep it" (moved away, nothing is deleted).
+        The parenthesis that says what it is names something mounted there, a file too."""
+        said = {
+            "en-US": ("(a file or a folder)", "unless you know that an interrupted protection of this profile left it there",
+                      "Move it away, and keep it", "something mounted there"),
+            "pt-BR": ("(um arquivo ou uma pasta)", "a menos que você saiba que uma proteção deste perfil foi interrompida",
+                      "sem apagá-lo", "algo montado ali"),
+        }  # fmt: skip
+        unsaid = {
+            "en-US": ("the folder under it", "holds this profile's files", "another user's or mounted"),
+            "pt-BR": ("a pasta que fica por baixo", "guarde os arquivos deste perfil", "outro usuário ou montada"),
+        }
+        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8")
+            )
+            for name, line in (("chooser", notice), ("pages", messages["err_staging_refused"]["message"])):
+                with self.subTest(locale, words=name):
+                    for words in said[locale]:
+                        self.assertIn(words, line)
                     for words in unsaid[locale]:
                         self.assertNotIn(words, line)
 

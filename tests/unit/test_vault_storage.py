@@ -4027,13 +4027,20 @@ class InterruptedMigrationTest(StorageCase):
         # #1121 review: "move it away (or unmount it)" told the person that unmounting a file system mounted there was
         # enough. The folder under it is a folder of the user's, which recover_interrupted() takes for a protection's
         # files: without the marker of a complete copy, the next use deleted P (and P.vault) and put that folder in its
-        # place. The words say to move away the folder under it too, unless it holds the profile's files. Nor do they
-        # say that nothing was changed: Container.check_root() may have made P.vault 0700 first.
+        # place. The words say to move away what is left there too. Nor do they say that nothing was changed:
+        # Container.check_root() may have made P.vault 0700 first.
+        # Round 2: "the folder under it" missed a bind-mounted file (a file is left there, refused again), and "unless
+        # that folder holds this profile's files" let an older copy of the profile stay, which the undo puts in P's
+        # place (#1131). What is left, a file or a folder, is moved away and kept, unless the person knows that an
+        # interrupted protection left it.
         said = vault_cli.staging_refused(self.tmp / "work.plaintext-migrating", "a mounted file system")
         self.assertNotIn("\n", said)
-        self.assertIn("move it away", said)
+        self.assertIn("move it away, and keep it", said)
         self.assertNotIn("or unmount it", said)
-        self.assertIn("unmount it and move away the folder under it too, unless that folder holds this profile's files", said)
+        self.assertIn("unmount it, then also move away and keep what is left at that path (a file or a folder)", said)
+        self.assertIn("unless you know that an interrupted protection of this profile left it there", said)
+        self.assertNotIn("the folder under it", said)
+        self.assertNotIn("holds this profile's files", said)
         self.assertNotIn("nothing was changed", said)
 
     def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):
