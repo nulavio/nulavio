@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import release_manifest  # noqa: E402
 import networking_fixture  # noqa: E402
+from gpg_tool import requires_gpg  # noqa: E402
 from verify_firefox_release import SIGNING_SUBKEYS  # noqa: E402
 
 RPM = "packages/x86_64/nulavio-159.0.1-0.1.fc44.x86_64.rpm"
@@ -695,7 +696,7 @@ class ReleaseManifestTest(unittest.TestCase):
             self.assertNotIn("packages.nulavio.net/rpm/nulavio.repo", text)
 
 
-@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+@requires_gpg("gpgconf")
 class VerifySignedTest(unittest.TestCase):
     """verify-signed (#729): the build job reads the bucket's indexes only once the release key signed them."""
 
