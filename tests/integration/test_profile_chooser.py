@@ -673,8 +673,23 @@ class ProfileChooserTest(unittest.TestCase):
                         said = harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30)
                         self.assertTrue(said, "nothing was said")
                         notice = self.dialog()
-                        expected = (self.word("migrating-headline"), self.word("migrating"))
+                        # #1069: which entry, and that moving it away lets the profile open, not "migrating".
+                        said = self.call(
+                            "return new Localization(['nulavio/chooser.ftl'])"
+                            ".formatValue('nulavio-chooser-staging-refused', {entry: args[0]});",
+                            str(staging),
+                        )
+                        self.assertIn(str(staging), said)
+                        expected = (self.word("staging-refused-headline"), said)
                         self.assertEqual((notice["headline"], notice["status"]), expected)
+                        # #1121 review, round 2: the path is drawn with every space it has (two in a folder's name are
+                        # not one), and a long name breaks inside the dialog instead of running out of it.
+                        drawn = self.call(
+                            "const p = D().getElementById('nulavio-unlock').querySelector('[role=status]');"
+                            "const s = W().getComputedStyle(p);"
+                            "return [s.whiteSpace, s.overflowWrap, p.scrollWidth <= p.clientWidth];"
+                        )
+                        self.assertEqual(drawn, ["pre-wrap", "anywhere", True])
                         self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
                         self.assertTrue(harness.wait_until(lambda: self.dialog() is None, timeout=5))
                         time.sleep(2)
