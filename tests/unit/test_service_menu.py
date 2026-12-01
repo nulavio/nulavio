@@ -8,13 +8,16 @@ map kept in the page: a woken page counted from 1 again, removed none of the ite
 could not create an id that was still there. So an item kept its old label while the new map gave its id to another
 service: "Translate selection with DeepL", once DeepL was removed, sent the selection to Google Translate.
 
-Now an item's id carries the module's item id (service and use), the click asks the module to open that (it refuses
-an id no longer in the list), and each drawing first removes every web-services item the engine holds. The real
+Now an item's id is the SHA-256 of the module's item id (service and use) as JSON text, so the engine's record on disk
+holds no service's address (round 3); the click finds the item of the list now with that id and asks the module to
+open it (it refuses an id no longer in the list), and each drawing first removes every web-services item the engine
+holds. The real
 engine runs this in tests/integration/test_web_services.py (test_08).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -128,7 +131,7 @@ function life({ hold = false, holdChecks = false } = {}) {
     },
   };
   const context = vm.createContext({
-    browser, t, console: { error() {} },
+    browser, t, console: { error() {} }, crypto: globalThis.crypto, TextEncoder,
     setTimeout: fn => timers.push(fn), clearTimeout: () => timers.splice(0),
   });
   vm.runInContext(section, context);
@@ -279,7 +282,9 @@ const out = {};
   const page = life();
   await settle();
   const older = ["nulavio-svc-1-0", "nulavio-svc-1-1", "nulavio-svc-%E0%A4%A", "nulavio-svc-", "nulavio-svc-3",
-                 "nulavio-svc-%22%22", "nulavio-svc-null", "nulavio-svc-translate-selection%7Cdeepl"];
+                 "nulavio-svc-%22%22", "nulavio-svc-null", "nulavio-svc-translate-selection%7Cdeepl",
+                 "nulavio-svc-%22translate-selection%7Cdeepl%22",
+                 "nulavio-svc-A30C78A07D0D2DE398A4308933CF21BB9E390AE8A6AB44ADAD39813647F35392"];
   for (const id of [...older, "nulavio-svc-%22translate-selection%7Cgone%22"]) {
     await page.click(id);
   }
@@ -311,6 +316,58 @@ const out = {};
   out.surrogate = { count: ids.length, opened: woken.calls.filter(call => call[0] === "open").map(call => call[1]) };
 }
 
+// A LibreTranslate instance on a path of its own (round 3): the engine keeps the ids on disk, also after the instance
+// is removed while the page sleeps, so no id carries its address. Its item still goes to it, and once it is removed,
+// nowhere.
+{
+  const lt = {
+    id: "libretranslate:https://lt.example/private-route/", name: "LibreTranslate (lt.example)", selection: true, page: false,
+  };
+  fresh([lt, deepl]);
+  life();
+  await settle();
+  const ids = [...menus.keys()].filter(id => id.startsWith(PREFIX));
+  const decoded = ids.map(id => { try { return decodeURIComponent(id); } catch { return id; } });
+  const item = itemFor("Translate selection with LibreTranslate (lt.example)");
+  const woken = life();
+  await woken.click(item);
+  services = [deepl]; // removed while the page sleeps
+  const later = life();
+  await later.click(item);
+  out.instance = {
+    leaked: [...ids, ...decoded].filter(id => id.includes("private-route") || id.includes("lt.example")),
+    sent: woken.sent(), after: later.sent(), opened: later.calls.filter(call => call[0] === "open").length,
+  };
+}
+
+// No service at all (round 3): a drawing that removed and made nothing leaves every menu as it is, the assistant's
+// item included. The last service removed, while the page lives or sleeps, still draws the menu again.
+{
+  fresh([]);
+  const page = life();
+  await settle();
+  await page.show(["selection"]);
+  const first = page.refreshed();
+  await page.change([]);
+  await page.show(["selection"]);
+  const none = { first, again: page.refreshed() };
+  fresh([deepl]);
+  const awake = life();
+  await settle();
+  await awake.show(["selection"]); // the drawing's own first menu
+  await awake.change([]);
+  const before = awake.calls.length;
+  await awake.show(["selection"]);
+  const removedAwake = awake.calls.slice(before).some(call => call[0] === "refresh");
+  fresh([deepl]);
+  life();
+  await settle();
+  services = [];
+  const woken = life();
+  await woken.show(["selection"]);
+  out.empty = { ...none, removedAwake, removedAsleep: woken.refreshed(), held: held() };
+}
+
 console.log(JSON.stringify(out));
 """
 
@@ -335,7 +392,9 @@ class ServiceMenuLivesTest(unittest.TestCase):
     def test_a_click_that_wakes_a_fresh_page_sends_to_its_service(self):
         woken = self.out["woken"]
         self.assertEqual(woken["sent"], [["DeepL", "translate-selection", "Olá"]], woken)
-        self.assertEqual(woken["item"], "nulavio-svc-%22translate-selection%7Cdeepl%22")  # JSON text, encoded
+        # The digest of the module's item id as JSON text: the id names no address.
+        digest = hashlib.sha256(json.dumps("translate-selection|deepl").encode()).hexdigest()
+        self.assertEqual(woken["item"], f"nulavio-svc-{digest}")
 
     def test_a_removed_service_s_item_sends_nothing_and_the_others_go_where_their_label_says(self):
         removed = self.out["removed"]
@@ -403,9 +462,9 @@ class ServiceMenuLivesTest(unittest.TestCase):
     def test_an_id_from_an_older_shell_or_malformed_sends_nothing(self):
         older = self.out["older"]
         self.assertEqual([call for call in older if call[0] == "sent"], [], older)
-        # Only ids that decode to a string reach the module, which refuses one no longer in the list. An older Shell's
-        # (`1-0`) or round 1's (`translate-selection%7Cdeepl`, not JSON) never reach it.
-        self.assertEqual([call[1] for call in older if call[0] == "open"], ["translate-selection|gone"], older)
+        # Only an id that is the digest of an item in the list now reaches the module. An older Shell's (`1-0`), round
+        # 1's (`translate-selection%7Cdeepl`), round 2's (JSON text, encoded) or a digest in capitals never reach it.
+        self.assertEqual([call for call in older if call[0] == "open"], [], older)
 
     def test_names_that_differ_only_by_a_lone_surrogate_keep_their_own_items(self):
         surrogate = self.out["surrogate"]
@@ -416,6 +475,24 @@ class ServiceMenuLivesTest(unittest.TestCase):
             ["translate-selection|custom:Mine \ud800", "translate-selection|custom:Mine \ufffd", "translate-selection|deepl"],
             surrogate,
         )
+
+    def test_no_menu_id_carries_an_instance_s_address(self):
+        instance = self.out["instance"]
+        # The engine keeps the ids on disk, after the instance is removed too: none names its host or its path.
+        self.assertEqual(instance["leaked"], [], instance)
+        self.assertEqual(instance["sent"], [["LibreTranslate (lt.example)", "translate-selection", "Olá"]], instance)
+        self.assertEqual(instance["after"], [], instance)  # removed: its item goes nowhere
+        self.assertEqual(instance["opened"], 0, instance)  # and names nothing the module would be asked to open
+
+    def test_a_drawing_without_any_service_leaves_the_menu_alone(self):
+        empty = self.out["empty"]
+        # Nothing removed and nothing made: an open menu (the assistant's item in it) is not drawn again.
+        self.assertFalse(empty["first"], empty)
+        self.assertFalse(empty["again"], empty)
+        # The last service removed, while the page lives or while it sleeps: its item left the menu, which is redrawn.
+        self.assertTrue(empty["removedAwake"], empty)
+        self.assertTrue(empty["removedAsleep"], empty)
+        self.assertEqual(empty["held"], [], empty)
 
     def test_overlapping_drawings_leave_only_the_latest_list(self):
         overlap = self.out["overlap"]
@@ -428,7 +505,7 @@ class ServiceMenuLivesTest(unittest.TestCase):
 @requires_node
 class ServiceNameTest(unittest.TestCase):
     """A custom service's name is its identity (re-adding replaces it): a saved name is kept as it is, so two names
-    that differ only by a lone surrogate and U+FFFD stay two services (round 2). The menu ids encode it losslessly."""
+    that differ only by a lone surrogate and U+FFFD stay two services (round 2). The menu ids digest its JSON text."""
 
     def test_a_saved_name_with_a_lone_surrogate_is_kept_as_it_is(self):
         module = MODULE.read_text(encoding="utf-8")
@@ -475,7 +552,7 @@ class ServiceMenuSourceTest(unittest.TestCase):
 
     def test_a_click_needs_nothing_the_page_kept(self):
         page = BACKGROUND.read_text(encoding="utf-8")
-        handler = page[page.index("browser.menus.onClicked.addListener((info, tab) => {\n    // The item says") :]
+        handler = page[page.index("browser.menus.onClicked.addListener(async (info, tab) => {\n    // The item names") :]
         self.assertNotIn("serviceItems", handler)
         self.assertNotIn("serviceDrawing", handler)
         self.assertNotIn("serviceDrawings", page)

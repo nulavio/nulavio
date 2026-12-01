@@ -38,13 +38,15 @@ When the page menu has more than one of the Shell's items (two translation servi
 
 The Shell's background page, which draws these items, is an event page: the engine suspends it when idle and keeps its
 menu items meanwhile, on disk and across restarts, and Settings changes the list without waking it. So an item's id
-names its service and use (the module's item id as JSON text, encoded: lossless, so a custom name is kept as saved), and a click opens that service only while it is still in the list: an item of a service
-removed since sends nothing, and never goes to the service now in its place. Each drawing first removes every
+stands for its service and use: it is the SHA-256 of the module's item id as JSON text, so it carries no address (a LibreTranslate
+instance's path) into the engine's record on disk, and a custom name is kept as saved. A click finds the item of the
+person's list now with that id and opens it only while the service is still there: an item of a service removed since
+sends nothing, and never goes to the service now in its place. Each drawing first removes every
 web-services item the engine holds, an earlier page's included, read from the engine's own record of the add-on's
 items (`ExtensionMenus`, an engine module that the menus API uses; `test_web_services` test_08 checks it on the build) (#1145).
-The first menu shown after a drawing is drawn again, since it may show the items from before it (the menu that woke the
+The first menu shown after a drawing that removed or made an item is drawn again, since it may show the items from before it (the menu that woke the
 page shows an earlier page's), and a menu's items are checked in the drawings' queue, so a drawing never removes
-them halfway through.
+them halfway through. A drawing with no service at all leaves an open menu, the assistant's item in it, as it is.
 
 Names are judged by their form, not resolved: a local host with a name that looks public is not recognised (S23).
 
