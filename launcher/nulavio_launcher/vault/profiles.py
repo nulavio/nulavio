@@ -185,7 +185,17 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         return
 
     def other_file_system() -> bool:  # storage.unmount's `unless`: raises OtherFileSystem, never answers true
-        _volume_visible_or_refuse(box, prof)
+        try:
+            _volume_visible_or_refuse(box, prof)
+        except OtherFileSystem:
+            raise
+        except storage.StorageError:
+            # A table that cannot be read (mount_check_failed): the folder 0500 first, as storage.unmount's own strict
+            # looks do, so a volume gone meanwhile leaves no bare folder made writable before writable (I8, #1050
+            # review, round 3); through a handle, nothing changes with a volume still there (#1127 review, round 2).
+            with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
+                box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
+            raise
         return False
 
     guard = other_file_system if refused else None
@@ -378,8 +388,9 @@ def _unmount_unless_taken(
     such a start either comes before this, and its engine is then seen here, or after it, and finds the profile
     locked. Whether an engine runs is asked again before every unmount attempt and before the volume is
     detached, so one that arrived while the last engine's helpers were closing files keeps the volume mounted
-    and the profile reads as unlocked while it runs. `guard` (a lock with P.vault refused) is asked first each time:
-    it raises OtherFileSystem when the mount visible at P by then is not a gocryptfs volume (#1111)."""
+    and the profile reads as unlocked while it runs. `guard` (a lock with P.vault refused) is asked each time after
+    the engine's lock, which is read through P: it raises OtherFileSystem when the mount visible at P by then is not a
+    gocryptfs volume (#1111)."""
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(box._state_lock())
@@ -392,8 +403,10 @@ def _unmount_unless_taken(
             return ("unreadable" if engine.deferring else "taken"), 0.0
         started = time.monotonic()
         try:
+            # The engine's lock first, then the stack: that lock is read through P, and the stack read after it is the
+            # one fusermount meets next (#1127 review, round 2).
             box.unmount(
-                wait=wait, lazy_after=True, unless=engine if guard is None else lambda: guard() or engine(), strict=strict
+                wait=wait, lazy_after=True, unless=engine if guard is None else lambda: engine() or guard(), strict=strict
             )
         except storage.StorageError as exc:
             if exc.code == "in-use":

@@ -1486,11 +1486,77 @@ class VaultFolderTest(StorageCase):
             self.assertRaises(profiles.OtherFileSystem) as ctx,
         ):
             profiles.lock(prof, after_exit=True)
-        self.assertEqual(len(strict_looks), 2)  # the grace loop ran, and its try is what refused
+        # The grace loop ran, and its try is what refused: SSHFS came at that try's first look at the engine's lock, and
+        # the stack was read after the engine's look inside the unmount (#1127 review, round 2), so three looks.
+        self.assertEqual(strict_looks, [1, 1, 2])
         self.assertIn("(fuse.sshfs) is mounted on top", str(ctx.exception))
         self.assertEqual(fusermount, [])
         self.assertEqual(len(table), 2)  # the user's SSHFS still mounted, and the volume under it
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+
+    def test_the_end_of_a_supervised_run_reads_the_stack_after_the_engines_lock_before_it_unmounts(self):
+        # #1127 review, round 2 (OpenCodeReview, its first finding): with P.vault refused, each unmount attempt at the
+        # end of a supervised run read the stack at P and then the engine's lock, through P. SSHFS mounted over the
+        # volume during that read of the lock was the top mount fusermount then took. The stack is read after it now.
+        prof = self._refused_vault_folder("engine-look")
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
+        strict_looks = []
+
+        def running_pid(_prof, *, strict=False):
+            if not strict:
+                return None  # the engine has exited: lock(after_exit=True) is called then
+            strict_looks.append(len(table))
+            if len(strict_looks) == 2:  # the look inside the unmount, before its first attempt: SSHFS comes meanwhile
+                table.append(b"41 40 0:99 / " + mount_field(prof.path) + sshfs)
+            return None
+
+        with (
+            self._mount_table(live=table) as fusermount,
+            mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+            self.assertRaises(profiles.OtherFileSystem) as ctx,
+        ):
+            profiles.lock(prof, after_exit=True)
+        self.assertEqual(strict_looks, [1, 1])
+        self.assertIn("(fuse.sshfs) is mounted on top", str(ctx.exception))
+        self.assertEqual(fusermount, [])
+        self.assertEqual(len(table), 2)  # the user's SSHFS still mounted, and the volume under it
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+
+    def test_a_lock_with_its_vault_folder_refused_repairs_the_bare_folder_when_its_look_before_an_unmount_fails(self):
+        # #1127 review, round 2 (OpenCodeReview, its third finding): with P.vault refused, the stack is read before
+        # every unmount attempt. When that read failed (ENOMEM) after the volume had gone meanwhile (unmounted by hand),
+        # the storage-failed went out before anything made the bare folder 0500 again, which storage.unmount's own
+        # strict looks do first (#1050 review, round 3): one left writable (a crash, an older version) stayed writable
+        # (I8), and no state lock can be had through a refused P.vault to repair it on release.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        routes = {"nulavio vault lock": {}, "the end of a supervised run": {"after_exit": True}}
+        for number, (name, kwargs) in enumerate(routes.items()):
+            with self.subTest(name):
+                prof = self._refused_vault_folder(f"failed-look-{number}")
+                table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
+                looks = []
+                real = storage.Container._mounts_at_mountpoint
+
+                def rows_at(box, *args, table=table, looks=looks, real=real, **kw):
+                    looks.append(True)
+                    if len(looks) == 2:  # the look before the first unmount attempt: the volume gone, the table unread
+                        table.clear()
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                    return real(box, *args, **kw)
+
+                with (
+                    self._mount_table(live=table) as fusermount,
+                    mock.patch.object(storage.Container, "_mounts_at_mountpoint", autospec=True, side_effect=rows_at),
+                    mock.patch.object(profile.Profile, "running_pid", autospec=True, return_value=None),
+                    self.assertRaises(VaultError) as ctx,
+                ):
+                    profiles.lock(prof, **kwargs)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+                self.assertEqual(fusermount, [])
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), storage.LOCKED_MODE)
 
     def test_the_end_of_a_supervised_run_looks_at_the_folder_again_before_it_detaches_the_volume(self):
         # #1127 review, round 2: with P.vault refused, the end of a supervised run detaches the volume (fusermount -u
