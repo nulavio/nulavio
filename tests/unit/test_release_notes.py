@@ -217,6 +217,10 @@ class ReleaseNotesTest(unittest.TestCase):
             "docs: 1https://example.invalid/a_b, a1https://example.invalid/c_d and _https://example.invalid/e_f": "1["
             "https://example.invalid/a\\_b](<https://example.invalid/a_b>), a1[https://example.invalid/c\\_d](<https://"
             "example.invalid/c_d>) and \\_[https://example.invalid/e\\_f](<https://example.invalid/e_f>)",
+            # A bare link shows its tildes; in a label "~~b~~" and "~b~" are struck through, so they are escaped.
+            "docs: https://example.invalid/a/~~b~~/c_d and https://example.invalid/~e~f": "[https://example.invalid/a/"
+            "\\~\\~b\\~\\~/c\\_d](<https://example.invalid/a/~~b~~/c_d>) and [https://example.invalid/\\~e\\~f](<https:"
+            "//example.invalid/~e~f>)",
         }
         for subject in subjects:
             self.commit(subject)

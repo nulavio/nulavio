@@ -101,7 +101,10 @@ def safe_text(text: str) -> str:
         before = _safe_words(text[start : match.start()])
         if before.endswith("!"):  # "![...](...)" would embed the URL as an image
             before = before[:-1] + "\\!"
-        parts += [before, f"[{_safe_words(url)}](<{target}>)"]
+        # A bare link shows its "~" as typed; in a label "~~b~~" or "~b~" would be struck through. The label
+        # has no "~" in a code span ("@" handles hold only name characters), so each one can be escaped.
+        label = _safe_words(url).replace("~", "\\~")
+        parts += [before, f"[{label}](<{target}>)"]
         start = match.start() + len(url)
     parts.append(_safe_words(text[start:]))
     return "".join(parts)
