@@ -29,7 +29,7 @@ from node_tool import requires_node  # noqa: E402
 MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioRouting.sys.mjs"
 ROUTER = ROOT / "browser" / "shell" / "modules" / "NulavioRouter.sys.mjs"
 PROFILES = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
-REACH = ROOT / "browser" / "shell" / "routing" / "reach.js"
+REACH = ROOT / "browser" / "shell" / "lib" / "reach.js"
 PAGE = ROOT / "browser" / "shell" / "routing" / "page.js"
 ROUTED_FLAG = re.search(r'export const ROUTED_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
 ROUTE_BY_FLAG = re.search(r'export const ROUTE_BY_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
@@ -277,7 +277,7 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
                 self.assertEqual(case["why"], ["missing"], case)
 
 
-# routing/reach.js against a fake `browser`: openIn answers each case's way; what was asked is recorded. The module is
+# lib/reach.js against a fake `browser`: openIn answers each case's way; what was asked is recorded. The module is
 # read as a data: address, which is always a module.
 REACH_DRIVER = r"""
 const { readFileSync } = await import("node:fs");
@@ -394,11 +394,224 @@ class HeldLinkPageSourceTest(unittest.TestCase):
 
     def test_the_pages_send_only_through_it(self):
         page = PAGE.read_text(encoding="utf-8")
-        self.assertIn('import { openOrUnlock } from "./reach.js";', page)
+        self.assertIn('import { openOrUnlock } from "../lib/reach.js";', page)
         self.assertNotIn("openUnlockPage", page)
         self.assertNotIn("routing.openIn(", page)
         self.assertIn("await openOrUnlock(rule.profileId, url.href);", page)  # "Open in …", "Try again", "Unlock and open"
         self.assertIn("await openOrUnlock(chosen.id, url.href);", page)  # the default destination's "Try again"
+
+
+# #1067: the link menu's "Open link in profile" (background.js) through lib/reach.js's openFromLinkMenu, against a
+# fake `browser`: openIn answers each case's way, and what was asked is recorded, the refusal shown included.
+LINK_MENU_DRIVER = r"""
+const { readFileSync } = await import("node:fs");
+const source = readFileSync(process.argv[1], "utf8");
+const { openFromLinkMenu } = await import("data:text/javascript;charset=utf-8," + encodeURIComponent(source));
+const logged = [];
+console.error = (...args) => logged.push(args.map(a => a?.message ?? String(a)).join(" "));
+const out = {};
+for (const [name, answer, { vault = true, unlock = null, tab = 3, shows = null } = {}] of [
+  ["sent", null],
+  ["locked", "locked"],
+  ["migrating", "migrating"],
+  ["agent_route", "agent-route"],
+  ["invalid_profile", "invalid-profile"],
+  ["launch_failed", "unexpected"],
+  ["staging_refused", "staging-refused"],
+  ["locked_no_vault", "locked", { vault: false }],
+  ["unlock_page_failed", "locked", { unlock: "busy" }],
+  ["not_a_code", "Type error for parameter url (Value must be a string) for nulavioRouting.openIn."],
+  ["no_tab", "migrating", { tab: null }],
+  ["showing_fails", "migrating", { shows: "invalid-tab" }],
+]) {
+  const calls = [];
+  logged.length = 0;
+  globalThis.browser = {
+    nulavioRouting: {
+      async openIn(id, href) { calls.push(["openIn", id, href]); if (answer) throw new Error(answer); },
+      async showRefusal(tabId, code) {
+        calls.push(["showRefusal", tabId, code]);
+        if (shows) throw new Error(shows);
+        return true;
+      },
+    },
+    nulavioVault: vault
+      ? { async openUnlockPage(id, href) { calls.push(["openUnlockPage", id, href]); if (unlock) throw new Error(unlock); } }
+      : undefined,
+  };
+  let error = null;
+  try { await openFromLinkMenu(7, "https://bank.example/page", tab); } catch (e) { error = e.message; }
+  out[name] = { calls, error, logged: [...logged] };
+}
+console.log(JSON.stringify(out));
+"""
+
+OPEN = ["openIn", 7, "https://bank.example/page"]
+UNLOCK = ["openUnlockPage", 7, "https://bank.example/page"]
+BACKGROUND = ROOT / "browser" / "shell" / "background.js"
+ROUTING_PARENT = ROOT / "browser" / "shell" / "experiments" / "routing" / "parent.js"
+ROUTING_SCHEMA = ROOT / "browser" / "shell" / "experiments" / "routing" / "schema.json"
+LOCALES = ROOT / "browser" / "shell" / "_locales"
+
+
+@requires_node
+class LinkMenuRefusalTest(unittest.TestCase):
+    """#1067: "Open link in profile" handled only `locked` (the unlock page); every other refusal of openIn went to
+    the console, and the person's click did nothing. It goes through openOrUnlock now, as the held-link pages do, and
+    a refusal is shown in the window of the tab the menu was opened in, with the page's own message for the code
+    (err_*, as lib/ui.js errorText words it)."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            ["node", "--input-type=module", "-e", LINK_MENU_DRIVER, str(REACH)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.cases = json.loads(done.stdout)
+
+    def test_a_link_sent_or_an_unlock_page_shows_nothing(self):
+        self.assertEqual(self.cases["sent"]["calls"], [OPEN])
+        self.assertEqual(self.cases["locked"]["calls"], [OPEN, UNLOCK])
+        for name in ("sent", "locked"):
+            with self.subTest(name):
+                self.assertEqual((self.cases[name]["error"], self.cases[name]["logged"]), (None, []))
+
+    def test_each_refusal_is_shown_in_the_menus_tab_with_its_code(self):
+        for name, code in (
+            ("migrating", "migrating"),
+            ("agent_route", "agent-route"),
+            ("invalid_profile", "invalid-profile"),
+            ("launch_failed", "unexpected"),
+            ("staging_refused", "staging-refused"),  # #1069 (PR #1121): shown once its err_ message is there
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["calls"], [OPEN, ["showRefusal", 3, code]], case)
+                self.assertIsNone(case["error"], case)
+                self.assertEqual(case["logged"], [code], case)  # still logged, as before
+
+    def test_a_locked_profile_without_its_unlock_page_says_so(self):
+        case = self.cases["locked_no_vault"]
+        self.assertEqual(case["calls"], [OPEN, ["showRefusal", 3, "locked"]], case)
+        case = self.cases["unlock_page_failed"]
+        self.assertEqual(case["calls"], [OPEN, UNLOCK, ["showRefusal", 3, "busy"]], case)
+
+    def test_a_message_that_is_not_a_code_is_shown_as_unexpected(self):
+        """A message that is not one of the Shell's codes (a schema's own error) would not pass showRefusal's schema:
+        the notice would be lost again. It is sent as `unexpected`."""
+        case = self.cases["not_a_code"]
+        self.assertEqual(case["calls"], [OPEN, ["showRefusal", 3, "unexpected"]], case)
+
+    def test_without_a_tab_or_a_window_it_is_logged_and_nothing_throws(self):
+        case = self.cases["no_tab"]
+        self.assertEqual((case["calls"], case["error"], case["logged"]), ([OPEN], None, ["migrating"]), case)
+        case = self.cases["showing_fails"]
+        self.assertEqual(case["calls"], [OPEN, ["showRefusal", 3, "migrating"]], case)
+        self.assertEqual((case["error"], case["logged"]), (None, ["migrating", "invalid-tab"]), case)
+
+
+@requires_node
+class RefusalBarTest(unittest.TestCase):
+    """#1067: NulavioRouting.showRefusal, the bar in that window (its notification box, as the Shell's other bars:
+    NulavioAccountRules, NulavioWhatsNew), with the message for the code from the extension's own locale."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["refusal"]
+
+    def test_the_bar_says_the_pages_message_for_the_code(self):
+        for name, key in (
+            ("migrating", "err_migrating"),
+            ("agent_route", "err_agent_route"),
+            ("invalid_profile", "err_invalid_profile"),
+            ("locked", "err_locked"),
+            ("staging_refused", "err_staging_refused"),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["answers"], [True], case)
+                self.assertEqual(case["asked"], [key], case)
+                [bar] = case["bars"]
+                self.assertEqual(bar["value"], "nulavio-open-in-refused", case)
+                self.assertTrue(bar["label"], case)
+                self.assertEqual(bar["priority"], 6, "shown as a warning")
+                self.assertEqual((bar["buttons"], bar["closed"]), ([], False), "a notice: only its close button")
+
+    def test_an_unknown_code_or_text_says_something_went_wrong(self):
+        self.assertEqual(self.cases["unknown"]["asked"], ["err_no_such_code", "err_unexpected"])
+        self.assertEqual(self.cases["unknown"]["bars"][0]["label"], "Something went wrong.")
+        # Not a code: never made into a message key.
+        self.assertEqual(self.cases["not_a_code"]["asked"], ["err_unexpected"])
+        self.assertEqual(self.cases["not_a_code"]["bars"][0]["label"], "Something went wrong.")
+
+    def test_a_second_refusal_replaces_the_first(self):
+        bars = self.cases["again"]["bars"]
+        shown = [(b["label"], b["closed"]) for b in bars]
+        self.assertEqual(shown, [("That profile was not opened: protection", True), ("An agent uses this window", False)])
+
+    def test_overlapping_refusals_leave_one_bar(self):
+        # The engine's appendNotification waits before it inserts a window's first bar: a second refusal meanwhile
+        # still replaces the first, so no older bar is left behind the newer one (OCR review of #1133, round 1).
+        case = self.cases["overlapping"]
+        self.assertEqual(case["answers"], [True, True], case)
+        open_bars = [b["label"] for b in case["bars"] if not b["closed"]]
+        self.assertEqual(open_bars, ["An agent uses this window"], case)
+
+    def test_no_window_shows_nothing(self):
+        for name in ("no_window", "closed_window"):
+            with self.subTest(name):
+                self.assertEqual((self.cases[name]["answers"], self.cases[name]["bars"]), ([False], []))
+
+    def test_a_tab_being_moved_gets_the_bar_in_its_new_window(self):
+        """A tab being moved to a new window has no wrapper until that window has adopted it (the engine's
+        gBrowserInit.isAdoptingTab): the bridge read `.window` of nothing then, and the refusal was only logged. The
+        lookup is asked again until the move settles (OCR review of #1133, round 2)."""
+        here, moving = self.cases["tab_here"], self.cases["tab_moving"]
+        self.assertEqual((here["shown"], here["lookups"], here["slept"]), (True, 1, 0), here)
+        self.assertEqual((moving["shown"], moving["lookups"]), (True, 3), moving)
+        self.assertEqual(moving["bars"], [{"label": "That profile was not opened: protection", "closed": False}])
+
+    def test_a_tab_closed_or_never_settled_shows_nothing(self):
+        closed = self.cases["tab_closed"]
+        self.assertEqual((closed["shown"], closed["lookups"], closed["slept"], closed["bars"]), (False, 1, 0, []))
+        # Bounded: a tab that never settles is given up after a few seconds, as a closed one.
+        never = self.cases["tab_never_settles"]
+        self.assertEqual((never["shown"], never["bars"]), (False, []), never)
+        self.assertGreater(never["lookups"], 1)
+        self.assertLessEqual(never["slept"], 5000)
+
+
+class LinkMenuRefusalSourceTest(unittest.TestCase):
+    """background.js and the bridge run only in the engine (tests/integration/test_routing.py, test_14c): what they
+    hand over is read from their source."""
+
+    def test_the_menu_sends_through_reach_with_the_tab(self):
+        background = BACKGROUND.read_text(encoding="utf-8")
+        self.assertIn('import { openFromLinkMenu } from "./lib/reach.js";', background)
+        self.assertIn("openFromLinkMenu(profileId, info.linkUrl, tab?.id)", background)
+        self.assertNotIn("openUnlockPage", background)
+
+    def test_the_bridge_takes_the_tabs_window_and_the_extensions_messages(self):
+        bridge = ROUTING_PARENT.read_text(encoding="utf-8")
+        # null for a closed tab, undefined for one being moved: NulavioRouting.tabWindow tells them apart.
+        self.assertIn("routing.tabWindow(() => context.extension.tabManager.get(tabId, null))", bridge)
+        self.assertIn("context.extension.localizeMessage(key)", bridge)
+        self.assertNotIn("getMostRecentWindow", bridge, "never another window than the menu's")
+        schema = json.loads(ROUTING_SCHEMA.read_text(encoding="utf-8"))
+        [show] = [f for f in schema[0]["functions"] if f["name"] == "showRefusal"]
+        self.assertEqual([p["name"] for p in show["parameters"]], ["tabId", "code"])
+        self.assertEqual(show["parameters"][0]["type"], "integer")
+        self.assertEqual(show["parameters"][1]["pattern"], "^[a-z][a-z-]{0,63}$")
+
+    def test_the_codes_shown_have_their_message_in_both_locales(self):
+        for locale in ("en", "pt_BR"):
+            messages = json.loads((LOCALES / locale / "messages.json").read_text(encoding="utf-8"))
+            for key in ("err_migrating", "err_agent_route", "err_invalid_profile", "err_locked", "err_unexpected"):
+                with self.subTest(locale=locale, key=key):
+                    self.assertTrue(messages[key]["message"])
 
 
 if __name__ == "__main__":

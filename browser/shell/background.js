@@ -11,6 +11,7 @@ import { TOOLBAR_INK, drawProfileIcon } from "./lib/profile-icon.js";
 import { isRiskyFilename } from "./lib/risky.js";
 import { tabCloser } from "./lib/tab-closer.js";
 import { temporaryStorageText } from "./lib/ui.js";
+import { openFromLinkMenu } from "./lib/reach.js";
 
 // This is an event page: without a listener here it would not start with the browser after the
 // first run, and the work below (profile icon, AI requests, temporary bar) would wait for an event.
@@ -161,12 +162,9 @@ if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {
       return;
     }
     const profileId = Number(id.slice(LINK_MENU.length + 1));
-    browser.nulavioRouting.openIn(profileId, info.linkUrl).catch(e => {
-      if (e?.message === "locked" && browser.nulavioVault) {
-        return browser.nulavioVault.openUnlockPage(profileId, info.linkUrl);
-      }
-      console.error(e);
-    });
+    // Through routing's openIn, as the held-link pages send (#1040); a locked profile gets its unlock page, and any
+    // other refusal is shown in this tab's window (#1067).
+    openFromLinkMenu(profileId, info.linkUrl, tab?.id).catch(console.error);
   });
   // A hidden item is left out of onShown's menuIds, so the link context decides here:
   // checking menuIds kept the item hidden everywhere after one private window.

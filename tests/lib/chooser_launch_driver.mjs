@@ -576,6 +576,11 @@ const inUse = () => {
 const missing = () => {
   throw Object.assign(new Error("no tools"), { code: "storage-unavailable" });
 };
+// Refused because what is at the staging path is no protection's although the chooser reads a folder there: another
+// user's, or a file system mounted there (#1069).
+const notAProtections = () => {
+  throw Object.assign(new Error("a mounted file system is where its files were set aside"), { code: "staging-refused" });
+};
 
 const cases = {
   plain: () => launch(),
@@ -631,6 +636,8 @@ const cases = {
   staged_dangling: () => launch({ staged: "dangling" }),
   // An entry whose look-up fails (EIO): refused, as the launcher refuses it, never taken for nothing (#1068 review).
   staged_unreadable: () => launch({ staged: "unreadable" }),
+  // A folder there that the helper refuses as no protection's (another user's, a mount): said as the others (#1069).
+  staged_folder_not_a_protections: () => launch({ staged: true, settle: notAProtections }),
   // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
   // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
