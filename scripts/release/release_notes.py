@@ -47,8 +47,10 @@ HANDLE = re.compile(
 
 
 # Where a bare URL GitHub links by itself starts, as its renderer read them on 2026-11-30 (#1088): "http(s)://"
-# not after a letter or digit, "www." only at the start or after a space or "*_~(". "ftp://" is not linked.
-URL = re.compile(r"(?:(?<![A-Za-z0-9])https?://|(?<![^\s*_~(])www\.)[A-Za-z0-9]", re.IGNORECASE)
+# in any ASCII case, not after an ASCII letter or digit, "www." in lowercase only, at the start or after a space
+# or "*_~(", then a letter or digit ("https://éx" is linked too). "ftp://" is not linked. No re.IGNORECASE: it
+# folds the long s into "s" and the Kelvin sign into "k", and GitHub links neither "httpſ://" nor "WWW.".
+URL = re.compile(r"(?:(?<![A-Za-z0-9])[Hh][Tt][Tt][Pp][Ss]?://|(?<![^\s*_~(])www\.)[^\W_]")
 ALNUM = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
 
 
@@ -87,7 +89,7 @@ def safe_text(text: str) -> str:
     parts, start = [], 0
     while match := URL.search(text, start):
         url = text[match.start() : _url_end(text, match.end())]
-        target = f"http://{url}" if url[:4].lower() == "www." else url  # as GitHub links it
+        target = f"http://{url}" if url.startswith("www.") else url  # as GitHub links it
         # In a "<...>" destination only a backslash escape and an entity are read: "&amp;" keeps an "&"
         # as typed (a bare link does not decode "&amp;" either), "\\" a backslash.
         target = target.replace("\\", "\\\\").replace("&", "&amp;")

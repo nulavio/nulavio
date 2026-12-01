@@ -206,6 +206,12 @@ class ReleaseNotesTest(unittest.TestCase):
             "https://example.invalid/g[[h]]i": "\\[[https://example.invalid/a\\_b](<https://example.invalid/a_b>)\\]/"
             "\\[[https://example.invalid/c\\_d](<https://example.invalid/c_d>)\\], [https://example.invalid/e]"
             "(<https://example.invalid/e>)\\]f and [https://example.invalid/g\\[\\[h\\]\\]i](<https://example.invalid/g[[h]]i>)",
+            # Case is ASCII only, as on GitHub: the long s does not spell "https", "www." is lowercase, and a
+            # letter outside ASCII before "https" or after "://" does not stop the link.
+            "docs: httpſ://example.invalid/a_b, WWW.example.invalid/c_d, ſhttps://example.invalid/e_f, "
+            "https://éx.invalid/g_h and HtTpS://example.invalid/i_j": "httpſ://example.invalid/a\\_b, WWW.example."
+            "invalid/c\\_d, ſ[https://example.invalid/e\\_f](<https://example.invalid/e_f>), [https://éx.invalid/g\\_h]"
+            "(<https://éx.invalid/g_h>) and [HtTpS://example.invalid/i\\_j](<HtTpS://example.invalid/i_j>)",
         }
         for subject in subjects:
             self.commit(subject)
@@ -218,8 +224,9 @@ class ReleaseNotesTest(unittest.TestCase):
         # Trimming a URL's tail once rescanned and copied the whole URL for each character removed: 200 000
         # ")" took about 15 s, and a run of entities longer. Too long for one "git commit -m", so the function
         # is called directly; each case now takes well under a second.
+        # The module puts its own folder on the path when first imported: restore the whole path, not one entry.
+        self.addCleanup(sys.path.__setitem__, slice(None), sys.path[:])
         sys.path.insert(0, str(SCRIPT.parent))
-        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
         import release_notes
 
         link = "[https://example.invalid/x](<https://example.invalid/x>)"
