@@ -2379,40 +2379,6 @@ class Pr1118RoundTwoTest(unittest.TestCase):
         self.assertNotIn("report_write_error", printed)
         self.assertEqual(owner, (os.geteuid(), SECONDARY_GROUPS[0], 0o660))  # the step's own group on d86f2ed8
 
-    @unittest.skipUnless(SECONDARY_GROUPS, "the user has no second group to give the earlier report")
-    def test_a_report_whose_owner_or_group_cannot_be_kept_is_written_in_place_as_on_main(self):
-        # Round 4 of #1118: the staged file cannot take the report's group (EPERM, as for a writer outside that group;
-        # mocked, since a unit test cannot be outside a group it can give). Main wrote such a report in place and kept
-        # its owner, group and mode; fd2479b3 left it with "owner or group cannot be kept". A real probe (user
-        # namespace, kernel 7.3.4: report 1000:5 02640 in a folder that is not setgid, writer 1000 outside group 5)
-        # gave written, 0640, 1000:5 on main and with this change.
-        seen = {}
-
-        def prepare(artifacts):
-            self.earlier_report(0o660)(artifacts)
-            os.chown(artifacts / "report.json", -1, SECONDARY_GROUPS[0])
-            seen["inode"] = (artifacts / "report.json").stat().st_ino
-
-        def refuse(fd, uid, gid):
-            raise PermissionError(errno.EPERM, "Operation not permitted")
-
-        error, printed, looked = self.run_capturing(
-            lambda artifacts: (
-                json.loads((artifacts / "report.json").read_text()),
-                ((p := (artifacts / "report.json").stat()).st_ino, p.st_uid, p.st_gid, p.st_mode & 0o7777),
-                Issue1065Test.leftovers(None, artifacts),
-            ),
-            prepare=prepare,
-            extra=[lambda tmp: mock.patch.object(spike.os, "fchown", refuse)],
-        )
-        report, status, left = looked
-        self.assertIsInstance(error, RuntimeError)
-        self.assertNotIn("report_write_error", printed)
-        self.assertNotIn("earlier", report)
-        self.assertIn("boom", report["error"])
-        self.assertEqual(status, (seen["inode"], os.geteuid(), SECONDARY_GROUPS[0], 0o660))  # the same file, in place
-        self.assertEqual(left, [])
-
     def test_a_replacement_keeps_the_earlier_access_acl(self):
         def prepare(artifacts):
             self.earlier_report(0o640)(artifacts)
@@ -2515,22 +2481,26 @@ class Pr1118RoundTwoTest(unittest.TestCase):
     @unittest.skipIf(os.geteuid() == 0, "root writes in every folder")
     def test_a_folder_that_cannot_take_new_files_still_runs_the_step(self):
         # Round 1 stopped the step at setup here; a folder holding writable files the step overwrites could run it on
-        # main, so it runs again, and only the report says it could not be saved.
+        # main, so it runs again. Since round 5 the writable report there is written in place, as on main; 734726f2
+        # left it, with "cannot take the new file that replaces report.json".
+        seen = {}
+
         def prepare(artifacts):
             self.earlier_report(0o644)(artifacts)
+            seen["inode"] = (artifacts / "report.json").stat().st_ino
             artifacts.chmod(0o555)
 
         def look(artifacts):
             artifacts.chmod(0o755)  # given back so run_main can remove the folder
-            return self.report_and_left(artifacts)
+            return (*self.report_and_left(artifacts), (artifacts / "report.json").stat().st_ino)
 
         error, printed, looked = self.run_capturing(look, prepare=prepare)
-        text, left = looked
+        text, left, inode = looked
         self.assertIsInstance(error, RuntimeError)  # the step's own failure, not the folder's (PermissionError)
         self.assertIn("boom", printed["error"])
-        self.assertIn("cannot take the new file that replaces report.json", printed["report_write_error"])
-        self.assertEqual(json.loads(text), self.EARLIER)
-        self.assertEqual(left, [])
+        self.assertNotIn("report_write_error", printed)
+        self.assertIn("boom", json.loads(text)["error"])
+        self.assertEqual((inode, left), (seen["inode"], []))  # in place
 
 
 class Pr1118RoundThreeTest(unittest.TestCase):
@@ -2623,11 +2593,10 @@ class Pr1118RoundThreeTest(unittest.TestCase):
         self.assertEqual((in_rotated, in_fresh), (["report.json"], []))  # 942ba2f3 left its .part in "rotated"
 
     def test_a_setgid_bit_the_kernel_clears_is_cleared_as_on_main(self):
-        # fchmod clears the setgid bit without an error for a writer outside the file's group (one in a setgid folder
-        # of that group, so the group itself is kept). Main's in-place write clears it too, so the new report is
-        # published without it. A real probe (user namespace, kernel 7.3.4: file 1000:5 02640, writer 1000 with no
-        # supplementary groups) gave 0640 on main and here, and 02640 on both for a writer in group 5. Round 3 of #1118
-        # refused the write instead, a refusal main does not make; the mock stands in for that kernel.
+        # fchmod clears the setgid bit without an error for a writer outside the file's group. Main's in-place write
+        # clears it too (real probe, kernel 7.3.4: 02640 became 0640 on main). Round 3 of #1118 refused the write
+        # instead. Since round 5 a report of a group the writer is not in is written in place and never reaches
+        # fchmod; this test keeps the atomic path from refusing a mode the kernel narrows (the mock stands in for it).
         real_fchmod = os.fchmod
 
         def fchmod(fd, mode):
@@ -2648,6 +2617,114 @@ class Pr1118RoundThreeTest(unittest.TestCase):
         self.assertNotIn("earlier", report)
         self.assertIn("boom", report["error"])
         self.assertEqual((mode, left), (0o640, []))
+
+
+class Pr1118RoundFiveTest(unittest.TestCase):
+    """Round 5 of #1118 (the coordinator's decision, open to the maintainer's veto): the atomic publish only for a new
+    report or the writer's own plain file; any other existing report is written in place, exactly as main did. Each
+    test fails on 734726f2, which published a new file over the report or left it with report_write_error, but the
+    last, which guards the atomic publish of the writer's own plain report."""
+
+    run_main = RoundOneReviewTest.run_main
+    run_capturing = Pr1118RoundOneTest.run_capturing
+    earlier_report = staticmethod(Pr1118RoundOneTest.earlier_report)
+    set_acl = Pr1118RoundTwoTest.set_acl
+
+    def written_in_place(self, prepare, extra=()):
+        """run_main over an earlier report made by `prepare`; asserts that this run's report went into the same inode
+        with its owner, group and mode, and nothing was left beside it. Returns the printed report."""
+        seen = {}
+
+        def keep(artifacts):
+            prepare(artifacts)
+            p = (artifacts / "report.json").stat()
+            seen["before"] = (p.st_ino, p.st_uid, p.st_gid, p.st_mode & 0o7777)
+
+        def look(artifacts):
+            p = (artifacts / "report.json").stat()
+            return (
+                json.loads((artifacts / "report.json").read_text()),
+                (p.st_ino, p.st_uid, p.st_gid, p.st_mode & 0o7777),
+                Issue1065Test.leftovers(None, artifacts),
+            )
+
+        error, printed, (report, after, left) = self.run_capturing(look, prepare=keep, extra=extra)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("boom", report["error"])
+        self.assertEqual((after, left), (seen["before"], []))  # the same file: in place
+        return printed
+
+    @unittest.skipUnless(SECONDARY_GROUPS, "the user has no second group to give the earlier report")
+    def test_a_report_of_another_group_is_written_in_place(self):
+        # A real probe (user namespace, kernel 7.3.4) of a group the writer is not in: main wrote in place, 0640 1000:5;
+        # fd2479b3 refused; 734726f2 wrote in place too. A group the writer is in (here) went through fchown on
+        # 734726f2, and a namespace's unmapped group (shown as the overflow gid) got another real group that way.
+        def prepare(artifacts):
+            self.earlier_report(0o660)(artifacts)
+            os.chown(artifacts / "report.json", -1, SECONDARY_GROUPS[0])
+
+        printed = self.written_in_place(prepare)
+        self.assertNotIn("report_write_error", printed)
+
+    @unittest.skipUnless(SECONDARY_GROUPS, "the user has no second group to give the folder")
+    def test_a_setgid_folder_of_another_group_writes_the_own_report_in_place(self):
+        # A new file there would take the folder's group, not the report's.
+        def prepare(artifacts):
+            self.earlier_report(0o640)(artifacts)
+            os.chown(artifacts, -1, SECONDARY_GROUPS[0])
+            artifacts.chmod(0o2755)
+
+        self.assertNotIn("report_write_error", self.written_in_place(prepare))
+
+    def test_a_report_with_an_access_acl_is_written_in_place(self):
+        def prepare(artifacts):
+            self.earlier_report(0o640)(artifacts)
+            self.set_acl(artifacts / "report.json", ACCESS_ACL, NAMED_USER_ACL)
+
+        self.assertNotIn("report_write_error", self.written_in_place(prepare))
+
+    def test_a_report_whose_acl_cannot_be_read_is_written_in_place(self):
+        real_getxattr = os.getxattr
+
+        def getxattr(path, attribute, *args, **kwargs):
+            if attribute == ACCESS_ACL:
+                raise OSError(errno.EIO, "Input/output error")
+            return real_getxattr(path, attribute, *args, **kwargs)
+
+        printed = self.written_in_place(
+            self.earlier_report(0o640), extra=[lambda tmp: mock.patch.object(spike.os, "getxattr", getxattr)]
+        )
+        self.assertNotIn("report_write_error", printed)
+
+    def test_a_report_with_an_overflow_id_is_written_in_place(self):
+        # In a user namespace, an id that is not mapped shows as the overflow id; another id may be the same number
+        # outside. The writer's own ids stand in for it here. 734726f2 has no such check (create=True).
+        overflow = (os.geteuid(), os.getegid())
+        printed = self.written_in_place(
+            self.earlier_report(0o640),
+            extra=[lambda tmp: mock.patch.object(spike, "overflow_ids", lambda: overflow, create=True)],
+        )
+        self.assertNotIn("report_write_error", printed)
+
+    def test_a_staged_file_that_cannot_take_the_mode_is_removed_and_the_report_written_in_place(self):
+        def fchmod(fd, mode):
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        printed = self.written_in_place(
+            self.earlier_report(0o640), extra=[lambda tmp: mock.patch.object(spike.os, "fchmod", fchmod)]
+        )
+        self.assertNotIn("report_write_error", printed)
+
+    def test_the_own_plain_report_is_still_replaced_atomically(self):
+        seen = {}
+
+        def prepare(artifacts):
+            self.earlier_report(0o640)(artifacts)
+            seen["inode"] = (artifacts / "report.json").stat().st_ino
+
+        _, printed, inode = self.run_capturing(lambda artifacts: (artifacts / "report.json").stat().st_ino, prepare=prepare)
+        self.assertNotIn("report_write_error", printed)
+        self.assertNotEqual(inode, seen["inode"])  # a new file, renamed over it
 
 
 if __name__ == "__main__":
