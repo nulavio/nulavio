@@ -1,0 +1,519 @@
+"""The host steps of the site's captures (#173): compose (scripts/site/capture_site.py) and the scene stills
+(scripts/site/scene_stills.py). The capture itself needs the build and runs through the integration runner;
+these check what the host does with what it is given, before anything in the tree changes."""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import io
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "scripts" / "site"), str(ROOT / "tests" / "lib"), str(ROOT / "launcher")]
+
+import capture_site  # noqa: E402
+from pillow_tool import KNOB, requires_pillow  # noqa: E402
+
+
+def png(width: int, height: int, shade: int = 0x80) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    rows = b"".join(b"\0" + bytes([shade] * 3) * width for _ in range(height))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def strip(state: str, locale: str = "en-US", theme: str = "light", raw: str = "0" * 20 + ".png") -> dict:
+    cues = [{"x": 10, "y": 2, "w": 60, "h": 20}]
+    return {
+        "name": f"band-{state}-strip-{locale}-{theme}",
+        "raw": raw,
+        "crop_css": None,
+        "strip": {"cues": cues, "band": {"x": 0, "y": 0, "w": 200, "h": 24}, "align": "start"},
+        "meta": {"figure": "fig-2", "state": state, "locale": locale, "theme": theme},
+        "date": "2026-11-27T00:00:00Z",
+    }
+
+
+def shot(name: str, raw: str = "0" * 20 + ".png") -> dict:
+    crop = {"x": 0, "y": 0, "w": 50, "h": 20}
+    return {
+        "name": name,
+        "raw": raw,
+        "crop_css": crop,
+        "strip": None,
+        "meta": {"figure": "fig-1"},
+        "date": "2026-11-27T00:00:00Z",
+    }
+
+
+@requires_pillow
+class ComposeTest(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.shots, self.masters, self.raw = self.tmp / "shots", self.tmp / "masters", self.tmp / "raw"
+        for path in (self.shots, self.masters, self.raw):
+            path.mkdir()
+        (self.raw / ("0" * 20 + ".png")).write_bytes(png(400, 60))
+        stack.enter_context(unittest.mock.patch.object(capture_site, "SHOTS", self.shots))
+        stack.enter_context(unittest.mock.patch.object(capture_site, "MASTERS", self.masters))
+        stack.enter_context(unittest.mock.patch.object(capture_site, "git", lambda *a: "" if a[0] == "status" else "abc1234"))
+        # The manifest is refused when it holds this machine's home, user or host name: fixed values that no
+        # fixture contains, so a runner whose user is called `light` or `en` tests the same thing.
+        stack.enter_context(unittest.mock.patch.dict(os.environ, {"USER": "nv-test-user-q7"}))
+        stack.enter_context(unittest.mock.patch.object(capture_site.Path, "home", lambda: Path("/nv-test-home-q7")))
+        name = os.uname()
+        uname = type(name)((*name[:1], "nv-test-host-q7", *name[2:]))
+        stack.enter_context(unittest.mock.patch.object(capture_site.os, "uname", lambda: uname))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def record(
+        self, entries: list[dict], figures: dict | None = None, buildid: str = "20261119020726", complete: bool = True
+    ) -> None:
+        record = {"schema": 1, "harness": "h", "buildid": buildid, "firefox": "160.0.1", "args": [], "scale": 2,
+                  "complete": complete, "dom_changes": [], "left_out": [], "figures": figures or {},
+                  "entries": entries}  # fmt: skip
+        (self.raw / "captures.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def manifest(self) -> dict:
+        return json.loads((self.shots / "manifest.json").read_text(encoding="utf-8"))
+
+    def tree(self) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(self.tmp)): p.read_bytes()
+            for p in sorted(self.tmp.rglob("*"))
+            if p.is_file() and "raw" not in p.parts
+        }
+
+    def test_a_run_of_one_language_keeps_the_others_words(self):
+        self.record([shot("window-en-US-light"), shot("window-pt-BR-light")],
+                    {"fig-1": {"en-US": {"transcript": "On screen"}, "pt-BR": {"transcript": "Na tela"}}})  # fmt: skip
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        self.record([shot("window-pt-BR-light")], {"fig-1": {"pt-BR": {"transcript": "Na tela, de novo"}}})
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        self.assertEqual(
+            self.manifest()["figures"]["fig-1"],
+            {"en-US": {"transcript": "On screen"}, "pt-BR": {"transcript": "Na tela, de novo"}},
+        )
+
+    def test_names_that_are_not_a_captures_shape_change_nothing(self):
+        for bad in ({"name": "../../outside"}, {"name": "/tmp/x"}, {"raw": "../secret.png"}, {"raw": "/etc/x.png"}):
+            with self.subTest(bad=bad):
+                self.record([{**shot("window-en-US-light"), **bad}])
+                with self.assertRaises(SystemExit):
+                    capture_site.compose(self.raw)
+                self.assertEqual(self.tree(), {})
+
+    def test_a_capture_that_fails_half_way_leaves_the_set_as_it_was(self):
+        self.record([shot("window-en-US-light"), shot("window-pt-BR-light")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        before = self.tree()
+        (self.raw / ("1" * 20 + ".png")).write_bytes(png(400, 60, shade=0x20))
+        # A new picture for the first, then a screenshot that is not there: nothing is written.
+        self.record([shot("window-en-US-light", "1" * 20 + ".png"), shot("window-pt-BR-light", "2" * 20 + ".png")])
+        with self.assertRaises(FileNotFoundError):
+            capture_site.compose(self.raw)
+        self.assertEqual(self.tree(), before)
+
+    def test_a_capture_that_stopped_is_not_composed(self):
+        # Stopped between languages: the first language's scenes are there, the record never says it finished.
+        self.record([shot("window-pt-BR-light")], complete=False)
+        with self.assertRaises(SystemExit):
+            capture_site.compose(self.raw)
+        self.assertEqual(self.tree(), {})
+
+    def test_a_write_that_fails_leaves_the_set_as_it_was(self):
+        self.record([shot("window-en-US-light"), shot("window-pt-BR-light")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        before = self.tree()
+        (self.raw / ("1" * 20 + ".png")).write_bytes(png(400, 60, shade=0x20))
+        self.record([shot("window-en-US-light", "1" * 20 + ".png"), shot("window-pt-BR-light", "1" * 20 + ".png")])
+        real, calls = Path.write_bytes, []
+
+        def full_disk(path, data):
+            calls.append(path)
+            if len(calls) == 3:  # after the first picture's master and WebP: the disk is full
+                raise OSError(28, "No space left on device")
+            return real(path, data)
+
+        with unittest.mock.patch.object(capture_site.Path, "write_bytes", full_disk), self.assertRaises(OSError):
+            capture_site.compose(self.raw)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.tree(), before, "no picture replaced, no manifest written, nothing staged left")
+
+    def test_a_capture_that_cannot_start_leaves_no_earlier_run_to_compose(self):
+        # The engine is not found: the run stops before any scene, and the record of the run before is gone, so
+        # compose cannot stamp its screenshots with this checkout's commit.
+        self.record([shot("window-en-US-light")])
+        no_engine = unittest.mock.patch.object(capture_site.harness, "nulavio_engine", lambda: None)
+        with no_engine, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(capture_site.capture(self.raw, ["en-US"], {"window"}), 2)
+        self.assertFalse((self.raw / "captures.json").exists())
+        with self.assertRaises(FileNotFoundError):
+            capture_site.compose(self.raw)
+
+    def test_a_cut_outside_the_screenshot_is_refused(self):
+        self.record([{**shot("window-en-US-light"), "crop_css": {"x": 150, "y": 0, "w": 100, "h": 20}}])
+        with self.assertRaises(SystemExit):
+            capture_site.compose(self.raw)
+        self.assertEqual(self.tree(), {})
+
+    def test_the_landing_strips_are_cut_together_or_not_at_all(self):
+        self.record([strip("personal"), strip("protected"), strip("temporary")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        sizes = {(f["width"], f["height"]) for f in self.manifest()["files"]}
+        self.assertEqual(len(sizes), 1, "one width and one height for the three")
+        strips = {k: v for k, v in self.tree().items() if "-strip-" in k}
+        # `--only window` captures the protected strip alone: its width could differ from the two it would sit
+        # with, so it is not cut, the three of the earlier run stay, and the rest of the run is composed.
+        (self.raw / ("1" * 20 + ".png")).write_bytes(png(400, 60, shade=0x20))
+        self.record([strip("protected", raw="1" * 20 + ".png"), shot("window-en-US-light", "1" * 20 + ".png")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        self.assertEqual({k: v for k, v in self.tree().items() if "-strip-" in k}, strips)
+        listed = {f["file"] for f in self.manifest()["files"]}
+        self.assertEqual(listed, {Path(k).name for k in strips if k.endswith(".webp")} | {"window-en-US-light.webp"})
+
+    def test_strips_of_a_partial_run_are_not_cut_and_none_is_invented(self):
+        # A first run that has two of the three (the protected profile was not available): no strip at all.
+        self.record([strip("personal"), strip("temporary"), shot("window-en-US-light")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        self.assertEqual({f["file"] for f in self.manifest()["files"]}, {"window-en-US-light.webp"})
+
+    def test_strips_of_one_css_width_get_one_pixel_width_wherever_they_start(self):
+        # 96.4167 CSS px at 2x: from x=0 the edges rounded apart gave 193 px, from x=12.3 they gave 192 px.
+        def at(state, x):
+            e = strip(state)
+            e["strip"]["cues"] = [{"x": x + 8, "y": 2, "w": 80.4167, "h": 20}]
+            return e
+
+        self.record([at("personal", 0), at("protected", 12.3), at("temporary", 50.15)])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        self.assertEqual({(f["width"], f["height"]) for f in self.manifest()["files"]}, {(193, 48)})
+
+    def test_strip_cues_are_measured_from_the_bands_own_top(self):
+        def low(state, band_y, cue_y):
+            e = strip(state)
+            e["strip"]["band"].update(y=band_y, h=20)
+            e["strip"]["cues"][0].update(y=cue_y, h=16)
+            return e
+
+        # A band 8 px down with its cue inside it is cut; a cue that starts above its band, or ends below it, is not.
+        self.record([low("personal", 8, 10), low("protected", 8, 10), low("temporary", 8, 11)])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        before = self.tree()
+        for cue_y in (6, 13):
+            with self.subTest(cue_y=cue_y):
+                self.record([low("personal", 8, 10), low("protected", 8, 10), low("temporary", 8, cue_y)])
+                with self.assertRaises(SystemExit):
+                    capture_site.compose(self.raw)
+                self.assertEqual(self.tree(), before)
+
+    def test_a_landing_cut_is_one_rectangle_of_its_picture_and_follows_it(self):
+        from PIL import Image
+
+        cuts = {"top-{locale}-{theme}": ("whole-{locale}-{theme}", {"en-US": {"x": 0, "y": 5, "w": 30, "h": 10.5}})}
+        with unittest.mock.patch.object(capture_site, "CUTS", cuts):
+            self.record([shot("whole-en-US-light")])
+            self.assertEqual(capture_site.compose(self.raw), 0)
+            by_name = {f["file"]: f for f in self.manifest()["files"]}
+            whole, top = by_name["whole-en-US-light.webp"], by_name["top-en-US-light.webp"]
+            # What the picture's entry says, and which picture it is a rectangle of; the rectangle is in the
+            # screenshot's own CSS px, the size rounded once.
+            self.assertEqual(top["cut_of"], "whole-en-US-light.webp")
+            self.assertEqual(top["crop_css"], {"x": 0, "y": 5, "w": 30, "h": 10.5})
+            self.assertEqual((top["width"], top["height"]), (60, 21))
+            self.assertEqual((top["commit"], top["date"], top["figure"]), (whole["commit"], whole["date"], whole["figure"]))
+            picture = Image.open(self.shots / "whole-en-US-light.webp").convert("RGB")
+            made = Image.open(self.shots / "top-en-US-light.webp").convert("RGB")
+            self.assertEqual(made.tobytes(), picture.crop((0, 10, 60, 31)).tobytes())
+            self.assertTrue((self.masters / "top-en-US-light.png").is_file())
+            # Cutting again from the tree gives the same bytes, and a later run of something else keeps the cut.
+            before = self.tree()
+            self.assertEqual(capture_site.cut(), 0)
+            self.assertEqual(self.tree(), before)
+            self.record([shot("other-en-US-light")])
+            self.assertEqual(capture_site.compose(self.raw), 0)
+            self.assertIn("top-en-US-light.webp", {f["file"] for f in self.manifest()["files"]})
+            self.assertTrue((self.shots / "top-en-US-light.webp").is_file())
+            # A rectangle that leaves its picture is refused, and nothing changes.
+            before = self.tree()
+            cuts["top-{locale}-{theme}"][1]["en-US"]["h"] = 40
+            self.record([shot("whole-en-US-light")])
+            with self.assertRaises(SystemExit):
+                capture_site.compose(self.raw)
+            self.assertEqual(self.tree(), before)
+
+    def test_a_whole_set_on_a_new_build_makes_its_cuts_again(self):
+        cuts = {"top-{locale}-{theme}": ("whole-{locale}-{theme}", {"en-US": {"x": 0, "y": 5, "w": 30, "h": 10}})}
+        with unittest.mock.patch.object(capture_site, "CUTS", cuts):
+            self.record([shot("whole-en-US-light"), shot("other-en-US-light")])
+            self.assertEqual(capture_site.compose(self.raw), 0)
+            # The cut of the earlier build follows its picture: the whole set captured again on another build is
+            # composed, and every entry, the cut included, names the new build.
+            self.record([shot("whole-en-US-light"), shot("other-en-US-light")], buildid="20261130000000")
+            self.assertEqual(capture_site.compose(self.raw), 0)
+            self.assertEqual({f["buildid"] for f in self.manifest()["files"]}, {"20261130000000"})
+            self.assertIn("top-en-US-light.webp", {f["file"] for f in self.manifest()["files"]})
+
+    def test_a_narrow_review_at_the_width_asked_for_is_cut_whole(self):
+        # The run of 2026-11-27 gave a 394 css px narrow review (the window went no narrower); a build that reaches
+        # the 390 px asked for is composed too, its cut the review's whole width, not refused as leaving it.
+        (self.raw / ("1" * 20 + ".png")).write_bytes(png(780, 600))
+        review = {**shot("guard-review-en-US-narrow-light", raw="1" * 20 + ".png"), "crop_css": None}
+        review["meta"] = {"figure": "fig-5"}
+        self.record([review])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        top = {f["file"]: f for f in self.manifest()["files"]}["guard-top-narrow-en-US-light.webp"]
+        self.assertEqual((top["width"], top["crop_css"]["w"]), (780, 390))
+
+
+# An earlier set: a picture, the landing's cut of it, and another picture.
+EARLIER = (
+    {"file": "whole-en-US-light.webp"},
+    {"file": "top-en-US-light.webp", "cut_of": "whole-en-US-light.webp"},
+    {"file": "other-en-US-light.webp"},
+)
+
+
+class KeptFilesTest(unittest.TestCase):
+    """What of the earlier set stays beside a run's pictures; no picture is read, so this runs without Pillow."""
+
+    def test_the_cuts_of_a_picture_made_again_do_not_stay(self):
+        kept = capture_site.kept_files(list(EARLIER), {"whole-en-US-light.webp"}, "A", "A")
+        self.assertEqual([f["file"] for f in kept], ["other-en-US-light.webp"])
+
+    def test_a_whole_set_on_a_new_build_leaves_nothing_of_the_old_one(self):
+        names = {"whole-en-US-light.webp", "other-en-US-light.webp"}
+        self.assertEqual(capture_site.kept_files(list(EARLIER), names, "A", "B"), [])
+
+    def test_a_picture_of_the_old_build_left_in_place_is_refused(self):
+        for names in ({"whole-en-US-light.webp"}, {"other-en-US-light.webp"}):
+            with self.subTest(names=names), self.assertRaises(SystemExit):
+                capture_site.kept_files(list(EARLIER), names, "A", "B")
+
+
+class CaptureCommandTest(unittest.TestCase):
+    def test_an_unknown_selection_is_an_argument_error_before_anything_runs(self):
+        with unittest.mock.patch.object(capture_site, "capture") as capture:
+            for only in ("guards", "window,", ""):
+                with self.subTest(only=only), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        capture_site.main(["--only", only])
+                    self.assertEqual(raised.exception.code, 2)
+            capture.assert_not_called()
+
+
+class FixturesTest(unittest.TestCase):
+    """The capture's page server, which needs no build. Only the hero window loads https://<host>/: a run of the
+    bands or the Guard review alone makes no test CA and needs no openssl, and a start that fails keeps nothing."""
+
+    def folder(self) -> Path:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        parent = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(unittest.mock.patch.object(capture_site.tempfile, "mkdtemp", lambda **_: str(parent / "tls")))
+        (parent / "tls").mkdir()
+        return parent / "tls"
+
+    def test_without_the_window_no_openssl_runs_and_no_tunnel_is_opened(self):
+        folder = self.folder()
+        with unittest.mock.patch.object(capture_site.subprocess, "run", side_effect=FileNotFoundError("openssl")) as run:
+            fixtures = capture_site.Fixtures("en-US", tls=False)
+        try:
+            run.assert_not_called()
+            self.assertIsNone(fixtures.ca_b64)
+            with socket.create_connection(("127.0.0.1", fixtures.port), timeout=5) as conn:
+                conn.sendall(f"CONNECT {fixtures.host}:443 HTTP/1.1\r\nHost: {fixtures.host}\r\n\r\n".encode())
+                answer = b"".join(iter(lambda: conn.recv(4096), b""))  # to the end: the server closes it
+            self.assertIn(b" 403 ", answer.split(b"\r\n")[0])
+        finally:
+            fixtures.close()
+        self.assertFalse(folder.exists())
+
+    def test_a_test_ca_that_fails_half_way_leaves_no_key_behind(self):
+        folder = self.folder()
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:  # the CA and its key are made, then the next openssl step fails
+                (folder / "ca.key").write_text("key")
+                (folder / "ca.pem").write_text("ca")
+                return subprocess.CompletedProcess(args, 0)
+            raise subprocess.CalledProcessError(1, args)
+
+        with unittest.mock.patch.object(capture_site.subprocess, "run", run), self.assertRaises(subprocess.CalledProcessError):
+            capture_site.Fixtures("en-US")
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(folder.exists(), "the test CA's key stayed on disk")
+
+    def test_a_page_server_that_does_not_start_leaves_no_folder_behind(self):
+        # The second way a start fails, after the folder (and, with the window, the test CA) is made: the page
+        # server cannot bind. The error goes on to the caller and the folder is gone.
+        folder = self.folder()
+        refused = OSError(98, "Address already in use")
+        with (
+            unittest.mock.patch.object(capture_site.http.server, "ThreadingHTTPServer", side_effect=refused) as server,
+            self.assertRaises(OSError) as raised,
+        ):
+            capture_site.Fixtures("en-US", tls=False)
+        server.assert_called_once()
+        self.assertIs(raised.exception, refused)
+        self.assertFalse(folder.exists(), "the capture's folder stayed on disk")
+
+
+class LeftOutReasonTest(unittest.TestCase):
+    def test_a_path_in_the_error_is_not_written_into_the_record(self):
+        error = FileNotFoundError(2, "No such file or directory", "/home/someone/nulavio/bin/vault-helper")
+        said = capture_site.left_out_reason("fig-1 en-US", error)
+        self.assertNotIn("/home", said)
+        self.assertNotIn("someone", said)
+        self.assertEqual(said, "fig-1 en-US: FileNotFoundError: [Errno 2] No such file or directory: '<path>'")
+        self.assertEqual(capture_site.left_out_reason("x", RuntimeError("no Guard bar")), "x: RuntimeError: no Guard bar")
+
+
+@requires_pillow
+class SceneStillsTest(unittest.TestCase):
+    def test_a_frame_of_another_size_or_a_rectangle_outside_it_is_refused(self):
+        import scene_stills
+
+        with tempfile.TemporaryDirectory() as tmp:
+            frame = Path(tmp) / "frame.png"
+            frame.write_bytes(png(1920, 1200))
+            _, size = scene_stills.cut(frame, (0, 0, 800, 500), 1.5, False, [1920, 1200])
+            self.assertEqual(size, (1200, 750))
+            with self.assertRaises(SystemExit):  # Pillow would pad the rest of the rectangle
+                scene_stills.cut(frame, (0, 0, 800, 500), 1.5, False, [2560, 1600])
+            with self.assertRaises(SystemExit):
+                scene_stills.cut(frame, (900, 0, 800, 500), 1.5, False, [1920, 1200])
+
+    def test_the_time_of_a_still_is_when_the_video_shows_it(self):
+        import scene_stills
+
+        # Captures at 0, 6.414 and 6.5 s: the video (30 frames a second) takes the last capture at or before each
+        # of its frames, so the one of 6.414 s is on screen from frame 193 (6.433 s) to frame 195 (6.5 s).
+        timeline = {"frames": [{"t": 0.0, "file": "0000.png"}, {"t": 6.414, "file": "0001.png"}, {"t": 6.5, "file": "0002.png"}],
+                    "cursor": [], "end": 7.0}  # fmt: skip
+        self.assertEqual(scene_stills.shown_s(timeline, "0001.png"), [6.433, 6.5])
+        # A capture another one replaces before the next video frame is never shown: it cannot be a still.
+        timeline["frames"].insert(2, {"t": 6.42, "file": "0003.png"})
+        with self.assertRaises(SystemExit):
+            scene_stills.shown_s(timeline, "0001.png")
+
+    def test_frames_that_are_not_the_recorders_own_are_refused_before_anything_is_read(self):
+        import scene_stills
+
+        manifest = json.loads((scene_stills.CLIPS / "manifest.json").read_text(encoding="utf-8"))
+        key, clip = next(iter(manifest["recordings"].items()))
+        timeline = {"schema": 1, "scene": clip["scene"], "locale": clip["locale"], "captured": clip["capture"]["utc"],
+                    "script_blob": clip["capture"]["script_blob"], "buildid": clip["capture"]["buildid"],
+                    "frames": [{"t": 0.0, "file": "0000.png"}], "poster": "0000.png", "scale": 1.5}  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            root, outside = Path(tmp) / "frames", Path(tmp) / "outside.png"
+            outside.write_bytes(png(1920, 1200))
+            (root / key).mkdir(parents=True)
+            for case in ("name", "link", "timeline-link"):
+                with self.subTest(case=case):
+                    tl = dict(timeline, frames=[{"t": 0.0, "file": "../../outside.png" if case == "name" else "0000.png"}])
+                    target = root / key / "timeline.json"
+                    target.unlink(missing_ok=True)
+                    frame = root / key / "0000.png"
+                    frame.unlink(missing_ok=True)
+                    if case == "timeline-link":
+                        (Path(tmp) / "tl.json").write_text(json.dumps(tl), encoding="utf-8")
+                        target.symlink_to(Path(tmp) / "tl.json")
+                    else:
+                        target.write_text(json.dumps(tl), encoding="utf-8")
+                    if case == "link":
+                        frame.symlink_to(outside)
+                    with unittest.mock.patch.object(scene_stills, "publish") as publish, self.assertRaises(SystemExit):
+                        scene_stills.main([str(root)])
+                    publish.assert_not_called()
+
+
+def pillow_classes(source: str) -> dict[str, bool]:
+    """The module's top-level classes that reach Pillow, each with whether `requires_pillow` decorates it: a class
+    that imports PIL or scene_stills (which imports it at the top), or calls capture_site's compose or cut (which
+    import it when they run)."""
+    found = {}
+    for cls in (n for n in ast.parse(source).body if isinstance(n, ast.ClassDef)):
+        reaches = False
+        for n in ast.walk(cls):
+            if isinstance(n, ast.Import):
+                reaches |= any(a.name.split(".")[0] in ("PIL", "scene_stills") for a in n.names)
+            elif isinstance(n, ast.ImportFrom):
+                reaches |= (n.module or "").split(".")[0] in ("PIL", "scene_stills")
+            elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "capture_site":
+                reaches |= n.attr in ("compose", "cut")
+        if reaches:
+            found[cls.name] = any(isinstance(d, ast.Name) and d.id == "requires_pillow" for d in cls.decorator_list)
+    return found
+
+
+class PillowGateTest(unittest.TestCase):
+    """#1104: the tests that need Pillow fail, never skip, in CI. No picture is read, so this runs without Pillow."""
+
+    def test_every_class_that_reaches_pillow_is_decorated_with_requires_pillow(self):
+        found = {}
+        for path in sorted((ROOT / "tests" / "unit").glob("test*.py")):
+            for name, gated in pillow_classes(path.read_text(encoding="utf-8")).items():
+                found[f"{path.name}:{name}"] = gated
+        for name in ("test_site_capture.py:ComposeTest", "test_site_capture.py:SceneStillsTest", "test_site.py:LandingCutsTest"):
+            self.assertIn(name, found)
+        self.assertEqual([name for name, gated in found.items() if not gated], [])
+
+    def test_no_unit_test_gates_on_pillow_by_itself(self):
+        for path in sorted((ROOT / "tests" / "unit").glob("test*.py")):
+            with self.subTest(path=path.name):
+                self.assertNotRegex(path.read_text(encoding="utf-8"), r"find_spec\(\s*[\"']PIL")
+
+    def test_the_detector_flags_an_undecorated_class_and_leaves_the_rest(self):
+        source = (
+            "class Direct(unittest.TestCase):\n    def test(self):\n        from PIL import Image\n"
+            "class Stills(unittest.TestCase):\n    def test(self):\n        import scene_stills\n"
+            "class Compose(unittest.TestCase):\n    def test(self):\n        capture_site.compose(raw)\n"
+            "@requires_pillow\nclass Gated(unittest.TestCase):\n    def test(self):\n        capture_site.cut()\n"
+            "class Kept(unittest.TestCase):\n    def test(self):\n        capture_site.kept_files([], set(), 'A', 'A')\n"
+        )
+        self.assertEqual(pillow_classes(source), {"Direct": False, "Stills": False, "Compose": False, "Gated": True})
+
+    def test_without_pillow_a_class_is_skipped_or_under_the_knob_fails(self):
+        def run(env: dict) -> unittest.TestResult:
+            outside = {k: v for k, v in os.environ.items() if k != KNOB}
+            with (
+                unittest.mock.patch.dict(os.environ, outside | env, clear=True),
+                unittest.mock.patch("pillow_tool.available", return_value=False),
+            ):
+
+                class Needs(unittest.TestCase):
+                    def test_it(self):
+                        pass
+
+                gated = requires_pillow(Needs)
+            result = unittest.TestResult()
+            unittest.TestLoader().loadTestsFromTestCase(gated).run(result)
+            return result
+
+        skipped = run({})
+        self.assertEqual((len(skipped.skipped), len(skipped.errors), skipped.testsRun), (1, 0, 1))
+        failed = run({KNOB: "1"})
+        self.assertEqual((len(failed.skipped), len(failed.errors)), (0, 1))
+        self.assertIn(f"{KNOB}=1 but Pillow is not installed", failed.errors[0][1])
+
+
+if __name__ == "__main__":
+    unittest.main()
