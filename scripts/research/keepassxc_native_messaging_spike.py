@@ -842,7 +842,11 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
         staged = os.fstat(fd)
         handle = os.fdopen(fd, "wb")
         if earlier is not None and (staged.st_uid, staged.st_gid) != (earlier.st_uid, earlier.st_gid):
-            os.fchown(fd, earlier.st_uid, earlier.st_gid)  # while it is still 0600
+            try:
+                os.fchown(fd, earlier.st_uid, earlier.st_gid)  # while it is still 0600
+            except PermissionError as exc:
+                said = "report.json's owner or group cannot be kept: it is left as it is"
+                raise PermissionError(errno.EPERM, said, str(path)) from exc
         handle.write(data)
         handle.flush()
         if earlier is not None:
@@ -858,7 +862,7 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
             else:
                 handle.close()
         if staged is not None and published(path, staged):
-            return exc
+            return None if isinstance(exc, Exception) else exc  # only an interruption is raised later
         with contextlib.suppress(OSError):
             temporary.unlink()
         raise

@@ -2286,15 +2286,17 @@ def acl_blob(*entries: tuple[int, int, int]) -> bytes:
 
 NO_ID = 0xFFFFFFFF
 ACCESS_ACL = "system.posix_acl_access"
-# user::rw-, user:65534:r--, group::r--, mask::r--, other::--- (mode 0640)
-NAMED_USER_ACL = acl_blob((0x01, 6, NO_ID), (0x02, 4, 65534), (0x04, 4, NO_ID), (0x10, 4, NO_ID), (0x20, 0, NO_ID))
+# user::rw-, user:<the test's own uid>:r--, group::r--, mask::r--, other::--- (mode 0640); an id that is mapped in any
+# user namespace the tests run in
+NAMED_USER_ACL = acl_blob((0x01, 6, NO_ID), (0x02, 4, os.geteuid()), (0x04, 4, NO_ID), (0x10, 4, NO_ID), (0x20, 0, NO_ID))
 SECONDARY_GROUPS = [g for g in os.getgroups() if g != os.getegid()]
 
 
 class Pr1118RoundTwoTest(unittest.TestCase):
     """Round 2 of #1118 (OpenCodeReview on d86f2ed8): what a replaced report keeps, the entries that are not replaced,
     the interruption that comes as the rename returns and the descriptor of a write that fails. Each test fails on
-    d86f2ed8 (the ACL and group ones are skipped where the file system or the user's groups cannot show it)."""
+    d86f2ed8 but the two that guard a mode already kept there (a wider earlier mode, a new report's umask); the ACL and
+    group ones are skipped where the file system or the user's groups cannot show it."""
 
     run_main = RoundOneReviewTest.run_main
     run_capturing = Pr1118RoundOneTest.run_capturing
@@ -2394,7 +2396,7 @@ class Pr1118RoundTwoTest(unittest.TestCase):
         text, left = looked
         self.assertIsInstance(error, RuntimeError)
         self.assertEqual(json.loads(text), self.EARLIER)
-        self.assertIn("PermissionError", printed["report_write_error"])
+        self.assertIn("owner or group cannot be kept", printed["report_write_error"])
         self.assertEqual(left, [])
 
     def test_a_replacement_keeps_the_earlier_access_acl(self):
