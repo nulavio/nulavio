@@ -57,6 +57,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
 const SHELL_ID = "shell@nulavio.net";
 const GROUPED_PREF = "browser.profiles.created";
 const GESTURE_PREF = "dom.user_activation.transient.timeout";
+// The bar that says why the link menu's "Open link in profile" opened nothing (#1067).
+const REFUSED_BAR = "nulavio-open-in-refused";
 
 function fail(code, message) {
   throw new RoutingError(code, message);
@@ -127,6 +129,7 @@ class NulavioRoutingClass {
   #opened = new WeakMap(); // a tab's <browser> -> {urls, at}
   #arrived = new WeakMap(); // a tab's <browser> -> the rule that sent its site here
   #held = new Map(); // id -> a link held back for a Nulavio page, with what that page shows and may do
+  #refusals = new WeakMap(); // a window's notification box -> the link menu's last refusal bar, shown or on its way (#1067)
 
   // -- rules (shared by every profile of the group) -------------------------
 
@@ -438,6 +441,48 @@ class NulavioRoutingClass {
       fail("locked");
     }
     return { action: await this.#launchRouted(profile, spec, "explicit", reach) };
+  }
+
+  /**
+   * Why the link menu's "Open link in profile" opened nothing (#1067): openIn refused (`migrating`, `agent-route`,
+   * `invalid-profile`, a failed launch as `unexpected`...) and the person's click would otherwise do nothing. A bar in
+   * `win`, the window the menu's tab is in when the refusal comes (never another: the bridge reads it from the tab), as
+   * the Shell's other bars are shown (NulavioAccountRules, NulavioWhatsNew); a second refusal replaces the first. Its text is the message the pages show
+   * for that code (lib/ui.js errorText: `err_<code>`, or `err_unexpected` for a code the Shell has no message for),
+   * from `localize`, the extension's own messages. True when the bar is shown. One at a time per window: the engine's
+   * appendNotification waits before it inserts a window's first bar (it defines the bar's element then), and a second
+   * refusal meanwhile would not see the first one to replace it (OCR review of #1133, round 1).
+   */
+  /**
+   * The window the link menu's tab is in now, for showRefusal (#1067). `lookup` is the bridge's
+   * `tabManager.get(tabId, null)`: null for a tab closed meanwhile (nothing to show), undefined while the tab is being
+   * moved to a new window, which wraps it only once it has adopted it (the engine's gBrowserInit.isAdoptingTab). It is
+   * asked again then, every 100 ms for up to 5 s, so the bar goes to the tab's new window (OCR review of #1133, round 2).
+   */
+  async tabWindow(lookup) {
+    for (let tries = 50; ; tries--) {
+      const tab = lookup();
+      if (tab !== undefined || tries <= 1) {
+        return tab?.window ?? null;
+      }
+      await sleep(100);
+    }
+  }
+
+  async showRefusal(win, code, localize) {
+    const box = win && !win.closed ? win.gNotificationBox : null;
+    if (!box) {
+      return false;
+    }
+    const key = /^[a-z][a-z-]{0,63}$/.test(String(code)) ? `err_${code.replaceAll("-", "_")}` : null;
+    const label = (key && localize(key)) || localize("err_unexpected");
+    const shown = (this.#refusals.get(box) ?? Promise.resolve()).then(async () => {
+      box.getNotificationWithValue(REFUSED_BAR)?.close();
+      await box.appendNotification(REFUSED_BAR, { label: String(label), priority: box.PRIORITY_WARNING_MEDIUM }, []);
+    });
+    this.#refusals.set(box, shown.catch(() => {}));
+    await shown;
+    return true;
   }
 
   /**

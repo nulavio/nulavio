@@ -336,6 +336,11 @@ const cases = {
   staged_dangling: () => launch({ staged: "dangling" }),
   // An entry whose look-up fails (EIO): refused, as the launcher refuses it, never taken for nothing (#1068 review).
   staged_unreadable: () => launch({ staged: "unreadable" }),
+  // The profile panel and Settings (switchTo) say which of those is refused for the person to move away (#1069): a
+  // file or a link; an entry that cannot be looked up may be the protection's own folder, and stays "migrating".
+  switch_staged_link: () => launch({ staged: "link" }, switchTo),
+  switch_staged_dangling: () => launch({ staged: "dangling" }, switchTo),
+  switch_staged_unreadable: () => launch({ staged: "unreadable" }, switchTo),
   // Already open (an earlier launch from these menus, say): reused as on main, as the chooser does (#1028), so the
   // helper's undo never runs under its engine. A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),

@@ -790,7 +790,53 @@ class RoutingTest(unittest.TestCase):
         self.assertIn("Trabalho", entries or [], "'Open link in profile' did not come back")
         self.m.close_menu()
 
-    def test_14c_link_menu_sends_after_the_shell_page_was_suspended(self):
+    def test_14c_link_menu_says_why_it_opened_nothing(self):
+        """#1067: a refusal of "Open link in profile" other than `locked` was only logged, and the click did nothing.
+        A file at a closed profile's staging path (`P.plaintext-migrating`, #1032) makes openIn refuse it, without the
+        Vault helper ("migrating"): the window says so, in a bar with the pages' own message, and nothing is started or
+        requested. The profile is made here (Bancos is gone since test_08) and removed afterwards."""
+        stopped = self.call("return P.create({templateId: 'work', name: 'Parado'});")
+
+        def remove_profile() -> None:
+            removed = harness.wait_until(lambda: self.error_of("await P.remove(args[0]);", stopped) is None, 15)
+            self.assertTrue(removed, "the profile made for this test could not be removed")
+
+        # Cleanups run last first, each on its own (OCR review of #1133, round 1): the bar, the staging entry, the profile.
+        self.addCleanup(remove_profile)
+        path = Path(self.call("return (await SPS.getProfile(args[0])).path;", stopped))
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        self.addCleanup(staging.unlink, missing_ok=True)
+        staging.write_text("not a protection's files\n", encoding="utf-8")
+        bar = "gNotificationBox.getNotificationWithValue('nulavio-open-in-refused')"
+        self.addCleanup(self.m.chrome, f"{bar}?.close();")
+        before = self.hits("/page/from-menu")
+        self.m.navigate(self.server.url("/links"))
+
+        def listed() -> bool:  # the menu is rebuilt when the group changes
+            self.m.context_click("#go")
+            try:
+                return bool(harness.wait_until(lambda: "Parado" in (self.m.menu_entries("nulavio-open-link-in") or []), 3))
+            finally:
+                self.m.close_menu()
+
+        self.assertTrue(harness.wait_until(listed, timeout=20), "the new profile is not in the link menu")
+        self.assertIsNone(self.m.chrome(f"return {bar};"))
+        self.open_from_link_menu("Parado")
+        expected = self.m.chrome(
+            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_migrating');"
+        )
+        self.assertTrue(expected)
+        label = harness.wait_until(
+            lambda: self.m.chrome(f"const n = {bar}; return n ? n.messageText.textContent.trim() : null;"), timeout=20
+        )
+        self.assertEqual(label, expected, "the window does not say why nothing opened")
+        self.assertEqual(self.m.chrome(f"return {bar}.getAttribute('type');"), "warning")
+        time.sleep(1)
+        self.assertEqual(self.hits("/page/from-menu"), before, "the link was requested")
+        self.assertFalse(self.session.processes_for(path), "the refused profile was started")
+        self.assertTrue(staging.is_file(), "the entry at the staging path was moved")
+
+    def test_14d_link_menu_sends_after_the_shell_page_was_suspended(self):
         """#1130 check: the Shell's background is an event page (MV3), which the engine suspends when idle, built-in
         add-on or not, keeping its menu meanwhile. A click on the menu then wakes a fresh page that never built it:
         the item itself must say which profile it names, or the link goes nowhere."""

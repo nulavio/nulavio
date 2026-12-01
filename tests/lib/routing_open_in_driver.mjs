@@ -716,4 +716,106 @@ results.received = {
   rule: receive([`--${ROUTED_FLAG}`, ...link]),
   default: receive([`--${ROUTED_FLAG}`, `--${ROUTE_BY_FLAG}`, "default", ...link]),
 };
+// #1067: the link menu's refusal, shown in the window of the tab the menu was opened in (NulavioRouting.showRefusal).
+// A window's notification box as far as the module uses it; `localize` plays the extension's localizeMessage, which
+// answers "" for a message the Shell does not have.
+const MESSAGES = {
+  err_migrating: "That profile was not opened: protection",
+  err_agent_route: "An agent uses this window",
+  err_invalid_profile: "That profile does not exist.",
+  err_locked: "That profile is locked.",
+  err_staging_refused: "Beside this profile's folder",
+  err_not_found: "Not found.",
+  err_unexpected: "Something went wrong.",
+};
+// pending: appendNotification waits before it inserts the bar, as the engine's does for a window's first bar (it
+// defines the bar's element then, toolkit/content/widgets/notificationbox.js).
+function fakeWindow({ pending = false } = {}) {
+  const bars = [];
+  const box = {
+    PRIORITY_WARNING_MEDIUM: 6,
+    getNotificationWithValue: value => bars.find(bar => bar.value === value && !bar.closed) ?? null,
+    async appendNotification(value, { label, priority }, buttons) {
+      if (pending) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      bars.push({ value, label, priority, buttons: buttons ?? null, closed: false, close() { this.closed = true; } });
+    },
+  };
+  return { closed: false, gNotificationBox: box, bars };
+}
+async function shownRefusal(codes, win = fakeWindow()) {
+  if (typeof NulavioRouting.showRefusal !== "function") {
+    return { missing: true }; // before #1067: the other cases still run
+  }
+  const asked = [];
+  const localize = key => (asked.push(key), MESSAGES[key] ?? "");
+  const answers = [];
+  for (const code of codes) {
+    answers.push(await NulavioRouting.showRefusal(win, code, localize));
+  }
+  const bars = (win?.bars ?? []).map(({ value, label, priority, buttons, closed }) => ({ value, label, priority, buttons, closed }));
+  return { answers, asked, bars };
+}
+// Two refusals in one window, the second before the first bar is in (OCR review of #1133, round 1): one bar is left.
+async function overlappingRefusals(codes) {
+  if (typeof NulavioRouting.showRefusal !== "function") {
+    return { missing: true };
+  }
+  const win = fakeWindow({ pending: true });
+  const localize = key => MESSAGES[key] ?? "";
+  const answers = await Promise.all(codes.map(code => NulavioRouting.showRefusal(win, code, localize)));
+  const bars = win.bars.map(({ label, closed }) => ({ label, closed }));
+  return { answers, bars };
+}
+// The bridge's lookup of the menu's tab (tabManager.get(tabId, null)), as NulavioRouting.tabWindow asks it (OCR review of
+// #1133, round 2): `answers` plays it call by call, undefined while a tab being moved to a new window has no wrapper
+// yet (that window has not adopted it), null for a tab closed meanwhile; the last answer repeats. The module's sleep
+// fires at once here, so a lookup that never settles still ends.
+async function refusalForTab(answers) {
+  if (typeof NulavioRouting.tabWindow !== "function") {
+    return { missing: true };
+  }
+  const factory = Cc["@mozilla.org/timer;1"];
+  const createInstance = factory.createInstance;
+  let slept = 0;
+  factory.createInstance = () => ({
+    initWithCallback(callback, ms) {
+      slept += ms;
+      setTimeout(callback, 0);
+    },
+  });
+  let lookups = 0;
+  try {
+    const win = fakeWindow();
+    const lookup = () => {
+      const answer = answers[Math.min(lookups++, answers.length - 1)];
+      return answer === "tab" ? { window: win } : answer;
+    };
+    const localize = key => MESSAGES[key] ?? "";
+    const shown = await NulavioRouting.showRefusal(await NulavioRouting.tabWindow(lookup), "migrating", localize);
+    return { shown, lookups, slept, bars: win.bars.map(({ label, closed }) => ({ label, closed })) };
+  } finally {
+    factory.createInstance = createInstance;
+  }
+}
+results.refusal = {
+  migrating: await shownRefusal(["migrating"]),
+  agent_route: await shownRefusal(["agent-route"]),
+  invalid_profile: await shownRefusal(["invalid-profile"]),
+  locked: await shownRefusal(["locked"]),
+  staging_refused: await shownRefusal(["staging-refused"]),
+  not_found: await shownRefusal(["not-found"]),
+  unknown: await shownRefusal(["no-such-code"]),
+  not_a_code: await shownRefusal(["Type error for parameter <b>"]),
+  again: await shownRefusal(["migrating", "agent-route"]),
+  overlapping: await overlappingRefusals(["migrating", "agent-route"]),
+  no_window: await shownRefusal(["migrating"], null),
+  closed_window: await shownRefusal(["migrating"], { ...fakeWindow(), closed: true }),
+  tab_here: await refusalForTab(["tab"]),
+  tab_moving: await refusalForTab([undefined, undefined, "tab"]),
+  tab_closed: await refusalForTab([null]),
+  tab_never_settles: await refusalForTab([undefined]),
+};
+
 process.stdout.write(JSON.stringify(results));

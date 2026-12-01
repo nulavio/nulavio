@@ -12,7 +12,7 @@ import { localize, t } from "../lib/i18n.js";
 import { wireSettingsLinks } from "../lib/settings.js";
 import { closeOwnTab } from "../lib/tabs.js";
 import { announce, chip, errorText, h, profileStates, stateBadge } from "../lib/ui.js";
-import { openOrUnlock } from "./reach.js";
+import { openOrUnlock } from "../lib/reach.js";
 
 const routing = browser.nulavioRouting;
 const mode = document.body.dataset.mode;
@@ -54,7 +54,7 @@ async function openHere(url, rule, remember) {
   await browser.tabs.update(tab.id, { url: url.href });
 }
 
-// The link to the profile a button names (reach.js), by id and directory. A refusal that says the profile is gone
+// The link to the profile a button names (lib/reach.js), by id and directory. A refusal that says the profile is gone
 // (deleted, or its id now names a new one, #1105) takes the buttons that name it away, so a click does not repeat the
 // refusal; "open here" and "Don't open" stay (#1130 review).
 async function send(profileId, href, path) {
@@ -71,8 +71,8 @@ async function send(profileId, href, path) {
 }
 
 // "Open in …", "Try again" and "Unlock and open": routing reads the profile first, and only a locked one gets its
-// unlock page, which opens the link there once unlocked (reach.js); nothing loads here. `targetPath`: the directory of
-// the profile the button names, so a new profile that got its id since is refused, not sent the link (#1105).
+// unlock page, which opens the link there once unlocked (lib/reach.js); nothing loads here. `targetPath`: the directory
+// of the profile the button names, so a new profile that got its id since is refused, not sent the link (#1105).
 // "Remember" is saved once the link went (to the profile, or to its unlock page): a refused send leaves the rule
 // asking, never sending later links unasked to a profile that got the id (#1130 review). Not saved after the link
 // went (the rule was removed meanwhile, say), the page says that, not that the link did not go.

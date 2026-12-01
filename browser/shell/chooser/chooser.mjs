@@ -57,7 +57,7 @@ const IDS = [
   "unlocking", "no-master-key", "wrong-password", "wrong-recovery", "recovery-malformed", "recovery-required",
   "keyring-unavailable", "unavailable-headline", "storage-missing", "gone-headline", "gone", "unread-headline", "unexpected",
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
-  "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating",
+  "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
 ];
 let l10n = null;
 const words = new Map();
@@ -157,14 +157,15 @@ async function lockState(path) {
 
 /**
  * What is at `P.plaintext-migrating`: null when nothing is, "folder" for a real folder (not a link), "other" for
- * anything else. A folder there is the profile's files set aside by a protection that was started and not settled
- * (storage.encrypt_existing). Its folder then reads as plain before `P.vault` is written, as unlocked while the copy's
- * volume stays mounted after a killed launcher (#1023), and as unreadable before its key file is: none may be started
- * as it reads. Anything else there is not a protection's: the launcher refuses it ("storage-failed", #1032), and it is
- * not handed to the helper. Read as the launcher reads it, with lstat (`isSymlink()`, which reads the entry itself): a
- * link that leads nowhere is an entry there too ("other"), and only NS_ERROR_FILE_NOT_FOUND is nothing there. A look-up
- * that fails otherwise (EIO, a FUSE mount whose daemon is gone) is "other" too, as the launcher refuses it (#1068
- * review).
+ * anything else, "unreadable" for an entry that cannot be looked up. A folder there is the profile's files set aside by
+ * a protection that was started and not settled (storage.encrypt_existing). Its folder then reads as plain before
+ * `P.vault` is written, as unlocked while the copy's volume stays mounted after a killed launcher (#1023), and as
+ * unreadable before its key file is: none may be started as it reads. Anything else there is not a protection's: the
+ * launcher refuses it ("staging-refused", #1032, #1069), and it is not handed to the helper. Read as the launcher reads
+ * it, with lstat (`isSymlink()`, which reads the entry itself): a link that leads nowhere is an entry there too
+ * ("other"), and only NS_ERROR_FILE_NOT_FOUND is nothing there. A look-up that fails otherwise (EIO, a FUSE mount
+ * whose daemon is gone) is "unreadable": refused too, as the launcher refuses it (#1068 review, "storage-failed"), but
+ * never said to be moved away, since it may be the protection's own folder.
  */
 function staging(path) {
   const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
@@ -173,7 +174,7 @@ function staging(path) {
   try {
     link = file.isSymlink();
   } catch (e) {
-    return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? null : "other";
+    return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? null : "unreadable";
   }
   return !link && file.isDirectory() ? "folder" : "other";
 }
@@ -464,13 +465,16 @@ function unlockDialog(document, profile, state, texts) {
   });
 }
 
-/** A step that only says something (the Vault is missing, the profile is gone) and goes back. */
-function noticeDialog(document, headline, text) {
+/**
+ * A step that only says something (the Vault is missing, the profile is gone) and goes back. `path`: the text names a
+ * path, drawn with every space it has and broken anywhere when it is longer than a line (#1121 review, round 2).
+ */
+function noticeDialog(document, headline, text, { path = false } = {}) {
   stylesheet(document);
   const close = el(document, "button", { type: "button", class: "primary", id: "nulavio-unlock-cancel", text: t("back") });
   const dialog = el(document, "dialog", { class: "nulavio-unlock", id: "nulavio-unlock", "aria-labelledby": "nulavio-unlock-headline" }, [
     el(document, "h2", { id: "nulavio-unlock-headline", text: headline }),
-    el(document, "p", { class: "nulavio-unlock__status", role: "status", "data-level": "error", text }),
+    el(document, "p", { class: path ? "nulavio-unlock__status nulavio-unlock__path" : "nulavio-unlock__status", role: "status", "data-level": "error", text }),
     el(document, "div", { class: "nulavio-unlock__actions" }, [close]),
   ]);
   return new Promise(resolve => {
@@ -488,6 +492,16 @@ function noticeDialog(document, headline, text) {
     dialog.showModal();
     close.focus();
   });
+}
+
+/**
+ * The notice for an entry at `P.plaintext-migrating` that is not a protection's (#1069): which entry, and that moving
+ * it away lets the profile open, as `nulavio run` says it.
+ */
+async function stagingRefused(document, profile) {
+  const entry = PathUtils.join(PathUtils.parent(profile.path), `${PathUtils.filename(profile.path)}.plaintext-migrating`);
+  const text = await l10n.formatValue("nulavio-chooser-staging-refused", { entry });
+  return noticeDialog(document, t("staging-refused-headline"), text, { path: true });
 }
 
 // One launch is asked about at a time in a chooser window: a second activation while the first is still
@@ -532,6 +546,9 @@ export async function beforeLaunch(document, profile) {
       // A protection left unsettled beside it (#1023): the helper's `status` settles it first (the launcher's
       // recover_interrupted: undone, or finished) or refuses, as the launcher's own commands do. Never started meanwhile.
       await loadWords();
+      if (staged === "other") {
+        return await stagingRefused(document, profile); // not the helper's to undo: said which entry, to move away
+      }
       if (staged !== "folder") {
         return await noticeDialog(document, t("migrating-headline"), t("migrating")); // not the helper's to undo
       }
@@ -541,6 +558,9 @@ export async function beforeLaunch(document, profile) {
         console.error("Nulavio chooser: interrupted protection", e);
         if (UNAVAILABLE.has(e?.code ?? "")) {
           return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
+        }
+        if (e?.code === "staging-refused") {
+          return await stagingRefused(document, profile); // a folder of another user's, or a mount (#1069)
         }
         // It could not be settled (another file system at P, say).
         return await noticeDialog(document, t("migrating-headline"), t("migrating"));
