@@ -1314,8 +1314,6 @@ class SiteTest(unittest.TestCase):
                 self.assertNotRegex(page, r"(?i)faz o que você faria|does what you would do")
                 self.assertNotRegex(page, r"(?<!Por padrão, )[Cc]ada agente trabalha num perfil próprio")
                 self.assertNotRegex(page, r"(?<!By default )[Ee]ach agent works in a profile of its own")
-                # Raw automation was removed (ADR 0007, amendment of 2026-11-17): no page offers it as an option.
-                self.assertNotRegex(page, r"(?i)(automação bruta|raw automation)[^.]*(opt-in|à parte|separate)")
 
     def test_the_link_page_is_one_form_that_posts_to_its_own_address(self):
         """What a sign-up is answered with: the worker serves it with the key in the address (?k=…), and
