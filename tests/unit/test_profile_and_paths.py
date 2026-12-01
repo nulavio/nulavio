@@ -1019,14 +1019,15 @@ class ProfileTest(TempHome):
 
     # -- the engine's own lock on .parentlock (#1083) ----------------------------------------------------------------
 
-    def hold_parentlock(self, folder: Path, *args: str) -> subprocess.Popen:
+    def hold_parentlock(self, folder: Path, *args: str, take: str = "fcntl.lockf(fd, fcntl.LOCK_EX)") -> subprocess.Popen:
         """A stand-in engine: a child process that takes the fcntl lock of `folder`'s `.parentlock` (F_SETLK, as
         nsProfileLock::LockWithFcntl does; not flock, which F_GETLK does not see) and holds it until its stdin closes.
-        A child, since F_GETLK never reports the asking process's own lock. `args` follow on its command line."""
+        A child, since F_GETLK never reports the asking process's own lock. `args` follow on its command line. `take`
+        is the statement that takes it, on `fd`: another one makes a stand-in for another tool's lock."""
         script = (
-            "import fcntl, os, sys\n"
+            "import fcntl, os, struct, sys\n"
             "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
-            "fcntl.lockf(fd, fcntl.LOCK_EX)\n"
+            f"{take}\n"
             "print('held', flush=True)\n"
             "sys.stdin.read()\n"
         )
@@ -1156,6 +1157,64 @@ class ProfileTest(TempHome):
         self.assertFalse(profile._another_profiles_engine(argv, mine, engine.pid, started))
         (other / ".parentlock").unlink()  # no engine lock there: its link's PID and time, as before
         self.assertTrue(profile._another_profiles_engine(argv, mine, engine.pid, started))
+
+    def test_a_lock_that_is_not_the_engines_falls_back_to_proc(self):
+        """#1142 review: a lock on .parentlock that is not the one the engine takes (a write lock over the whole file,
+        a POSIX one) does not name this folder's engine: a read lock or one on part of the file (another tool's), an
+        open-file-description lock (whose holder F_GETLK gives as -1), or the lock of another folder's engine on a
+        .parentlock hard-linked from there (a profile copied with `cp -al`). With a link left by a crash that names a
+        dead PID, the launcher read the tool's PID (which `vault lock --force` would signal), or the link's dead one,
+        or the other folder's engine's: the PID's process is read from /proc instead, as on main. Any lock held there
+        is still one for storage's bare-folder check, which only asks whether one is held."""
+        from nulavio_launcher.vault import storage
+
+        prof = self.make()
+        self.lock_naming(prof, 999999999, made=time.time())  # a crashed engine's link: no such process here
+        ofd = "fcntl.fcntl(fd, fcntl.F_OFD_SETLK, struct.pack('hhqqi', fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b'\\0'))"
+        for kind, take in (
+            ("a read lock", "fcntl.lockf(fd, fcntl.LOCK_SH)"),
+            ("a write lock on part of the file", "fcntl.lockf(fd, fcntl.LOCK_EX, 1, 0)"),
+            ("an open-file-description lock", ofd),
+        ):
+            with self.subTest(kind):
+                tool = self.hold_parentlock(prof.path, take=take)
+                folder = os.open(prof.path, os.O_PATH | os.O_DIRECTORY)
+                try:
+                    self.assertIsNone(prof.running_pid())
+                    self.assertIsNone(prof.running_pid(strict=True))
+                    self.assertEqual(profile.parentlock_holder(folder), (True, None))
+                    self.assertTrue(storage._engine_in_bare(folder))
+                finally:
+                    os.close(folder)
+                    tool.stdin.close()  # the next stand-in waits for this lock otherwise
+                    tool.wait(10)
+        other = Path(self._tmp.name) / "copied-from"
+        other.mkdir()
+        (prof.path / ".parentlock").unlink()
+        (other / ".parentlock").touch(0o600)
+        os.link(other / ".parentlock", prof.path / ".parentlock")
+        self.assertIsNone(prof.running_pid())  # free: no engine in either folder
+        self.hold_parentlock(other)  # the other folder's engine
+        self.assertIsNone(prof.running_pid())
+        self.lock_naming(prof, os.getpid(), made=time.time() + 5)  # read from /proc: the engine, as on main
+        self.assertEqual(prof.running_pid(), os.getpid())
+
+    def test_another_profiles_engine_needs_no_link_when_its_lock_is_held(self):
+        """#1142 review: an engine starting on another profile holds that folder's .parentlock before it makes its lock
+        link there. The kernel's answer settled it only once the link could be read: with none yet, the process was
+        taken for this profile's engine, and an interrupted protection's undo answered `in-use`."""
+        base = Path(self._tmp.name)
+        mine, other = base / "mine", base / "other"
+        mine.mkdir()
+        other.mkdir()
+        engine = self.hold_parentlock(other)
+        started = profile._start_time(engine.pid)
+        argv = ["nulavio-bin", "--profile", str(other)]
+        self.assertTrue(profile._another_profiles_engine(argv, mine, engine.pid, started))
+        self.assertFalse(profile._another_profiles_engine(argv, mine, os.getpid(), started))
+        engine.stdin.close()
+        engine.wait(10)
+        self.assertFalse(profile._another_profiles_engine(argv, mine, engine.pid, started))  # free, no link: not
 
     def test_delete_only_inside_profiles_root(self):
         prof = self.make("temp")
