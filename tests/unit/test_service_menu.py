@@ -278,8 +278,9 @@ const out = {};
   fresh([deepl, google]);
   const page = life();
   await settle();
-  const older = ["nulavio-svc-1-0", "nulavio-svc-1-1", "nulavio-svc-%E0%A4%A", "nulavio-svc-"];
-  for (const id of [...older, "nulavio-svc-translate-selection%7Cgone"]) {
+  const older = ["nulavio-svc-1-0", "nulavio-svc-1-1", "nulavio-svc-%E0%A4%A", "nulavio-svc-", "nulavio-svc-3",
+                 "nulavio-svc-%22%22", "nulavio-svc-null", "nulavio-svc-translate-selection%7Cdeepl"];
+  for (const id of [...older, "nulavio-svc-%22translate-selection%7Cgone%22"]) {
     await page.click(id);
   }
   await page.click("nulavio-open-link-in:2:%2Fprofiles%2Fwork"); // another menu's item
@@ -295,6 +296,19 @@ const out = {};
   const waiting = page.pending();
   while (page.pending()) { await page.releaseLast(); }
   out.overlap = { held: held(), waiting };
+}
+
+// Two saved names that differ only by a lone surrogate (a hand edit) and U+FFFD (round 2): two services, two items.
+{
+  const lone = { id: "custom:Mine \ud800", name: "Mine \ud800", selection: true, page: false };
+  const mark = { id: "custom:Mine \ufffd", name: "Mine \ufffd", selection: true, page: false };
+  fresh([lone, mark, deepl]);
+  life();
+  await settle();
+  const ids = [...menus.keys()].filter(id => id.startsWith(PREFIX));
+  const woken = life();
+  for (const id of ids) { await woken.click(id); }
+  out.surrogate = { count: ids.length, opened: woken.calls.filter(call => call[0] === "open").map(call => call[1]) };
 }
 
 console.log(JSON.stringify(out));
@@ -321,7 +335,7 @@ class ServiceMenuLivesTest(unittest.TestCase):
     def test_a_click_that_wakes_a_fresh_page_sends_to_its_service(self):
         woken = self.out["woken"]
         self.assertEqual(woken["sent"], [["DeepL", "translate-selection", "Olá"]], woken)
-        self.assertEqual(woken["item"], "nulavio-svc-translate-selection%7Cdeepl")
+        self.assertEqual(woken["item"], "nulavio-svc-%22translate-selection%7Cdeepl%22")  # JSON text, encoded
 
     def test_a_removed_service_s_item_sends_nothing_and_the_others_go_where_their_label_says(self):
         removed = self.out["removed"]
@@ -389,8 +403,19 @@ class ServiceMenuLivesTest(unittest.TestCase):
     def test_an_id_from_an_older_shell_or_malformed_sends_nothing(self):
         older = self.out["older"]
         self.assertEqual([call for call in older if call[0] == "sent"], [], older)
-        # Only ids that decode reach the module, which refuses them: "1-0" names no service and use.
-        self.assertEqual([call[1] for call in older if call[0] == "open"], ["1-0", "1-1", "translate-selection|gone"], older)
+        # Only ids that decode to a string reach the module, which refuses one no longer in the list. An older Shell's
+        # (`1-0`) or round 1's (`translate-selection%7Cdeepl`, not JSON) never reach it.
+        self.assertEqual([call[1] for call in older if call[0] == "open"], ["translate-selection|gone"], older)
+
+    def test_names_that_differ_only_by_a_lone_surrogate_keep_their_own_items(self):
+        surrogate = self.out["surrogate"]
+        # Every item is drawn (encodeURIComponent throws on a lone surrogate), and each click names its own service.
+        self.assertEqual(surrogate["count"], 3, surrogate)
+        self.assertEqual(
+            surrogate["opened"],
+            ["translate-selection|custom:Mine \ud800", "translate-selection|custom:Mine \ufffd", "translate-selection|deepl"],
+            surrogate,
+        )
 
     def test_overlapping_drawings_leave_only_the_latest_list(self):
         overlap = self.out["overlap"]
@@ -402,27 +427,27 @@ class ServiceMenuLivesTest(unittest.TestCase):
 
 @requires_node
 class ServiceNameTest(unittest.TestCase):
-    """A custom service's name becomes part of its menu item's id, which background.js encodes for the menus."""
+    """A custom service's name is its identity (re-adding replaces it): a saved name is kept as it is, so two names
+    that differ only by a lone surrogate and U+FFFD stay two services (round 2). The menu ids encode it losslessly."""
 
-    def test_a_saved_name_with_a_lone_surrogate_still_makes_an_id_the_page_can_encode(self):
+    def test_a_saved_name_with_a_lone_surrogate_is_kept_as_it_is(self):
         module = MODULE.read_text(encoding="utf-8")
         start = module.index("function normalizeName(raw) {")
         source = module[start : module.index("\n}\n", start) + 3]
         script = (
             "const fail = code => { throw new Error(code); };\n"
             + source
-            + "\nconst name = normalizeName(JSON.parse(process.argv[1]));"
-            + "\nconsole.log(JSON.stringify([name, decodeURIComponent(encodeURIComponent(`custom:${name}`))]));"
+            + "\nconsole.log(JSON.stringify(JSON.parse(process.argv[1]).map(normalizeName)));"
         )
         done = subprocess.run(
-            ["node", "--input-type=module", "-e", script, '"Mine \\ud800 one"'],
+            ["node", "--input-type=module", "-e", script, '["Mine \\ud800 one", "Mine \\ufffd one"]'],
             capture_output=True,
             text=True,
             timeout=60,
             check=False,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout), ["Mine \ufffd one", "custom:Mine \ufffd one"])
+        self.assertEqual(json.loads(done.stdout), ["Mine \ud800 one", "Mine \ufffd one"])
 
 
 class ServiceMenuSourceTest(unittest.TestCase):

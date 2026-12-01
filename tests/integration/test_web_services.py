@@ -304,15 +304,34 @@ class WebServicesTest(unittest.TestCase):
         for bad, code in (("http://lt.example.org/", "service-needs-https"), ("https://lt.example.org/?x=1", "invalid-url")):
             self.assertEqual(self.error("return SV.validateInstance(args[0]);", bad), code)
         self.assertEqual(self.ok("return SV.validateInstance('https://lt.example.org');"), "https://lt.example.org/")
-        # A saved name with a lone surrogate (a hand edit): the service stays, its name made well formed, so the Shell
-        # page can encode its items' ids (#1145), and the services after it are drawn too.
-        saved = '[{"key": "custom", "name": "Mine \\ud800", "selection": "https://t.example.org/?q={text}"}, {"key": "deepl"}]'
-        ids = self.ok(
-            "Services.prefs.setStringPref('nulavio.services.translate', args[0]);"
-            " return SV.NulavioServices.menu().map(item => encodeURIComponent(item.id));",
-            saved,
+        # Saved names with a lone surrogate (a hand edit) and with U+FFFD where it was: two services, each item goes to
+        # its own, and removing one keeps the other (#1145 round 2). Results cross as JSON text, which escapes the
+        # lone surrogate, so nothing on the way can make it U+FFFD.
+        saved = json.dumps(
+            [
+                {"key": "custom", "name": "Mine \ud800", "selection": "https://a.example.org/?q={text}"},
+                {"key": "custom", "name": "Mine \ufffd", "selection": "https://b.example.org/?q={text}"},
+                {"key": "deepl"},
+            ]
         )
-        self.assertEqual(ids, [enc("translate-selection|custom:Mine \ufffd"), enc("translate-selection|deepl")])
+        got = json.loads(
+            self.ok(
+                "const S = SV.NulavioServices; Services.prefs.setStringPref('nulavio.services.translate', args[0]);"
+                " const ids = S.menu().map(item => item.id);"
+                " const hosts = ids.map(id => new URL(S.build(id, {text: 'x'})).host);"
+                " S.removeTranslator('custom:Mine \\ud800');"
+                " return JSON.stringify([ids, hosts, S.translators().map(t => t.id)]);",
+                saved,
+            )
+        )
+        self.assertEqual(
+            got,
+            [
+                ["translate-selection|custom:Mine \ud800", "translate-selection|custom:Mine \ufffd", "translate-selection|deepl"],
+                ["a.example.org", "b.example.org", "www.deepl.com"],
+                ["custom:Mine \ufffd", "deepl"],
+            ],
+        )
 
     def test_03_each_service_gets_its_own_address(self):
         text = "Olá & mundo/?#"

@@ -319,7 +319,9 @@ const SERVICE_MENU = "nulavio-svc-";
 const serviceItems = new Map(); // menu id -> the module's item, for the menus shown while this page lives
 const serviceStates = new Map(); // menu id -> what the item shows now ({visible, enabled, title})
 let serviceDrawn = false; // the items were made again since a menu was last shown
-const serviceMenuId = item => `${SERVICE_MENU}${encodeURIComponent(item.id)}`;
+// The module's item id as JSON text, then encoded: lossless for any string. A custom service's name is kept as saved
+// (its identity), and one with a lone surrogate, which encodeURIComponent alone refuses, is escaped by JSON.
+const serviceMenuId = item => `${SERVICE_MENU}${encodeURIComponent(JSON.stringify(item.id))}`;
 
 /** The module's item id a menu id names, or null for any other id (another menu's, or one an older Shell named). */
 function serviceItemId(menuId) {
@@ -328,7 +330,8 @@ function serviceItemId(menuId) {
     return null;
   }
   try {
-    return decodeURIComponent(id.slice(SERVICE_MENU.length)) || null;
+    const itemId = JSON.parse(decodeURIComponent(id.slice(SERVICE_MENU.length)));
+    return typeof itemId === "string" && itemId ? itemId : null;
   } catch {
     return null;
   }

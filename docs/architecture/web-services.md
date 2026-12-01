@@ -38,7 +38,7 @@ When the page menu has more than one of the Shell's items (two translation servi
 
 The Shell's background page, which draws these items, is an event page: the engine suspends it when idle and keeps its
 menu items meanwhile, on disk and across restarts, and Settings changes the list without waking it. So an item's id
-names its service and use, and a click opens that service only while it is still in the list: an item of a service
+names its service and use (the module's item id as JSON text, encoded: lossless, so a custom name is kept as saved), and a click opens that service only while it is still in the list: an item of a service
 removed since sends nothing, and never goes to the service now in its place. Each drawing first removes every
 web-services item the engine holds, an earlier page's included, read from the engine's own record of the add-on's
 items (`ExtensionMenus`, an engine module that the menus API uses; `test_web_services` test_08 checks it on the build) (#1145).
