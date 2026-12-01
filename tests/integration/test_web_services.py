@@ -582,6 +582,9 @@ class WebServicesTest(unittest.TestCase):
 
         # Each page below starts afresh, so both draw their first drawing: on main its items had the same ids
         # (`nulavio-svc-1-<i>`), and the second page's map gave the first page's items to other services.
+        # No service left from an earlier test, drawn by the page that lives now, before it is suspended.
+        self.assertEqual(self.open_menu_on_text(services=[]), [], self.m.chrome(DRAWN))
+        self.m.chrome(CLOSE_MENU)
         suspend()
         self.ok("return SV.NulavioServices.addTranslator({key: 'deepl'});")
         self.ok("return SV.NulavioServices.addTranslator({key: 'google'});")
