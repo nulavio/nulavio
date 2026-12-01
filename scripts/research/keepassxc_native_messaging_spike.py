@@ -22,16 +22,23 @@ Steps:
 
 Only throwaway data is used. The report is printed as JSON, and saved with the
 popup captures and, at a failure, a picture of the X screen in --artifacts.
+A new report.json is saved through a temporary file in that folder, so an
+interruption leaves none or a whole one; a report.json already there is written
+in place, as before, and an interruption can leave it partial (#1161). The
+printed report is whole either way.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -776,6 +783,140 @@ def passed(steps: dict) -> bool:
     )
 
 
+def write_atomically(path: Path, text: str) -> BaseException | None:
+    """Writes `text` to `path` (#1065), atomically only when there is no report there yet (round 6 of #1118, the
+    coordinator's decision, open to the maintainer's veto).
+
+    No report yet: the data goes into a temporary file in the same folder, synced, then linked to `path` (os.link, which
+    never replaces an entry) and unlinked. A write that an interruption ends removes that file and leaves no `path`. The
+    new report is 0666 less the umask, or what the folder's default ACL gives, as the in-place write made it; CI uploads
+    it as another user than the step's. A report that appears meanwhile (EEXIST) is written in place, as below. Any
+    other error of os.link (a file system without hard links, or a policy that denies the link) gets os.replace
+    instead, which can replace an entry that appeared in the microseconds before it (#1161). Any error before the
+    report is published (the temporary file, its data, its sync) removes that file and writes in place, as main did.
+    The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an entry already there is never
+    opened.
+
+    A report already there: written in place, exactly as main's Path.write_text did, so everything about that file
+    stays (owner, group, mode, ACL, other extended attributes, SELinux label, hard links, a bind mount). That write is
+    not atomic: an interruption in the middle of it can leave a partial report, as on main (#1161). A report that is
+    not writable is refused by the kernel, as on main. Left as it is (round 1): an entry that is not a regular file
+    (a link, a folder, a FIFO): neither followed nor replaced.
+
+    Every step goes through one descriptor of the folder, so a folder renamed meanwhile still gets the report and no
+    stray temporary file (round 3).
+
+    The link publishes the report. An interruption once it is done (found by `path` now being the temporary file's
+    inode) is returned, not raised: the caller raises it after printing the report, which is not a failed write."""
+    data = text.encode("utf-8")  # before any file exists: an encoding error leaves nothing behind
+    # O_PATH needs no read permission on the folder, as the in-place write did not.
+    folder = os.open(path.parent, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        return write_in_folder(folder, path, data)
+    finally:
+        os.close(folder)
+
+
+def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | None:
+    """write_atomically, for the folder open at `folder`; `path` names the report in what it raises."""
+    name = path.name
+    if entry_at(folder, name) is not None:
+        write_existing(folder, path, data)
+        return None
+    temporary = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.part"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(temporary, flags, 0o666, dir_fd=folder)
+    except OSError:
+        write_existing(folder, path, data)  # a folder that cannot take it: as main, whatever that gives
+        return None
+    except BaseException:  # an interruption as the open returns: the name is this write's own (O_EXCL, random part)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary, dir_fd=folder)
+        raise
+    staged = handle = None
+    try:
+        staged = os.fstat(fd)
+        handle = os.fdopen(fd, "wb")
+        handle.write(data)
+        handle.flush()
+        os.fsync(fd)
+        handle.close()
+        try:
+            os.link(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)  # never replaces an entry
+        except FileExistsError:
+            raise  # a report appeared meanwhile: written in place below
+        except OSError:
+            os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)  # no hard links here (#1161)
+        os.unlink(temporary, dir_fd=folder)  # gone after os.replace: FileNotFoundError, handled below
+    except BaseException as exc:
+        with contextlib.suppress(OSError):
+            if handle is None:
+                os.close(fd)  # fdopen never took it
+            else:
+                handle.close()
+        now_published = staged is not None and published(entry_at(folder, name, quiet=True), staged)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary, dir_fd=folder)  # after a link, the report keeps its own name
+        if now_published:
+            return None if isinstance(exc, Exception) else exc  # only an interruption is raised later
+        if isinstance(exc, OSError):
+            write_existing(folder, path, data)  # any error before the report is published: in place, as main
+            return None
+        raise
+    # Best effort: a folder that cannot be synced, or an interruption as the report is published (above), leaves the
+    # new name unsynced, and a crash of the machine may then undo it (#1161). The report is published either way.
+    try:
+        synced = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=folder)
+        try:
+            os.fsync(synced)
+        finally:
+            os.close(synced)
+    except OSError:
+        pass
+    except BaseException as exc:  # the report is already published
+        return exc
+    return None
+
+
+def write_existing(folder: int, path: Path, data: bytes) -> None:
+    """Writes `data` into the report at `path` in place, as main's Path.write_text did (it makes the report when there is
+    none). An entry that is not a regular file is left as it is (round 1): neither followed nor opened."""
+    name = path.name
+    now = entry_at(folder, name)
+    if now is not None and not stat.S_ISREG(now.st_mode):
+        raise FileExistsError(errno.EEXIST, "report.json is not a regular file: it is left as it is", str(path))
+    # O_NOFOLLOW: a link that appears after that check is not followed. No O_NONBLOCK: like main's write, the open
+    # waits for another process's lease on the report to be broken (a FIFO that appears after the check blocks, as on
+    # main).
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, 0o666, dir_fd=folder)
+    try:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        handle.write(data)
+
+
+def entry_at(folder: int, name: str, quiet: bool = False) -> os.stat_result | None:
+    """The entry `name` in the folder open at `folder`, not followed; None when there is none (or, `quiet`, any error)."""
+    try:
+        return os.lstat(name, dir_fd=folder)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if quiet:
+            return None
+        raise
+
+
+def published(now: os.stat_result | None, staged: os.stat_result) -> bool:
+    """Whether `now` is the staged file: the report is published (by os.link, or os.replace after a link error)."""
+    return now is not None and (now.st_dev, now.st_ino) == (staged.st_dev, staged.st_ino)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     # The default is resolved in the guarded setup below: a temporary folder that cannot be found still leaves the
@@ -1102,12 +1243,16 @@ def main() -> int:
                     attempt(shutil.rmtree, runtime, True)
                 # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
                 # that cannot be written, or a write that an interruption ends, is said in the log, which shows the
-                # report either way (round 3 of #1044).
+                # report either way (round 3 of #1044). A new report is written atomically: an interrupted write
+                # leaves no report.json that does not parse (#1065). One already there is written in place, as
+                # before, and can still be left partial (#1161).
                 if args.artifacts is None:
                     report["report_write_error"] = "no artifacts folder: the temporary folder could not be found"
                 else:
                     try:
-                        (args.artifacts / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+                        late = write_atomically(args.artifacts / "report.json", json.dumps(report, indent=2, ensure_ascii=False))
+                        if late is not None:  # after the report was published: raised below, not a failed write
+                            interruptions.append(late)
                     except BaseException as exc:
                         if not isinstance(exc, Exception):
                             interruptions.append(exc)
