@@ -1351,6 +1351,37 @@ class SiteTest(unittest.TestCase):
                 self.assertIn(f" {reached} ", text)
                 self.assertIn(SITE_RUN.name, text)
 
+    def test_no_control_fades_for_whoever_asked_for_less_motion(self):
+        """Main's landing.css, which styled the waitlist pages too, switched the buttons' and the fields' transitions
+        off under reduced motion; waitlist.css, cut from it, had left the colour fades on (OpenCodeReview round 6
+        on #890). Every transition is now opted into, as every animation is."""
+        for sheet in build_site.STYLESHEETS:
+            css = (ROOT / "site" / sheet).read_text(encoding="utf-8")
+            for media, selector, declarations in css_rules(css):
+                if any(name.startswith("transition") for name in declarations):
+                    with self.subTest(sheet=sheet, selector=selector):
+                        self.assertIn("(prefers-reduced-motion: no-preference)", media)
+        waitlist = css_rules((ROOT / "site" / "waitlist.css").read_text(encoding="utf-8"))
+        faded = {s for media, s, d in waitlist if "transition" in d and "no-preference" in media}
+        self.assertEqual(faded, {".btn", ".field"}, "and whoever did not ask for less keeps main's two fades")
+
+    def test_full_comparison_keeps_its_row_labels_wherever_it_scrolls(self):
+        """On main's landing the comparison's first column was pinned at every width. Moved to the engineering pages,
+        it was pinned only under 48rem, while its five 9.5rem columns and 9rem label overflow the column under
+        59.5rem (OpenCodeReview round 6 on #890): from 768 to 951 px the criteria scrolled away from their values."""
+        rules = css_rules((ROOT / "site" / "site.css").read_text(encoding="utf-8"))
+        pinned = [d for media, selector, d in rules if media == "" and selector == ".cmp tbody th, .cmp thead th:first-child"]
+        self.assertEqual(len(pinned), 1, "pinned outside any media query")
+        self.assertEqual((pinned[0].get("position"), pinned[0].get("left")), ("sticky", "0"))
+        hint = [media for media, selector, d in rules if selector == "#comparison .scroll-hint" and d.get("display") == "block"]
+        self.assertEqual(hint, ["@media (max-width: 59.4375rem)"], "the hint shows over the widths where it overflows")
+        for page in ("engenharia/index.html", "en/engineering/index.html"):
+            section = next(n for n in self.tree(page).all("section") if n.attrs.get("id") == "comparison")
+            classes = [sorted(n.classes()) for n in section.walk() if n.tag in ("table", "p")]
+            with self.subTest(page=page):
+                self.assertIn(["cmp"], classes)
+                self.assertIn(["scroll-hint"], classes)
+
     def test_comparison_names_the_browsers_and_its_date(self):
         for page in LANDING:
             tables = self.tree(page).all("table")

@@ -123,9 +123,6 @@ a:focus-visible,
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
-  transition:
-    background-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard),
-    border-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard);
 }
 .btn:focus-visible {
   outline: var(--nv-state-focusRingWidth) solid var(--nv-color-focus);
@@ -147,7 +144,15 @@ a:focus-visible,
   background: var(--nv-color-bg-surface);
   color: var(--nv-color-text-primary);
   font: inherit;
-  transition: border-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard);
+}
+/* The two fades of main's sheet, for whoever did not ask for less motion: main switched them off under reduce. */
+@media (prefers-reduced-motion: no-preference) {
+  .btn {
+    transition:
+      background-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard),
+      border-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard);
+  }
+  .field { transition: border-color var(--nv-motion-duration-fast) var(--nv-motion-easing-standard); }
 }
 .field::placeholder { color: var(--nv-color-text-muted); opacity: 1; }
 .field:hover { border-color: var(--nv-color-text-secondary); }

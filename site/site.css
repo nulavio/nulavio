@@ -634,6 +634,12 @@ td .icon { display: inline-block; vertical-align: -3px; margin-right: var(--nv-s
 /* -- the full comparison (#comparison): cells are sentences, so they wrap ------------------ */
 .cmp td { white-space: normal; min-width: 9.5rem; }
 .cmp th[scope="row"] { min-width: 9rem; }
+/* Its criteria stay beside the values wherever it scrolls sideways, as on main's landing: five 9.5rem columns and the
+   9rem label need 56.5rem, which the column has from 59.5rem (56.5rem and the two 24 px gutters). The hint shows below that. */
+.cmp tbody th, .cmp thead th:first-child { position: sticky; left: 0; z-index: 1; }
+@media (max-width: 59.4375rem) {
+  #comparison .scroll-hint { display: block; }
+}
 .choose { display: grid; gap: var(--nv-space-6); margin-top: var(--nv-space-7); max-width: 60rem; }
 .choose ul { margin: 0; padding-left: 1.25em; }
 .choose li + li { margin-top: var(--nv-space-2); }
