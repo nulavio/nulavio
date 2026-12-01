@@ -420,14 +420,17 @@ class NulavioRoutingClass {
     refuseInAgentEngine();
     const service = lazy.SelectableProfileService;
     await service.init();
-    const profile = await service.getProfile(profileId);
-    if (path !== null && profile?.path !== path) {
-      fail("invalid-profile");
-    }
-    if (profileId === service.currentProfile?.id) {
+    // This profile from the service's own record, as before: no second lookup that could fail (#1130 review). With a
+    // path, a current profile that got the id since is not the caller's either.
+    const current = service.currentProfile;
+    if (profileId === current?.id) {
+      if (path !== null && current.path !== path) {
+        fail("invalid-profile");
+      }
       return { action: "current" };
     }
-    if (!profile) {
+    const profile = await service.getProfile(profileId);
+    if (!profile || (path !== null && profile.path !== path)) {
       fail("invalid-profile");
     }
     const reach = await this.#reachable(profile);

@@ -355,6 +355,15 @@ class ProfileIdentityTest(unittest.TestCase):
                 self.assertEqual(case["error"], "invalid-profile", case)
                 self.assertEqual((case["sent"], case["started"], case["pages"], case["helper"]), ([], [], [], []), case)
 
+    def test_the_current_profile_is_answered_without_another_lookup(self):
+        """#1130 review (OpenCodeReview round 2): openIn read the profile before its "current" shortcut, so a caller
+        naming this profile got an error when that lookup failed; on main it was answered from the service's record."""
+        for name in ("open_in_current_lookup_fails", "open_in_current_checked_lookup_fails"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), (None, {"action": "current"}), case)
+                self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+
     def test_open_in_without_a_path_reaches_the_profile_with_the_id_as_before(self):
         case = self.cases["open_in_unchecked_reused"]
         self.assertEqual(case["started"], [["--profile", HEIR, *EXPLICIT, *LINK]], case)

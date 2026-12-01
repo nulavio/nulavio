@@ -45,6 +45,9 @@ const service = {
   initialized: true,
   async init() {},
   async getProfile(id) {
+    if (state.lookupFails) {
+      throw new Error("the profiles database could not be read");
+    }
     return profiles.get(id) ?? null;
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
@@ -353,7 +356,7 @@ function reset(conditions = {}) {
   const { staged = false, engine = null, rules = RULES, reused = false, ...rest } = conditions;
   PREFS["nulavio.routing.rules"] = rules;
   const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null };
-  Object.assign(state, defaults, { startFails: false, onTool: null }, rest, {
+  Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false }, rest, {
     calls: [],
     opened: [],
     sent: [],
@@ -642,6 +645,9 @@ results.identity = {
   open_in_reused: await openIn(2, bank, { running: false, reused: true }, PROFILE),
   open_in_reused_locked: await openIn(2, bank, { lock: "locked", reused: true }, PROFILE),
   open_in_current_reused: await openIn(1, bank, {}, "/profiles/deleted"),
+  // The current profile is answered from the service's record, as on main: a lookup that fails is not asked (#1130 review).
+  open_in_current_lookup_fails: await openIn(1, bank, { lookupFails: true }),
+  open_in_current_checked_lookup_fails: await openIn(1, bank, { lookupFails: true }, "/profiles/current"),
   open_in_unchecked_reused: await openIn(2, bank, { running: false, reused: true }),
 };
 const replaceDuringUnlock = request => {
