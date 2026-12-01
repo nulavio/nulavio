@@ -92,7 +92,7 @@ else:
 PASSPHRASE = b"throwaway passphrase, 2026"
 
 
-@requires_gpg
+@requires_gpg("gpgconf")
 @unittest.skipIf(rsa is None, "needs python3-cryptography")
 class KmsImportKeyTest(unittest.TestCase):
     @classmethod

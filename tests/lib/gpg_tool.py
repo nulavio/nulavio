@@ -8,7 +8,8 @@ looks for a GnuPG tool on its own.
 
 Three forms, each deciding the same way:
 - `@requires_gpg` on a class or a test method (`gpg` only), or `@requires_gpg("gpgconf", ...)` for more tools: decided
-  when the module is imported; under the knob a class fails in setUpClass, a method fails when it runs;
+  when the module is imported; under the knob a class fails in setUpClass, a method fails when it runs, even with
+  another skip decorator under the gate (put the gate outermost);
 - `require(test, "gpg-connect-agent", ...)` inside a test or a subTest, for a tool only one case needs.
 """
 
@@ -66,12 +67,16 @@ def _gate(target, tools: tuple[str, ...]):
             raise RuntimeError(refusal(lacking, klass.__qualname__))
 
         target.setUpClass = classmethod(refuse)  # an error for the class, never a skip
+        # A skip stacked under this gate (`@requires_gpg` over `@skipIf(...)`) would keep unittest from calling
+        # setUpClass at all: the missing GnuPG must fail the class even then. Over the gate, a skip still wins.
+        target.__unittest_skip__ = False
         return target
 
     @functools.wraps(target)
     def refuse_test(self, *args, **kwargs) -> None:
         raise RuntimeError(refusal(lacking, target.__qualname__))
 
+    refuse_test.__unittest_skip__ = False  # functools.wraps copied an inner skip's marker; the refusal wins (as above)
     return refuse_test
 
 

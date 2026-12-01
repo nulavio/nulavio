@@ -159,7 +159,7 @@ class RealGpgTest(unittest.TestCase):
             signatures.verify(tampered, signature, self.tmp / "key", self.primary, {self.current})
 
 
-@requires_gpg
+@requires_gpg("gpgconf")
 class PinnedKeysTest(unittest.TestCase):
     def keys_in(self, key: Path) -> dict[str, str]:
         """Fingerprint -> gpg validity letter ('r' revoked, 'e' expired, '-' fine) of each key in the file."""

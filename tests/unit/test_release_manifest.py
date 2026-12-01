@@ -696,7 +696,7 @@ class ReleaseManifestTest(unittest.TestCase):
             self.assertNotIn("packages.nulavio.net/rpm/nulavio.repo", text)
 
 
-@requires_gpg
+@requires_gpg("gpgconf")
 class VerifySignedTest(unittest.TestCase):
     """verify-signed (#729): the build job reads the bucket's indexes only once the release key signed them."""
 

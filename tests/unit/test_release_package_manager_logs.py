@@ -381,7 +381,7 @@ class SignRepoTest(Retried):
     def stop_agent(cls):
         # Run by name, not looked up with shutil.which: a test that hides gpgconf from it still stops the agent its key
         # generation started.
-        with contextlib.suppress(FileNotFoundError):
+        with contextlib.suppress(OSError):  # missing, or there but not executable (then shutil.which skips it too)
             subprocess.run(["gpgconf", "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
                            check=False)  # fmt: skip
 
@@ -553,6 +553,21 @@ class StandInsTest(unittest.TestCase):
         SignRepo.doClassCleanups()
         self.assertFalse(SignRepo.stubs.tmp.exists())
         self.assertFalse(os.path.exists(socket), socket)
+
+    def test_the_agent_cleanup_passes_over_a_gpgconf_that_cannot_run(self):
+        """Review of #1138: shutil.which passes over a gpgconf without its execute bit, so require() skips the gpg-agent
+        case; the class cleanup must not then fail on that file (PermissionError), as main's which-guarded one did not."""
+        with tempfile.TemporaryDirectory() as tools:
+            gpgconf = Path(tools) / "gpgconf"
+            gpgconf.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            gpgconf.chmod(0o644)
+
+            class SignRepo(SignRepoTest):
+                home = Path(tools)
+
+            with mock.patch.dict(os.environ, {"PATH": tools}):
+                self.assertIn("gpgconf", gpg_tool.missing("gpgconf"))  # the gate counts it as missing
+                SignRepo.stop_agent()
 
     @requires_gpg
     def test_the_gpg_agent_signer_is_skipped_without_its_tools_or_fails_under_the_knob(self):

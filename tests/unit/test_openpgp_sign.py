@@ -84,7 +84,7 @@ else:
 """
 
 
-@requires_gpg
+@requires_gpg("gpgconf")
 class OpenPgpSignTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
