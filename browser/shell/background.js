@@ -132,37 +132,44 @@ if (browser.nulavioProfiles && browser.action) {
 const LINK_MENU = "nulavio-open-link-in";
 let menuBuild = null;
 let linkMenu = false; // the item exists (there are other profiles)
-// Each item's profile, by id and directory, as the menu was built: a new profile that got a listed one's id since is not
-// sent the link, nor offered its unlock page (#1105). The menu is built again when the profiles change, with new item
-// ids: a click on an item of an earlier build (a menu still open meanwhile) matches nothing here and sends nothing.
-const linkMenuItems = new Map();
-let linkMenuBuild = 0;
+
+// Each item names its profile by id and directory in its own id (`<menu>:<id>:<encoded directory>`), and a click sends
+// to that id only with that directory: a new profile that got a listed one's id since is not sent the link, nor offered
+// its unlock page (#1105). Nothing about the items is kept here: this is an event page, and the engine keeps the menu
+// (on disk) while it is suspended, so a click can wake a fresh page that never built it (#1130 check).
+const LINK_ITEM = /^nulavio-open-link-in:(\d+):([^:]+)$/;
+const linkItemId = profile => `${LINK_MENU}:${profile.id}:${encodeURIComponent(profile.path)}`;
+
+/** The profile a link-menu item names, or null for anything else (an item named another way, by an older Shell). */
+function linkItemProfile(id) {
+  const named = LINK_ITEM.exec(id);
+  try {
+    const path = named && decodeURIComponent(named[2]);
+    return path?.startsWith("/") ? { id: Number(named[1]), path } : null;
+  } catch {
+    return null; // not one this page encoded
+  }
+}
 
 async function buildLinkMenu() {
   linkMenu = false;
-  linkMenuItems.clear();
-  const build = ++linkMenuBuild;
   await browser.menus.remove(LINK_MENU).catch(() => {}); // only this menu: others (send link) stay
-  if (build !== linkMenuBuild) {
-    return; // a later build started meanwhile: only the latest creates items
-  }
   const state = await browser.nulavioProfiles.list();
-  const others = state.available ? state.profiles.filter(p => !p.isCurrent && p.id !== null) : [];
-  if (build !== linkMenuBuild || !others.length) {
+  // Every listed profile has a directory; one without could not be named by it, so it is not offered.
+  const others = state.available ? state.profiles.filter(p => !p.isCurrent && p.id !== null && p.path) : [];
+  if (!others.length) {
     return;
   }
   const scope = { contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"] };
   browser.menus.create({ id: LINK_MENU, title: t("menuOpenLinkIn"), ...scope });
   for (const profile of others) {
-    const item = `${LINK_MENU}:${build}:${profile.id}`;
-    browser.menus.create({ id: item, parentId: LINK_MENU, title: profile.name, ...scope });
-    linkMenuItems.set(item, { id: profile.id, path: profile.path ?? null });
+    browser.menus.create({ id: linkItemId(profile), parentId: LINK_MENU, title: profile.name, ...scope });
   }
   linkMenu = true;
 }
 
-// One build at a time, in order, as the web-services menu draws (#491): a build that waited in list() while the
-// profiles changed would otherwise add its items beside the next build's, each profile offered twice (#1130 check).
+// One build at a time, in order, as the web-services menu draws (#443): a build that waited in list() while the
+// profiles changed would otherwise add the items of that earlier list beside the next build's (#1130 check).
 let linkMenuBuilding = (async () => {})();
 function rebuildLinkMenu() {
   clearTimeout(menuBuild);
@@ -177,12 +184,12 @@ if (browser.nulavioProfiles && browser.nulavioRouting && browser.menus) {
     if (!id.startsWith(`${LINK_MENU}:`) || tab?.incognito) {
       return;
     }
-    const chosen = linkMenuItems.get(id);
+    const chosen = linkItemProfile(id);
     if (!chosen) {
-      return; // an item of an earlier build, or being built again: its profile may since be another (#1105)
+      return; // never by id alone: its profile may since be another (#1105)
     }
     const profileId = chosen.id;
-    const named = chosen.path ? [chosen.path] : [];
+    const named = [chosen.path];
     const sent = browser.nulavioRouting.openIn(profileId, info.linkUrl, ...named).catch(e => {
       if (e?.message === "locked" && browser.nulavioVault) {
         return browser.nulavioVault.openUnlockPage(profileId, info.linkUrl, ...named);

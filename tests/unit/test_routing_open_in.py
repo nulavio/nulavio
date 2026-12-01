@@ -596,16 +596,18 @@ class HeldLinkPageSourceTest(unittest.TestCase):
 
 
 class LinkMenuSourceTest(unittest.TestCase):
-    """background.js runs in the engine (test_routing's link menu tests); only its link-menu builds also run under
-    Node (LinkMenuOverlappingBuildsTest), so the click handler is read from its source. #1130 review: the menu's items were
-    named by profile id only, so a click on an item of a menu built before a profile was replaced (or while it was
-    built again) sent by id alone; and the unlock page's refusal was an unhandled rejection."""
+    """background.js runs in the engine (test_routing's link menu tests); its link-menu section also runs under Node
+    (LinkMenuDriverTest). #1130 review: the menu's items were named by profile id only, so a click on an item of a
+    menu built before a profile was replaced sent by id alone; and the unlock page's refusal was an unhandled
+    rejection."""
 
-    def test_each_build_names_its_items_anew_and_a_click_matches_its_own_build_only(self):
+    def test_an_item_names_its_profile_by_id_and_directory(self):
         text = BACKGROUND.read_text(encoding="utf-8")
-        self.assertIn("const item = `${LINK_MENU}:${build}:${profile.id}`;", text)
-        self.assertIn("linkMenuItems.set(item, { id: profile.id, path: profile.path ?? null });", text)
-        self.assertIn("const chosen = linkMenuItems.get(id);\n    if (!chosen) {\n      return;", text)
+        self.assertIn("const linkItemId = profile => `${LINK_MENU}:${profile.id}:${encodeURIComponent(profile.path)}`;", text)
+        self.assertIn("const chosen = linkItemProfile(id);\n    if (!chosen) {\n      return;", text)
+        self.assertIn("const named = [chosen.path];", text)
+        # Nothing the click needs is kept in the page: it may have been suspended since the menu was built.
+        self.assertNotIn("linkMenuItems", text)
         self.assertNotIn("Number(id.slice(LINK_MENU.length + 1))", text)
 
     def test_a_refused_unlock_page_is_logged(self):
@@ -614,72 +616,146 @@ class LinkMenuSourceTest(unittest.TestCase):
         self.assertIn("    sent.catch(console.error);", text[start : text.index("\n  });", start)])
 
 
-# background.js's link menu section, run under Node with a fake `browser`: its timer and `list()` answers are the
-# driver's to release, so two builds can overlap as they would when the profiles change while a build waits.
+# background.js's link menu section, run under Node with a fake `browser`. Its timer and `list()` answers are the
+# driver's to release, so two builds can overlap as they would when the profiles change while a build waits. Each
+# "life" is a fresh page (a new context, nothing built, nothing counted) over the same engine menus: the engine keeps
+# an event page's menus while the page is suspended, and wakes a fresh one for a click on them. The fake routing's
+# openIn answers as the engine's does (NulavioRouting.openIn): a directory that is not the id's own is refused.
 LINK_MENU_DRIVER = r"""
 const vm = await import("node:vm");
 const { readFileSync } = await import("node:fs");
 const text = readFileSync(process.argv[1], "utf8");
 const section = text.slice(text.indexOf('const LINK_MENU = "'), text.indexOf("// -- AI & Automation"));
-const menus = new Map(); // id -> parentId, as the engine keeps them
-const lists = []; // list() calls waiting for the driver's answer
-const timers = [];
-const listed = { available: true, profiles: [
-  { id: 1, name: "Here", path: "/profiles/here", isCurrent: true },
-  { id: 2, name: "Work", path: "/profiles/work", isCurrent: false },
-  { id: 3, name: "Bank", path: "/profiles/bank", isCurrent: false },
-] };
-const listener = { addListener() {} };
-const browser = {
-  runtime: { lastError: null },
-  menus: {
-    create({ id, parentId = null }) {
-      if (menus.has(id)) { browser.runtime.lastError = new Error(`duplicate id ${id}`); return id; } // refused
-      menus.set(id, parentId);
-      return id;
-    },
-    async remove(id) {
-      const gone = new Set([id]);
-      for (let more = true; more; ) {
-        more = false;
-        for (const [each, parent] of menus) {
-          if (!gone.has(each) && gone.has(parent)) { gone.add(each); more = true; }
-        }
-      }
-      for (const each of gone) { menus.delete(each); }
-    },
-    onClicked: listener, onShown: listener,
-  },
-  nulavioProfiles: { list: () => new Promise(resolve => lists.push(resolve)), onChanged: listener },
-  nulavioRouting: {},
-};
-const context = vm.createContext({
-  browser, t: key => key, console,
-  setTimeout: fn => timers.push(fn), clearTimeout: () => timers.splice(0),
-});
-const menu = vm.runInContext(`${section}\n;({ rebuild: rebuildLinkMenu, items: linkMenuItems })`, context);
 const settle = () => new Promise(resolve => setImmediate(resolve));
-const fire = async () => { for (const fn of timers.splice(0)) { fn(); } await settle(); };
-const answer = async () => { lists.shift()(listed); await settle(); };
+const menus = new Map(); // id -> { parentId, title }, as the engine keeps them across lives
 
-await fire(); // the first build, at load: it waits in list()
-menu.rebuild(); // the profiles changed meanwhile
-await fire(); // a second build is due while the first still waits
-await answer();
-await settle();
-while (lists.length) { await answer(); }
-const children = [...menus].filter(([, parent]) => parent === "nulavio-open-link-in").map(([id]) => id);
-const parents = [...menus.keys()].filter(id => id === "nulavio-open-link-in").length;
-console.log(JSON.stringify({ children, mapped: [...menu.items.keys()], parents }));
+function life(answers, group) {
+  const lists = []; // list() calls waiting for the driver's answer
+  const timers = [];
+  const calls = [];
+  const listener = { addListener() {} };
+  const clicked = { addListener(fn) { clicked.fn = fn; } };
+  const browser = {
+    runtime: { lastError: null },
+    menus: {
+      create({ id, parentId = null, title }) {
+        if (menus.has(id)) { browser.runtime.lastError = new Error(`duplicate id ${id}`); return id; } // refused
+        menus.set(id, { parentId, title });
+        return id;
+      },
+      async remove(id) {
+        const gone = new Set([id]);
+        for (let more = true; more; ) {
+          more = false;
+          for (const [each, { parentId }] of menus) {
+            if (!gone.has(each) && gone.has(parentId)) { gone.add(each); more = true; }
+          }
+        }
+        for (const each of gone) { menus.delete(each); }
+      },
+      onClicked: clicked, onShown: listener,
+    },
+    nulavioProfiles: { list: () => new Promise(resolve => lists.push(resolve)), onChanged: listener },
+    nulavioRouting: {
+      async openIn(id, url, path = null) {
+        calls.push(["openIn", id, url, path]);
+        if (path !== null && group.get(id) !== path) { throw new Error("invalid-profile"); }
+        calls.push(["delivered", id, group.get(id)]);
+        return { action: "start" };
+      },
+    },
+    nulavioVault: { async openUnlockPage(...a) { calls.push(["openUnlockPage", ...a]); } },
+  };
+  const context = vm.createContext({
+    browser, t: key => key, console: { error() {} },
+    setTimeout: fn => timers.push(fn), clearTimeout: () => timers.splice(0),
+  });
+  const page = vm.runInContext(`${section}\n;({ rebuild: rebuildLinkMenu })`, context);
+  return {
+    calls,
+    rebuild: page.rebuild,
+    fire: async () => { for (const fn of timers.splice(0)) { fn(); } await settle(); },
+    answer: async () => { lists.shift()(answers.length > 1 ? answers.shift() : answers[0]); await settle(); },
+    pending: () => lists.length,
+    click: async id => {
+      clicked.fn({ menuItemId: id, linkUrl: "https://example.com/" }, { incognito: false });
+      await settle();
+      await settle();
+    },
+  };
+}
+
+const here = { id: 1, name: "Here", path: "/profiles/here", isCurrent: true };
+const listed = (...profiles) => ({ available: true, profiles: [here, ...profiles] });
+const work = { id: 2, name: "Work", path: "/profiles/work", isCurrent: false };
+const bank = { id: 3, name: "Bank", path: "/profiles/bank", isCurrent: false };
+const children = () => [...menus].filter(([, { parentId }]) => parentId === "nulavio-open-link-in").map(([id]) => id);
+const itemFor = title => children().find(id => menus.get(id).title === title); // as a person picks it: by its label
+const out = {};
+
+// Two builds overlap: the first waits in list() while Bank is deleted, and its answer still lists Bank.
+{
+  menus.clear();
+  const page = life([listed(work, bank), listed(work)], new Map());
+  await page.fire(); // the first build, at load: it waits in list()
+  page.rebuild(); // the profiles changed meanwhile
+  await page.fire(); // a second build is due while the first still waits
+  while (page.pending()) { await page.answer(); }
+  await settle();
+  const parents = [...menus.keys()].filter(id => id === "nulavio-open-link-in").length;
+  out.overlap = { children: children(), titles: children().map(id => menus.get(id).title), parents };
+}
+
+// The page that built the menu was suspended; a click on its item wakes a fresh page, before that page built anything.
+{
+  menus.clear();
+  const built = life([listed(work, bank)], new Map());
+  await built.fire();
+  await built.answer();
+  const item = itemFor("Work");
+  const woken = life([listed(work, bank)], new Map([[2, "/profiles/work"], [3, "/profiles/bank"]]));
+  await woken.click(item);
+  out.woken = { item, calls: woken.calls };
+}
+
+// Work was deleted and a new profile got its id while the page was suspended; the woken page built the menu again
+// before the click on the item the earlier page built.
+{
+  menus.clear();
+  const built = life([listed(work, bank)], new Map());
+  await built.fire();
+  await built.answer();
+  const item = itemFor("Work");
+  const renamed = { ...work, name: "New", path: "/profiles/new" };
+  const woken = life([listed(renamed, bank)], new Map([[2, "/profiles/new"], [3, "/profiles/bank"]]));
+  await woken.fire();
+  await woken.answer();
+  await woken.click(item);
+  out.replaced = { item, calls: woken.calls, children: children() };
+}
+
+// Items named by an older Shell (by id only, or by build and id) are never sent by id alone.
+{
+  const woken = life([listed(work)], new Map([[1, "/profiles/here"], [2, "/profiles/work"]]));
+  for (const named of ["2", "1:2", "2:%E0%A4%A", "2:relative"]) {
+    await woken.click(`nulavio-open-link-in:${named}`);
+  }
+  out.older = woken.calls;
+}
+console.log(JSON.stringify(out));
 """
 
 
 @requires_node
-class LinkMenuOverlappingBuildsTest(unittest.TestCase):
-    """#1130 check: the item ids carry the build's number, so a build that resumed after a later one had started
-    (the first waiting in `list()` while the profiles changed) added its own items beside the later build's: each
-    profile was offered twice, and both sets were in the map. The builds now run one at a time, in order, and a build
-    that is no longer the latest creates nothing."""
+class LinkMenuDriverTest(unittest.TestCase):
+    """The link menu's section of background.js under Node (LINK_MENU_DRIVER).
+
+    #1130 check, round 2: the item ids carried the build's number, so a build that resumed after a later one had
+    started added its own items beside the later build's. Round 3: background.js is an event page, which the engine
+    suspends when idle (MV3: never persistent; 30 s by default) and wakes for a click on its menu, which it keeps.
+    A click then reached a fresh page with no map of the items, and sent nothing; and once that page had built the
+    menu again, an item of the earlier page with the same build number was mapped to whichever profile had the id
+    now. An item now names its profile's id and directory itself."""
 
     @classmethod
     def setUpClass(cls):
@@ -692,15 +768,30 @@ class LinkMenuOverlappingBuildsTest(unittest.TestCase):
         )
         cls.menu = json.loads(done.stdout)
 
-    def test_the_menu_offers_each_other_profile_once(self):
-        children = sorted(self.menu["children"])
-        self.assertEqual(len(children), 2, self.menu)
-        self.assertEqual({c.rsplit(":", 1)[1] for c in children}, {"2", "3"}, self.menu)
-        self.assertEqual(self.menu["parents"], 1, self.menu)
+    def test_overlapping_builds_leave_only_the_latest_list(self):
+        overlap = self.menu["overlap"]
+        self.assertEqual(overlap["titles"], ["Work"], overlap)
+        self.assertEqual(overlap["children"], ["nulavio-open-link-in:2:%2Fprofiles%2Fwork"], overlap)
+        self.assertEqual(overlap["parents"], 1, overlap)
 
-    def test_the_map_names_only_the_items_shown(self):
-        self.assertEqual(len(self.menu["mapped"]), 2, self.menu)
-        self.assertEqual(sorted(self.menu["mapped"]), sorted(self.menu["children"]), self.menu)
+    def test_a_click_that_wakes_a_fresh_page_still_sends(self):
+        woken = self.menu["woken"]
+        self.assertEqual(
+            woken["calls"],
+            [
+                ["openIn", 2, "https://example.com/", "/profiles/work"],
+                ["delivered", 2, "/profiles/work"],
+            ],
+            woken,
+        )
+
+    def test_a_click_on_an_item_whose_id_is_now_another_profile_sends_nothing(self):
+        replaced = self.menu["replaced"]
+        self.assertEqual(replaced["calls"], [["openIn", 2, "https://example.com/", "/profiles/work"]], replaced)
+        self.assertIn("nulavio-open-link-in:2:%2Fprofiles%2Fnew", replaced["children"], replaced)
+
+    def test_an_item_named_by_an_older_shell_sends_nothing(self):
+        self.assertEqual(self.menu["older"], [])
 
 
 class ReplacedProfileSourceTest(unittest.TestCase):

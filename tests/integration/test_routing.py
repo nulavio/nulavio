@@ -790,6 +790,30 @@ class RoutingTest(unittest.TestCase):
         self.assertIn("Trabalho", entries or [], "'Open link in profile' did not come back")
         self.m.close_menu()
 
+    def test_14c_link_menu_sends_after_the_shell_page_was_suspended(self):
+        """#1130 check: the Shell's background is an event page (MV3), which the engine suspends when idle, built-in
+        add-on or not, keeping its menu meanwhile. A click on the menu then wakes a fresh page that never built it:
+        the item itself must say which profile it names, or the link goes nowhere."""
+        work = self.others["Trabalho"]
+        stopped = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); }"
+            " return ext.backgroundState;"
+        )
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        self.assertTrue(harness.wait_until(lambda: self.call(stopped) == "stopped", timeout=20), self.call(stopped))
+        sent = self.hits("/page/from-menu")
+        there = sum(u.endswith("/page/from-menu") for u in self.tabs(work))
+        self.m.navigate(self.server.url("/links"))
+        self.open_from_link_menu("Trabalho")
+        self.assertTrue(harness.wait_until(lambda: self.hits("/page/from-menu") > sent, timeout=30), "nothing was opened")
+
+        def arrived() -> bool:
+            return sum(u.endswith("/page/from-menu") for u in self.tabs(work)) > there
+
+        self.assertTrue(harness.wait_until(arrived, timeout=10), "not opened in Trabalho")
+        self.assertFalse(any("/page/from-menu" in u for u in self.own_tabs()))
+
     # -- M5: links clicked in pages (docs/security/routing-m5-review.md) -------
 
     def m5_setup(self) -> None:
