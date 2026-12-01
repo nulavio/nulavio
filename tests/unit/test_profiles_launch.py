@@ -210,6 +210,41 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 # The unreadable one logs the failed read first, as any profile whose lock state cannot be read.
                 self.assertEqual(case["logged"][-1], "Nulavio profiles: interrupted protection migrating", case)
 
+    def test_a_live_process_that_is_not_the_profile_s_engine_does_not_hold_it_back(self):
+        """#1052: the menus took any live process the lock named for the profile's engine, so a staged profile whose
+        crashed engine's PID went to another process (not an engine, a browser of another profile, a browser's child
+        process) or whose engine was not reaped yet (a zombie) was refused ("migrating") until that process exited.
+        Read as the launcher reads it (NulavioEngineLock), such a lock is no engine: the profile is settled as one left
+        by a crash and started, and one that reads as locked once settled gets its unlock page."""
+        for name in (
+            "staged_plain_reused_pid",
+            "staged_plain_other_profile",
+            "staged_plain_content_process",
+            "staged_plain_zombie",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 1, []), case
+                )
+        case = self.cases["staged_moved_reused_pid"]
+        self.assertEqual((case["helper"], case["staged"], case["logged"]), (["status"], False, []), case)
+        self.assertEqual([args[:2] + args[2:5] for args in case["started"]], [["--profile", "/profiles/other", *EXPLICIT]], case)
+        case = self.cases["staged_locked_reused_pid"]
+        self.assertEqual((case["helper"], case["staged"], case["unlockPages"], case["logged"]), (["status"], False, 1, []), case)
+        self.assert_nothing_started(case)
+
+    def test_a_live_process_that_may_be_the_profile_s_engine_still_holds_it_back(self):
+        """#1052: what may be the profile's engine stays it: a thread-group leader that ended while its other threads
+        run (it shows as a zombie), and an engine started after the lock with no profile in its command line (the
+        engine's start-up chooser starts one so). It does not answer here, so nothing is started beside it."""
+        for name in ("staged_plain_zombie_leader", "staged_plain_unnamed_engine"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+
 
 @requires_node
 class SwitchToTest(unittest.TestCase):
@@ -232,6 +267,18 @@ class SwitchToTest(unittest.TestCase):
         case = self.cases["switch_staged_locked_undone"]
         self.assertEqual((case.get("answer"), case["helper"], case["staged"]), ({"action": "launched"}, ["status"], False), case)
         self.assertEqual(case["launched"], 1, case)
+
+    def test_a_lock_whose_pid_another_process_got_does_not_refuse_the_profile(self):
+        """#1052: a staged profile whose lock names a process that got its crashed engine's PID, or an engine not reaped
+        yet, failed with "migrating" until that process exited. It is settled and launched now."""
+        for name in ("switch_staged_reused_pid", "switch_staged_zombie"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case.get("answer"), case["helper"], case["staged"], case["launched"]),
+                    ({"action": "launched"}, ["status"], False, 1),
+                    case,
+                )
 
     def test_a_refused_launch_is_an_error_the_panel_shows_not_launched(self):
         """#1043 review: when the guard refused a staged profile (a protection running, the helper failing, a file at
@@ -448,19 +495,134 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
         self.assertEqual(case["answer"], False, case)  # the person went back
 
+    def test_a_live_process_that_is_not_the_profile_s_engine_is_no_open_profile(self):
+        """#1052: the chooser took any live process its lock named for the profile's engine, and started a staged
+        profile without settling it (on the half-copied files) when that process was not its engine. Read as the
+        launcher reads it (NulavioEngineLock): a process that got the crashed engine's PID (not an engine, an engine of
+        another profile, a browser's child process) or an engine not reaped yet is none, and the profile is settled
+        first. What may be its engine is still reused as it is: a leader whose other threads run, an engine started
+        with no profile in its command line, a wrapper on this profile."""
+        for name in (
+            "staged_plain_reused_pid",
+            "staged_plain_other_profile",
+            "staged_plain_content_process",
+            "staged_plain_zombie",
+            "staged_unlocked_zombie",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
+        for name in ("staged_plain_zombie_leader", "staged_plain_unnamed_engine", "staged_plain_wrapper"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+
+    def test_what_the_command_line_cannot_tell_keeps_the_engine_and_what_is_gone_is_not(self):
+        """#1074 review. Kept for the engine, as the launcher keeps it: an engine whose command line names another
+        profile whose own lock does not name it (a link it was started through that leads elsewhere now, a restart
+        onto this profile), one installed in a folder whose name holds " -contentproc ", a wrapper whose command line
+        is longer than the bound read (cut, it hid the profile), an engine whose profile argument is not UTF-8 (decoded
+        with a stand-in character it named another folder), and a later process whose lock's time cannot be read. Not
+        kept: the engine reaped while it was read (it was kept, and the staged profile started unsettled)."""
+        for name in (
+            "staged_plain_retargeted",
+            "staged_plain_install_path",
+            "staged_plain_long_wrapper",
+            "staged_plain_lossy",
+            "staged_plain_lock_time_unread",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        case = self.cases["staged_plain_reaped"]
+        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
+
+    def test_only_positive_evidence_makes_a_live_process_another_one(self):
+        """#1074 review, round 2: what made a live process no engine of this profile was the absence of something, and a
+        live engine read so had its staged profile settled (the launcher's undo) under it. Kept now:
+        - an engine run with no argument by a path holding " -contentproc " that is not its executable's path (a
+          relative one, one an update removed), taken for a fork server's child; a child's one string starts with its
+          own executable's path (the engine starts its children by it), and is no file;
+        - an engine whose command line names another profile whose lock names its PID but was made before it started
+          (a stale lock of the crashed process that had that PID);
+        - an executable of another name on this profile by `--profile=<folder>`;
+        - a Firefox on its default profile whose executable an update replaced, beside a file named "firefox (deleted)".
+          The Shell cannot tell it from that file's own process (its file APIs give no file identity), so an executable
+          whose own name ends in " (deleted)" is kept too: it was settled in round 1;
+        - an engine whose second argument is U+FEFF then "-contentproc" (decoded per argument, the mark was dropped);
+        - round 3: an engine whose command line names another profile whose stale lock naming its PID is replaced, just
+          after that PID is read, by a recent one naming another PID: the PID of one with the time of the other. That
+          case pins the order (time read before the PID);
+        - round 4: the other way round, a recent lock naming another PID replaced, just after its time is read, by a
+          stale one naming this PID. That case pins the second read of the time, after the PID;
+        - round 3 of OpenCodeReview: an engine run with no argument by a file named as a fork server's child's title,
+          removed since: the same one string, but the process ran exec (no PF_FORKNOEXEC), as no child does.
+        A fork server's child is still none."""
+        for name in (
+            "staged_plain_relative_title",
+            "staged_plain_removed_title",
+            "staged_plain_title_file",
+            "staged_plain_title_exec",
+            "staged_plain_stale_other",
+            "staged_plain_replaced_other",
+            "staged_plain_replaced_early_other",
+            "staged_plain_custom_inline",
+            "staged_plain_deleted_beside_literal",
+            "staged_plain_literal_deleted",
+            "staged_plain_bom",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        case = self.cases["staged_plain_fork_child"]
+        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
+
+    def test_another_executable_is_dropped_only_when_it_names_no_profile_and_reads_whole(self):
+        """#1074 review, round 4. On main the Shell took any live process for the engine. Another executable (a renamed
+        engine, a wrapper) that started after the lock stays the engine now unless it shows it is not this profile's:
+        kept when an argument is not UTF-8 (an alias of P whose name has such a byte), when it spells P another way
+        (`P/.`, `P/`, a link to P, P as a bare argument), and when it names another profile (that profile may be P under
+        a link). Kept, the chooser reuses the staged profile as it is, as main did. Only one that names no profile,
+        every argument decoded, is a later process, and the staged profile is settled: a dangling `--profile` names
+        none."""
+        for name in (
+            "staged_plain_renamed_lossy",
+            "staged_plain_renamed_dot",
+            "staged_plain_renamed_slash",
+            "staged_plain_renamed_link",
+            "staged_plain_renamed_other",
+            "staged_plain_renamed_positional",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        for name in ("staged_plain_renamed_no_profile", "staged_plain_renamed_dangling"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
+
     def test_an_unfinished_copy_s_volume_is_never_started_on_a_lock_that_names_a_live_process(self):
         """#1096 review, round 3: read as unlocked beside staging, P is the protection's copy, still mounted. A lock
         copied into it from a crashed engine whose PID another process got (#1052) read as an open engine, and once the
         mount table was read the chooser started the engine on the unfinished volume, whose undo would later drop what
         it wrote. On main the table read as empty, so the profile went to the helper, which tells an engine from a
-        reused PID (Profile.running_pid). It goes there again: refused while an engine has it open, undone otherwise."""
+        reused PID (Profile.running_pid). It goes there again: refused while an engine has it open, undone otherwise.
+        With #1074 the Shell reads the lock as the launcher does, but it still keeps for the engine what it cannot tell
+        apart (an executable named "firefox (deleted)", say, which only the launcher's stat tells from a replaced
+        engine): such a profile still goes to the helper, never reused on the unfinished volume."""
         case = self.cases["staged_unlocked_open"]
         self.assertEqual(case["helper"], ["status"], case)
         migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
         self.assertEqual((case["answer"], case["dialogs"], case["staged"]), (False, migrating, True), case)
-        case = self.cases["staged_unlocked_reused_pid"]
-        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
-        self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+        for name in ("staged_unlocked_reused_pid", "staged_unlocked_kept_by_the_shell"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+                self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
         """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and

@@ -21,7 +21,8 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // to a folder), and "/proc/<pid>" for a process that is there; targets: a link's path -> what it points to (the
 // engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once.
 // exitOnSend: the profile's engine exits as a command line is sent to it (it does not answer, and its process is gone).
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), settle: null };
+// processes: pid -> what /proc says of it (see PROCESSES), read by the real NulavioEngineLock.
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), made: new Map(), settle: null };
 
 const service = {
   currentProfile: { id: "current" },
@@ -35,6 +36,7 @@ const service = {
   sendCommandLine(path, args, activate) {
     if (state.exitOnSend) {
       state.files.delete("/proc/4242");
+      state.processes.delete(4242);
     }
     if (!state.running) {
       throw new Error("no running instance");
@@ -46,7 +48,11 @@ const service = {
   },
 };
 
+// The menus' reading of the engine's lock is the Shell's own module (#1052), run as it is against /proc below.
+const { engineOnProfile } = await import(new URL("NulavioEngineLock.sys.mjs", pathToFileURL(process.argv[2])).href);
+
 const stand = {
+  engineOnProfile,
   NulavioAgentNetwork: { driven: () => state.driven },
   profileLockState: async () => {
     if (state.lock === "unreadable") {
@@ -90,7 +96,48 @@ globalThis.ChromeUtils = {
 };
 
 globalThis.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 0 } };
-globalThis.IOUtils = { exists: async path => state.files.has(path) };
+// /proc as the engine's lock reader sees it: booted BOOT_AGE ms ago, the lock made LOCK_AGE ms ago; a process's
+// start is given in ms before now.
+const BOOT_AGE = 1e7;
+const LOCK_AGE = 6e5;
+const proc = path => {
+  const [, pid, what] = /^\/proc\/(\d+)\/(\w+)$/.exec(path) ?? [];
+  const held = state.processes.get(Number(pid));
+  if (!held) {
+    throw new Error(`no such file: ${path}`);
+  }
+  return { held, what };
+};
+globalThis.IOUtils = {
+  exists: async path => state.files.has(path),
+  readUTF8: async path => {
+    if (path.startsWith("/proc/") && path !== "/proc/self/mountinfo") {
+      return ""; // /proc's files stat as empty, and the engine reads no more than that without maxBytes
+    }
+    throw new Error(`no stand-in for ${path}`);
+  },
+  // /proc/uptime, /proc/<pid>/stat and /proc/<pid>/cmdline, as bytes. They stat as empty, as in the engine: read
+  // without maxBytes, nothing comes back; with it, up to that many bytes.
+  read: async (path, { maxBytes } = {}) => {
+    let text;
+    if (path === "/proc/uptime") {
+      text = `${BOOT_AGE / 1000} 1234.5\n`;
+    } else {
+      const { held, what } = proc(path);
+      if (what === "stat") {
+        const ticks = Math.round((BOOT_AGE - held.age) / 10);
+        const after = Array.from({ length: 16 }, () => "0"); // fields 4 to 19
+      after[5] = String(held.flags ?? 0); // field 9, the flags: PF_FORKNOEXEC (0x40) for a fork server's child
+        text = `4242 (${held.comm}) ${held.state} ${after.join(" ")} ${held.threads} 0 ${ticks} 0 0\n`;
+      } else if (what === "cmdline") {
+        text = held.argv.map(arg => `${arg}\0`).join("");
+      } else {
+        throw new Error(`no stand-in for ${path}`);
+      }
+    }
+    return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
+  },
+};
 globalThis.Ci = { nsIFile: {} };
 globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
@@ -118,8 +165,15 @@ globalThis.Cc = {
       isDirectory() {
         return ["folder", "link"].includes(state.files.get(this.path));
       },
+      normalize() {},
       get target() {
+        if (this.path.startsWith("/proc/")) {
+          return proc(this.path).held.exe;
+        }
         return state.targets.get(this.path) ?? "";
+      },
+      get lastModifiedTimeOfLink() {
+        return state.made.get(this.path) ?? Date.now() - LOCK_AGE;
       },
     }),
   },
@@ -142,19 +196,60 @@ const PROFILE = "/profiles/other";
 const switchTo = () => NulavioProfiles.switchTo(7);
 const STAGING = `${PROFILE}.plaintext-migrating`;
 
+// What can hold the PID the profile's lock names (#1052). age: how long ago it started, in ms (the lock was made
+// LOCK_AGE ago). The engine made the lock after it started; every other one started after the lock.
+const ENGINE = "/usr/lib64/nulavio/nulavio-bin";
+const later = LOCK_AGE - 60e3;
+const PROCESSES = {
+  running: { comm: "nulavio-bin", state: "S", threads: 60, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", PROFILE] },
+  // Crashed, not reaped yet; a leader whose first thread ended while the others run shows Z too, and is not gone.
+  zombie: { comm: "nulavio-bin", state: "Z", threads: 1, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [] },
+  zombie_leader: { comm: "nulavio-bin", state: "Z", threads: 59, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", PROFILE] },
+  // Later processes that got the crashed engine's PID: no engine, another profile's engine, a browser's child.
+  reused: { comm: "python3", state: "S", threads: 1, age: later, exe: "/usr/bin/python3.14", argv: ["python3", "-m", "http.server"] },
+  // holds: the other profile folder whose own lock names this process (it is that profile's engine), made after it
+  // started.
+  other_profile: {
+    comm: "firefox",
+    state: "S",
+    threads: 60,
+    age: later,
+    exe: "/usr/lib64/firefox/firefox",
+    argv: ["firefox", "--profile", "/profiles/personal"],
+    holds: "/profiles/personal",
+  },
+  // A fork server's child: retitled, forked with no exec since (flags: PF_FORKNOEXEC).
+  content: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [`${ENGINE} -contentproc -isForBrowser 4000 tab`], flags: 0x40 },
+  // Later ones that may be on this profile stay its engine: one started without its profile in the command line
+  // (the engine's start-up chooser).
+  unnamed: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [ENGINE] },
+};
+
 /** A launch through the engine's own path (its menus call service.launchInstance), in the given conditions. */
 // staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
-// profile open (its lock names a process that is there), "gone" when the lock was left by a crash.
+// profile open (its lock names a process that is there), "gone" when the lock was left by a crash, or another name
+// of PROCESSES for what holds that PID.
 async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
   const { driven = false, lock = "plain", running = true, exitOnSend = false, staged = false, settle = null, engine = null } = conditions;
   Object.assign(state, { driven, lock, running, exitOnSend, settle, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
+  state.processes = new Map();
+  state.made = new Map();
+  state.files.set("/profiles/personal", "folder"); // another profile's folder
+  state.files.set(PROFILE, "folder");
   if (engine) {
     state.files.set(`${PROFILE}/lock`, "link");
     state.targets.set(`${PROFILE}/lock`, "127.0.1.1:+4242");
-    if (engine === "running") {
+    if (engine !== "gone") {
       state.files.set("/proc/4242", "folder");
+      state.processes.set(4242, PROCESSES[engine]);
+      const { holds, age } = PROCESSES[engine];
+      if (holds) {
+        state.files.set(`${holds}/lock`, "link");
+        state.targets.set(`${holds}/lock`, "127.0.1.1:+4242");
+        state.made.set(`${holds}/lock`, Date.now() - (age - 30e3));
+      }
     }
   }
   const outcome = {};
@@ -255,6 +350,17 @@ const cases = {
   staged_file_open_locked: () => launch({ lock: "locked", staged: "file", engine: "running" }),
   staged_plain_open_locked: () => launch({ lock: "locked", staged: true, settle: undone, engine: "running" }),
   staged_plain_open_unreadable: () => launch({ lock: "unreadable", staged: true, settle: undone, engine: "running" }),
+  // #1052: the lock names a live process that is not the profile's engine (no instance answers for the profile):
+  // settled as a lock left by a crash, then started.
+  staged_plain_reused_pid: () => launch({ staged: true, settle: undone, engine: "reused", running: false }),
+  staged_plain_other_profile: () => launch({ staged: true, settle: undone, engine: "other_profile", running: false }),
+  staged_plain_content_process: () => launch({ staged: true, settle: undone, engine: "content", running: false }),
+  staged_plain_zombie: () => launch({ staged: true, settle: undone, engine: "zombie", running: false }),
+  staged_moved_reused_pid: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "reused", running: false, urls: ["https://example.org/moved"] }),
+  staged_locked_reused_pid: () => launch({ lock: "locked", staged: true, settle: finished, engine: "reused", urls: ["https://example.org/moved"] }),
+  // ...and one that may be its engine still holds it back when it does not answer.
+  staged_plain_zombie_leader: () => launch({ staged: true, settle: undone, engine: "zombie_leader", running: false }),
+  staged_plain_unnamed_engine: () => launch({ staged: true, settle: undone, engine: "unnamed", running: false }),
   // The profile panel and Settings (switchTo): settled before the lock state is read, and a refusal is an error they
   // show, not "launched" (#1043 review).
   switch_plain: () => launch({}, switchTo),
@@ -264,6 +370,8 @@ const cases = {
   switch_staged_tools_missing: () => launch({ staged: true }, switchTo),
   switch_staged_file: () => launch({ staged: "file" }, switchTo),
   switch_staged_open_silent: () => launch({ staged: true, settle: undone, engine: "running", running: false }, switchTo),
+  switch_staged_reused_pid: () => launch({ staged: true, settle: undone, engine: "reused", running: false }, switchTo),
+  switch_staged_zombie: () => launch({ staged: true, settle: undone, engine: "zombie", running: false }, switchTo),
 };
 
 const results = {};
