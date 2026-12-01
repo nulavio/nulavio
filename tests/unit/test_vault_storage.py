@@ -4038,6 +4038,33 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertTrue(os.path.lexists(staging))
                 staging.unlink()
 
+    @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")
+    def test_the_listings_json_names_an_entry_under_a_path_that_is_not_utf8_as_text(self):
+        # #1121 review, round 3: with a byte that is not UTF-8 in NULAVIO_HOME, the entry came into the JSON listing as
+        # a lone surrogate ("\udcff"), which a parser that wants text refuses, and every other profile of the listing
+        # with it; `main` said "storage-failed" there, with no path. It is \xNN now, as `doctor` writes it (#963); the
+        # text listing still quotes the real path, as bash reads it back.
+        home = Path(os.fsdecode(bytes(self.home) + b"-\xff"))
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": str(home)}):
+            prof = profile.create("odd")
+            staging = self.staging(prof.path)
+            staging.symlink_to(self.tmp / "gone")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+            listing = json.loads(out.getvalue())
+            self.assertEqual(code, 1)
+            shown = str(staging).replace(os.fsdecode(b"\xff"), "\\xff")
+            self.assertEqual(listing, [{"profile": "odd", "error": "staging-refused", "entry": shown, "what": "a link"}])
+            self.assertTrue(paths.is_text(listing[0]["entry"]))
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False))
+            self.assertIn(f"{'odd':16} {vault_cli.staging_refused(staging, 'a link')}\n", out.getvalue())
+            self.assertIn("-\\xff/", profile.shell_quoted(staging))
+
     def test_an_entry_that_cannot_be_looked_up_is_not_said_to_be_moved_away(self):
         # #1069: only an entry that is known not to be a protection's is named for moving away. One whose look-up fails
         # (EIO) may be the protection's own folder: the generic words stay, as the helper's "storage-failed" does.

@@ -7,6 +7,7 @@ import ctypes
 import getpass
 import json
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -127,6 +128,12 @@ def _err(message: str) -> None:
 def staging_refused(entry: str | Path, what: str) -> str:
     """MESSAGES["staging-refused"] for that entry, as bash reads it back, in one line (#1069)."""
     return MESSAGES["staging-refused"].format(entry=profile.shell_quoted(Path(entry)), what=what)
+
+
+def _as_text(path: str) -> str:
+    """The path as text that UTF-8 output and a strict JSON parser take: each byte of it that is not UTF-8 (a lone
+    surrogate, PEP 383) is written as \\xNN, as doctor._printable writes it (#963)."""
+    return re.sub("[\\udc80-\\udcff]", lambda m: f"\\x{ord(m.group()) - 0xDC00:02x}", path)
 
 
 def refusal(exc: VaultError | StorageError, fallback: str) -> str:
@@ -363,7 +370,11 @@ def _status(args) -> int:
         _err(profile.refused_folder_message(folder))
     refused = bool(hidden) or any("error" in item for item in items)
     if args.json:
-        print(json.dumps(items, indent=2))
+        # The refused entry's path as text: a byte of it that is not UTF-8 comes as a lone surrogate (PEP 383), which
+        # JSON carries ("\udcff") but a parser that wants text refuses, the whole listing with it. Written as \xNN,
+        # as `doctor` does (#963), here only: the text listing below quotes the real path (#1121 review, round 3).
+        shown = [{**item, "entry": _as_text(item["entry"])} if "entry" in item else item for item in items]
+        print(json.dumps(shown, indent=2))
         return 1 if refused else 0
     for item in items:
         if "error" in item:
