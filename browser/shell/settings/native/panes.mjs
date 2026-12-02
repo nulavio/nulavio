@@ -1153,7 +1153,10 @@
     });
     const ruleKey = rule => String(rule.id);
     const ruleRow = rule => {
-      const target = rule.action === "stay" ? null : targets().find(each => each.id === rule.profileId);
+      // A rule whose id now names another profile (a new one that reused a deleted one's id, #1105) is missing: no target.
+      // The avatar and colour are the profile routing named (by id and directory), never a newer one with the id.
+      const isTarget = each => each.id === rule.profileId && each.path === rule.targetPath;
+      const target = rule.action === "stay" || rule.missing ? null : targets().find(isTarget);
       // What the rule does, as the Shell's page said it: where it opens and how, or that its profile is gone.
       const does =
         rule.action === "stay"
