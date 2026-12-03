@@ -138,9 +138,15 @@ class OtherPinsTest(unittest.TestCase):
     def test_python_tools_are_pinned_with_hashes(self):
         files = sorted((ROOT / "requirements").glob("*.txt"))
         self.assertIn("fuzz.txt", [f.name for f in files])
+        self.assertIn("\n--only-binary=:all:\n", (ROOT / "requirements" / "fuzz.txt").read_text())  # its sdist is pinned too
         for path in files:
             text = path.read_text()
             requirements = [r for r in re.sub(r"\\\n\s*", " ", text).splitlines() if r.strip() and not r.lstrip().startswith("#")]
+            # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
+            # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
+            options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
+            self.assertLessEqual(set(options), {"--only-binary=:all:"}, path.name)
+            requirements = [r for r in requirements if not r.lstrip().startswith("-")]
             self.assertTrue(requirements, path.name)
             for requirement in requirements:
                 self.assertRegex(
