@@ -1215,8 +1215,10 @@ def _left_by_protection(path: Path, staging: Path) -> None:
     A P that cannot be looked up or listed is "storage-failed", never taken for an empty one. Read with lstat, so a
     link is seen as one (the undo's walk made the folder it leads to 0700 throughout, before its rename failed).
 
-    What it does not tell apart: a protected profile and its P.vault restored together beside an older staged folder,
-    whose empty mount point is what a genuine stop leaves too."""
+    What it does not tell apart (#1181): a protected profile with no engine on it, locked or unlocked. Its P is the
+    volume or its empty mount point, what a genuine stop leaves too, so any folder of the user's at the staging path
+    beside it, one that no protection made or an older one beside a profile and P.vault restored together from a newer
+    backup, is still undone over, as on main: P.vault is deleted and that folder put at P."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:

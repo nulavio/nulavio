@@ -3815,8 +3815,8 @@ class InterruptedMigrationTest(StorageCase):
         """#1033, window 1: an engine started on P (the Shell's profile menus read it as plain) has it open. The undo
         would delete P under it; it refuses, under the migration lock, and leaves everything as it is. Once the
         engine is gone, P holds what the session wrote, which no protection leaves at P: refused too (#1131), and both
-        are kept for the person, who moves the staged folder away and puts its files back by hand. The undo deleted that
-        session's files before."""
+        are kept for the person. The undo deleted that session's files before. As the words say for an interrupted
+        protection (#1131 review), the person moves away, and keeps, what is at P, and the next use undoes it."""
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
         path.mkdir()  # the engine's new, empty profile
@@ -3841,6 +3841,41 @@ class InterruptedMigrationTest(StorageCase):
                 attempt()
             self.assertEqual((ctx.exception.code, ctx.exception.entry), ("staging-refused", self.staging(path)))
             self.assert_left(path, written, mounted=False)
+        kept = self.tmp / "session-kept"
+        os.rename(path, kept)
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertFalse(os.path.lexists(self.staging(path)))
+        self.assertEqual((kept / "session.txt").read_text(), "written by the session")
+
+    def test_a_refused_session_moved_away_as_the_words_say_gives_the_profile_its_files_back(self):
+        """#1131 review: a genuine stop (P absent, or an empty P from inside init()/mount(): emptied here), then a
+        session an engine wrote into P, is refused once that engine is gone. The words say, for an interrupted
+        protection, to leave the set-aside folder and move away, and keep, what is at P (the folder, or only what it
+        holds). The next use then undoes the protection: P.vault, whose copy never completed, is deleted, and the
+        profile's own files are P again. The key file written before the stop (kill-before-volume) is not left behind,
+        where it would read the plain profile as protected."""
+        for how in ("kill-after-rename", "kill-before-volume"):
+            for move in ("the folder", "what it holds"):
+                with self.subTest(how, move=move):
+                    path = self.plain_profile()
+                    self.assertEqual(self.interrupt(path, how).returncode, -signal.SIGKILL)
+                    path.mkdir(exist_ok=True)
+                    (path / "session.txt").write_text("written by the session")
+                    with self.assertRaises(storage.UnsafeStaging):
+                        storage.recover_interrupted(path)
+                    kept = self.tmp / f"kept-{how}-{len(move)}"
+                    if move == "the folder":
+                        os.rename(path, kept)
+                    else:
+                        kept.mkdir()
+                        os.rename(path / "session.txt", kept / "session.txt")
+                    self.assertEqual(storage.recover_interrupted(path), "undone")
+                    self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+                    self.assertFalse(os.path.lexists(self.staging(path)))
+                    self.assertFalse(storage.Container(path).root.exists())
+                    self.assertEqual((kept / "session.txt").read_text(), "written by the session")
+                    shutil.rmtree(path)
 
     def test_a_protection_killed_during_its_copy_is_not_undone_under_an_engine(self):
         """#1033, window 2: an engine started on the half-copied volume at P (read as unlocked) has it open. The undo
@@ -4392,8 +4427,16 @@ class InterruptedMigrationTest(StorageCase):
             self.tmp / "work.plaintext-migrating", "a folder, while the profile's own folder holds files"
         )
         self.assertNotIn("\n", said)
-        self.assertIn("is a folder, while the profile's own folder holds files, not this profile's files", said)
+        self.assertIn("is a folder, while the profile's own folder holds files, so it is not recognized as", said)
         self.assertIn("move it away, and keep it", said)
+        # #1131 review: that folder may be the profile's own files, set aside by a genuine stop, with a session an engine
+        # wrote into P since (#1033). Never said to be "not this profile's files", and the words say what to do then.
+        self.assertNotIn("not this profile's files", said)
+        self.assertIn(
+            "if a protection of this profile was interrupted, a folder there may be the profile's own files: do not move "
+            "it; move away, and keep, what is now at the profile's own folder",
+            said,
+        )
 
     # -- #1069: the refusal names the entry, for the person to move it away ------------------------------------------
 
@@ -4514,7 +4557,7 @@ class InterruptedMigrationTest(StorageCase):
         self.assertIn("move it away, and keep it", said)
         self.assertNotIn("or unmount it", said)
         self.assertIn("unmount it, then also move away and keep what is left at that path (a file or a folder)", said)
-        self.assertIn("unless you know that an interrupted protection of this profile left it there", said)
+        self.assertIn("But if a protection of this profile was interrupted, a folder there may be the profile's own", said)
         self.assertNotIn("the folder under it", said)
         self.assertNotIn("holds this profile's files", said)
         self.assertNotIn("nothing was changed", said)

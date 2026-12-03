@@ -41,18 +41,22 @@ MESSAGES = {
     "open, and nothing was changed. Close the profile's windows, then use it again",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
-    # What is at P.plaintext-migrating is not a protection's set-aside files (storage.UnsafeStaging, #1032): said with
+    # What is at P.plaintext-migrating is not taken for a protection's set-aside files (storage.UnsafeStaging, #1032): said with
     # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
     # Unmounting alone is never said to be enough (#1121 review): what is under a mount (a folder, or a file under a
     # bind-mounted one) is refused again, and a folder of the user's there is taken for a protection's by
-    # recover_interrupted(), which undoes it over P (#1131). So it is moved away and kept too, unless the person knows
-    # an interrupted protection left it: an older copy of the profile "holds this profile's files" as well (round 2).
+    # recover_interrupted(), which undoes it over P (#1131). So it is moved away and kept too (round 2).
     # Moved away and kept, nothing is deleted. Not "nothing was changed" either: P.vault may have been made 0700 first
-    # (Container.check_root).
-    "staging-refused": "{entry} is {what}, not this profile's files set aside by a protection, so it is left as it is "
-    "and not used: move it away, and keep it, and the profile can be used again. If it is mounted, unmount it, then "
-    "also move away and keep what is left at that path (a file or a folder), unless you know that an interrupted "
-    "protection of this profile left it there",
+    # (Container.check_root). "Not recognized as", never "is not": a folder refused beside a P that holds files may be
+    # the profile's own files, set aside by a genuine stop, with a session an engine wrote into P since (#1033, #1131
+    # review). For that case the person leaves the folder and moves away (and keeps) what is at P instead: with P absent
+    # or empty, the next use undoes the protection, P.vault (no complete copy's) too, and puts the folder back as P.
+    "staging-refused": "{entry} is {what}, so it is not recognized as this profile's files set aside by a protection, "
+    "and it is left as it is and not used: move it away, and keep it, and the profile can be used again. If it is "
+    "mounted, unmount it, then also move away and keep what is left at that path (a file or a folder). But if a protection of "
+    "this profile was interrupted, a folder there may be the profile's own files: do not move it; move away, and keep, "
+    "what is now at the profile's own folder (files written there since), and the next use puts the set-aside files "
+    "back as the profile's folder",
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",

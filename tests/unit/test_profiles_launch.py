@@ -707,18 +707,49 @@ class ChooserLaunchTest(unittest.TestCase):
         """#1121 review, round 2. "Move away the folder under it" missed a bind-mounted file: unmounted, a file is left
         there, refused again. And "unless that folder holds this profile's files" let an older copy of the profile
         stay, which the launcher's undo puts in P's place (#1131). The words say "a file or a folder", keep the entry
-        unless the person knows an interrupted protection left it, and say "keep it" (moved away, nothing is deleted).
-        The parenthesis that says what it is names something mounted there, a file too."""
+        unless an interrupted protection left it (#1131 review: then they say what to do instead, below), and say "keep
+        it" (moved away, nothing is deleted). The parenthesis that says what it is names something mounted there, a
+        file too."""
         said = {
-            "en-US": ("(a file or a folder)", "unless you know that an interrupted protection of this profile left it there",
+            "en-US": ("(a file or a folder)", "But if a protection of this profile was interrupted",
                       "Move it away, and keep it", "something mounted there"),
-            "pt-BR": ("(um arquivo ou uma pasta)", "a menos que você saiba que uma proteção deste perfil foi interrompida",
+            "pt-BR": ("(um arquivo ou uma pasta)", "Mas, se uma proteção deste perfil foi interrompida",
                       "sem apagá-lo", "algo montado ali"),
         }  # fmt: skip
         unsaid = {
             "en-US": ("the folder under it", "holds this profile's files", "another user's or mounted"),
             "pt-BR": ("a pasta que fica por baixo", "guarde os arquivos deste perfil", "outro usuário ou montada"),
         }
+        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8")
+            )
+            for name, line in (("chooser", notice), ("pages", messages["err_staging_refused"]["message"])):
+                with self.subTest(locale, words=name):
+                    for words in said[locale]:
+                        self.assertIn(words, line)
+                    for words in unsaid[locale]:
+                        self.assertNotIn(words, line)
+
+    def test_the_staging_refused_words_keep_a_protections_own_files_and_name_every_refused_kind(self):
+        """#1131 review. A genuine stop leaves P absent or empty; an engine may then write a session into P, and the
+        folder at the staging path, refused beside a P that holds files, is the profile's own files. The words never
+        say it "is not" the profile's files, and say what to do when a protection of this profile was interrupted:
+        leave that folder, move away and keep what is at the profile's folder now, and the next try puts the files
+        back. The kinds refused name a file or a link at the profile's own folder too (`what` of the launcher)."""
+        said = {
+            "en-US": ("was not recognized as", "or a folder while the profile's own folder holds files or is a file or a link",
+                      "a folder there may be the profile's own files: do not move it; move away, and keep, what is now at "
+                      "the profile's own folder", "the set-aside files are put back as the profile's folder"),
+            "pt-BR": ("não foi reconhecido como",
+                      "ou uma pasta enquanto a própria pasta do perfil tem arquivos ou é um arquivo ou um link",
+                      "uma pasta ali pode ser os próprios arquivos do perfil: não a mova; mova para outro lugar, sem "
+                      "apagar, o que estiver agora no lugar da pasta do perfil",
+                      "os arquivos guardados à parte voltam a ser a pasta do perfil"),
+        }  # fmt: skip
+        unsaid = {"en-US": ("is not this profile's files", "is not the profile's files"), "pt-BR": ("não é o conjunto",)}
         for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
             text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
             notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
