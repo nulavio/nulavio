@@ -47,13 +47,13 @@ MESSAGES = {
     # compare the two folders, put one in place of the other) opened a new way to lose the profile's files or P.vault
     # (a stale undo over an older copy, a key file with no volume, #1181). So the words say that nothing was deleted and
     # both were left, give the steps only for an entry no protection made (unmounted first, then moved away and kept,
-    # never unmounting alone: #1121 review), and for an interrupted protection say to move nothing and point to the
-    # docs, which say to leave everything in place and ask for help. "Not recognized as", never "is not": a folder
-    # refused beside a P that holds files may hold this profile's files.
+    # never unmounting alone: #1121 review), and for an interrupted protection, or when the person does not know (round
+    # 3), say to move nothing and point to the docs, which say to leave everything in place and ask for help. "Not
+    # recognized as", never "is not": a folder refused beside a P that holds files may hold this profile's files.
     "staging-refused": "nothing was deleted: {entry} is {what}, so it was not recognized as this profile's files set "
     "aside by a protection, and Nulavio left both as they are. If no protection of this profile was interrupted, move "
-    "{entry} away, keep it, and try again (if something is mounted there, unmount it first). If one was, move nothing "
-    'and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
+    "{entry} away, keep it, and try again (if something is mounted there, unmount it first). If one was, or you do not "
+    'know, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",

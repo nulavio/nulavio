@@ -698,10 +698,10 @@ class ChooserLaunchTest(unittest.TestCase):
                       "(se houver algo montado ali, desmonte-o antes)."),
         }  # fmt: skip
         interrupted = {
-            "en-US": "If one was, move nothing and see \u201cAn interrupted protection\u201d in Nulavio's Vault "
-            "documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
-            "pt-BR": "Se uma foi, não mova nada e veja \u201cAn interrupted protection\u201d na documentação do Vault do "
-            "Nulavio (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+            "en-US": "If one was, or you do not know, move nothing and see \u201cAn interrupted protection\u201d in "
+            "Nulavio's Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+            "pt-BR": "Se uma foi, ou se você não sabe, não mova nada e veja \u201cAn interrupted protection\u201d na "
+            "documentação do Vault do Nulavio (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
         }
         unsaid = {
             "en-US": ("place of the other", "which of the two", "compare", "or unmount it", "Nothing was changed",
