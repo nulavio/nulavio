@@ -553,9 +553,14 @@ class RefusalReasonTest(Retried):
         """The jail's `tool` replaced by `body` until the test ends; by default it fails (a full disk, a read error)."""
         link = self.stubs.jail / tool
         real = os.readlink(link)
+
+        def restore() -> None:  # registered first: a failure while replacing it still puts the real tool back
+            link.unlink(missing_ok=True)
+            link.symlink_to(real)
+
+        self.addCleanup(restore)
         link.unlink()
         script(link, body)
-        self.addCleanup(lambda: (link.unlink(), link.symlink_to(real)))
 
     def test_a_refusal_says_why_on_stderr_and_stays_refused(self):  # mutation 14
         for name, said, repo_line, _ in self.SCRIPTS:

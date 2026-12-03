@@ -45,7 +45,7 @@ sed -e 's|^baseurl=.*|baseurl=file:///repo|' -e 's|^gpgkey=.*|gpgkey=file:///rep
 echo "signed with throwaway key ${fpr: -16}"
 
 # When dnf refuses (the tampered case expects it), its own lines go to stderr, so the log says why; the result
-# stays "refused" with status 3, which only dnf's refusal gives: a log that cannot be opened ends before dnf runs
+# stays "refused" with status 3, which only dnf failing gives: a log that cannot be opened ends before dnf runs
 # with another status, and a failed excerpt does not change it (#1102).
 install_from() {
     podman run --rm --security-opt label=disable -v "$1:/repo:ro" -v "$work/nulavio.repo:/nulavio.repo:ro" "$image" bash -euc '

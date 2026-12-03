@@ -57,7 +57,7 @@ NULAVIO_KMS_KEY_ID=alias/nulavio-test NULAVIO_PUBLIC_KEY="$work/key.asc" NULAVIO
     "$repo_root/scripts/release/sign_repo.sh" "$work/packages" "$work/repo" "$fpr" >/dev/null
 
 # When dnf refuses (the altered copy expects it), its own lines go to stderr, so the log says why; the result
-# stays "refused" with status 3, which only dnf's refusal gives: a log that cannot be opened ends before dnf runs
+# stays "refused" with status 3, which only dnf failing gives: a log that cannot be opened ends before dnf runs
 # with another status, and a failed excerpt does not change it (#1102).
 install_from() {
     podman run --rm --security-opt label=disable -v "$1:/repo:ro" "$image" bash -euc '
