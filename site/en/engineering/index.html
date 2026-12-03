@@ -162,7 +162,7 @@
 </li>
 <li class="ledger-row is-partly">
 <p class="state"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-partly"/></svg><span>Partly</span></p>
-<p class="item"><strong>Phone unlock</strong> <span>The Android app passed its device test on a real phone (Galaxy S24+, 2026-11-10). The alpha offers it since 160.0-0.3 (2026-11-11), but the app cannot be downloaded yet: F-Droid lists an app after three months of development (it can be asked again from 2027-01-27), and a signed copy of the app on the project's releases is being prepared.</span></p>
+<p class="item"><strong>Phone unlock</strong> <span>The Android app passed its device test on a real phone (Galaxy S24+, 2026-11-10). The alpha offers it since 160.0-0.3 (2026-11-11), and the alpha's release carries the signed app (the Nulavio Companion APK), as the download page says; the check on a real phone with that signed APK is still to do (issue #227). F-Droid lists an app after three months of development (it can be asked again from 2027-01-27).</span></p>
 <ul class="refs"><li><code class="ref" translate="no">docs/adr/0005-phone-profile-unlock.md</code></li><li><code class="ref" translate="no">docs/security/residual-risks.md › R48</code></li></ul>
 </li>
 <li class="ledger-row is-missing">
@@ -829,7 +829,7 @@
 <figure id="fig-4" class="diagram">
 <svg class="diagram-wide" viewBox="0 0 960 575" role="img" aria-labelledby="d2w-t" aria-describedby="d2w-d" focusable="false">
 <title id="d2w-t">One key per profile, one envelope per unlock method</title>
-<desc id="d2w-d">Three unlock methods work today: the password, with Argon2id; the recovery code, 140 bits, shown once; and the computer login, through the system keyring. Each one opens its own envelope, encrypted with XChaCha20-Poly1305, and the three envelopes hold the same profile key, 32 random bytes, which opens the gocryptfs volume with contents and names encrypted. Not available yet: the phone, built but not yet tested on a device, and the security key, which does not exist yet. While locked, the profile folder is empty and read-only, and a copy does not open without one of the methods. While open, the engine uses the profile, and programs running as you can read its files. There is no Nulavio master key: losing every method means losing the data.</desc>
+<desc id="d2w-d">Three unlock methods work today: the password, with Argon2id; the recovery code, 140 bits, shown once; and the computer login, through the system keyring. Each one opens its own envelope, encrypted with XChaCha20-Poly1305, and the three envelopes hold the same profile key, 32 random bytes, which opens the gocryptfs volume with contents and names encrypted. Not ready yet: the phone, whose signed app the alpha's release carries, not yet checked on a real phone with that app (issue #227), and the FIDO2 security key, planned, which does not exist yet. While locked, the profile folder is empty and read-only, and a copy does not open without one of the methods. While open, the engine uses the profile, and programs running as you can read its files. There is no Nulavio master key: losing every method means losing the data.</desc>
 <text x="300" y="18" class="d-muted">envelope · XChaCha20-Poly1305</text>
 <rect x="0" y="34" width="250" height="69" rx="8" class="d-node"/>
 <text x="14" y="63.12" class="d-strong">Password</text>
@@ -872,11 +872,11 @@
 <text x="784" y="177.62" class="d-muted">encrypted</text>
 <path d="M734 151.5H764" class="d-arrow"/>
 <path d="M757 146.5L764 151.5L757 156.5" class="d-arrow"/>
-<text x="0" y="309" class="d-muted">Not available yet</text>
+<text x="0" y="309" class="d-muted">Not ready yet</text>
 <rect x="0" y="321" width="290" height="90" rx="8" class="d-soft"/>
 <text x="14" y="350.12" class="d-muted">Phone</text>
-<text x="14" y="371.12" class="d-muted">built; not yet tested on a</text>
-<text x="14" y="392.12" class="d-muted">device</text>
+<text x="14" y="371.12" class="d-muted">signed app in the release;</text>
+<text x="14" y="392.12" class="d-muted">real-phone check: #227</text>
 <rect x="310" y="321" width="290" height="90" rx="8" class="d-soft"/>
 <text x="324" y="360.62" class="d-muted">Security key</text>
 <text x="324" y="381.62" class="d-muted">does not exist yet</text>
@@ -892,7 +892,7 @@
 </svg>
 <svg class="diagram-tall" viewBox="0 0 360 1084" role="img" aria-labelledby="d2t-t" aria-describedby="d2t-d" focusable="false">
 <title id="d2t-t">One key per profile, one envelope per unlock method</title>
-<desc id="d2t-d">Three unlock methods work today: the password, with Argon2id; the recovery code, 140 bits, shown once; and the computer login, through the system keyring. Each one opens its own envelope, encrypted with XChaCha20-Poly1305, and the three envelopes hold the same profile key, 32 random bytes, which opens the gocryptfs volume with contents and names encrypted. Not available yet: the phone, built but not yet tested on a device, and the security key, which does not exist yet. While locked, the profile folder is empty and read-only, and a copy does not open without one of the methods. While open, the engine uses the profile, and programs running as you can read its files. There is no Nulavio master key: losing every method means losing the data.</desc>
+<desc id="d2t-d">Three unlock methods work today: the password, with Argon2id; the recovery code, 140 bits, shown once; and the computer login, through the system keyring. Each one opens its own envelope, encrypted with XChaCha20-Poly1305, and the three envelopes hold the same profile key, 32 random bytes, which opens the gocryptfs volume with contents and names encrypted. Not ready yet: the phone, whose signed app the alpha's release carries, not yet checked on a real phone with that app (issue #227), and the FIDO2 security key, planned, which does not exist yet. While locked, the profile folder is empty and read-only, and a copy does not open without one of the methods. While open, the engine uses the profile, and programs running as you can read its files. There is no Nulavio master key: losing every method means losing the data.</desc>
 <rect x="0" y="0" width="228" height="74" rx="8" class="d-node"/>
 <text x="14" y="30.76" class="d-strong">Password</text>
 <text x="14" y="54.76" class="d-muted">Argon2id</text>
@@ -933,10 +933,10 @@
 <rect x="0" y="436" width="360" height="74" rx="8" class="d-node"/>
 <text x="14" y="466.76" class="d-strong">gocryptfs volume</text>
 <text x="14" y="490.76" class="d-muted">contents and names encrypted</text>
-<text x="0" y="546" class="d-muted">Not available yet</text>
+<text x="0" y="546" class="d-muted">Not ready yet</text>
 <rect x="0" y="558" width="360" height="74" rx="8" class="d-soft"/>
 <text x="14" y="588.76" class="d-muted">Phone</text>
-<text x="14" y="612.76" class="d-muted">built; not yet tested on a device</text>
+<text x="14" y="612.76" class="d-muted">signed app ships; check: #227</text>
 <rect x="0" y="644" width="360" height="74" rx="8" class="d-soft"/>
 <text x="14" y="674.76" class="d-muted">Security key</text>
 <text x="14" y="698.76" class="d-muted">does not exist yet</text>
@@ -1234,9 +1234,9 @@
 <tr><th scope="row">Ad and tracker blocking out of the box</th><td>Yes: uBlock Origin and Strict protection</td><td>Yes: Shields, its own</td><td>Yes: uBlock Origin</td><td>Yes: uBlock Origin</td><td>Isolates sites; ships no ad blocker</td></tr>
 <tr><th scope="row">Telemetry</th><td>None. On its own, the browser contacts no Nulavio server</td><td>Usage metrics (P3A), which can be turned off</td><td>None</td><td>None</td><td>None</td></tr>
 <tr><th scope="row">Phishing protection (Safe Browsing)</th><td>On</td><td>On</td><td>Off by default</td><td>Off</td><td>Off</td></tr>
-<tr><th scope="row">Profiles encrypted on disk</th><td>Yes: password or system login; phone and FIDO2 key coming soon</td><td>No</td><td>No</td><td>No: clears history and cookies on close; bookmarks and downloaded files stay on disk</td><td>No: clears history and cookies on close; bookmarks, downloads and saved passwords stay on disk</td></tr>
+<tr><th scope="row">Profiles encrypted on disk</th><td>Yes, the profiles you protect: with a password or the system login; by phone, with the signed app the alpha's release carries, not yet checked on a real phone with that app (issue #227); FIDO2 key planned</td><td>No</td><td>No</td><td>No: clears history and cookies on close; bookmarks and downloaded files stay on disk</td><td>No: clears history and cookies on close; bookmarks, downloads and saved passwords stay on disk</td></tr>
 <tr><th scope="row">AI agents</th><td>Any MCP client, with autonomy levels and an emergency stop</td><td>Its own assistant (Leo); agent mode in testing</td><td>No AI</td><td>No AI</td><td>No AI</td></tr>
-<tr><th scope="row">Fingerprinting protection</th><td>Canvas and WebGL differ on every site; hides extra fonts and the graphics card</td><td>Randomises readings</td><td>Strong: resistance mode on</td><td>The strongest: everyone looks alike</td><td>The strongest: everyone looks alike</td></tr>
+<tr><th scope="row">Fingerprinting protection</th><td>Canvas and WebGL differ on every site; hides extra fonts and the graphics card</td><td>Randomises readings</td><td>Strong: resistance mode on</td><td>The strongest: designed so that its users look alike</td><td>The strongest: designed so that its users look alike</td></tr>
 <tr><th scope="row">Hides your IP address</th><td>No. For that, use Tor Browser</td><td>In private windows with Tor</td><td>No</td><td>Together with a VPN</td><td>Yes, through the Tor network</td></tr>
 </tbody>
 </table>
@@ -1246,13 +1246,13 @@
 <div class="choose">
 <div>
 <h3>Choose Nulavio if</h3>
-<p>you use Linux and want a browser for the whole day: protected out of the box, with work and personal life kept apart and encrypted, that works with the sites you use and the password manager you already have.</p>
+<p>you use Linux and want a browser for the whole day: protected out of the box, with work and personal life kept apart, and the profiles you protect encrypted on disk, that works with the sites you use and the password manager you already have.</p>
 </div>
 <div>
 <h3>Choose another if</h3>
 <ul>
 <li>you need to hide your IP or get around censorship: <b>Tor Browser</b>.</li>
-<li>you want to vanish in the crowd, identical to every other user: <b>Mullvad Browser</b>.</li>
+<li>you want to vanish in the crowd, in a browser designed so that its users look alike: <b>Mullvad Browser</b>.</li>
 <li>you use Windows or macOS: <b>LibreWolf</b> or <b>Brave</b>. On a phone: <b>Brave</b>.</li>
 </ul>
 </div>

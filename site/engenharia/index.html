@@ -162,7 +162,7 @@
 </li>
 <li class="ledger-row is-partly">
 <p class="state"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-partly"/></svg><span>Em parte</span></p>
-<p class="item"><strong>Desbloqueio pelo celular</strong> <span>O app Android passou no teste num celular de verdade (Galaxy S24+, 10/11/2026). A alpha o oferece desde a 160.0-0.3 (11/11/2026), mas o app ainda não pode ser baixado: o F-Droid só lista um app depois de três meses de desenvolvimento (o pedido pode ser refeito a partir de 27/01/2027), e uma cópia assinada do app nas versões do projeto está sendo preparada.</span></p>
+<p class="item"><strong>Desbloqueio pelo celular</strong> <span>O app Android passou no teste num celular de verdade (Galaxy S24+, 10/11/2026). A alpha o oferece desde a 160.0-0.3 (11/11/2026), e a versão alpha publicada traz o app assinado (o APK do Nulavio Companion), como diz a página de download; a verificação num celular de verdade com esse APK assinado ainda falta (issue #227). O F-Droid só lista um app depois de três meses de desenvolvimento (o pedido pode ser refeito a partir de 27/01/2027).</span></p>
 <ul class="refs"><li><code class="ref" translate="no">docs/adr/0005-phone-profile-unlock.md</code></li><li><code class="ref" translate="no">docs/security/residual-risks.md › R48</code></li></ul>
 </li>
 <li class="ledger-row is-missing">
@@ -829,7 +829,7 @@
 <figure id="fig-4" class="diagram">
 <svg class="diagram-wide" viewBox="0 0 960 575" role="img" aria-labelledby="d2w-t" aria-describedby="d2w-d" focusable="false">
 <title id="d2w-t">Uma chave por perfil, um envelope por forma de desbloqueio</title>
-<desc id="d2w-d">Três formas de desbloqueio funcionam hoje: a senha, com Argon2id; o código de recuperação, de 140 bits, mostrado uma vez; e o login do computador, pelo chaveiro do sistema. Cada uma abre o seu próprio envelope, cifrado com XChaCha20-Poly1305, e os três envelopes guardam a mesma chave do perfil, de 32 bytes aleatórios, que abre o volume gocryptfs com o conteúdo e os nomes cifrados. Ainda não disponíveis: o celular, construído mas ainda não testado num aparelho, e a chave de segurança, que ainda não existe. Bloqueado, a pasta do perfil fica vazia e somente leitura, e uma cópia não abre sem uma das formas. Aberto, o motor usa o perfil, e programas rodando como você conseguem ler os arquivos. Não há chave mestra do Nulavio: perder todas as formas é perder os dados.</desc>
+<desc id="d2w-d">Três formas de desbloqueio funcionam hoje: a senha, com Argon2id; o código de recuperação, de 140 bits, mostrado uma vez; e o login do computador, pelo chaveiro do sistema. Cada uma abre o seu próprio envelope, cifrado com XChaCha20-Poly1305, e os três envelopes guardam a mesma chave do perfil, de 32 bytes aleatórios, que abre o volume gocryptfs com o conteúdo e os nomes cifrados. Ainda não prontas: o celular, cujo app assinado vem na versão alpha publicada, ainda sem a verificação num celular de verdade com esse app (issue #227), e a chave de segurança FIDO2, planejada, que ainda não existe. Bloqueado, a pasta do perfil fica vazia e somente leitura, e uma cópia não abre sem uma das formas. Aberto, o motor usa o perfil, e programas rodando como você conseguem ler os arquivos. Não há chave mestra do Nulavio: perder todas as formas é perder os dados.</desc>
 <text x="300" y="18" class="d-muted">envelope · XChaCha20-Poly1305</text>
 <rect x="0" y="34" width="250" height="69" rx="8" class="d-node"/>
 <text x="14" y="63.12" class="d-strong">Senha</text>
@@ -872,11 +872,11 @@
 <text x="784" y="177.62" class="d-muted">cifrados</text>
 <path d="M734 151.5H764" class="d-arrow"/>
 <path d="M757 146.5L764 151.5L757 156.5" class="d-arrow"/>
-<text x="0" y="309" class="d-muted">Ainda não disponíveis</text>
+<text x="0" y="309" class="d-muted">Ainda não prontas</text>
 <rect x="0" y="321" width="290" height="90" rx="8" class="d-soft"/>
 <text x="14" y="350.12" class="d-muted">Celular</text>
-<text x="14" y="371.12" class="d-muted">construído; falta testar num</text>
-<text x="14" y="392.12" class="d-muted">aparelho</text>
+<text x="14" y="371.12" class="d-muted">app assinado na versão;</text>
+<text x="14" y="392.12" class="d-muted">teste no celular: #227</text>
 <rect x="310" y="321" width="290" height="90" rx="8" class="d-soft"/>
 <text x="324" y="360.62" class="d-muted">Chave de segurança</text>
 <text x="324" y="381.62" class="d-muted">ainda não existe</text>
@@ -892,7 +892,7 @@
 </svg>
 <svg class="diagram-tall" viewBox="0 0 360 1132" role="img" aria-labelledby="d2t-t" aria-describedby="d2t-d" focusable="false">
 <title id="d2t-t">Uma chave por perfil, um envelope por forma de desbloqueio</title>
-<desc id="d2t-d">Três formas de desbloqueio funcionam hoje: a senha, com Argon2id; o código de recuperação, de 140 bits, mostrado uma vez; e o login do computador, pelo chaveiro do sistema. Cada uma abre o seu próprio envelope, cifrado com XChaCha20-Poly1305, e os três envelopes guardam a mesma chave do perfil, de 32 bytes aleatórios, que abre o volume gocryptfs com o conteúdo e os nomes cifrados. Ainda não disponíveis: o celular, construído mas ainda não testado num aparelho, e a chave de segurança, que ainda não existe. Bloqueado, a pasta do perfil fica vazia e somente leitura, e uma cópia não abre sem uma das formas. Aberto, o motor usa o perfil, e programas rodando como você conseguem ler os arquivos. Não há chave mestra do Nulavio: perder todas as formas é perder os dados.</desc>
+<desc id="d2t-d">Três formas de desbloqueio funcionam hoje: a senha, com Argon2id; o código de recuperação, de 140 bits, mostrado uma vez; e o login do computador, pelo chaveiro do sistema. Cada uma abre o seu próprio envelope, cifrado com XChaCha20-Poly1305, e os três envelopes guardam a mesma chave do perfil, de 32 bytes aleatórios, que abre o volume gocryptfs com o conteúdo e os nomes cifrados. Ainda não prontas: o celular, cujo app assinado vem na versão alpha publicada, ainda sem a verificação num celular de verdade com esse app (issue #227), e a chave de segurança FIDO2, planejada, que ainda não existe. Bloqueado, a pasta do perfil fica vazia e somente leitura, e uma cópia não abre sem uma das formas. Aberto, o motor usa o perfil, e programas rodando como você conseguem ler os arquivos. Não há chave mestra do Nulavio: perder todas as formas é perder os dados.</desc>
 <rect x="0" y="0" width="228" height="74" rx="8" class="d-node"/>
 <text x="14" y="30.76" class="d-strong">Senha</text>
 <text x="14" y="54.76" class="d-muted">Argon2id</text>
@@ -934,11 +934,11 @@
 <rect x="0" y="460" width="360" height="74" rx="8" class="d-node"/>
 <text x="14" y="490.76" class="d-strong">Volume gocryptfs</text>
 <text x="14" y="514.76" class="d-muted">conteúdo e nomes cifrados</text>
-<text x="0" y="570" class="d-muted">Ainda não disponíveis</text>
+<text x="0" y="570" class="d-muted">Ainda não prontas</text>
 <rect x="0" y="582" width="360" height="98" rx="8" class="d-soft"/>
 <text x="14" y="612.76" class="d-muted">Celular</text>
-<text x="14" y="636.76" class="d-muted">construído; falta testar num</text>
-<text x="14" y="660.76" class="d-muted">aparelho</text>
+<text x="14" y="636.76" class="d-muted">app assinado na versão;</text>
+<text x="14" y="660.76" class="d-muted">teste no celular: #227</text>
 <rect x="0" y="692" width="360" height="74" rx="8" class="d-soft"/>
 <text x="14" y="722.76" class="d-muted">Chave de segurança</text>
 <text x="14" y="746.76" class="d-muted">ainda não existe</text>
@@ -1236,9 +1236,9 @@
 <tr><th scope="row">Bloqueio de anúncios e rastreadores de fábrica</th><td>Sim: uBlock Origin e proteção Estrita</td><td>Sim: Shields, próprio</td><td>Sim: uBlock Origin</td><td>Sim: uBlock Origin</td><td>Isola os sites; não traz bloqueador de anúncios</td></tr>
 <tr><th scope="row">Telemetria</th><td>Nenhuma. Sozinho, o navegador não acessa nenhum servidor do Nulavio</td><td>Métricas de uso (P3A), que dá para desligar</td><td>Nenhuma</td><td>Nenhuma</td><td>Nenhuma</td></tr>
 <tr><th scope="row">Proteção contra phishing (Safe Browsing)</th><td>Ligada</td><td>Ligada</td><td>Desligada de fábrica</td><td>Desligada</td><td>Desligada</td></tr>
-<tr><th scope="row">Perfis cifrados no disco</th><td>Sim: senha ou login do sistema; celular e chave FIDO2 em breve</td><td>Não</td><td>Não</td><td>Não: apaga histórico e cookies ao fechar; favoritos e arquivos baixados ficam no disco</td><td>Não: apaga histórico e cookies ao fechar; favoritos, downloads e senhas salvas ficam no disco</td></tr>
+<tr><th scope="row">Perfis cifrados no disco</th><td>Sim, os perfis que você protege: com senha ou login do sistema; pelo celular, com o app assinado que vem na versão alpha, ainda sem a verificação num celular de verdade com esse app (issue #227); chave FIDO2 planejada</td><td>Não</td><td>Não</td><td>Não: apaga histórico e cookies ao fechar; favoritos e arquivos baixados ficam no disco</td><td>Não: apaga histórico e cookies ao fechar; favoritos, downloads e senhas salvas ficam no disco</td></tr>
 <tr><th scope="row">Agentes de IA</th><td>Qualquer cliente MCP, com níveis de autonomia e parada de emergência</td><td>Assistente próprio (Leo); modo agente em teste</td><td>Sem IA</td><td>Sem IA</td><td>Sem IA</td></tr>
-<tr><th scope="row">Proteção contra impressão digital</th><td>Canvas e WebGL diferentes em cada site; esconde fontes extras e a placa de vídeo</td><td>Embaralha as leituras</td><td>Forte: modo de resistência ligado</td><td>A mais forte: todos parecem iguais</td><td>A mais forte: todos parecem iguais</td></tr>
+<tr><th scope="row">Proteção contra impressão digital</th><td>Canvas e WebGL diferentes em cada site; esconde fontes extras e a placa de vídeo</td><td>Embaralha as leituras</td><td>Forte: modo de resistência ligado</td><td>A mais forte: feito para que os usuários se pareçam</td><td>A mais forte: feito para que os usuários se pareçam</td></tr>
 <tr><th scope="row">Esconde seu endereço IP</th><td>Não. Para isso, use o Tor Browser</td><td>Em janelas privativas com Tor</td><td>Não</td><td>Junto com uma VPN</td><td>Sim, pela rede Tor</td></tr>
 </tbody>
 </table>
@@ -1248,13 +1248,13 @@
 <div class="choose">
 <div>
 <h3>Escolha o Nulavio se</h3>
-<p>você usa Linux e quer um navegador para o dia inteiro: protegido de fábrica, com trabalho e vida pessoal separados e cifrados, que funciona com os sites que você usa e com o gerenciador de senhas que você já tem.</p>
+<p>você usa Linux e quer um navegador para o dia inteiro: protegido de fábrica, com trabalho e vida pessoal separados, e cifrados no disco os perfis que você protege, que funciona com os sites que você usa e com o gerenciador de senhas que você já tem.</p>
 </div>
 <div>
 <h3>Escolha outro se</h3>
 <ul>
 <li>precisa esconder seu IP ou contornar censura: <b>Tor Browser</b>.</li>
-<li>quer sumir na multidão, igual a todos os outros usuários: <b>Mullvad Browser</b>.</li>
+<li>quer sumir na multidão, num navegador feito para que os usuários se pareçam: <b>Mullvad Browser</b>.</li>
 <li>usa Windows ou macOS: <b>LibreWolf</b> ou <b>Brave</b>. No celular: <b>Brave</b>.</li>
 </ul>
 </div>
