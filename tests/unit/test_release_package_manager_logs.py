@@ -5,7 +5,8 @@ On 2026-11-30 the runners could not reach the Ubuntu archive for about half an h
 log that said only `make_deb: apt failed`. #1090 fixed make_deb.sh, sign_apt_repo.sh and check_published.sh's APT
 check; this file covers the other release steps: check_deb.sh (apt), and the dnf calls of sign_repo.sh (both signers),
 test_kms_signing.sh and build_nulavio.sh (branding) (#1094), then make_rpm.sh, check_rpm.sh (the package and what it
-recommends), test_update_key.sh (its tools) and check_published.sh's dnf check (#1102).
+recommends), test_update_key.sh (its tools) and check_published.sh's dnf check (#1102), and last the install whose
+refusal test_signed_repo.sh and test_kms_signing.sh check, which says why on stderr and adds no retry (#1102, (a)).
 
 Each script that can run here runs for real, with a stand-in `podman` first on PATH. It runs the container's own
 script on this machine, with a PATH that holds only a stand-in `apt-get` or `dnf` (failing the way the real one does
@@ -16,7 +17,8 @@ stands (the folder may hold a space); any other stays out of reach. check_deb.sh
 with the checks between the two installs cut out (they need the installed package), as does check_rpm.sh's install of
 what the package recommends; check_published.sh's dnf check runs with its copy of the repository file into
 /etc/yum.repos.d cut out, and stand-in `curl` and `sleep`. build_nulavio.sh fetches the Firefox source before its
-container runs, so a text test covers its call.
+container runs, so a text test covers its call. The two signing tests' `install_from` runs by itself, with its
+repository file's setup cut out.
 
 Mutations each test below must catch (rerun them after a change to the scripts):
 
@@ -44,6 +46,9 @@ Mutations each test below must catch (rerun them after a change to the scripts):
      `tail -n 25 "$dnf_log"`, without its stdout
  13. (#1102, round 4) in this file's stand-ins: an exported shell function (`curl`, `sleep`), BASH_ENV, ENV or
      TAR_OPTIONS from the shell reaching the scripts the cases run
+ 14. (#1102, option (a)) test_signed_repo.sh or test_kms_signing.sh: the refusal's dnf output sent to /dev/null again,
+     its tail dropped or printed on stdout (where it changes the "refused" result), its output printed when the
+     install works, or a retry added to the install whose refusal is the check
 """
 
 from __future__ import annotations
@@ -498,6 +503,73 @@ class TestKmsSigningTest(Retried):
         self.assertEqual(list(stubs.tmp.glob("nulavio-kmstest-*")), [])  # its trap cleaned up
 
 
+# rpm -K and rpmkeys --checksig in the Fedora container, for a package dnf installed: its signatures are good.
+CHECKSIG = textwrap.dedent(
+    """\
+    import json, os, sys
+    with open(os.environ["STUB_LOG"], "a") as log:
+        log.write(json.dumps(["checksig", *sys.argv[1:]]) + "\\n")
+    print("/repo/x86_64/nulavio-160.0-0.4.fc44.x86_64.rpm: digests signatures OK")
+    """
+)
+
+
+class RefusalReasonTest(Retried):
+    """test_signed_repo.sh and test_kms_signing.sh: the install whose refusal each one checks says why on stderr, and
+    its result stays the same (#1102, option (a)). `install_from` runs by itself, with its copy or write of the
+    repository file into /etc/yum.repos.d cut out (it would write to this machine's)."""
+
+    # Each script: what it says before dnf's lines, the line of its install that names the repository file, and what
+    # its install prints when dnf installs the package and its signatures check.
+    SCRIPTS = (
+        ("test_signed_repo.sh", "test_signed_repo: dnf refused:", "/etc/yum.repos.d/", "installed with verified signatures"),
+        ("test_kms_signing.sh", "test_kms_signing: dnf refused:", '"[kms-test]"', "installed"),
+    )  # fmt: skip
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stubs = Stubs()
+        cls.addClassCleanup(cls.stubs.close)  # also when the rest of this setup fails
+        script(cls.stubs.jail / "rpm", CHECKSIG)
+        (cls.stubs.jail / "rpmkeys").symlink_to(cls.stubs.jail / "rpm")
+        (cls.stubs.tmp / "repo").mkdir()
+        (cls.stubs.tmp / "nulavio.repo").write_text("[nulavio]\n")
+
+    def install_from(self, name: str, repo_line: str, **extra: str) -> subprocess.CompletedProcess:
+        text = (RELEASE / name).read_text(encoding="utf-8")
+        function = re.search(r"^install_from\(\) \{\n.*?^\}$", text, re.MULTILINE | re.DOTALL)
+        self.assertTrue(function, name)
+        env = self.stubs.env(STUB_CUT=f"{repo_line}|dnf", **extra)
+        driver = 'set -euo pipefail; image=$1; work=$2; eval "$3"; install_from "$work/repo"'
+        return subprocess.run(["bash", "-c", driver, "bash", FEDORA, str(self.stubs.tmp), function.group()], env=env,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, check=False)  # fmt: skip
+
+    def test_a_refusal_says_why_on_stderr_and_stays_refused(self):  # mutation 14
+        for name, said, repo_line, _ in self.SCRIPTS:
+            with self.subTest(script=name):
+                run = self.install_from(name, repo_line)
+                self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+                self.assertEqual(run.stdout, "refused\n")  # what the scripts compare, unchanged
+                self.assertIn(f"{said}\n{NO_MIRRORS}\n", run.stderr)
+                calls = self.stubs.calls("dnf")
+                self.assertEqual(len(calls), 1, calls)
+                self.assertIn("install", calls[0])
+                self.assertEqual(dnf_options(calls[0]), {})  # no retry: the refusal is what the test checks
+                self.assertEqual(self.stubs.calls("checksig"), [])  # nothing past the refusal ran
+                assert_only_stand_ins(self, self.stubs)
+
+    def test_an_install_prints_only_its_result(self):  # mutation 14
+        for name, said, repo_line, installed in self.SCRIPTS:
+            with self.subTest(script=name):
+                run = self.install_from(name, repo_line, STUB_FAILS="nothing")
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(run.stdout, f"{installed}\n")
+                self.assertNotIn(said, run.stderr)
+                self.assertNotIn("a line dnf prints on success", run.stderr)
+                self.assertEqual(len(self.stubs.calls("dnf")), 1)
+                self.assertEqual(len(self.stubs.calls("checksig")), 1)
+
+
 def assert_only_stand_ins(test: unittest.TestCase, stubs: Stubs) -> None:
     """The stand-in dnf ran, and nothing else could have: the container PATH is the test's own folders."""
     paths = stubs.calls("dnf-path")
@@ -722,8 +794,9 @@ class EveryCallTest(Retried):
              ("scripts/release/test_kms_signing.sh", 1), ("scripts/build/build_nulavio.sh", 1),
              ("scripts/release/make_rpm.sh", 1), ("scripts/release/check_rpm.sh", 2),
              ("scripts/release/test_update_key.sh", 1), ("scripts/release/check_published.sh", 4))  # fmt: skip
-    # Out of scope (#1094): the install whose refusal is what the test checks, and a removal from the local database.
-    EXPECTED_REFUSAL = "--enablerepo=kms-test install nulavio-kms-test >/dev/null 2>&1 || { echo refused; exit 3; }"
+    # Out of scope (#1094): the install whose refusal is what the test checks (it says why with no retry, which
+    # RefusalReasonTest covers), and a removal from the local database.
+    EXPECTED_REFUSAL = '--enablerepo=kms-test install nulavio-kms-test >"$dnf_log" 2>&1 \\'
     # Out of scope (#1102): test_update_key.sh's installs after its tools, which are what it checks, and a line of its
     # output that names a manual dnf upgrade.
     NOT_CALLS = (

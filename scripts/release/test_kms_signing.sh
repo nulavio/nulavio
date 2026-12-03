@@ -56,11 +56,15 @@ podman run --rm --security-opt label=disable -v "$work/packages:/out" "$image" b
 NULAVIO_KMS_KEY_ID=alias/nulavio-test NULAVIO_PUBLIC_KEY="$work/key.asc" NULAVIO_TEST_AWS_DIR="$work/aws" \
     "$repo_root/scripts/release/sign_repo.sh" "$work/packages" "$work/repo" "$fpr" >/dev/null
 
+# When dnf refuses (the altered copy expects it), its own lines go to stderr, so the log says why; the result
+# stays "refused" (#1102).
 install_from() {
     podman run --rm --security-opt label=disable -v "$1:/repo:ro" "$image" bash -euc '
         printf "%s\n" "[kms-test]" "name=KMS signing test" "baseurl=file:///repo" "gpgcheck=1" "repo_gpgcheck=1" \
             "gpgkey=file:///repo/nulavio-packages.asc" >/etc/yum.repos.d/kms-test.repo
-        dnf -y -q --disablerepo="*" --enablerepo=kms-test install nulavio-kms-test >/dev/null 2>&1 || { echo refused; exit 3; }
+        dnf_log=$(mktemp)
+        dnf -y -q --disablerepo="*" --enablerepo=kms-test install nulavio-kms-test >"$dnf_log" 2>&1 \
+            || { echo refused; echo "test_kms_signing: dnf refused:" >&2; tail -n 25 "$dnf_log" >&2; exit 3; }
         rpmkeys --checksig /repo/x86_64/*.rpm | grep -q "digests signatures OK" || { echo "bad package signature"; exit 4; }
         echo installed
     '

@@ -44,10 +44,14 @@ sed -e 's|^baseurl=.*|baseurl=file:///repo|' -e 's|^gpgkey=.*|gpgkey=file:///rep
     "$repo_root/site/rpm/nulavio.repo" >"$work/nulavio.repo"
 echo "signed with throwaway key ${fpr: -16}"
 
+# When dnf refuses (the tampered case expects it), its own lines go to stderr, so the log says why; the result
+# stays "refused" (#1102).
 install_from() {
     podman run --rm --security-opt label=disable -v "$1:/repo:ro" -v "$work/nulavio.repo:/nulavio.repo:ro" "$image" bash -euc '
         cp /nulavio.repo /etc/yum.repos.d/
-        dnf -y -q install nulavio >/dev/null 2>&1 || { echo "refused"; exit 3; }
+        dnf_log=$(mktemp)
+        dnf -y -q install nulavio >"$dnf_log" 2>&1 \
+            || { echo "refused"; echo "test_signed_repo: dnf refused:" >&2; tail -n 25 "$dnf_log" >&2; exit 3; }
         rpm -K /repo/x86_64/nulavio-*.rpm | grep -q "signatures OK" && echo "installed with verified signatures"
     '
 }
