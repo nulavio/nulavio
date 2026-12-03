@@ -1330,7 +1330,12 @@ class SiteTest(unittest.TestCase):
                 self.assertRegex(lead, r"cifra no disco os perfis que você protege|encrypts the profiles you protect")
                 vault = next(n for n in tree.all("section") if n.attrs.get("id") == "vault")
                 fine = " ".join(next(n for n in vault.walk() if "fine" in n.classes()).text().split())
-                # The fine line carries C09's sentence on the system login, whole.
+                # The fine line carries C09's sentence on the system login, whole, with the empty keyring (U-T1).
+                empty = {
+                    "en-US": "no password at all if the keyring's password is empty",
+                    "pt-BR": "sem senha nenhuma se a senha do chaveiro for vazia",
+                }
+                self.assertIn(empty[locale], fine)
                 sentence = next(s for s in re.split(r"(?<=\.) ", c09[1 if locale == "en-US" else 2]) if keyring[locale] in s)
                 self.assertIn(sentence[0].lower() + sentence[1:], fine)
         shipped = (build_site.release_values(ROOT) or {}).get("companion") == "on"
@@ -1343,6 +1348,14 @@ class SiteTest(unittest.TestCase):
                 if shipped:
                     self.assertNotRegex(text, r"(?i)ainda não pode ser baixado|cannot be downloaded yet")
                     self.assertNotRegex(text, r"(?i)ainda não testado num aparelho|not yet tested on a device")
+        # The engineering pages are not built from release.json's companion_apk: they date the claim to the
+        # releases that carried the APK (160.0-0.5 on), never point at the download page, which can omit it.
+        for page in DOCUMENT:
+            text = " ".join(self.read(page).split())
+            with self.subTest(page=page, apk="dated"):
+                self.assertNotRegex(text, r"(?i)como diz a página de download|as the download page says")
+                self.assertNotRegex(text, r"(?i)the alpha's release carries|vem na versão alpha")
+                self.assertRegex(text, r"toda versão alpha desde a 160\.0-0\.5|every alpha release since 160\.0-0\.5")
         # The landing keeps the phone "coming soon" until #227 closes (C11); the engineering pages say what ships.
         for page in DOCUMENT:
             if shipped:
