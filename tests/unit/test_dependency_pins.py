@@ -134,17 +134,35 @@ class GradlePinsTest(unittest.TestCase):
         self.assertIn('id("com.android.lint")', code(ANDROID / "nv1" / "build.gradle.kts"))  # nv1 ships too
 
 
+COMMENT = re.compile(r"(^|\s+)#.*$")
+
+
+def pip_lines(text: str) -> list[str]:
+    """The logical lines pip reads from a requirements file, as its join_lines and ignore_comments do.
+
+    A line ending in a backslash goes on into the next unless it is a comment line; a comment line, a blank line or
+    any line without the backslash ends it. Joining or dropping comments any other way lets an option on the next
+    line hide from this test while pip still reads it on its own line (#1166 checks).
+    """
+    joined, pending = [], []
+    for line in text.splitlines():
+        if line.endswith("\\") and not COMMENT.match(line):
+            pending.append(line.strip("\\"))
+            continue
+        joined.append("".join([*pending, " " + line if COMMENT.match(line) else line]))
+        pending = []
+    if pending:
+        joined.append("".join(pending))
+    return [stripped for line in joined if (stripped := COMMENT.sub("", line).strip())]
+
+
 class OtherPinsTest(unittest.TestCase):
     def test_python_tools_are_pinned_with_hashes(self):
         files = sorted((ROOT / "requirements").glob("*.txt"))
         self.assertIn("fuzz.txt", [f.name for f in files])
         self.assertIn("\n--only-binary=:all:\n", (ROOT / "requirements" / "fuzz.txt").read_text())  # its sdist is pinned too
         for path in files:
-            text = path.read_text()
-            # Comment lines go first: pip ends a comment at its line even when it ends in a backslash, so joining
-            # first would hide the option on the next line inside the comment (#1166 check).
-            lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
-            requirements = [r for r in re.sub(r"\\\n\s*", " ", "\n".join(lines)).splitlines() if r.strip()]
+            requirements = pip_lines(path.read_text())
             # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
             # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
             options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
