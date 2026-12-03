@@ -1338,6 +1338,27 @@ class SiteTest(unittest.TestCase):
                 self.assertIn(empty[locale], fine)
                 sentence = next(s for s in re.split(r"(?<=\.) ", c09[1 if locale == "en-US" else 2]) if keyring[locale] in s)
                 self.assertIn(sentence[0].lower() + sentence[1:], fine)
+                # #1187: the opening promises no more than its fine line: a copy is read with one of the ways to open it.
+                taken = {"en-US": "takes the laptop", "pt-BR": "levar o notebook"}[locale]
+                opening = next(" ".join(n.text().split()) for n in vault.walk() if n.tag == "p" and taken in n.text())
+                qualified = {"en-US": "or other files without one of its ways to open it.",
+                             "pt-BR": "nem os outros arquivos dele sem uma das formas de abri-lo."}  # fmt: skip
+                self.assertTrue(opening.endswith(qualified[locale]), opening)
+        # #1188: Mullvad's and Tor's "strongest" ranks PrivacyTests.org's published browsers, not Nulavio's
+        # results, which were measured apart: both cells name that source.
+        for page, locale in DOCUMENT.items():
+            with self.subTest(page=page, row="fingerprinting"):
+                section = next(n for n in self.tree(page).all("section") if n.attrs.get("id") == "comparison")
+                criterion = {"en-US": "Fingerprinting protection", "pt-BR": "Proteção contra impressão digital"}[locale]
+                rows = [[c for c in r.children if isinstance(c, Node)] for r in section.walk() if r.tag == "tr"]
+                (row,) = [r for r in rows if any(c.tag == "th" and c.text() == criterion for c in r)]
+                cells = [" ".join(c.text().split()) for c in row if c.tag == "td"]
+                scoped = {
+                    "en-US": "The strongest in PrivacyTests.org's published results: designed so that its users look alike",
+                    "pt-BR": "A mais forte nos resultados publicados do PrivacyTests.org: feito para que os usuários se pareçam",
+                }
+                self.assertEqual(cells[3:], [scoped[locale]] * 2)
+                self.assertNotRegex(" ".join(self.read(page).split()), r"A mais forte:|The strongest:")
         shipped = (build_site.release_values(ROOT) or {}).get("companion") == "on"
         for page in [*LANDING, *DOCUMENT]:
             text = " ".join(self.read(page).split())
