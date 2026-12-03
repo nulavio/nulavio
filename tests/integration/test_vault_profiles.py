@@ -111,8 +111,8 @@ class EncryptedLauncherProfileTest(unittest.TestCase):
     def test_a_link_where_a_protection_sets_files_aside_is_named_and_moving_it_away_opens_the_profile(self):
         """#1069: a plain profile with a link that leads nowhere at `P.plaintext-migrating` (left by a restore or a sync
         tool) is refused since #1032, and `nulavio run` and `nulavio vault status` said only that the encrypted storage
-        could not be opened or checked. They say, in one line, which entry is not a protection's files and that moving
-        it away lets the profile be used; once it is moved, the profile runs."""
+        could not be opened or checked. They say, in one line, which entry was not recognized as a protection's files and
+        that it is moved away when no protection was interrupted; once it is moved, the profile runs."""
         with mock.patch.dict(os.environ, {"NULAVIO_HOME": self.env["NULAVIO_HOME"]}):
             profile.create("work")  # plain, as `nulavio setup` makes it, without its plan and add-ons
         (self.profile_dir / "kept.txt").write_text("the profile's own file")
@@ -125,8 +125,11 @@ class EncryptedLauncherProfileTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 1, done.stdout)
                 lines = done.stderr.splitlines()
                 self.assertEqual(len(lines), 1, lines)
-                self.assertTrue(lines[0].startswith(f"nulavio: {quoted} is a link, "), lines)
-                self.assertIn("move it away", lines[0])
+                # The words of #1131 (round 2, round 3): nothing was deleted, and the entry is moved away only when no
+                # protection of this profile was interrupted; otherwise, or when the person does not know, nothing is.
+                self.assertTrue(lines[0].startswith(f"nulavio: nothing was deleted: {quoted} is a link, "), lines)
+                self.assertIn(f"If no protection of this profile was interrupted, move {quoted} away, keep it", lines[0])
+                self.assertIn("If one was, or you do not know, move nothing", lines[0])
                 self.assertTrue(staging.is_symlink())
                 self.assertEqual((self.profile_dir / "kept.txt").read_text(), "the profile's own file")
         listed = self.nulavio("vault", "status")
