@@ -168,9 +168,12 @@ def over_limits(value: object, schema: dict, where: str = "$") -> list[str]:
     elif isinstance(value, dict):
         for key, item in value.items():
             problems += over_limits(item, (schema.get("properties") or {}).get(key) or {}, f"{where}.{key}")
-    elif isinstance(value, int) and not isinstance(value, bool):
-        if ("maximum" in schema and value > schema["maximum"]) or ("minimum" in schema and value < schema["minimum"]):
-            problems.append(f"{where} is out of its range")
+    elif (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and (("maximum" in schema and value > schema["maximum"]) or ("minimum" in schema and value < schema["minimum"]))
+    ):
+        problems.append(f"{where} is out of its range")
     return problems
 
 
