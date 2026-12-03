@@ -163,7 +163,7 @@ BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE, codecs.BOM_UT
 CODING = re.compile(rb"^[ \t\f]*#.*?coding[:=]")
 # A requirement's whole logical line: the pin, then hashes only. Nothing else, so no per-requirement option such as
 # --config-settings or --global-option rides along (#1178).
-REQUIREMENT = re.compile(r"[A-Za-z0-9_.\-]+==[0-9A-Za-z.!+_\-]+(?: +--hash=sha256:[0-9a-f]{64})+")
+REQUIREMENT = re.compile(r"[A-Za-z0-9_.\-]+==[0-9A-Za-z.!+_\-]+ +--hash=sha256:[0-9a-f]{64}(?:[ \t]+--hash=sha256:[0-9a-f]{64})*")
 
 
 def requirements_text(data: bytes, name: str) -> str:
@@ -214,6 +214,11 @@ class OtherPinsTest(unittest.TestCase):
         # Each case on a copy of the real dev.txt: pip would read an index, a build setting or a hidden line (#1178).
         real = (ROOT / "requirements" / "dev.txt").read_bytes()
         self.assertEqual(requirement_problems(real, "dev.txt"), [])
+        # pip parts the pin from its options at spaces, then reads the options with shlex: a tab before the first
+        # hash leaves that hash inside the pin, a tab between later hashes is read as a space.
+        later_hashes_tabbed = re.sub(rb"(\\\n) +(--hash=[^\n]*\\\n) +", rb"\1    \2\t", real)
+        self.assertNotEqual(later_hashes_tabbed, real)
+        self.assertEqual(requirement_problems(later_hashes_tabbed, "dev.txt"), [])
         last = real.rstrip(b"\n")
         cases = {
             "BOM": codecs.BOM_UTF8 + real,
@@ -225,9 +230,9 @@ class OtherPinsTest(unittest.TestCase):
             "trailing option": last + b" --config-settings=x=y\n",
             "option between hashes": real.replace(b" \\\n", b" --global-option=x \\\n", 1),
             "trailing text": last + b" x\n",
-            "environment marker": real.replace(b"ruff==0.17.6 ", b'ruff==0.17.6;python_version>"3" ', 1),
+            "environment marker": re.sub(rb"(==[^ ]+) ", rb'\1;python_version>"3" ', real, count=1),
             "no hash": b"ruff==0.17.6\n",
-            "tab before a hash": real.replace(b"ruff==0.17.6 ", b"ruff==0.17.6\t", 1),
+            "tab before the first hash": re.sub(rb"(==[^ ]+ \\\n) +", rb"\1\t", real, count=1),
         }
         for case, data in cases.items():
             with self.subTest(case):
