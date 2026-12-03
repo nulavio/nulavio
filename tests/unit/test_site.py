@@ -1345,7 +1345,14 @@ class SiteTest(unittest.TestCase):
                              "pt-BR": "nem os outros arquivos dele sem uma das formas de abri-lo."}  # fmt: skip
                 self.assertTrue(opening.endswith(qualified[locale]), opening)
         # #1188: Mullvad's and Tor's "strongest" ranks PrivacyTests.org's published browsers, not Nulavio's
-        # results, which were measured apart: both cells name that source.
+        # results, which were measured apart: both cells name that source, its edition and the score.
+        published = json.loads((ROOT / "tests" / "fixtures" / "privacytests" / "published.json").read_text(encoding="utf-8"))
+        passed = {b["id"]: 0 for b in published["browsers"]}
+        for cells_of_probe in published["rows"].values():
+            for browser, cell in cells_of_probe.items():
+                passed[browser] += cell["verdict"] == "passed"
+        issue, probes, top = published["issue"], len(published["rows"]), max(passed.values())
+        self.assertEqual({b for b, n in passed.items() if n == top}, {"mullvad", "tor"})
         for page, locale in DOCUMENT.items():
             with self.subTest(page=page, row="fingerprinting"):
                 section = next(n for n in self.tree(page).all("section") if n.attrs.get("id") == "comparison")
@@ -1353,9 +1360,13 @@ class SiteTest(unittest.TestCase):
                 rows = [[c for c in r.children if isinstance(c, Node)] for r in section.walk() if r.tag == "tr"]
                 (row,) = [r for r in rows if any(c.tag == "th" and c.text() == criterion for c in r)]
                 cells = [" ".join(c.text().split()) for c in row if c.tag == "td"]
+                # The edition and the score come from the fixture the comparison page shows: a refresh that moves
+                # either, or puts another browser on top, fails here until the cells say so.
                 scoped = {
-                    "en-US": "The strongest in PrivacyTests.org's published results: designed so that its users look alike",
-                    "pt-BR": "A mais forte nos resultados publicados do PrivacyTests.org: feito para que os usuários se pareçam",
+                    "en-US": f"The strongest in PrivacyTests.org's No. {issue}: {top} of the {probes} fingerprinting probes it "
+                    "published; designed so that its users look alike",
+                    "pt-BR": f"A mais forte no nº {issue} do PrivacyTests.org: {top} dos {probes} testes de impressão digital "
+                    "publicados; feito para que os usuários se pareçam",
                 }
                 self.assertEqual(cells[3:], [scoped[locale]] * 2)
                 self.assertNotRegex(" ".join(self.read(page).split()), r"A mais forte:|The strongest:")
