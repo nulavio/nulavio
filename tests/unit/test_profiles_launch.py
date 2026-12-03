@@ -58,7 +58,16 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
     def test_a_profile_without_a_password_starts_as_the_engine_meant(self):
         self.assertEqual(
             self.cases["plain"],
-            {"launched": 1, "sent": [], "started": [], "unlockPages": 0, "logged": [], "helper": [], "staged": False},
+            {
+                "launched": 1,
+                "sent": [],
+                "started": [],
+                "unlockPages": 0,
+                "unlockCalls": [],
+                "logged": [],
+                "helper": [],
+                "staged": False,
+            },
         )
 
     def test_a_moved_tab_reaches_the_running_profile_with_the_routed_flag(self):
@@ -93,6 +102,22 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual(self.cases[name]["sent"], [])
                 self.assertEqual(self.cases[name]["started"], [])
                 self.assertEqual(self.cases[name]["unlockPages"], 1)
+
+    def test_the_unlock_page_names_the_profile_checked_and_says_when_it_is_gone(self):
+        """#1105: the unlock page for a moved tab is bound to the directory whose lock was read. OpenCodeReview round
+        2 on #1130: when that profile was deleted (or its id given to a new one) meanwhile, the Vault refuses the page
+        with the link, and the menu's handoff only logged it; on main the page opened and said the profile was gone.
+        It opens again, bound to that directory with no link, so it says so."""
+        case = self.cases["locked"]
+        self.assertEqual(case["unlockCalls"], [["other", "https://example.org/moved", "/profiles/other"]], case)
+        case = self.cases["locked_gone"]
+        self.assertEqual(
+            case["unlockCalls"],
+            [["other", "https://example.org/moved", "/profiles/other"], ["other", None, "/profiles/other"]],
+            case,
+        )
+        self.assertEqual((case["unlockPages"], case["logged"], case.get("error")), (1, [], None), case)
+        self.assertEqual((case["sent"], case["started"], case["launched"]), ([], [], 0), case)
 
     def test_an_engine_an_agent_drives_starts_no_other_profile_from_the_engines_menus(self):
         """The same refusal as switchTo and openTemporary (agent-window), whatever the other profile's lock state:
@@ -284,7 +309,7 @@ class SwitchToTest(unittest.TestCase):
         """#1043 review: when the guard refused a staged profile (a protection running, the helper failing, a file at
         the staging path, an open engine that does not answer), switchTo() still answered "launched", and the panel
         and Settings said the profile was opening. It fails with "migrating" now, which both word."""
-        for name in ("switch_staged_left", "switch_staged_tools_missing", "switch_staged_file", "switch_staged_open_silent"):
+        for name in ("switch_staged_left", "switch_staged_tools_missing", "switch_staged_open_silent"):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual(case.get("error"), "migrating", case)
@@ -302,6 +327,26 @@ class SwitchToTest(unittest.TestCase):
                 self.assertIn("err_migrating", words)
                 for claim in unconfirmed[locale]:
                     self.assertNotIn(claim, words["err_migrating"]["message"])
+
+    def test_a_file_or_a_link_at_the_staging_path_is_said_to_be_moved_away(self):
+        """#1069: a file or a link at `P.plaintext-migrating` is no protection's, and the launcher refuses it until it is
+        moved away; the panel and Settings said only "migrating", which asks the person to wait for a protection that is
+        not there. switchTo() fails with "staging-refused" now, whose words say what to move. An entry that cannot be
+        looked up may be the protection's own folder: it stays "migrating", never said to be moved away."""
+        for name in ("switch_staged_file", "switch_staged_link", "switch_staged_dangling", "switch_staged_unreadable"):
+            with self.subTest(name):
+                case = self.cases[name]
+                expected = "migrating" if name == "switch_staged_unreadable" else "staging-refused"
+                self.assertEqual(case.get("error"), expected, case)
+                self.assertNotIn("answer", case)
+                self.assertEqual((case["helper"], case["launched"], case["started"], case["unlockPages"]), ([], 0, [], 0), case)
+                self.assertTrue(case["staged"], case)
+        for locale in ("en", "pt_BR"):
+            with self.subTest(locale):
+                messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
+                words = json.loads(messages.read_text(encoding="utf-8"))["err_staging_refused"]["message"]
+                self.assertIn(".plaintext-migrating", words)
+                self.assertNotIn("nulavio vault", words)  # bare `vault status` would undo through a protection's folder
 
 
 @requires_node
@@ -613,8 +658,79 @@ class ChooserLaunchTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["reads"]), (False, [], 0), case)
-                self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-migrating-headline", "password": False}], case)
+                # #1069: a file or a link is said as such, for the person to move it away; an entry that cannot be
+                # looked up may be the protection's own folder, and keeps the notice of an unfinished protection.
+                headline = "migrating" if name == "staged_unreadable" else "staging-refused"
+                self.assertEqual(case["dialogs"], [{"headline": f"nulavio-chooser-{headline}-headline", "password": False}], case)
                 self.assertTrue(case["staged"], case)
+
+    def test_a_folder_the_helper_refuses_as_no_protections_is_said_as_a_file_or_a_link_is(self):
+        """#1069: the chooser reads another user's folder, or a file system mounted there, as a folder, and asks the
+        helper, which refuses it ("staging-refused"): the same notice as for a file or a link, not "migrating"."""
+        case = self.cases["staged_folder_not_a_protections"]
+        self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-staging-refused-headline", "password": False}], case)
+
+    def test_the_staging_refused_notice_names_the_entry_and_no_command(self):
+        """#1069: the notice says which entry to move away (`$entry`, the path), in both locales, and names no
+        `nulavio vault` command, as the notice of an unfinished protection does not (#1028 review)."""
+        for locale in ("en-US", "pt-BR"):
+            with self.subTest(locale):
+                text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+                line = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
+                self.assertIn("{ $entry }", line)
+                self.assertNotIn("nulavio vault", line)
+
+    def test_the_staging_refused_words_never_say_that_unmounting_alone_is_enough(self):
+        """#1121 review: "Move it away (or unmount it)" told the person that unmounting was enough. The folder under a
+        mount is a folder of the user's, which the launcher's undo takes for a protection's files and puts in P's place:
+        the words say to move away what is left there too. Nor do they say that nothing was changed (the helper's
+        `status` may have made P.vault 0700 first). The chooser's notice and the pages' error."""
+        said = {
+            "en-US": "If it is mounted, unmount it, then also move away and keep what is left at that path",
+            "pt-BR": "estiver montado, desmonte-o e mova também para outro lugar, sem apagar, o que ficar nesse caminho",
+        }
+        unsaid = {"en-US": ("or unmount it", "Nothing was changed"), "pt-BR": ("ou desmonte-o", "Nada foi alterado")}
+        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8")
+            )
+            for name, line in (("chooser", notice), ("pages", messages["err_staging_refused"]["message"])):
+                with self.subTest(locale, words=name):
+                    self.assertIn(said[locale], line)
+                    for words in unsaid[locale]:
+                        self.assertNotIn(words, line)
+
+    def test_the_staging_refused_words_cover_a_mounted_file_and_keep_an_entry_of_unknown_origin(self):
+        """#1121 review, round 2. "Move away the folder under it" missed a bind-mounted file: unmounted, a file is left
+        there, refused again. And "unless that folder holds this profile's files" let an older copy of the profile
+        stay, which the launcher's undo puts in P's place (#1131). The words say "a file or a folder", keep the entry
+        unless the person knows an interrupted protection left it, and say "keep it" (moved away, nothing is deleted).
+        The parenthesis that says what it is names something mounted there, a file too."""
+        said = {
+            "en-US": ("(a file or a folder)", "unless you know that an interrupted protection of this profile left it there",
+                      "Move it away, and keep it", "something mounted there"),
+            "pt-BR": ("(um arquivo ou uma pasta)", "a menos que você saiba que uma proteção deste perfil foi interrompida",
+                      "sem apagá-lo", "algo montado ali"),
+        }  # fmt: skip
+        unsaid = {
+            "en-US": ("the folder under it", "holds this profile's files", "another user's or mounted"),
+            "pt-BR": ("a pasta que fica por baixo", "guarde os arquivos deste perfil", "outro usuário ou montada"),
+        }
+        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8")
+            )
+            for name, line in (("chooser", notice), ("pages", messages["err_staging_refused"]["message"])):
+                with self.subTest(locale, words=name):
+                    for words in said[locale]:
+                        self.assertIn(words, line)
+                    for words in unsaid[locale]:
+                        self.assertNotIn(words, line)
 
     def test_the_unfinished_protection_notice_names_no_command_that_misses_the_profile(self):
         """#1028 review: bare `nulavio vault status` settles only the launcher's own profiles, not one made in the browser,

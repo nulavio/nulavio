@@ -19,10 +19,16 @@ repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 image=$("$repo_root/scripts/release/base_image.sh" fedora-build)
 script=$(realpath "${1:-$repo_root/packaging/linux/updates/update-nulavio}")
 
+# dnf in the container retries a passing network error when it installs the tools (retries=10, each try bounded by a
+# 30 s timeout: the image's defaults, made explicit) and, when it still fails, the test fails with dnf's own lines
+# (#1102, as sign_repo.sh does since #1094). The later installs are what the test checks, and stay as they are.
 podman run --rm --security-opt label=disable -v "$script:/checks/update-nulavio:ro" \
     -v "$repo_root/site/rpm/nulavio.repo:/checks/nulavio.repo:ro" "$image" bash -euc '
     fail() { echo "FAIL: $*" >&2; exit 1; }
-    dnf -y -q install rpm-build rpm-sign createrepo_c gnupg2 >/dev/null 2>&1 || fail "dnf could not install the tools"
+    net=(--setopt=retries=10 --setopt=timeout=30)
+    dnf_log=$(mktemp)
+    dnf -y -q "${net[@]}" install rpm-build rpm-sign createrepo_c gnupg2 >"$dnf_log" 2>&1 \
+        || { echo "FAIL: the tools could not be installed with dnf:" >&2; tail -n 25 "$dnf_log" >&2; exit 1; }
     export GNUPGHOME=/tmp/gnupg
     mkdir -m 700 "$GNUPGHOME"
     mkdir -p /srv/keys /tmp/rpmbuild/SPECS

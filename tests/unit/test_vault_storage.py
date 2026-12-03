@@ -126,6 +126,18 @@ def hold_parentlock(case: unittest.TestCase, folder: Path) -> tuple[int, object]
     return child.pid, end
 
 
+def names_lock(target, kwargs: dict, lock: Path) -> bool:
+    """Whether a readlink() call reads the engine's lock link `lock`: by its path, or as "lock" through a handle on its
+    folder (dir_fd), as Profile.running_pid reads it since #1142 review, round 3."""
+    folder = kwargs.get("dir_fd")
+    if folder is None:
+        return Path(target) == lock
+    try:
+        return str(target) == "lock" and os.path.samestat(os.fstat(folder), os.stat(lock.parent))
+    except OSError:
+        return False
+
+
 def escape_mount_field(field: bytes) -> bytes:
     """A name as the kernel writes it in a field of the mount table: a backslash, space, tab or newline as an octal
     escape, any other byte as it is. A fixture row built from a path under the host's TMPDIR goes through this, or a
@@ -1235,19 +1247,22 @@ class VaultFolderTest(StorageCase):
     # -- #970: a lock request on a plain profile --------------------------------------------------------------------
 
     @contextlib.contextmanager
-    def _mount_table(self, *rows: bytes):
+    def _mount_table(self, *rows: bytes, live: list[bytes] | None = None):
         """A faked mount table holding `rows`, and a fusermount that unmounts as the real one does: only the top mount
-        at its target, the last row there, goes. Yields the list of fusermount command lines run; any other command
-        runs as it is."""
-        table, calls, real = list(rows), [], subprocess.run
+        at its target goes, the row there that no other row there has as its parent (the last such row), wherever it
+        is in the table. Yields the list of fusermount command lines run; any other command runs as it is. `live`: that
+        list is the table itself, which the test may change while it is in use."""
+        table, calls, real = (live if live is not None else list(rows)), [], subprocess.run
 
         def run(argv, *args, **kwargs):
             if Path(argv[0]).name.startswith("fusermount"):
                 calls.append([str(a) for a in argv[1:]])
                 target = str(Path(argv[-1]).resolve())
                 at_target = [i for i, row in enumerate(table) if storage.unescape_mount_field(row.split(b" ")[4]) == target]
-                if at_target:
-                    del table[at_target[-1]]
+                covered = {table[i].split(b" ")[1] for i in at_target}
+                top = [i for i in at_target if table[i].split(b" ")[0] not in covered] or at_target
+                if top:
+                    del table[top[-1]]
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
             return real(argv, *args, **kwargs)
 
@@ -1308,26 +1323,314 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
         self.assertEqual(outcome, "not-encrypted")
 
-    def test_a_lock_request_on_a_protected_profile_still_unmounts_what_is_mounted_at_its_folder(self):
-        # Protected profiles are locked as on main (#970): what is mounted at P is unmounted, with P.vault in order
-        # or refused (a link that leads nowhere). P.vault is checked first: refused, nothing beside it is looked at,
-        # a file at P.plaintext-migrating too (#1032), which is left as it is (#1068 review, round 3: as on main).
-        for refused, staged in ((False, False), (True, False), (True, True)):
-            with self.subTest(refused=refused, staged=staged):
-                prof, _ = self.encrypted_profile(f"work-{int(refused)}-{int(staged)}")
-                staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
-                if refused:
-                    root = storage.Container(prof.path).root
-                    os.rename(root, root.with_name(root.name + ".aside"))
-                    os.symlink(self.tmp / "nowhere", root)
-                if staged:
-                    staging.write_text("a file a sync tool left")
-                with self._mount_table(self._sshfs_row(prof)) as fusermount:
-                    profiles.lock(prof)
-                    self.assertEqual(fusermount, [["-u", str(prof.path)]])
-                    self.assertFalse(storage.Container(prof.path).mounted())
-                if staged:
-                    self.assertEqual(staging.read_text(), "a file a sync tool left")
+    def test_a_lock_request_on_a_protected_profile_unmounts_what_is_mounted_at_its_folder(self):
+        # Protected profiles with P.vault in order are locked as on main (#970): what is mounted at P is unmounted, the
+        # top mount (#1001). P.vault refused: test_a_lock_request_with_its_vault_folder_refused_... (#1111).
+        prof, _ = self.encrypted_profile("work")
+        with self._mount_table(self._sshfs_row(prof)) as fusermount:
+            profiles.lock(prof)
+            self.assertEqual(fusermount, [["-u", str(prof.path)]])
+            self.assertFalse(storage.Container(prof.path).mounted())
+
+    def test_a_lock_request_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_visible_at_its_folder(self):
+        # P.vault refused (a link that leads nowhere): a lock request unmounted whatever was mounted at P (#970), the
+        # user's SSHFS too. It now decides by the mount table's type field alone, as #1017 does (#1111, option 2): the
+        # mount visible at P (the top one) is unmounted when it is a gocryptfs volume, alone or over another file
+        # system, which stays mounted; anything else visible there (SSHFS alone, or over the volume) is refused with
+        # storage-failed naming it, and nothing is unmounted, the folder's mode left as it is. Nothing beside P.vault
+        # is looked at, a file at P.plaintext-migrating either, which is left as it is (#1032, #1068 review).
+        requests = {
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "the end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+            "the helper's lock": lambda prof: vault_cli.api_request({"op": "lock", "path": str(prof.path)}),
+        }
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        mounts = {  # what is at P: (rows, whether the lock unmounts its top mount)
+            "SSHFS alone": ([b"36 35 0:99 / {P}" + sshfs], False),
+            "a gocryptfs volume alone": ([b"40 35 0:98 / {P}" + volume], True),
+            "SSHFS over a gocryptfs volume": ([b"40 35 0:98 / {P}" + volume, b"41 40 0:99 / {P}" + sshfs], False),
+            # The volume is visible: it is unmounted, as on main, and the SSHFS under it stays (#1111, option 2).
+            "a gocryptfs volume over SSHFS": ([b"36 35 0:99 / {P}" + sshfs, b"40 36 0:98 / {P}" + volume], True),
+            "nothing": ([], False),
+        }
+        number = 0
+        for staged in (False, True):
+            for what, (rows, unmounts) in mounts.items():
+                for name, request in requests.items():
+                    number += 1
+                    with self.subTest(name, mounted=what, staged=staged):
+                        prof, _ = self.encrypted_profile(f"refused-{number}")
+                        root = storage.Container(prof.path).root
+                        os.rename(root, root.with_name(root.name + ".aside"))
+                        os.symlink(self.tmp / "nowhere", root)
+                        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+                        if staged:
+                            staging.write_text("a file a sync tool left")
+                        os.chmod(prof.path, 0o700)  # a lock makes it 0500: kept 0700, the folder was not touched
+                        table = [row.replace(b"{P}", mount_field(prof.path)) for row in rows]
+                        with self._mount_table(*table) as fusermount:
+                            try:
+                                request(prof)
+                                error = None
+                            except VaultError as exc:
+                                error = exc
+                            if unmounts:
+                                self.assertIsNone(error)
+                                self.assertEqual(fusermount, [["-u", str(prof.path)]])  # once: the volume, not SSHFS
+                                self.assertEqual(storage.mountinfo_lines(), table[:-1])
+                                if len(rows) == 1:  # the folder bare now (with SSHFS left, the fake table's artefact)
+                                    self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+                            elif rows:
+                                self.assertEqual(getattr(error, "code", None), "storage-failed")
+                                # Over the volume it covers a mount; alone it is just mounted there (#1127 review).
+                                where = "mounted on top at its folder" if len(rows) > 1 else "mounted at its folder;"
+                                self.assertIn(f"(fuse.sshfs) is {where}", str(error))
+                                self.assertNotIn("fuse.gocryptfs", str(error))
+                                self.assertIn("Unmount it yourself", str(error))
+                                self.assertEqual(fusermount, [])
+                                self.assertEqual(storage.mountinfo_lines(), table)
+                                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+                            else:  # nothing mounted: locked already, as on main
+                                self.assertIsNone(error)
+                                self.assertEqual(fusermount, [])
+                        if staged:
+                            self.assertEqual(staging.read_text(), "a file a sync tool left")
+
+    def test_a_lock_with_its_vault_folder_refused_finds_the_visible_mount_by_parent_ids_not_by_table_order(self):
+        # #1127 review: the mount visible at P is the one no other row at P has as its parent, as serves_own_volume()
+        # reads it, wherever it is in the table; the kernel lists mounts in its own order, not always the top one last
+        # (a mount moved there with `mount --move`, say). Here the top mount comes first.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        stacks = {  # the rows at P, the top one first: (rows, whether the lock unmounts its top mount)
+            "a gocryptfs volume over SSHFS": ([b"40 36 0:98 / {P}" + volume, b"36 35 0:99 / {P}" + sshfs], True),
+            "SSHFS over a gocryptfs volume": ([b"41 40 0:99 / {P}" + sshfs, b"40 35 0:98 / {P}" + volume], False),
+        }
+        for number, (what, (rows, unmounts)) in enumerate(stacks.items()):
+            with self.subTest(what):
+                prof = self._refused_vault_folder(f"unordered-{number}")
+                table = [row.replace(b"{P}", mount_field(prof.path)) for row in rows]
+                with self._mount_table(*table) as fusermount:
+                    if unmounts:
+                        profiles.lock(prof)
+                        self.assertEqual(fusermount, [["-u", str(prof.path)]])  # once: the volume, not SSHFS
+                        self.assertEqual(storage.mountinfo_lines(), table[1:])  # the SSHFS under it still mounted
+                    else:
+                        with self.assertRaises(profiles.OtherFileSystem) as ctx:
+                            profiles.lock(prof)
+                        self.assertIn("(fuse.sshfs) is mounted on top at its folder", str(ctx.exception))
+                        self.assertEqual(fusermount, [])
+                        self.assertEqual(storage.mountinfo_lines(), table)
+                        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+
+    def test_a_lock_with_its_vault_folder_refused_looks_at_its_folder_again_before_it_unmounts(self):
+        # #1127 review: with P.vault refused, the lock read the mount table at P once, before it ended the engine
+        # (--force) or waited for its helpers (the end of a supervised run). SSHFS mounted over the volume meanwhile
+        # was then the top mount it unmounted: the user's file system went, the decrypted volume stayed, and the lock
+        # said the profile was locked. The stack is read again before every unmount attempt and the detach.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        for number, (name, force) in enumerate((("nulavio vault lock --force", True), ("the end of a supervised run", False))):
+            with self.subTest(name):
+                prof, _ = self.encrypted_profile(f"raced-{number}")
+                root = storage.Container(prof.path).root
+                os.rename(root, root.with_name(root.name + ".aside"))
+                os.symlink(self.tmp / "nowhere", root)
+                os.chmod(prof.path, 0o700)
+                table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]  # the volume alone, when the lock starts
+                pids = [4242] if force else []
+
+                def running_pid(_prof, *, strict=False, table=table, pids=pids, prof=prof):
+                    if pids:
+                        return pids.pop()  # the engine, which --force ends
+                    if len(table) == 1:  # SSHFS mounted over the volume while the lock waits
+                        table.append(b"41 40 0:99 / " + mount_field(prof.path) + sshfs)
+                    return None
+
+                with (
+                    self._mount_table(live=table) as fusermount,
+                    mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+                    # 4242 stands for the engine its lock link names (#1142 review, rounds 2 and 3)
+                    mock.patch.object(profile.Profile, "may_signal", autospec=True, return_value=True),
+                    mock.patch.object(profiles.os, "kill") as kill,
+                    self.assertRaises(profiles.OtherFileSystem) as ctx,
+                ):
+                    profiles.lock(prof, force=force, after_exit=not force)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn("fuse.sshfs", str(ctx.exception))
+                self.assertEqual(fusermount, [])
+                self.assertEqual(len(table), 2)  # both still mounted: the user's SSHFS was not unmounted
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+                if force:
+                    kill.assert_called_once_with(4242, signal.SIGTERM)
+
+    def _refused_vault_folder(self, name: str) -> profile.Profile:
+        """An encrypted profile whose P.vault is refused (a link that leads nowhere), its folder 0700."""
+        prof, _ = self.encrypted_profile(name)
+        root = storage.Container(prof.path).root
+        os.rename(root, root.with_name(root.name + ".aside"))
+        os.symlink(self.tmp / "nowhere", root)
+        os.chmod(prof.path, 0o700)
+        return prof
+
+    def test_the_end_of_a_supervised_run_looks_at_the_folder_again_after_an_unreadable_engine_lock(self):
+        # #1127 review, round 2: with P.vault refused, the end of a supervised run whose engine's lock could not be
+        # read waits one grace period (#1054) and then tries again. That try reads the stack at P again too: SSHFS
+        # mounted over the volume during the grace period is refused, never unmounted in the volume's place.
+        prof = self._refused_vault_folder("grace")
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
+        strict_looks = []
+
+        def running_pid(_prof, *, strict=False):
+            if not strict:
+                return None  # the engine has exited: lock(after_exit=True) is called then
+            strict_looks.append(len(table))
+            if len(strict_looks) == 1:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))  # the engine's lock unreadable: one grace period
+            if len(table) == 1:  # SSHFS mounted over the volume meanwhile
+                table.append(b"41 40 0:99 / " + mount_field(prof.path) + sshfs)
+            return None
+
+        with (
+            self._mount_table(live=table) as fusermount,
+            mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+            self.assertRaises(profiles.OtherFileSystem) as ctx,
+        ):
+            profiles.lock(prof, after_exit=True)
+        # The grace loop ran, and its try is what refused: SSHFS came at that try's first look at the engine's lock, and
+        # the stack was read after the engine's look inside the unmount (#1127 review, round 2), so three looks.
+        self.assertEqual(strict_looks, [1, 1, 2])
+        self.assertIn("(fuse.sshfs) is mounted on top", str(ctx.exception))
+        self.assertEqual(fusermount, [])
+        self.assertEqual(len(table), 2)  # the user's SSHFS still mounted, and the volume under it
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+
+    def test_the_end_of_a_supervised_run_reads_the_stack_after_the_engines_lock_before_it_unmounts(self):
+        # #1127 review, round 2 (OpenCodeReview, its first finding): with P.vault refused, each unmount attempt at the
+        # end of a supervised run read the stack at P and then the engine's lock, through P. SSHFS mounted over the
+        # volume during that read of the lock was the top mount fusermount then took. The stack is read after it now.
+        prof = self._refused_vault_folder("engine-look")
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
+        strict_looks = []
+
+        def running_pid(_prof, *, strict=False):
+            if not strict:
+                return None  # the engine has exited: lock(after_exit=True) is called then
+            strict_looks.append(len(table))
+            if len(strict_looks) == 2:  # the look inside the unmount, before its first attempt: SSHFS comes meanwhile
+                table.append(b"41 40 0:99 / " + mount_field(prof.path) + sshfs)
+            return None
+
+        with (
+            self._mount_table(live=table) as fusermount,
+            mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+            self.assertRaises(profiles.OtherFileSystem) as ctx,
+        ):
+            profiles.lock(prof, after_exit=True)
+        self.assertEqual(strict_looks, [1, 1])
+        self.assertIn("(fuse.sshfs) is mounted on top", str(ctx.exception))
+        self.assertEqual(fusermount, [])
+        self.assertEqual(len(table), 2)  # the user's SSHFS still mounted, and the volume under it
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+
+    def test_a_lock_with_its_vault_folder_refused_repairs_the_bare_folder_when_its_look_before_an_unmount_fails(self):
+        # #1127 review, round 2 (OpenCodeReview, its third finding): with P.vault refused, the stack is read before
+        # every unmount attempt. When that read failed (ENOMEM) after the volume had gone meanwhile (unmounted by hand),
+        # the storage-failed went out before anything made the bare folder 0500 again, which storage.unmount's own
+        # strict looks do first (#1050 review, round 3): one left writable (a crash, an older version) stayed writable
+        # (I8), and no state lock can be had through a refused P.vault to repair it on release.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        routes = {"nulavio vault lock": {}, "the end of a supervised run": {"after_exit": True}}
+        for number, (name, kwargs) in enumerate(routes.items()):
+            with self.subTest(name):
+                prof = self._refused_vault_folder(f"failed-look-{number}")
+                table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
+                looks = []
+                real = storage.Container._mounts_at_mountpoint
+
+                def rows_at(box, *args, table=table, looks=looks, real=real, **kw):
+                    looks.append(True)
+                    if len(looks) == 2:  # the look before the first unmount attempt: the volume gone, the table unread
+                        table.clear()
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                    return real(box, *args, **kw)
+
+                with (
+                    self._mount_table(live=table) as fusermount,
+                    mock.patch.object(storage.Container, "_mounts_at_mountpoint", autospec=True, side_effect=rows_at),
+                    mock.patch.object(profile.Profile, "running_pid", autospec=True, return_value=None),
+                    self.assertRaises(VaultError) as ctx,
+                ):
+                    profiles.lock(prof, **kwargs)
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+                self.assertEqual(fusermount, [])
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), storage.LOCKED_MODE)
+
+    def test_the_end_of_a_supervised_run_looks_at_the_folder_again_before_it_detaches_the_volume(self):
+        # #1127 review, round 2: with P.vault refused, the end of a supervised run detaches the volume (fusermount -u
+        # -z) when files are still held open past its time. SSHFS mounted over the volume during the last failed
+        # unmount is refused there too: a lazy detach would take the user's file system, not the volume.
+        prof = self._refused_vault_folder("detach")
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
+        calls, real = [], subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if not Path(argv[0]).name.startswith("fusermount"):
+                return real(argv, *args, **kwargs)
+            calls.append([str(a) for a in argv[1:]])
+            if "-z" in argv:
+                del table[-1]  # the top mount at P, as the real one detaches it
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if len(table) == 1:  # files held open: the unmount fails, and SSHFS is mounted over the volume meanwhile
+                table.append(b"41 40 0:99 / " + mount_field(prof.path) + sshfs)
+            return subprocess.CompletedProcess(argv, 1, b"", b"Device or resource busy")
+
+        clock = mock.Mock(wraps=time)  # storage's clock only: its 60 s for files held open run out at the first try
+        clock.monotonic.side_effect = iter(range(0, 10_000, 100)).__next__
+        with (
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **_kw: list(table)),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+            mock.patch.object(storage, "time", clock),
+            mock.patch.object(profile.Profile, "running_pid", autospec=True, return_value=None),
+            self.assertRaises(profiles.OtherFileSystem) as ctx,
+        ):
+            profiles.lock(prof, after_exit=True)
+        self.assertIn("(fuse.sshfs) is mounted on top", str(ctx.exception))
+        self.assertEqual(calls, [["-u", str(prof.path)]])  # no detach
+        self.assertEqual(len(table), 2)
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+
+    def test_nulavio_vault_lock_names_the_file_system_it_leaves_at_a_folder_whose_vault_folder_is_refused(self):
+        # `nulavio vault lock` says every storage-failed in one generic line; this refusal names what is mounted at P,
+        # so that the user can unmount it themselves (#1111). A type the table holds is said in printable ASCII only.
+        prof, _ = self.encrypted_profile()
+        root = storage.Container(prof.path).root
+        os.rename(root, root.with_name(root.name + ".aside"))
+        os.symlink(self.tmp / "nowhere", root)
+        row = b"36 35 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.ss\x1b[2Jhfs host:/home rw"
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with (
+            self._mount_table(row) as fusermount,
+            mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = vault_cli.cmd(argparse.Namespace(vault_cmd="lock", name=prof.name, path=None, force=False))
+            self.assertEqual(fusermount, [])
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        said = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(said), 1)
+        self.assertIn("fuse.ss?[2Jhfs", said[0])
+        self.assertNotIn("\x1b", said[0])
+        self.assertIn(f"'{prof.name}'", said[0])
 
     def test_a_lock_request_on_an_open_profile_whose_vault_folder_is_gone_still_unmounts_its_volume(self):
         # The profile is open (its gocryptfs volume mounted at P) and P.vault is renamed away: with no P.vault, the
@@ -2745,7 +3048,7 @@ class VaultFolderTest(StorageCase):
         # root, which passed the lstat checks of #1032. Without the marker of a complete copy the undo deleted P and
         # P.vault before the rename of a mount point failed (EBUSY); with it, the "finished" branch deleted the files
         # inside the mounted file system. A protection never makes a mount point there (the rename of one fails), so
-        # anything mounted there is refused as anything else is (UnsafeStaging, "storage-failed"), before the lock is
+        # anything mounted there is refused as anything else is (UnsafeStaging, "staging-refused"), before the lock is
         # asked for and again under it, and P, P.vault, the marker and the entry are left as they are. Only the mount
         # table's mount point field is read: no type, source or id (#1017). A table that cannot be read is no proof
         # that nothing is mounted there: refused too.
@@ -2775,12 +3078,76 @@ class VaultFolderTest(StorageCase):
                         context = mock.patch.object(storage, "mountinfo_lines", side_effect=unreadable)
                     with context, self.assertRaises(storage.StorageError) as ctx:
                         call(prof.path)
-                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    # A mount there is not a protection's ("staging-refused", #1069); a table that cannot be read says
+                    # nothing of the folder, which may be the protection's own: not one to move away on a guess.
+                    self.assertEqual(ctx.exception.code, "staging-refused" if table == "a mount" else "storage-failed")
                     self.assertEqual(fusermount, [])
                     self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
                     self.assertEqual((prof.path / "kept.txt").read_text(), "the folder P")
                     self.assertTrue(storage.Container(prof.path).vault_path.exists())
                     self.assertEqual((root / storage.MIGRATED).exists(), marker)
+
+    def test_a_mount_at_the_staging_path_is_said_to_be_mounted_whatever_its_root_is(self):
+        # #1121 review: a bind-mounted file there, or a mount whose root is another user's (an ext4 volume's root), was
+        # said to be "a file" or "a folder of another user's", read before the mount table: a mount point, which cannot
+        # be moved away before it is unmounted. A confirmed mount is said first now; a table that cannot be read leaves
+        # a file or another user's folder as it is (known: not a protection's either way), refused as before.
+        def unreadable(*, strict=False):
+            if strict:
+                raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+            return []
+
+        for root_kind in ("a file", "a folder of another user's"):
+            _prof, staging = self._interrupted_protection(f"mounted-{root_kind[2:6]}", key_file=False)
+            if root_kind == "a file":
+                shutil.rmtree(staging)
+                staging.write_text("a file bind-mounted there")
+                owner = contextlib.nullcontext()
+            else:
+                owner = mock.patch.object(storage.os, "getuid", return_value=os.getuid() + 1)
+            row = b"36 35 0:99 / " + mount_field(staging) + b" rw,nosuid - ext4 /dev/sdb1 rw"
+            for table, what in (("a mount", "a mounted file system"), ("unreadable", root_kind)):
+                with self.subTest(root_kind, table=table), self._mount_table(row), owner:
+                    context = contextlib.nullcontext()
+                    if table == "unreadable":
+                        context = mock.patch.object(storage, "mountinfo_lines", side_effect=unreadable)
+                    with context, self.assertRaises(storage.UnsafeStaging) as ctx:
+                        storage._staged_folder(staging)
+                    self.assertEqual((ctx.exception.code, ctx.exception.what), ("staging-refused", what))
+
+    def test_a_lock_goes_past_a_file_at_the_staging_path_only_once_the_table_at_p_was_read(self):
+        # #1121 review, round 2: a file there now reads the mount table for its label first, and a read that fails
+        # there is not "storage-failed". What a lock request goes on past (UnsafeStaging, profiles.container's
+        # `closing`) is still decided by _staged's strict read of the table at P, as on main: past it only when that
+        # read succeeds and finds nothing, or the protection's volume, at P. A failed read there, or another file
+        # system at P, is "storage-failed" (StorageError), which nothing goes on past.
+        prof, staging = self._interrupted_protection("staging-file-reads", key_file=True)
+        shutil.rmtree(staging)
+        staging.write_text("a file a sync tool left")
+        for at_p, refused in (("nothing", storage.UnsafeStaging), ("unreadable", None), ("another file system", None)):
+            rows = [self._sshfs_row(prof)] if at_p == "another file system" else []
+            strict_reads = []
+
+            def first_fails(*, strict=False, rows=rows, at_p=at_p, strict_reads=strict_reads):
+                if strict:
+                    strict_reads.append(1)
+                    if len(strict_reads) == 1 or at_p == "unreadable":
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                return list(rows)
+
+            with self.subTest(at_p), mock.patch.object(storage, "mountinfo_lines", side_effect=first_fails):
+                with self.assertRaises(storage.StorageError) as ctx:
+                    storage.recover_interrupted(prof.path)
+                self.assertEqual(len(strict_reads), 2)
+                if refused:
+                    self.assertIsInstance(ctx.exception, refused)
+                    self.assertEqual((ctx.exception.code, ctx.exception.what), ("staging-refused", "a file"))
+                else:
+                    self.assertNotIsInstance(ctx.exception, storage.UnsafeStaging)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertEqual(staging.read_text(), "a file a sync tool left")
+            self.assertTrue(prof.path.is_dir())
+            self.assertTrue(storage.Container(prof.path).vault_path.exists())
 
     def test_settling_an_interrupted_protection_still_unmounts_its_own_volume(self):
         # A copy killed while the new volume was mounted at P leaves gocryptfs alone there: it is unmounted and the
@@ -3512,7 +3879,7 @@ class InterruptedMigrationTest(StorageCase):
         real = os.readlink
 
         def readlink(target, *args, **kwargs):
-            if Path(target) == lock:
+            if names_lock(target, kwargs, lock):
                 raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
             return real(target, *args, **kwargs)
 
@@ -3621,7 +3988,7 @@ class InterruptedMigrationTest(StorageCase):
         real = os.readlink
 
         def readlink(target, *args, **kwargs):
-            if Path(target) == lock:
+            if names_lock(target, kwargs, lock):
                 raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN), str(target))
             return real(target, *args, **kwargs)
 
@@ -3746,7 +4113,7 @@ class InterruptedMigrationTest(StorageCase):
         # #1032: the undo took whatever was at P.plaintext-migrating for the profile's files set aside by an interrupted
         # protection: a file or a link a restore or a sync tool left there had P deleted and put in its place by the
         # next `nulavio run`, unlock or `status`. encrypt_existing() only makes a folder of the user's there. Anything
-        # else is refused under the migration lock ("storage-failed"), and P and the entry are left as they are. A link
+        # else is refused under the migration lock ("staging-refused", #1069), and P and the entry are left as they are. A link
         # that leads nowhere is read with lstat, as the Shell's readers read it: refused too, not taken for nothing.
         calls = {
             "the settling itself": lambda path: storage.recover_interrupted(path),
@@ -3763,13 +4130,15 @@ class InterruptedMigrationTest(StorageCase):
                     path, staging, read, before, context = self._beside(f"kept-{number}", kind)
                     with context, self.assertRaises(storage.StorageError) as ctx, contextlib.redirect_stderr(io.StringIO()):
                         call(path)
-                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    # A code of its own since #1069, with the entry that is refused, for the person to move it away.
+                    self.assertEqual(ctx.exception.code, "staging-refused")
                     self.assertIsInstance(ctx.exception, storage.UnsafeStaging)
+                    self.assertEqual(ctx.exception.entry, staging)
                     self.assert_kept(path, staging, read, before)
 
     def test_anything_but_a_folder_of_the_users_is_not_finished_either(self):
         # With the marker of a complete copy in P.vault, the staged copy is deleted ("finished"): only a folder of the
-        # user's is. Anything else is refused ("storage-failed") and left, and so is the marker. On main, rmtree failed on
+        # user's is. Anything else is refused ("staging-refused") and left, and so is the marker. On main, rmtree failed on
         # a file or a link with an error that was not the Vault's own (deleting nothing), and a link that leads nowhere
         # was taken for nothing there.
         for number, kind in enumerate(self.KINDS):
@@ -3780,7 +4149,7 @@ class InterruptedMigrationTest(StorageCase):
                 (root / storage.MIGRATED).write_text("")
                 with context, self.assertRaises(storage.StorageError) as ctx:
                     storage.recover_interrupted(path)
-                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertEqual(ctx.exception.code, "staging-refused")
                 self.assertTrue((root / storage.MIGRATED).exists())
                 self.assert_kept(path, staging, read, before)
 
@@ -3913,6 +4282,153 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(storage.recover_interrupted(path), "undone")
         self.assertFalse(os.path.lexists(self.staging(path)))
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    # -- #1069: the refusal names the entry, for the person to move it away ------------------------------------------
+
+    def test_nulavio_run_and_vault_status_name_the_refused_entry_in_one_line(self):
+        # #1069: since #1032 a plain profile with a link that leads nowhere (or a file) at P.plaintext-migrating is
+        # refused, and `nulavio run` and `nulavio vault status` said only "the profile's encrypted storage could not be
+        # opened or checked": nothing told the person which entry to move away. They say it now, in one line, with the
+        # entry as bash reads it back and what it is; the helper answers the code of its own, which the Shell words.
+        from nulavio_launcher import cli as launcher_cli
+
+        for kind, what in (("link that leads nowhere", "a link"), ("file", "a file")):
+            with self.subTest(kind):
+                name = "dangling" if kind.startswith("link") else "filed"
+                prof = profile.create(name)
+                staging = self.staging(prof.path)
+                if kind == "file":
+                    staging.write_text("a file a sync tool left")
+                else:
+                    staging.symlink_to(self.tmp / f"{name}-gone")
+                said = vault_cli.MESSAGES["staging-refused"].format(entry=profile.shell_quoted(staging), what=what)
+                self.assertNotIn("\n", said)
+                self.assertIn(f"{profile.shell_quoted(staging)} is {what}", said)
+                self.assertIn("move it away", said)
+
+                stderr = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, self.fake_engine()),
+                    mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = launcher_cli.main(["run", "--profile", name])
+                self.assertEqual((code, run.call_count), (1, 0))
+                self.assertEqual(stderr.getvalue(), f"nulavio: {said}\n")
+
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=name, path=None, json=False))
+                self.assertEqual((code, stderr.getvalue()), (1, f"nulavio: {said}\n"))
+
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False))
+                self.assertEqual(code, 1)
+                self.assertIn(f"{name:16} {said}\n", out.getvalue())
+
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+                item = next(i for i in json.loads(out.getvalue()) if i["profile"] == name)
+                self.assertEqual(item, {"profile": name, "error": "staging-refused", "entry": str(staging), "what": what})
+
+                out = io.StringIO()
+                request = io.StringIO(json.dumps({"op": "status", "path": str(prof.path)}))
+                with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+                    vault_cli._api(argparse.Namespace())
+                self.assertEqual(json.loads(out.getvalue()), {"error": "staging-refused"})
+                self.assertTrue(os.path.lexists(staging))
+                staging.unlink()
+
+    @unittest.skipUnless(sys.getfilesystemencoding() == "utf-8", "only a UTF-8 file system encoding gives a lone surrogate")
+    def test_the_listings_json_names_an_entry_under_a_path_that_is_not_utf8_as_text(self):
+        # #1121 review, round 3: with a byte that is not UTF-8 in NULAVIO_HOME, the entry came into the JSON listing as
+        # a lone surrogate ("\udcff"), which a parser that wants text refuses, and every other profile of the listing
+        # with it; `main` said "storage-failed" there, with no path. It is \xNN now, as `doctor` writes it (#963); the
+        # text listing still quotes the real path, as bash reads it back.
+        home = Path(os.fsdecode(bytes(self.home) + b"-\xff"))
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": str(home)}):
+            prof = profile.create("odd")
+            staging = self.staging(prof.path)
+            staging.symlink_to(self.tmp / "gone")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+            listing = json.loads(out.getvalue())
+            self.assertEqual(code, 1)
+            shown = str(staging).replace(os.fsdecode(b"\xff"), "\\xff")
+            self.assertEqual(listing, [{"profile": "odd", "error": "staging-refused", "entry": shown, "what": "a link"}])
+            self.assertTrue(paths.is_text(listing[0]["entry"]))
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False))
+            self.assertIn(f"{'odd':16} {vault_cli.staging_refused(staging, 'a link')}\n", out.getvalue())
+            self.assertIn("-\\xff/", profile.shell_quoted(staging))
+
+    def test_an_entry_that_cannot_be_looked_up_is_not_said_to_be_moved_away(self):
+        # #1069: only an entry that is known not to be a protection's is named for moving away. One whose look-up fails
+        # (EIO) may be the protection's own folder: the generic words stay, as the helper's "storage-failed" does.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof = profile.create("eio")
+        staging = self.staging(prof.path)
+        staging.symlink_to(self.tmp / "eio-gone")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+            self._failing_lookup(staging),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", "eio"])
+        self.assertEqual((code, run.call_count), (1, 0))
+        self.assertEqual(stderr.getvalue(), f"nulavio: {vault_cli.MESSAGES['storage-failed']}\n")
+
+    def test_the_refusal_never_says_that_unmounting_alone_is_enough(self):
+        # #1121 review: "move it away (or unmount it)" told the person that unmounting a file system mounted there was
+        # enough. The folder under it is a folder of the user's, which recover_interrupted() takes for a protection's
+        # files: without the marker of a complete copy, the next use deleted P (and P.vault) and put that folder in its
+        # place. The words say to move away what is left there too. Nor do they say that nothing was changed:
+        # Container.check_root() may have made P.vault 0700 first.
+        # Round 2: "the folder under it" missed a bind-mounted file (a file is left there, refused again), and "unless
+        # that folder holds this profile's files" let an older copy of the profile stay, which the undo puts in P's
+        # place (#1131). What is left, a file or a folder, is moved away and kept, unless the person knows that an
+        # interrupted protection left it.
+        said = vault_cli.staging_refused(self.tmp / "work.plaintext-migrating", "a mounted file system")
+        self.assertNotIn("\n", said)
+        self.assertIn("move it away, and keep it", said)
+        self.assertNotIn("or unmount it", said)
+        self.assertIn("unmount it, then also move away and keep what is left at that path (a file or a folder)", said)
+        self.assertIn("unless you know that an interrupted protection of this profile left it there", said)
+        self.assertNotIn("the folder under it", said)
+        self.assertNotIn("holds this profile's files", said)
+        self.assertNotIn("nothing was changed", said)
+
+    def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):
+        # #1121 review: an entry put at P.plaintext-migrating between `nulavio run`'s first look and the keyring's
+        # unlock was said, then "asking for the password instead": the password was read, then refused at the same
+        # check, and with no terminal the run ended with a second message to unlock in a terminal. Said once now.
+        prof = profile.create("keyed")
+        envelope = mock.Mock(method="os-keyring")
+        password = mock.Mock(method="password")
+        box = mock.Mock()
+        box.load_vault.return_value.envelopes.return_value = [envelope, password]
+        refused = storage.UnsafeStaging("a link", self.staging(prof.path))
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(vault_cli.profiles, "container", return_value=box),
+            mock.patch.object(vault_cli.profiles, "unlock", side_effect=refused) as unlock,
+            mock.patch.object(vault_cli, "keyring"),
+            mock.patch.object(vault_cli, "read_secret") as read_secret,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(storage.UnsafeStaging) as ctx,
+        ):
+            vault_cli.unlock_for_run(prof)
+        self.assertIs(ctx.exception, refused)
+        self.assertEqual((unlock.call_count, read_secret.call_count, stderr.getvalue()), (1, 0, ""))
 
 
 INTERRUPTED_REKEY = """
@@ -4739,7 +5255,7 @@ class UnreadableEngineLockTest(StorageCase):
         self.failed = threading.Event()
 
         def readlink(target, *args, **kwargs):
-            if self.failing.is_set() and Path(target) == lock:
+            if self.failing.is_set() and names_lock(target, kwargs, lock):
                 self.failed.set()
                 raise OSError(self.code, os.strerror(self.code), str(target))
             return real(target, *args, **kwargs)
@@ -5247,7 +5763,9 @@ class UnreadableEngineLockTest(StorageCase):
                 os.chmod(box.mountpoint, 0o700)
                 (box.mountpoint / "lock").symlink_to(f"127.0.1.1:+{pid}")
                 (box.mountpoint / ".parentlock").touch(0o600)  # left behind by the engine that crashed, unlocked
-                self.assertEqual(profile.Profile(name=prof.name, path=box.mountpoint).running_pid(), pid)  # read as live
+                # Nobody holds its .parentlock: no engine for Profile.running_pid either since #1083, which read it
+                # as live before.
+                self.assertIsNone(profile.Profile(name=prof.name, path=box.mountpoint).running_pid())
                 profiles.container(prof)
                 self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
 

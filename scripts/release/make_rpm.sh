@@ -33,8 +33,13 @@ cp "$repo/packaging/rpm/nulavio.spec" "$repo/packaging/linux/nulavio.desktop" "$
 cp "$repo"/packaging/linux/updates/* "$work/"  # automatic updates, off until the person turns them on (#241)
 cp "$repo/site/keys/nulavio-packages.asc" "$work/"  # the only key the automatic updates take keys from
 
+# dnf in the container retries a passing network error (retries=10, each try bounded by a 30 s timeout: the image's
+# defaults, made explicit) and, when it still fails, the step fails with dnf's own lines, which say which repository
+# and why (#1102, as sign_repo.sh does since #1094).
 podman run --rm --security-opt label=disable -v "$work:/work:ro" -v "$out:/out" "$image" bash -euc '
-    dnf -y -q install rpm-build >/dev/null 2>&1 || { echo "make_rpm: dnf failed" >&2; exit 1; }
+    net=(--setopt=retries=10 --setopt=timeout=30)
+    dnf_log=$(mktemp)
+    dnf -y -q "${net[@]}" install rpm-build >"$dnf_log" 2>&1 || { echo "make_rpm: dnf failed:" >&2; tail -n 25 "$dnf_log" >&2; exit 1; }
     rpmbuild -bb /work/nulavio.spec --quiet \
         --define "_topdir /tmp/rpmbuild" --define "_sourcedir /work" --define "_rpmdir /out" \
         --define "nulavio_version '"$version"'" --define "nulavio_release '"$release"'"

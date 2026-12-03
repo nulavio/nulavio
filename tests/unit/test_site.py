@@ -31,6 +31,7 @@ import verify_live  # noqa: E402
 import waitlist_remove  # noqa: E402
 from child_env import child_env  # noqa: E402
 from contrast import ratio  # noqa: E402
+from gpg_tool import requires_gpg  # noqa: E402
 from node_tool import requires_node  # noqa: E402
 from pillow_tool import requires_pillow  # noqa: E402
 
@@ -2222,7 +2223,7 @@ def throwaway_key(home: Path) -> tuple[str, str]:
     return fpr, armored
 
 
-@unittest.skipUnless(shutil.which("gpg"), "gpg is not installed")
+@requires_gpg
 class DownloadPagesTest(unittest.TestCase):
     """The download pages appear only for a published release whose key is in the repository."""
 

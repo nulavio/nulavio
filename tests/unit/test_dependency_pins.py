@@ -134,13 +134,41 @@ class GradlePinsTest(unittest.TestCase):
         self.assertIn('id("com.android.lint")', code(ANDROID / "nv1" / "build.gradle.kts"))  # nv1 ships too
 
 
+COMMENT = re.compile(r"(^|\s+)#.*$")
+
+
+def pip_lines(text: str) -> list[str]:
+    """The logical lines pip reads from a requirements file, as its join_lines and ignore_comments do.
+
+    A line ending in a backslash goes on into the next unless it is a comment line; a comment line, a blank line or
+    any line without the backslash ends it. Joining or dropping comments any other way lets an option on the next
+    line hide from this test while pip still reads it on its own line (#1166 checks).
+    """
+    joined, pending = [], []
+    for line in text.splitlines():
+        if line.endswith("\\") and not COMMENT.match(line):
+            pending.append(line.strip("\\"))
+            continue
+        joined.append("".join([*pending, " " + line if COMMENT.match(line) else line]))
+        pending = []
+    if pending:
+        joined.append("".join(pending))
+    return [stripped for line in joined if (stripped := COMMENT.sub("", line).strip())]
+
+
 class OtherPinsTest(unittest.TestCase):
     def test_python_tools_are_pinned_with_hashes(self):
         files = sorted((ROOT / "requirements").glob("*.txt"))
         self.assertIn("fuzz.txt", [f.name for f in files])
+        # Its sdist is pinned too, so wheels only: as a line pip reads, not text a comment could swallow (#1166).
+        self.assertIn("--only-binary=:all:", pip_lines((ROOT / "requirements" / "fuzz.txt").read_text()))
         for path in files:
-            text = path.read_text()
-            requirements = [r for r in re.sub(r"\\\n\s*", " ", text).splitlines() if r.strip() and not r.lstrip().startswith("#")]
+            requirements = pip_lines(path.read_text())
+            # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
+            # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
+            options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
+            self.assertLessEqual(set(options), {"--only-binary=:all:"}, path.name)
+            requirements = [r for r in requirements if not r.lstrip().startswith("-")]
             self.assertTrue(requirements, path.name)
             for requirement in requirements:
                 self.assertRegex(
@@ -352,7 +380,7 @@ class WatcherTest(unittest.TestCase):
         self.assertIn(".github/workflows/ci.yml", checkout.sources)
         shipped = {(d.name, d.version) for d in found if d.ships}
         self.assertEqual(shipped, watch.locked_modules(ANDROID / "app" / "gradle.lockfile"))
-        self.assertIn(("org.bouncycastle:bcprov-jdk18on", "1.86"), shipped)
+        self.assertIn(("org.bouncycastle:bcprov-jdk18on", "1.87"), shipped)
         self.assertFalse(any(d.ships for d in found if d.name == "com.android.tools.build:gradle"))
         self.assertIn(("Bitnami", "gradle"), {(d.ecosystem, d.name) for d in found})
         pypi = {d.name: d.sources for d in found if d.ecosystem == "PyPI"}
@@ -375,7 +403,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_a_vulnerability_without_a_valid_exception_fails(self):
         net = FakeNet(
-            vulns={("Maven", "org.bouncycastle:bcprov-jdk18on", "1.86"): ["GHSA-test-0001"]}, details={"GHSA-test-0001": ADVISORY}
+            vulns={("Maven", "org.bouncycastle:bcprov-jdk18on", "1.87"): ["GHSA-test-0001"]}, details={"GHSA-test-0001": ADVISORY}
         )
         _, rows = watch.run(net, NOW, exceptions=[])
         failing = [r for r in rows if r.state == "fail"]
@@ -387,10 +415,10 @@ class WatcherTest(unittest.TestCase):
 
     def test_an_exception_covers_one_advisory_in_one_version_until_it_expires(self):
         net = FakeNet(
-            vulns={("Maven", "org.bouncycastle:bcprov-jdk18on", "1.86"): ["GHSA-test-0001"]}, details={"GHSA-test-0001": ADVISORY}
+            vulns={("Maven", "org.bouncycastle:bcprov-jdk18on", "1.87"): ["GHSA-test-0001"]}, details={"GHSA-test-0001": ADVISORY}
         )
         base = {"ecosystem": "Maven", "package": "org.bouncycastle:bcprov-jdk18on", "reason": "test", "until": "2026-12-31"}
-        accepted = {**base, "id": "CVE-2026-0001", "version": "1.86"}  # matched through an alias
+        accepted = {**base, "id": "CVE-2026-0001", "version": "1.87"}  # matched through an alias
         _, rows = watch.run(net, NOW, exceptions=[accepted])
         self.assertEqual([r.state for r in rows if r.check == "osv"], ["accepted"])
         self.assertEqual(watch.exit_status(rows), 0)
@@ -503,7 +531,7 @@ class WatcherTest(unittest.TestCase):
             watch.manifest_url("fedora:44")  # short names are ambiguous
 
     def test_one_source_down_does_not_hide_what_the_others_found(self):
-        vulnerable = {("Maven", "org.bouncycastle:bcprov-jdk18on", "1.86"): ["GHSA-test-0001"]}
+        vulnerable = {("Maven", "org.bouncycastle:bcprov-jdk18on", "1.87"): ["GHSA-test-0001"]}
         net = FakeNet(vulns=vulnerable, details={"GHSA-test-0001": ADVISORY}, down=[watch.AMO, "https://registry-1.docker.io/"])
         _, rows = watch.run(net, NOW, exceptions=[])
         states = sorted({(r.check, r.state) for r in rows if r.state in ("fail", "error")})

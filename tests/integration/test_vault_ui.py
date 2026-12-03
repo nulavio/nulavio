@@ -1023,6 +1023,39 @@ class VaultUiTest(unittest.TestCase):
         self.assertEqual((page["status"], page["level"], page["headline"]), (msg("vaultGone"), "error", msg("vaultGoneHeadline")))
         self.assertEqual(page["fields"], [])
 
+    def test_16d_a_link_where_a_protection_sets_files_aside_is_named_to_be_moved_away(self):
+        """#1069: a link at `P.plaintext-migrating` (one that leads nowhere, as a restore or a sync tool leaves it) is no
+        protection's, and the real tools refuse the profile until it is moved away (#1032). The unlock page and the
+        profile panel's and Settings' switchTo() said only that the storage could not be opened, or "migrating": they
+        say which entry to move away now ("staging-refused"), with no field to type a secret into."""
+        msg = lambda key: self.m.execute("return browser.i18n.getMessage(arguments[0]);", [key])  # noqa: E731
+        profile_id, _code = self.create_via_api("Sobra", password=PASSWORD, keyring=False)
+        path = self.profile_path(profile_id)
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        staging.symlink_to(self.session.tmp / "sobra-gone")
+        try:
+            self.open_page(f"vault/unlock.html?p={profile_id}")
+            self.wait_state("error")
+            page = self.m.execute(
+                "const seen = s => [...document.querySelectorAll(s)].filter(e => e.checkVisibility());"
+                "return {fields: seen('input').map(e => e.id), status: document.getElementById('status').textContent,"
+                " level: document.getElementById('status').dataset.level};"
+            )
+            self.assertEqual((page["status"], page["level"], page["fields"]), (msg("err_staging_refused"), "error", []))
+            self.assertIn(".plaintext-migrating", page["status"])
+            with self.assertRaises(AssertionError) as refused:
+                self.call("return P.switchTo(args[0]);", profile_id)
+            self.assertEqual(str(refused.exception), "staging-refused")
+            self.assertTrue(staging.is_symlink(), "the entry was not left as it was")
+            self.assertEqual(self.instances(path), [])
+        finally:
+            if staging.is_symlink():
+                staging.unlink()
+        # Moved away, the profile is read as it is again: protected and locked.
+        self.open_page(f"vault/unlock.html?p={profile_id}")
+        self.wait_state("idle")
+        self.call("await P.remove(args[0]);", profile_id)
+
     def test_17_an_unfinished_recovery_code_replacement_is_undone_and_the_unlock_page_says_so(self):
         """#187: a new recovery code never typed back (the page left) is undone by the next unlock with
         the password; the page says so and stays open to be read."""
