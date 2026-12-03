@@ -1351,7 +1351,7 @@ class SiteTest(unittest.TestCase):
         for cells_of_probe in published["rows"].values():
             for browser, cell in cells_of_probe.items():
                 passed[browser] += cell["verdict"] == "passed"
-        issue, probes, top = published["issue"], len(published["rows"]), max(passed.values())
+        issue, probes, top = published["issue"], len(published["rows"]), max(passed.values())  # rows: the tests on its page
         self.assertEqual({b for b, n in passed.items() if n == top}, {"mullvad", "tor"})
         for page, locale in DOCUMENT.items():
             with self.subTest(page=page, row="fingerprinting"):
@@ -1363,10 +1363,10 @@ class SiteTest(unittest.TestCase):
                 # The edition and the score come from the fixture the comparison page shows: a refresh that moves
                 # either, or puts another browser on top, fails here until the cells say so.
                 scoped = {
-                    "en-US": f"The strongest in PrivacyTests.org's No. {issue}: {top} of the {probes} fingerprinting probes it "
-                    "published; designed so that its users look alike",
-                    "pt-BR": f"A mais forte no nº {issue} do PrivacyTests.org: {top} dos {probes} testes de impressão digital "
-                    "publicados; feito para que os usuários se pareçam",
+                    "en-US": f"The strongest in PrivacyTests.org's No. {issue}: {top} of the {probes} fingerprinting tests "
+                    "on its page; designed so that its users look alike",
+                    "pt-BR": f"A mais forte na edição nº {issue} do PrivacyTests.org: {top} dos {probes} testes de impressão "
+                    "digital da página dele; feito para que os usuários se pareçam",
                 }
                 self.assertEqual(cells[3:], [scoped[locale]] * 2)
                 self.assertNotRegex(" ".join(self.read(page).split()), r"A mais forte:|The strongest:")
