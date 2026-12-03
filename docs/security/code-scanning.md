@@ -97,7 +97,7 @@ When it fails with a report: download the `asan-reports` artifact, find the firs
 
 ## Fuzzing
 
-Decided on 2026-11-14 (#149): [Hypothesis](https://hypothesis.works), property-based testing for Python, as a development-only dependency pinned by version and SHA-256 in `requirements/fuzz.txt`, like ruff. The launcher stays on the standard library. Recent versions of Hypothesis publish native wheels (6.170.13 does); the file pins its Linux x86_64 ones, and they run only in the job below and on a developer's machine.
+Decided on 2026-11-14 (#149): [Hypothesis](https://hypothesis.works), property-based testing for Python, as a development-only dependency pinned by version and SHA-256 in `requirements/fuzz.txt`, like ruff. The launcher stays on the standard library. Recent versions of Hypothesis publish native wheels (6.170.17 does); the file pins every Hypothesis wheel and its sdist by SHA-256 and installs wheels only (`--only-binary=:all:`, so pip never builds the sdist with unverified build requirements), and they run only in the job below and on a developer's machine.
 
 The harnesses are in `tests/fuzz/` (`python3 -I tests/run.py fuzz`, with Hypothesis installed; `NULAVIO_FUZZ_EXAMPLES` sets how many inputs each property gets, 300 by default):
 
