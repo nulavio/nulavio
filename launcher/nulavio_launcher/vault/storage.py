@@ -1293,6 +1293,8 @@ def recover_interrupted(path: Path) -> str | None:
         # that is a link loop on Python 3.11 and 3.12 (RuntimeError), never a traceback.
         try:
             volume = _protection_volume(Container(path), strict=True)
+        except StorageError:  # another file system at P: its own words, not a failed look (a VaultError is a RuntimeError)
+            raise
         except (OSError, RuntimeError) as exc:
             raise mount_check_failed(path.name, exc) from None
         try:

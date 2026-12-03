@@ -2970,6 +2970,7 @@ class VaultFolderTest(StorageCase):
                             call(prof)
                         self.assertEqual(ctx.exception.code, "storage-failed")
                         self.assertIn("another file system", str(ctx.exception))
+                        self.assertNotIn("could not check", str(ctx.exception))  # its own words, not a failed look
                         self.assertEqual(fusermount, [])
                         self.assertEqual(storage.mountinfo_lines(), rows)
                         self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
@@ -3107,6 +3108,31 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(ctx.exception.code, "storage-failed")
         self.assertIn("Symlink loop", str(ctx.exception))
         self.assertTrue(os.path.lexists(staging))
+
+    def test_a_link_loop_at_p_beside_a_folder_at_the_staging_path_is_the_helpers_storage_failed(self):
+        # #1131 review: the undo's own look at the mount table, past the staging checks, is strict now and resolves P,
+        # which raises RuntimeError on a link loop on Python 3.11 and 3.12 (faked here, for every resolve of P). Beside
+        # a folder at P.plaintext-migrating, which passes those checks, that RuntimeError escaped the helper's answer:
+        # `status` ended in a traceback. It is "storage-failed" now, and the staged files and P.vault stay as they are.
+        prof, staging = self._interrupted_protection("loop-folder", key_file=True)
+        real_resolve = Path.resolve
+
+        def resolve(path, *args, **kwargs):
+            if path == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        with (
+            self._mount_table() as fusermount,
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            vault_cli.api_request({"op": "status", "path": str(prof.path)})
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn("Symlink loop", str(ctx.exception))
+        self.assertEqual(fusermount, [])
+        self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+        self.assertTrue(storage.Container(prof.path).vault_path.exists())
 
     def test_a_file_system_mounted_at_the_staging_path_is_not_settled(self):
         # #1068 review, round 2: the user's SSHFS mounted at P.plaintext-migrating has a folder of the user's as its
