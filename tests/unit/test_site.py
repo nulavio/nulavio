@@ -1362,7 +1362,7 @@ class SiteTest(unittest.TestCase):
                 (row,) = [r for r in rows if any(c.tag == "th" and c.text() == criterion for c in r)]
                 cells = [" ".join(c.text().split()) for c in row if c.tag == "td"]
                 # The edition and the score come from the fixture the comparison page shows: a refresh that moves
-                # either, or puts another browser on top, fails here until the cells say so.
+                # either fails here until the cells say so (one that drops Mullvad or Tor from the top fails above).
                 scoped = {
                     "en-US": f"The strongest in PrivacyTests.org's No. {issue}: {top} of the {probes} fingerprinting tests "
                     "shown there; designed so that its users look alike",
