@@ -31,7 +31,6 @@ import re
 import signal
 import shutil
 import stat
-import struct
 import subprocess
 import tempfile
 import threading
@@ -87,15 +86,22 @@ class UnsafeStaging(StorageError):
     """What is at P.plaintext-migrating is not a protection's staged files (#1032): a link (one that leads nowhere
     too), a file, or a folder of another user's. encrypt_existing() only ever makes a folder of the user's there, by
     renaming the profile's folder; anything else, taken for that, had the undo delete P and put the entry in its
-    place. "storage-failed", and P and the entry are left as they are. Only a lock request or the watcher goes on past
-    it (profiles.container's `closing`)."""
+    place. P and the entry are left as they are. Only a lock request or the watcher goes on past it
+    (profiles.container's `closing`).
 
-    def __init__(self, what: str):
+    "staging-refused" (#1069), with `entry` and `what` for the person, who moves the entry away (vault.cli's
+    refusal()). Except when what is there could not be read (`known` False: a look-up that failed, a mount table that
+    could not be read): that may be the protection's own folder, never one to move away on a guess, so
+    "storage-failed"."""
+
+    def __init__(self, what: str, entry: Path, *, known: bool = True):
         super().__init__(
-            "storage-failed",
+            "staging-refused" if known else "storage-failed",
             f"protecting this profile was interrupted, and {what} is where its files were set aside: it is not taken "
             "for them, and nothing was changed",
         )
+        self.entry = entry
+        self.what = what
 
 
 def _staged_folder(staging: Path) -> bool:
@@ -110,24 +116,28 @@ def _staged_folder(staging: Path) -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
-        raise UnsafeStaging(f"an entry that cannot be read ({type(exc).__name__})") from None
+        raise UnsafeStaging(f"an entry that cannot be read ({type(exc).__name__})", staging, known=False) from None
     if stat.S_ISLNK(st.st_mode):
-        raise UnsafeStaging("a link")
-    if not stat.S_ISDIR(st.st_mode):
-        raise UnsafeStaging("a file")
-    if st.st_uid != os.getuid():
-        raise UnsafeStaging("a folder of another user's")
+        raise UnsafeStaging("a link", staging)
     # A file system mounted there (the user's SSHFS, a bind mount) has a folder of the user's as its root, and the undo
     # deleted P and P.vault before the rename of that mount point failed (EBUSY), or the "finished" branch deleted the
     # files in it (#1068 review, round 2). The rename that makes the staged folder fails on a mount point, so a protection
     # never leaves one there. Read by the mount table's mount point field alone (no type, source or id: #1017), and
-    # strictly: a table that cannot be read is no proof that nothing is mounted there.
+    # strictly: a table that cannot be read is no proof that nothing is mounted there. Read before what the entry is, so
+    # that a mounted file or a mount whose root is another user's is said to be mounted, which cannot be moved away
+    # before it is unmounted (#1121 review); a table that cannot be read leaves a file or another user's folder as it is.
     try:
         mounted = str(staging.parent.resolve() / staging.name) in mounted_paths(strict=True)
     except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop above it, on Python 3.11 and 3.12
-        raise UnsafeStaging(f"a folder whose mounts cannot be checked ({type(exc).__name__})") from None
-    if mounted:
-        raise UnsafeStaging("a mounted file system")
+        mounted = exc
+    if mounted is True:
+        raise UnsafeStaging("a mounted file system", staging)
+    if not stat.S_ISDIR(st.st_mode):
+        raise UnsafeStaging("a file", staging)
+    if st.st_uid != os.getuid():
+        raise UnsafeStaging("a folder of another user's", staging)
+    if mounted is not False:
+        raise UnsafeStaging(f"a folder whose mounts cannot be checked ({type(mounted).__name__})", staging, known=False)
     return True
 
 
@@ -216,20 +226,10 @@ def _engine_in_bare(folder: int) -> bool:
     try:
         if not re.search(r":\+\d+$", os.readlink("lock", dir_fd=folder)):
             return False
-        held = os.open(".parentlock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=folder)
     except OSError:
         return False
-    try:
-        if not stat.S_ISREG(os.fstat(held).st_mode):
-            return False
-        # F_GETLK only asks: whether a write lock over the whole file would meet another process's lock (struct flock,
-        # its type first). Room to spare for the kernel's struct.
-        asked = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b"\0")
-        return struct.unpack_from("h", fcntl.fcntl(held, fcntl.F_GETLK, asked))[0] != fcntl.F_UNLCK
-    except OSError:
-        return False
-    finally:
-        os.close(held)
+    held = profile.parentlock_holder(folder)  # the same F_GETLK as Profile.running_pid's (#1083)
+    return held is not None and held[0]
 
 
 class Container:
@@ -1221,8 +1221,9 @@ def recover_interrupted(path: Path) -> str | None:
 
     Only a real folder of the user's at P.plaintext-migrating is settled, finished or undone (#1032): the undo took a
     file or a link there for the profile's files, deleted P and put that entry in its place. Anything else is refused
-    (UnsafeStaging, "storage-failed"), before the migration lock is asked for and again under it, and P and the entry
-    are left as they are; with another file system at P, that refusal is the undo's ("storage-failed", _staged). Read
+    (UnsafeStaging, "staging-refused", #1069; "storage-failed" when it could not be read), before the migration lock
+    is asked for and again under it, and P and the entry are left as they are; with another file system at P, that
+    refusal is the undo's ("storage-failed", _staged). Read
     with lstat: a link that leads nowhere is an entry there too, and the Shell's readers refuse it the same way. A
     look-up that fails for another reason than "not there" (EIO) is refused too, never taken for nothing there.
     """

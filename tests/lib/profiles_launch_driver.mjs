@@ -61,7 +61,13 @@ const stand = {
     return state.lock;
   },
   NulavioVault: {
-    openUnlockPage: async (id, url) => {
+    // unlockGone: the profile was deleted (or its id given to a new one) while its lock was read, so the Vault
+    // refuses a page with the link for the directory checked ("not-found").
+    openUnlockPage: async (id, url, source = null, expected = null) => {
+      state.unlockCalls.push([id, url, expected]);
+      if (url && state.unlockGone) {
+        throw Object.assign(new Error("not-found"), { code: "not-found" });
+      }
       state.unlockPages.push({ id, url });
     },
   },
@@ -231,7 +237,9 @@ const PROCESSES = {
 // of PROCESSES for what holds that PID.
 async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
   const { driven = false, lock = "plain", running = true, exitOnSend = false, staged = false, settle = null, engine = null } = conditions;
-  Object.assign(state, { driven, lock, running, exitOnSend, settle, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
+  const unlockGone = Boolean(conditions.unlockGone);
+  Object.assign(state, { driven, lock, running, exitOnSend, settle, unlockGone, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
+  state.unlockCalls = [];
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
@@ -270,6 +278,7 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
     sent: state.sent,
     started: state.started,
     unlockPages: state.unlockPages.length,
+    unlockCalls: state.unlockCalls,
     logged: state.logged,
     helper: state.helper,
     staged: state.files.has(STAGING),
@@ -301,6 +310,7 @@ const cases = {
   moved_cold: () => launch({ running: false, urls: ["https://example.org/moved"] }),
   moved_unlocked: () => launch({ lock: "unlocked", urls: ["https://example.org/moved"] }),
   locked: () => launch({ lock: "locked", urls: ["https://example.org/moved"] }),
+  locked_gone: () => launch({ lock: "locked", urls: ["https://example.org/moved"], unlockGone: true }),
   unreadable: () => launch({ lock: "unreadable" }),
   agent_plain: () => launch({ driven: true }),
   agent_unlocked: () => launch({ driven: true, lock: "unlocked", urls: ["https://example.org/moved"] }),
@@ -326,6 +336,11 @@ const cases = {
   staged_dangling: () => launch({ staged: "dangling" }),
   // An entry whose look-up fails (EIO): refused, as the launcher refuses it, never taken for nothing (#1068 review).
   staged_unreadable: () => launch({ staged: "unreadable" }),
+  // The profile panel and Settings (switchTo) say which of those is refused for the person to move away (#1069): a
+  // file or a link; an entry that cannot be looked up may be the protection's own folder, and stays "migrating".
+  switch_staged_link: () => launch({ staged: "link" }, switchTo),
+  switch_staged_dangling: () => launch({ staged: "dangling" }, switchTo),
+  switch_staged_unreadable: () => launch({ staged: "unreadable" }, switchTo),
   // Already open (an earlier launch from these menus, say): reused as on main, as the chooser does (#1028), so the
   // helper's undo never runs under its engine. A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),

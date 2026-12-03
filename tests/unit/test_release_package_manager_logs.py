@@ -1,10 +1,11 @@
 """The package manager's own words reach the step's log when a release step's apt or dnf fails, and every call that
-fetches from the network retries a passing network error (#1094, after #1090).
+fetches from the network retries a passing network error (#1094 and #1102, after #1090).
 
 On 2026-11-30 the runners could not reach the Ubuntu archive for about half an hour, and the rehearsal stopped with a
-log that said only `make_deb: apt failed`. #1090 fixed make_deb.sh, sign_apt_repo.sh and check_published.sh; this file
-covers the other release steps: check_deb.sh (apt), and the dnf calls of sign_repo.sh (both signers),
-test_kms_signing.sh and build_nulavio.sh (branding).
+log that said only `make_deb: apt failed`. #1090 fixed make_deb.sh, sign_apt_repo.sh and check_published.sh's APT
+check; this file covers the other release steps: check_deb.sh (apt), and the dnf calls of sign_repo.sh (both signers),
+test_kms_signing.sh and build_nulavio.sh (branding) (#1094), then make_rpm.sh, check_rpm.sh (the package and what it
+recommends), test_update_key.sh (its tools) and check_published.sh's dnf check (#1102).
 
 Each script that can run here runs for real, with a stand-in `podman` first on PATH. It runs the container's own
 script on this machine, with a PATH that holds only a stand-in `apt-get` or `dnf` (failing the way the real one does
@@ -12,8 +13,10 @@ when the archive or the mirrors cannot be reached) and the few tools the failure
 on past the failure would stop at its next command instead of touching this machine. A mount (`-v src:dst`) whose
 source is in the test's own temporary folder is applied by rewriting `dst` to `src` in the script, quoted for where it
 stands (the folder may hold a space); any other stays out of reach. check_deb.sh's second install (apparmor) runs
-with the checks between the two installs cut out (they need the installed package), and build_nulavio.sh fetches the
-Firefox source before its container runs, so a text test covers its call.
+with the checks between the two installs cut out (they need the installed package), as does check_rpm.sh's install of
+what the package recommends; check_published.sh's dnf check runs with its copy of the repository file into
+/etc/yum.repos.d cut out, and stand-in `curl` and `sleep`. build_nulavio.sh fetches the Firefox source before its
+container runs, so a text test covers its call.
 
 Mutations each test below must catch (rerun them after a change to the scripts):
 
@@ -30,10 +33,23 @@ Mutations each test below must catch (rerun them after a change to the scripts):
   7. in this file's stand-ins (round 3): a stand-in `podman` that cannot run (a noexec TMPDIR) not turned into a
      failure, so the host's podman would run instead; the loader's variables (LD_LIBRARY_PATH) dropped from the container's
      environment; the spaced rerun's folder not kept short enough for gpg-agent's socket path
+  8. (#1102) check_published.sh's dnf check: its excerpt of dnf's log dropped from the attempt's line, or dnf's output
+     printed on success, where it would no longer be only the version
+  9. (#1102, round 1) check_rpm.sh: what dnf said about the package it installed no longer replayed into the log
+ 10. (#1102, round 2) check_rpm.sh: dnf's stdout from the package's install replayed into the log when it worked, or
+     left out of the failure's excerpt
+ 11. (#1102, round 2) in this file's stand-ins: a STUB_FAILS or STUB_CUT exported in the shell reaching the cases
+ 12. (#1102, round 3) EveryCallTest: dnf's stdout kept apart (`>"$dnf_out" 2>"$dnf_log"`) in a script other than
+     check_rpm.sh, such as sign_repo.sh or make_rpm.sh; or check_rpm.sh's failure excerpt reduced to
+     `tail -n 25 "$dnf_log"`, without its stdout
+ 13. (#1102, round 4) in this file's stand-ins: an exported shell function (`curl`, `sleep`), BASH_ENV, ENV or
+     TAR_OPTIONS from the shell reaching the scripts the cases run
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import re
@@ -48,9 +64,15 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
+
+import gpg_tool  # noqa: E402
+from gpg_tool import require, requires_gpg  # noqa: E402
+
 RELEASE = ROOT / "scripts" / "release"
 PYTHON = sys.executable
 UBUNTU = "registry.example.invalid/ubuntu:26.10@sha256:" + "0" * 64
+FEDORA = "registry.example.invalid/fedora:44@sha256:" + "0" * 64
 TIMED_OUT = "Could not connect to archive.ubuntu.com:80 (185.125.190.83), connection timed out"
 # What dnf 5.4 says in the pinned Fedora 44 image with no network (podman run --network none, 2026-11-30).
 NO_MIRRORS = (
@@ -186,14 +208,42 @@ APT = textwrap.dedent(
 )
 
 # dnf in a container that cannot reach the Fedora mirrors: what dnf 5.4 prints, and its exit code.
+# STUB_FAILS="after-local": the install of a local package (an argument ending in .rpm) succeeds, as it did before
+# the mirrors went away, and any other fails; "nothing": every call succeeds, after a line of its own on each stream;
+# "stdout-too": every call fails, after a line on stdout.
 DNF = textwrap.dedent(
     f"""\
     import json, os, sys
+    args = sys.argv[1:]
     with open(os.environ["STUB_LOG"], "a") as log:
-        log.write(json.dumps(["dnf", *sys.argv[1:]]) + "\\n")
+        log.write(json.dumps(["dnf", *args]) + "\\n")
         log.write(json.dumps(["dnf-path", os.environ["PATH"]]) + "\\n")
+    fails = os.environ.get("STUB_FAILS", "")
+    if fails == "nothing" or (fails == "after-local" and any(arg.endswith(".rpm") for arg in args)):
+        print("Installing: nulavio")
+        print("warning: a line dnf prints on success", file=sys.stderr)
+        sys.exit(0)
+    if fails == "stdout-too":
+        print("Problem: a line dnf prints on stdout when it fails")
     print({NO_MIRRORS!r}, file=sys.stderr)
     sys.exit(1)
+    """
+)
+
+# rpm in the Fedora container, for what the scripts ask of it after a successful install.
+RPM = textwrap.dedent(
+    """\
+    import json, os, sys
+    args = sys.argv[1:]
+    with open(os.environ["STUB_LOG"], "a") as log:
+        log.write(json.dumps(["rpm", *args]) + "\\n")
+    if "--recommends" in args:
+        print("libavcodec-free\\nlibsodium\\ngocryptfs\\nfuse3")
+        sys.exit(0)
+    if "--qf" in args:
+        print("160.0-0.4.fc44")
+        sys.exit(0)
+    sys.exit(3)
     """
 )
 
@@ -225,6 +275,17 @@ def script(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+# What the host shell exports and would change the scripts under test (mutation 13): an exported function (`curl`,
+# `sleep`, `podman`) runs ahead of the stand-ins on PATH, BASH_ENV and ENV run code before the script, and TAR_OPTIONS
+# (--verbose) prints to stdout.
+HOST_KNOBS = ("BASH_ENV", "ENV", "TAR_OPTIONS")
+
+
+def host_environment() -> dict[str, str]:
+    return {name: value for name, value in os.environ.items()
+            if not name.startswith("BASH_FUNC_") and name not in HOST_KNOBS}  # fmt: skip
+
+
 class Stubs:
     """`podman` first on PATH, and the container's PATH: a stand-in apt-get and dnf, and the tools a failure needs."""
 
@@ -252,8 +313,9 @@ class Stubs:
 
     def env(self, **extra: str) -> dict[str, str]:
         self.log.write_text("")
-        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
+        return {**host_environment(), "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
                 "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), "STUB_LIB": str(ROOT / "tests" / "lib"),
+                "STUB_FAILS": "", "STUB_CUT": "",  # a mode exported in this shell is not the case's (mutation 11)
                 **extra}  # fmt: skip
 
     def calls(self, tool: str) -> list[list[str]]:
@@ -343,13 +405,11 @@ class CheckDebTest(Retried):
                     self.assert_apt_retried(call)
 
 
-# gpg-agent mode of sign_repo.sh also runs these, and the class cleanup gpgconf (the one found at import, so a test
-# that hides gpgconf from shutil.which still stops the agent its key generation started).
+# gpg-agent mode of sign_repo.sh also runs these (tests/lib/gpg_tool.py's require() skips or fails that case).
 AGENT_TOOLS = ("gpg-connect-agent", "gpgconf")
-GPGCONF = shutil.which("gpgconf")
 
 
-@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+@requires_gpg
 class SignRepoTest(Retried):
     """sign_repo.sh, both signers: dnf's own lines in the step's log when the tools cannot be installed."""
 
@@ -375,8 +435,12 @@ class SignRepoTest(Retried):
 
     @classmethod
     def stop_agent(cls):
-        if GPGCONF:
-            subprocess.run([GPGCONF, "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
+        # Run by name, not looked up with shutil.which: a test that hides gpgconf from it still stops the agent its key
+        # generation started.
+        # Missing, or there but not executable (then shutil.which skips it too). Any other failure to start it (the
+        # host's process limit, say) leaves the agent running and reaches unittest, as on main (#1138, round 3).
+        with contextlib.suppress(FileNotFoundError, PermissionError):
+            subprocess.run(["gpgconf", "--homedir", str(cls.home), "--kill", "gpg-agent"], capture_output=True,
                            check=False)  # fmt: skip
 
     def test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines(self):  # mutations 1, 2 and 3
@@ -387,9 +451,8 @@ class SignRepoTest(Retried):
         }  # fmt: skip
         for signer, extra in signers.items():
             with self.subTest(signer=signer):
-                missing = [tool for tool in AGENT_TOOLS if not shutil.which(tool)]
-                if signer == "gpg-agent" and missing:
-                    self.skipTest(f"needs {', '.join(missing)}")
+                if signer == "gpg-agent":
+                    require(self, *AGENT_TOOLS)
                 env = self.stubs.env(**extra)
                 for name in ("NULAVIO_RELEASE_MANIFEST", *(() if signer == "KMS" else ("NULAVIO_KMS_KEY_ID",))):
                     env.pop(name, None)
@@ -413,7 +476,7 @@ class SignRepoTest(Retried):
                     self.assertTrue(Path(entry).resolve().is_relative_to(root), path)
 
 
-@unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg and gpgconf")
+@requires_gpg("gpgconf")
 class TestKmsSigningTest(Retried):
     """test_kms_signing.sh (the rehearsal's kms-signing step): dnf's own lines when rpm-build cannot be installed."""
 
@@ -435,21 +498,253 @@ class TestKmsSigningTest(Retried):
         self.assertEqual(list(stubs.tmp.glob("nulavio-kmstest-*")), [])  # its trap cleaned up
 
 
+def assert_only_stand_ins(test: unittest.TestCase, stubs: Stubs) -> None:
+    """The stand-in dnf ran, and nothing else could have: the container PATH is the test's own folders."""
+    paths = stubs.calls("dnf-path")
+    test.assertTrue(paths)
+    root = stubs.tmp.resolve()
+    for [path] in paths:
+        for entry in path.split(":"):
+            test.assertTrue(Path(entry).resolve().is_relative_to(root), path)
+
+
+class MakeRpmTest(Retried):
+    """make_rpm.sh (the rehearsal's rpm step): dnf's own lines in the step's log when rpm-build cannot be installed."""
+
+    def test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines(self):  # mutations 1, 2 and 3
+        stubs = Stubs()
+        self.addCleanup(stubs.close)
+        tree = stubs.tmp / "install" / "nulavio"  # a tree as complete as make_rpm.sh asks
+        (tree / "nulavio-tools").mkdir(parents=True)
+        (tree / "distribution").mkdir()
+        (tree / "distribution" / "policies.json").write_text("{}")
+        (tree / "application.ini").write_text("[App]\nVersion=160.0\n")
+        (tree / "nulavio").write_text("#!/bin/sh\n")
+        (tree / "nulavio").chmod(0o755)
+        out = stubs.tmp / "packages"
+        env = stubs.env(TMPDIR=str(stubs.tmp), NULAVIO_INSTALL_DIR=str(tree), NULAVIO_RELEASE="0.4")
+        run = subprocess.run(["bash", str(RELEASE / "make_rpm.sh"), str(out)], env=env, capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=120, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("make_rpm: dnf failed:", run.stderr)
+        self.assertIn(NO_MIRRORS, run.stderr)
+        self.assertEqual(run.stdout, "")  # no package listed
+        calls = stubs.calls("dnf")
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("rpm-build", calls[0])
+        self.assert_dnf_retried(calls[0])
+        assert_only_stand_ins(self, stubs)
+        self.assertEqual(list(stubs.tmp.glob("nulavio-rpm-*")), [])  # its trap cleaned up
+
+
+class CheckRpmTest(Retried):
+    """check_rpm.sh (the rehearsal's check-rpm step): dnf's own lines in check-rpm.log when the package, or what it
+    recommends, cannot be installed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stubs = Stubs()
+        cls.addClassCleanup(cls.stubs.close)  # also when the rest of this setup fails
+        script(cls.stubs.jail / "rpm", RPM)  # this class's own jail: the recommends install reads them
+        for tool in ("xargs", "cat"):  # the recommends install; the replay of what an install that worked said
+            (cls.stubs.jail / tool).symlink_to(os.path.abspath(shutil.which(tool)))
+        cls.rpm = cls.stubs.tmp / "nulavio-160.0-0.4.fc44.x86_64.rpm"
+        cls.rpm.write_bytes(b"an rpm, as far as this check goes")
+
+    def check(self, **extra: str) -> subprocess.CompletedProcess:
+        env = self.stubs.env(NULAVIO_CHECK_IMAGE=FEDORA, **extra)
+        return subprocess.run(["bash", str(RELEASE / "check_rpm.sh"), str(self.rpm)], env=env, capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)  # fmt: skip
+
+    def test_the_package_failing_to_install_fails_the_check_with_dnfs_own_lines(self):  # mutations 1, 2, 3 and 10
+        run = self.check(STUB_FAILS="stdout-too")
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        # The step's log is stdout and stderr together (rehearse_release.sh's step); check_rpm.sh writes stdout.
+        self.assertIn("the package could not be installed with dnf:", run.stdout)
+        self.assertIn("Problem: a line dnf prints on stdout when it fails", run.stdout)  # both of dnf's streams
+        self.assertIn(NO_MIRRORS, run.stdout)
+        self.assertNotIn("installed:", run.stdout)  # stopped at the failure
+        calls = self.stubs.calls("dnf")
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0][-1], str(self.rpm.resolve()))
+        self.assert_dnf_retried(calls[0])
+        assert_only_stand_ins(self, self.stubs)
+
+    def test_what_the_package_recommends_failing_to_install_fails_with_dnfs_own_lines(self):  # mutations 1, 2 and 3
+        """The package installs; then the mirrors cannot be reached for what it recommends. The line between the two
+        installs needs the installed package, so it is cut out here."""
+        run = self.check(STUB_FAILS="after-local", STUB_CUT='echo "installed: |rpm -q --recommends')
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("a package nulavio recommends could not be installed:", run.stdout)
+        self.assertIn(NO_MIRRORS, run.stdout)
+        self.assertNotIn("codec library:", run.stdout)  # stopped at the failure
+        calls = self.stubs.calls("dnf")
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(calls[0][-1], str(self.rpm.resolve()))
+        for name in ("libavcodec-free", "libsodium", "gocryptfs", "fuse3", "--setopt=install_weak_deps=False"):
+            self.assertIn(name, calls[1])
+        for call in calls:
+            self.assert_dnf_retried(call)
+        assert_only_stand_ins(self, self.stubs)
+
+    def test_what_dnf_says_about_a_package_it_installed_stays_in_the_log(self):  # mutations 9 and 10
+        """A warning from an install that worked reaches the step's log, as before #1102, before the next install
+        (which here fails, and reuses dnf's log file)."""
+        run = self.check(STUB_FAILS="after-local", STUB_CUT='echo "installed: |rpm -q --recommends')
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(run.stderr.count("warning: a line dnf prints on success"), 1, run.stdout + run.stderr)
+        self.assertNotIn("Installing: nulavio", run.stdout + run.stderr)  # its stdout stays out, as before #1102
+        self.assertIn("a package nulavio recommends could not be installed:", run.stdout)
+
+    def test_a_stub_mode_exported_in_this_shell_changes_nothing(self):  # mutation 11
+        """STUB_FAILS or STUB_CUT exported by whoever runs the tests: the cases still see dnf fail as they ask."""
+        with mock.patch.dict(os.environ, {"STUB_FAILS": "nothing", "STUB_CUT": "no such line|nor this one"}):
+            run = self.check()
+        self.assertIn("the package could not be installed with dnf:", run.stdout, run.stdout + run.stderr)
+        self.assertIn(NO_MIRRORS, run.stdout)
+
+
+class TestUpdateKeyTest(Retried):
+    """test_update_key.sh: dnf's own lines when the tools cannot be installed (the later installs are its subject)."""
+
+    def test_dnf_failing_in_the_container_fails_the_test_with_its_own_lines(self):  # mutations 1, 2 and 3
+        stubs = Stubs()
+        self.addCleanup(stubs.close)
+        run = subprocess.run(["bash", str(RELEASE / "test_update_key.sh")], env=stubs.env(), capture_output=True,
+                             text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("FAIL: the tools could not be installed with dnf:", run.stderr)
+        self.assertIn(NO_MIRRORS, run.stderr)
+        self.assertNotIn("1. installed", run.stdout)
+        calls = stubs.calls("dnf")
+        self.assertEqual(len(calls), 1, calls)
+        for name in ("rpm-build", "rpm-sign", "createrepo_c", "gnupg2"):
+            self.assertIn(name, calls[0])
+        self.assert_dnf_retried(calls[0])
+        assert_only_stand_ins(self, stubs)
+
+
+# check_published.sh fetches the published repository file (here the reviewed one; the APT source file cannot be
+# fetched, so the APT check fails without a container) and waits a minute between attempts (here not at all).
+CURL = textwrap.dedent(
+    f"""\
+    import json, os, shutil, sys
+    with open(os.environ["STUB_LOG"], "a") as log:
+        log.write(json.dumps(["curl", *sys.argv[1:]]) + "\\n")
+    if not any(arg.endswith("/rpm/nulavio.repo") for arg in sys.argv):
+        sys.exit(22)
+    shutil.copy({str(ROOT / "site" / "rpm" / "nulavio.repo")!r}, sys.argv[sys.argv.index("-o") + 1])
+    """
+)
+SLEEP = textwrap.dedent(
+    """\
+    import json, os, sys
+    with open(os.environ["STUB_LOG"], "a") as log:
+        log.write(json.dumps(["sleep", *sys.argv[1:]]) + "\\n")
+    """
+)
+
+
+class CheckPublishedDnfTest(Retried):
+    """check_published.sh's dnf check (the release's publish job): each attempt's line carries dnf's last lines."""
+
+    VERSION = "160.0-0.4"
+    REPO_URL = "https://nulavio.net/rpm/nulavio.repo"
+    SOURCES_URL = "https://nulavio.net/apt/nulavio.sources"
+    REPO = f"dnf ({REPO_URL})"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stubs = Stubs()
+        cls.addClassCleanup(cls.stubs.close)  # also when the rest of this setup fails
+        script(cls.stubs.bin / "curl", CURL)
+        script(cls.stubs.bin / "sleep", SLEEP)
+        script(cls.stubs.jail / "rpm", RPM)
+
+    def check(self, **extra: str) -> subprocess.CompletedProcess:
+        # The copy into /etc/yum.repos.d is cut out: it would write to this machine's.
+        # The published files' addresses are this test's, whatever this shell exports (the stand-in curl serves one).
+        env = self.stubs.env(TMPDIR=str(self.stubs.tmp), STUB_CUT="/etc/yum.repos.d/nulavio.repo|install nulavio",
+                             NULAVIO_REPO_FILE=self.REPO_URL, NULAVIO_SOURCES_FILE=self.SOURCES_URL, **extra)  # fmt: skip
+        return subprocess.run(["bash", str(RELEASE / "check_published.sh"), self.VERSION], env=env, capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)  # fmt: skip
+
+    def test_unreachable_mirrors_fail_each_attempt_with_dnfs_own_lines(self):  # mutations 1, 2, 3 and 8
+        run = self.check()
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        for attempt in (1, 10):
+            self.assertIn(f"{self.REPO}, attempt {attempt}: dnf refused or failed: {NO_MIRRORS}", run.stderr)
+        self.assertIn(f"the published {self.REPO} repository does not install {self.VERSION}", run.stderr)
+        self.assertNotIn("installed nulavio", run.stdout)
+        calls = self.stubs.calls("dnf")
+        self.assertEqual(len(calls), 10, calls)
+        for call in calls:
+            self.assertEqual(call[-2:], ["install", "nulavio"])
+            self.assertIn("--refresh", call)
+            self.assert_dnf_retried(call)
+        self.assertEqual(self.stubs.calls("sleep"), [["60"]] * 10)
+        self.assertEqual(len(self.stubs.calls("podman")), 10)  # the APT check never ran
+        assert_only_stand_ins(self, self.stubs)
+        self.assertEqual(list(self.stubs.tmp.glob("tmp.*")), [])  # each copy of the repository file removed
+
+    def test_an_install_prints_only_the_version(self):  # mutation 8
+        """dnf's own lines stay in its log when it succeeds: the version is the whole answer the check compares."""
+        run = self.check(STUB_FAILS="nothing")
+        self.assertIn(f"check_published: {self.REPO} installed nulavio {self.VERSION}.fc44 with the signature checks on",
+                      run.stdout)  # fmt: skip
+        self.assertNotIn(f"{self.REPO}, attempt", run.stderr)
+        self.assertNotIn("a line dnf prints on success", run.stdout + run.stderr)
+        self.assertNotIn("Installing: nulavio", run.stdout + run.stderr)
+        self.assertEqual(len(self.stubs.calls("dnf")), 1)
+        # The APT source file is not fetched here, so the APT check, after the dnf one, fails.
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn("the published APT", run.stderr)
+
+    def test_a_staging_address_in_this_shell_changes_nothing(self):
+        """A developer's shell may export a staging repository (NULAVIO_REPO_FILE): the check still reads the
+        production one, which the stand-in curl serves and the expected lines name."""
+        staging = {"NULAVIO_REPO_FILE": "https://staging.example.invalid/rpm/nulavio.repo",
+                   "NULAVIO_SOURCES_FILE": "https://staging.example.invalid/apt/nulavio.sources"}  # fmt: skip
+        with mock.patch.dict(os.environ, staging):
+            run = self.check(STUB_FAILS="nothing")
+        self.assertIn(f"check_published: {self.REPO} installed nulavio {self.VERSION}.fc44", run.stdout,
+                      run.stdout + run.stderr)  # fmt: skip
+        fetched = {call[-3] for call in self.stubs.calls("curl")}
+        self.assertEqual(fetched, {self.REPO_URL, self.SOURCES_URL}, self.stubs.calls("curl"))
+
+
 class EveryCallTest(Retried):
     """Also the calls the tests above cannot reach here: build_nulavio.sh's branding tools (after the Firefox source is
     fetched) and check_deb.sh's install of apparmor (after the package is installed)."""
 
-    FILES = ("scripts/release/check_deb.sh", "scripts/release/sign_repo.sh", "scripts/release/test_kms_signing.sh",
-             "scripts/build/build_nulavio.sh")  # fmt: skip
+    # Each file, with the fewest calls that fetch it holds.
+    FILES = (("scripts/release/check_deb.sh", 3), ("scripts/release/sign_repo.sh", 2),
+             ("scripts/release/test_kms_signing.sh", 1), ("scripts/build/build_nulavio.sh", 1),
+             ("scripts/release/make_rpm.sh", 1), ("scripts/release/check_rpm.sh", 2),
+             ("scripts/release/test_update_key.sh", 1), ("scripts/release/check_published.sh", 4))  # fmt: skip
     # Out of scope (#1094): the install whose refusal is what the test checks, and a removal from the local database.
     EXPECTED_REFUSAL = "--enablerepo=kms-test install nulavio-kms-test >/dev/null 2>&1 || { echo refused; exit 3; }"
+    # Out of scope (#1102): test_update_key.sh's installs after its tools, which are what it checks, and a line of its
+    # output that names a manual dnf upgrade.
+    NOT_CALLS = (
+        ("scripts/release/test_update_key.sh", 'dnf -y -q install nulavio >/dev/null 2>&1 || fail "the first install failed"'),
+        ("scripts/release/test_update_key.sh",
+         'dnf -y -q --refresh upgrade nulavio >/dev/null 2>&1 || fail "the manual upgrade to key C failed"'),
+        ("scripts/release/test_update_key.sh", 'echo "6. the administrator accepted key C in a manual dnf upgrade, then'),
+    )  # fmt: skip
+
+    def not_calls(self, path: str) -> list[str]:
+        return [line for where, line in self.NOT_CALLS if where == path]
 
     def calls(self, path: str) -> list[tuple[str, str]]:
         """Each apt-get or dnf call that fetches, with the rest of its statement (its failure branch)."""
         lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+        not_calls = self.not_calls(path)
         found = []
         for i, line in enumerate(lines):
             if line.lstrip().startswith("#") or self.EXPECTED_REFUSAL in line or "apt-get -qq remove" in line:
+                continue
+            if any(not_call in line for not_call in not_calls):
                 continue
             for part in re.split(r"&&|\|\||;|\{\s", line):
                 if re.search(r"\b(apt-get|dnf)\b", part) and re.search(r"\b(update|install|download|upgrade)\b", part):
@@ -462,11 +757,13 @@ class EveryCallTest(Retried):
         return found
 
     def test_every_call_that_fetches_is_retried_and_says_why_it_failed(self):  # mutations 1, 2 and 3
-        for path in self.FILES:
+        for path, fewest in self.FILES:
             with self.subTest(path=path):
                 text = (ROOT / path).read_text(encoding="utf-8")
+                for not_call in self.not_calls(path):
+                    self.assertEqual(text.count(not_call), 1, not_call)  # left out by name, and only that line
                 calls = self.calls(path)
-                self.assertGreaterEqual(len(calls), 1 if path != "scripts/release/check_deb.sh" else 3, path)
+                self.assertGreaterEqual(len(calls), fewest, path)
                 nets = re.findall(r"^\s*net=\(([^)]*)\)$", text, re.MULTILINE)
                 self.assertTrue(nets, path)
                 for net in nets:
@@ -479,13 +776,42 @@ class EveryCallTest(Retried):
                     self.assertIn('"${net[@]}"', part, statement)
                     self.assertNotIn("/dev/null", statement, statement)
                     tool = "apt" if "apt-get" in part else "dnf"
-                    self.assertIn(f'"${tool}_log" 2>&1', statement, statement)
+                    if re.search(rf'>"\${tool}_out" 2>"\${tool}_log"', statement):
+                        # Only check_rpm.sh's install of the package keeps dnf's stdout apart (#1102, round 2), and
+                        # only with both files in the failure's excerpt.
+                        self.assertEqual(path, "scripts/release/check_rpm.sh", statement)
+                        self.assertRegex(statement, r'cat "\$dnf_out" "\$dnf_log" \| tail -n \d+', statement)
+                        continue
+                    self.assertIn(f'"${tool}_log" 2>&1', statement, statement)  # both streams in the log
                     said = re.search(r'apt_said \d+|tail -n \d+ "\$dnf_log"', statement)
                     self.assertTrue(said, statement)
 
 
 class StandInsTest(unittest.TestCase):
     """The stand-ins above work on any developer's machine, and leave nothing behind (mutation 6)."""
+
+    def test_the_host_shells_functions_and_knobs_do_not_reach_the_scripts(self):  # mutation 13
+        """Review of #1139, round 3: an exported `curl` or `sleep` function would run ahead of the stand-ins (a real
+        download, or a real wait), BASH_ENV runs code first, and TAR_OPTIONS=--verbose prints make_rpm.sh's archive."""
+        tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "bash_env").write_text("echo 'BASH_ENV ran'\n", encoding="ascii")
+        shell = {
+            "BASH_FUNC_curl%%": "() {  echo 'the host curl ran' >&2; return 7\n}",
+            "BASH_FUNC_sleep%%": "() {  echo 'the host sleep ran' >&2\n}",
+            "BASH_ENV": str(tmp / "bash_env"),
+            "TAR_OPTIONS": "--verbose",
+        }
+        cases = [
+            MakeRpmTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines"),
+            CheckPublishedDnfTest("test_unreachable_mirrors_fail_each_attempt_with_dnfs_own_lines"),
+            CheckPublishedDnfTest("test_an_install_prints_only_the_version"),
+        ]
+        result = unittest.TestResult()
+        with mock.patch.dict(os.environ, shell):
+            unittest.TestSuite(cases).run(result)
+        self.assertEqual((result.failures, result.errors), ([], []))
+        self.assertEqual(result.testsRun, len(cases))
 
     def test_a_python_whose_path_holds_a_space_runs_the_stand_ins(self):
         tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
@@ -527,7 +853,7 @@ class StandInsTest(unittest.TestCase):
         CheckDeb.doClassCleanups()
         self.assertFalse(CheckDeb.stubs.tmp.exists())
 
-    @unittest.skipUnless(shutil.which("gpg") and shutil.which("gpgconf"), "needs gpg and gpgconf")
+    @requires_gpg("gpgconf")
     def test_a_signing_setup_that_fails_after_the_key_leaves_no_fixture_or_agent(self):
         class SignRepo(SignRepoTest):
             pass
@@ -549,19 +875,57 @@ class StandInsTest(unittest.TestCase):
         self.assertFalse(SignRepo.stubs.tmp.exists())
         self.assertFalse(os.path.exists(socket), socket)
 
-    @unittest.skipUnless(shutil.which("gpg"), "needs gpg")
-    def test_the_gpg_agent_signer_is_skipped_without_its_tools(self):
-        """Each of the two hidden in turn; the reason also names the other when this machine lacks it."""
+    def test_the_agent_cleanup_passes_over_a_gpgconf_that_cannot_run(self):
+        """Review of #1138: shutil.which passes over a gpgconf without its execute bit, so require() skips the gpg-agent
+        case; the class cleanup must not then fail on that file (PermissionError), as main's which-guarded one did not."""
+        with tempfile.TemporaryDirectory() as tools:
+            gpgconf = Path(tools) / "gpgconf"
+            gpgconf.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+            gpgconf.chmod(0o644)
+
+            class SignRepo(SignRepoTest):
+                home = Path(tools)
+
+            with mock.patch.dict(os.environ, {"PATH": tools}):
+                self.assertIn("gpgconf", gpg_tool.missing("gpgconf"))  # the gate counts it as missing
+                SignRepo.stop_agent()
+
+    def test_the_agent_cleanup_still_reports_a_gpgconf_that_could_not_start(self):
+        """Review of #1138, round 3: only a gpgconf that is missing or cannot run is passed over. Any other failure to
+        start it (here the host's process limit, EAGAIN) leaves the agent running and reaches unittest, as on main."""
+
+        class SignRepo(SignRepoTest):
+            home = Path("/nonexistent")
+
+        busy = BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        with mock.patch.object(subprocess, "run", side_effect=busy), self.assertRaises(BlockingIOError):
+            SignRepo.stop_agent()
+
+    @requires_gpg
+    def test_the_gpg_agent_signer_is_skipped_without_its_tools_or_fails_under_the_knob(self):
+        """Each of the two hidden in turn; the reason also names the other when this machine lacks it. Under
+        NULAVIO_REQUIRE_GPG=1 (CI) the same case is an error instead (#1126)."""
         real = shutil.which
+        outside = {name: value for name, value in os.environ.items() if name != gpg_tool.KNOB}
         for hidden in ("gpg-connect-agent", "gpgconf"):  # not AGENT_TOOLS: a tool dropped from it must still be hidden
-            with self.subTest(hidden=hidden):
-                lacking = [tool for tool in ("gpg-connect-agent", "gpgconf") if tool == hidden or not real(tool)]
-                result = unittest.TestResult()
-                with mock.patch.object(shutil, "which", lambda name, hidden=hidden: None if name == hidden else real(name)):
-                    test = SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")
-                    unittest.TestSuite([test]).run(result)
-                self.assertEqual((result.errors, result.failures), ([], []))
-                self.assertEqual([reason for _, reason in result.skipped], [f"needs {', '.join(lacking)}"])
+            lacking = [tool for tool in ("gpg-connect-agent", "gpgconf") if tool == hidden or not real(tool)]
+            for knob in ({}, {gpg_tool.KNOB: "1"}):
+                with self.subTest(hidden=hidden, knob=knob):
+                    result = unittest.TestResult()
+                    with (
+                        mock.patch.dict(os.environ, outside | knob, clear=True),
+                        mock.patch.object(shutil, "which", lambda name, hidden=hidden: None if name == hidden else real(name)),
+                    ):
+                        test = SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")
+                        unittest.TestSuite([test]).run(result)
+                    self.assertEqual(result.failures, [])
+                    if knob:
+                        self.assertEqual(result.skipped, [])
+                        self.assertEqual(len(result.errors), 1, result.errors)
+                        self.assertIn(f"{gpg_tool.KNOB}=1 but {', '.join(lacking)} not on PATH", result.errors[0][1])
+                    else:
+                        self.assertEqual(result.errors, [])
+                        self.assertEqual([reason for _, reason in result.skipped], [gpg_tool.reason(lacking)])
 
     def test_a_folder_that_cannot_run_the_stand_ins_fails_rather_than_reach_the_host_podman(self):
         """A noexec TMPDIR, modelled by a stand-in left without its execute bit: a shell would skip it and run the

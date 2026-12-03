@@ -20,9 +20,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "release"))
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import kms_import_key as kik  # noqa: E402
 import openpgp_sign as ops  # noqa: E402
+from gpg_tool import requires_gpg  # noqa: E402
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
@@ -90,7 +92,7 @@ else:
 PASSPHRASE = b"throwaway passphrase, 2026"
 
 
-@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+@requires_gpg("gpgconf")
 @unittest.skipIf(rsa is None, "needs python3-cryptography")
 class KmsImportKeyTest(unittest.TestCase):
     @classmethod

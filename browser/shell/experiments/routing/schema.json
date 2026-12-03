@@ -27,7 +27,18 @@
       { "name": "ruleFor", "type": "function", "async": true, "parameters": [{ "name": "url", "type": "string", "maxLength": 2048 }] },
       {
         "name": "openIn", "type": "function", "async": true,
-        "parameters": [{ "name": "profileId", "type": "integer" }, { "name": "url", "type": "string", "maxLength": 8192 }]
+        "parameters": [
+          { "name": "profileId", "type": "integer" },
+          { "name": "url", "type": "string", "maxLength": 8192 },
+          { "name": "path", "type": "string", "optional": true, "maxLength": 4096 }
+        ]
+      },
+      {
+        "name": "showRefusal", "type": "function", "async": true,
+        "parameters": [
+          { "name": "tabId", "type": "integer", "minimum": 0 },
+          { "name": "code", "type": "string", "pattern": "^[a-z][a-z-]{0,63}$" }
+        ]
       },
       {
         "name": "held", "type": "function", "async": true,
