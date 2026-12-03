@@ -163,7 +163,7 @@ BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE, codecs.BOM_UT
 CODING = re.compile(rb"^[ \t\f]*#.*?coding[:=]")
 # A requirement's whole logical line: the pin, then hashes only. Nothing else, so no per-requirement option such as
 # --config-settings or --global-option rides along (#1178).
-REQUIREMENT = re.compile(r"[A-Za-z0-9_.\-]+==[0-9A-Za-z.!+_\-]+(?:\s+--hash=sha256:[0-9a-f]{64})+")
+REQUIREMENT = re.compile(r"[A-Za-z0-9_.\-]+==[0-9A-Za-z.!+_\-]+(?: +--hash=sha256:[0-9a-f]{64})+")
 
 
 def requirements_text(data: bytes, name: str) -> str:
@@ -227,6 +227,7 @@ class OtherPinsTest(unittest.TestCase):
             "trailing text": last + b" x\n",
             "environment marker": real.replace(b"ruff==0.17.6 ", b'ruff==0.17.6;python_version>"3" ', 1),
             "no hash": b"ruff==0.17.6\n",
+            "tab before a hash": real.replace(b"ruff==0.17.6 ", b"ruff==0.17.6\t", 1),
         }
         for case, data in cases.items():
             with self.subTest(case):
