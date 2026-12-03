@@ -681,44 +681,34 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertIn("{ $entry }", line)
                 self.assertNotIn("nulavio vault", line)
 
-    def test_the_staging_refused_words_never_say_that_unmounting_alone_is_enough(self):
-        """#1121 review: "Move it away (or unmount it)" told the person that unmounting was enough. The folder under a
-        mount is a folder of the user's, which the launcher's undo takes for a protection's files and puts in P's place:
-        the words say to move away what is left there too. Nor do they say that nothing was changed (the helper's
-        `status` may have made P.vault 0700 first). The chooser's notice and the pages' error."""
+    def test_the_staging_refused_words_are_minimal_and_give_no_recipe_for_an_interrupted_protection(self):
+        """#1131 review, round 2. The words had grown a recipe for every rare state (retry after unmounting, compare the
+        two folders, put one in place of the other), and each step opened a new way to lose the profile's files or
+        P.vault: a stale undo over an older copy, a key file with no volume, a nonempty locked mount point (#1181). Now:
+        nothing was deleted and both were left; the steps (unmount first, move away and keep, try again; never
+        unmounting alone, #1121 review) only for an entry that no interrupted protection left; for an interrupted one,
+        move nothing and see the docs. The chooser's notice and the pages' error, in both locales."""
         said = {
-            "en-US": "If it is mounted, unmount it, then also move away and keep what is left at that path",
-            "pt-BR": "estiver montado, desmonte-o e mova também para outro lugar, sem apagar, o que ficar nesse caminho",
-        }
-        unsaid = {"en-US": ("or unmount it", "Nothing was changed"), "pt-BR": ("ou desmonte-o", "Nada foi alterado")}
-        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
-            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
-            notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
-            messages = json.loads(
-                (ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8")
-            )
-            for name, line in (("chooser", notice), ("pages", messages["err_staging_refused"]["message"])):
-                with self.subTest(locale, words=name):
-                    self.assertIn(said[locale], line)
-                    for words in unsaid[locale]:
-                        self.assertNotIn(words, line)
-
-    def test_the_staging_refused_words_cover_a_mounted_file_and_keep_an_entry_of_unknown_origin(self):
-        """#1121 review, round 2. "Move away the folder under it" missed a bind-mounted file: unmounted, a file is left
-        there, refused again. And "unless that folder holds this profile's files" let an older copy of the profile
-        stay, which the launcher's undo puts in P's place (#1131). The words say "a file or a folder", keep the entry
-        unless the person knows an interrupted protection left it, and say "keep it" (moved away, nothing is deleted).
-        The parenthesis that says what it is names something mounted there, a file too."""
-        said = {
-            "en-US": ("(a file or a folder)", "unless you know that an interrupted protection of this profile left it there",
-                      "Move it away, and keep it", "something mounted there"),
-            "pt-BR": ("(um arquivo ou uma pasta)", "a menos que você saiba que uma proteção deste perfil foi interrompida",
-                      "sem apagá-lo", "algo montado ali"),
+            "en-US": ("Nothing was deleted.", "was not recognized as this profile's files set aside by a protection, so "
+                      "Nulavio left both as they are.", "If no protection of this profile was interrupted, move ",
+                      " keep it, and ", "(if something is mounted there, unmount it first)."),
+            "pt-BR": ("Nada foi apagado.", "não foi reconhecido como o conjunto de arquivos deste perfil guardado à parte "
+                      "por uma proteção, então o Nulavio deixou os dois como estão.",
+                      "Se nenhuma proteção deste perfil foi interrompida, mova ", " guarde-o e ",
+                      "(se houver algo montado ali, desmonte-o antes)."),
         }  # fmt: skip
-        unsaid = {
-            "en-US": ("the folder under it", "holds this profile's files", "another user's or mounted"),
-            "pt-BR": ("a pasta que fica por baixo", "guarde os arquivos deste perfil", "outro usuário ou montada"),
+        interrupted = {
+            "en-US": "If one was, or you do not know, move nothing and see \u201cAn interrupted protection\u201d in "
+            "Nulavio's Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+            "pt-BR": "Se uma foi, ou se você não sabe, não mova nada e veja \u201cAn interrupted protection\u201d na "
+            "documentação do Vault do Nulavio (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
         }
+        unsaid = {
+            "en-US": ("place of the other", "which of the two", "compare", "or unmount it", "Nothing was changed",
+                      "can be used again", "is not this profile's files", "nulavio vault"),
+            "pt-BR": ("no lugar da outra", "qual das duas", "compare", "ou desmonte-o", "Nada foi alterado",
+                      "pode ser usado de novo", "não é o conjunto", "nulavio vault"),
+        }  # fmt: skip
         for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
             text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
             notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
@@ -729,6 +719,7 @@ class ChooserLaunchTest(unittest.TestCase):
                 with self.subTest(locale, words=name):
                     for words in said[locale]:
                         self.assertIn(words, line)
+                    self.assertTrue(line.endswith(interrupted[locale]), line)  # nothing after it: no retry promised
                     for words in unsaid[locale]:
                         self.assertNotIn(words, line)
 

@@ -41,18 +41,19 @@ MESSAGES = {
     "open, and nothing was changed. Close the profile's windows, then use it again",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
-    # What is at P.plaintext-migrating is not a protection's set-aside files (storage.UnsafeStaging, #1032): said with
+    # What is at P.plaintext-migrating is not taken for a protection's set-aside files (storage.UnsafeStaging, #1032): said with
     # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
-    # Unmounting alone is never said to be enough (#1121 review): what is under a mount (a folder, or a file under a
-    # bind-mounted one) is refused again, and a folder of the user's there is taken for a protection's by
-    # recover_interrupted(), which undoes it over P (#1131). So it is moved away and kept too, unless the person knows
-    # an interrupted protection left it: an older copy of the profile "holds this profile's files" as well (round 2).
-    # Moved away and kept, nothing is deleted. Not "nothing was changed" either: P.vault may have been made 0700 first
-    # (Container.check_root).
-    "staging-refused": "{entry} is {what}, not this profile's files set aside by a protection, so it is left as it is "
-    "and not used: move it away, and keep it, and the profile can be used again. If it is mounted, unmount it, then "
-    "also move away and keep what is left at that path (a file or a folder), unless you know that an interrupted "
-    "protection of this profile left it there",
+    # Minimal and safe (#1131 review, round 2): every recipe for the interrupted case (try again after unmounting it,
+    # compare the two folders, put one in place of the other) opened a new way to lose the profile's files or P.vault
+    # (a stale undo over an older copy, a key file with no volume, #1181). So the words say that nothing was deleted and
+    # both were left, give the steps only for an entry no protection made (unmounted first, then moved away and kept,
+    # never unmounting alone: #1121 review), and for an interrupted protection, or when the person does not know (round
+    # 3), say to move nothing and point to the docs, which say to leave everything in place and ask for help. "Not
+    # recognized as", never "is not": a folder refused beside a P that holds files may hold this profile's files.
+    "staging-refused": "nothing was deleted: {entry} is {what}, so it was not recognized as this profile's files set "
+    "aside by a protection, and Nulavio left both as they are. If no protection of this profile was interrupted, move "
+    "{entry} away, keep it, and try again (if something is mounted there, unmount it first). If one was, or you do not "
+    'know, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",

@@ -1201,6 +1201,45 @@ def _undo(path: Path, staging: Path) -> None:
     os.rename(staging, path)
 
 
+def _left_by_protection(path: Path, staging: Path) -> None:
+    """Refuse a P that no interrupted protection can have left beside its staged files (#1131). After its rename,
+    encrypt_existing() leaves P absent, as the volume's mount point (an empty folder once the volume is gone: a
+    reboot, an unmount by hand), or as its gocryptfs volume, which the caller has read from the mount table before
+    this is asked (`volume`). So a P that is no mount and holds files, or a file or a link at P, is not undone over:
+    the folder at the staging path is not a protection's (left under a file system once it was unmounted, made by a
+    restore, a sync tool or a script), or it is an older one beside a plain profile restored from a newer backup, and
+    the undo would delete P and put that folder in its place. Nor is an empty P of another user's (round 2): the mount
+    point is the launcher user's, and the undo deleted P.vault before it failed on that P. UnsafeStaging
+    ("staging-refused"), for the person to move
+    the entry away and keep it; P and the entry are left as they are. Also a session that an engine wrote into a P the
+    stop left absent or empty (#1033): no longer deleted once that engine is gone, refused as the rest.
+
+    A P that cannot be looked up or listed is "storage-failed", never taken for an empty one. Read with lstat, so a
+    link is seen as one (the undo's walk made the folder it leads to 0700 throughout, before its rename failed).
+
+    What it does not tell apart (#1181): a protected profile with no engine on it, locked or unlocked. Its P is the
+    volume or its empty mount point, what a genuine stop leaves too, so any folder of the user's at the staging path
+    beside it, one that no protection made or an older one beside a profile and P.vault restored together from a newer
+    backup, is still undone over, as on main: P.vault is deleted and that folder put at P."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise StorageError("storage-failed", f"{path.name} cannot be looked up ({type(exc).__name__})") from None
+    if not stat.S_ISDIR(st.st_mode):  # a link too: lstat
+        raise UnsafeStaging("a folder, while a file or a link is at the profile's own folder", staging)
+    if st.st_uid != os.getuid():  # the mount point is the launcher user's: Container.init() makes it (round 2)
+        raise UnsafeStaging("a folder, while the profile's own folder is another user's", staging)
+    try:
+        with os.scandir(path) as entries:
+            empty = next(entries, None) is None
+    except OSError as exc:
+        raise StorageError("storage-failed", f"{path.name} cannot be listed ({type(exc).__name__})") from None
+    if not empty:
+        raise UnsafeStaging("a folder, while the profile's own folder holds files", staging)
+
+
 def recover_interrupted(path: Path) -> str | None:
     """Finish or undo a migration that a crash, SIGKILL or power loss interrupted (audit V5).
 
@@ -1226,6 +1265,12 @@ def recover_interrupted(path: Path) -> str | None:
     refusal is the undo's ("storage-failed", _staged). Read
     with lstat: a link that leads nowhere is an entry there too, and the Shell's readers refuse it the same way. A
     look-up that fails for another reason than "not there" (EIO) is refused too, never taken for nothing there.
+
+    Nor is it undone over a P that no interrupted protection can have left (#1131, _left_by_protection): with no volume
+    of the protection's at P, a P that holds files, or a file or a link there, is refused ("staging-refused") once the
+    mount table and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
+    is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review), once the
+    engine's lock is read: an engine on P is "in-use" first, as on main (round 3).
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
@@ -1247,7 +1292,21 @@ def recover_interrupted(path: Path) -> str | None:
             return "finished"
         # The mount table before P/lock is read (#1043 review): with another file system at P, its lock is not this
         # profile's engine, and the refusal stays "storage-failed", which a lock request does not go on past.
-        volume = _protection_volume(Container(path))
+        # Read strictly (#1131 review): with no volume read at P, a P that holds files is refused as no protection's
+        # (_left_by_protection), so a table that cannot be read, taken for nothing at P, would read a copy killed midway,
+        # its volume still at P, as a foreign folder beside a profile. "storage-failed" instead, as in _staged; so is a P
+        # that is a link loop on Python 3.11 and 3.12 (RuntimeError), never a traceback. A table that cannot be read
+        # (OSError) is said only once the engine's lock is read (round 3): an engine on P is still "in-use", as on main,
+        # which a lock request and the watcher go on past to close the profile; with none, "storage-failed", no undo.
+        unread = None
+        try:
+            volume = _protection_volume(Container(path), strict=True)
+        except StorageError:  # another file system at P: its own words, not a failed look (a VaultError is a RuntimeError)
+            raise
+        except OSError as exc:
+            volume, unread = False, mount_check_failed(path.name, exc)
+        except RuntimeError as exc:
+            raise mount_check_failed(path.name, exc) from None
         try:
             pid = profile.Profile(name=path.name, path=path).running_pid(strict=True)
         except OSError as exc:
@@ -1258,6 +1317,10 @@ def recover_interrupted(path: Path) -> str | None:
             pid = None
         if pid:
             raise EngineOnProfile(pid)
+        if unread:
+            raise unread
+        if not volume:  # with the protection's volume at P, P is that volume, whatever it holds
+            _left_by_protection(path, staging)
         _undo(path, staging)
         return "undone"
     finally:
