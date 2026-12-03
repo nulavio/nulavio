@@ -163,7 +163,10 @@ BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE, codecs.BOM_UT
 CODING = re.compile(rb"^[ \t\f]*#.*?coding[:=]")
 # A requirement's whole logical line: the pin, then hashes only. Nothing else, so no per-requirement option such as
 # --config-settings or --global-option rides along (#1178). The version is a PEP 440 public one, in normal form.
-OPTION_NAME = re.compile(r"[^=\s]*")
+# A long option up to "=" or a space; a short one is its two characters, since pip takes "-iURL" as "-i URL".
+OPTION_NAME = re.compile(r"--[^=\s]*|-.?")
+# A failing line is named by its package only when it starts as a pin does; otherwise by its place among the requirements.
+PIN_NAME = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]{0,59})==")
 REQUIREMENT = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9_.\-]*[A-Za-z0-9])?==(?:[1-9][0-9]*!)?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*"
     r"(?:(?:a|b|rc)(?:0|[1-9][0-9]*))?(?:\.post(?:0|[1-9][0-9]*))?(?:\.dev(?:0|[1-9][0-9]*))?"
@@ -203,8 +206,8 @@ def requirement_problems(data: bytes, name: str) -> list[str]:
     if not requirements:
         problems.append(f"{name}: no requirement")
     problems += [
-        f"{name}: {re.match(r'[A-Za-z0-9._-]*', r.strip()).group()[:60] or 'a line'} is not a pin with hashes only"
-        for r in requirements
+        f"{name}: {pin.group(1) if (pin := PIN_NAME.match(r.strip())) else f'requirement {number}'} is not a pin with hashes only"
+        for number, r in enumerate(requirements, 1)
         if not REQUIREMENT.fullmatch(r.strip())
     ]
     return problems
@@ -216,7 +219,9 @@ class OtherPinsTest(unittest.TestCase):
         self.assertIn("fuzz.txt", [f.name for f in files])
         # Its sdist is pinned too, so wheels only: as a line pip reads, not text a comment could swallow (#1166).
         fuzz = ROOT / "requirements" / "fuzz.txt"
-        self.assertIn("--only-binary=:all:", pip_lines(requirements_text(fuzz.read_bytes(), fuzz.name)))
+        # Not assertIn: its message would print every line, values included (I3).
+        lines = pip_lines(requirements_text(fuzz.read_bytes(), fuzz.name))
+        self.assertTrue("--only-binary=:all:" in lines, "fuzz.txt: no --only-binary=:all: line")
         for path in files:
             self.assertEqual(requirement_problems(path.read_bytes(), path.name), [])
 
