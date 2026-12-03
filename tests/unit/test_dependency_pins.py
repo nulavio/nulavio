@@ -160,7 +160,8 @@ class OtherPinsTest(unittest.TestCase):
     def test_python_tools_are_pinned_with_hashes(self):
         files = sorted((ROOT / "requirements").glob("*.txt"))
         self.assertIn("fuzz.txt", [f.name for f in files])
-        self.assertIn("\n--only-binary=:all:\n", (ROOT / "requirements" / "fuzz.txt").read_text())  # its sdist is pinned too
+        # Its sdist is pinned too, so wheels only: as a line pip reads, not text a comment could swallow (#1166).
+        self.assertIn("--only-binary=:all:", pip_lines((ROOT / "requirements" / "fuzz.txt").read_text()))
         for path in files:
             requirements = pip_lines(path.read_text())
             # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
