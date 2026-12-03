@@ -163,8 +163,10 @@ BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE, codecs.BOM_UT
 CODING = re.compile(rb"^[ \t\f]*#.*?coding[:=]")
 # A requirement's whole logical line: the pin, then hashes only. Nothing else, so no per-requirement option such as
 # --config-settings or --global-option rides along (#1178). The version is a PEP 440 public one, in normal form.
+OPTION_NAME = re.compile(r"[^=\s]*")
 REQUIREMENT = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9_.\-]*==(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
+    r"[A-Za-z0-9](?:[A-Za-z0-9_.\-]*[A-Za-z0-9])?==(?:[1-9][0-9]*!)?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*"
+    r"(?:(?:a|b|rc)(?:0|[1-9][0-9]*))?(?:\.post(?:0|[1-9][0-9]*))?(?:\.dev(?:0|[1-9][0-9]*))?"
     r" +--hash=sha256:[0-9a-f]{64}(?:[ \t]+--hash=sha256:[0-9a-f]{64})*"
 )
 
@@ -177,9 +179,9 @@ def requirements_text(data: bytes, name: str) -> str:
     """
     if data.startswith(BOMS):
         raise AssertionError(f"{name}: starts with a byte order mark")
-    for line in data.split(b"\n")[:2]:
-        if CODING.match(line):
-            raise AssertionError(f"{name}: has a coding declaration: {line!r}")
+    for number, line in enumerate(data.split(b"\n")[:2], 1):
+        if CODING.match(line):  # the line itself stays out of the log: a comment may hold anything (I3)
+            raise AssertionError(f"{name}: has a coding declaration on line {number}")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -195,11 +197,16 @@ def requirement_problems(data: bytes, name: str) -> list[str]:
     # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
     # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
     options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
-    problems = [f"{name}: option {option}" for option in options if option != "--only-binary=:all:"]
+    # Only an option's name and a requirement's leading name reach the log, never a value such as a URL (I3).
+    problems = [f"{name}: option {OPTION_NAME.match(o).group()}" for o in options if o != "--only-binary=:all:"]
     requirements = [r for r in requirements if not r.lstrip().startswith("-")]
     if not requirements:
         problems.append(f"{name}: no requirement")
-    problems += [f"{name}: {r}" for r in requirements if not REQUIREMENT.fullmatch(r.strip())]
+    problems += [
+        f"{name}: {re.match(r'[A-Za-z0-9._-]*', r.strip()).group()[:60] or 'a line'} is not a pin with hashes only"
+        for r in requirements
+        if not REQUIREMENT.fullmatch(r.strip())
+    ]
     return problems
 
 
@@ -219,6 +226,7 @@ class OtherPinsTest(unittest.TestCase):
         actual = (ROOT / "requirements" / "dev.txt").read_bytes()
         self.assertEqual(requirement_problems(actual, "dev.txt"), [])
         pin, *hashes = next(r for r in pip_lines(actual.decode("utf-8")) if not r.startswith("-")).split()
+        hashes *= 2 if len(hashes) == 1 else 1  # the cases below need a second hash line, even for a one-hash pin
         real = f"# Development tools only.\n{pin} \\\n".encode() + b" \\\n".join(b"    " + h.encode() for h in hashes) + b"\n"
         self.assertEqual(requirement_problems(real, "dev.txt"), [])
         # pip parts the pin from its options at spaces, then reads the options with shlex: a tab before the first
@@ -240,6 +248,8 @@ class OtherPinsTest(unittest.TestCase):
             "environment marker": re.sub(rb"(==[^ ]+) ", rb'\1;python_version>"3" ', real, count=1),
             "no hash": pin.encode() + b"\n",
             "malformed version": real.replace(b"==", b"==0..", 1),
+            "version pip normalises": real.replace(b"==", b"==0", 1),
+            "name pip refuses": real.replace(b"==", b"-==", 1),
             "tab before the first hash": re.sub(rb"(==[^ ]+ \\\n) +", rb"\1\t", real, count=1),
         }
         for case, data in cases.items():
