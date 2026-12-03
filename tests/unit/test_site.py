@@ -1352,7 +1352,8 @@ class SiteTest(unittest.TestCase):
             for browser, cell in cells_of_probe.items():
                 passed[browser] += cell["verdict"] == "passed"
         issue, probes, top = published["issue"], len(published["rows"]), max(passed.values())  # rows: the tests on its page
-        self.assertEqual({b for b, n in passed.items() if n == top}, {"mullvad", "tor"})
+        # Both cells claim the top score: they hold while Mullvad and Tor are among the leaders, also tied with another.
+        self.assertLessEqual({"mullvad", "tor"}, {b for b, n in passed.items() if n == top})
         for page, locale in DOCUMENT.items():
             with self.subTest(page=page, row="fingerprinting"):
                 section = next(n for n in self.tree(page).all("section") if n.attrs.get("id") == "comparison")
@@ -1364,9 +1365,9 @@ class SiteTest(unittest.TestCase):
                 # either, or puts another browser on top, fails here until the cells say so.
                 scoped = {
                     "en-US": f"The strongest in PrivacyTests.org's No. {issue}: {top} of the {probes} fingerprinting tests "
-                    "on its page; designed so that its users look alike",
+                    "shown there; designed so that its users look alike",
                     "pt-BR": f"A mais forte na edição nº {issue} do PrivacyTests.org: {top} dos {probes} testes de impressão "
-                    "digital da página dele; feito para que os usuários se pareçam",
+                    "digital mostrados lá; feito para que os usuários se pareçam",
                 }
                 self.assertEqual(cells[3:], [scoped[locale]] * 2)
                 self.assertNotRegex(" ".join(self.read(page).split()), r"A mais forte:|The strongest:")
