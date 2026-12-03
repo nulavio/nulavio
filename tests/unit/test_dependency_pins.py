@@ -352,7 +352,7 @@ class WatcherTest(unittest.TestCase):
         self.assertIn(".github/workflows/ci.yml", checkout.sources)
         shipped = {(d.name, d.version) for d in found if d.ships}
         self.assertEqual(shipped, watch.locked_modules(ANDROID / "app" / "gradle.lockfile"))
-        self.assertIn(("org.bouncycastle:bcprov-jdk18on", "1.86"), shipped)
+        self.assertIn(("org.bouncycastle:bcprov-jdk18on", "1.87"), shipped)
         self.assertFalse(any(d.ships for d in found if d.name == "com.android.tools.build:gradle"))
         self.assertIn(("Bitnami", "gradle"), {(d.ecosystem, d.name) for d in found})
         pypi = {d.name: d.sources for d in found if d.ecosystem == "PyPI"}
@@ -375,7 +375,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_a_vulnerability_without_a_valid_exception_fails(self):
         net = FakeNet(
-            vulns={("Maven", "org.bouncycastle:bcprov-jdk18on", "1.86"): ["GHSA-test-0001"]}, details={"GHSA-test-0001": ADVISORY}
+            vulns={("Maven", "org.bouncycastle:bcprov-jdk18on", "1.87"): ["GHSA-test-0001"]}, details={"GHSA-test-0001": ADVISORY}
         )
         _, rows = watch.run(net, NOW, exceptions=[])
         failing = [r for r in rows if r.state == "fail"]
@@ -387,10 +387,10 @@ class WatcherTest(unittest.TestCase):
 
     def test_an_exception_covers_one_advisory_in_one_version_until_it_expires(self):
         net = FakeNet(
-            vulns={("Maven", "org.bouncycastle:bcprov-jdk18on", "1.86"): ["GHSA-test-0001"]}, details={"GHSA-test-0001": ADVISORY}
+            vulns={("Maven", "org.bouncycastle:bcprov-jdk18on", "1.87"): ["GHSA-test-0001"]}, details={"GHSA-test-0001": ADVISORY}
         )
         base = {"ecosystem": "Maven", "package": "org.bouncycastle:bcprov-jdk18on", "reason": "test", "until": "2026-12-31"}
-        accepted = {**base, "id": "CVE-2026-0001", "version": "1.86"}  # matched through an alias
+        accepted = {**base, "id": "CVE-2026-0001", "version": "1.87"}  # matched through an alias
         _, rows = watch.run(net, NOW, exceptions=[accepted])
         self.assertEqual([r.state for r in rows if r.check == "osv"], ["accepted"])
         self.assertEqual(watch.exit_status(rows), 0)
@@ -503,7 +503,7 @@ class WatcherTest(unittest.TestCase):
             watch.manifest_url("fedora:44")  # short names are ambiguous
 
     def test_one_source_down_does_not_hide_what_the_others_found(self):
-        vulnerable = {("Maven", "org.bouncycastle:bcprov-jdk18on", "1.86"): ["GHSA-test-0001"]}
+        vulnerable = {("Maven", "org.bouncycastle:bcprov-jdk18on", "1.87"): ["GHSA-test-0001"]}
         net = FakeNet(vulns=vulnerable, details={"GHSA-test-0001": ADVISORY}, down=[watch.AMO, "https://registry-1.docker.io/"])
         _, rows = watch.run(net, NOW, exceptions=[])
         states = sorted({(r.check, r.state) for r in rows if r.state in ("fail", "error")})
