@@ -4596,7 +4596,7 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(
             interrupted,
             'If one was, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation '
-            "(docs/architecture/vault-and-unlock.md)",
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)",
         )
         for words in ("not this profile's files", "place of the other", "which of the two", "can be used again"):
             self.assertNotIn(words, said)

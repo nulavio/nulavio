@@ -53,7 +53,7 @@ MESSAGES = {
     "staging-refused": "nothing was deleted: {entry} is {what}, so it was not recognized as this profile's files set "
     "aside by a protection, and Nulavio left both as they are. If no protection of this profile was interrupted, move "
     "{entry} away, keep it, and try again (if something is mounted there, unmount it first). If one was, move nothing "
-    'and see "An interrupted protection" in Nulavio\'s Vault documentation (docs/architecture/vault-and-unlock.md)',
+    'and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",
