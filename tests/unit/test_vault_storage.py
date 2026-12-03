@@ -3880,8 +3880,8 @@ class InterruptedMigrationTest(StorageCase):
         """#1033, window 1: an engine started on P (the Shell's profile menus read it as plain) has it open. The undo
         would delete P under it; it refuses, under the migration lock, and leaves everything as it is. Once the
         engine is gone, P holds what the session wrote, which no protection leaves at P: refused too (#1131), and both
-        are kept for the person. The undo deleted that session's files before. As the words say for an interrupted
-        protection (#1131 review), the person moves away, and keeps, what is at P, and the next use undoes it."""
+        are kept for the person. The undo deleted that session's files before. With what is at P moved away and kept,
+        the next use undoes it."""
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
         path.mkdir()  # the engine's new, empty profile
@@ -3913,13 +3913,14 @@ class InterruptedMigrationTest(StorageCase):
         self.assertFalse(os.path.lexists(self.staging(path)))
         self.assertEqual((kept / "session.txt").read_text(), "written by the session")
 
-    def test_a_refused_session_moved_away_as_the_words_say_gives_the_profile_its_files_back(self):
+    def test_a_refused_session_moved_away_lets_the_next_use_give_the_profile_its_files_back(self):
         """#1131 review: a genuine stop (P absent, or an empty P from inside init()/mount(): emptied here), then a
-        session an engine wrote into P, is refused once that engine is gone. The words say, for an interrupted
-        protection, to leave the set-aside folder and move away, and keep, what is at P (the folder, or only what it
-        holds). The next use then undoes the protection: P.vault, whose copy never completed, is deleted, and the
-        profile's own files are P again. The key file written before the stop (kill-before-volume) is not left behind,
-        where it would read the plain profile as protected."""
+        session an engine wrote into P, is refused once that engine is gone. Once what is at P is moved away and kept
+        (the folder, or only what it holds), the next use undoes the protection: P.vault, whose copy never completed,
+        is deleted, and the profile's own files are P again. The words do not name this step (round 1: beside an older
+        copy or a protected profile it is not safe, vault-and-unlock.md); the refusal keeps it possible. The key file
+        written before the stop (kill-before-volume) is not left behind, where it would read the plain profile as
+        protected."""
         for how in ("kill-after-rename", "kill-before-volume"):
             for move in ("the folder", "what it holds"):
                 with self.subTest(how, move=move):
@@ -4479,11 +4480,42 @@ class InterruptedMigrationTest(StorageCase):
         # volume's mount point once the volume is gone (unmounted by hand, a reboot): an empty folder, 0500. Undone.
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
-        subprocess.run(["fusermount3", "-u", str(path)], check=True, capture_output=True)
+        tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"  # as storage finds it (review)
+        subprocess.run([tool, "-u", str(path)], check=True, capture_output=True)  # by hand, not through storage
         self.assertEqual((list(path.iterdir()), stat.S_IMODE(os.stat(path).st_mode)), ([], 0o500))
         self.assertEqual(storage.recover_interrupted(path), "undone")
         self.assertFalse(os.path.lexists(self.staging(path)))
         self.assertFalse(storage.Container(path).root.exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_a_mount_table_that_cannot_be_read_at_the_undo_is_no_reason_to_take_the_copy_for_another_folder(self):
+        # #1131 review: the look for the protection's volume read the mount table leniently, so a table that could not be
+        # read there (ENOMEM) was taken for nothing at P. With the volume of a copy killed midway at P, the copied files
+        # then read as a P that holds files beside a foreign folder: "staging-refused", whose words say to move away the
+        # genuine staged copy. Read strictly, it is "storage-failed", and everything is left as it is.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
+        table = storage.mounted_paths(strict=True)  # the staging path's own looks read it as it is
+
+        def mountinfo_lines(*, strict=False):
+            if strict:
+                raise OSError(errno.ENOMEM, "Cannot allocate memory")
+            return []  # as paths.mountinfo_lines() reads a table it cannot read, leniently
+
+        with (
+            mock.patch.object(storage, "mounted_paths", lambda *, strict=False: table),
+            mock.patch.object(storage, "mountinfo_lines", mountinfo_lines),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            storage.recover_interrupted(path)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertNotIsInstance(ctx.exception, storage.UnsafeStaging)
+        self.assertIn("could not check whether profile 'work' is mounted", str(ctx.exception))
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))
+        self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertTrue(storage.Container(path).vault_path.exists())
+        self.assertEqual(storage.recover_interrupted(path), "undone")  # with the table read again
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
 
     def test_the_refusal_of_a_folder_beside_a_profile_that_holds_files_is_said_in_one_line(self):
@@ -4494,14 +4526,20 @@ class InterruptedMigrationTest(StorageCase):
         self.assertNotIn("\n", said)
         self.assertIn("is a folder, while the profile's own folder holds files, so it is not recognized as", said)
         self.assertIn("move it away, and keep it", said)
-        # #1131 review: that folder may be the profile's own files, set aside by a genuine stop, with a session an engine
-        # wrote into P since (#1033). Never said to be "not this profile's files", and the words say what to do then.
+        # #1131 review: that folder may hold this profile's files (an older copy, or what a genuine stop set aside, with a
+        # session an engine wrote into P since: #1033). Never said to be "not this profile's files"; round 1: both are
+        # kept, P as it is, and no step is named that has the undo put it in P's place (an older copy opened, or P.vault
+        # deleted beside a protected profile: #1181), nor that the profile "can be used again".
         self.assertNotIn("not this profile's files", said)
+        self.assertIn("nothing was deleted", said)
         self.assertIn(
-            "if a protection of this profile was interrupted, a folder there may be the profile's own files: do not move "
-            "it; move away, and keep, what is now at the profile's own folder",
+            "A folder there may hold this profile's files (an older copy, or what a stopped protection set aside): keep "
+            "it, keep the profile's own folder as it is, and look at which of the two holds the bookmarks and history you "
+            "use before you put one in place of the other",
             said,
         )
+        for words in ("do not move it", "what is now at the profile's own folder", "can be used again"):
+            self.assertNotIn(words, said)
 
     # -- #1069: the refusal names the entry, for the person to move it away ------------------------------------------
 
@@ -4615,14 +4653,14 @@ class InterruptedMigrationTest(StorageCase):
         # Container.check_root() may have made P.vault 0700 first.
         # Round 2: "the folder under it" missed a bind-mounted file (a file is left there, refused again), and "unless
         # that folder holds this profile's files" let an older copy of the profile stay, which the undo puts in P's
-        # place (#1131). What is left, a file or a folder, is moved away and kept, unless the person knows that an
-        # interrupted protection left it.
+        # place (#1131). What is left, a file or a folder, is moved away and kept; a folder may hold this profile's files,
+        # so both are kept, P as it is, until the person sees which holds what they use (#1131 review, round 1).
         said = vault_cli.staging_refused(self.tmp / "work.plaintext-migrating", "a mounted file system")
         self.assertNotIn("\n", said)
         self.assertIn("move it away, and keep it", said)
         self.assertNotIn("or unmount it", said)
         self.assertIn("unmount it, then also move away and keep what is left at that path (a file or a folder)", said)
-        self.assertIn("But if a protection of this profile was interrupted, a folder there may be the profile's own", said)
+        self.assertIn("A folder there may hold this profile's files", said)
         self.assertNotIn("the folder under it", said)
         self.assertNotIn("holds this profile's files", said)
         self.assertNotIn("nothing was changed", said)

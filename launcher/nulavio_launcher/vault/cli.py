@@ -47,16 +47,20 @@ MESSAGES = {
     # bind-mounted one) is refused again, and a folder of the user's there is taken for a protection's by
     # recover_interrupted(), which undoes it over P (#1131). So it is moved away and kept too (round 2).
     # Moved away and kept, nothing is deleted. Not "nothing was changed" either: P.vault may have been made 0700 first
-    # (Container.check_root). "Not recognized as", never "is not": a folder refused beside a P that holds files may be
-    # the profile's own files, set aside by a genuine stop, with a session an engine wrote into P since (#1033, #1131
-    # review). For that case the person leaves the folder and moves away (and keeps) what is at P instead: with P absent
-    # or empty, the next use undoes the protection, P.vault (no complete copy's) too, and puts the folder back as P.
-    "staging-refused": "{entry} is {what}, so it is not recognized as this profile's files set aside by a protection, "
-    "and it is left as it is and not used: move it away, and keep it, and the profile can be used again. If it is "
-    "mounted, unmount it, then also move away and keep what is left at that path (a file or a folder). But if a protection of "
-    "this profile was interrupted, a folder there may be the profile's own files: do not move it; move away, and keep, "
-    "what is now at the profile's own folder (files written there since), and the next use puts the set-aside files "
-    "back as the profile's folder",
+    # (Container.check_root), but nothing is deleted on any of these refusals. "Not recognized as", never "is not": a
+    # folder refused beside a P that holds files may hold this profile's files (an older copy beside a profile restored
+    # from a newer backup, or what a genuine stop set aside, with a session an engine wrote into P since: #1033). The
+    # words do not tell the person which to use, and name no step that has the undo put it back (#1131 review, round 1):
+    # moving P away lets the next use undo the protection over it, which opens an older copy, and beside a protected
+    # profile whose locked mount point holds files deletes P.vault, the encrypted profile (#1181). So both are kept, P
+    # as it is, until the person sees which holds the bookmarks and history in use (vault-and-unlock.md). Nor do they
+    # say that the profile can be used again: a file or a link at P, or P.vault beside it, may still stand in the way.
+    "staging-refused": "{entry} is {what}, so it is not recognized as this profile's files set aside by a protection; "
+    "it is left as it is and not used, and nothing was deleted: move it away, and keep it, then try again. If it is "
+    "mounted, unmount it, then also move away and keep what is left at that path (a file or a folder). A folder there "
+    "may hold this profile's files (an older copy, or what a stopped protection set aside): keep it, keep the "
+    "profile's own folder as it is, and look at which of the two holds the bookmarks and history you use before you "
+    "put one in place of the other",
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",

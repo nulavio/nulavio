@@ -707,13 +707,12 @@ class ChooserLaunchTest(unittest.TestCase):
         """#1121 review, round 2. "Move away the folder under it" missed a bind-mounted file: unmounted, a file is left
         there, refused again. And "unless that folder holds this profile's files" let an older copy of the profile
         stay, which the launcher's undo puts in P's place (#1131). The words say "a file or a folder", keep the entry
-        unless an interrupted protection left it (#1131 review: then they say what to do instead, below), and say "keep
-        it" (moved away, nothing is deleted). The parenthesis that says what it is names something mounted there, a
-        file too."""
+        unless it may hold this profile's files (#1131 review: then both are kept, below), and say "keep it" (moved
+        away, nothing is deleted). The parenthesis that says what it is names something mounted there, a file too."""
         said = {
-            "en-US": ("(a file or a folder)", "But if a protection of this profile was interrupted",
+            "en-US": ("(a file or a folder)", "A folder there may hold this profile's files",
                       "Move it away, and keep it", "something mounted there"),
-            "pt-BR": ("(um arquivo ou uma pasta)", "Mas, se uma proteção deste perfil foi interrompida",
+            "pt-BR": ("(um arquivo ou uma pasta)", "Uma pasta ali pode ter arquivos deste perfil",
                       "sem apagá-lo", "algo montado ali"),
         }  # fmt: skip
         unsaid = {
@@ -734,22 +733,31 @@ class ChooserLaunchTest(unittest.TestCase):
                         self.assertNotIn(words, line)
 
     def test_the_staging_refused_words_keep_a_protections_own_files_and_name_every_refused_kind(self):
-        """#1131 review. A genuine stop leaves P absent or empty; an engine may then write a session into P, and the
-        folder at the staging path, refused beside a P that holds files, is the profile's own files. The words never
-        say it "is not" the profile's files, and say what to do when a protection of this profile was interrupted:
-        leave that folder, move away and keep what is at the profile's folder now, and the next try puts the files
-        back. The kinds refused name a file or a link at the profile's own folder too (`what` of the launcher)."""
+        """#1131 review. A folder refused beside a P that holds files may hold this profile's files: an older copy beside
+        a profile restored from a newer backup, or what a genuine stop set aside, with a session an engine wrote into P
+        since. The words never say it "is not" the profile's files. Round 1: nor do they tell the person who remembers an
+        interrupted protection to move away what is at the profile's folder, which lets the next use put an older copy
+        in its place, or delete P.vault beside a protected profile (#1181): both are kept, the profile's folder as it
+        is, until the person sees which holds what they use. They promise no "can be used again" (a file at P still
+        stands in the way), and say that nothing was deleted. The kinds refused name a file or a link at the profile's
+        own folder too (`what` of the launcher)."""
         said = {
             "en-US": ("was not recognized as", "or a folder while the profile's own folder holds files or is a file or a link",
-                      "a folder there may be the profile's own files: do not move it; move away, and keep, what is now at "
-                      "the profile's own folder", "the set-aside files are put back as the profile's folder"),
+                      "nothing was deleted", "A folder there may hold this profile's files (an older copy, or what a "
+                      "stopped protection set aside): keep it, keep the profile's own folder as it is",
+                      "before you put one in place of the other"),
             "pt-BR": ("não foi reconhecido como",
                       "ou uma pasta enquanto a própria pasta do perfil tem arquivos ou é um arquivo ou um link",
-                      "uma pasta ali pode ser os próprios arquivos do perfil: não a mova; mova para outro lugar, sem "
-                      "apagar, o que estiver agora no lugar da pasta do perfil",
-                      "os arquivos guardados à parte voltam a ser a pasta do perfil"),
+                      "nada foi apagado", "Uma pasta ali pode ter arquivos deste perfil (uma cópia mais antiga, ou o que "
+                      "uma proteção interrompida guardou à parte): guarde-a, deixe a própria pasta do perfil como está",
+                      "antes de pôr uma no lugar da outra"),
         }  # fmt: skip
-        unsaid = {"en-US": ("is not this profile's files", "is not the profile's files"), "pt-BR": ("não é o conjunto",)}
+        unsaid = {
+            "en-US": ("is not this profile's files", "is not the profile's files", "do not move it",
+                      "what is now at the profile's own folder", "put back as the profile's folder", "can be used again"),
+            "pt-BR": ("não é o conjunto", "não a mova", "o que estiver agora no lugar da pasta do perfil",
+                      "voltam a ser a pasta do perfil", "pode ser usado de novo"),
+        }  # fmt: skip
         for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
             text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
             notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))

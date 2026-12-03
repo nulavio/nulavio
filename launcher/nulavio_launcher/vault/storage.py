@@ -1264,7 +1264,8 @@ def recover_interrupted(path: Path) -> str | None:
 
     Nor is it undone over a P that no interrupted protection can have left (#1131, _left_by_protection): with no volume
     of the protection's at P, a P that holds files, or a file or a link there, is refused ("staging-refused") once the
-    mount table and the engine's lock are read, and P and the entry are left as they are.
+    mount table and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
+    is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review).
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
@@ -1286,7 +1287,14 @@ def recover_interrupted(path: Path) -> str | None:
             return "finished"
         # The mount table before P/lock is read (#1043 review): with another file system at P, its lock is not this
         # profile's engine, and the refusal stays "storage-failed", which a lock request does not go on past.
-        volume = _protection_volume(Container(path))
+        # Read strictly (#1131 review): with no volume read at P, a P that holds files is refused as no protection's
+        # (_left_by_protection), so a table that cannot be read, taken for nothing at P, would read a copy killed midway,
+        # its volume still at P, as a foreign folder beside a profile. "storage-failed" instead, as in _staged; so is a P
+        # that is a link loop on Python 3.11 and 3.12 (RuntimeError), never a traceback.
+        try:
+            volume = _protection_volume(Container(path), strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise mount_check_failed(path.name, exc) from None
         try:
             pid = profile.Profile(name=path.name, path=path).running_pid(strict=True)
         except OSError as exc:
