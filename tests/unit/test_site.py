@@ -1332,8 +1332,8 @@ class SiteTest(unittest.TestCase):
                 fine = " ".join(next(n for n in vault.walk() if "fine" in n.classes()).text().split())
                 # The fine line carries C09's sentence on the system login, whole, with the empty keyring (U-T1).
                 empty = {
-                    "en-US": "no password at all if the keyring's password is empty",
-                    "pt-BR": "sem senha nenhuma se a senha do chaveiro for vazia",
+                    "en-US": "no password at all if the keyring's password is empty or automatic login leaves it unprotected",
+                    "pt-BR": "sem senha nenhuma se a senha do chaveiro for vazia ou o login automático o deixar desprotegido",
                 }
                 self.assertIn(empty[locale], fine)
                 sentence = next(s for s in re.split(r"(?<=\.) ", c09[1 if locale == "en-US" else 2]) if keyring[locale] in s)
