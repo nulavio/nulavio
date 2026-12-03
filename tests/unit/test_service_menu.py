@@ -162,14 +162,27 @@ function life({ hold = false, holdChecks = false } = {}) {
     refreshed: () => calls.some(call => call[0] === "refresh"),
     // The list changed while this page lives: the module's event, then the drawing it calls for.
     change: async list => { services = list; on.changed?.(); for (const fn of timers.splice(0)) { fn(); } await settle(); },
+    // The menu is built from the items the engine holds now (menuIds: the visible ones its contexts call for), then
+    // the page hears of it.
     show: async (contexts, { pageUrl = "https://news.example/", tabId = 1 } = {}) => {
       const drawn = ([id, m]) => id.startsWith(PREFIX) && m.visible && m.contexts.some(c => contexts.includes(c));
       const menuIds = [...menus].filter(drawn).map(([id]) => id);
       await on.shown?.({ contexts, pageUrl, menuIds }, { id: tabId, incognito: tabId === PRIVATE_TAB });
       await settle();
     },
+    // The list changes while a menu is open: the menu was built before the drawing the change calls for.
+    changeWhileShown: async (list, contexts) => {
+      services = list;
+      on.changed?.();
+      for (const fn of timers.splice(0)) { fn(); }
+      const drawn = ([id, m]) => id.startsWith(PREFIX) && m.visible && m.contexts.some(c => contexts.includes(c));
+      const menuIds = [...menus].filter(drawn).map(([id]) => id);
+      await on.shown?.({ contexts, pageUrl: "https://news.example/", menuIds }, { id: 1, incognito: false });
+      await settle();
+    },
     click: async id => {
-      on.clicked?.({ menuItemId: id, selectionText: "Olá", pageUrl: "https://news.example/a" }, { id: 1, incognito: false });
+      const info = { menuItemId: id, selectionText: "Olá", pageUrl: "https://news.example/a" };
+      await on.clicked?.(info, { id: 1, incognito: false }); // the listener's whole work, then the engine's turns
       await settle();
     },
   };
@@ -371,9 +384,8 @@ const out = {};
   const awake = life();
   await settle();
   await awake.show(["selection"]); // the drawing's own first menu
-  await awake.change([]);
   const before = awake.calls.length;
-  await awake.show(["selection"]);
+  await awake.changeWhileShown([], ["selection"]); // DeepL's item is in the open menu
   const removedAwake = awake.calls.slice(before).some(call => call[0] === "refresh");
   fresh([deepl]);
   life();
@@ -382,6 +394,29 @@ const out = {};
   const woken = life();
   await woken.show(["selection"]);
   out.empty = { ...none, removedAwake, removedAsleep: woken.refreshed(), held: held() };
+}
+
+// A menu with none of the services' items (a link's, or a page's with only a selection service): the drawing could
+// change nothing in it, so it is left alone, the Shell's own link items under the pointer included. The next menu
+// that shows a service's item is built from the items drawn, so it is left alone too.
+{
+  fresh([deepl]);
+  life();
+  await settle();
+  const woken = life();
+  await woken.show(["link"]); // wakes the page
+  const link = woken.refreshed();
+  await woken.show(["page"]);
+  const page = woken.refreshed();
+  await woken.show(["selection"]);
+  const later = woken.refreshed();
+  const awake = life();
+  await settle();
+  await awake.show(["selection"]);
+  await awake.change([deepl, { ...google, selection: false }]); // a page service added while the page lives
+  const before = awake.calls.length;
+  await awake.show(["link"]);
+  out.unaffected = { link, page, later, linkAfterChange: awake.calls.slice(before).some(call => call[0] === "refresh") };
 }
 
 console.log(JSON.stringify(out));
@@ -509,6 +544,17 @@ class ServiceMenuLivesTest(unittest.TestCase):
         self.assertTrue(empty["removedAwake"], empty)
         self.assertTrue(empty["removedAsleep"], empty)
         self.assertEqual(empty["held"], [], empty)
+
+    def test_a_menu_without_any_service_item_is_not_drawn_again(self):
+        unaffected = self.out["unaffected"]
+        # A link's menu that wakes the page, and a page's menu with only DeepL (a selection service): nothing shown in
+        # them was removed or made, so their items (the Shell's link items) are not replaced under the pointer.
+        self.assertFalse(unaffected["link"], unaffected)
+        self.assertFalse(unaffected["page"], unaffected)
+        # A selection menu after them is built from the drawn items: nothing to draw again.
+        self.assertFalse(unaffected["later"], unaffected)
+        # A service added while the page lives: a link's menu after it is left alone too.
+        self.assertFalse(unaffected["linkAfterChange"], unaffected)
 
     def test_overlapping_drawings_leave_only_the_latest_list(self):
         overlap = self.out["overlap"]

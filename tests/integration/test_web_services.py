@@ -637,7 +637,9 @@ class WebServicesTest(unittest.TestCase):
         self.assertTrue(harness.wait_until(lambda: listed() == ["google"], 10), listed())
         # Otherwise the change reached a live page, and this test would check nothing.
         self.assertEqual(self.m.chrome(stopped), "stopped", "the change woke the Shell's page")
-        # The menu wakes the page; the item the earlier page drew for DeepL is clicked if it is still there.
+        # The menu wakes the page, which draws the list as it is now: this same open menu is drawn again, without the
+        # item the earlier page drew for DeepL and with Google Translate's (CodeRabbit on #1153). A stale item's click
+        # sends nothing either way: tests/unit/test_service_menu.py.
         self.show("/service-links")
         self.m.execute(
             "const p = document.getElementById('text'); const r = document.createRange(); r.selectNodeContents(p);"
@@ -647,12 +649,17 @@ class WebServicesTest(unittest.TestCase):
         self.m.context_click("#text")
         self.assertTrue(harness.wait_until(self.m.menu_open, 10))
         shown = (first, self.m.chrome(DRAWN))  # for a failure's message: what the menus showed
-        activated = harness.wait_until(lambda: self.m.chrome(ACTIVATE, [deepl]), 5)
+
+        def labels() -> list[str]:
+            return sorted(label for _, label, hidden in self.m.chrome(DRAWN)["items"] if not hidden)
+
+        redrawn = harness.wait_until(lambda: self.m.menu_open() and labels() == [google], 10)
+        self.assertTrue(redrawn, (shown, self.m.menu_open(), self.m.chrome(DRAWN)))
         self.assertFalse(
-            harness.wait_until(lambda: self.m.chrome(GUARD_SEEN), 5),
-            f"the DeepL item sent to {self.m.chrome(GUARD_SEEN)}; shown: {shown}; now: {self.m.chrome(DRAWN)}",
+            harness.wait_until(lambda: self.m.chrome(GUARD_SEEN), 2),
+            f"the menu sent to {self.m.chrome(GUARD_SEEN)}; shown: {shown}; now: {self.m.chrome(DRAWN)}",
         )
-        clicked = (activated, shown, self.m.chrome(DRAWN))
+        clicked = (shown, self.m.chrome(DRAWN))
         self.assertEqual(self.m.chrome("return gBrowser.tabs.length;"), tabs, clicked)
         # The woken page drew the list as it is now: Google Translate's item only, which sends to Google Translate.
         self.m.chrome(CLOSE_MENU)

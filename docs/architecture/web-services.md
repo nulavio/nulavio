@@ -45,7 +45,7 @@ sends nothing, and never goes to the service now in its place. Each drawing firs
 web-services item the engine holds, an earlier page's included, read from the engine's own record of the add-on's
 items (`ExtensionMenus`, an engine module that the menus API uses; `test_web_services` test_08 checks it on the build) (#1145).
 The first menu shown after a drawing that removed or made an item is drawn again, since it may show the items from before it (the menu that woke the
-page shows an earlier page's), and a menu's items are checked in the drawings' queue, so a drawing never removes
+page shows an earlier page's), if it calls for a web-services item or shows one: a link's menu is left as it is. A menu's items are checked in the drawings' queue, so a drawing never removes
 them halfway through. A drawing with no service at all leaves an open menu, the assistant's item in it, as it is.
 
 Names are judged by their form, not resolved: a local host with a name that looks public is not recognised (S23).

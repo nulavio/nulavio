@@ -419,8 +419,11 @@ async function updateShownServices(info, tab) {
   // window is not drawn anywhere until it is made visible again here.
   const shown = [...serviceItems.keys()].filter(id => serviceItems.get(id).contexts.some(context => info.contexts.includes(context)));
   // Items made again since the last menu shown (a woken page's, or a changed list's): this menu may show the ones
-  // before (removed since, or an earlier page's state under the same id) and lack one added. It is drawn again.
-  let changed = serviceDrawn;
+  // before (removed since, or an earlier page's state under the same id) and lack one added. It is drawn again, but
+  // only if it calls for a service's item or shows one (menuIds: the items it was built with): a link's menu is left
+  // alone, the Shell's own items in it under the pointer.
+  const showsService = (info.menuIds ?? []).some(id => String(id).startsWith(SERVICE_MENU));
+  let changed = serviceDrawn && (shown.length > 0 || showsService);
   serviceDrawn = false;
   // Otherwise only an item whose state changes is updated, and the menu drawn again only then: an open menu drawn
   // again replaces its items under the pointer.
