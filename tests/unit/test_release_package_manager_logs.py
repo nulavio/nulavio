@@ -42,6 +42,8 @@ Mutations each test below must catch (rerun them after a change to the scripts):
  12. (#1102, round 3) EveryCallTest: dnf's stdout kept apart (`>"$dnf_out" 2>"$dnf_log"`) in a script other than
      check_rpm.sh, such as sign_repo.sh or make_rpm.sh; or check_rpm.sh's failure excerpt reduced to
      `tail -n 25 "$dnf_log"`, without its stdout
+ 13. (#1102, round 4) in this file's stand-ins: an exported shell function (`curl`, `sleep`), BASH_ENV, ENV or
+     TAR_OPTIONS from the shell reaching the scripts the cases run
 """
 
 from __future__ import annotations
@@ -273,6 +275,17 @@ def script(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+# What the host shell exports and would change the scripts under test (mutation 13): an exported function (`curl`,
+# `sleep`, `podman`) runs ahead of the stand-ins on PATH, BASH_ENV and ENV run code before the script, and TAR_OPTIONS
+# (--verbose) prints to stdout.
+HOST_KNOBS = ("BASH_ENV", "ENV", "TAR_OPTIONS")
+
+
+def host_environment() -> dict[str, str]:
+    return {name: value for name, value in os.environ.items()
+            if not name.startswith("BASH_FUNC_") and name not in HOST_KNOBS}  # fmt: skip
+
+
 class Stubs:
     """`podman` first on PATH, and the container's PATH: a stand-in apt-get and dnf, and the tools a failure needs."""
 
@@ -300,7 +313,7 @@ class Stubs:
 
     def env(self, **extra: str) -> dict[str, str]:
         self.log.write_text("")
-        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
+        return {**host_environment(), "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
                 "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), "STUB_LIB": str(ROOT / "tests" / "lib"),
                 "STUB_FAILS": "", "STUB_CUT": "",  # a mode exported in this shell is not the case's (mutation 11)
                 **extra}  # fmt: skip
@@ -776,6 +789,29 @@ class EveryCallTest(Retried):
 
 class StandInsTest(unittest.TestCase):
     """The stand-ins above work on any developer's machine, and leave nothing behind (mutation 6)."""
+
+    def test_the_host_shells_functions_and_knobs_do_not_reach_the_scripts(self):  # mutation 13
+        """Review of #1139, round 3: an exported `curl` or `sleep` function would run ahead of the stand-ins (a real
+        download, or a real wait), BASH_ENV runs code first, and TAR_OPTIONS=--verbose prints make_rpm.sh's archive."""
+        tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "bash_env").write_text("echo 'BASH_ENV ran'\n", encoding="ascii")
+        shell = {
+            "BASH_FUNC_curl%%": "() {  echo 'the host curl ran' >&2; return 7\n}",
+            "BASH_FUNC_sleep%%": "() {  echo 'the host sleep ran' >&2\n}",
+            "BASH_ENV": str(tmp / "bash_env"),
+            "TAR_OPTIONS": "--verbose",
+        }
+        cases = [
+            MakeRpmTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines"),
+            CheckPublishedDnfTest("test_unreachable_mirrors_fail_each_attempt_with_dnfs_own_lines"),
+            CheckPublishedDnfTest("test_an_install_prints_only_the_version"),
+        ]
+        result = unittest.TestResult()
+        with mock.patch.dict(os.environ, shell):
+            unittest.TestSuite(cases).run(result)
+        self.assertEqual((result.failures, result.errors), ([], []))
+        self.assertEqual(result.testsRun, len(cases))
 
     def test_a_python_whose_path_holds_a_space_runs_the_stand_ins(self):
         tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
