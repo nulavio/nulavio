@@ -141,7 +141,10 @@ class OtherPinsTest(unittest.TestCase):
         self.assertIn("\n--only-binary=:all:\n", (ROOT / "requirements" / "fuzz.txt").read_text())  # its sdist is pinned too
         for path in files:
             text = path.read_text()
-            requirements = [r for r in re.sub(r"\\\n\s*", " ", text).splitlines() if r.strip() and not r.lstrip().startswith("#")]
+            # Comment lines go first: pip ends a comment at its line even when it ends in a backslash, so joining
+            # first would hide the option on the next line inside the comment (#1166 check).
+            lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+            requirements = [r for r in re.sub(r"\\\n\s*", " ", "\n".join(lines)).splitlines() if r.strip()]
             # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
             # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
             options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
