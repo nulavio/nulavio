@@ -1608,6 +1608,71 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(len(table), 2)
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
 
+    def test_the_watcher_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_visible_at_its_folder(self):
+        # #1129: `nulavio vault autolock` on a profile whose P.vault is refused went on past the refusal and unmounted
+        # the top mount at P once its grace ended, the user's SSHFS too (started by hand there: the helper starts it
+        # only with the profile's own volume visible at P). It now follows the lock request's rule (#1111, option 2):
+        # a gocryptfs volume visible at P is unmounted, alone or over another file system, which stays; with anything
+        # else visible there, it stops at its start, unmounts nothing and leaves the folder's mode as it is.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        mounts = {  # what is at P: (rows, whether the watcher unmounts its top mount)
+            "SSHFS alone": ([b"36 35 0:99 / {P}" + sshfs], False),
+            "SSHFS over a gocryptfs volume": ([b"40 35 0:98 / {P}" + volume, b"41 40 0:99 / {P}" + sshfs], False),
+            "a gocryptfs volume alone": ([b"40 35 0:98 / {P}" + volume], True),
+            "a gocryptfs volume over SSHFS": ([b"36 35 0:99 / {P}" + sshfs, b"40 36 0:98 / {P}" + volume], True),
+        }
+        for number, (what, (rows, unmounts)) in enumerate(mounts.items()):
+            with self.subTest(what):
+                prof = self._refused_vault_folder(f"watched-{number}")
+                table = [row.replace(b"{P}", mount_field(prof.path)) for row in rows]
+                with self._mount_table(*table) as fusermount:
+                    outcome = profiles.autolock(prof, grace=0, poll=0.01)
+                    if unmounts:
+                        self.assertEqual(outcome, "unused")
+                        self.assertEqual(fusermount, [["-u", str(prof.path)]])  # once: the volume, not SSHFS
+                        self.assertEqual(storage.mountinfo_lines(), table[:-1])
+                    else:
+                        self.assertEqual(outcome, "other-file-system")
+                        self.assertEqual(fusermount, [])
+                        self.assertEqual(storage.mountinfo_lines(), table)
+                        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+
+    def test_the_watcher_with_its_vault_folder_refused_looks_at_its_folder_again_before_it_unmounts(self):
+        # #1129: a watcher already following the engine on a refused P.vault, with the volume alone at P when it
+        # started, unmounted whatever was at P once the engine was gone. When the volume was replaced by another file
+        # system meanwhile (unmounted and SSHFS mounted there), or covered by one, that file system went. The stack is
+        # read again before every unmount attempt (the lock request's guard, #1127): it stops and unmounts nothing.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        changes = {
+            "the volume replaced by SSHFS": lambda table, at: table.__setitem__(slice(None), [b"36 35 0:99 / " + at + sshfs]),
+            "SSHFS mounted over the volume": lambda table, at: table.append(b"41 40 0:99 / " + at + sshfs),
+        }
+        for number, (what, change) in enumerate(changes.items()):
+            with self.subTest(what):
+                prof = self._refused_vault_folder(f"replaced-{number}")
+                table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]  # the volume alone, when the watcher starts
+                looks = []
+
+                def running_pid(_prof, *, strict=False, table=table, looks=looks, change=change, prof=prof):
+                    looks.append(strict)
+                    if len(looks) == 1:
+                        return 4242  # the engine: the watcher follows it
+                    if len(looks) == 2:  # it exits, and the stack at P changes before the watcher unmounts
+                        change(table, mount_field(prof.path))
+                    return None
+
+                with (
+                    self._mount_table(live=table) as fusermount,
+                    mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+                ):
+                    outcome = profiles.autolock(prof, grace=5, poll=0.01)
+                self.assertEqual(outcome, "other-file-system")
+                self.assertEqual(fusermount, [])
+                self.assertIn(b"fuse.sshfs", table[-1])  # the user's SSHFS still mounted
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
+
     def test_nulavio_vault_lock_names_the_file_system_it_leaves_at_a_folder_whose_vault_folder_is_refused(self):
         # `nulavio vault lock` says every storage-failed in one generic line; this refusal names what is mounted at P,
         # so that the user can unmount it themselves (#1111). A type the table holds is said in printable ASCII only.
