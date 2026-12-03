@@ -12,13 +12,21 @@ here=$(cd "$(dirname "$0")" && pwd)
 lib=$(cd "$here/../../tests/lib" && pwd)
 image=${NULAVIO_CHECK_IMAGE:-$("$here/base_image.sh" fedora-build)}
 
+# dnf in the container retries a passing network error (retries=10, each try bounded by a 30 s timeout: the image's
+# defaults, made explicit) and, when it still fails, the check fails with dnf's own lines in the step's log, which say
+# which repository and why (#1102, as check_deb.sh does for apt since #1094).
 podman run --rm --security-opt label=disable -v "$here/sysdir_probe.py:/checks/sysdir_probe.py:ro" -v "$here/doctor_probe.py:/checks/doctor_probe.py:ro" -v "$here/updates_probe.sh:/checks/updates_probe.sh:ro" -v "$here/engine_lookup_probe.py:/checks/engine_lookup_probe.py:ro" -v "$lib:/checks/lib:ro" -v "$rpm:/pkg/nulavio.rpm:ro" "$image" bash -euc '
-    dnf -y -q install /pkg/nulavio.rpm >/dev/null
+    net=(--setopt=retries=10 --setopt=timeout=30)
+    dnf_log=$(mktemp)
+    dnf_out=$(mktemp)
+    dnf -y -q "${net[@]}" install /pkg/nulavio.rpm >"$dnf_out" 2>"$dnf_log" \
+        || { echo "the package could not be installed with dnf:"; cat "$dnf_out" "$dnf_log" | tail -n 25; exit 1; }
+    cat "$dnf_log" >&2  # its warnings, when it worked, stay in the log of the step, and its stdout out, as before #1102
     echo "installed: $(rpm -q nulavio)"
     # What the package recommends, as a desktop installs it with the package: each name is one Fedora has, and
     # the codec library the engine loads at run time is among them (#377).
-    rpm -q --recommends nulavio | xargs dnf -y -q install --setopt=install_weak_deps=False >/dev/null 2>&1 \
-        || { echo "a package nulavio recommends could not be installed"; exit 1; }
+    rpm -q --recommends nulavio | xargs dnf -y -q install --setopt=install_weak_deps=False "${net[@]}" >"$dnf_log" 2>&1 \
+        || { echo "a package nulavio recommends could not be installed:"; tail -n 25 "$dnf_log"; exit 1; }
     codecs=$(ls /usr/lib64/libavcodec.so.* 2>/dev/null | head -1)
     [ -n "$codecs" ] && echo "codec library: $(rpm -qf "$codecs")" || { echo "the recommended codec library was not installed"; exit 1; }
     rpm -V nulavio && echo "rpm -V: files as packaged"

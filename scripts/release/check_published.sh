@@ -41,9 +41,14 @@ reviewed_copy() {
 dnf_install() {
     local repo_copy
     repo_copy=$(reviewed_copy "$repo_file" "$repo/site/rpm/nulavio.repo") || { echo "$repo_copy"; return 0; }
+    # dnf retries a passing network error, as in sign_repo.sh; nothing is printed but the version, or why not: dnf's
+    # last lines join the attempt's line (#1102, as the APT check does since #1090).
     podman run --rm --security-opt label=disable -v "$repo_copy:/nulavio.repo:ro" "$fedora" bash -euc '
+        net=(--setopt=retries=10 --setopt=timeout=30)
+        dnf_log=$(mktemp)
         cp /nulavio.repo /etc/yum.repos.d/nulavio.repo
-        dnf -y -q --refresh install nulavio >/dev/null 2>&1 || { echo "dnf refused or failed"; exit 4; }
+        dnf -y -q --refresh "${net[@]}" install nulavio >"$dnf_log" 2>&1 \
+            || { echo "dnf refused or failed: $(tail -n 5 "$dnf_log")"; exit 4; }
         rpm -q --qf "%{VERSION}-%{RELEASE}\n" nulavio
     ' 2>&1 || true
     rm -f "$repo_copy"
