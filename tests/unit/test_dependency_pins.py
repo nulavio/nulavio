@@ -162,8 +162,11 @@ BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE, codecs.BOM_UT
 # \v, \f and \r, which the PEP's [ \t]* would not. Any such line is refused, whatever follows.
 CODING = re.compile(rb"^[ \t\f]*#.*?coding[:=]")
 # A requirement's whole logical line: the pin, then hashes only. Nothing else, so no per-requirement option such as
-# --config-settings or --global-option rides along (#1178).
-REQUIREMENT = re.compile(r"[A-Za-z0-9_.\-]+==[0-9A-Za-z.!+_\-]+ +--hash=sha256:[0-9a-f]{64}(?:[ \t]+--hash=sha256:[0-9a-f]{64})*")
+# --config-settings or --global-option rides along (#1178). The version is a PEP 440 public one, in normal form.
+REQUIREMENT = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_.\-]*==(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
+    r" +--hash=sha256:[0-9a-f]{64}(?:[ \t]+--hash=sha256:[0-9a-f]{64})*"
+)
 
 
 def requirements_text(data: bytes, name: str) -> str:
@@ -211,8 +214,12 @@ class OtherPinsTest(unittest.TestCase):
             self.assertEqual(requirement_problems(path.read_bytes(), path.name), [])
 
     def test_pin_check_refuses_what_pip_would_read_differently(self):
-        # Each case on a copy of the real dev.txt: pip would read an index, a build setting or a hidden line (#1178).
-        real = (ROOT / "requirements" / "dev.txt").read_bytes()
+        # Each case on dev.txt's own pin and hashes, laid out as pip-compile and Dependabot write them (so a
+        # reformatted dev.txt leaves the cases valid): pip would read an index, a build setting or a hidden line (#1178).
+        actual = (ROOT / "requirements" / "dev.txt").read_bytes()
+        self.assertEqual(requirement_problems(actual, "dev.txt"), [])
+        pin, *hashes = next(r for r in pip_lines(actual.decode("utf-8")) if not r.startswith("-")).split()
+        real = f"# Development tools only.\n{pin} \\\n".encode() + b" \\\n".join(b"    " + h.encode() for h in hashes) + b"\n"
         self.assertEqual(requirement_problems(real, "dev.txt"), [])
         # pip parts the pin from its options at spaces, then reads the options with shlex: a tab before the first
         # hash leaves that hash inside the pin, a tab between later hashes is read as a space.
@@ -231,7 +238,8 @@ class OtherPinsTest(unittest.TestCase):
             "option between hashes": real.replace(b" \\\n", b" --global-option=x \\\n", 1),
             "trailing text": last + b" x\n",
             "environment marker": re.sub(rb"(==[^ ]+) ", rb'\1;python_version>"3" ', real, count=1),
-            "no hash": b"ruff==0.17.6\n",
+            "no hash": pin.encode() + b"\n",
+            "malformed version": real.replace(b"==", b"==0..", 1),
             "tab before the first hash": re.sub(rb"(==[^ ]+ \\\n) +", rb"\1\t", real, count=1),
         }
         for case, data in cases.items():
