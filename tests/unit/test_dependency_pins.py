@@ -4,6 +4,7 @@ the watcher's and the Gradle review's network calls are replaced by fakes."""
 
 from __future__ import annotations
 
+import codecs
 import copy
 import datetime
 import hashlib
@@ -156,24 +157,81 @@ def pip_lines(text: str) -> list[str]:
     return [stripped for line in joined if (stripped := COMMENT.sub("", line).strip())]
 
 
+BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE, codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE)
+# PEP 263, without the name part: pip's auto_decode takes `coding[:=]\s*name` from a "#" line, and its \s also takes
+# \v, \f and \r, which the PEP's [ \t]* would not. Any such line is refused, whatever follows.
+CODING = re.compile(rb"^[ \t\f]*#.*?coding[:=]")
+# A requirement's whole logical line: the pin, then hashes only. Nothing else, so no per-requirement option such as
+# --config-settings or --global-option rides along (#1178).
+REQUIREMENT = re.compile(r"[A-Za-z0-9_.\-]+==[0-9A-Za-z.!+_\-]+(?:\s+--hash=sha256:[0-9a-f]{64})+")
+
+
+def requirements_text(data: bytes, name: str) -> str:
+    """A requirements file as text, only when pip and this test read the same text from it (#1178).
+
+    pip decodes by a BOM or a coding declaration in the first two lines, so a file with either could hold lines
+    that pip reads and a UTF-8 reading does not see, such as a UTF-7 "+AAo-" newline before an --index-url.
+    """
+    if data.startswith(BOMS):
+        raise AssertionError(f"{name}: starts with a byte order mark")
+    for line in data.split(b"\n")[:2]:
+        if CODING.match(line):
+            raise AssertionError(f"{name}: has a coding declaration: {line!r}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise AssertionError(f"{name}: not UTF-8: {error}") from None
+
+
+def requirement_problems(data: bytes, name: str) -> list[str]:
+    """What keeps a requirements file from pinning every package by version and hash alone; empty when nothing."""
+    try:
+        requirements = pip_lines(requirements_text(data, name))
+    except AssertionError as error:
+        return [str(error)]
+    # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
+    # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
+    options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
+    problems = [f"{name}: option {option}" for option in options if option != "--only-binary=:all:"]
+    requirements = [r for r in requirements if not r.lstrip().startswith("-")]
+    if not requirements:
+        problems.append(f"{name}: no requirement")
+    problems += [f"{name}: {r}" for r in requirements if not REQUIREMENT.fullmatch(r.strip())]
+    return problems
+
+
 class OtherPinsTest(unittest.TestCase):
     def test_python_tools_are_pinned_with_hashes(self):
         files = sorted((ROOT / "requirements").glob("*.txt"))
         self.assertIn("fuzz.txt", [f.name for f in files])
         # Its sdist is pinned too, so wheels only: as a line pip reads, not text a comment could swallow (#1166).
-        self.assertIn("--only-binary=:all:", pip_lines((ROOT / "requirements" / "fuzz.txt").read_text()))
+        fuzz = ROOT / "requirements" / "fuzz.txt"
+        self.assertIn("--only-binary=:all:", pip_lines(requirements_text(fuzz.read_bytes(), fuzz.name)))
         for path in files:
-            requirements = pip_lines(path.read_text())
-            # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
-            # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
-            options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
-            self.assertLessEqual(set(options), {"--only-binary=:all:"}, path.name)
-            requirements = [r for r in requirements if not r.lstrip().startswith("-")]
-            self.assertTrue(requirements, path.name)
-            for requirement in requirements:
-                self.assertRegex(
-                    requirement, r"^[A-Za-z0-9_.\-]+==\S+ .*--hash=sha256:[0-9a-f]{64}", f"{path.name}: {requirement}"
-                )
+            self.assertEqual(requirement_problems(path.read_bytes(), path.name), [])
+
+    def test_pin_check_refuses_what_pip_would_read_differently(self):
+        # Each case on a copy of the real dev.txt: pip would read an index, a build setting or a hidden line (#1178).
+        real = (ROOT / "requirements" / "dev.txt").read_bytes()
+        self.assertEqual(requirement_problems(real, "dev.txt"), [])
+        last = real.rstrip(b"\n")
+        cases = {
+            "BOM": codecs.BOM_UTF8 + real,
+            "UTF-16 BOM": codecs.BOM_UTF16_LE + real.decode("utf-8").encode("utf-16-le"),
+            "UTF-7 coding line": b"# -*- coding: utf-7 -*-\n" + last + b" +AAo---index-url https://x/simple\n",
+            "coding as line 2": b"#\n# vim: set fileencoding=utf-7 :\n" + real,
+            "coding after a vertical tab": b"# coding:\x0butf-7\n" + real,
+            "not UTF-8": real + b"# \xff\n",
+            "trailing option": last + b" --config-settings=x=y\n",
+            "option between hashes": real.replace(b" \\\n", b" --global-option=x \\\n", 1),
+            "trailing text": last + b" x\n",
+            "environment marker": real.replace(b"ruff==0.17.6 ", b'ruff==0.17.6;python_version>"3" ', 1),
+            "no hash": b"ruff==0.17.6\n",
+        }
+        for case, data in cases.items():
+            with self.subTest(case):
+                self.assertNotEqual(data, real)
+                self.assertNotEqual(requirement_problems(data, "dev.txt"), [])
 
     def test_actions_carry_their_version_next_to_the_sha(self):
         # Dependabot keeps "# vX.Y.Z" current; the watcher needs it to look up advisories.
