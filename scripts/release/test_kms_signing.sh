@@ -57,14 +57,21 @@ NULAVIO_KMS_KEY_ID=alias/nulavio-test NULAVIO_PUBLIC_KEY="$work/key.asc" NULAVIO
     "$repo_root/scripts/release/sign_repo.sh" "$work/packages" "$work/repo" "$fpr" >/dev/null
 
 # When dnf refuses (the altered copy expects it), its own lines go to stderr, so the log says why; the result
-# stays "refused" (#1102).
+# stays "refused" with status 3, which only dnf's refusal gives: a log that cannot be opened ends before dnf runs
+# with another status, and a failed excerpt does not change it (#1102).
 install_from() {
     podman run --rm --security-opt label=disable -v "$1:/repo:ro" "$image" bash -euc '
         printf "%s\n" "[kms-test]" "name=KMS signing test" "baseurl=file:///repo" "gpgcheck=1" "repo_gpgcheck=1" \
             "gpgkey=file:///repo/nulavio-packages.asc" >/etc/yum.repos.d/kms-test.repo
         dnf_log=$(mktemp)
-        dnf -y -q --disablerepo="*" --enablerepo=kms-test install nulavio-kms-test >"$dnf_log" 2>&1 \
-            || { echo refused; echo "test_kms_signing: dnf refused:" >&2; tail -n 25 "$dnf_log" >&2; exit 3; }
+        exec 3>"$dnf_log"
+        status=0
+        dnf -y -q --disablerepo="*" --enablerepo=kms-test install nulavio-kms-test >&3 2>&3 || status=$?
+        if ((status)); then
+            echo refused
+            { echo "test_kms_signing: dnf refused:"; tail -n 25 "$dnf_log"; } >&2 || true
+            exit 3
+        fi
         rpmkeys --checksig /repo/x86_64/*.rpm | grep -q "digests signatures OK" || { echo "bad package signature"; exit 4; }
         echo installed
     '
@@ -74,7 +81,9 @@ result=$(install_from "$work/repo" || true)
 
 cp -a "$work/repo" "$work/tampered"
 sed -i 's|<revision>|<revision>1|' "$work/tampered/repodata/repomd.xml"
-result=$(install_from "$work/tampered" || true)
-[[ $result == refused ]] || { echo "test_kms_signing: a repository with altered metadata was accepted ($result)" >&2; exit 1; }
+status=0
+result=$(install_from "$work/tampered") || status=$?
+[[ $result == refused && $status == 3 ]] \
+    || { echo "test_kms_signing: a repository with altered metadata was not refused by dnf ($result, status $status)" >&2; exit 1; }
 
 echo "signed through sign_repo.sh and a stand-in KMS: dnf installs it with both checks on and refuses tampered metadata"

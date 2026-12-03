@@ -49,6 +49,9 @@ Mutations each test below must catch (rerun them after a change to the scripts):
  14. (#1102, option (a)) test_signed_repo.sh or test_kms_signing.sh: the refusal's dnf output sent to /dev/null again,
      its tail dropped or printed on stdout (where it changes the "refused" result), its output printed when the
      install works, or a retry added to the install whose refusal is the check
+ 15. (#1102, option (a), round 1) the same two scripts: a log that cannot be made or opened counted as dnf's
+     refusal (status 3 or "refused" without dnf running), a failed excerpt changing the refusal's status 3, or a
+     caller taking any failure of the tampered install as the refusal
 """
 
 from __future__ import annotations
@@ -540,9 +543,19 @@ class RefusalReasonTest(Retried):
         function = re.search(r"^install_from\(\) \{\n.*?^\}$", text, re.MULTILINE | re.DOTALL)
         self.assertTrue(function, name)
         env = self.stubs.env(STUB_CUT=f"{repo_line}|dnf", **extra)
-        driver = 'set -euo pipefail; image=$1; work=$2; eval "$3"; install_from "$work/repo"'
-        return subprocess.run(["bash", "-c", driver, "bash", FEDORA, str(self.stubs.tmp), function.group()], env=env,
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60, check=False)  # fmt: skip
+        # The function in a script file of its own, run by path with its arguments: no eval (I4).
+        driver = self.stubs.tmp / f"drive-{name}"
+        driver.write_text(f'set -euo pipefail\nimage=$1\nwork=$2\n{function.group()}\ninstall_from "$work/repo"\n')
+        return subprocess.run(["bash", str(driver), FEDORA, str(self.stubs.tmp)], env=env, capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL, timeout=60, check=False)  # fmt: skip
+
+    def broken(self, tool: str, body: str = "import sys\nsys.exit(1)\n") -> None:
+        """The jail's `tool` replaced by `body` until the test ends; by default it fails (a full disk, a read error)."""
+        link = self.stubs.jail / tool
+        real = os.readlink(link)
+        link.unlink()
+        script(link, body)
+        self.addCleanup(lambda: (link.unlink(), link.symlink_to(real)))
 
     def test_a_refusal_says_why_on_stderr_and_stays_refused(self):  # mutation 14
         for name, said, repo_line, _ in self.SCRIPTS:
@@ -557,6 +570,36 @@ class RefusalReasonTest(Retried):
                 self.assertEqual(dnf_options(calls[0]), {})  # no retry: the refusal is what the test checks
                 self.assertEqual(self.stubs.calls("checksig"), [])  # nothing past the refusal ran
                 assert_only_stand_ins(self, self.stubs)
+
+    def test_a_log_that_cannot_be_made_or_opened_is_no_refusal(self):  # mutation 15
+        for case, body in (("mktemp fails", "import sys\nsys.exit(1)\n"),
+                           ("the log cannot be opened", f"print({str(self.stubs.tmp / 'missing' / 'log')!r})\n")):  # fmt: skip
+            self.broken("mktemp", body)
+            for name, said, repo_line, _ in self.SCRIPTS:
+                with self.subTest(case, script=name):
+                    run = self.install_from(name, repo_line)
+                    self.assertNotIn(run.returncode, (0, 3), run.stdout + run.stderr)
+                    self.assertEqual(run.stdout, "")  # never "refused"
+                    self.assertNotIn(said, run.stderr)
+                    self.assertEqual(self.stubs.calls("dnf"), [])
+            self.doCleanups()
+
+    def test_a_refusal_whose_excerpt_fails_stays_refused(self):  # mutation 15
+        self.broken("tail")
+        for name, said, repo_line, _ in self.SCRIPTS:
+            with self.subTest(script=name):
+                run = self.install_from(name, repo_line)
+                self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+                self.assertEqual(run.stdout, "refused\n")
+                self.assertIn(said, run.stderr)
+
+    def test_the_callers_take_only_status_3_as_dnf_refusing(self):  # mutation 15
+        signed = (RELEASE / "test_signed_repo.sh").read_text(encoding="utf-8")
+        self.assertIn('install_from "$work/tampered" || status=$?', signed)
+        self.assertIn("elif ((status != 3)); then", signed)
+        kms = (RELEASE / "test_kms_signing.sh").read_text(encoding="utf-8")
+        self.assertIn('result=$(install_from "$work/tampered") || status=$?', kms)
+        self.assertIn("[[ $result == refused && $status == 3 ]]", kms)
 
     def test_an_install_prints_only_its_result(self):  # mutation 14
         for name, said, repo_line, installed in self.SCRIPTS:
@@ -796,7 +839,7 @@ class EveryCallTest(Retried):
              ("scripts/release/test_update_key.sh", 1), ("scripts/release/check_published.sh", 4))  # fmt: skip
     # Out of scope (#1094): the install whose refusal is what the test checks (it says why with no retry, which
     # RefusalReasonTest covers), and a removal from the local database.
-    EXPECTED_REFUSAL = '--enablerepo=kms-test install nulavio-kms-test >"$dnf_log" 2>&1 \\'
+    EXPECTED_REFUSAL = "--enablerepo=kms-test install nulavio-kms-test >&3 2>&3 || status=$?"
     # Out of scope (#1102): test_update_key.sh's installs after its tools, which are what it checks, and a line of its
     # output that names a manual dnf upgrade.
     NOT_CALLS = (

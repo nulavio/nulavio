@@ -45,13 +45,20 @@ sed -e 's|^baseurl=.*|baseurl=file:///repo|' -e 's|^gpgkey=.*|gpgkey=file:///rep
 echo "signed with throwaway key ${fpr: -16}"
 
 # When dnf refuses (the tampered case expects it), its own lines go to stderr, so the log says why; the result
-# stays "refused" (#1102).
+# stays "refused" with status 3, which only dnf's refusal gives: a log that cannot be opened ends before dnf runs
+# with another status, and a failed excerpt does not change it (#1102).
 install_from() {
     podman run --rm --security-opt label=disable -v "$1:/repo:ro" -v "$work/nulavio.repo:/nulavio.repo:ro" "$image" bash -euc '
         cp /nulavio.repo /etc/yum.repos.d/
         dnf_log=$(mktemp)
-        dnf -y -q install nulavio >"$dnf_log" 2>&1 \
-            || { echo "refused"; echo "test_signed_repo: dnf refused:" >&2; tail -n 25 "$dnf_log" >&2; exit 3; }
+        exec 3>"$dnf_log"
+        status=0
+        dnf -y -q install nulavio >&3 2>&3 || status=$?
+        if ((status)); then
+            echo "refused"
+            { echo "test_signed_repo: dnf refused:"; tail -n 25 "$dnf_log"; } >&2 || true
+            exit 3
+        fi
         rpm -K /repo/x86_64/nulavio-*.rpm | grep -q "signatures OK" && echo "installed with verified signatures"
     '
 }
@@ -59,8 +66,13 @@ install_from "$work/repo"
 
 cp -a "$work/repo" "$work/tampered"
 sed -i 's|</repomd>| </repomd>|' "$work/tampered/repodata/repomd.xml"
-if install_from "$work/tampered"; then
+status=0
+install_from "$work/tampered" || status=$?
+if ((status == 0)); then
     echo "FAIL: a tampered repository was accepted" >&2
+    exit 1
+elif ((status != 3)); then
+    echo "FAIL: the tampered install ended with status $status before dnf could refuse it" >&2
     exit 1
 fi
 echo "tampered metadata: refused"
