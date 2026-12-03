@@ -1201,6 +1201,39 @@ def _undo(path: Path, staging: Path) -> None:
     os.rename(staging, path)
 
 
+def _left_by_protection(path: Path, staging: Path) -> None:
+    """Refuse a P that no interrupted protection can have left beside its staged files (#1131). After its rename,
+    encrypt_existing() leaves P absent, as the volume's mount point (an empty folder once the volume is gone: a
+    reboot, an unmount by hand), or as its gocryptfs volume, which the caller has read from the mount table before
+    this is asked (`volume`). So a P that is no mount and holds files, or a file or a link at P, is not undone over:
+    the folder at the staging path is not a protection's (left under a file system once it was unmounted, made by a
+    restore, a sync tool or a script), or it is an older one beside a plain profile restored from a newer backup, and
+    the undo would delete P and put that folder in its place. UnsafeStaging ("staging-refused"), for the person to move
+    the entry away and keep it; P and the entry are left as they are. Also a session that an engine wrote into a P the
+    stop left absent or empty (#1033): no longer deleted once that engine is gone, refused as the rest.
+
+    A P that cannot be looked up or listed is "storage-failed", never taken for an empty one. Read with lstat, so a
+    link is seen as one (the undo's walk made the folder it leads to 0700 throughout, before its rename failed).
+
+    What it does not tell apart: a protected profile and its P.vault restored together beside an older staged folder,
+    whose empty mount point is what a genuine stop leaves too."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise StorageError("storage-failed", f"{path.name} cannot be looked up ({type(exc).__name__})") from None
+    if not stat.S_ISDIR(st.st_mode):  # a link too: lstat
+        raise UnsafeStaging("a folder, while a file or a link is at the profile's own folder", staging)
+    try:
+        with os.scandir(path) as entries:
+            empty = next(entries, None) is None
+    except OSError as exc:
+        raise StorageError("storage-failed", f"{path.name} cannot be listed ({type(exc).__name__})") from None
+    if not empty:
+        raise UnsafeStaging("a folder, while the profile's own folder holds files", staging)
+
+
 def recover_interrupted(path: Path) -> str | None:
     """Finish or undo a migration that a crash, SIGKILL or power loss interrupted (audit V5).
 
@@ -1226,6 +1259,10 @@ def recover_interrupted(path: Path) -> str | None:
     refusal is the undo's ("storage-failed", _staged). Read
     with lstat: a link that leads nowhere is an entry there too, and the Shell's readers refuse it the same way. A
     look-up that fails for another reason than "not there" (EIO) is refused too, never taken for nothing there.
+
+    Nor is it undone over a P that no interrupted protection can have left (#1131, _left_by_protection): with no volume
+    of the protection's at P, a P that holds files, or a file or a link there, is refused ("staging-refused") once the
+    mount table and the engine's lock are read, and P and the entry are left as they are.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
@@ -1258,6 +1295,8 @@ def recover_interrupted(path: Path) -> str | None:
             pid = None
         if pid:
             raise EngineOnProfile(pid)
+        if not volume:  # with the protection's volume at P, P is that volume, whatever it holds
+            _left_by_protection(path, staging)
         _undo(path, staging)
         return "undone"
     finally:

@@ -458,7 +458,7 @@
   "err_failed": {"message": "That did not work. Nothing was changed."},
   "err_bad_request": {"message": "That request was not valid. Nothing was changed."},
   "err_storage_failed": {"message": "The profile's encrypted storage could not be opened. Nothing was changed."},
-  "err_staging_refused": {"message": "Beside this profile's folder, an entry with the folder's name and .plaintext-migrating at the end is not the profile's files set aside by a protection (it is a file, a link, another user's folder, or something mounted there), so it was left as it is and not used. Move it away, and keep it, then try again. If it is mounted, unmount it, then also move away and keep what is left at that path (a file or a folder), unless you know that an interrupted protection of this profile left it there."},
+  "err_staging_refused": {"message": "Beside this profile's folder, an entry with the folder's name and .plaintext-migrating at the end is not the profile's files set aside by a protection (it is a file, a link, another user's folder, something mounted there, or a folder while the profile's own folder holds files), so it was left as it is and not used. Move it away, and keep it, then try again. If it is mounted, unmount it, then also move away and keep what is left at that path (a file or a folder), unless you know that an interrupted protection of this profile left it there."},
   "err_wrong_container": {"message": "This key file belongs to another profile. Nothing was opened."},
   "err_not_encrypted": {"message": "That profile is not protected."},
   "err_damaged_envelope": {"message": "The profile's key file is damaged. Use the recovery code."},

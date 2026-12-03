@@ -560,7 +560,7 @@ export async function beforeLaunch(document, profile) {
           return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
         }
         if (e?.code === "staging-refused") {
-          return await stagingRefused(document, profile); // a folder of another user's, or a mount (#1069)
+          return await stagingRefused(document, profile); // a folder of another user's, a mount (#1069), or beside a P with files (#1131)
         }
         // It could not be settled (another file system at P, say).
         return await noticeDialog(document, t("migrating-headline"), t("migrating"));
