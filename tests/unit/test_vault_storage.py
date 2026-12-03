@@ -4479,6 +4479,36 @@ class InterruptedMigrationTest(StorageCase):
                     self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o500)
                 self.assertTrue(staging.is_dir())
 
+    def test_an_empty_profile_folder_of_another_users_is_not_undone_over(self):
+        # #1131 review, round 2: an empty P was taken for the mount point a protection leaves, whoever owned it. The
+        # mount point is the launcher user's (Container.init() makes it), so an empty P of another user's (root's, put
+        # back by a restore) is no protection's: the undo deleted P.vault and then failed on chmod (PermissionError), the
+        # undo half done. Refused before anything is deleted, and P, P.vault and the entry are left as they are.
+        path = self.plain_profile()
+        os.rename(path, self.staging(path))
+        path.mkdir(mode=0o700)
+        root = storage.Container(path).root
+        root.mkdir(mode=0o700)
+        (root / "kept.txt").write_text(MARKER)  # what a key file written before the volume stands for here
+
+        def lstat(target, *args, _real=os.lstat, **kwargs):
+            st = _real(target, *args, **kwargs)
+            if os.fspath(target) != os.fspath(path):
+                return st
+            fields = list(st)
+            fields[stat.ST_UID] = os.getuid() + 1
+            return os.stat_result(fields)
+
+        with mock.patch.object(os, "lstat", lstat), self.assertRaises(storage.UnsafeStaging) as ctx:
+            storage.recover_interrupted(path)
+        self.assertEqual(
+            (ctx.exception.code, ctx.exception.entry, ctx.exception.what),
+            ("staging-refused", self.staging(path), "a folder, while the profile's own folder is another user's"),
+        )
+        self.assertEqual(list(path.iterdir()), [])
+        self.assertEqual((root / "kept.txt").read_text(), MARKER)
+        self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+
     def test_a_profile_folder_that_cannot_be_listed_is_not_undone_over(self):
         # What cannot be read is never taken for an empty folder: "storage-failed", and both are left as they are.
         path = self.tmp / "unlisted"
@@ -4546,25 +4576,29 @@ class InterruptedMigrationTest(StorageCase):
 
     def test_the_refusal_of_a_folder_beside_a_profile_that_holds_files_is_said_in_one_line(self):
         # `nulavio run` and `nulavio vault status` name the entry and what it is (#1069), for the person to move it away.
-        said = vault_cli.staging_refused(
-            self.tmp / "work.plaintext-migrating", "a folder, while the profile's own folder holds files"
-        )
+        entry = self.tmp / "work.plaintext-migrating"
+        said = vault_cli.staging_refused(entry, "a folder, while the profile's own folder holds files")
         self.assertNotIn("\n", said)
-        self.assertIn("is a folder, while the profile's own folder holds files, so it is not recognized as", said)
-        self.assertIn("move it away, and keep it", said)
-        # #1131 review: that folder may hold this profile's files (an older copy, or what a genuine stop set aside, with a
-        # session an engine wrote into P since: #1033). Never said to be "not this profile's files"; round 1: both are
-        # kept, P as it is, and no step is named that has the undo put it in P's place (an older copy opened, or P.vault
-        # deleted beside a protected profile: #1181), nor that the profile "can be used again".
-        self.assertNotIn("not this profile's files", said)
-        self.assertIn("nothing was deleted", said)
+        self.assertIn("is a folder, while the profile's own folder holds files, so it was not recognized as", said)
+        self.assertTrue(said.startswith("nothing was deleted: "), said)
+        self.assertIn("Nulavio left both as they are", said)
+        # #1131 review, round 2: minimal and safe. The steps (unmount, move away and keep, try again) are given only for
+        # an entry no protection made; for an interrupted protection the words say to move nothing and point to the
+        # docs, with no recipe: retrying, comparing the folders or putting one in place of the other each opened a way
+        # to lose the profile's files or P.vault (a stale undo over an older copy, a key file with no volume, #1181).
+        quoted = profile.shell_quoted(entry)
         self.assertIn(
-            "A folder there may hold this profile's files (an older copy, or what a stopped protection set aside): keep "
-            "it, keep the profile's own folder as it is, and look at which of the two holds the bookmarks and history you "
-            "use before you put one in place of the other",
+            f"If no protection of this profile was interrupted, move {quoted} away, keep it, and try again (if "
+            "something is mounted there, unmount it first)",
             said,
         )
-        for words in ("do not move it", "what is now at the profile's own folder", "can be used again"):
+        interrupted = said[said.index("If one was") :]
+        self.assertEqual(
+            interrupted,
+            'If one was, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation '
+            "(docs/architecture/vault-and-unlock.md)",
+        )
+        for words in ("not this profile's files", "place of the other", "which of the two", "can be used again"):
             self.assertNotIn(words, said)
 
     # -- #1069: the refusal names the entry, for the person to move it away ------------------------------------------
@@ -4588,7 +4622,7 @@ class InterruptedMigrationTest(StorageCase):
                 said = vault_cli.MESSAGES["staging-refused"].format(entry=profile.shell_quoted(staging), what=what)
                 self.assertNotIn("\n", said)
                 self.assertIn(f"{profile.shell_quoted(staging)} is {what}", said)
-                self.assertIn("move it away", said)
+                self.assertIn(f"move {profile.shell_quoted(staging)} away, keep it, and try again", said)
 
                 stderr = io.StringIO()
                 with (
@@ -4675,20 +4709,12 @@ class InterruptedMigrationTest(StorageCase):
         # #1121 review: "move it away (or unmount it)" told the person that unmounting a file system mounted there was
         # enough. The folder under it is a folder of the user's, which recover_interrupted() takes for a protection's
         # files: without the marker of a complete copy, the next use deleted P (and P.vault) and put that folder in its
-        # place. The words say to move away what is left there too. Nor do they say that nothing was changed:
-        # Container.check_root() may have made P.vault 0700 first.
-        # Round 2: "the folder under it" missed a bind-mounted file (a file is left there, refused again), and "unless
-        # that folder holds this profile's files" let an older copy of the profile stay, which the undo puts in P's
-        # place (#1131). What is left, a file or a folder, is moved away and kept; a folder may hold this profile's files,
-        # so both are kept, P as it is, until the person sees which holds what they use (#1131 review, round 1).
+        # place. The words say to unmount it first and then move the entry away and keep it. Nor do they say that nothing
+        # was changed: Container.check_root() may have made P.vault 0700 first.
         said = vault_cli.staging_refused(self.tmp / "work.plaintext-migrating", "a mounted file system")
         self.assertNotIn("\n", said)
-        self.assertIn("move it away, and keep it", said)
+        self.assertIn("away, keep it, and try again (if something is mounted there, unmount it first)", said)
         self.assertNotIn("or unmount it", said)
-        self.assertIn("unmount it, then also move away and keep what is left at that path (a file or a folder)", said)
-        self.assertIn("A folder there may hold this profile's files", said)
-        self.assertNotIn("the folder under it", said)
-        self.assertNotIn("holds this profile's files", said)
         self.assertNotIn("nothing was changed", said)
 
     def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):

@@ -1208,7 +1208,9 @@ def _left_by_protection(path: Path, staging: Path) -> None:
     this is asked (`volume`). So a P that is no mount and holds files, or a file or a link at P, is not undone over:
     the folder at the staging path is not a protection's (left under a file system once it was unmounted, made by a
     restore, a sync tool or a script), or it is an older one beside a plain profile restored from a newer backup, and
-    the undo would delete P and put that folder in its place. UnsafeStaging ("staging-refused"), for the person to move
+    the undo would delete P and put that folder in its place. Nor is an empty P of another user's (round 2): the mount
+    point is the launcher user's, and the undo deleted P.vault before it failed on that P. UnsafeStaging
+    ("staging-refused"), for the person to move
     the entry away and keep it; P and the entry are left as they are. Also a session that an engine wrote into a P the
     stop left absent or empty (#1033): no longer deleted once that engine is gone, refused as the rest.
 
@@ -1227,6 +1229,8 @@ def _left_by_protection(path: Path, staging: Path) -> None:
         raise StorageError("storage-failed", f"{path.name} cannot be looked up ({type(exc).__name__})") from None
     if not stat.S_ISDIR(st.st_mode):  # a link too: lstat
         raise UnsafeStaging("a folder, while a file or a link is at the profile's own folder", staging)
+    if st.st_uid != os.getuid():  # the mount point is the launcher user's: Container.init() makes it (round 2)
+        raise UnsafeStaging("a folder, while the profile's own folder is another user's", staging)
     try:
         with os.scandir(path) as entries:
             empty = next(entries, None) is None

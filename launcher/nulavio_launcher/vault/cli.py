@@ -43,24 +43,17 @@ MESSAGES = {
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
     # What is at P.plaintext-migrating is not taken for a protection's set-aside files (storage.UnsafeStaging, #1032): said with
     # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
-    # Unmounting alone is never said to be enough (#1121 review): what is under a mount (a folder, or a file under a
-    # bind-mounted one) is refused again, and a folder of the user's there is taken for a protection's by
-    # recover_interrupted(), which undoes it over P (#1131). So it is moved away and kept too (round 2).
-    # Moved away and kept, nothing is deleted. Not "nothing was changed" either: P.vault may have been made 0700 first
-    # (Container.check_root), but nothing is deleted on any of these refusals. "Not recognized as", never "is not": a
-    # folder refused beside a P that holds files may hold this profile's files (an older copy beside a profile restored
-    # from a newer backup, or what a genuine stop set aside, with a session an engine wrote into P since: #1033). The
-    # words do not tell the person which to use, and name no step that has the undo put it back (#1131 review, round 1):
-    # moving P away lets the next use undo the protection over it, which opens an older copy, and beside a protected
-    # profile whose locked mount point holds files deletes P.vault, the encrypted profile (#1181). So both are kept, P
-    # as it is, until the person sees which holds the bookmarks and history in use (vault-and-unlock.md). Nor do they
-    # say that the profile can be used again: a file or a link at P, or P.vault beside it, may still stand in the way.
-    "staging-refused": "{entry} is {what}, so it is not recognized as this profile's files set aside by a protection; "
-    "it is left as it is and not used, and nothing was deleted: move it away, and keep it, then try again. If it is "
-    "mounted, unmount it, then also move away and keep what is left at that path (a file or a folder). A folder there "
-    "may hold this profile's files (an older copy, or what a stopped protection set aside): keep it, keep the "
-    "profile's own folder as it is, and look at which of the two holds the bookmarks and history you use before you "
-    "put one in place of the other",
+    # Minimal and safe (#1131 review, round 2): every recipe for the interrupted case (try again after unmounting it,
+    # compare the two folders, put one in place of the other) opened a new way to lose the profile's files or P.vault
+    # (a stale undo over an older copy, a key file with no volume, #1181). So the words say that nothing was deleted and
+    # both were left, give the steps only for an entry no protection made (unmounted first, then moved away and kept,
+    # never unmounting alone: #1121 review), and for an interrupted protection say to move nothing and point to the
+    # docs, which say to leave everything in place and ask for help. "Not recognized as", never "is not": a folder
+    # refused beside a P that holds files may hold this profile's files.
+    "staging-refused": "nothing was deleted: {entry} is {what}, so it was not recognized as this profile's files set "
+    "aside by a protection, and Nulavio left both as they are. If no protection of this profile was interrupted, move "
+    "{entry} away, keep it, and try again (if something is mounted there, unmount it first). If one was, move nothing "
+    'and see "An interrupted protection" in Nulavio\'s Vault documentation (docs/architecture/vault-and-unlock.md)',
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",
