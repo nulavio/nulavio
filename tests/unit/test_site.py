@@ -1316,6 +1316,40 @@ class SiteTest(unittest.TestCase):
                 self.assertNotRegex(page, r"(?<!Por padrão, )[Cc]ada agente trabalha num perfil próprio")
                 self.assertNotRegex(page, r"(?<!By default )[Ee]ach agent works in a profile of its own")
 
+    def test_claims_on_encryption_fingerprinting_and_the_phone_stay_within_the_sheet(self):
+        """#1122: only a protected profile is encrypted, and the system login leaves the key to the keyring (C09).
+        #1123: Mullvad Browser and Tor Browser aim to make their users look alike; no page promises it of everyone.
+        #1124: the release carries the signed Companion APK, and its check on a real phone is #227."""
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        c09 = next(line for line in claims.splitlines() if line.startswith("| C09 |")).split(" | ")
+        keyring = {"en-US": "If you choose the system login as a way to open it", "pt-BR": "Se você escolher o login do sistema"}
+        for page, locale in LANDING.items():
+            with self.subTest(page=page):
+                tree = self.tree(page)
+                lead = " ".join(next(n for n in tree.all("p") if "lead" in n.classes()).text().split())
+                self.assertRegex(lead, r"cifra no disco os perfis que você protege|encrypts the profiles you protect")
+                vault = next(n for n in tree.all("section") if n.attrs.get("id") == "vault")
+                fine = " ".join(next(n for n in vault.walk() if "fine" in n.classes()).text().split())
+                # The fine line carries C09's sentence on the system login, whole.
+                sentence = next(s for s in re.split(r"(?<=\.) ", c09[1 if locale == "en-US" else 2]) if keyring[locale] in s)
+                self.assertIn(sentence[0].lower() + sentence[1:], fine)
+        shipped = (build_site.release_values(ROOT) or {}).get("companion") == "on"
+        for page in [*LANDING, *DOCUMENT]:
+            text = " ".join(self.read(page).split())
+            with self.subTest(page=page):
+                self.assertNotRegex(text, r"(?i)cifra seus perfis|encrypts your profiles")
+                self.assertNotRegex(text, r"(?i)separados e cifrados|kept apart and encrypted")
+                self.assertNotRegex(text, r"(?i)todos parecem iguais|everyone looks alike|igual a todos|identical to every")
+                if shipped:
+                    self.assertNotRegex(text, r"(?i)ainda não pode ser baixado|cannot be downloaded yet")
+                    self.assertNotRegex(text, r"(?i)ainda não testado num aparelho|not yet tested on a device")
+        # The landing keeps the phone "coming soon" until #227 closes (C11); the engineering pages say what ships.
+        for page in DOCUMENT:
+            if shipped:
+                text = " ".join(self.read(page).split())
+                self.assertNotRegex(text, r"(?i)celular e chave FIDO2 em breve|phone and FIDO2 key coming soon")
+                self.assertIn("#227", text)
+
     def test_the_link_page_is_one_form_that_posts_to_its_own_address(self):
         """What a sign-up is answered with: the worker serves it with the key in the address (?k=…), and
         the key is nowhere in the page. A form with no action posts to the address it is on."""
