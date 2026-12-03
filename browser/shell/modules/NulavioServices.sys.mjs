@@ -17,6 +17,7 @@
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  ExtensionMenus: "resource://gre/modules/ExtensionMenus.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
 });
 
@@ -26,6 +27,7 @@ export const PREF_PRIVATE = "nulavio.services.private"; // offered in private wi
 const MAX_TEMPLATE = 2048;
 const MAX_TEXT = 5000; // a selection longer than this is cut: an address carries it
 const MAX_ADDED = 12;
+export const MENU_PREFIX = "nulavio-svc-"; // the menu items' ids (background.js SERVICE_MENU)
 
 /* The services Nulavio knows by name. `selection` takes {text}, `page` takes {url}, both take {lang}. `account`: the service needs one. `instance`: the person types the address of their own (Nulavio
    never picks a public one, the rule of SearXNG). Read 2026-11-16:
@@ -451,6 +453,18 @@ class NulavioServicesClass {
       return { open: address };
     }
     return fail("not-found");
+  }
+
+  /**
+   * The ids of the web-services items the engine holds for the Shell's menus (`MENU_PREFIX`, background.js), the ones
+   * an earlier life of its event page drew included (#1145). The engine keeps an event page's items while the page is
+   * suspended and across restarts, and the menus API has no call that lists them. This reads the engine's own record,
+   * kept beside every create, update and remove (ExtensionMenus.sys.mjs, used by browser/components/extensions/parent/
+   * ext-menus.js; Firefox 161.0), and only the ids under the prefix. The page removes them through the menus API.
+   */
+  async heldMenuIds(extension) {
+    await lazy.ExtensionMenus.asyncInitForExtension(extension); // the engine's own one, made at the add-on's start
+    return [...lazy.ExtensionMenus.getMenus(extension).keys()].filter(id => typeof id === "string" && id.startsWith(MENU_PREFIX));
   }
 
   /** Whether `browser` (a tab's) is private: the menus ask it on every click. */
