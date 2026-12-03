@@ -1269,7 +1269,8 @@ def recover_interrupted(path: Path) -> str | None:
     Nor is it undone over a P that no interrupted protection can have left (#1131, _left_by_protection): with no volume
     of the protection's at P, a P that holds files, or a file or a link there, is refused ("staging-refused") once the
     mount table and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
-    is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review).
+    is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review), once the
+    engine's lock is read: an engine on P is "in-use" first, as on main (round 3).
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
@@ -1294,12 +1295,17 @@ def recover_interrupted(path: Path) -> str | None:
         # Read strictly (#1131 review): with no volume read at P, a P that holds files is refused as no protection's
         # (_left_by_protection), so a table that cannot be read, taken for nothing at P, would read a copy killed midway,
         # its volume still at P, as a foreign folder beside a profile. "storage-failed" instead, as in _staged; so is a P
-        # that is a link loop on Python 3.11 and 3.12 (RuntimeError), never a traceback.
+        # that is a link loop on Python 3.11 and 3.12 (RuntimeError), never a traceback. A table that cannot be read
+        # (OSError) is said only once the engine's lock is read (round 3): an engine on P is still "in-use", as on main,
+        # which a lock request and the watcher go on past to close the profile; with none, "storage-failed", no undo.
+        unread = None
         try:
             volume = _protection_volume(Container(path), strict=True)
         except StorageError:  # another file system at P: its own words, not a failed look (a VaultError is a RuntimeError)
             raise
-        except (OSError, RuntimeError) as exc:
+        except OSError as exc:
+            volume, unread = False, mount_check_failed(path.name, exc)
+        except RuntimeError as exc:
             raise mount_check_failed(path.name, exc) from None
         try:
             pid = profile.Profile(name=path.name, path=path).running_pid(strict=True)
@@ -1311,6 +1317,8 @@ def recover_interrupted(path: Path) -> str | None:
             pid = None
         if pid:
             raise EngineOnProfile(pid)
+        if unread:
+            raise unread
         if not volume:  # with the protection's volume at P, P is that volume, whatever it holds
             _left_by_protection(path, staging)
         _undo(path, staging)

@@ -4574,6 +4574,49 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(storage.recover_interrupted(path), "undone")  # with the table read again
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
 
+    def test_a_mount_table_read_that_fails_once_under_an_engine_still_lets_the_watcher_close_the_profile(self):
+        # #1131 review, round 3: the strict look of round 1 raised "storage-failed" before the engine's lock was read.
+        # On main that read was lenient and the look went on to the engine's "in-use", which a lock request and the
+        # lock-on-exit watcher (`closing`) go on past; "storage-failed" stopped them, so the watcher never followed the
+        # engine and the volume stayed unlocked once it was gone. A table that cannot be read is said after that lock
+        # now: "in-use" under an engine, and still never an undo.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        written = path / "session.txt"  # in the volume
+        written.write_text("written by the session")
+        lock = self.engine_on(path)
+        prof = profile.Profile(name="work", path=path)
+        real_lines, real_mounted, failed = storage.mountinfo_lines, storage.mounted_paths, []
+
+        def mountinfo_lines(*, strict=False):
+            if strict and not failed:  # a passing failure (ENOMEM), at the look for the protection's volume alone
+                failed.append(True)
+                raise OSError(errno.ENOMEM, "Cannot allocate memory")
+            return real_lines(strict=strict)
+
+        def mounted_paths(*, strict=False):  # the staging path's own looks read the table as it is
+            with mock.patch.object(storage, "mountinfo_lines", real_lines):
+                return real_mounted(strict=strict)
+
+        failing = mock.patch.multiple(storage, mountinfo_lines=mountinfo_lines, mounted_paths=mounted_paths)
+        log_lines = []
+        with failing, mock.patch.object(log, "event", lambda name, **fields: log_lines.append((name, fields))):
+            box = profiles.container(prof, closing=True)
+        self.assertEqual(failed, [True])
+        self.assertTrue(box.mounted())
+        self.assertIn(("vault.migration-not-settled", {"profile": "work", "code": "in-use"}), log_lines)
+        self.assert_left(path, written, mounted=True)
+        failed.clear()
+        with failing, self.assertRaises(storage.EngineOnProfile):
+            storage.recover_interrupted(path)
+        self.assert_left(path, written, mounted=True)
+        lock.unlink()
+        failed.clear()
+        with failing, self.assertRaises(storage.StorageError) as ctx:
+            storage.recover_interrupted(path)  # no engine: the failed read is no undo
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assert_left(path, written, mounted=True)
+
     def test_the_refusal_of_a_folder_beside_a_profile_that_holds_files_is_said_in_one_line(self):
         # `nulavio run` and `nulavio vault status` name the entry and what it is (#1069), for the person to move it away.
         entry = self.tmp / "work.plaintext-migrating"
@@ -4595,7 +4638,7 @@ class InterruptedMigrationTest(StorageCase):
         interrupted = said[said.index("If one was") :]
         self.assertEqual(
             interrupted,
-            'If one was, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation '
+            'If one was, or you do not know, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation '
             "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)",
         )
         for words in ("not this profile's files", "place of the other", "which of the two", "can be used again"):
