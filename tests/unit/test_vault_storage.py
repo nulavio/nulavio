@@ -4503,11 +4503,11 @@ class InterruptedMigrationTest(StorageCase):
                 raise OSError(errno.ENOMEM, "Cannot allocate memory")
             return []  # as paths.mountinfo_lines() reads a table it cannot read, leniently
 
-        with (
-            mock.patch.object(storage, "mounted_paths", lambda *, strict=False: table),
-            mock.patch.object(storage, "mountinfo_lines", mountinfo_lines),
-            self.assertRaises(storage.StorageError) as ctx,
-        ):
+        def mounted_paths(*, strict=False):
+            return table
+
+        patched = mock.patch.multiple(storage, mounted_paths=mounted_paths, mountinfo_lines=mountinfo_lines)
+        with patched, self.assertRaises(storage.StorageError) as ctx:
             storage.recover_interrupted(path)
         self.assertEqual(ctx.exception.code, "storage-failed")
         self.assertNotIsInstance(ctx.exception, storage.UnsafeStaging)
