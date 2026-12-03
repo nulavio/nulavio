@@ -44,7 +44,23 @@ const vm = await import("node:vm");
 const { readFileSync } = await import("node:fs");
 const text = readFileSync(process.argv[1], "utf8");
 const section = text.slice(text.indexOf('const SERVICE_MENU = "'));
-const settle = async (n = 60) => { for (let i = 0; i < n; i++) { await new Promise(resolve => setImmediate(resolve)); } };
+// A menu id's digest is WebCrypto's, done on a worker thread: a count of event-loop turns alone ends before it on a
+// busy machine (the CI's first digest in a fresh process), so settling also waits for every digest under way.
+const digests = new Set();
+const subtle = {
+  digest(...args) {
+    const done = globalThis.crypto.subtle.digest(...args);
+    digests.add(done);
+    done.then(() => digests.delete(done), () => digests.delete(done));
+    return done;
+  },
+};
+const settle = async (n = 60) => {
+  for (let i = 0; i < n; i++) {
+    while (digests.size) { await Promise.allSettled([...digests]); }
+    await new Promise(resolve => setImmediate(resolve));
+  }
+};
 const PREFIX = "nulavio-svc-";
 const PRIVATE_TAB = 9;
 const menus = new Map(); // id -> { title, contexts, visible, enabled }, as the engine keeps them across lives
@@ -131,7 +147,7 @@ function life({ hold = false, holdChecks = false } = {}) {
     },
   };
   const context = vm.createContext({
-    browser, t, console: { error() {} }, crypto: globalThis.crypto, TextEncoder,
+    browser, t, console: { error() {} }, crypto: { subtle }, TextEncoder,
     setTimeout: fn => timers.push(fn), clearTimeout: () => timers.splice(0),
   });
   vm.runInContext(section, context);
