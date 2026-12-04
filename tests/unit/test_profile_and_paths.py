@@ -425,6 +425,83 @@ class ProfileTest(TempHome):
             self.assertIn("introduced", report[0])
             self.assertNotIn(name, profile.prepare_for_launch(prof, {}))
 
+    def test_retry_preserves_a_later_edit_to_a_protection_first_introduced_without_conflict(self):
+        absent = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        conflict = "network.http.speculative-parallel-limit"
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                prof = self.make("mixed" if mixed else "fresh")
+                if mixed:
+                    self.set_pref(prof, conflict, 3)
+                save = prof.save_settings
+
+                def interrupt_final_save(settings, save=save):
+                    if absent in settings["seeded"]:
+                        raise OSError("final settings write interrupted")
+                    save(settings)
+
+                with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+                    profile.prepare_for_launch(prof, {})
+                self.assertIs(self.value(prof, absent), False)
+                self.set_pref(prof, absent, True)
+                self.assertIs(profile.next_launch_prefs(prof, prof.load_settings())[absent], True)
+                self.assertNotIn(absent, profile.prepare_for_launch(prof, {}))
+                self.assertIs(self.value(prof, absent), True)
+                self.assertFalse(any(row.name.endswith(absent) for row in doctor.check_seeds(prof)))
+                if mixed:
+                    (notice,) = [row for row in doctor.check_seeds(prof) if row.name.endswith(conflict)]
+                    self.assertIn("introduced", notice.detail)
+
+    def test_retry_preserves_a_legacy_profiles_default_change_warning(self):
+        conflict = "network.http.speculative-parallel-limit"
+        prof = self.seeded_before_384("+WebGLRendererConstant,+ScreenOrientation")
+        settings = prof.load_settings()
+        del settings["seeded"][conflict]
+        prof.save_settings(settings)
+        self.set_pref(prof, conflict, 3)
+
+        def warnings():
+            return [row.detail for row in doctor.check_seeds(prof) if row.name.endswith(self.OVERRIDES) and row.status == "warn"]
+
+        before = warnings()
+        self.assertEqual(len(before), 1)
+        save = prof.save_settings
+
+        def interrupt_final_save(settings):
+            if conflict in settings["seeded"]:
+                raise OSError("final settings write interrupted")
+            save(settings)
+
+        with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.assertEqual(self.value(prof, conflict), 0)
+        self.assertEqual(warnings(), before)
+        profile.prepare_for_launch(prof, {})
+        self.assertEqual(warnings(), before)
+
+    def test_provider_change_after_an_interrupted_checkpoint_keeps_the_new_queue(self):
+        prof = self.make()
+        name = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        save = prof.save_settings
+
+        def interrupt_final_save(settings):
+            if name in settings["seeded"]:
+                raise OSError("final settings write interrupted")
+            save(settings)
+
+        with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.set_pref(prof, name, True)
+        selected = profile.set_provider(prof, "proton-pass")
+        self.assertEqual(prof.load_settings()["pending_prefs"], selected["prefs"])
+        written = profile.prepare_for_launch(prof, {})
+        self.assertNotIn(name, written)
+        for key, value in selected["prefs"].items():
+            self.assertIn(key, written)
+            self.assertEqual(self.value(prof, key), value)
+        self.assertIs(self.value(prof, name), True)
+        self.assertEqual(prof.load_settings()["pending_prefs"], {})
+
     def test_failure_before_prefs_replacement_retries_the_protective_seed(self):
         prof = self.make()
         name = "browser.newtabpage.activity-stream.showSponsoredTopSites"
@@ -440,7 +517,8 @@ class ProfileTest(TempHome):
         with mock.patch.object(os, "replace", out_of_space), self.assertRaises(OSError):
             profile.prepare_for_launch(prof, {})
         self.assertIs(self.value(prof, name), True)
-        self.assertEqual(prof.staged_prefs.read_bytes(), b"")
+        (staged,) = prof.path.glob(".nulavio-prefs.pending-*")
+        self.assertEqual(staged.read_bytes(), b"")
         report = [c.detail for c in doctor.check_seeds(prof) if c.name.endswith(name)]
         self.assertEqual(len(report), 1)
         self.assertIn("will replace", report[0])
