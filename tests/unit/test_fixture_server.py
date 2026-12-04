@@ -39,7 +39,9 @@ class PageFrameTest(unittest.TestCase):
 
     def test_the_frame_has_the_address_it_was_given(self):
         for address in (
+            "http://localhost/login",
             "http://127.0.0.1:1/login",
+            "https://[::1]:65535/login",
             "http://127.0.0.1:1/login#field",
             "http://127.0.0.1:1/a%2Fb?x=1&y=two+words%20here",
             'https://localhost:1/page/x?q="<b>"&amp=1',
@@ -62,6 +64,18 @@ class PageFrameTest(unittest.TestCase):
                 srcs, body = self.frames(address)
                 self.assertIsNone(body)  # the route's 404, not a page without its frame
                 self.assertEqual(srcs, [])
+
+    def test_a_frame_address_with_an_invalid_port_is_refused(self):
+        for port in ("65536", "abc"):
+            with self.subTest(port=port):
+                _, body = self.frames(f"http://localhost:{port}/login")
+                self.assertIsNone(body)
+
+    def test_a_bare_frame_key_is_refused(self):
+        for query in ("frame", "other=1&frame&last=2"):
+            with self.subTest(query=query):
+                body, _ctype, _extra = self.server.route(f"/page/home?{query}")
+                self.assertIsNone(body)
 
 
 if __name__ == "__main__":
