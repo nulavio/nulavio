@@ -17,6 +17,8 @@
 
 Question: can the whole browser run inside bubblewrap, hiding the home folder, without weakening the engine's own sandbox?
 
+On 2026-12-03, four headless integration tests on Fedora 44 exercised linked folders with bubblewrap 0.12.0 and the Nulavio 161.0 development build (BuildID `20261127145149`). The launcher and tests came from `006fa464`. With the data and Downloads folders reached through links, the browser opened the prepared test profile and a download reached the target on disk (#711). With the home folder itself reached through a link, the browser read the desktop's `user-dirs.dirs` and downloaded into its configured `Transfers` folder (#722). The cases are `ConfinedThroughLinksTest` and `ConfinedLinkedHomeTest` in [test_confined.py](../../tests/integration/test_confined.py).
+
 Measured on Fedora (Nulavio build and distribution Firefox 158, headless and with a real profile, chrome code reading files, `/proc` for every process; Ubuntu [below](#bubblewrap-on-ubuntu)):
 
 | | Without | With `--confined` |
