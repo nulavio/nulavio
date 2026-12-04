@@ -187,8 +187,13 @@ class CompanionOnEmulatorTest(unittest.TestCase):
         self.tap("Set up this phone")
         self.enter_pin()
         self.wait_text("Computers")
-        level = self.wait_text("Keys protected")["text"]
-        self.assertTrue(level)  # STRONGBOX, TEE or software: shown as the Keystore reports it
+        resources = ET.parse(ROOT / "android/app/src/main/res/values/strings.xml").getroot()
+        levels = {
+            resources.find(f"string[@name='protection_{level}']").text.replace("\\'", "'")
+            for level in ("strongbox", "tee", "hardware", "software", "unknown")
+        }
+        shown = [node["text"] for node in self.ui() if node["text"] in levels]
+        self.assertEqual(len(shown), 1, f"expected one key protection message, found {shown!r}")
 
     def test_02_pairing_shows_the_same_digits_on_both_sides(self):
         session, first, thread = self.start("pair", {"current": PASSWORD})

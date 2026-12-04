@@ -126,7 +126,7 @@ def page(locale: str, path: str, other_path: str, title: str, description: str, 
 <link rel="canonical" href="{url}">
 <link rel="alternate" hreflang="pt-BR" href="{pt}">
 <link rel="alternate" hreflang="en" href="{en}">
-<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/assets/tokens.css">
 <link rel="stylesheet" href="/assets/site.css">
 </head>
