@@ -155,11 +155,15 @@ def _staged(path: Path, staging: Path) -> bool:
     try:
         return _staged_folder(staging)
     except UnsafeStaging:
-        try:
-            _protection_volume(Container(path), strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise mount_check_failed(path.name, exc) from None
+        _check_staging_mount(path)
         raise
+
+
+def _check_staging_mount(path: Path) -> None:
+    try:
+        _protection_volume(Container(path), strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise mount_check_failed(path.name, exc) from None
 
 
 def _present(entry: Path) -> bool:
@@ -1087,6 +1091,7 @@ class Container:
                 shutil.rmtree(top)
 
 
+MIGRATION_ATTR = "user.nulavio.migration.v1"  # on the original directory and P.vault, before the rename
 MIGRATED = "migrated"  # in P.vault/: the copy into the volume is complete
 
 
@@ -1151,20 +1156,56 @@ def _release(path: Path, fd: int) -> None:
     os.close(fd)
 
 
-def _mark_complete(root: Path) -> None:
-    """Record, durably, that the copy is complete, before any plaintext original is deleted:
-    recovery after a power loss during the clean-up must finish it, never undo it."""
-    os.sync()  # the copy itself (written through the volume) reaches the disk first
-    fd = os.open(root / MIGRATED, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def _start_migration(path: Path, root: Path) -> bytes:
+    """Stamp the directories themselves: a rename and partial recursive clean-up retain their identity.
+    A stop before the rename leaves the plain profile usable. A retry may reuse the empty root."""
+    mounts = mounted_paths(strict=True)
+    if str(path.resolve()) in mounts or str(root.resolve()) in mounts:
+        raise StorageError("storage-failed", "a mounted directory cannot be used to stage a protection")
+    root.mkdir(mode=0o700, exist_ok=True)
+    if any(root.iterdir()):
+        raise StorageError("exists", str(root))
+    operation = sodium.random_bytes(16).hex().encode("ascii")
+    for folder in (root, path):
+        try:
+            os.setxattr(folder, MIGRATION_ATTR, operation, follow_symlinks=False)
+        except OSError as exc:
+            raise StorageError("storage-failed", f"could not record the protection on {folder}: {exc.strerror}") from None
+        _fsync_dir(folder)
+    _fsync_dir(path.parent)
+    return operation
+
+
+def _migration_id(folder: Path) -> bytes | None:
     try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    dir_fd = os.open(root, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+        value = os.getxattr(folder, MIGRATION_ATTR, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENODATA, errno.ENOTSUP):
+            return None
+        raise StorageError("storage-failed", f"could not check the protection on {folder}: {exc.strerror}") from None
+    return value if re.fullmatch(b"[a-f0-9]{32}", value) else None
+
+
+def _require_migration(staging: Path, root: Path) -> bytes:
+    operation = _migration_id(staging)
+    if operation is None or _migration_id(root) != operation:
+        raise UnsafeStaging("a folder without matching protection records", staging)
+    return operation
+
+
+def _mark_complete(root: Path, operation: bytes) -> None:
+    """Publish the receipt atomically after the copy is durable, before deleting any original."""
+    os.sync()
+    paths.write_private_file(root / MIGRATED, operation)
+
+
+def _finish_migration(staging: Path, root: Path) -> None:
+    _fsync_dir(root)  # also after a stop between publishing the receipt and syncing its directory
+    shutil.rmtree(staging)
+    _fsync_dir(staging.parent)  # the receipt must survive as long as the staged folder can reappear
+    os.removexattr(root, MIGRATION_ATTR)
+    (root / MIGRATED).unlink()
+    _fsync_dir(root)
 
 
 def _protection_volume(container: Container, *, strict: bool = False) -> bool:
@@ -1193,12 +1234,21 @@ def _undo(path: Path, staging: Path) -> None:
     container = Container(path)
     if _protection_volume(container):  # one read of the mount table for the check and the unmount (#1011 review)
         container.unmount(lazy_after=True)
-    shutil.rmtree(container.root, ignore_errors=True)
-    if path.exists():
-        for dirpath, _dirs, _files in os.walk(path):
-            os.chmod(dirpath, 0o700)
-        shutil.rmtree(path, ignore_errors=True)
-    os.rename(staging, path)
+        _left_by_protection(path, staging)  # check the directory the mount concealed
+    # Keep the root's stamp until the rename is durable. A second stop while removing a
+    # partial volume can then be undone again, including when only an empty root remains.
+    for item in container.root.iterdir():
+        if item.is_dir() and not item.is_symlink():
+            for folder, _dirs, _files in os.walk(item):
+                os.chmod(folder, 0o700)
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+    _fsync_dir(container.root)
+    os.rename(staging, path)  # replaces only an empty directory (or an absent P)
+    _fsync_dir(path.parent)
+    container.root.rmdir()
+    os.removexattr(path, MIGRATION_ATTR)
 
 
 def _left_by_protection(path: Path, staging: Path) -> None:
@@ -1217,10 +1267,7 @@ def _left_by_protection(path: Path, staging: Path) -> None:
     A P that cannot be looked up or listed is "storage-failed", never taken for an empty one. Read with lstat, so a
     link is seen as one (the undo's walk made the folder it leads to 0700 throughout, before its rename failed).
 
-    What it does not tell apart (#1181): a protected profile with no engine on it, locked or unlocked. Its P is the
-    volume or its empty mount point, what a genuine stop leaves too, so any folder of the user's at the staging path
-    beside it, one that no protection made or an older one beside a profile and P.vault restored together from a newer
-    backup, is still undone over, as on main: P.vault is deleted and that folder put at P."""
+    A compatible shape still needs matching operation records (#1181)."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -1245,7 +1292,8 @@ def recover_interrupted(path: Path) -> str | None:
 
     Without this the plaintext copy stayed next to the profile, unnoticed, while the
     profile was reported as protected. A complete copy is finished (the plaintext is
-    deleted); anything else is undone (the profile is back as it was, unprotected).
+    deleted); an incomplete copy is undone (the profile is back as it was, unprotected).
+    Either action requires matching v1 protection records. Ambiguous legacy copies stay in place.
     Returns "finished", "undone", or None (nothing to do, or a migration is running).
 
     Never undone while an engine has the profile open (#1033): one started on P (the profile's menus in the Shell,
@@ -1284,11 +1332,26 @@ def recover_interrupted(path: Path) -> str | None:
             return None
         # P.vault before its marker is believed (#952 review): through a link to another profile's folder, that
         # profile's marker would delete this profile's only copy of its files. Refused, the copy stays as it is.
-        Container(path).check_root()
-        marker = Container(path).root / MIGRATED
-        if marker.exists():
-            shutil.rmtree(staging)
-            marker.unlink()
+        container = Container(path)
+        container.check_root()
+        root = container.root
+        marker = root / MIGRATED
+        if _present(marker):
+            _check_staging_mount(path)
+            operation = _require_migration(staging, root)
+            # A legacy, foreign or damaged completion marker is never proof of a complete copy.
+            st = marker.lstat()
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or st.st_nlink != 1
+                or st.st_size != len(operation)
+                or paths.read_private_file(marker) != operation
+            ):
+                raise UnsafeStaging("a folder without a matching completion record", staging)
+            if not container.exists():
+                raise UnsafeStaging("a folder beside an incomplete protected profile", staging)
+            _finish_migration(staging, root)
             return "finished"
         # The mount table before P/lock is read (#1043 review): with another file system at P, its lock is not this
         # profile's engine, and the refusal stays "storage-failed", which a lock request does not go on past.
@@ -1300,7 +1363,7 @@ def recover_interrupted(path: Path) -> str | None:
         # which a lock request and the watcher go on past to close the profile; with none, "storage-failed", no undo.
         unread = None
         try:
-            volume = _protection_volume(Container(path), strict=True)
+            volume = _protection_volume(container, strict=True)
         except StorageError:  # another file system at P: its own words, not a failed look (a VaultError is a RuntimeError)
             raise
         except OSError as exc:
@@ -1321,6 +1384,7 @@ def recover_interrupted(path: Path) -> str | None:
             raise unread
         if not volume:  # with the protection's volume at P, P is that volume, whatever it holds
             _left_by_protection(path, staging)
+        _require_migration(staging, root)
         _undo(path, staging)
         return "undone"
     finally:
@@ -1338,7 +1402,7 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
     staging (#411). Saved by the caller beforehand, a stop between the two left a key file with no
     volume: the profile then said it was protected and could not be opened, with its files in the
     clear. From the rename on, every stop is one recover_interrupted() undoes or finishes; before
-    it, nothing is on disk.
+    it, the profile is plain and its files are in place.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
@@ -1373,8 +1437,9 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
         if not stat.S_ISDIR(source.st_mode):
             raise StorageError("missing", str(path))
         with _signals_as_exceptions():
-            os.rename(path, staging)
             container = Container(path)
+            operation = _start_migration(path, container.root)
+            os.rename(path, staging)
             try:
                 # On disk before the key file is: a power cut must not keep the key file and lose the
                 # rename, which would be the very state this order exists to rule out.
@@ -1389,12 +1454,12 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
                     else:
                         shutil.copy2(item, target, follow_symlinks=False)
                 container.unmount()
-                _mark_complete(container.root)
             except BaseException:
                 _undo(path, staging)
                 raise
-            shutil.rmtree(staging)
-            (container.root / MIGRATED).unlink()
+            # Once the receipt can be visible, only recovery may decide the outcome.
+            _mark_complete(container.root, operation)
+            _finish_migration(staging, container.root)
     finally:
         _release(path, fd)
     return container
