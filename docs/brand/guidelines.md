@@ -20,7 +20,7 @@ An **N** drawn as a single navigation route with round joins. Its origin (bottom
 | Lockup ("N" + "ulavio") | `assets/logo/nulavio-lockup-horizontal.svg` (Mint 700 and navy), `-on-dark.svg` (mint and cloud), `-mono-black.svg`, `-mono-white.svg` | Wherever the name is shown as a logo: website header and footer, README, link previews, social art, the About dialog |
 | Companion adaptive icon | `android/app/src/main/res/drawable/ic_launcher_foreground.xml` (generated) on a Deep Navy layer | Android launchers, themed icons |
 | Social art | `assets/social/` ([§11](#11-social-media-art)) | Profile avatar and header, post cards |
-| Favicon | `assets/favicon/favicon.svg`, `favicon.ico` (16/32/48) | Web |
+| Favicon | `assets/favicon/favicon.svg`, `favicon.ico` (16/24/32/48/128), `favicon-small.ico` (16/24/128) | Web tabs and shortcuts. The small icon supplies the single-point drawings for tabs up to 1.5× display scale. Both ICOs include the 128 px master for shortcuts. |
 
 **The lockup.** The symbol is the name's capital: the route, at the wordmark's stroke and between its ascender and its baseline, with its three points under the first stem, then "ulavio". The symbol is never set beside the whole wordmark ("N nulavio"), and there is no lockup of the tile with the name. The one place the icon tile and the name appear together is an application's About dialog, which pairs every application's icon with its name; there the name is this lockup.
 

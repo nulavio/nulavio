@@ -5,7 +5,7 @@
   24 px  <- icons/masters/nulavio-24.svg   (heavier stroke, single dot)
   32-512 <- icons/hicolor/scalable/apps/nulavio.svg
 
-Also writes favicon/favicon.ico (16, 32, 48) and a contact sheet used to
+Also writes the site favicons and a contact sheet used to
 review legibility at small sizes. Requires ImageMagick 7 (`magick`) with the
 librsvg delegate, or `rsvg-convert`. Metadata chunks are stripped so the
 output does not change between runs.
@@ -14,6 +14,7 @@ output does not change between runs.
 from __future__ import annotations
 
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +56,22 @@ def rasterise(svg: Path, native: int, size: int, out: Path) -> None:
     else:
         sys.exit("need rsvg-convert or ImageMagick 'magick' to rasterise icons")
     subprocess.run(cmd, check=True)
+
+
+def write_favicon(name: str, sizes: tuple[int, ...]) -> Path:
+    """Wrap the existing PNG masters in a multi-resolution ICO."""
+    directory = bytearray(struct.pack("<HHH", 0, 1, len(sizes)))
+    frames = []
+    offset = len(directory) + 16 * len(sizes)
+    for size in sizes:
+        png = (ICONS / "hicolor" / f"{size}x{size}" / "apps" / "nulavio.png").read_bytes()
+        directory.extend(struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(png), offset))
+        frames.append(png)
+        offset += len(png)
+    path = ASSETS / "favicon" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(directory + b"".join(frames))
+    return path
 
 
 def review_sheets() -> list[Path]:
@@ -117,14 +134,9 @@ def main() -> int:
         out = ICONS / "hicolor" / f"{size}x{size}" / "apps" / "nulavio.png"
         rasterise(svg, native, size, out)
         written.append(out)
+    written.append(write_favicon("favicon.ico", (16, 24, 32, 48, 128)))
+    written.append(write_favicon("favicon-small.ico", (16, 24, 128)))
     if shutil.which("magick"):
-        fav = ASSETS / "favicon" / "favicon.ico"
-        fav.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["magick"] + [str(ICONS / "hicolor" / f"{s}x{s}" / "apps" / "nulavio.png") for s in (16, 32, 48)] + [str(fav)],
-            check=True,
-        )
-        written.append(fav)
         # Contact sheet: each size at 1:1 and magnified 4x (nearest neighbour) on light and dark.
         sheet = ASSETS / "review" / "small-size-review.png"
         sheet.parent.mkdir(parents=True, exist_ok=True)
