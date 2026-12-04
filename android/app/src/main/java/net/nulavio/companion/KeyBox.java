@@ -134,16 +134,17 @@ final class KeyBox {
 
     /** The reported protection of the key in use, for display only. */
     Protection securityLevel() {
+        return protectionReportedBy(KeyBox::readKeyLevel);
+    }
+
+    @FunctionalInterface
+    interface LevelQuery {
+        int read() throws GeneralSecurityException;
+    }
+
+    static Protection protectionReportedBy(LevelQuery query) {
         try {
-            SecretKey k = key();
-            if (k == null) {
-                return Protection.UNKNOWN;
-            }
-            KeyInfo info = (KeyInfo) SecretKeyFactory.getInstance(k.getAlgorithm(), STORE).getKeySpec(k, KeyInfo.class);
-            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
-                return legacyLevel(info); // Android 11: no StrongBox distinction in KeyInfo
-            }
-            return switch (info.getSecurityLevel()) {
+            return switch (query.read()) {
                 case KeyProperties.SECURITY_LEVEL_STRONGBOX -> Protection.STRONGBOX;
                 case KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> Protection.TEE;
                 case KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> Protection.HARDWARE;
@@ -156,8 +157,21 @@ final class KeyBox {
     }
 
     @SuppressWarnings("deprecation")
-    private static Protection legacyLevel(KeyInfo info) {
-        return info.isInsideSecureHardware() ? Protection.HARDWARE : Protection.SOFTWARE;
+    private static int readKeyLevel() throws GeneralSecurityException {
+        SecretKey k = key();
+        if (k == null) {
+            return KeyProperties.SECURITY_LEVEL_UNKNOWN;
+        }
+        KeyInfo info = (KeyInfo) SecretKeyFactory.getInstance(k.getAlgorithm(), STORE).getKeySpec(k, KeyInfo.class);
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
+            return legacyLevel(info.isInsideSecureHardware());
+        }
+        return info.getSecurityLevel();
+    }
+
+    static int legacyLevel(boolean insideSecureHardware) {
+        // Android 11 reports hardware backing without naming the hardware.
+        return insideSecureHardware ? KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE : KeyProperties.SECURITY_LEVEL_SOFTWARE;
     }
 
     /** Forget this phone's identity: the key and both files. Paired computers must remove it too. */
