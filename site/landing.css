@@ -125,7 +125,7 @@ a { color: inherit; }
 .hero h1 span { display: block; }
 /* en: "Your web. Your rules." is short, so on wide screens it runs as one line across the stage,
    about the width of the pt second line, instead of leaving the top right empty. */
-@media (min-width: 47.5em) { .hero h1:lang(en) span { display: inline; } }
+@media (min-width: 760px) { .hero h1:lang(en) span { display: inline; } }
 .hero h1 .mine { color: var(--nv-color-accent-default); }
 
 /* Below the waterline: the only light on the stage, welling up from the low right, in the water. */
@@ -591,8 +591,6 @@ select.field { appearance: auto; }
 }
 
 @media (width < 47.5em) {
-  .top-inner { min-height: 64px; }
-  .top-nav .wide { display: none; }
   .hero-copy { padding: 24px 0 32px; }
   .figures dd { font-size: 4.25rem; }
   .lanes { gap: 6px; }
@@ -606,6 +604,8 @@ select.field { appearance: auto; }
 }
 
 @media (max-width: 759px) {
+  .top-inner { min-height: 64px; }
+  .top-nav .wide { display: none; }
   .plate { padding: 14px; }
   /* The Guard capture fills the card's width up to its true size (396 px with its hairline, never enlarged:
      at 390 px it is about 0.78 of it) and is cut by one line. */
