@@ -108,9 +108,9 @@ user_pref("privacy.globalprivacycontrol.enabled", true);
 user_pref("privacy.query_stripping.strip_list", "dclid igsh igshid rdt_cid fb_action_ids fb_action_types __twitter_impression oly_anon_id oly_enc_id vero_id wickedid");
 
 // @mode seed
-// @seed ordinary
+// @seed protective
 // @category privacy
-// @why No sponsored shortcuts or stories if the user re-enables the Firefox new tab.
+// @why Prevent the engine's new tab from contacting the sponsored shortcuts service if this page is re-enabled.
 // @tradeoff None.
 user_pref("browser.newtabpage.activity-stream.showSponsoredTopSites", false);
 

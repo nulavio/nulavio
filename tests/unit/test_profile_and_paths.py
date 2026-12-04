@@ -416,11 +416,38 @@ class ProfileTest(TempHome):
             profile.prepare_for_launch(prof, {})
         self.assertNotIn("private-old-value", prof.settings_path.read_text())
         self.assertNotEqual(self.value(prof, name), "private-old-value")
+        # Replace the entire file, dropping even the launcher's comments.
+        paths.write_private_file(prof.path / "prefs.js", prefs.format_pref(name, "after-interruption"))
         for _ in range(2):
+            self.assertEqual(profile.next_launch_prefs(prof, prof.load_settings())[name], "after-interruption")
             report = [c.detail for c in doctor.check_seeds(prof) if c.name.endswith(name)]
             self.assertEqual(len(report), 1)
             self.assertIn("introduced", report[0])
             self.assertNotIn(name, profile.prepare_for_launch(prof, {}))
+
+    def test_failure_before_prefs_replacement_retries_the_protective_seed(self):
+        prof = self.make()
+        name = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        target = prof.path / "prefs.js"
+        self.set_pref(prof, name, True)
+        replace = os.replace
+
+        def out_of_space(src, dst):
+            if dst == target:
+                raise OSError(errno.ENOSPC, "test volume full")
+            return replace(src, dst)
+
+        with mock.patch.object(os, "replace", out_of_space), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.assertIs(self.value(prof, name), True)
+        self.assertEqual(prof.staged_prefs.read_bytes(), b"")
+        report = [c.detail for c in doctor.check_seeds(prof) if c.name.endswith(name)]
+        self.assertEqual(len(report), 1)
+        self.assertIn("will replace", report[0])
+        self.assertIs(profile.next_launch_prefs(prof, prof.load_settings())[name], False)
+        self.assertIn(name, profile.prepare_for_launch(prof, {}))
+        self.assertIs(self.value(prof, name), False)
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [])
 
     def test_an_open_profile_and_an_explicit_pending_value_do_not_report_a_protective_write(self):
         prof = self.make()

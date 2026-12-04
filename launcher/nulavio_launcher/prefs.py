@@ -40,9 +40,9 @@ class Pref:
     meta: dict[str, str] = field(default_factory=dict, compare=False)
 
 
-def parse_value(raw: str) -> PrefValue:
+def parse_value(raw: str, *, strict: bool = True) -> PrefValue:
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, strict=strict)
     except json.JSONDecodeError as exc:
         raise PrefFileError(f"unsupported pref value: {raw!r}") from exc
     if isinstance(value, (bool, int, str)):
@@ -123,12 +123,14 @@ def read_user_prefs(path: Path) -> dict[str, PrefValue]:
 def parse_user_prefs(text: str) -> dict[str, PrefValue]:
     """The ``user_pref`` values of a prefs.js or user.js text, under read_user_prefs's rules."""
     values: dict[str, PrefValue] = {}
-    for line in text.splitlines():
+    # Gecko StrEscape escapes CR, LF, quote and backslash. Other controls and Unicode line
+    # separators are literal string data, so only CR and LF delimit physical records.
+    for line in re.split(r"[\r\n]", text):
         match = _PREF_LINE.match(line)
         if not match:
             continue
         try:
-            values[match.group(1)] = parse_value(match.group(2))
+            values[match.group(1)] = parse_value(match.group(2), strict=False)
         except PrefFileError:
             continue
     return values

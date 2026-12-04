@@ -284,6 +284,7 @@ SETTINGS_FIELDS: dict[str, tuple[type, str]] = {
     "baseline_version": (str, "a string"),
     "seeded": (dict, "an object"),
     "seeded_values": (dict, "an object"),
+    "pending_protections": (dict, "an object"),
     "introduced_protections": (dict, "an object"),
     "pending_prefs": (dict, "an object"),
 }
@@ -295,10 +296,10 @@ def _settings_problem(data: dict[str, Any]) -> str | None:
     for field, (kind, described) in SETTINGS_FIELDS.items():
         if field in data and not (paths.is_text(data[field]) if kind is str else isinstance(data[field], kind)):
             return f"'{field}' is not {described}"
-    for field in ("seeded", "seeded_values", "introduced_protections", "pending_prefs"):
+    for field in ("seeded", "seeded_values", "introduced_protections", "pending_protections", "pending_prefs"):
         if not all(paths.is_text(name) for name in data.get(field, {})):
             return f"'{field}' has a name that is not a string"
-    for field in ("seeded_values", "introduced_protections"):
+    for field in ("seeded_values", "introduced_protections", "pending_protections"):
         for name, value in data.get(field, {}).items():
             if not paths.is_text(value):
                 return f"'{field}' has a value for {name!r} that is not a string"
@@ -326,6 +327,11 @@ class Profile:
         return self.meta_dir / "settings.json"
 
     @property
+    def staged_prefs(self) -> Path:
+        # On the same filesystem as prefs.js, so replacement also consumes this transaction marker atomically.
+        return self.path / ".nulavio-prefs.pending"
+
+    @property
     def startpage_dir(self) -> Path:
         return self.meta_dir / "startpage"
 
@@ -351,6 +357,17 @@ class Profile:
             raise ProfileError(f"unsupported settings schema in {self.settings_path}")
         if checked:
             self.check_settings(data)
+            pending = data.get("pending_protections")
+            if pending:
+                try:
+                    self.staged_prefs.lstat()
+                except FileNotFoundError:
+                    # The rename committed, even if prefs.js has since been edited or rewritten by Gecko.
+                    # Reconstruct completion in memory for doctor. The next preparation checkpoints it.
+                    data.setdefault("introduced_protections", {}).update(pending)
+                    data.setdefault("seeded_values", {}).update(pending)
+                    for name in pending:
+                        data.setdefault("seeded", {})[name] = data.get("baseline_version", BASELINE_VERSION)
         return data
 
     def check_settings(self, data: dict[str, Any]) -> None:
@@ -846,14 +863,19 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
 def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
     profile.require_not_running()
     settings = profile.load_settings()
+    if settings.pop("pending_protections", None):
+        # Settle the previous transaction before reusing its staging path.
+        profile.save_settings(settings)
+        profile.staged_prefs.unlink(missing_ok=True)
     seeded: dict[str, str] = settings.setdefault("seeded", {})
     states = seed_states(profile, settings)
-    # Record only the target digest, before replacing the conflicting value. A failure after the prefs.js
-    # write cannot lose the observation on retry. "seeded" records completion, as for every other seed.
+    # Journal target digests before replacing prefs.js. A staged file still present means the write
+    # did not commit. On retry we plan again from today's profile rather than installing a stale copy.
     observed = {name: _digest(want) for name, (state, want) in states.items() if state == "protect"}
     if observed:
+        paths.write_private_file(profile.staged_prefs, b"")
+        profile.save_settings({**settings, "pending_protections": observed})
         settings.setdefault("introduced_protections", {}).update(observed)
-        profile.save_settings(settings)
     # For each seed: the digest of the baseline value last seen, with KEPT for a different saved value.
     first_look = "seeded_values" not in settings
     changed_before = seed_history()
@@ -879,7 +901,7 @@ def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
     if followed:
         log.event("prefs.followed_baseline", profile=profile.name, prefs=sorted(followed))
     if to_write:
-        _append_locked(profile, profile.path / "prefs.js", to_write)
+        _append_locked(profile, profile.path / "prefs.js", to_write, staged=bool(observed))
     settings["pending_prefs"] = {}
 
     profile.save_settings(settings)
@@ -931,11 +953,15 @@ def prefs_js_lock(profile_dir: Path, *, wait: float | None = None):
         os.close(fd)  # releases the lock
 
 
-def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]]) -> None:
+def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]], *, staged: bool) -> None:
     # Checked again under the lock, which may have been waited for behind the AI Bridge: a profile an engine
     # opened meanwhile is that engine's (review 2 of #826).
     profile.require_not_running()
-    paths.write_private_file(target, _appended_text(_read_prefs_js(target), items))
+    text = _appended_text(_read_prefs_js(target), items)
+    if staged:
+        paths.write_private_file(target, text, via=profile.staged_prefs)
+    else:
+        paths.write_private_file(target, text)
 
 
 def _read_prefs_js(target: Path) -> str:
