@@ -168,8 +168,9 @@ public final class MainActivity extends Activity {
                 .setNegativeButton(R.string.cancel, null)
                 .setPositiveButton(R.string.remove, (dialog, which) -> {
                     phone.forget(id);
-                    save();
-                    showHome(getString(R.string.removed));
+                    if (save()) {
+                        showHome(getString(R.string.removed));
+                    }
                 })
                 .show();
     }
@@ -532,11 +533,13 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void save() {
+    private boolean save() {
         try {
             box.saveState(phone.toState());
+            return true;
         } catch (Exception e) {
             showProblem(getString(R.string.error_generic, "save"));
+            return false;
         }
     }
 
