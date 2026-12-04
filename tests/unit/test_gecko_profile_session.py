@@ -329,6 +329,7 @@ class IntegrationTeardownTest(unittest.TestCase):
         old_prefs = {"kept": False, "changed": "original"}
         integration = ROOT / "tests" / "integration"
         with (
+            mock.patch.dict(sys.modules),  # Discard integration modules whose skip decorators saw the simulated engine.
             mock.patch.object(sys, "path", [str(integration), *sys.path]),
             mock.patch.object(harness, "nulavio_engine", return_value=None),
         ):
