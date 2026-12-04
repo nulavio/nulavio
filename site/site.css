@@ -640,6 +640,10 @@ td .icon { display: inline-block; vertical-align: -3px; margin-right: var(--nv-s
 @media (max-width: 59.4375rem) {
   #comparison .scroll-hint { display: block; }
 }
+/* Let the row labels scroll too if the region cannot fit a 9rem label and 8rem of values. */
+@container (width < 17rem) {
+  .table-scroll :is(tbody th, thead th:first-child) { position: static; }
+}
 .choose { display: grid; gap: var(--nv-space-6); margin-top: var(--nv-space-7); max-width: 60rem; }
 .choose ul { margin: 0; padding-left: 1.25em; }
 .choose li + li { margin-top: var(--nv-space-2); }

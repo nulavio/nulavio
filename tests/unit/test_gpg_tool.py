@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -38,10 +39,9 @@ UNDECLARED = {
 }
 
 
-def own_gpg_lookups(source: str) -> list[str]:
-    """Each `which(<GnuPG tool>)` call (shutil.which, or a bare which), as its source text."""
-    found = []
-    for node in ast.walk(ast.parse(source)):
+def own_gpg_lookup_calls(tree: ast.AST) -> Iterator[ast.Call]:
+    """Each `which(<GnuPG tool>)` call (shutil.which, or a bare which)."""
+    for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -51,19 +51,24 @@ def own_gpg_lookups(source: str) -> list[str]:
             continue
         first = node.args[:1] + [k.value for k in node.keywords if k.arg == "cmd"]
         if any(isinstance(a, ast.Constant) and a.value in TOOLS for a in first):
-            found.append(ast.get_source_segment(source, node) or ast.dump(node))
-    return found
+            yield node
 
 
-def own_gpg_gates(source: str) -> dict[str, str]:
-    """Class or function name -> its decorator that looks a GnuPG tool up itself, as source text without `unittest.`."""
-    gates = {}
-    for node in ast.walk(ast.parse(source)):
-        for deco in getattr(node, "decorator_list", []):
-            text = ast.get_source_segment(source, deco) or ""
-            if own_gpg_lookups(text):
-                gates[node.name] = text.removeprefix("unittest.")
-    return gates
+def own_gpg_lookups(source: str) -> dict[str, str]:
+    """Each lookup's location and context -> the call as written in the source."""
+    tree = ast.parse(source)
+    decorators = {
+        call: f"{node.name} decorator"
+        for node in ast.walk(tree)
+        for decorator in getattr(node, "decorator_list", [])
+        for call in own_gpg_lookup_calls(decorator)
+    }
+    return {
+        f"{call.lineno}:{call.col_offset + 1} ({decorators.get(call, 'outside a decorator')})": (
+            ast.get_source_segment(source, call) or ast.dump(call)
+        )
+        for call in own_gpg_lookup_calls(tree)
+    }
 
 
 def launched(node: ast.AST) -> set[str]:
@@ -130,10 +135,7 @@ class NoUnitTestGatesOnGpgByItselfTest(unittest.TestCase):
             source = path.read_text(encoding="utf-8")
             lookups = own_gpg_lookups(source)
             if lookups:
-                gates = own_gpg_gates(source)
-                # A lookup outside a decorator (a runtime check) shows as such.
-                outside = len(lookups) - sum(len(own_gpg_lookups(gate)) for gate in gates.values())
-                found[path.name] = gates | ({"(outside a decorator)": f"{outside} of {lookups}"} if outside else {})
+                found[path.name] = lookups
         self.assertEqual(found, {})
 
     def test_each_test_class_names_the_gnupg_tools_it_runs(self):
@@ -181,9 +183,48 @@ class NoUnitTestGatesOnGpgByItselfTest(unittest.TestCase):
             "        gpg_tool.require(self)\n"
             "class Other(unittest.TestCase):\n    def test(self):\n        shutil.which('git'); shutil.which(tool)\n"
         )
-        self.assertEqual(sorted(own_gpg_lookups(source)), ["shutil.which('gpg')", "shutil.which('gpgv')", "which(cmd='gpgconf')"])
-        self.assertEqual(own_gpg_gates(source), {"Own": "skipUnless(shutil.which('gpg') and shutil.which('gpgv'), 'needs gpg')"})
+        self.assertEqual(
+            own_gpg_lookups(source),
+            {
+                "3:22 (Own decorator)": "shutil.which('gpg')",
+                "3:46 (Own decorator)": "shutil.which('gpgv')",
+                "8:12 (outside a decorator)": "which(cmd='gpgconf')",
+            },
+        )
         self.assertEqual(gated(source), 5)
+
+        decorators = {
+            "multiline": (
+                "@(unittest.skip if shutil.which('gpg')\n"
+                "  else unittest.expectedFailure)\n"
+                "class Multiline(unittest.TestCase):\n    pass\n"
+            ),
+            "stacked": (
+                "@unittest.skipUnless(shutil.which('gpg'), 'needs gpg')\n"
+                "@unittest.skipUnless(shutil.which('gpgv'), 'needs gpgv')\n"
+                "class Stacked(unittest.TestCase):\n    pass\n"
+            ),
+            "repeated method names": (
+                "class First(unittest.TestCase):\n"
+                "    @unittest.skipUnless(shutil.which('gpg'), 'needs gpg')\n"
+                "    def test_it(self):\n        pass\n"
+                "class Second(unittest.TestCase):\n"
+                "    @unittest.skipUnless(shutil.which('gpgv'), 'needs gpgv')\n"
+                "    def test_it(self):\n        pass\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as directory, mock.patch(__name__ + ".UNIT", Path(directory)):
+            example = Path(directory) / "test_example.py"
+            for case, source in decorators.items():
+                with self.subTest(case=case):
+                    example.write_text(source, encoding="utf-8")
+                    with self.assertRaises(AssertionError) as error:
+                        self.test_no_unit_test_looks_a_gnupg_tool_up_by_itself()
+                    message = str(error.exception)
+                    self.assertNotIn("(outside a decorator)", message)
+                    self.assertIn("shutil.which('gpg')", message)
+                    if case != "multiline":
+                        self.assertIn("shutil.which('gpgv')", message)
 
     def test_the_tool_detector_flags_a_tool_no_gate_names(self):
         source = (
