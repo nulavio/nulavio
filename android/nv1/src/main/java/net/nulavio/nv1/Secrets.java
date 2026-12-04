@@ -5,7 +5,7 @@ import java.util.TreeMap;
 
 /**
  * The phone's private keys: Ed25519 seed and X25519 secret key. The app keeps them encrypted under a
- * hardware key that needs the user's biometrics or device PIN for each use, and holds them in memory
+ * Keystore key that needs the user's biometrics or device credential for each use, and holds them in memory
  * only for one confirmation or one answer, then {@link #wipe}s them (ADR 0005, phone key storage v1).
  */
 public final class Secrets {

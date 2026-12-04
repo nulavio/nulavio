@@ -332,7 +332,8 @@ class WorkflowTest(unittest.TestCase):
             runs,
             [
                 'JAVA_HOME="$JAVA_HOME_21_X64" scripts/ci/gradle.sh -q :nv1:test',
-                'JAVA_HOME="$JAVA_HOME_21_X64" scripts/ci/gradle.sh -q :app:lintDebug :app:assembleRelease',
+                'JAVA_HOME="$JAVA_HOME_21_X64" scripts/ci/gradle.sh -q'
+                " :app:testDebugUnitTest :app:lintDebug :app:assembleRelease",
             ],
         )
         self.assertNotIn("android/gradlew", self.text)
