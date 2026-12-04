@@ -71,10 +71,14 @@ class HorizonGroupsTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.session.cleanup()
-        cls.server.__exit__(None, None, None)
-        harness.PROFILE_TEST_PREFS.clear()
-        harness.PROFILE_TEST_PREFS.update(cls.old_prefs)
+        try:
+            try:
+                cls.session.cleanup()
+            finally:
+                cls.server.__exit__(None, None, None)
+        finally:
+            harness.PROFILE_TEST_PREFS.clear()
+            harness.PROFILE_TEST_PREFS.update(cls.old_prefs)
 
     def setUp(self):
         self.m.chrome(SCENE, [self.server.url("/page/")])

@@ -64,9 +64,11 @@ class DownloadsIndicatorTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.session.cleanup()
-        harness.PROFILE_TEST_PREFS.clear()
-        harness.PROFILE_TEST_PREFS.update(cls.old_prefs)
+        try:
+            cls.session.cleanup()
+        finally:
+            harness.PROFILE_TEST_PREFS.clear()
+            harness.PROFILE_TEST_PREFS.update(cls.old_prefs)
 
     def run_js(self, body, args=()):
         result = chrome_async(self.m, body, args)

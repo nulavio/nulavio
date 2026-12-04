@@ -644,6 +644,19 @@ td .icon { display: inline-block; vertical-align: -3px; margin-right: var(--nv-s
 @container (width < 17rem) {
   .table-scroll :is(tbody th, thead th:first-child) { position: static; }
 }
+@media print {
+  /* Keep all six columns on the sheet at the existing text size. */
+  .cmp { min-width: 0; table-layout: fixed; }
+  .cmp td, .cmp th[scope] {
+    min-width: 0;
+    width: auto;
+    padding: var(--nv-space-2);
+    overflow-wrap: anywhere;
+  }
+  .cmp tbody th, .cmp thead th:first-child { position: static; }
+  .cmp caption { position: static; max-width: none; break-inside: avoid; }
+  #comparison .scroll-hint { display: none; }
+}
 .choose { display: grid; gap: var(--nv-space-6); margin-top: var(--nv-space-7); max-width: 60rem; }
 .choose ul { margin: 0; padding-left: 1.25em; }
 .choose li + li { margin-top: var(--nv-space-2); }
@@ -676,43 +689,21 @@ td .icon { display: inline-block; vertical-align: -3px; margin-right: var(--nv-s
    capture's scale (1.5x) and shown at the window's real size, its hairline outside its pixels. */
 .detail .shot { display: block; box-sizing: content-box; max-width: calc(100% - 2px); height: auto; border-radius: var(--nv-radius-xs); }
 .detail p { margin-top: var(--nv-space-2); color: var(--nv-color-text-secondary); font-size: var(--nv-type-caption-size); }
-/* The whole scene, on request: nothing of the video is fetched before play is pressed. */
-.whole summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0 var(--nv-space-3);
-  width: fit-content;
-  min-height: 2.75rem;
+.scene-video-meta {
+  margin: 0 0 var(--nv-space-3);
+  color: var(--nv-color-text-secondary);
   font-size: 0.9375rem;
-  font-weight: var(--nv-font-weight-semibold);
-  cursor: pointer;
-  list-style: none;
 }
-.whole summary::-webkit-details-marker { display: none; }
-.whole summary::before {
-  content: "";
-  flex: none;
-  width: 0;
-  height: 0;
-  border-block: 0.35em solid transparent;
-  border-left: 0.55em solid var(--nv-color-accent-default);
-}
-.whole[open] summary::before { rotate: 90deg; }
-.whole .meta { flex-basis: 100%; padding-left: calc(0.55em + var(--nv-space-3)); color: var(--nv-color-text-secondary); font-weight: var(--nv-font-weight-regular); }
 .scene-video {
+  display: block;
   width: 100%;
   height: auto;
-  margin-top: var(--nv-space-3);
   border: 1px solid var(--nv-color-border-subtle);
   border-radius: var(--nv-radius-md);
   background: var(--nv-color-bg-sunken);
   aspect-ratio: 1280 / 800;
 }
 .transcript { margin-top: var(--nv-space-4); color: var(--nv-color-text-secondary); font-size: 0.9375rem; }
-@media (min-width: 30rem) {
-  .whole .meta { flex-basis: auto; padding-left: 0; }
-}
 /* The recorded scenes exist in the light theme only. On a dark page they are the brightest things there, and
    are framed as what they are, pictures of a light window: the control border all round, and no shadow. */
 @media (prefers-color-scheme: dark) {
