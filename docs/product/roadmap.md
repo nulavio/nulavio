@@ -19,7 +19,7 @@ The work is ordered in waves, recorded in the board's `Wave` field ([issues](../
 | 4c Features, large | Tor and network routes, web apps, low power, two spikes; the parent issues #172 and #219 close with their sub-issues. After the feature review: #95, #153, #168, #169, #216 and #217 moved After 1.0 | #172, #219 (they close with what 1.0 keeps) |
 | 5 Brand and launch | Decided early (#175), built during the release candidate so the site and the material show what ships | #173, #175, #176, #199, #202 |
 
-For #172, the 1.0 scope from November 17 is covered by #151, the generic account-provider behavior in #152, #156, #157, #158, #160, #161, #167 and #170. The search chooser lists account requirements and alternatives before a choice. Account status and sign-in appear once that provider is in use for normal or private windows. The [feature decisions](feature-review-2026-11.md) record which other items were deferred or declined.
+The [November 17 feature review](feature-review-2026-11.md) retained search (#151 and the generic part of #152), translation (#156), links (#157, #158), site permissions (#160) and window layout (#167) for #172. Page editing (#161) is available as an optional extension. Keeping a window on top (#170) uses KDE's own control. The search chooser lists account requirements and alternatives before a choice. Once a provider is in use for normal or private windows, the chooser shows the profile's account status and offers sign-in when the profile is signed out.
 
 The [feature review](feature-review-2026-11.md) (#453, decided 2026-11-17) also changes features already shipped: its issues #458 to #470 land before the feature freeze; their wave is the maintainer's to set.
 
