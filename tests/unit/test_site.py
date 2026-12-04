@@ -1060,7 +1060,9 @@ class SiteTest(unittest.TestCase):
                         self.assertIn(decls["width"], ("100%", "auto"))
                         if decls["width"] == "100%":
                             self.assertIn(sel.replace(" img", " picture"), caps)
-        self.assertGreaterEqual(len(seen), 5, seen)
+        required = {(media, selector) for selector, media_caps in caps.items() for media in media_caps}
+        required.add(("@media (max-width: 759px)", ".guard-plate picture"))
+        self.assertFalse(required - seen, required - seen)
 
     def test_the_stacked_heros_floor_falls_under_a_row_line_at_every_width(self):
         # From 520 to 1099 px the stacked hero's floor follows the window's width, so it cuts the capture at a
@@ -1107,7 +1109,7 @@ class SiteTest(unittest.TestCase):
         # crossed a row of the statement at many widths (#1125). Now a box as wide as the window, and as tall as
         # the capture down to one of its row lines, sets the height.
         rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
-        wide = "@media (min-width: 1100px)"
+        wide = "@media (min-width: 1100px) and (min-width: 68.75em)"
         picture = next(d for m, s, d in rules if not m and s == ".hero-shot picture")
         box = [d for m, s, d in rules if s == ".hero-shot::before"]
         self.assertEqual(
@@ -1121,11 +1123,13 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(next(d for m, s, d in rules if m == wide and s == ".hero-shot")["min-width"], "0")
         # Nothing else gives the stage a height there: not the viewport, not a fixed number.
         for media, selector, decls in rules:
-            if selector in (".hero-water-inner", ".hero-water", ".hero-shot") and "max-width" not in media:
+            if selector in (".hero-water-inner", ".hero-water", ".hero-shot") and not any(
+                bound in media for bound in ("max-width", "width <")
+            ):
                 with self.subTest(media=media, selector=selector):
                     self.assertFalse({"height", "min-height"} & set(decls), decls)
         # The line moves up as the window grows, always to 1 px under a row line (see the test above).
-        floors = [(int(re.fullmatch(r"@media \(min-width: (\d+)px\)", m).group(1)), int(d["--floor"]))
+        floors = [(int(re.match(r"@media \(min-width: (\d+)px\)", m).group(1)), int(d["--floor"]))
                   for m, s, d in rules if s == ".hero-shot" and "--floor" in d]  # fmt: skip
         self.assertEqual(floors[0][0], 1100)
         self.assertEqual(floors, sorted(floors, key=lambda f: (f[0], -f[1])))
@@ -1163,7 +1167,7 @@ class SiteTest(unittest.TestCase):
         # Those layouts are gone, and this test does not carry the rule over: it only keeps a column sized in rem
         # from coming back unseen. Today the one such track is the hero's text column, which gives the room to
         # the text (the window beside it takes what is left); every other track is a share of its row, or a label
-        # column in em. What a larger rem does to the cards' drawn visuals is not checked here (#1091).
+        # column in em.
         css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
         tracks = re.findall(r"grid-template-columns: ([^;]+);", css)
         self.assertGreater(len(tracks), 10)
@@ -1172,6 +1176,22 @@ class SiteTest(unittest.TestCase):
         for track in tracks:
             if track not in fixed:
                 self.assertRegex(track, r"^((repeat\(\d+, )?minmax\(0, \d*fr\)\)?|auto|[\d.]+em)( (minmax\(0, \d+fr\)))*$", track)
+
+    def test_larger_reader_fonts_stack_text_layouts_before_the_capture_needs_to_change(self):
+        rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        for media, selector in (
+            ("@media (width < 1100px), (width < 68.75em)", ".hero-water-inner"),
+            ("@media (width < 64em)", ".features"),
+            ("@container (width < 15rem)", ".figures"),
+            ("@container (width < 35rem)", ".lanes .own"),
+            ("@media (width < 20em)", "ul.unlock"),
+        ):
+            with self.subTest(selector=selector):
+                tracks = [d["grid-template-columns"] for m, s, d in rules if (m, s) == (media, selector)]
+                self.assertEqual(tracks, ["minmax(0, 1fr)"])
+        # After the text breakpoint stacks a true-size capture, keep the floor below a row.
+        wide_stacked = "@media (width >= 1100px) and (width < 68.75em)"
+        self.assertIn((wide_stacked, ".hero-shot", {"height": "421px"}), rules)
 
     def test_the_landing_carries_only_attributes_html_knows(self):
         """A value written where an attribute belongs (a generator's `None` once sat in a <details> tag as an
@@ -1482,11 +1502,15 @@ class SiteTest(unittest.TestCase):
     def test_full_comparison_keeps_its_row_labels_wherever_it_scrolls(self):
         """On main's landing the comparison's first column was pinned at every width. Moved to the engineering pages,
         it was pinned only under 48rem, while its five 9.5rem columns and 9rem label overflow the column under
-        59.5rem (OpenCodeReview round 6 on #890): from 768 to 951 px the criteria scrolled away from their values."""
+        59.5rem (OpenCodeReview round 6 on #890): from 768 to 951 px the criteria scrolled away from their values.
+        Very narrow table regions are the intentional exception: pinned labels can obscure all values (#1091)."""
         rules = css_rules((ROOT / "site" / "site.css").read_text(encoding="utf-8"))
         pinned = [d for media, selector, d in rules if media == "" and selector == ".cmp tbody th, .cmp thead th:first-child"]
         self.assertEqual(len(pinned), 1, "pinned outside any media query")
         self.assertEqual((pinned[0].get("position"), pinned[0].get("left")), ("sticky", "0"))
+        self.assertIn(
+            ("@container (width < 17rem)", ".table-scroll :is(tbody th, thead th:first-child)", {"position": "static"}), rules
+        )
         hint = [media for media, selector, d in rules if selector == "#comparison .scroll-hint" and d.get("display") == "block"]
         self.assertEqual(hint, ["@media (max-width: 59.4375rem)"], "the hint shows over the widths where it overflows")
         for page in ("engenharia/index.html", "en/engineering/index.html"):

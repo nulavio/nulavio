@@ -23,6 +23,7 @@ body {
   font-family: var(--nv-font-family-brand);
   font-size: var(--nv-type-body-size);
   line-height: 1.55;
+  overflow-wrap: anywhere;
   overflow-x: clip;
 }
 
@@ -124,7 +125,7 @@ a { color: inherit; }
 .hero h1 span { display: block; }
 /* en: "Your web. Your rules." is short, so on wide screens it runs as one line across the stage,
    about the width of the pt second line, instead of leaving the top right empty. */
-@media (min-width: 760px) { .hero h1:lang(en) span { display: inline; } }
+@media (min-width: 47.5em) { .hero h1:lang(en) span { display: inline; } }
 .hero h1 .mine { color: var(--nv-color-accent-default); }
 
 /* Below the waterline: the only light on the stage, welling up from the low right, in the water. */
@@ -155,16 +156,11 @@ a { color: inherit; }
   --shown: calc(100% + max(var(--gutter), (100vw - var(--measure)) / 2));
 }
 .hero-shot picture {
-  position: absolute; left: 0; top: 0; z-index: 1; display: block;
+  position: absolute; left: max(0px, var(--shown) - 1366px * 0.7525); top: 0; z-index: 1; display: block;
   /* The right edge cuts the window at about three quarters of its width, in the gap after the statement's
      amounts, so no figure is cut in half; never wider than the capture's true size (1366 css px, never
      enlarged). No floor: the hero stacks before the column gets too narrow for a readable window. */
   width: min(var(--shown) / 0.7525, 1366px);
-}
-/* Past 1816 px the window has reached its true size: it is tied to the viewport's right edge and keeps running
-   338 px past it (its right border, shadow and corner never show). */
-@media (min-width: 1817px) {
-  .hero-shot picture { left: auto; right: calc((var(--measure) - 100vw) / 2 - 338px); width: 1366px; }
 }
 /* Beside the copy (from 1100 px) the stage's floor is the window's own: a box as wide as the window and as tall
    as its part above one of the statement's row lines sets the stage's height, so the floor cuts under a row
@@ -173,7 +169,7 @@ a { color: inherit; }
    moves up as the window grows, from under the eighth row to under the third (661 to 461 of the capture's
    768 css px), which keeps the stage 367 to 480 px tall; the copy needs 344 px at most, and a taller copy
    would only move the floor down with it. */
-@media (min-width: 1100px) {
+@media (min-width: 1100px) and (min-width: 68.75em) {
   .hero-shot { min-width: 0; --floor: 661; }
   .hero-shot::before {
     content: ""; display: block;
@@ -207,7 +203,7 @@ a { color: inherit; }
   padding: clamp(32px, 4.4vw, 64px) 0 clamp(64px, 7vw, 104px);
 }
 .feature {
-  position: relative; display: flex; flex-direction: column;
+  position: relative; display: flex; flex-direction: column; container-type: inline-size;
   background: var(--nv-color-bg-surface); color: var(--nv-color-text-primary);
   border: 1px solid var(--nv-color-border-subtle); border-radius: var(--nv-radius-xl);
   padding: clamp(24px, 2.8vw, 40px);
@@ -227,7 +223,7 @@ a { color: inherit; }
 }
 /* The protected-profiles heading is two sentences: on wide cards each takes its own line, in Inter and in Noto Sans. */
 .f-vault h2 { max-width: none; }
-@media (min-width: 1024px) {
+@media (min-width: 64em) {
   .f-vault h2 span { display: block; }
   /* The claim sentence runs three lines on the wide card; its limit is the caption under the plate. */
   .f-vault h2 + p { max-width: 66ch; }
@@ -273,6 +269,12 @@ a { color: inherit; }
   margin: 0; font-size: clamp(4.25rem, 7.6vw, 6.75rem); line-height: 0.8; letter-spacing: -0.06em;
   font-weight: var(--nv-font-weight-semibold); color: var(--nv-color-text-primary);
 }
+/* The two figures need space for their numerals at the reader's text size. */
+@container (width < 15rem) {
+  .figures { grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-5); }
+  .figures > div:first-child, .figures > div:last-child { padding-inline: 0; }
+  .figures > div + div { border-left: 0; border-top: 1px solid var(--nv-color-border-separator); padding-top: var(--nv-space-5); }
+}
 
 /* 02: one lane per profile, each with its identity ring and its own four things: the sentence, drawn.
    The lanes are neutral; the only colour is the identity ring, as in the product. */
@@ -298,7 +300,11 @@ a { color: inherit; }
 .lanes .own span { padding: 6px 0; border-top: 1px solid var(--nv-color-border-subtle); }
 /* Two columns of cards on a small laptop: the lanes are too narrow for the words two by two ("extensões" touched
    the next column between 1024 and about 1300 px), so each lane lists its four things one under the other. */
-@media (min-width: 1024px) and (max-width: 1319px) { .lanes .own { grid-template-columns: minmax(0, 1fr); } }
+@media (64em <= width < 82.5em) { .lanes .own { grid-template-columns: minmax(0, 1fr); } }
+@container (width < 35rem) {
+  .lanes .own { grid-template-columns: minmax(0, 1fr); }
+}
+.f-profiles .plate { display: flex; flex-direction: column; justify-content: center; }
 /* The temporary profile: the real band (its dashed edge is the capture's own) at its true size, with its words. */
 .temp { display: flex; flex-wrap: wrap; align-items: center; gap: var(--nv-space-3) var(--nv-space-5); margin-top: clamp(12px, 1.4vw, 20px); }
 .temp picture { flex: 0 1 auto; min-width: 0; }
@@ -475,7 +481,7 @@ select.field { appearance: auto; }
 
 /* ---------- widths ---------- */
 
-@media (max-width: 1023px) {
+@media (width < 64em) {
   .features { grid-template-columns: minmax(0, 1fr); }
   .f-protect, .f-profiles, .f-vault, .f-guard, .f-ai { grid-column: auto; }
   .ai-grid { grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-6); }
@@ -504,7 +510,7 @@ select.field { appearance: auto; }
    the four others two by two (four in a row from 600 px), each name over its answer. Nothing is cut and nothing
    scrolls sideways. The table keeps its roles in the markup; the browser names come from data-b (the column
    headers' own words) and are hidden from assistive technology, which still has the headers. */
-@media (max-width: 899px) {
+@media (width < 56.25em) {
   table.cmp, .cmp tbody, .cmp th, .cmp td { display: block; }
   .cmp thead { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); }
   .cmp tbody tr {
@@ -530,23 +536,24 @@ select.field { appearance: auto; }
   }
   .cmp tbody tr:last-child .us { border-radius: var(--nv-radius-md); }
 }
-@media (min-width: 600px) and (max-width: 899px) {
+@media (37.5em <= width < 56.25em) {
   .cmp tbody tr { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .cmp td:nth-child(n+5) { border-top: 0; }
 }
 
-/* Below 1100 px the hero stacks: the copy, then the window (beside the copy, the window would be smaller
-   than 760 px there, too small to read). From 520 px up it is the wide capture, cut by the right edge as on
-   a wide screen. */
-@media (max-width: 1099px) {
+/* The copy and window stack below 1100 px at the default text size, and earlier as the copy grows.
+   Keep the capture's pixel-based cut points independent of the reader's font size. */
+@media (width < 1100px), (width < 68.75em) {
   .hero-water-inner { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .hero-copy { padding: 28px 0 40px; }
   .hero-shot { height: 300px; }
   .hero-water { background:
       radial-gradient(90% 46% at 85% 104%, var(--nv-color-ambience-to), transparent 100%),
       var(--nv-color-ambience-from); }
-  /* A window already at its true size moves right instead of growing, so the cut stays in the same gap. */
-  .hero-shot picture { left: max(0px, var(--shown) - 1366px * 0.7525); }
+}
+@media (width >= 1100px) and (width < 68.75em) {
+  /* The stacked window is at its true size here. Cut one pixel below its second statement row. */
+  .hero-shot { height: 421px; }
 }
 /* From 960 px the stacked window is close to its true size, so the stage's floor follows its width: it cuts
    the statement on the line under its second row, never through a row. */
@@ -574,25 +581,37 @@ select.field { appearance: auto; }
 
 @media (max-height: 819px) { .top-inner { min-height: 64px; } }
 
-@media (max-width: 759px) {
+/* Short laptop windows with enlarged text need room for the action below the lead.
+   The lower bound on the headline still scales with the reader's preference. */
+@media (min-width: 760px) and (height < 38em) {
+  .hero-stage { padding-block: 24px; }
+  .eyebrow { margin-bottom: 16px; }
+  .hero h1 { font-size: clamp(2.25rem, min(8.8vw, 10vh), 7.9375rem); }
+  .hero-copy { padding-block: 24px 32px; }
+}
+
+@media (width < 47.5em) {
   .top-inner { min-height: 64px; }
   .top-nav .wide { display: none; }
   .hero-copy { padding: 24px 0 32px; }
   .figures dd { font-size: 4.25rem; }
-  .plate { padding: 14px; }
   .lanes { gap: 6px; }
   .lanes li { grid-template-columns: minmax(0, 1fr); row-gap: 8px; padding: 12px 6px 4px; font-size: var(--nv-type-caption-size); }
   .lanes .own { grid-template-columns: minmax(0, 1fr); margin-top: 4px; }
   .lanes .own span { padding: 5px 0; }
   .ring { width: 30px; height: 30px; font-size: 0.75rem; }
   ul.unlock { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .levels li { grid-template-columns: 6.9em minmax(0, 1fr); column-gap: var(--nv-space-4); font-size: var(--nv-type-label-size); }
+  .foot-links { flex-direction: column; gap: var(--nv-space-3); }
+}
+
+@media (max-width: 759px) {
+  .plate { padding: 14px; }
   /* The Guard capture fills the card's width up to its true size (396 px with its hairline, never enlarged:
      at 390 px it is about 0.78 of it) and is cut by one line. */
   .guard-plate { padding: 0; background: none; border-radius: 0; border-bottom: 1px solid var(--nv-color-border-subtle); }
   .guard-plate picture { width: 100%; max-width: 396px; }
   .guard-plate img { box-shadow: none; }
-  .levels li { grid-template-columns: 6.9em minmax(0, 1fr); column-gap: var(--nv-space-4); font-size: var(--nv-type-label-size); }
-  .foot-links { flex-direction: column; gap: var(--nv-space-3); }
   .tile { width: 72px; height: 72px; }
 }
 
@@ -607,17 +626,33 @@ select.field { appearance: auto; }
    the ring over the name on the left, its four things two by two on the right. Nothing touches at 320 px. */
 /* Under 390 px the slogan's 36 px floor no longer holds "Seus dados também." on one line (three lines at 320 px,
    and at 360 px in the Noto Sans fallback), so the floor steps down with the screen. */
-@media (max-width: 389px) { .hero h1 { font-size: clamp(1.75rem, 8.6vw, 2.25rem); } }
+@media (width < 24.375em) { .hero h1 { font-size: clamp(1.75rem, 8.6vw, 2.25rem); } }
 
 @media (max-width: 379px) {
   .feature { padding: 20px; }
   .plate { padding: 12px; }
   .guard-plate { padding: 0; }
+}
+@media (width < 23.75em) {
   .lanes { grid-template-columns: minmax(0, 1fr); }
   .lanes li { grid-template-columns: 4.5em minmax(0, 1fr); column-gap: 10px; row-gap: 6px; align-items: center; padding: 8px 10px; }
   .lanes .ring { grid-column: 1; grid-row: 1; }
   .lanes .own { grid-column: 2; grid-row: 1 / span 2; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 6px; margin-top: 0; font-size: 0.75rem; }
   .lanes .own span:nth-child(-n+2) { border-top: 0; }
+}
+/* Give the profile labels and unlock methods full width when even the horizontal lanes get tight.
+   The short comparison still shows Nulavio first in each row, with its label above the answer. */
+@media (width < 20em) {
+  .lanes li { grid-template-columns: auto minmax(0, 1fr); }
+  .lanes .own { grid-column: 1 / -1; grid-row: auto; }
+  ul.unlock { grid-template-columns: minmax(0, 1fr); }
+  .levels li { grid-template-columns: minmax(0, 1fr); }
+  .cmp td.us { padding: 10px; }
+  .cmp td.us::before { position: static; }
+}
+@media (width < 12em) {
+  .lanes .own { grid-template-columns: minmax(0, 1fr); }
+  .lanes .own span:nth-child(2) { border-top: 1px solid var(--nv-color-border-subtle); }
 }
 
 /* ---------- motion: one entrance, only for people who did not ask for less ---------- */
