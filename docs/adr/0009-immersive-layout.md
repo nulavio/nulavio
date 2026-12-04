@@ -30,7 +30,7 @@ Nulavio already has something the references lack: the band, a row only the brow
    - the keyboard: anything that focuses the toolbar (Ctrl+L, Ctrl+T, F6, Alt) or the tab list;
    - the browser itself, while something anchored there is open: the address results, a permission or download panel, a menu, an extension popup, the identity panel;
    - an event the person did not cause: a permission request, a download warning, a blocked pop-up, a tab opened in the background. The toolbar shows for as long as the engine shows its panel or its notification bar. A tab opened in the background brings the tab list (or the toolbar, with the tabs on top) into view for 1.5 s (#118, `test_immersive` 19).
-   They leave 600 ms after the pointer and the focus are gone. Reveal takes 150 ms, leave 200 ms; with reduced motion both are instant.
+   The original 600 ms hold still applies to the side column. The toolbar distinguishes a brush from a return trip (the #1198 update below). With reduced motion the surfaces appear and disappear without a slide or fade.
 5. **What it never does.** No protection pref is written (`shared/options.json` and its test apply). The engine's indicators are not removed or restyled: the toolbar is the engine's own, moved out of view. It is never described as spoof-proof: a page can still draw a fake bar under the band; what it cannot do is draw in the band.
 6. **Where it is off: full chrome whenever something must be seen in full or the band cannot vouch for the page.**
    - Fullscreen keeps its own rules (the engine's warning and the 3 px line). Immersive's guarantee about the origin is for windowed browsing only, and Immersive resumes after fullscreen only once the band has the selected document's identity again.
@@ -166,3 +166,9 @@ Decision 7 said "no engine patch". That still holds for Immersive itself, its co
 With the panel away, the page has the same area as in the previous amendment: the panel takes no room. At 1440×900 the page is 1424 px wide between the frame margins (`test_immersive` 25, `test_panel_opposite` 03). Its height is unchanged, since the panel is drawn over the page and never beside it.
 
 Not run: RTL (the rules mirror as the tab list's do), a real touch screen, and a real permission request in the panel. Test 27 stands in for that request: it gives the window what `NulavioAI` says of a waiting card, then sends its notice.
+
+## Pointer travel between the column and toolbar (#1198)
+
+The column starts below the space the native toolbars occupy when open, including the tab row with tabs on top. Its controls keep their height during a diagonal trip in either direction. The area above the column belongs to the page whenever the toolbar is hidden.
+
+The toolbar still opens as soon as the pointer reaches the band. A visit shorter than 160 ms leaves the page operable immediately on exit and the toolbar fades out over the fast motion token (120 ms). After a longer visit the controls stay drawn and operable for a 280 ms return trip, including with reduced motion. Focus, the pin and native panels keep their existing holds. The regression tests compare the column before and after opening the toolbar and return to the address field without crossing the band again.

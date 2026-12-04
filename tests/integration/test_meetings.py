@@ -78,8 +78,10 @@ class MeetingLinksTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.session.cleanup()
-        cls.server.shutdown()
+        try:
+            cls.session.cleanup()
+        finally:
+            cls.server.shutdown()
 
     def choose(self, value: str) -> None:
         self.m.set_context("chrome")

@@ -316,6 +316,49 @@ class StartupChooserCleanTest(unittest.TestCase):
         test.xvfb.terminate.assert_called_once_with()
 
 
+class IntegrationTeardownTest(unittest.TestCase):
+    def test_module_cleanup_runs_even_when_a_session_keeps_its_folder(self):
+        cases = (
+            ("test_assistant_ui", "AssistantUiTest", ("provider.close", "server.__exit__"), False),
+            ("test_content_filter", "ContentFilterDefaultsTest", ("server.__exit__",), False),
+            ("test_dns", "DnsChoiceTest", ("doh.stop", "tmp.cleanup"), False),
+            ("test_downloads_indicator", "DownloadsIndicatorTest", (), True),
+            ("test_horizon_groups", "HorizonGroupsTest", ("server.__exit__",), True),
+            ("test_meetings", "MeetingLinksTest", ("server.shutdown",), False),
+        )
+        old_prefs = {"kept": False, "changed": "original"}
+        integration = ROOT / "tests" / "integration"
+        with (
+            mock.patch.dict(sys.modules),  # Discard integration modules whose skip decorators saw the simulated engine.
+            mock.patch.object(sys, "path", [str(integration), *sys.path]),
+            mock.patch.object(harness, "nulavio_engine", return_value=None),
+        ):
+            for module_name, class_name, callbacks, restores_prefs in cases:
+                with self.subTest(module=module_name), tempfile.TemporaryDirectory() as tmp:
+                    cls = getattr(importlib.import_module(module_name), class_name)
+                    session = object.__new__(harness.GeckoProfileSession)
+                    session.tmp = Path(tmp)
+                    marker = session.tmp / "profile-in-use"
+                    marker.touch()
+                    session.stop = mock.Mock()
+                    session.stop_processes = mock.Mock(return_value=[4101])
+                    session.unmount_volumes = mock.Mock(return_value=[])
+                    resources = mock.MagicMock()
+                    fixtures = {callback.split(".")[0]: getattr(resources, callback.split(".")[0]) for callback in callbacks}
+                    prefs = {"kept": False, "changed": "temporary", "added": True}
+                    with (
+                        mock.patch.multiple(cls, session=session, old_prefs=old_prefs, create=True, **fixtures),
+                        mock.patch.object(harness, "PROFILE_TEST_PREFS", prefs),
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, r"left processes \[4101\].*folder is kept"):
+                            cls.tearDownClass()
+                        self.assertTrue(marker.is_file())
+                        self.assertEqual([call[0] for call in resources.mock_calls], list(callbacks))
+                        if restores_prefs:
+                            self.assertIs(harness.PROFILE_TEST_PREFS, prefs)
+                            self.assertEqual(prefs, old_prefs)
+
+
 class SignalCheckedTest(unittest.TestCase):
     """The signal goes through a pidfd, and only to a process still checked to be the one meant once it is held."""
 
