@@ -2486,8 +2486,6 @@ for (const [n, reason] of [[50, "tab-changed"], [51, "page-changed"]]) {
 }
 threadReply = null;
 selected = tab;
-threadReply = null;
-selected = tab;
 await focusRender();
 // #784: the ready render's own tab check begins before Summarise finishes including the page.
 holdThread = true;
