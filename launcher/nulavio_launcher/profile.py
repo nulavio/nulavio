@@ -284,6 +284,7 @@ SETTINGS_FIELDS: dict[str, tuple[type, str]] = {
     "baseline_version": (str, "a string"),
     "seeded": (dict, "an object"),
     "seeded_values": (dict, "an object"),
+    "introduced_protections": (dict, "an object"),
     "pending_prefs": (dict, "an object"),
 }
 
@@ -294,12 +295,13 @@ def _settings_problem(data: dict[str, Any]) -> str | None:
     for field, (kind, described) in SETTINGS_FIELDS.items():
         if field in data and not (paths.is_text(data[field]) if kind is str else isinstance(data[field], kind)):
             return f"'{field}' is not {described}"
-    for field in ("seeded", "seeded_values", "pending_prefs"):
+    for field in ("seeded", "seeded_values", "introduced_protections", "pending_prefs"):
         if not all(paths.is_text(name) for name in data.get(field, {})):
             return f"'{field}' has a name that is not a string"
-    for name, value in data.get("seeded_values", {}).items():
-        if not paths.is_text(value):
-            return f"'seeded_values' has a value for {name!r} that is not a string"
+    for field in ("seeded_values", "introduced_protections"):
+        for name, value in data.get(field, {}).items():
+            if not paths.is_text(value):
+                return f"'{field}' has a value for {name!r} that is not a string"
     for name, value in data.get("pending_prefs", {}).items():
         if not (isinstance(value, (bool, int)) or paths.is_text(value)):
             return f"'pending_prefs' has a value for {name!r} that is not true, false, a whole number or a string"
@@ -590,7 +592,11 @@ def refused_folder_message(path: Path) -> str:
 
 
 def baseline_prefs() -> list[prefs.Pref]:
-    return prefs.parse_annotated(paths.config_dir() / "prefs" / "baseline.js")
+    baseline = prefs.parse_annotated(paths.config_dir() / "prefs" / "baseline.js")
+    for pref in baseline:
+        if pref.mode == "seed" and pref.meta.get("seed") not in {"ordinary", "protective"}:
+            raise prefs.PrefFileError(f"{pref.source}: {pref.name} needs @seed ordinary or protective")
+    return baseline
 
 
 def load_providers() -> dict[str, Any]:
@@ -693,9 +699,8 @@ def _digest(value: prefs.PrefValue) -> str:
     return hashlib.sha256(prefs.format_value(value).encode()).hexdigest()
 
 
-# In settings["seeded_values"], for a value that is the person's: this, then the digest of the baseline's value
-# when the launcher last had the profile's value as its own (empty for a profile seeded before #384, where that
-# is not known). It says whether the baseline has moved since the person chose (default_moved).
+# In settings["seeded_values"], mark a saved value the launcher leaves alone. The suffix identifies the baseline
+# when this was first kept, or when the launcher last owned the value (empty if unknown before #384).
 KEPT = "kept:"
 
 
@@ -707,14 +712,19 @@ KEPT = "kept:"
 SHELL_WRITTEN = {"privacy.fingerprintingProtection.overrides": "nulavio.fingerprinting.overridesWritten"}
 
 
-def seed_states(profile: Profile, settings: dict[str, Any]) -> dict[str, tuple[str, prefs.PrefValue]]:
+def seed_states(
+    profile: Profile, settings: dict[str, Any], *, baseline: list[prefs.Pref] | None = None
+) -> dict[str, tuple[str, prefs.PrefValue]]:
     """Each seed pref of the baseline: (where the profile stands, the baseline's value for this profile).
 
-    - "new": never seeded here; the next launch writes it.
+    - "new": not yet encountered and no saved value.
+    - "pending": an explicit queued setting supplies the first value instead.
+    - "preserve": a different saved value predates an ordinary seed. Record the encounter without writing it.
+    - "protect": a different saved value predates a protective seed. Replace it once and explain why.
     - "current": the profile has the baseline's value.
     - "follows": the profile has a value the launcher wrote and nobody changed, and the baseline's value has
       changed since; the next launch writes the baseline's.
-    - "kept": the profile has a value the person chose; it stays.
+    - "kept": the profile has a different saved value; it stays.
     - "managed": the profile has a value the Nulavio build's Shell wrote for a setting of the person's
       (SHELL_WRITTEN); the Shell keeps it up to date and the launcher leaves it.
     - "default": prefs.js has no value, so the engine's default applies. It stays that way, with one
@@ -732,12 +742,21 @@ def seed_states(profile: Profile, settings: dict[str, Any]) -> dict[str, tuple[s
     history = seed_history()
     have = prefs.read_user_prefs(profile.path / "prefs.js")
     states: dict[str, tuple[str, prefs.PrefValue]] = {}
-    for pref in baseline_prefs():
+    if baseline is None:
+        baseline = baseline_prefs()
+    for pref in baseline:
         if pref.mode != "seed":
             continue
         want = prefs.substitute(pref.value, variables)
         if pref.name not in seeded:
-            state = "new"
+            if pref.name in settings.get("pending_prefs", {}):
+                state = "pending"
+            elif pref.name not in have:
+                state = "new"
+            elif _digest(have[pref.name]) == _digest(want):
+                state = "current"
+            else:
+                state = "protect" if pref.meta["seed"] == "protective" else "preserve"
         elif pref.name not in have:
             recorded = written.get(pref.name, KEPT)
             changed = not recorded.startswith(KEPT) and recorded != _digest(want)
@@ -755,6 +774,10 @@ def seed_states(profile: Profile, settings: dict[str, Any]) -> dict[str, tuple[s
     return states
 
 
+def introduced_value_matches(settings: dict[str, Any], name: str, want: prefs.PrefValue) -> bool:
+    return settings.get("introduced_protections", {}).get(name) == _digest(want)
+
+
 def default_moved(settings: dict[str, Any], name: str, want: prefs.PrefValue) -> bool:
     """For a seed pref whose value in the profile is the person's ("kept"): whether the baseline's value changed
     after they chose, so that what the baseline now asks for is not in effect there."""
@@ -770,7 +793,7 @@ def _appended_prefs(
 ) -> list[tuple[str, prefs.PrefValue]]:
     """What prepare_for_launch() appends to prefs.js, in order: the seed prefs that are new or follow the baseline,
     then the pending prefs."""
-    seeds = [(name, want) for name, (state, want) in states.items() if state in ("new", "follows")]
+    seeds = [(name, want) for name, (state, want) in states.items() if state in ("new", "protect", "follows")]
     return seeds + list(settings.get("pending_prefs", {}).items())
 
 
@@ -811,22 +834,40 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     Must run while the profile is not in use. Returns the names of prefs that
     were newly written into prefs.js.
     """
+    try:
+        with prefs_js_lock(profile.path, wait=PREFS_JS_WAIT):
+            return _prepare_locked(profile, context)
+    except PrefsJsBusy:
+        raise ProfileError(
+            f"profile '{profile.name}' is being changed by another Nulavio command; try again in a moment"
+        ) from None
+
+
+def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
     profile.require_not_running()
     settings = profile.load_settings()
     seeded: dict[str, str] = settings.setdefault("seeded", {})
     states = seed_states(profile, settings)
-    # For each seed pref: the digest of what the launcher last wrote or found, or KEPT for the person's value.
+    # Record only the target digest, before replacing the conflicting value. A failure after the prefs.js
+    # write cannot lose the observation on retry. "seeded" records completion, as for every other seed.
+    observed = {name: _digest(want) for name, (state, want) in states.items() if state == "protect"}
+    if observed:
+        settings.setdefault("introduced_protections", {}).update(observed)
+        profile.save_settings(settings)
+    # For each seed: the digest of the baseline value last seen, with KEPT for a different saved value.
     first_look = "seeded_values" not in settings
     changed_before = seed_history()
     written: dict[str, str] = settings.setdefault("seeded_values", {})
     to_write = _appended_prefs(settings, states)
     followed = []
     for name, (state, want) in states.items():
-        if state == "new":
+        if name not in seeded:
             seeded[name] = settings.get("baseline_version", BASELINE_VERSION)
         elif state == "follows":
             followed.append(name)
-        if state != "kept":
+        if state == "preserve":
+            written[name] = KEPT + _digest(want)
+        elif state != "kept":
             # Also for a missing value: it is looked at again when the baseline changes.
             written[name] = _digest(want)
         elif not written.get(name, "").startswith(KEPT):
@@ -838,13 +879,13 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     if followed:
         log.event("prefs.followed_baseline", profile=profile.name, prefs=sorted(followed))
     if to_write:
-        _append_prefs_js(profile, to_write)
+        _append_locked(profile, profile.path / "prefs.js", to_write)
     settings["pending_prefs"] = {}
 
+    profile.save_settings(settings)
     _remove_preview_theme(profile)
     paths.write_private_file(profile.path / "user.js", prefs.render(_enforced_prefs(profile), USER_JS_HEADER))
     render_startpage(profile, settings, context)
-    profile.save_settings(settings)
     return [name for name, _ in to_write]
 
 
@@ -888,18 +929,6 @@ def prefs_js_lock(profile_dir: Path, *, wait: float | None = None):
         yield
     finally:
         os.close(fd)  # releases the lock
-
-
-def _append_prefs_js(profile: Profile, items: list[tuple[str, prefs.PrefValue]]) -> None:
-    target = profile.path / "prefs.js"
-    try:
-        with prefs_js_lock(profile.path, wait=PREFS_JS_WAIT):
-            _append_locked(profile, target, items)
-    except PrefsJsBusy:
-        # Nothing was written, and the pending prefs stay queued: prepare_for_launch saves the settings only after.
-        raise ProfileError(
-            f"profile '{profile.name}' is being changed by another Nulavio command; try again in a moment"
-        ) from None
 
 
 def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]]) -> None:

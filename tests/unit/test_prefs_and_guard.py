@@ -45,6 +45,8 @@ class BaselineTest(unittest.TestCase):
             with self.subTest(pref=pref.name):
                 self.assertIn(pref.mode, prefs.VALID_MODES)
                 self.assertTrue(pref.category, "missing @category")
+                if pref.mode == "seed":
+                    self.assertIn(pref.meta.get("seed"), {"ordinary", "protective"})
                 self.assertGreater(len(pref.why), 20, "missing or too short @why")
 
     def test_no_protection_is_weakened(self):
