@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "launcher"))
 
 from nulavio_launcher import cli, confine, doctor, extensions, guard, log, paths, prefs, profile  # noqa: E402
 from nulavio_launcher import engine as engine_mod  # noqa: E402
+from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import sodium  # noqa: E402
 
 
@@ -112,6 +113,34 @@ class TempHome(unittest.TestCase):
         os.umask(self.old_umask)
         self._env.stop()
         self._tmp.cleanup()
+
+
+class VaultDependencyTest(TempHome):
+    def test_create_lists_install_commands_for_missing_dependencies(self):
+        for storage_available, sodium_available, message in (
+            (
+                False,
+                True,
+                "encrypted profiles need gocryptfs and FUSE "
+                "(run `sudo dnf install gocryptfs fuse3` on Fedora or `sudo apt install gocryptfs fuse3` on Ubuntu)",
+            ),
+            (
+                True,
+                False,
+                "encrypted profiles need libsodium "
+                "(run `sudo dnf install libsodium` on Fedora or `sudo apt install libsodium23` on Ubuntu)",
+            ),
+        ):
+            err = io.StringIO()
+            with (
+                self.subTest(storage_available=storage_available, sodium_available=sodium_available),
+                mock.patch.object(vault_cli, "tools_available", return_value=storage_available),
+                mock.patch.object(sodium, "available", return_value=sodium_available),
+                redirect_stderr(err),
+            ):
+                code = cli.main(["vault", "create", "work"])
+                self.assertEqual(code, 1)
+                self.assertEqual(err.getvalue(), f"nulavio: {message}\n")
 
 
 class PathsTest(TempHome):

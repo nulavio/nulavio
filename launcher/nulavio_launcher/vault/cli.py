@@ -210,10 +210,16 @@ def cmd(args: argparse.Namespace) -> int:
             print(json.dumps({"error": "storage-unavailable"}))
         return 0
     if not tools_available() and args.vault_cmd not in ("status",):
-        _err("encrypted profiles need gocryptfs and FUSE (Fedora: dnf install gocryptfs)")
+        _err(
+            "encrypted profiles need gocryptfs and FUSE "
+            "(run `sudo dnf install gocryptfs fuse3` on Fedora or `sudo apt install gocryptfs fuse3` on Ubuntu)"
+        )
         return 1
     if not sodium.available():
-        _err("encrypted profiles need libsodium (Fedora: dnf install libsodium)")
+        _err(
+            "encrypted profiles need libsodium "
+            "(run `sudo dnf install libsodium` on Fedora or `sudo apt install libsodium23` on Ubuntu)"
+        )
         return 1
     no_core_dumps()
     try:
