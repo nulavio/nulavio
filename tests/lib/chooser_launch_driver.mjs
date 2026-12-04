@@ -28,7 +28,7 @@ const state = {
   files: new Map(),
   targets: new Map(),
   processes: new Map(),
-  made: new Map(),
+  lockAges: new Map(),
   settle: null,
   onRead: null,
   filler: 0,
@@ -204,6 +204,7 @@ globalThis.Localization = class {
 };
 // /proc as the engine's lock reader sees it: booted BOOT_AGE ms ago, the lock made LOCK_AGE ms ago; a process's
 // start is given in ms before now.
+const FIXTURE_NOW = 1_800_000_000_000;
 const BOOT_AGE = 1e7;
 const LOCK_AGE = 6e5;
 const proc = path => {
@@ -285,7 +286,7 @@ function replaceAfter(path, what) {
   if (replace?.after === what) {
     state.replaced.delete(path);
     state.targets.set(path, replace.target);
-    state.made.set(path, replace.made);
+    state.lockAges.set(path, replace.age);
   }
 }
 globalThis.Ci = { nsIFile: {} };
@@ -328,7 +329,7 @@ globalThis.Cc = {
         if (state.lockTimeFails) {
           throw new Error("an I/O error");
         }
-        const made = state.made.get(this.path) ?? Date.now() - LOCK_AGE;
+        const made = FIXTURE_NOW - (state.lockAges.get(this.path) ?? LOCK_AGE);
         replaceAfter(this.path, "time");
         return made;
       },
@@ -507,7 +508,7 @@ async function launch({
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
-  state.made = new Map();
+  state.lockAges = new Map();
   state.replaced = new Map();
   state.files.set("/profiles/personal", "folder"); // another profile's folder
   state.files.set(PERSONAL_LOSSY, "folder"); // and one whose name ends in U+FFFD
@@ -528,12 +529,12 @@ async function launch({
       if (holds) {
         state.files.set(`${holds}/lock`, "link");
         state.targets.set(`${holds}/lock`, holdsPid ?? "127.0.1.1:+4242");
-        state.made.set(`${holds}/lock`, Date.now() - (holdsAge ?? age - 30e3));
+        state.lockAges.set(`${holds}/lock`, holdsAge ?? age - 30e3);
         if (replacedBy) {
-          state.replaced.set(`${holds}/lock`, { after: "target", target: replacedBy, made: Date.now() - (age - 30e3) });
+          state.replaced.set(`${holds}/lock`, { after: "target", target: replacedBy, age: age - 30e3 });
         }
         if (replacedOnTime) {
-          state.replaced.set(`${holds}/lock`, { after: "time", target: replacedOnTime, made: Date.now() - (LOCK_AGE + 60e3) });
+          state.replaced.set(`${holds}/lock`, { after: "time", target: replacedOnTime, age: LOCK_AGE + 60e3 });
         }
       }
       if (engine === "title_file") {
@@ -698,7 +699,14 @@ const cases = {
 };
 
 const results = {};
-for (const [name, run] of Object.entries(cases)) {
-  results[name] = await run();
+const wallClock = Date.now;
+// The reader converts the synthetic start ticks to wall time using Date.now(). Keep that clock with the lock ages.
+Date.now = () => FIXTURE_NOW;
+try {
+  for (const [name, run] of Object.entries(cases)) {
+    results[name] = await run();
+  }
+} finally {
+  Date.now = wallClock;
 }
 process.stdout.write(JSON.stringify(results));

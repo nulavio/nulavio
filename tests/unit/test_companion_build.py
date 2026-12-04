@@ -92,9 +92,12 @@ class CompanionBuildTest(unittest.TestCase):
         self.assertIn("subdir: android/app", recipe)
         self.assertIn("License: MPL-2.0", recipe)
         self.assertNotIn("Summary:", recipe)  # fdroiddata's tools/make-summary-translatable.py refuses it
+        self.assertNotIn("Description:", recipe)  # A recipe description overrides localized descriptions in index-v2.
         for locale in ("en-US", "pt-BR"):
-            summary = (ANDROID / "fdroid" / "net.nulavio.companion" / locale / "summary.txt").read_text(encoding="utf-8")
+            listing = ANDROID / "fdroid" / "net.nulavio.companion" / locale
+            summary = (listing / "summary.txt").read_text(encoding="utf-8")
             self.assertLessEqual(len(summary.strip()), 80)  # F-Droid's limit for a summary
+            self.assertTrue((listing / "description.txt").read_text(encoding="utf-8").strip())
         self.assertIn('applicationId = "net.nulavio.companion"', gradle)
         self.assertIn("includeInApk = false", gradle)  # no Google-encrypted dependency block
 

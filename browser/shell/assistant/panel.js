@@ -876,6 +876,7 @@ function onRunEvent(event) {
   } else if (event.type === "error") {
     const { kind, text } = run;
     endRun();
+    applyLaterDraft();
     if (kind === "ask" && text) {
       // What came before the error stays, said to be incomplete, without the "still arriving" cursor.
       $("answer-section").hidden = false;
@@ -885,7 +886,7 @@ function onRunEvent(event) {
       $("interrupted-text").textContent = t("assistantIncomplete");
       $("interrupted").hidden = false;
     }
-    showError({ message: event.code }, kind === "task").then(refreshThread).then(applyLaterDraft);
+    showError({ message: event.code }, kind === "task").then(refreshThread);
   }
 }
 
@@ -923,10 +924,8 @@ async function finishRun(result) {
     $("prompt").value = "";
   }
   endRun();
-  if (!result.cancelled) {
-    // Written in as the composer opens, before any await: text typed or delivered since stays on top of it.
-    applyLaterDraft();
-  }
+  // Written in as the composer opens, before any await: text typed or delivered since stays on top of it.
+  applyLaterDraft();
   // The conversation first, so the panel is whole when it says the answer is ready.
   thread = await ai.assistantThread().catch(() => thread);
   if (!result.cancelled) {
@@ -955,7 +954,6 @@ async function finishRun(result) {
     $("activity-actions").hidden = false;
   }
   announce(result.cutBy ? `${errorText(result.cutBy)} ${why}` : why, "error");
-  applyLaterDraft();
   if (result.cutBy) {
     await render().catch(() => {});
   }

@@ -149,8 +149,10 @@ class AssistantUiTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         try:
-            cls.session.cleanup()
-            cls.provider.close()
+            try:
+                cls.session.cleanup()
+            finally:
+                cls.provider.close()
         finally:
             cls.server.__exit__(None, None, None)
 
