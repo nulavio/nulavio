@@ -338,6 +338,13 @@ class SiteTest(unittest.TestCase):
                     self.assertTrue(ref.startswith("/"), "from this origin, by an absolute path")
                     self.assertIn(ref.lstrip("/"), self.files)
 
+    def test_every_page_uses_the_multisize_brand_favicon(self):
+        expected = [{"rel": "icon", "href": "/favicon.ico"}]
+        for page in sorted(f for f in self.files if f.endswith(".html")):
+            with self.subTest(page=page):
+                icons = [node.attrs for node in self.tree(page).all("link") if "icon" in (node.attrs.get("rel") or "").split()]
+                self.assertEqual(icons, expected)
+
     def test_security_headers(self):
         headers = (self.out / "_headers").read_text(encoding="utf-8")
         csp = re.search(r"Content-Security-Policy: (.+)", headers).group(1)
