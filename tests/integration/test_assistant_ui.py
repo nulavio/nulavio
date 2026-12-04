@@ -1337,10 +1337,7 @@ class AssistantUiTest(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.exists() else []
 
     def ask_first(self, agent: str) -> None:
-        chrome_async(self.m, f"return await {AI}.change(args[0], 'grant', {{capability: 'navigate', mode: 'ask'}});", [agent])
-        self.addCleanup(
-            chrome_async, self.m, f"return await {AI}.change(args[0], 'clear-grant', {{capability: 'navigate'}});", [agent]
-        )
+        self.grant(agent, "navigate", "ask")
 
     def test_26_a_permission_request_is_a_card_in_the_panel_with_deny_first(self):
         self.close_other_tabs()

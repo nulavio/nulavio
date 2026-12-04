@@ -880,7 +880,7 @@ def page(c: dict, locale: str, revision_date: str) -> str:
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="{image}">
 <meta name="twitter:image:alt" content="{alt}">
-<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/assets/tokens.css">
 <link rel="stylesheet" href="/assets/site.css">
 </head>

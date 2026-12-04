@@ -352,6 +352,198 @@ class ProfileTest(TempHome):
         self.set_pref(prof, self.OVERRIDES, value)
         return prof
 
+    def test_new_seeds_respect_saved_values_and_explain_a_protection_once(self):
+        home = "browser.startup.homepage"
+        milestone = "browser.startup.homepage_override.mstone"
+        protection = "network.http.speculative-parallel-limit"
+        newly_added = {home, milestone, protection}
+        baseline = profile.baseline_prefs()
+        prof = self.make()
+        with mock.patch.object(profile, "baseline_prefs", return_value=[p for p in baseline if p.name not in newly_added]):
+            profile.prepare_for_launch(prof, {})
+        self.set_pref(prof, home, "")
+        self.set_pref(prof, milestone, "161.0")  # Gecko itself can write this
+        self.set_pref(prof, protection, 3)
+        paths.write_private_file(prof.path / "user.js", prefs.format_pref(protection, 0))
+
+        def report():
+            files = [prof.path / "prefs.js", prof.path / "user.js", prof.settings_path]
+            before = [f.read_bytes() for f in files]
+            checks = [c.detail for c in doctor.check_profiles() if c.area == "defaults" and c.name.endswith(protection)]
+            self.assertEqual([f.read_bytes() for f in files], before)
+            return " ".join(checks)
+
+        upcoming = profile.next_launch_prefs(prof, prof.load_settings())
+        self.assertEqual((upcoming[home], upcoming[milestone], upcoming[protection]), ("", "161.0", 0))
+        self.assertIn("next start", report())
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [protection])
+        self.assertEqual((self.value(prof, home), self.value(prof, milestone), self.value(prof, protection)), ("", "161.0", 0))
+        self.assertIn("introduced", report())
+        self.set_pref(prof, home, "about:blank")
+        self.set_pref(prof, protection, 5)
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [])
+        self.assertEqual((self.value(prof, home), self.value(prof, protection)), ("about:blank", 5))
+        self.assertIn("introduced", report())
+        self.assertNotIn("next start", report())
+
+    def test_first_encounter_without_seed_records_distinguishes_false_zero_and_absence(self):
+        prof = self.make()
+        settings = prof.load_settings()
+        settings.pop("seeded")
+        prof.save_settings(settings)
+        self.set_pref(prof, self.CHOICE, 0)  # the ordinary seed wants false
+        self.set_pref(prof, "network.http.speculative-parallel-limit", False)  # the protection wants integer zero
+        applied = profile.prepare_for_launch(prof, {})
+        self.assertNotIn(self.CHOICE, applied)
+        self.assertIs(type(self.value(prof, self.CHOICE)), int)
+        self.assertIs(type(self.value(prof, "network.http.speculative-parallel-limit")), int)
+        self.assertIn("browser.startup.homepage", applied)  # absent ordinary seed still gets installed
+        self.assertIn("dom.security.https_only_mode", applied)  # absent protective seed too
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [])
+
+    def test_an_interrupted_seed_write_keeps_the_explanation_on_retry(self):
+        prof = self.make()
+        name = "privacy.query_stripping.strip_list"
+        self.set_pref(prof, name, "private-old-value")
+        save = prof.save_settings
+
+        def interrupt_final_save(settings):
+            if name in settings["seeded"]:
+                raise OSError("settings write interrupted")
+            save(settings)
+
+        with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaisesRegex(OSError, "interrupted"):
+            profile.prepare_for_launch(prof, {})
+        self.assertNotIn("private-old-value", prof.settings_path.read_text())
+        self.assertNotEqual(self.value(prof, name), "private-old-value")
+        # Replace the entire file, dropping even the launcher's comments.
+        paths.write_private_file(prof.path / "prefs.js", prefs.format_pref(name, "after-interruption"))
+        for _ in range(2):
+            self.assertEqual(profile.next_launch_prefs(prof, prof.load_settings())[name], "after-interruption")
+            report = [c.detail for c in doctor.check_seeds(prof) if c.name.endswith(name)]
+            self.assertEqual(len(report), 1)
+            self.assertIn("introduced", report[0])
+            self.assertNotIn(name, profile.prepare_for_launch(prof, {}))
+
+    def test_retry_preserves_a_later_edit_to_a_protection_first_introduced_without_conflict(self):
+        absent = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        conflict = "network.http.speculative-parallel-limit"
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                prof = self.make("mixed" if mixed else "fresh")
+                if mixed:
+                    self.set_pref(prof, conflict, 3)
+                save = prof.save_settings
+
+                def interrupt_final_save(settings, save=save):
+                    if absent in settings["seeded"]:
+                        raise OSError("final settings write interrupted")
+                    save(settings)
+
+                with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+                    profile.prepare_for_launch(prof, {})
+                self.assertIs(self.value(prof, absent), False)
+                self.set_pref(prof, absent, True)
+                self.assertIs(profile.next_launch_prefs(prof, prof.load_settings())[absent], True)
+                self.assertNotIn(absent, profile.prepare_for_launch(prof, {}))
+                self.assertIs(self.value(prof, absent), True)
+                self.assertFalse(any(row.name.endswith(absent) for row in doctor.check_seeds(prof)))
+                if mixed:
+                    (notice,) = [row for row in doctor.check_seeds(prof) if row.name.endswith(conflict)]
+                    self.assertIn("introduced", notice.detail)
+
+    def test_retry_preserves_a_legacy_profiles_default_change_warning(self):
+        conflict = "network.http.speculative-parallel-limit"
+        prof = self.seeded_before_384("+WebGLRendererConstant,+ScreenOrientation")
+        settings = prof.load_settings()
+        del settings["seeded"][conflict]
+        prof.save_settings(settings)
+        self.set_pref(prof, conflict, 3)
+
+        def warnings():
+            return [row.detail for row in doctor.check_seeds(prof) if row.name.endswith(self.OVERRIDES) and row.status == "warn"]
+
+        before = warnings()
+        self.assertEqual(len(before), 1)
+        save = prof.save_settings
+
+        def interrupt_final_save(settings):
+            if conflict in settings["seeded"]:
+                raise OSError("final settings write interrupted")
+            save(settings)
+
+        with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.assertEqual(self.value(prof, conflict), 0)
+        self.assertEqual(warnings(), before)
+        profile.prepare_for_launch(prof, {})
+        self.assertEqual(warnings(), before)
+
+    def test_provider_change_after_an_interrupted_checkpoint_keeps_the_new_queue(self):
+        prof = self.make()
+        name = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        save = prof.save_settings
+
+        def interrupt_final_save(settings):
+            if name in settings["seeded"]:
+                raise OSError("final settings write interrupted")
+            save(settings)
+
+        with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.set_pref(prof, name, True)
+        selected = profile.set_provider(prof, "proton-pass")
+        self.assertEqual(prof.load_settings()["pending_prefs"], selected["prefs"])
+        written = profile.prepare_for_launch(prof, {})
+        self.assertNotIn(name, written)
+        for key, value in selected["prefs"].items():
+            self.assertIn(key, written)
+            self.assertEqual(self.value(prof, key), value)
+        self.assertIs(self.value(prof, name), True)
+        self.assertEqual(prof.load_settings()["pending_prefs"], {})
+
+    def test_failure_before_prefs_replacement_retries_the_protective_seed(self):
+        prof = self.make()
+        name = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        target = prof.path / "prefs.js"
+        self.set_pref(prof, name, True)
+        replace = os.replace
+
+        def out_of_space(src, dst):
+            if dst == target:
+                raise OSError(errno.ENOSPC, "test volume full")
+            return replace(src, dst)
+
+        with mock.patch.object(os, "replace", out_of_space), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.assertIs(self.value(prof, name), True)
+        (staged,) = prof.path.glob(".nulavio-prefs.pending-*")
+        self.assertEqual(staged.read_bytes(), b"")
+        report = [c.detail for c in doctor.check_seeds(prof) if c.name.endswith(name)]
+        self.assertEqual(len(report), 1)
+        self.assertIn("will replace", report[0])
+        self.assertIs(profile.next_launch_prefs(prof, prof.load_settings())[name], False)
+        self.assertIn(name, profile.prepare_for_launch(prof, {}))
+        self.assertIs(self.value(prof, name), False)
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [])
+
+    def test_an_open_profile_and_an_explicit_pending_value_do_not_report_a_protective_write(self):
+        prof = self.make()
+        name = "network.http.speculative-parallel-limit"
+        self.set_pref(prof, name, 2)
+        with mock.patch.object(profile.Profile, "running_pid", return_value=4321):
+            self.assertEqual(doctor.check_seeds(prof), [])
+            with self.assertRaises(profile.ProfileInUse):
+                profile.prepare_for_launch(prof, {})
+        settings = prof.load_settings()
+        settings["pending_prefs"][name] = 4
+        prof.save_settings(settings)
+        self.assertEqual(doctor.check_seeds(prof), [])
+        self.assertEqual(profile.next_launch_prefs(prof, settings)[name], 4)
+        self.assertEqual(profile.prepare_for_launch(prof, {}).count(name), 1)
+        self.assertEqual(self.value(prof, name), 4)
+        self.assertEqual(doctor.check_seeds(prof), [])
+
     def test_the_history_is_the_baselines(self):
         data = json.loads((paths.config_dir() / "prefs" / "seed-history.json").read_text(encoding="utf-8"))
         now = {p.name: p.value for p in profile.baseline_prefs() if p.mode == "seed"}

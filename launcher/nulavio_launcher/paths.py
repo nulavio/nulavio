@@ -183,8 +183,9 @@ def read_private_file(path: Path) -> bytes:
         return handle.read()
 
 
-def write_private_file(path: Path, data: str | bytes) -> None:
-    """Atomically write ``data`` to ``path`` with mode 0600."""
+def write_private_file(path: Path, data: str | bytes, *, via: Path | None = None) -> None:
+    """Atomically replace path with a 0600 file. For a journaled write, consume the caller's empty
+    staging marker in the final rename. Leave it empty on failure, even on a full filesystem."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -194,6 +195,16 @@ def write_private_file(path: Path, data: str | bytes) -> None:
             handle.write(data.encode("utf-8") if isinstance(data, str) else data)
             handle.flush()
             os.fsync(handle.fileno())
+            if via is not None:
+                os.replace(tmp, via)
+                try:
+                    os.replace(via, path)
+                except OSError:
+                    # This descriptor still names our private inode. Discard the staged contents without
+                    # following a pathname or allocating another file on a possibly full filesystem.
+                    os.ftruncate(handle.fileno(), 0)
+                    raise
+                return
         os.replace(tmp, path)
     except BaseException:
         try:
