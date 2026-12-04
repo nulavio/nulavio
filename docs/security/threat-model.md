@@ -143,10 +143,10 @@ Each scenario lists: assets · adversary · preconditions · trust boundary · i
 | Preconditions | User downloads and runs a file |
 | Boundary | TB5, then the user |
 | Impact | Local compromise (becomes S13) |
-| Preventive | **Now:** Flow E saves executable downloads without auto-opening them, shows a warning and offers Show in folder or Delete. Safe Browsing provides page lists (download reputation is partner-only, see R15). The source launcher sets umask 077. [Download permissions](hardening.md#download-permissions) depend on the writing engine’s umask, the download path and the destination |
+| Preventive | **Now:** For a recognized program suffix, the downloads panel and Library disable opening the file and default to Show in folder. On completion, the Shell offers Show in folder or Delete if a window in the same browsing mode is available. Safe Browsing provides page lists (download reputation is partner-only, see R15). The source launcher sets umask 077. [Download permissions](hardening.md#download-permissions) depend on the writing engine’s umask, the download path and the destination |
 | Detective | Download history |
-| Limitations | Linux has no Mark-of-the-Web equivalent honoured by all file managers |
-| Tests | `test_07_download_lands_privately` (launcher-started engine), Shell download tests; package mode examples derived from source, see R92 |
+| Limitations | The program check uses the filename. Gecko handles MIME associations separately. Linux has no Mark-of-the-Web equivalent honoured by all file managers |
+| Tests | `test_07_download_lands_privately` checks that group and other permission bits are clear when the harness starts Gecko with umask 077. Shell tests cover program downloads. Package mode examples come from source inspection (R92). |
 | Residual | **Medium** |
 
 ### S8 — Cookie/session leakage
