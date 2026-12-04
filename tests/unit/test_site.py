@@ -716,9 +716,12 @@ class SiteTest(unittest.TestCase):
                 mine = {name for name in (*listed, *stills) if f"-{locale}" in name}
                 self.assertEqual(used, mine, "the page's own language, all of it")
                 self.assertEqual(len(scenes), len(manifest["recordings"]) // 2)
+                self.assertEqual(len(tree.all("video")), len(scenes))
             for scene in scenes:
                 nodes = list(scene.walk())
-                video = next(n for n in nodes if n.tag == "video")
+                videos = [n for n in nodes if n.tag == "video"]
+                self.assertEqual(len(videos), 1)
+                (video,) = videos
                 clip = manifest["recordings"][Path(video.attrs["poster"]).name.removesuffix("-poster.webp")]
                 with self.subTest(page=page, scene=clip["scene"]):
                     # On a phone, the smaller cut, whatever the motion setting: the loop is the whole window, which a
@@ -741,7 +744,12 @@ class SiteTest(unittest.TestCase):
                         self.assertEqual((int(node.attrs["width"]), int(node.attrs["height"])), (crop["w"], crop["h"]))
                     for node in (*sources, still, video):
                         self.assertTrue(node.attrs.get("width") and node.attrs.get("height"), "no layout shift from media")
-                    # The whole scene: nothing fetched before play, never by itself, never with sound.
+                    # Playback controls must remain reachable while the video is playing.
+                    self.assertFalse(
+                        any(n.tag == "details" or "hidden" in n.attrs for n in iter_parents(video)),
+                        "a visitor can hide the playing video and its controls",
+                    )
+                    # The whole scene: no video bytes fetched before play, never by itself, never with sound.
                     self.assertEqual(video.attrs.get("preload"), "none")
                     for attr in ("controls", "muted", "playsinline"):
                         self.assertIn(attr, video.attrs)
@@ -777,7 +785,8 @@ class SiteTest(unittest.TestCase):
                         "WebM sha256 " + webm["sha256"][:12],
                     ):
                         self.assertIn(part, origin)
-                    self.assertIn(f"{round(clip['duration_s'])} s", next(n.text() for n in nodes if n.tag == "summary"))
+                    metadata = next(n.text() for n in nodes if "scene-video-meta" in n.classes())
+                    self.assertIn(f"{round(clip['duration_s'])} s", metadata)
         # An edit the page has no words for stops the build, and so does a cut the manifest's edits do not explain.
         clips = build_site.load_clips(ROOT)
         self.assertRaises(
