@@ -535,6 +535,14 @@ class DocsTest(unittest.TestCase):
                 # A test count goes stale with the next test; the README names none.
                 self.assertNotRegex(text, r"\b\d+ (tests|testes)\b")
 
+    def test_readmes_state_the_ai_workspace_default_and_profile_grant(self):
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        _, english, portuguese, *_ = next(line for line in claims.splitlines() if line.startswith("| C15 |")).split(" | ")
+        for readme, claim, start in (("README.md", english, "By default"), ("README.pt-BR.md", portuguese, "Por padrão")):
+            with self.subTest(readme=readme):
+                sentence = next(sentence for sentence in claim.split(". ") if sentence.startswith(start))
+                self.assertIn(f"{sentence}.", (ROOT / readme).read_text(encoding="utf-8"))
+
     def test_adr_has_required_sections(self):
         text = (ROOT / "docs" / "adr" / "0001-engine-selection.md").read_text()
         for heading in ("Status", "Decision", "Evidence", "Risks", "Reversal criteria", "Open items"):
