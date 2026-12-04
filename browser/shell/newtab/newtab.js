@@ -3,7 +3,7 @@
 
 import { localize, t } from "../lib/i18n.js";
 import { keyElements, nulavioKeys } from "../lib/keys.js";
-import { inSentence } from "../lib/names.js";
+import { engineInSentence } from "../lib/names.js";
 import { providerName, providerStatus } from "../lib/providers.js";
 import { wireSettingsLinks } from "../lib/settings.js";
 import { chip, confirmDialog, errorText, h, settleRadioChanges, stateBadge } from "../lib/ui.js";
@@ -22,6 +22,15 @@ function show(key, text, level = "ok") {
   const el = document.querySelector(`[data-status="${key}"]`);
   el.textContent = text;
   el.dataset.level = level; // "ok" | "warn" | "unknown": styled with icon + words, never colour alone
+  // A copy of the line elsewhere on the page (the first run's "Tudo pronto") says the same (#898).
+  for (const copy of document.querySelectorAll(`[data-copy="${key}"]`)) {
+    copy.textContent = text;
+  }
+  // A row that names the fact (the first run's welcome) follows it, words and mark together (#945).
+  for (const row of document.querySelectorAll(`[data-fact="${key}"]`)) {
+    row.textContent = `${el.previousElementSibling.textContent}: ${text}`;
+    row.dataset.level = level;
+  }
 }
 
 async function setting(api) {
@@ -47,14 +56,94 @@ async function extension(id) {
   }
 }
 
+/* Whether uBlock Origin filters yet (NulavioPrivacy.filter, #898): false while it loads its lists, null when the
+   Shell cannot tell (then the add-on manager's word stands, as before). */
+async function filtering() {
+  try {
+    return (await browser.nulavioPrivacy?.filter())?.ready ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/* The content filter's line. On a new profile's first start uBlock Origin is active seconds before it filters:
+   until its lists are in memory the requests it holds are let through unfiltered (R91), so it is "loading its
+   lists", not "active", and the line is read again each second until it filters. */
+let filterAgain = 0;
+function showFilter(ublock, ready) {
+  if (!ublock) show("filter", t("filterMissing"), "warn");
+  else if (!ublock.enabled) show("filter", t("filterDisabled"), "warn");
+  else if (ready === false) show("filter", t("filterLoading", [ublock.version]), "warn");
+  else show("filter", t("filterActive", [ublock.version]), "ok");
+  const loading = Boolean(ublock?.enabled) && ready === false;
+  if (loading && !filterAgain) {
+    filterAgain = setTimeout(() => {
+      filterAgain = 0;
+      readFilter();
+    }, 1000);
+  }
+}
+
+/* One reading of the line, the only way it is read: a reading that ends after a newer one was shown is dropped, so
+   a slow page read cannot put "loading" back over "active". A change after the first reading (the poll, an
+   install, the first run reading again) is said once in the polite status line beside the details, and the summary
+   follows it once every fact has been read (a summary before would say unread facts are on); the first reading is
+   not said (SPA-23). The first run's welcome and "Tudo pronto" have their own status lines: the details' card is
+   hidden meanwhile; the welcome says it only when it lists the filter's row. A reading for an add-on event (`newer`)
+   drops every reading that started before it, also one that ends first: that one may have seen uBlock Origin before
+   it was disabled or removed (#945). A dropped reading ends only once a line is shown, so the page's own reading
+   (refresh(), then the summary, the ready mark and the welcome) never ends with the line unread (#977). */
+let factsRead = false;
+let filterReads = 0;
+let filterShown = 0;
+let lineShown;
+const firstLine = new Promise(resolve => (lineShown = resolve));
+async function readFilter(newer = false) {
+  const read = ++filterReads;
+  if (newer) {
+    filterShown = read;
+  }
+  const [ublock, ready] = await Promise.all([extension(UBLOCK_ID), filtering()]);
+  if (read < filterShown) {
+    return firstLine;
+  }
+  filterShown = read;
+  const line = document.querySelector('[data-status="filter"]');
+  const before = line.dataset.level ? line.textContent : null;
+  showFilter(ublock, ready);
+  lineShown();
+  if (line.textContent === before) {
+    return;
+  }
+  if (before !== null) {
+    const welcomeRow = document.querySelectorAll('[data-fact="filter"]').length > 0;
+    for (const id of ["filter-now", ...(welcomeRow ? ["firstrun-welcome-filter-now"] : []), "firstrun-filter-now"]) {
+      document.getElementById(id).textContent = `${line.previousElementSibling.textContent}: ${line.textContent}`;
+    }
+  }
+  // Also the first line shown, when the page's first reading was dropped for an event's (#945).
+  if (factsRead) {
+    summarise();
+  }
+}
+
+// A tab opened before the policy installed uBlock Origin (or while it is off) reads the line again when that changes.
+for (const event of ["onInstalled", "onEnabled", "onDisabled", "onUninstalled"]) {
+  browser.management[event]?.addListener(info => {
+    if (info?.id === UBLOCK_ID) {
+      readFilter(true);
+    }
+  });
+}
+
 async function refresh() {
   // Every new tab reads these; they are independent, so they go out together
   // (one round trip of latency instead of eight). Display order is unchanged.
-  const [tracking, https, gpc, ublock, providers, engineSaving] = await Promise.all([
+  const [tracking, https, gpc, , providers, engineSaving] = await Promise.all([
     setting(browser.privacy.websites.trackingProtectionMode),
     setting(browser.privacy.network.httpsOnlyMode),
     setting(browser.privacy.network.globalPrivacyControl),
-    extension(UBLOCK_ID),
+    readFilter(), // shows the content filter's line itself
     Promise.all(PROVIDERS.map(([id]) => extension(id))),
     setting(browser.privacy.services.passwordSavingEnabled),
   ]);
@@ -63,10 +152,6 @@ async function refresh() {
 
   show("gpc", gpc === undefined ? t("stateUnknown") : gpc ? t("gpcSent") : t("gpcNotSent"),
        gpc === undefined ? "unknown" : gpc ? "ok" : "warn");
-
-  if (!ublock) show("filter", t("filterMissing"), "warn");
-  else if (!ublock.enabled) show("filter", t("filterDisabled"), "warn");
-  else show("filter", t("filterActive", [ublock.version]), "ok");
 
   const active = PROVIDERS.filter((_, i) => providers[i]?.enabled).map(([, name]) => name);
   if (active.length) show("passwords", active.map(name => t("passwordsProvider", [name])).join(", "), "ok");
@@ -77,15 +162,27 @@ async function refresh() {
 /* One line of facts (UX4): what needs attention, by name, or that the protections are on. No
    "tudo certo": a fact that could not be read says so. Details open by themselves when
    something needs attention. */
+let warned = [];
 function summarise() {
   const facts = [...document.querySelectorAll("#status [data-status]")].filter(dd => !dd.closest("[hidden]"));
+  // A fact not shown yet (the filter's line while an add-on event's reading is pending, #945) keeps the summary
+  // pending: a summary without it would say it is on. The reading that shows it summarises again.
+  if (facts.some(dd => !dd.dataset.level)) {
+    return;
+  }
   const named = level => facts.filter(dd => dd.dataset.level === level).map(dd => dd.previousElementSibling.textContent);
   const [warn, unknown] = [named("warn"), named("unknown")];
   const summary = document.getElementById("here-summary");
+  // Only a fact that comes to need attention opens them: one already named does not reopen details the person
+  // closed (the filter that finishes loading while another fact still warns, #898).
+  const newWarning = warn.some(name => !warned.includes(name));
+  warned = warn;
   if (warn.length) {
     summary.dataset.level = "warn";
     summary.textContent = t("protectionsAttention", [warn.join(", ")]);
-    document.getElementById("here-details").open = true;
+    if (newWarning) {
+      document.getElementById("here-details").open = true;
+    }
   } else if (unknown.length) {
     summary.dataset.level = "unknown";
     summary.textContent = t("protectionsUnknown", [unknown.join(", ")]);
@@ -133,24 +230,33 @@ async function showHere() {
 // search made before then waits for it instead of guessing.
 let shownEngine = null;
 
-async function defaultEngineName() {
+// The engine the search goes to, and the keys of the curated providers: an engine that is not one of them is named
+// with the host its searches go to (#828).
+async function defaultEngine() {
   const managed = browser.nulavioSearch;
   if (managed) {
     // state() waits for the first-run migration, so the default is final.
-    const { engines } = await managed.state();
+    const { engines, providers } = await managed.state();
     const key = browser.extension.inIncognitoContext ? "isDefaultPrivate" : "isDefault";
-    return (engines.find(engine => engine[key]) ?? engines.find(engine => engine.isDefault))?.name ?? null;
+    const engine = engines.find(each => each[key]) ?? engines.find(each => each.isDefault) ?? null;
+    return { engine, curated: new Set((providers ?? []).map(provider => provider.key)) };
   }
+  // Without Nulavio Search the engine's own list has no host: the name alone.
   const engines = await browser.search.get();
-  return engines.find(engine => engine.isDefault)?.name ?? null;
+  const engine = engines.find(each => each.isDefault);
+  return { engine: engine ? { name: engine.name } : null, curated: new Set() };
 }
 
 async function showEngine() {
-  const name = await defaultEngineName();
-  shownEngine = name;
+  const { engine, curated } = await defaultEngine();
+  // The search goes to the engine by the name the engine stores, never by the text shown.
+  shownEngine = engine?.name ?? null;
   const input = document.getElementById("search-input");
-  // The engine names itself: isolated, so direction controls in its name do not reorder the words (#796).
-  input.placeholder = name ? t("searchWith", [inSentence(name)]) : t("searchPlaceholder");
+  // The engine names itself: isolated, so direction controls in its name do not reorder the words (#796), and with its
+  // host when it is not a curated provider, so two engines whose names read the same are told apart (#828).
+  input.placeholder = shownEngine
+    ? t("searchWith", [engineInSentence(engine, { curated, withHost: (name, host) => t("engineNamedHost", [name, host]) })])
+    : t("searchPlaceholder");
 }
 const engineShown = showEngine().catch(() => {});
 
@@ -718,9 +824,10 @@ async function firstRun() {
   document.getElementById("firstrun-facts").replaceChildren(
     // Tracking protection and HTTPS-Only are settings, read at once: listed as they are, also when one is off.
     // The content filter is installed in the first seconds of a new profile: listed here only once it is there,
-    // and reported where it is checked again ("Tudo pronto" and the new tab) while it is not.
+    // and reported where it is checked again ("Tudo pronto" and the new tab) while it is not. A listed row follows
+    // its fact (show()): a filter disabled or removed while the welcome is shown is not left "active" (#945).
     ...["tracking", "https", "filter"].filter(key => key !== "filter" || fact(key).dataset.level === "ok")
-      .map(key => h("li", { "data-level": fact(key).dataset.level, text: factLine(key) })),
+      .map(key => h("li", { "data-level": fact(key).dataset.level, "data-fact": key, text: factLine(key) })),
     h("li", { "data-level": "ok", text: t("firstrunNothingSent") })
   );
   // The band as it is in this window, drawn small: this profile, and its state in the band's own words.
@@ -811,12 +918,12 @@ async function firstRun() {
       tabsValue ? [t("firstrunSummaryTabs"), tabsValue] : null,
       dnsKey ? [t("dnsHeading"), t(dnsKey)] : null,
       [t("statusPasswords"), fact("passwords").textContent],
-      [t("statusFilter"), fact("filter").textContent],
+      [t("statusFilter"), fact("filter").textContent, "filter"], // kept current by show(): it may still be loading
       defaultNow ? [t("firstrunSummaryDefault"), t(defaultNow.state === "enabled" ? "firstrunDefaultIsNulavio" : "firstrunDefaultIsOther")] : null,
       updatesNow?.available ? [t("firstrunUpdatesTitle"), t(updatesNow.on ? "updatesOn" : "updatesOff")] : null,
     ].filter(Boolean);
     document.getElementById("firstrun-summary").replaceChildren(
-      ...rows.map(([name, value]) => h("div", {}, h("dt", { text: name }), h("dd", { text: value })))
+      ...rows.map(([name, value, copy]) => h("div", {}, h("dt", { text: name }), h("dd", { text: value, "data-copy": copy })))
     );
   }
 
@@ -937,7 +1044,10 @@ showNulavioKeys().catch(e => console.error(e));
 // UX3G N1: paint once, in the final shape. The page stays invisible (pages.css)
 // until the first-run cards, the engine label and the "Você está em" line are
 // known, so nothing moves after the first frame; a slow API never holds it longer than 400 ms.
-const facts = Promise.allSettled([refresh(), showDns()]).then(summarise);
+const facts = Promise.allSettled([refresh(), showDns()]).then(() => {
+  factsRead = true;
+  summarise();
+});
 const layoutShown = showLayoutChoice();
 const firstRunShown = Promise.allSettled([facts, layoutShown]).then(() => firstRun()).catch(e => console.error(e));
 const shaped = Promise.allSettled([engineShown, facts, showHere(), layoutShown, firstRunShown]);

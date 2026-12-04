@@ -20,8 +20,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "release"))
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import openpgp_sign as ops  # noqa: E402
+from child_env import child_env  # noqa: E402
+from gpg_tool import require, requires_gpg  # noqa: E402
 
 SCRIPT = ROOT / "scripts" / "release" / "openpgp_sign.py"
 
@@ -81,7 +84,7 @@ else:
 """
 
 
-@unittest.skipUnless(shutil.which("gpg"), "needs gpg")
+@requires_gpg("gpgconf")
 class OpenPgpSignTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -207,7 +210,8 @@ class OpenPgpSignTest(unittest.TestCase):
         # What gpg hands back is the text as given, last newline included.
         self.gpg("--output", str(self.tmp / "InRelease.txt"), "--yes", "--decrypt", str(path))
         self.assertEqual((self.tmp / "InRelease.txt").read_bytes(), text)
-        if shutil.which("gpgv"):  # what apt calls (or sqv, which reads the same format)
+        with self.subTest("gpgv"):  # what apt calls (or sqv, which reads the same format)
+            require(self, "gpgv")
             keyring = self.tmp / "keyring.gpg"
             keyring.write_bytes(ops.dearmor(self.cert))
             gpgv = subprocess.run(["gpgv", "--keyring", str(keyring), str(path)], capture_output=True, check=False)
@@ -240,10 +244,10 @@ class OpenPgpSignTest(unittest.TestCase):
         key_file.write_text(json.dumps(kms_key))
         log = self.tmp / "aws.log"
         log.write_text("")
-        env = {
+        env = child_env({
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "FAKE_KMS_KEY": str(key_file), "FAKE_KMS_LOG": str(log),
-        }  # fmt: skip
+        })  # fmt: skip
         return subprocess.run(
             [sys.executable, "-I", str(SCRIPT), "--public-key", str(self.tmp / "key.asc"), "--kms-key-id", "alias/test", *args],
             capture_output=True, text=True, env=env, check=False,

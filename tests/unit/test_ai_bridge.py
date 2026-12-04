@@ -9,21 +9,27 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime as _dt
+import fcntl
 import hashlib
 import io
 import json
 import os
 import re
+import select
+import shlex
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import tomllib
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest import mock
 
@@ -32,7 +38,7 @@ from nulavio_launcher.ai import bidi as bidi_mod
 from nulavio_launcher.ai import cli as ai_cli
 from nulavio_launcher.ai.websocket import GUID, WebSocket, WebSocketError
 from nulavio_launcher.engine import EngineError
-from nulavio_launcher.ai.workspace import OLD_RAW_MARKER, WORKSPACE_PREFS, ProfileTarget, Workspace
+from nulavio_launcher.ai.workspace import GUARD_READY, OLD_RAW_MARKER, TEMPORARY, WORKSPACE_PREFS, ProfileTarget, Workspace
 
 
 def wait_for(predicate, timeout: float = 5.0) -> bool:
@@ -86,7 +92,7 @@ class ClientInput(io.BytesIO):
     def readline(self, *args):
         line = super().readline(*args)
         if not line and self.server is not None:
-            wait_for(lambda: self.server._jobs.empty() and not self.server._cancels)
+            wait_for(lambda: not self.server._jobs and not self.server._cancels)
         return line
 
 
@@ -97,6 +103,13 @@ def run_server(lines: list, bridge=None) -> list[dict]:
     server = stdin.server = mcp.Server(bridge or FakeBridge(), stdin, out)
     server.serve()
     return [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+def pipe_is_full(read_fd: int) -> bool:
+    """True once a pipe nobody reads holds all it can, give or take the page an earlier short line began: a write of
+    more than what is left blocks."""
+    queued = struct.unpack("i", fcntl.ioctl(read_fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+    return queued > fcntl.fcntl(read_fd, fcntl.F_GETPIPE_SZ) - os.sysconf("SC_PAGE_SIZE")
 
 
 def req(i, method, params=None):
@@ -543,6 +556,15 @@ class PolicyTest(Home):
         agent, _ = registry.add("x", "other", "assisted")
         with self.assertRaises(registry.RegistryError):
             registry.set_autonomy(agent["id"], "full_control")
+
+    def test_an_agent_name_with_a_trailing_line_feed_is_refused(self):
+        # #1053: `$` also matches before one final line feed, so "agent\n" passed and split one-line messages.
+        for bad in ("agent\n", "agent\r\n", "\n"):
+            with self.subTest(name=bad), self.assertRaises(registry.RegistryError):
+                registry.add(bad, "other", "restricted")
+        with self.assertRaises(registry.RegistryError):
+            ai_cli.api_request({"op": "add", "name": "agent\n", "client": "other", "autonomy": "restricted"})
+        self.assertEqual(ai_cli.api_request({"op": "overview"})["agents"], [])
 
     def test_raw_automation_is_gone_and_no_agent_gets_the_internal_pages(self):
         """#463: no tool hands the endpoint over, and nothing turns the internal pages on: no level, grant, session
@@ -5615,7 +5637,7 @@ class DisconnectTest(Home):
     def test_the_desktop_dialog_closes_when_the_call_is_cancelled(self):
         fake = self.home / "kdialog"
         pid_file = self.home / "kdialog.pid"
-        fake.write_text(f'#!/bin/sh\necho $$ > "{pid_file}"\nexec sleep 30\n')
+        fake.write_text(f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file))}\nexec sleep 30\n")
         fake.chmod(0o700)
         agent, _ = registry.add("k", "other", "restricted")
         cancel = threading.Event()
@@ -5904,13 +5926,22 @@ class DisconnectTest(Home):
         cancel = threading.Event()
         server._gone.set()  # the end of stdin came after the worker's last look, while the result was serialized
         server._result(1, {"content": [], "isError": False}, False, cancel)
+        self.drain(server)
         self.assertEqual(out.getvalue(), b"")
         server._gone.clear()
         cancel.set()
         server._result(1, {"content": [], "isError": False}, False, cancel)
+        self.drain(server)
         self.assertEqual(out.getvalue(), b"")
         server._result(2, {}, False)  # a protocol answer (no call's cancel) still goes out
+        self.drain(server)
         self.assertEqual(json.loads(out.getvalue())["id"], 2)
+
+    @staticmethod
+    def drain(server: mcp.Server) -> None:
+        """Run the server's writer here until it has written all that was sent (#886)."""
+        server._outbox.put(None)
+        server._write_out()
 
     def test_the_end_and_a_call_that_sees_it_stop_an_engine_one_after_the_other(self):
         agent, _ = registry.add("w", "other", "autonomous")
@@ -5954,6 +5985,465 @@ class DisconnectTest(Home):
         # close() let go of the workspace while its engine started: the call stops the engine that start left running.
         self.assertEqual(events, ["stop", "engine", "stop"])
         self.assertIsNone(bridge.workspace)
+
+    # #886: a client that stops reading stdout while a large result is written.
+
+    def test_a_stdout_nobody_reads_does_not_hide_the_end_of_stdin(self):
+        calls: list = []
+
+        class Large(FakeBridge):
+            def call(self, name, arguments, cancel):
+                calls.append(arguments.get("n"))
+                return {"content": [{"type": "text", "text": "x" * 400_000}], "isError": False}  # a long page read
+
+        bridge = Large()
+        server_in_r, server_in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        out = os.fdopen(out_w, "wb")
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+
+        def unblock():
+            os.close(out_r)  # a write still blocked fails: the threads end, then stdout can close
+            for blocked in (thread, server._worker, getattr(server, "_writer", None)):
+                if blocked is not None and blocked.ident is not None:
+                    blocked.join(5)
+            with contextlib.suppress(OSError):  # main left a line in its buffer
+                out.close()
+
+        self.addCleanup(unblock)
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0, create=True))
+        thread.start()
+        writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(writer.close)
+        for message in (INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}})):
+            writer.write(json.dumps(message).encode() + b"\n")
+        writer.flush()
+        self.assertTrue(wait_for(lambda: calls == [1] and pipe_is_full(out_r)), "the result never filled stdout")
+        # The client has stopped reading stdout: it sends another call and a ping, then closes stdin.
+        for message in (req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2}}), req(3, "ping")):
+            writer.write(json.dumps(message).encode() + b"\n")
+        writer.flush()
+        started = time.monotonic()
+        writer.close()
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "the end of stdin did not end the bridge")
+        thread.join(mcp.DRAIN + 3)
+        self.assertFalse(thread.is_alive(), "serve() still waits for stdout")
+        self.assertLess(time.monotonic() - started, mcp.DRAIN + 3)
+        self.assertEqual(calls, [1])  # the queued call never started
+
+    def test_the_process_ends_while_its_stdout_is_not_read(self):
+        """`nulavio ai serve` returns and its interpreter exits while the writer is still blocked: the write holds no
+        lock of sys.stdout that the exit would wait for."""
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "from nulavio_launcher.ai import mcp\n"
+            "class Bridge:\n"
+            "    def list_tools(self): return []\n"
+            "    def call(self, name, arguments, cancel):\n"
+            "        return {'content': [{'type': 'text', 'text': 'x' * 400000}], 'isError': False}\n"
+            "    def end(self): print('ended', file=sys.stderr, flush=True)\n"
+            "mcp.DRAIN = 0.5\n"
+            "mcp.Server(Bridge()).serve()\n"
+        )
+        launcher = str(Path(mcp.__file__).resolve().parents[2])
+        out_r, out_w = os.pipe()
+        self.addCleanup(os.close, out_r)
+        process = subprocess.Popen([sys.executable, "-I", "-c", code, launcher], stdin=subprocess.PIPE, stdout=out_w,
+                                   stderr=subprocess.PIPE)  # fmt: skip
+        os.close(out_w)
+
+        def reap():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            for stream in (process.stdin, process.stderr):
+                with contextlib.suppress(OSError):  # stdin may hold a line the dead process can no longer read
+                    stream.close()
+
+        self.addCleanup(reap)
+        call = req(1, "tools/call", {"name": "session_state", "arguments": {}})
+        process.stdin.write(json.dumps(INIT).encode() + b"\n" + json.dumps(call).encode() + b"\n")
+        process.stdin.flush()
+        self.assertTrue(wait_for(lambda: pipe_is_full(out_r), timeout=10), "the result never filled stdout")
+        process.stdin.write(json.dumps(req(2, "ping")).encode() + b"\n")
+        process.stdin.close()
+        try:
+            process.wait(timeout=5)  # not communicate(): Python 3.12's flushes the stdin closed above
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            self.fail("the process still runs with its stdout not read")
+        with process.stderr:
+            err = process.stderr.read()
+        self.assertEqual(process.returncode, 0, err)
+        self.assertIn(b"ended", err)
+
+    def test_a_result_cancelled_while_it_waits_to_be_written_is_not_written(self):
+        out = io.BytesIO()
+        server = mcp.Server(FakeBridge(), io.BytesIO(b""), out)
+        cancel = threading.Event()
+        written = server._result(1, {"content": [], "isError": False}, False, cancel)  # behind an answer not yet read
+        cancel.set()  # notifications/cancelled, read while the result waited for the writer
+        self.drain(server)
+        self.assertEqual(out.getvalue(), b"")
+        self.assertTrue(written.is_set())  # the worker's wait still ends
+        written = server._result(2, {"content": [], "isError": False}, False, threading.Event())
+        server._gone.set()  # the end of stdin, read while the result waited
+        self.drain(server)
+        self.assertEqual(out.getvalue(), b"")
+        self.assertTrue(written.is_set())
+
+    def test_a_closed_stdout_starts_no_more_calls_and_ends_the_session(self):
+        class Closing(io.BytesIO):
+            """The client's stdout: it closes its end once the first answer has reached it."""
+
+            def write(self, data):
+                if self.getvalue():
+                    raise BrokenPipeError
+                return super().write(data)
+
+        bridge = FakeBridge()
+        bridge.release.clear()
+        server_in_r, server_in_w = os.pipe()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), Closing())
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(writer.close)
+        self.addCleanup(bridge.release.set)
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0))
+        thread.start()
+        for message in (INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}),
+                        req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2}})):  # fmt: skip
+            writer.write(json.dumps(message).encode() + b"\n")
+        writer.flush()
+        self.assertTrue(bridge.started.wait(5))
+        bridge.release.set()  # the result of call 1 meets the closed stdout
+        self.assertTrue(wait_for(server._gone.is_set, timeout=3), "a closed stdout was not seen")
+        self.assertFalse(wait_for(lambda: len(bridge.calls) > 1, timeout=0.5), "a call started after stdout closed")
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "a closed stdout left the workspace open")
+        writer.write(json.dumps(req(3, "ping")).encode() + b"\n")  # stdin stays open: serve() returns at its next line
+        writer.flush()
+        thread.join(mcp.DRAIN + 3)
+        self.assertFalse(thread.is_alive(), "serve() goes on reading with nobody to answer")
+        self.assertTrue(bridge.closed)
+        self.assertEqual([arguments["n"] for _, arguments in bridge.calls], [1])
+
+    def test_a_log_that_cannot_be_written_does_not_stop_the_writer(self):
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError
+
+        server = mcp.Server(FakeBridge(), io.BytesIO(b""), Closed())
+        first, second = server._result(1, {}, False), server._result(2, {}, False)
+        with mock.patch.object(sys, "stderr", Closed()):  # the client closed stderr too
+            self.drain(server)
+        self.assertTrue(first.is_set() and second.is_set())
+        self.assertTrue(server._gone.is_set())
+
+    def test_answers_a_client_leaves_unread_are_bounded(self):
+        calls: list = []
+
+        class Large(FakeBridge):
+            def call(self, name, arguments, cancel):
+                calls.append(arguments.get("n"))
+                return {"content": [{"type": "text", "text": "x" * 400_000}], "isError": False}
+
+        bridge = Large()
+        server_in_r, server_in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        out = os.fdopen(out_w, "wb")
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+
+        def unblock():
+            os.close(out_r)
+            for blocked in (thread, server._worker, server._writer):
+                if blocked.ident is not None:
+                    blocked.join(5)
+            with contextlib.suppress(OSError):
+                out.close()
+
+        self.addCleanup(unblock)
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0))
+        self.enterContext(mock.patch.object(mcp, "BACKLOG", 2000, create=True))
+        thread.start()
+        writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(writer.close)
+        for message in (INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}})):
+            writer.write(json.dumps(message).encode() + b"\n")
+        writer.flush()
+        self.assertTrue(wait_for(lambda: calls == [1] and pipe_is_full(out_r)), "the result never filled stdout")
+        # The client reads nothing more and keeps stdin open: it sends a call, then pings whose answers pile up.
+        lines = [req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2}})]
+        lines += [req(10 + i, "ping") for i in range(100)]  # about 3.5 kB of answers, past BACKLOG
+        writer.write(b"".join(json.dumps(message).encode() + b"\n" for message in lines))
+        writer.flush()
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "the unread answers did not end the session")
+        thread.join(mcp.DRAIN + 3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(calls, [1])
+        self.assertLessEqual(server._backlog, 2000)
+
+    # #1036: calls pipelined behind the one in progress.
+
+    def pipelined(self, bridge) -> tuple[mcp.Server, threading.Thread, io.BufferedWriter, io.BytesIO]:
+        """A server reading a pipe the test writes to, answering into a BytesIO, running on its own thread."""
+        server_in_r, server_in_w = os.pipe()
+        out = io.BytesIO()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(thread.join, 10)  # after the end of stdin below (cleanups run last first), also on a failure
+        self.addCleanup(writer.close)
+        thread.start()
+        return server, thread, writer, out
+
+    @staticmethod
+    def send(writer, *messages) -> None:
+        writer.write(b"".join(json.dumps(message).encode() + b"\n" for message in messages))
+        writer.flush()
+
+    @staticmethod
+    def answers(out: io.BytesIO) -> dict:
+        return {message.get("id"): message for message in map(json.loads, out.getvalue().splitlines())}
+
+    def test_calls_queued_behind_the_one_in_progress_are_bounded_by_count(self):
+        calls: list = []
+
+        class Waiting(FakeBridge):
+            def call(self, name, arguments, cancel):
+                calls.append(arguments.get("n"))
+                if arguments.get("n") == 1:
+                    self.started.set()
+                    cancel.wait()  # in progress (the person's answer, a long navigation) until the end of stdin, however slow
+                return {"content": [{"type": "text", "text": "done"}], "isError": False}
+
+        bridge = Waiting()
+        self.enterContext(mock.patch.object(mcp, "QUEUED_CALLS", 4))
+        server, thread, writer, out = self.pipelined(bridge)
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(bridge.started.wait(5))
+        # While call 1 waits, the client pipelines ten more calls, then a ping: the reader answers it, never waiting.
+        self.send(writer, *[req(n, "tools/call", {"name": "session_state", "arguments": {"n": n}}) for n in range(2, 12)],
+                  req(99, "ping"))  # fmt: skip
+        self.assertTrue(wait_for(lambda: 99 in self.answers(out)), "the reader stopped reading")
+        self.assertEqual(len(server._jobs), 4)
+        self.assertEqual(server._queued, 4)
+        self.assertEqual(sorted(server._cancels), [1, 2, 3, 4, 5])
+        answers = self.answers(out)
+        for n in range(6, 12):
+            self.assertEqual(answers[n]["error"]["code"], mcp.BUSY, answers[n])
+            self.assertEqual(answers[n]["error"]["data"], {"maxQueuedCalls": 4, "maxQueuedBytes": mcp.QUEUED_BYTES})
+        self.assertFalse(set(answers) & {1, 2, 3, 4, 5})
+        writer.close()  # the client's stdin ends with call 1 in progress and four calls queued
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertTrue(bridge.closed)
+        self.assertEqual(calls, [1])  # the queued calls never started
+        self.assertFalse(set(self.answers(out)) & {1, 2, 3, 4, 5})
+        self.assertEqual((server._queued, server._queued_bytes), (0, 0))
+
+    def test_calls_queued_behind_the_one_in_progress_are_bounded_by_bytes_and_free_their_place(self):
+        class Held(FakeBridge):
+            def call(self, name, arguments, cancel):
+                self.started.set()
+                self.release.wait()  # in progress until the test releases it, however slow the test
+                self.calls.append((name, arguments))
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        bridge = Held()
+        bridge.release.clear()
+        self.enterContext(mock.patch.object(mcp, "QUEUED_BYTES", 1000))
+        server, thread, writer, out = self.pipelined(bridge)
+        self.addCleanup(bridge.release.set)  # before the end of stdin, which waits for the call in progress
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(bridge.started.wait(5))
+        large = req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2, "pad": "x" * 3000}})
+        # One call alone always queues, larger than QUEUED_BYTES as it is; nothing more fits behind it.
+        self.send(writer, large, req(3, "tools/call", {"name": "session_state", "arguments": {"n": 3}}),
+                  req(4, "tools/call", {"name": "session_state", "arguments": {"n": 4, "pad": "y" * 3000}}),
+                  req(90, "ping"))  # fmt: skip
+        self.assertTrue(wait_for(lambda: 90 in self.answers(out)), "the reader stopped reading")
+        answers = self.answers(out)
+        self.assertEqual([answers[n]["error"]["code"] for n in (3, 4)], [mcp.BUSY, mcp.BUSY])
+        self.assertNotIn(2, answers)
+        self.assertEqual(len(server._jobs), 1)
+        self.assertEqual((server._queued, server._queued_bytes), (1, len(json.dumps(large)) + 1))
+        # The queued call is cancelled and call 1 ends: the worker takes the cancelled one, which frees its place.
+        self.send(writer, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}})
+        self.assertTrue(wait_for(lambda: server._cancels[2].is_set()))
+        bridge.release.set()
+        self.assertTrue(wait_for(lambda: 1 in self.answers(out)))
+        self.assertTrue(wait_for(lambda: (server._queued, server._queued_bytes) == (0, 0)), "a cancelled call kept its place")
+        self.send(writer, *[req(n, "tools/call", {"name": "session_state", "arguments": {"n": n}}) for n in (5, 6)])
+        self.assertTrue(wait_for(lambda: {5, 6} <= set(self.answers(out))))
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertTrue(bridge.closed)
+        answers = self.answers(out)
+        self.assertEqual([arguments["n"] for _, arguments in bridge.calls], [1, 5, 6])
+        self.assertNotIn(2, answers)
+        self.assertTrue(all("result" in answers[n] for n in (1, 5, 6)), answers)
+
+    def test_a_call_taken_by_the_worker_frees_its_place_in_the_same_step(self):
+        # Round 3 of the review of #1063: the worker took a call off the queue and released its place a step later, so
+        # a call read in between was refused with no call waiting. Taking and releasing are now one step under the lock
+        # the reader checks: with that lock held, the count always matches the calls actually waiting.
+        class Held(FakeBridge):
+            def call(self, name, arguments, cancel):
+                if arguments.get("n") == 1:
+                    self.started.set()
+                    self.release.wait()  # in progress until the test releases it, however slow the test
+                self.calls.append(arguments.get("n"))
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        bridge = Held()
+        bridge.release.clear()
+        self.enterContext(mock.patch.object(mcp, "QUEUED_CALLS", 1))
+        server, thread, writer, out = self.pipelined(bridge)
+        self.addCleanup(bridge.release.set)  # before the end of stdin, which waits for the call in progress
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(bridge.started.wait(5))
+        self.send(writer, req(2, "tools/call", {"name": "session_state", "arguments": {"n": 2}}), req(90, "ping"))
+        self.assertTrue(wait_for(lambda: 90 in self.answers(out)), "the reader stopped reading")
+        self.assertEqual((len(server._jobs), server._queued), (1, 1))
+        with server._queued_lock:  # what the reader holds while it checks the counts
+            bridge.release.set()
+            self.assertTrue(wait_for(lambda: 1 in self.answers(out) and 1 not in server._cancels), "call 1 did not end")
+            # The worker now goes for call 2. Whatever it has done, the count it left is the calls still waiting.
+            self.assertFalse(wait_for(lambda: server._queued != len(server._jobs), 1.0), "a taken call kept its place")
+        self.assertTrue(wait_for(lambda: (server._queued, server._queued_bytes) == (0, 0)))
+        self.send(writer, req(3, "tools/call", {"name": "session_state", "arguments": {"n": 3}}))
+        self.assertTrue(wait_for(lambda: {2, 3} <= set(self.answers(out))))
+        answers = self.answers(out)
+        self.assertTrue(all("result" in answers[n] for n in (1, 2, 3)), answers)
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertEqual(bridge.calls, [1, 2, 3])
+
+    def test_a_ping_answer_that_meets_a_closed_stdout_ends_the_session_without_more_input(self):
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError
+
+        bridge = FakeBridge()
+        server_in_r, server_in_w = os.pipe()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), Closed())
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0))
+        thread.start()
+        self.addCleanup(thread.join, mcp.DRAIN + 3)
+        self.addCleanup(writer.close)  # the end of stdin lets serve() return
+        writer.write(json.dumps(req(1, "ping")).encode() + b"\n")  # its answer meets the closed stdout
+        writer.flush()
+        # stdin stays open and nothing more comes: the reader waits in readline, yet the workspace closes.
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "a closed stdout left the workspace open")
+        self.assertTrue(server._gone.is_set())
+
+    # OpenCodeReview on #1026 (round 3).
+
+    def test_a_blocked_stderr_does_not_keep_a_closed_stdout_from_closing_the_workspace(self):
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError
+
+        unblock = threading.Event()
+
+        class Full(io.StringIO):
+            """A stderr pipe the client never reads: every log blocks."""
+
+            def write(self, text):
+                unblock.wait(10)
+                return len(text)
+
+        bridge = FakeBridge()
+        server_in_r, server_in_w = os.pipe()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), Closed())
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0, create=True))
+        self.enterContext(mock.patch.object(sys, "stderr", Full()))
+        thread.start()
+        self.addCleanup(thread.join, mcp.DRAIN + 3)
+        self.addCleanup(writer.close)
+        self.addCleanup(unblock.set)
+        writer.write(json.dumps(req(1, "ping")).encode() + b"\n")  # its answer meets the closed stdout
+        writer.flush()
+        # stdin stays open: the log of the disconnect may block, but only after the workspace has closed.
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3), "a blocked log kept the workspace open")
+
+    def test_a_cleanup_error_on_the_writer_still_reaches_the_caller_of_serve(self):
+        class Closed(io.BytesIO):
+            def write(self, data):
+                raise BrokenPipeError
+
+        class Failing(FakeBridge):
+            def end(self):
+                self.closed = True
+                raise PermissionError("the local-address file could not be removed")
+
+        bridge = Failing()
+        server_in_r, server_in_w = os.pipe()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), Closed())
+        raised: list = []
+
+        def serve():
+            try:
+                server.serve()
+            except BaseException as exc:  # the test reads what serve() raised
+                raised.append(exc)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.enterContext(mock.patch.object(mcp, "DRAIN", 1.0, create=True))
+        self.enterContext(mock.patch.object(sys, "stderr", io.StringIO()))
+        thread.start()
+        writer.write(json.dumps(req(1, "ping")).encode() + b"\n")  # its answer meets the closed stdout
+        writer.flush()
+        self.assertTrue(wait_for(lambda: bridge.closed, timeout=3))
+        writer.close()  # then the client closes stdin
+        thread.join(mcp.DRAIN + 3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([type(exc) for exc in raised], [PermissionError], raised)
+
+    def test_one_answer_larger_than_the_backlog_goes_out_when_nothing_else_waits(self):
+        out = io.BytesIO()
+        server = mcp.Server(FakeBridge(), io.BytesIO(b""), out)
+        self.enterContext(mock.patch.object(mcp, "BACKLOG", 100))
+        server._error("i" * 200, -32600, "invalid request")  # an id echoed back, larger than BACKLOG on its own
+        self.assertFalse(server._gone.is_set(), "a lone answer was taken for a client that reads nothing")
+        server._error(1, -32600, "x" * 200)  # behind one still unwritten: the backlog is full
+        self.assertTrue(server._gone.is_set())
+        self.drain(server)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[0])["id"], "i" * 200)
+        self.assertEqual(server._backlog, 0)
+
+    def test_an_answer_being_written_still_counts_in_the_backlog(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class Stalled(io.BytesIO):
+            """A client's stdout that takes the first line and then reads nothing."""
+
+            def write(self, data):
+                entered.set()
+                release.wait(5)
+                return super().write(data)
+
+        server = mcp.Server(FakeBridge(), io.BytesIO(b""), Stalled())
+        self.enterContext(mock.patch.object(mcp, "BACKLOG", 150))
+        writer = threading.Thread(target=server._write_out, daemon=True)
+        writer.start()
+        self.addCleanup(writer.join, 5)
+        self.addCleanup(server._outbox.put, None)
+        self.addCleanup(release.set)
+        server._error(1, -32600, "a" * 80)
+        self.assertTrue(entered.wait(5))  # the writer is inside the write of that answer
+        server._error(2, -32600, "b" * 80)  # together more than BACKLOG wait for the client
+        self.assertTrue(server._gone.is_set(), "an answer being written was not counted")
 
     def test_a_call_cancelled_while_the_registry_is_read_makes_no_workspace(self):
         agent, _ = registry.add("v", "other", "autonomous")
@@ -5999,6 +6489,83 @@ class DisconnectTest(Home):
         target.stop.assert_called_once()
         self.assertEqual(bridge.profiles, {})
 
+    # #887: end() while a profile's engine is starting.
+
+    def starting_profile(self, agent_id: str, folder: Path, launch_first: bool):
+        """A real ProfileTarget whose engine start (Workspace.start) is the test's: with `launch_first`, the engine is
+        launched before end() runs on the server's thread, as the start waits for it to come up; otherwise end() runs
+        before the launch. Then another bridge opens the same profile if this engine was stopped (its lines and
+        GUARD_READY), and the start returns an engine."""
+        bridge = tools.Bridge(agent_id, "s-1", approver=registry.Approver())
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), downloads_dir=self.home / "downloads")
+        stops: list[int] = []
+
+        class Counted(ProfileTarget):
+            def stop(self):
+                stops.append(1)
+                super().stop()
+
+        target = Counted(agent_id, "Trabalho", folder, downloads_dir=self.home / "downloads")
+
+        def launch(workspace):
+            workspace._write_prefs()
+            workspace.process = mock.Mock(**{"wait.return_value": 0})
+
+        def start(workspace, timeout=60.0):
+            if launch_first:
+                launch(workspace)
+            ender = threading.Thread(target=bridge.end, daemon=True)  # the server's thread, after its wait
+            ender.start()
+            ender.join(5)
+            self.assertFalse(ender.is_alive())
+            if launch_first:
+                self.assertIsNone(workspace.process)  # end()'s close() stopped this engine
+                ProfileTarget("ag-other", "Trabalho", folder, downloads_dir=self.home / "dl")._write_prefs()
+                (folder / GUARD_READY).write_text("")
+            else:
+                launch(workspace)
+            workspace.bidi = self.connection = mock.Mock()
+            return workspace.bidi
+
+        with (
+            mock.patch.object(tools.Bridge, "require"),
+            mock.patch.object(tools, "ProfileTarget", return_value=target),
+            mock.patch.object(Workspace, "start", start),
+            self.assertRaises(tools.Cancelled),
+        ):
+            bridge._open_profile(registry.get(agent_id), "Trabalho", None, [])
+        self.assertEqual(bridge.profiles, {})
+        return target, stops
+
+    def test_a_profile_stopped_by_the_end_as_its_engine_starts_is_not_stopped_again(self):
+        """end()'s close() stopped the engine as it started; the start then returns. A second stop would take the
+        temporary lines and GUARD_READY of another bridge that opened the profile meanwhile out of it."""
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        target, stops = self.starting_profile(agent["id"], folder, launch_first=True)
+        self.assertEqual(len(stops), 1, "the profile was stopped twice")
+        self.assertIsNone(target.bidi)  # the start's connection to the engine that stop ended closes (review of #1025)
+        self.connection.ws.close.assert_called_once()
+        user_js = (folder / "user.js").read_text()
+        self.assertEqual(user_js.count(TEMPORARY), 4)  # the other bridge's lines stay
+        self.assertIn(f'"ag-other:{os.getpid()}"', user_js)
+        self.assertTrue((folder / GUARD_READY).exists())
+
+    def test_a_profile_launched_after_the_ends_stop_is_still_stopped(self):
+        """end()'s close() came before the engine was launched, so its stop found nothing to end: the call stops the
+        engine that the start left running, and its temporary lines go."""
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        target, stops = self.starting_profile(agent["id"], folder, launch_first=False)
+        self.assertEqual(len(stops), 2)
+        self.assertIsNone(target.process)
+        self.assertIsNone(target.bidi)
+        self.assertFalse((folder / "user.js").exists())
+
     def test_the_end_does_not_wait_for_a_workspace_being_made(self):
         """A workspace's folders and files take long to write (a filesystem that does not answer): end() closes what
         is open without waiting for them, and the workspace made after it is never used and goes."""
@@ -6032,6 +6599,387 @@ class DisconnectTest(Home):
         made[0].stop.assert_called_once()  # never used: a disposable workspace's folder goes with it
         self.assertIsNone(bridge.workspace)
         self.assertEqual(list((paths.state_home() / "ai" / "local").glob("*.json")), [])  # nor its local-places file
+
+    # #1035: logs to a stderr pipe the client never reads.
+
+    def full_stderr(self) -> tuple[int, int]:
+        """A pipe filled to the brim, its write end blocking again: what a client gives as stderr and never reads."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        os.set_blocking(write_fd, False)
+        for chunk in (b"x" * 1000, b"x"):  # then byte by byte: no room left even for a short line in the last page
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(write_fd, chunk)
+        os.set_blocking(write_fd, True)  # as the client's: a plain print would wait, not fail
+        return read_fd, write_fd
+
+    @staticmethod
+    def read_all(read_fd: int) -> None:
+        """The client reads all the pipe holds: a print left blocked (without the fix) ends."""
+        os.set_blocking(read_fd, False)
+        with contextlib.suppress(BlockingIOError, OSError):
+            while os.read(read_fd, 65536):
+                pass
+
+    def read_now(self, read_fd: int) -> bytes:
+        """What the pipe holds, waiting at most 10 s for a first byte: a line the log failed to write fails the test
+        instead of leaving it waiting on a pipe whose write end stays open."""
+        poller = select.poll()
+        poller.register(read_fd, select.POLLIN)
+        self.assertTrue(poller.poll(10_000), "nothing was written")
+        os.set_blocking(read_fd, False)
+        try:
+            return os.read(read_fd, 65536)
+        finally:
+            os.set_blocking(read_fd, True)
+
+    def fresh_log(self, dropped: int = 0):
+        """The log's state for this test alone: lines lost, a line left open, the encoder of a stream."""
+        from nulavio_launcher.ai import log
+
+        for name, value in (("_dropped", dropped), ("_open", False), ("_tail", b""), ("_sink", None)):
+            self.enterContext(mock.patch.object(log, name, value))
+        return log
+
+    def stderr_on(self, read_fd: int, write_fd: int, encoding: str = "utf-8"):
+        """sys.stderr on that pipe, line-buffered as the interpreter's own: a print of a line writes it at once."""
+        stderr = os.fdopen(write_fd, "w", buffering=1, encoding=encoding, errors="backslashreplace")
+        self.addCleanup(stderr.close)
+        self.addCleanup(self.read_all, read_fd)  # so the stream can close
+        self.enterContext(mock.patch.object(sys, "stderr", stderr))
+
+    def test_a_log_to_a_full_stderr_is_dropped_and_counted(self):
+        from nulavio_launcher.ai import log
+
+        read_fd, write_fd = self.full_stderr()
+        self.stderr_on(read_fd, write_fd)
+        self.fresh_log()
+        thread = threading.Thread(target=lambda: [log.log(f"line {i}") for i in range(3)], daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "a log waited for a stderr nobody reads")
+        os.read(read_fd, 100)  # less than a page read: still no room for a line
+        log.log("line 3")
+        self.assertEqual(log._dropped, 4)
+        self.read_all(read_fd)  # the client reads it all
+        log.log("after")
+        self.assertEqual(self.read_now(read_fd), b"nulavio-ai: 4 log lines dropped: stderr was not read\nafter\n")
+        self.assertEqual(log._dropped, 0)
+        log.log("y" * 10 * log.LINE)  # a line longer than one atomic write is cut
+        self.assertEqual(len(self.read_now(read_fd)), log.LINE)
+        log.log("ç" * log.LINE)  # two bytes each in UTF-8: never cut in two
+        line = self.read_now(read_fd)
+        self.assertEqual((len(line), line.decode()), (log.LINE - 1, "ç" * ((log.LINE - 2) // 2) + "\n"))
+
+    def test_a_log_keeps_the_encoding_of_stderr(self):
+        from nulavio_launcher.ai import log
+
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd, encoding="latin-1")
+        self.fresh_log()
+        log.log("nulavio: /home/joão/.local is not safe \u2192 refused")
+        self.assertEqual(self.read_now(read_fd), b"nulavio: /home/jo\xe3o/.local is not safe \\u2192 refused\n")
+        log.log("ã" * 2 * log.LINE)  # cut whole characters, at most one atomic write
+        self.assertEqual(self.read_now(read_fd), b"\xe3" * (log.LINE - 1) + b"\n")
+        self.assertEqual(log._dropped, 0)
+
+    def test_a_log_writes_a_byte_order_mark_once_as_the_stream_would(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd, encoding="utf-8-sig")
+        log = self.fresh_log(dropped=1)
+        log.log("one")
+        log.log("ç" * log.LINE)  # cut to fit, the mark not counted twice
+        log.log("three")
+        out = b""
+        while not out.endswith(b"three\n"):
+            out += self.read_now(read_fd)
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
+        self.assertEqual(out, b"\xef\xbb\xbf" + note + b"one\n" + "ç".encode() * ((log.LINE - 1) // 2) + b"\nthree\n")
+        # Another stream on sys.stderr has its own encoder: it starts with its own mark.
+        read2, write2 = os.pipe()
+        self.addCleanup(os.close, read2)
+        self.stderr_on(read2, write2, encoding="utf-8-sig")
+        log.log("four")
+        self.assertEqual(self.read_now(read2), b"\xef\xbb\xbffour\n")
+
+    def test_a_log_to_a_stream_whose_encoding_cannot_be_read_writes_utf8(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+
+        class Odd:
+            def fileno(self):
+                return write_fd
+
+            @property
+            def encoding(self):
+                raise RuntimeError("no encoding")
+
+        log = self.fresh_log()
+        with mock.patch.object(sys, "stderr", Odd()):
+            log.log("joão \udc80")  # no exception out of the log, which the end of a session relies on
+        self.assertEqual(self.read_now(read_fd), b"jo\xc3\xa3o \\udc80\n")
+        self.assertEqual(log._dropped, 0)
+
+    def test_a_log_to_a_unix_socket_with_little_room_does_not_wait(self):
+        """A socket's POLLOUT does not promise room for a whole line: with the smallest send buffer and one short
+        line pending, poll() calls it writable and a blocking write of 4 KiB waits for the peer."""
+        ours, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(peer.close)
+        self.addCleanup(ours.close)
+        ours.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1)  # the kernel's least
+        ours.send(b"x")  # one short line nobody read
+        flags = fcntl.fcntl(ours.fileno(), fcntl.F_GETFL)
+        stderr = os.fdopen(os.dup(ours.fileno()), "w", buffering=1, encoding="utf-8", errors="backslashreplace")
+        self.addCleanup(stderr.close)
+        self.enterContext(mock.patch.object(sys, "stderr", stderr))
+        log = self.fresh_log()
+        thread = threading.Thread(target=log.log, args=("z" * (log.LINE - 1),), daemon=True)
+        thread.start()
+        thread.join(5)
+        if thread.is_alive():  # without the fix: the peer reads, so the thread lets go of the log's lock
+            peer.setblocking(False)
+            with contextlib.suppress(BlockingIOError):
+                while peer.recv(65536):
+                    pass
+            thread.join(5)
+            self.fail("a log waited for a Unix socket nobody reads")
+        self.assertEqual(fcntl.fcntl(ours.fileno(), fcntl.F_GETFL), flags)  # O_NONBLOCK untouched
+        peer.setblocking(False)
+        got = b""
+        with contextlib.suppress(BlockingIOError):
+            while chunk := peer.recv(65536):
+                got += chunk
+        line = b"z" * (log.LINE - 1) + b"\n"
+        self.assertIn((got, log._dropped), [(b"x" + line, 0), (got, 1)])  # whole, or cut short and counted
+        if log._dropped:  # the next line, its note first, starts on a line of its own
+            log.log("after")
+            peer.setblocking(True)
+            peer.settimeout(10)
+            rest = peer.recv(65536)
+            start = b"\n" if got != b"x" else b""  # only when a part of the line went out
+            self.assertEqual(rest, start + b"nulavio-ai: 1 log line dropped: stderr was not read\nafter\n")
+
+    def test_a_log_cut_short_keeps_the_lines_lost_counted(self):
+        from nulavio_launcher.ai import log
+
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd)
+        self.fresh_log(dropped=2)
+        cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:10]), fstat=os.fstat)
+        with mock.patch.object(log, "os", cut):
+            log.log("cut short")  # a file at its size limit takes only the first bytes
+        self.assertEqual(log._dropped, 3)
+        log.log("after")  # on a line of its own: a reader of lines still finds the note
+        note = b"nulavio-ai: 3 log lines dropped: stderr was not read\n"
+        self.assertEqual(self.read_now(read_fd), b"nulavio-ai\n" + note + b"after\n")
+
+    def test_a_log_cut_inside_a_character_finishes_it_first(self):
+        """A cut that splits a character (UTF-8) or a code unit (UTF-16): the next line first sends the bytes that
+        finish it, so a strict reader still decodes the stream and finds the note on a line of its own."""
+        note = "nulavio-ai: 1 log line dropped: stderr was not read\n"
+        for encoding, cuts, want in (
+            ("utf-8", [2], "aç\n" + note + "after\n"),
+            ("utf-16", [5], "aç\n" + note + "after\n"),  # the mark (2 bytes), "a", one byte of "ç"
+            ("utf-8", [2, 1], "a€\n" + "nulavio-ai: 2 log lines dropped: stderr was not read\nafter\n"),  # cut again
+        ):
+            with self.subTest(encoding=encoding, cuts=cuts):
+                read_fd, write_fd = os.pipe()
+                self.addCleanup(os.close, read_fd)
+                self.stderr_on(read_fd, write_fd, encoding=encoding)
+                log = self.fresh_log()
+                left = list(cuts)
+                cut = SimpleNamespace(write=lambda fd, data, left=left: os.write(fd, data[: left.pop(0)]), fstat=os.fstat)
+                with mock.patch.object(log, "os", cut):
+                    log.log("a€" if len(cuts) > 1 else "açaí")  # "€" is 3 bytes: the second cut sends 1 of the 2 owed
+                    if len(cuts) > 1:
+                        log.log("lost")
+                log.log("after")
+                self.assertEqual(self.read_now(read_fd).decode(encoding), want)
+                self.assertEqual((log._dropped, log._tail), (0, b""))
+
+    def test_a_log_owed_bytes_fit_in_one_write_and_stay_with_their_stream(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd)
+        log = self.fresh_log()
+        cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:1]), fstat=os.fstat)
+        with mock.patch.object(log, "os", cut):
+            log.log("ç")  # one byte of "ç" went out: one is owed
+        self.assertEqual(log._tail, b"\xa7")
+        log.log("ç" * log.LINE)  # what is owed counts in the one atomic write
+        line = self.read_now(read_fd)
+        self.assertLessEqual(len(line), log.LINE)
+        self.assertTrue(line.decode().startswith("ç\nnulavio-ai: 1 log line dropped"), line[:80])
+        with mock.patch.object(log, "os", cut):
+            log.log("ç")
+        read2, write2 = os.pipe()
+        self.addCleanup(os.close, read2)
+        self.stderr_on(read2, write2)  # another stream: the byte owed to the first never goes to it
+        log.log("other")
+        self.assertEqual(self.read_now(read2), b"\nnulavio-ai: 1 log line dropped: stderr was not read\nother\n")
+
+    def test_a_log_to_a_stream_without_a_descriptor_never_raises(self):
+        from nulavio_launcher.ai import log
+
+        class Stub(io.StringIO):
+            def fileno(self):
+                raise NotImplementedError
+
+        self.fresh_log()
+        with mock.patch.object(sys, "stderr", Stub()) as stub:
+            log.log("tool failed")
+        self.assertEqual(stub.getvalue(), "tool failed\n")
+        closed = io.TextIOWrapper(io.BytesIO())
+        closed.close()
+        with mock.patch.object(sys, "stderr", closed):
+            log.log("lost")  # a stream closed by its caller: the line is lost and counted
+            log.log("lost too")
+        self.assertEqual(log._dropped, 2)
+        with mock.patch.object(sys, "stderr", Stub()) as stub:
+            log.log("back")  # a stream that takes it again says what was lost first
+        self.assertEqual(stub.getvalue(), "nulavio-ai: 2 log lines dropped: stderr was not read\nback\n")
+        self.assertEqual(log._dropped, 0)
+
+    def serve_process(self, bridge: str):
+        """`mcp.Server(Bridge()).serve()` in a process of its own, its stderr a full pipe nobody reads. It writes
+        "ended" on a marker pipe when the Bridge ends, "logged" after each log line it tried, then, once serve() has
+        returned, "returned <lines dropped>"."""
+        code = (
+            "import os, sys; sys.path.insert(0, sys.argv[1])\n"
+            "from nulavio_launcher.ai import log\n"
+            "mark = int(sys.argv[2])\n"
+            "_log = log.log\n"
+            "def logged(text): _log(text); os.write(mark, b'logged\\n')\n"
+            "log.log = logged  # before mcp takes the name\n"
+            "from nulavio_launcher.ai import mcp\n"
+            "class Bridge:\n"
+            "    def list_tools(self): return []\n"
+            f"{bridge}"
+            "    def end(self): os.write(mark, b'ended\\n')\n"
+            "mcp.DRAIN = 0.5\n"
+            "mcp.Server(Bridge()).serve()\n"
+            "os.write(mark, f'returned {log._dropped}\\n'.encode())\n"
+        )
+        launcher = str(Path(mcp.__file__).resolve().parents[2])
+        with contextlib.ExitStack() as child_ends:  # each end has one owner from the moment it opens, also on failure
+            _err_r, err_w = self.full_stderr()
+            child_ends.callback(os.close, err_w)
+            out_r, out_w = os.pipe()
+            child_ends.callback(os.close, out_w)
+            out = os.fdopen(out_r, "rb", buffering=0)  # unbuffered: poll() sees every line not yet read
+            self.addCleanup(out.close)
+            mark_r, mark_w = os.pipe()
+            child_ends.callback(os.close, mark_w)
+            marks = os.fdopen(mark_r, "rb", buffering=0)
+            self.addCleanup(marks.close)
+            process = subprocess.Popen([sys.executable, "-I", "-c", code, launcher, str(mark_w)],
+                                       stdin=subprocess.PIPE, stdout=out_w, stderr=err_w, pass_fds=(mark_w,))  # fmt: skip
+
+        def reap():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            with contextlib.suppress(OSError):
+                process.stdin.close()
+
+        self.addCleanup(reap)
+        return process, out, marks
+
+    def read_line(self, stream, what: str) -> bytes:
+        """One line, or what came before the end of the stream, within 10 s: a line cut in the middle fails too."""
+        poller = select.poll()  # not select(): a descriptor numbered above 1023 is fine
+        poller.register(stream, select.POLLIN)
+        deadline = time.monotonic() + 10
+        line = b""
+        while not line.endswith(b"\n"):
+            self.assertTrue(poller.poll(max(0, int((deadline - time.monotonic()) * 1000))), f"no {what}: {line!r}")
+            byte = stream.read(1)  # unbuffered: one read() of the descriptor, which poll() says will not wait
+            if not byte:
+                break
+            line += byte
+        return line
+
+    def exits_soon(self, process, marks) -> bytes:
+        """Wait for the process to exit, well within the 30 s the end waits for the worker; its last marker line."""
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("the process still runs with its stderr not read")
+        self.assertEqual(process.returncode, 0)
+        return marks.read().splitlines()[-1]
+
+    def test_a_tool_that_fails_with_a_full_stderr_leaves_serve_free_to_return(self):
+        """The worker logs the failure, the client reads none of stderr: the result still goes out, then serve()
+        returns at the end of stdin and the process exits."""
+        process, out, marks = self.serve_process("    def call(self, name, arguments, cancel): raise RuntimeError('failed')\n")
+        call = req(1, "tools/call", {"name": "session_state", "arguments": {}})
+        process.stdin.write(json.dumps(INIT).encode() + b"\n" + json.dumps(call).encode() + b"\n")
+        process.stdin.flush()
+        self.assertEqual(json.loads(self.read_line(out, "answer to initialize"))["id"], 0)
+        result = json.loads(self.read_line(out, "result: the worker waits for its log"))
+        self.assertTrue(result["result"]["isError"], result)
+        process.stdin.close()
+        self.assertEqual(self.exits_soon(process, marks), b"returned 1")  # the worker's line, dropped
+
+    def test_a_closed_stdout_with_a_full_stderr_lets_the_process_exit(self):
+        """The writer meets a closed stdout and logs why the session ends, into a stderr nobody reads: the process
+        still exits, with no thread left holding the lock of sys.stderr that the interpreter's exit flushes."""
+        process, out, marks = self.serve_process(
+            "    def call(self, name, arguments, cancel): return {'content': [], 'isError': False}\n"
+        )
+        process.stdin.write(json.dumps(INIT).encode() + b"\n")
+        process.stdin.flush()
+        self.assertEqual(json.loads(self.read_line(out, "answer to initialize"))["id"], 0)
+        out.close()  # the client closes stdout and keeps stdin open
+        process.stdin.write(json.dumps(req(2, "ping")).encode() + b"\n")
+        process.stdin.flush()
+        self.assertEqual(self.read_line(marks, "end of the session after a closed stdout"), b"ended\n")
+        self.assertEqual(self.read_line(marks, "log of the end: the writer waits for it"), b"logged\n")
+        process.stdin.close()
+        self.assertEqual(self.exits_soon(process, marks), b"returned 1")  # the writer's line, dropped
+
+    def test_serve_on_the_command_line_does_not_wait_for_a_full_stderr(self):
+        from nulavio_launcher.ai import log
+        from nulavio_launcher.cli import main
+
+        _agent, token = registry.add("Silent", "other", "restricted")
+        read_fd, write_fd = self.full_stderr()
+        self.stderr_on(read_fd, write_fd)
+        self.fresh_log()
+        self.enterContext(mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": token}))
+        server = self.enterContext(mock.patch("nulavio_launcher.ai.mcp.Server"))
+        self.enterContext(mock.patch("nulavio_launcher.ai.tools.Bridge"))
+
+        def returns(argv: list[str]) -> int:
+            results: list = []
+            thread = threading.Thread(target=lambda: results.append(main(argv)), daemon=True)
+            thread.start()
+            thread.join(5)
+            if thread.is_alive():  # without the fix: let it end now, while every patch and the test's home still hold
+                self.read_all(read_fd)
+                thread.join(5)
+                self.fail("`nulavio ai serve` waited for a stderr nobody reads")
+            return results[0]
+
+        self.assertEqual(returns(["ai", "serve", "--headless"]), 0)
+        self.assertEqual(log._dropped, 1)  # the line naming the session
+        with mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": "nope"}):
+            self.assertEqual(returns(["ai", "serve"]), 2)
+        self.assertEqual(log._dropped, 2)
+        # An error closing the session, which serve() raises again: main's line goes through the log too.
+        server.return_value.serve.side_effect = PermissionError("the local-address file could not be removed")
+        self.assertEqual(returns(["ai", "serve"]), 1)
+        self.assertEqual(log._dropped, 4)  # the session's line and the error
+        handlers = {"agents": mock.Mock(side_effect=PermissionError("denied"))}
+        with mock.patch.dict(ai_cli.HANDLERS, handlers), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(main(["ai", "agents"]), 1)  # any other command prints it as before
+        self.assertEqual(err.getvalue(), "nulavio: PermissionError: denied\n")
+        self.assertEqual(log._dropped, 4)
 
 
 class ProfilesAndKeysTest(Home):

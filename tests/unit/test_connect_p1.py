@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -19,7 +20,7 @@ from nulavio_launcher import connect_p1  # noqa: E402
 FIDO_DESCRIPTOR = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01])  # Usage Page (FIDO), Usage (CTAPHID), Collection
 KEYBOARD_DESCRIPTOR = bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01])
 FAKE_KDECONNECT = """#!/bin/sh
-echo "$@" >> "{log}"
+echo "$@" >> {log}
 case "$1" in
   --list-available) echo "abc123_def Pixel do Caio"; echo "zzz999 Tablet" ;;
   --device) exit 0 ;;
@@ -67,7 +68,7 @@ class KdeConnectTest(unittest.TestCase):
         self.log = self.tmp / "calls.log"
         tool = self.tmp / "bin" / "kdeconnect-cli"
         tool.parent.mkdir()
-        tool.write_text(FAKE_KDECONNECT.format(log=self.log))
+        tool.write_text(FAKE_KDECONNECT.format(log=shlex.quote(str(self.log))))
         tool.chmod(0o700)
         patcher = mock.patch.dict(os.environ, {"PATH": f"{tool.parent}:/usr/bin:/bin"})
         patcher.start()

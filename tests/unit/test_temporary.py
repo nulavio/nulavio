@@ -12,8 +12,9 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +29,45 @@ MOUNTINFO = """\
 40 22 0:50 / /mnt/my\\040disk rw,relatime - ext4 /dev/sdb1 rw
 41 29 0:51 / /run/user/1000/doc rw,nosuid,nodev,relatime - fuse.portal portal rw
 """
+
+
+DEVICES = b"Character devices:\n  1 mem\n251 zram\n\nBlock devices:\n  8 sd\n251 zram\n259 blkext\n"
+
+
+@contextmanager
+def simulated_host(files: dict[str, bytes | OSError], nodes: dict[str, tuple[int, int, int]]):
+    """`files` stand for /proc and /sys files (an OSError is raised when read), `nodes` for device nodes
+    (st_mode type, major, minor); every other path of /proc, /sys and /dev is missing."""
+    real_bytes, real_stat = Path.read_bytes, os.stat
+
+    def read_bytes(path):
+        name = str(path)
+        if name in files:
+            if isinstance(files[name], OSError):
+                raise files[name]
+            return files[name]
+        if name.startswith(("/proc/", "/sys/")):
+            raise FileNotFoundError(name)
+        return real_bytes(path)
+
+    def fake_stat(path, *args, **kwargs):
+        name = os.fspath(path)
+        if name in nodes:
+            kind, major, minor = nodes[name]
+            return SimpleNamespace(st_mode=kind | 0o660, st_rdev=os.makedev(major, minor))
+        if isinstance(name, str) and name.startswith("/dev/"):
+            raise FileNotFoundError(name)
+        return real_stat(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "read_bytes", read_bytes), mock.patch("os.stat", fake_stat):
+        yield
+
+
+def zram_host(backing: bytes | OSError = b"none\n"):
+    """A host whose /dev/zram0 is zram (251:0) with this `backing_dev`."""
+    return simulated_host(
+        {"/proc/devices": DEVICES, "/sys/dev/block/251:0/backing_dev": backing}, {"/dev/zram0": (stat.S_IFBLK, 251, 0)}
+    )
 
 
 def mode(path: Path) -> int:
@@ -54,12 +94,165 @@ class StorageDetectionTest(unittest.TestCase):
             self.assertEqual(temporary.filesystem_type(Path("/mnt/my disk/p"), MOUNTINFO), "ext4")
             self.assertEqual(temporary.filesystem_type(Path("/tmpfoo/p"), MOUNTINFO), "btrfs")  # not under /tmp
 
+    def test_a_mount_point_name_in_another_encoding_or_with_a_non_breaking_space(self):
+        # Another disk mounted under a name that is not UTF-8 stopped every temporary profile with a
+        # UnicodeDecodeError, and a name with a non-breaking space was split there, so the disk's type was misread
+        # (here as the runtime directory's tmpfs, "kept in memory"). The mount table is read as paths are, and its
+        # fields are split on the spaces the kernel escapes only, as the Vault reads it (#942).
+        nbsp = "/run/user/1000/a\xa0b".encode()  # a name written in UTF-8, read back as paths are (os.fsdecode)
+        table = (
+            b"22 1 259:3 / / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw\n"
+            b"29 22 0:89 / /run/user/1000 rw,nosuid,nodev - tmpfs tmpfs rw,mode=700\n"
+            b"40 22 0:50 / /mnt/disk\xe9 rw,relatime - ext4 /dev/sdb1 rw\n"
+            b"41 29 0:51 / " + nbsp + b" rw,relatime - ext4 /dev/sdc1 rw\n"
+        )
+        real_bytes, real_text = Path.read_bytes, Path.read_text
+
+        def read_bytes(path):
+            return table if str(path) == "/proc/self/mountinfo" else real_bytes(path)
+
+        def read_text(path, *args, **kwargs):  # as the kernel's file reads in UTF-8
+            return table.decode() if str(path) == "/proc/self/mountinfo" else real_text(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(Path, "read_text", read_text),
+            mock.patch("os.path.realpath", side_effect=lambda p: str(p)),
+        ):
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/nulavio/t")), "tmpfs")
+            self.assertEqual(temporary.filesystem_type(Path(os.fsdecode(b"/mnt/disk\xe9/p"))), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path(os.fsdecode(nbsp) + "/p")), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path("/home/u/.cache/nulavio")), "btrfs")
+
+    def test_an_escaped_byte_inside_a_multibyte_character_is_unescaped_before_decoding(self):
+        # In a filesystem encoding whose second byte of a character may be a backslash (GBK, Big5, Shift-JIS: 83 5c),
+        # the kernel escapes that byte as \134. Decoding the row first took the escape's backslash into the character
+        # and left "134" in the name, so the disk below read as the runtime directory's tmpfs, "kept in memory". The
+        # field is unescaped as bytes, then decoded (#951 review, round 2).
+        def fsdecode(value):
+            return value.decode("gbk", "surrogateescape") if isinstance(value, bytes) else value
+
+        table = (
+            b"29 22 0:89 / /run/user/1000 rw,nosuid,nodev - tmpfs tmpfs rw,mode=700\n"
+            b"41 29 0:51 / /run/user/1000/\x83\\134 rw,relatime - ext4 /dev/sdc1 rw\n"
+        )
+        real_bytes = Path.read_bytes
+
+        def read_bytes(path):
+            return table if str(path) == "/proc/self/mountinfo" else real_bytes(path)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch("os.fsdecode", fsdecode),
+            mock.patch("os.path.realpath", side_effect=lambda p: str(p)),
+        ):
+            self.assertEqual(temporary.filesystem_type(Path(fsdecode(b"/run/user/1000/\x83\\") + "/p")), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/p")), "tmpfs")
+
+    def test_a_non_breaking_space_in_a_mount_point_name_does_not_split_it(self):
+        # The same table as text, as a caller passes it: only the space the kernel escapes separates fields (#942).
+        # The text is encoded as paths are, so the name must be one this filesystem encoding can hold (not in GBK).
+        try:
+            os.fsencode("\xa0")
+        except UnicodeEncodeError:
+            self.skipTest("the filesystem encoding has no non-breaking space")
+        table = MOUNTINFO + "42 29 0:52 / /run/user/1000/a\xa0b rw,relatime - ext4 /dev/sdc1 rw\n"
+        with mock.patch("os.path.realpath", side_effect=lambda p: str(p)):
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/a\xa0b/p"), table), "ext4")
+            self.assertEqual(temporary.filesystem_type(Path("/run/user/1000/a/p"), table), "tmpfs")
+
     def test_swap_on_disk(self):
         header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
         self.assertFalse(temporary.swap_on_disk(header))
-        self.assertFalse(temporary.swap_on_disk(header + "/dev/zram0 partition 8388604 0 100\n"))
+        with zram_host():
+            self.assertFalse(temporary.swap_on_disk(header + "/dev/zram0 partition 8388604 0 100\n"))
         self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0 partition 1 0 100\n/swapfile file 1 0 -2\n"))
         self.assertTrue(temporary.swap_on_disk(header + "/dev/nvme0n1p2 partition 1 0 -2\n"))
+
+    def test_only_a_zram_device_is_swap_in_memory(self):
+        # A swap file is on whatever disk holds it, whatever its path starts with: only a zram partition is in
+        # memory (#951 review, round 1). /proc/swaps separates its columns with spaces and tabs only.
+        header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+        with zram_host():
+            self.assertFalse(temporary.swap_on_disk(header + "/dev/zram0\t\tpartition\t8388604\t0\t100\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram-disk/swapfile file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0/swapfile file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram0\xa0partition file 1 0 -2\n"))
+        self.assertTrue(temporary.swap_on_disk(header + "/dev/zram1p1 partition 1 0 -2\n"))
+
+    def test_a_zram_device_with_a_backing_device_is_swap_on_disk(self):
+        # With writeback, zram writes idle or incompressible pages to its backing partition, and /proc/swaps still
+        # lists it as /dev/zram0 partition (#958, case 1). Without a backing device it is memory.
+        row = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0  partition\t8388604\t0\t100\n"
+        with zram_host(b"/dev/nvme0n1p4\n"):
+            self.assertTrue(temporary.swap_on_disk(row))
+        for backing in (b"none\n", b"none", b"\n", b""):
+            with self.subTest(backing=backing), zram_host(backing):
+                self.assertFalse(temporary.swap_on_disk(row))
+
+    def test_a_disk_node_named_like_zram_is_swap_on_disk(self):
+        # An administrator can make a disk partition's node at /dev/zram0 and swap on it: name and type match, the
+        # device is a disk (#958, case 2). So is a node that is not a block device, or that is missing.
+        row = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0  partition\t8388604\t0\t100\n"
+        files = {"/proc/devices": DEVICES, "/sys/dev/block/8:2/backing_dev": b"none\n"}
+        with simulated_host(files, {"/dev/zram0": (stat.S_IFBLK, 8, 2)}):
+            self.assertTrue(temporary.swap_on_disk(row))
+        with simulated_host({**files, "/sys/dev/block/251:0/backing_dev": b"none\n"}, {"/dev/zram0": (stat.S_IFCHR, 251, 0)}):
+            self.assertTrue(temporary.swap_on_disk(row))
+        with simulated_host(files, {}):
+            self.assertTrue(temporary.swap_on_disk(row))
+
+    def test_a_zram_device_that_cannot_be_told_apart_is_swap_on_disk(self):
+        # What cannot be read counts as possible swap on disk, as an unreadable /proc/swaps does (#958): the sysfs
+        # entry (unreadable, or missing on a kernel without writeback), or zram's major number in /proc/devices.
+        row = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0  partition\t8388604\t0\t100\n"
+        for backing in (PermissionError(13, "Permission denied"), FileNotFoundError(2, "No such file")):
+            with self.subTest(backing=backing), zram_host(backing):
+                self.assertTrue(temporary.swap_on_disk(row))
+        zram0 = {"/dev/zram0": (stat.S_IFBLK, 251, 0)}
+        backing = {"/sys/dev/block/251:0/backing_dev": b"none\n"}
+        for devices in (PermissionError(13, "Permission denied"), b"Character devices:\n251 zram\n\nBlock devices:\n  8 sd\n"):
+            with self.subTest(devices=devices), simulated_host({**backing, "/proc/devices": devices}, zram0):
+                self.assertTrue(temporary.swap_on_disk(row))
+
+    def test_each_zram_row_is_checked(self):
+        # Two zram devices: one with a backing device is enough for swap on disk.
+        rows = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0 partition 1 0 100\n/dev/zram1 partition 1 0 100\n"
+        nodes = {"/dev/zram0": (stat.S_IFBLK, 251, 0), "/dev/zram1": (stat.S_IFBLK, 251, 1)}
+        files = {"/proc/devices": DEVICES, "/sys/dev/block/251:0/backing_dev": b"none\n"}
+        with simulated_host({**files, "/sys/dev/block/251:1/backing_dev": b"/dev/sda3\n"}, nodes):
+            self.assertTrue(temporary.swap_on_disk(rows))
+        with simulated_host({**files, "/sys/dev/block/251:1/backing_dev": b"none\n"}, nodes):
+            self.assertFalse(temporary.swap_on_disk(rows))
+
+    def test_swaps_and_zram_read_from_the_host(self):
+        # Without a table given, /proc/swaps is read as well (as the launcher calls it).
+        files = {
+            "/proc/swaps": b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/zram0 partition 8388604 0 100\n",
+            "/proc/devices": DEVICES,
+            "/sys/dev/block/251:0/backing_dev": b"none\n",
+        }
+        with simulated_host(files, {"/dev/zram0": (stat.S_IFBLK, 251, 0)}):
+            self.assertFalse(temporary.swap_on_disk())
+        with simulated_host(
+            {**files, "/sys/dev/block/251:0/backing_dev": b"/dev/sda3\n"}, {"/dev/zram0": (stat.S_IFBLK, 251, 0)}
+        ):
+            self.assertTrue(temporary.swap_on_disk())
+
+    def test_a_swap_file_named_in_another_encoding_is_swap_on_disk(self):
+        # /proc/swaps lists a swap file by its name, which need not be UTF-8: read as paths are, it is a swap on
+        # disk, not an error that stops the temporary profile (#942).
+        swaps = b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/swap\xe9 file 1 0 -2\n"
+        real_bytes, real_text = Path.read_bytes, Path.read_text
+
+        def read_bytes(path):
+            return swaps if str(path) == "/proc/swaps" else real_bytes(path)
+
+        def read_text(path, *args, **kwargs):  # as the kernel's file reads in UTF-8
+            return swaps.decode() if str(path) == "/proc/swaps" else real_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_bytes", read_bytes), mock.patch.object(Path, "read_text", read_text):
+            self.assertTrue(temporary.swap_on_disk())
 
 
 class TempHome(unittest.TestCase):

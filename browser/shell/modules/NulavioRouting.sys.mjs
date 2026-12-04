@@ -57,6 +57,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
 const SHELL_ID = "shell@nulavio.net";
 const GROUPED_PREF = "browser.profiles.created";
 const GESTURE_PREF = "dom.user_activation.transient.timeout";
+// The bar that says why the link menu's "Open link in profile" opened nothing (#1067).
+const REFUSED_BAR = "nulavio-open-in-refused";
 
 function fail(code, message) {
   throw new RoutingError(code, message);
@@ -99,12 +101,23 @@ const ARRIVAL_MS = 60000;
 const HELD_PAGES = new Set(["routing/ask.html", "routing/blocked.html", "vault/unlock.html"]);
 const HELD_MAX = 64;
 
+/** A held record with no link for the unlock page: the directory the engine's menus checked, for a page opened with
+    no link (#1105). On main that page held nothing, so these never push a held link out (#1130 review, round 3). */
+function bindingOnly(record) {
+  return record.page === "vault/unlock.html" && record.u === null;
+}
+
 function siteOrNull(url) {
   try {
     return siteOf(url);
   } catch {
     return null;
   }
+}
+
+/** A stored rule as it was before #1105: no destination path (a "stay" rule, or one made before). */
+function withoutPath({ profilePath: _path, ...rule }) {
+  return rule;
 }
 
 /** The rule that sends a site to this very profile (a decision to stay "already here"), or null. */
@@ -122,6 +135,7 @@ class NulavioRoutingClass {
   #opened = new WeakMap(); // a tab's <browser> -> {urls, at}
   #arrived = new WeakMap(); // a tab's <browser> -> the rule that sent its site here
   #held = new Map(); // id -> a link held back for a Nulavio page, with what that page shows and may do
+  #refusals = new WeakMap(); // a window's notification box -> the link menu's last refusal bar, shown or on its way (#1067)
 
   // -- rules (shared by every profile of the group) -------------------------
 
@@ -201,7 +215,8 @@ class NulavioRoutingClass {
   }
 
   async #writeRules(rules) {
-    Services.prefs.setStringPref(RULES_PREF, JSON.stringify(rules));
+    // A rule without a destination path (a "stay" rule, or one made before #1105) is stored as before: no field.
+    Services.prefs.setStringPref(RULES_PREF, JSON.stringify(rules.map(r => (r.profilePath ? r : withoutPath(r)))));
     await this.#share(RULES_PREF);
   }
 
@@ -231,12 +246,23 @@ class NulavioRoutingClass {
         protected: Boolean(destination?.encrypted),
       },
       rules: this.rules().map(rule => {
-        const target = byId.get(rule.profileId);
+        // As for the default destination: the same id with another directory is a new profile, not the rule's (#1105).
+        // A rule stored before its path was kept (profilePath null) names the profile with the id, as before.
+        const found = byId.get(rule.profileId);
+        const target = found && (rule.profilePath === null || found.path === rule.profilePath) ? found : null;
         let display = rule.value;
         try {
           display = normalizeHost(rule.value).display;
         } catch {}
-        return { ...rule, display, profileName: target?.name ?? null, profileColor: target?.color ?? null, missing: rule.action !== "stay" && !target };
+        // targetPath: the directory of the profile named here, so a page that shows this name sends only there (#1105).
+        return {
+          ...rule,
+          display,
+          profileName: target?.name ?? null,
+          profileColor: target?.color ?? null,
+          targetPath: target?.path ?? null,
+          missing: rule.action !== "stay" && !target,
+        };
       }),
     };
   }
@@ -280,7 +306,8 @@ class NulavioRoutingClass {
   async addRule(input) {
     this.#requireProfiles();
     const rule = validateRule(input);
-    if (rule.profileId !== null && !(await lazy.SelectableProfileService.getProfile(rule.profileId))) {
+    const profile = rule.profileId === null ? null : await lazy.SelectableProfileService.getProfile(rule.profileId);
+    if (rule.profileId !== null && !profile) {
       fail("invalid-profile");
     }
     const rules = this.rules().filter(r => !(r.match === rule.match && r.value === rule.value));
@@ -288,7 +315,8 @@ class NulavioRoutingClass {
       fail("too-many-rules");
     }
     const id = Services.uuid.generateUUID().toString().slice(1, -1);
-    rules.push({ id, ...rule });
+    // The destination by id and directory (#1105): a new profile that later reuses a deleted one's id is not it.
+    rules.push(profile ? { id, ...rule, profilePath: profile.path } : { id, ...rule });
     await this.#writeRules(rules);
     return id;
   }
@@ -311,6 +339,9 @@ class NulavioRoutingClass {
     }
     const updated = validateRule({ site: rule.value, match: rule.match, action, profileId: rule.profileId });
     Object.assign(rule, updated);
+    if (updated.action === "stay") {
+      rule.profilePath = null; // no destination; a rule stored without a path keeps none (it is not guessed now)
+    }
     await this.#writeRules(rules);
   }
 
@@ -333,9 +364,10 @@ class NulavioRoutingClass {
    * id the page is opened with. The page reads the link, the rule, the profile and the reason back
    * with held(); no link, rule or profile it offers comes from its own address, which any
    * installed extension can open with parameters of its choosing. Kept in memory for this run of
-   * the browser, the newest HELD_MAX.
+   * the browser, the newest HELD_MAX links, and apart from them the newest HELD_MAX unlock pages
+   * bound to a profile with no link (bindingOnly).
    */
-  hold(page, { u, r = null, p = null, why = null, by = null, src = null }) {
+  hold(page, { u, r = null, p = null, path = null, why = null, by = null, src = null }) {
     if (!HELD_PAGES.has(page)) {
       fail("bad-request");
     }
@@ -347,13 +379,32 @@ class NulavioRoutingClass {
     const text = value => (typeof value === "string" ? value : null);
     this.#held.set(
       id,
-      Object.freeze({ page, u: link, r: text(r), p: Number.isInteger(p) ? p : null, why: text(why), by: text(by), src: text(src) })
+      // `path`: the directory of profile `p` when the link was held, so the page never takes a new profile that
+      // reuses the id for it (#1105).
+      Object.freeze({
+        page,
+        u: link,
+        r: text(r),
+        p: Number.isInteger(p) ? p : null,
+        path: Number.isInteger(p) ? text(path) : null,
+        why: text(why),
+        by: text(by),
+        src: text(src),
+      })
     );
-    for (const old of this.#held.keys()) {
-      if (this.#held.size <= HELD_MAX) {
+    const kind = bindingOnly(this.#held.get(id));
+    let count = 0;
+    for (const record of this.#held.values()) {
+      count += bindingOnly(record) === kind ? 1 : 0;
+    }
+    for (const [old, record] of this.#held) {
+      if (count <= HELD_MAX) {
         break;
       }
-      this.#held.delete(old);
+      if (bindingOnly(record) === kind) {
+        this.#held.delete(old);
+        count -= 1;
+      }
     }
     return id;
   }
@@ -373,28 +424,124 @@ class NulavioRoutingClass {
    * Open a web URL in a profile because the user chose it: the link menu's "Open link in profile", a choice on the
    * ask or blocked page, the held-back address after an unlock. Never routed again there, and marked explicit, so the
    * band there credits no rule, even when the profile is the one the site's rule names (#791).
+   *
+   * `path`: the directory of the profile the caller named (the page's button, the menu's item, the held link), or
+   * null. With one, a profile that has the id at another directory (a new one that reused a deleted profile's id) is
+   * refused as "invalid-profile" before anything is read of it: it is not sent the link, not taken for this profile,
+   * and not answered "locked", which would open its unlock page (#1105, #1075).
    */
-  async openIn(profileId, url) {
+  async openIn(profileId, url, path = null) {
     const spec = webUrl(url);
+    if (path !== null && typeof path !== "string") {
+      fail("bad-request");
+    }
     refuseInAgentEngine();
     const service = lazy.SelectableProfileService;
     await service.init();
-    if (profileId === service.currentProfile?.id) {
+    // This profile from the service's own record, as before: no second lookup that could fail (#1130 review). With a
+    // path, a current profile that got the id since is not the caller's either.
+    const current = service.currentProfile;
+    if (profileId === current?.id) {
+      if (path !== null && current.path !== path) {
+        fail("invalid-profile");
+      }
       return { action: "current" };
     }
     const profile = await service.getProfile(profileId);
-    if (!profile) {
+    if (!profile || (path !== null && profile.path !== path)) {
       fail("invalid-profile");
     }
-    if ((await lazy.profileLockState(profile.path)) === "locked") {
+    const reach = await this.#reachable(profile);
+    if (reach === "locked") {
       fail("locked");
     }
-    return { action: this.#launchRouted(profile, spec, "explicit") };
+    return { action: await this.#launchRouted(profile, spec, "explicit", reach) };
   }
 
-  /** `by`: null for a rule, "default" for the default destination (UX6), "explicit" for the person's choice. */
-  #launchRouted(profile, url, by = null) {
+  /**
+   * Why the link menu's "Open link in profile" opened nothing (#1067): openIn refused (`migrating`, `agent-route`,
+   * `invalid-profile`, a failed launch as `unexpected`...) and the person's click would otherwise do nothing. A bar in
+   * `win`, the window the menu's tab is in when the refusal comes (never another: the bridge reads it from the tab), as
+   * the Shell's other bars are shown (NulavioAccountRules, NulavioWhatsNew); a second refusal replaces the first. Its text is the message the pages show
+   * for that code (lib/ui.js errorText: `err_<code>`, or `err_unexpected` for a code the Shell has no message for),
+   * from `localize`, the extension's own messages. True when the bar is shown. One at a time per window: the engine's
+   * appendNotification waits before it inserts a window's first bar (it defines the bar's element then), and a second
+   * refusal meanwhile would not see the first one to replace it (OCR review of #1133, round 1).
+   */
+  /**
+   * The window the link menu's tab is in now, for showRefusal (#1067). `lookup` is the bridge's
+   * `tabManager.get(tabId, null)`: null for a tab closed meanwhile (nothing to show), undefined while the tab is being
+   * moved to a new window, which wraps it only once it has adopted it (the engine's gBrowserInit.isAdoptingTab). It is
+   * asked again then, every 100 ms for up to 5 s, so the bar goes to the tab's new window (OCR review of #1133, round 2).
+   */
+  async tabWindow(lookup) {
+    for (let tries = 50; ; tries--) {
+      const tab = lookup();
+      if (tab !== undefined || tries <= 1) {
+        return tab?.window ?? null;
+      }
+      await sleep(100);
+    }
+  }
+
+  async showRefusal(win, code, localize) {
+    const box = win && !win.closed ? win.gNotificationBox : null;
+    if (!box) {
+      return false;
+    }
+    const key = /^[a-z][a-z-]{0,63}$/.test(String(code)) ? `err_${code.replaceAll("-", "_")}` : null;
+    const label = (key && localize(key)) || localize("err_unexpected");
+    const shown = (this.#refusals.get(box) ?? Promise.resolve()).then(async () => {
+      box.getNotificationWithValue(REFUSED_BAR)?.close();
+      await box.appendNotification(REFUSED_BAR, { label: String(label), priority: box.PRIORITY_WARNING_MEDIUM }, []);
+    });
+    this.#refusals.set(box, shown.catch(() => {}));
+    await shown;
+    return true;
+  }
+
+  /**
+   * How a link may reach this profile, read as the Shell's other launches read it (#1040): first an interrupted
+   * protection beside it (NulavioProfiles.settledForLaunch, the engine's menus' reading; the chooser reads on its own since #1080: a folder
+   * at `P.plaintext-migrating` is settled by the Vault helper's `status`, an open profile is only reached, anything
+   * else there is refused without the helper, #1032), then its lock state. "start" or "reuse" (open already: only
+   * through the remote service), or "locked": no engine on it, the caller refuses or offers the unlock page. Fails
+   * with "migrating" when the protection cannot be settled now, and when a profile taken for open reads as locked: an
+   * engine runs only on a plain or unlocked one, so its lock names some other process, and no unlock page opens
+   * either, whose `status` would reach the undo #settled kept the staged entry from (#1043 review, round 3). Fails
+   * with "invalid-profile" when the profile was deleted while it was read (the helper's `status` can take a while),
+   * or its id now names another profile: nothing is sent, started or offered for it (#1066 review, round 2).
+   */
+  async #reachable(profile) {
+    const settled = await lazy.NulavioProfiles.settledForLaunch(profile);
+    if (!settled) {
+      fail("migrating");
+    }
+    const locked = (await lazy.profileLockState(profile.path)) === "locked";
+    // The last wait before the caller sends, starts or opens the unlock page: the profile is still the one resolved.
+    const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => null);
+    if (now?.path !== profile.path) {
+      fail("invalid-profile");
+    }
+    if (locked) {
+      if (settled === "reuse") {
+        fail("migrating");
+      }
+      return "locked";
+    }
+    return settled;
+  }
+
+  /**
+   * `by`: null for a rule, "default" for the default destination (UX6), "explicit" for the person's choice. `reach`:
+   * what #reachable answered for the profile just before. Fails with "locked" for a profile that reads as locked when
+   * it is read again.
+   */
+  async #launchRouted(profile, url, by, reach) {
     refuseInAgentEngine();
+    if (reach !== "start" && reach !== "reuse") {
+      fail("migrating"); // not read through #reachable: nothing is started
+    }
     const service = lazy.SelectableProfileService;
     const marker = by === "default" || by === "explicit" ? [`--${ROUTE_BY_FLAG}`, by] : [];
     const args = [`--${ROUTED_FLAG}`, ...marker, "-new-tab", url];
@@ -403,6 +550,19 @@ class NulavioRoutingClass {
       return "delivered";
     } catch {
       // No running instance of that profile: start one (argument list, no shell).
+    }
+    if (reach === "reuse") {
+      // Open when it was read, with a protection's files staged beside it, and its engine did not answer (it exited,
+      // or its remote service is not there): read again before anything starts. Nothing starts beside a lock that
+      // still names a live process; once that process is gone, it is settled as any profile (#1043 review).
+      const again = await this.#reachable(profile);
+      if (again === "locked") {
+        fail("locked");
+      }
+      if (again !== "start") {
+        fail("migrating");
+      }
+      return this.#launchRouted(profile, url, by, again);
     }
     service.execProcess(["--profile", profile.path, ...args]);
     return "started";
@@ -785,64 +945,139 @@ class NulavioRoutingClass {
       console.error("Nulavio routing: profile service unavailable", e);
       failed = true;
     }
+    // Each link is decided first, then reaches its destination along one chain per destination profile (#1066 review,
+    // F6): a profile whose interrupted protection takes a while to settle holds only its own links, and the links for
+    // another profile are sent or started as soon as their own chain allows. The links of one destination still go
+    // one after the other, as before: two of them never ask the helper side by side, nor start its engine at once
+    // (#1093). Each link ends in an outcome (sent elsewhere, or what opens here: the site that stays, or the unlock,
+    // ask or blocked page that holds it), and one pass then opens these tabs in command-line order, as on main, each
+    // after the outcomes of the links before it. So a tab here may wait for an earlier link's status, which main never
+    // asked (bounded by the helper's timeout, and only after a link whose destination has an interrupted protection);
+    // a send to another profile never does. (In a running instance the sites that stay are left to the engine, which
+    // opens them at once: only at start-up are they in this pass.)
+    const chains = new Map();
+    const outcomes = [];
     for (const url of urls) {
-      try {
-        await this.#dispatchOne(url, { failed, rules, enabled, current, fallbackProfileId });
-      } catch (e) {
-        console.error("Nulavio routing: could not route a link", e);
-        await this.#openPage("routing/blocked.html", { u: url, why: "error", src: "app" }).catch(console.error);
+      let decision = null;
+      if (!failed) {
+        try {
+          decision = decide({ url, rules, enabled, currentProfileId: current, fallbackProfileId });
+        } catch (e) {
+          console.error("Nulavio routing: could not route a link", e);
+        }
       }
+      let outcome;
+      if (decision?.action === "open-in") {
+        const key = decision.profileId;
+        outcome = (chains.get(key) ?? Promise.resolve()).then(() => this.#outcome(url, decision, "app"));
+        chains.set(key, outcome); // the next link of this destination waits for this one's send, not for any tab here
+      } else {
+        outcome = this.#outcome(url, decision, "app");
+      }
+      outcomes.push({ url, decision, outcome });
+    }
+    for (const { url, decision, outcome } of outcomes) {
+      await this.#openHere(url, decision, await outcome, "app");
     }
     if (initial) {
       this.#notify();
     }
   }
 
-  async #dispatchOne(url, { failed, rules, enabled, current, fallbackProfileId }) {
-    if (failed) {
-      await this.#openPage("routing/blocked.html", { u: url, why: "error", src: "app" });
+  /**
+   * What a decided link (null: the profile service or the decision failed) leaves for this window, once it went where
+   * it goes: null when it was sent to or started in another profile, { site: true } for a link that stays, or
+   * { page, params } for the page that holds it here. Never rejects, so its destination's chain goes on.
+   */
+  async #outcome(url, decision, source) {
+    try {
+      if (!decision) {
+        return { page: "routing/blocked.html", params: { u: url, why: "error", src: source } };
+      }
+      if (decision.action === "stay") {
+        return { site: true };
+      }
+      return await this.#handOffOutcome(url, decision, source);
+    } catch (e) {
+      console.error("Nulavio routing: could not route a link", e);
+      return { page: "routing/blocked.html", params: { u: url, why: "error", src: source } };
+    }
+  }
+
+  /** Opens a link's outcome here; never throws, so the tabs after it still open. */
+  async #openHere(url, decision, here, source) {
+    if (!here) {
       return;
     }
-    const decision = decide({ url, rules, enabled, currentProfileId: current, fallbackProfileId });
-    if (decision.action === "stay") {
-      await this.#openInNormalWindow(url); // held at start-up; it belongs here after all
-      return;
+    try {
+      if (here.site) {
+        await this.#openInNormalWindow(url); // held at start-up; it belongs here after all
+      } else {
+        await this.#openPage(here.page, here.params);
+      }
+    } catch (e) {
+      console.error("Nulavio routing: could not route a link", e);
+      if (decision && here.params?.why !== "error") {
+        await this.#openPage("routing/blocked.html", { u: url, why: "error", src: source }).catch(console.error);
+      }
     }
-    await this.#handOff(url, decision, "app");
   }
 
   /** Send a navigation where a rule says: ask first, or the target profile; never here by default. */
   async #handOff(url, decision, source) {
+    const here = await this.#handOffOutcome(url, decision, source);
+    if (here) {
+      await this.#openPage(here.page, here.params);
+    }
+  }
+
+  /**
+   * Where a rule sends a navigation: sent to or started in the target profile (null), or the page that holds it here
+   * ({ page, params }: the ask page, the unlock page, or the blocked page and why).
+   */
+  async #handOffOutcome(url, decision, source) {
     if (lazy.NulavioAgentNetwork.driven()) {
       // No other profile is started or answered from an engine an agent drives (refuseInAgentEngine): say so here.
-      await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "agent", src: source });
-      return;
+      return { page: "routing/blocked.html", params: { u: url, r: decision.ruleId, why: "agent", src: source } };
     }
     if (decision.action === "ask") {
-      await this.#openPage("routing/ask.html", { u: url, r: decision.ruleId, src: source });
-      return;
+      return { page: "routing/ask.html", params: { u: url, r: decision.ruleId, src: source } };
     }
     // UX6: the default destination says so on the pages it may lead to.
     const by = decision.reason === "fallback" ? "default" : null;
     let profile = await lazy.SelectableProfileService.getProfile(decision.profileId).catch(() => null);
-    if (by === "default" && profile && profile.path !== Services.prefs.getStringPref(FALLBACK_PATH_PREF, "")) {
+    // The directory the destination had when it was chosen: the default destination's, or the rule's (#1105; a rule
+    // stored before that has none, and goes to the profile with the id, as before).
+    const expected = by === "default" ? Services.prefs.getStringPref(FALLBACK_PATH_PREF, "") : (decision.profilePath ?? null);
+    if (profile && expected !== null && profile.path !== expected) {
       profile = null; // a new profile that reuses the deleted destination's id never gets its links
     }
     if (!profile) {
-      await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "missing", src: source, by });
-      return;
+      return { page: "routing/blocked.html", params: { u: url, r: decision.ruleId, why: "missing", src: source, by } };
     }
-    if ((await lazy.profileLockState(profile.path)) === "locked") {
-      // Never start an engine on a locked profile: offer to unlock it here, without loading the site.
-      await this.#openPage("vault/unlock.html", { p: profile.id, u: url, src: source });
-      return;
-    }
+    // An interrupted protection beside it is settled first, or the link is held here: never an engine on its folder
+    // while one is staged (#1040). Refused, the blocked page says the profile could not be opened.
+    let failed = null;
     try {
-      this.#launchRouted(profile, url, by);
+      const reach = await this.#reachable(profile);
+      if (reach !== "locked") {
+        await this.#launchRouted(profile, url, by, reach);
+        return null;
+      }
     } catch (e) {
-      console.error("Nulavio routing: could not open the target profile", e);
-      await this.#openPage("routing/blocked.html", { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id });
+      failed = e;
     }
+    if (failed instanceof RoutingError && failed.code === "invalid-profile") {
+      // Deleted while it was settled or read (#1066 review, round 2): held as for a destination that is gone.
+      return { page: "routing/blocked.html", params: { u: url, r: decision.ruleId, why: "missing", src: source, by } };
+    }
+    if (!failed || (failed instanceof RoutingError && failed.code === "locked")) {
+      // Never start an engine on a locked profile: offer to unlock it here, without loading the site.
+      return { page: "vault/unlock.html", params: { p: profile.id, path: profile.path, u: url, src: source } };
+    }
+    console.error("Nulavio routing: could not open the target profile", failed);
+    const params = { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id, path: profile.path };
+    return { page: "routing/blocked.html", params };
   }
 
   /** Any browser window, private or not, once there is one (at start-up the first may not be open yet). */

@@ -141,6 +141,19 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _envelope_well_formed(e: Any) -> bool:
+    """Each field the launcher reads, of the kind `Envelope` holds: a key file put back by hand or damaged whose
+    envelope has an unknown method or an id that is not a string reads as damaged, never as a KeyError or
+    TypeError later in `vault status` (#972)."""
+    return (
+        isinstance(e, dict)
+        and all(isinstance(e.get(name), str) for name in ("id", "method", "nonce", "ct", "created"))
+        and e["method"] in METHOD_STATES
+        and isinstance(e.get("data", {}), dict)
+        and isinstance(e.get("label", ""), str)
+    )
+
+
 def _well_formed(meta: dict) -> bool:
     try:
         return (
@@ -148,21 +161,62 @@ def _well_formed(meta: dict) -> bool:
             and isinstance(meta["dek_check"], str)
             and isinstance(meta.get("policy", {}), dict)
             and isinstance(meta["envelopes"], list)
-            and all(isinstance(e, dict) and {"id", "method", "nonce", "ct", "created"} <= e.keys() for e in meta["envelopes"])
+            and all(_envelope_well_formed(e) for e in meta["envelopes"])
+            # Two envelopes with one id: removing one takes both away, and an unlock by id tries only the first (#1022).
+            and len({e["id"] for e in meta["envelopes"]}) == len(meta["envelopes"])
+            and _generation(meta) is not None
+            and ("pending_recovery" not in meta or _pending_well_formed(meta["pending_recovery"]))
         )
     except (KeyError, TypeError):
         return False
 
 
+def _pending_well_formed(pending: Any) -> bool:
+    """A replacement record as `replace_recovery_code` writes it: one whose `new` is a list, or a null record (Nulavio
+    takes the record away, never writes null), is damaged, never "no replacement", which would count a code nobody
+    saw as a way in (#972 review, rounds 1 and 2)."""
+    return (
+        isinstance(pending, dict)
+        and isinstance(pending.get("new"), str)
+        and isinstance(pending.get("old"), list)
+        and all(isinstance(i, str) for i in pending["old"])
+    )
+
+
+def _generation(meta: dict) -> int | None:
+    """The counter `save()` writes: a whole number, 0 when there is none yet. Any other value (a fraction, a string,
+    a bool, a negative number, or JSON 1e309, which reads as infinity) is no counter Nulavio wrote, so it is unknown,
+    never rounded to one: a key file with it is damaged, and a damaged vault.json with it has no generation to
+    compare a copy with (#1022, from the #972 review)."""
+    value = meta.get("generation", 0)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _shown(value: Any) -> str:
+    """A key file's value for a log message: a list or an object is shown by its kind only, because one nested deep
+    enough to parse still raised RecursionError when made into text, out of `load()` (#1024)."""
+    if value is None or isinstance(value, (str, int, float)):
+        return str(value)
+    return type(value).__name__
+
+
 def _drop_stale_backup(path: Path, meta: dict) -> None:
     """Remove a .bak older than vault.json: versions up to 160.0-0.1 kept the previous
-    file there, with envelopes that had been removed or replaced (audit V2)."""
+    file there, with envelopes that had been removed or replaced (audit V2).
+
+    A copy that is no older one Nulavio wrote is left in place, never an error: one nested too deep for the JSON
+    decoder (RecursionError, #1024), or one whose generation is no whole number, such as JSON 1e309 (infinity), 0.5 or
+    "0", which int() rounded or read as a lower one, and so deleted (#1024 review). `load()` never uses such a copy: it
+    does not parse, or its generation is no whole number."""
     backup = path.with_suffix(path.suffix + ".bak")
     try:
         old = json.loads(backup.read_text(encoding="utf-8"))
-        if int(old.get("generation", 0)) < int(meta.get("generation", 0)):
+        generation = _generation(old)
+        if generation is not None and generation < _generation(meta):
             backup.unlink()
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         pass
 
 
@@ -175,6 +229,10 @@ class Vault:
         self.dek: bytearray | None = None
         self.tampered = False
         self.from_backup = False
+        # The copy stood in for a vault.json that says nothing of the profile it was (it does not parse, is no key
+        # file of this format, or names no profile): nothing checked that the copy is this profile's, or as new as
+        # vault.json was. An unlock still tries it; `status` does not show it (check_shown, #1048).
+        self.unchecked_copy = False
         self.opened_with: str | None = None  # the envelope the last unlock opened
         # What the last mount did with a recovery code replacement left unfinished: "finished", "undone", or
         # "unsettled" (it could not save: both codes still open the profile), "unknown" (it cannot tell whether it
@@ -210,21 +268,46 @@ class Vault:
     def load(cls, path: Path) -> Vault:
         """Read vault.json, falling back to vault.json.bak if the main file is damaged.
 
-        A newer format is refused, never "downgraded" to the backup.
+        A newer version or suite is refused, never "downgraded" to the backup. A damaged vault.json that names its
+        profile takes only a copy of that profile, and one whose generation is known only a copy as new (#972 review).
+        A vault.json nested too deep to parse takes no copy (#1024). One that says nothing of the profile it was (cut
+        short, not JSON, not a key file of this format, no profile id) still takes its copy, for an unlock, which
+        checks it under the profile's key and against the volume's record; `unchecked_copy` says so, and
+        `status` shows it only while the profile is open and its volume's record vouches for it (#1048, #1061 review).
         """
+        damaged = None  # the generation of a vault.json that reads but is damaged
+        owner = None  # and the profile it names, when it names one
         for candidate in (path, path.with_suffix(path.suffix + ".bak")):
             try:
                 meta = json.loads(candidate.read_text(encoding="utf-8"))
+            except RecursionError:
+                # Nested too deep for the decoder (#1024): neither a crash nor save() writes such a vault.json, and
+                # nothing in it says which profile, generation or format it was, so no copy is checked against it to
+                # stand in for it (#1024 review): it is unreadable. A copy like that is only one that does not parse.
+                if candidate == path:
+                    raise VaultError("unreadable", str(path)) from None
+                continue
             except (OSError, ValueError):
                 continue
             if not isinstance(meta, dict) or meta.get("format") != FORMAT:
                 continue
             if meta.get("version") != VERSION or meta.get("suite") != SUITE:
-                raise VaultError("unsupported-version", f"{meta.get('version')}/{meta.get('suite')}")
+                raise VaultError("unsupported-version", f"{_shown(meta.get('version'))}/{_shown(meta.get('suite'))}")
             if not _well_formed(meta):
+                if candidate == path:
+                    damaged = _generation(meta)
+                    owner = meta.get("profile_id") if isinstance(meta.get("profile_id"), str) else None
+                continue
+            # Another profile's key file put back as the copy is never shown as this profile's methods (#972 review).
+            if candidate != path and owner is not None and meta["profile_id"] != owner:
+                continue
+            # A .bak older than that vault.json is the previous file kept by versions up to 160.0-0.1, with methods
+            # since removed or replaced (audit V2): never shown as the profile's methods (#972 review).
+            if candidate != path and damaged is not None and (_generation(meta) or 0) < damaged:
                 continue
             vault = cls(path, meta)
             vault.from_backup = candidate != path
+            vault.unchecked_copy = vault.from_backup and owner is None
             if not vault.from_backup:
                 _drop_stale_backup(path, meta)
             return vault
@@ -279,6 +362,20 @@ class Vault:
         finally:
             sodium.memzero(key)
 
+    def check_shown(self) -> None:
+        """Before the profile's methods are shown (`nulavio vault status`, the helper's `status`): a copy that stood
+        in for a vault.json saying nothing of the profile it was is unreadable there (#1048). Nothing outside the key
+        file names the profile while it is locked (its id and generation are recorded inside its volume), so such a
+        copy may be another profile's key file, or an older one with methods since removed or replaced. An unlock
+        still tries it: the profile's key, the MAC and the volume's record (S5) refuse those there. While the profile
+        is open, `status` asks the volume's record first, and does not call this when the profile's own volume has a
+        record that vouches for the copy and still reads as open (Container.records, #1061 review)."""
+        if self.unchecked_copy:
+            raise VaultError(
+                "unreadable",
+                f"{self.path} does not say which profile it belongs to, so its copy is not shown; an unlock still tries the copy",
+            )
+
     # -- state ---------------------------------------------------------------------
 
     @property
@@ -331,6 +428,10 @@ class Vault:
 
     def _add(self, method: str, kek: bytes | bytearray, data: dict, label: str = "", envelope_id: str | None = None) -> Envelope:
         self._require_unlocked()
+        # An id the key file already has would be saved as two envelopes of one id, which load() refuses (#1022):
+        # the profile would no longer open with any method. Refused before anything changes (#1027 review).
+        if envelope_id is not None and any(e["id"] == envelope_id for e in self.meta["envelopes"]):
+            raise VaultError("duplicate-id", "an envelope already has this id")
         env = Envelope(envelope_id or new_id(), method, data, "", "", _now(), label)
         nonce = bytes(sodium.random_bytes(sodium.NONCE_BYTES))
         env.nonce = b64e(nonce)
@@ -427,7 +528,8 @@ class Vault:
         """{"new": id, "old": [ids]} while a replacement waits for its new code to be confirmed."""
         pending = self.meta.get("pending_recovery")
         ids = {e["id"] for e in self.meta["envelopes"]}
-        if isinstance(pending, dict) and pending.get("new") in ids and isinstance(pending.get("old"), list):
+        new = pending.get("new") if isinstance(pending, dict) else None
+        if isinstance(new, str) and new in ids and isinstance(pending.get("old"), list):  # a list is no id (#972)
             return pending
         return None
 

@@ -7,10 +7,10 @@
 <meta name="color-scheme" content="light dark">
 <title>Nulavio engineering document: what is ready and what is not</title>
 <!--release:on-->
-<meta name="description" content="Nulavio is a browser for Linux built on Mozilla's Gecko engine. It blocks trackers from the first launch, sends no data to Nulavio servers, and states in writing what it does and what it does not do yet. Public alpha {{release_version}} for Fedora and Ubuntu.">
+<meta name="description" content="Nulavio is a browser for Linux built on Mozilla's Gecko engine. It blocks trackers from the first launch, sends no data to Nulavio servers on its own, and states in writing what it does and what it does not do yet. Public alpha {{release_version}} for Fedora and Ubuntu.">
 <!--/release:on-->
 <!--release:off-->
-<meta name="description" content="Nulavio is a browser for Linux built on Mozilla's Gecko engine. It blocks trackers from the first launch, sends no data to Nulavio servers, and states in writing what it does and what it does not do yet. In development, no release to download.">
+<meta name="description" content="Nulavio is a browser for Linux built on Mozilla's Gecko engine. It blocks trackers from the first launch, sends no data to Nulavio servers on its own, and states in writing what it does and what it does not do yet. In development, no release to download.">
 <!--/release:off-->
 <link rel="canonical" href="https://nulavio.net/en/engineering/">
 <link rel="alternate" hreflang="pt-BR" href="https://nulavio.net/engenharia/">
@@ -38,15 +38,16 @@
 </header>
 <main id="main">
 <!-- Receipts (spec 4.1). Status: docs/product/release-criteria.md (walk-through of 2026-10-27: "the alpha is not released yet").
-     No server: launcher/nulavio_launcher/cli.py ("nothing is sent to Nulavio; there is no Nulavio server"); in browser/, nulavio.net
-     only appears as an extension and contract id (shell@nulavio.net, @nulavio.net/routing-command-line-handler;1).
+     No data to Nulavio: docs/security/new-profile-connections.md, tests/integration/test_new_profile_connections.py (a new profile left alone contacts no host of the project); in browser/, nulavio.net
+     only appears as an extension and contract id (shell@nulavio.net, @nulavio.net/routing-command-line-handler;1)
+     and in links the person opens (the what's-new page's link to every version's notes).
      Engine: browser/build/engine.json. Licence: LICENSE, LICENSES.md. Platform order: docs/product/execution-plan.md (Project goal). -->
 <section id="summary" aria-labelledby="summary-h">
 <div class="summary-text">
 <p class="revision">nulavio.net · revision of {{date_en}} · commit {{commit}}</p>
 <p class="pill"><!--release:on--><strong>Public alpha</strong> · {{release_version}}, for Fedora and Ubuntu<!--/release:on--><!--release:off--><strong>In development</strong> · no release to download yet<!--/release:off--></p>
 <h1 id="summary-h">Private by default. Honest by design.</h1>
-<p class="lead">Nulavio is a browser for Linux built on Mozilla's Gecko engine. It comes with tracking protection set to Strict, installs the uBlock Origin blocker on first launch, and sends no data to Nulavio servers: the project runs no service that receives data from the browser.</p>
+<p class="lead">Nulavio is a browser for Linux built on Mozilla's Gecko engine. It comes with tracking protection set to Strict, installs the uBlock Origin blocker on first launch, and on its own sends no data to Nulavio servers: a new profile left alone contacts no host the project runs.</p>
 <p>This page is an engineering document: each claim says what it costs or where it stops, and where to check it. What is not ready yet is marked as not ready. Numbers, excerpts and captures come from commit {{origin}}.</p>
 <p>The code is licensed under the MPL-2.0 and is public at <span translate="no">github.com/nulavio/nulavio</span>. The paths quoted here are relative to that repository.</p>
 </div>
@@ -55,8 +56,9 @@
 <div><dt>System</dt><dd>Linux: Fedora KDE first, then Ubuntu</dd></div>
 <div><dt>Engine</dt><dd>Gecko, built from Firefox <span class="mono">{{firefox}}</span> source</dd></div>
 <div><dt>Engine patches</dt><dd><span class="mono">{{patches}}</span></dd></div>
+<div><dt>Defaults changed out of the box, each with its reason and its cost written down</dt><dd><span class="mono">{{defaults}}</span></dd></div>
 <div><dt>Licence</dt><dd>MPL-2.0, public repository</dd></div>
-<div><dt>Nulavio servers that receive browser data</dt><dd>None</dd></div>
+<div><dt>Nulavio servers the browser contacts on its own</dt><dd>None</dd></div>
 </dl>
 </section>
 <figure id="fig-1">
@@ -64,10 +66,10 @@
 <source media="(max-width: 47.9375rem) and (prefers-color-scheme: dark)" srcset="/assets/shots/window-crop-en-US-dark.webp" {{wh:window-crop-en-US-dark.webp}}>
 <source media="(max-width: 47.9375rem)" srcset="/assets/shots/window-crop-en-US-light.webp" {{wh:window-crop-en-US-light.webp}}>
 <source media="(prefers-color-scheme: dark)" srcset="/assets/shots/window-en-US-dark.webp" {{wh:window-en-US-dark.webp}}>
-<img src="/assets/shots/window-en-US-light.webp" {{wh:window-en-US-light.webp}} alt="Nulavio window. At the top left, the band shows the briefcase icon in light blue, the name Work and a padlock with the word Protected; beside or below it, the address bar with 127.0.0.1. On the left, the vertical list with three tabs: Meeting notes, selected, Timesheet and Documentation; in the middle, a sample notes page." loading="eager">
+<img src="/assets/shots/window-en-US-light.webp" {{wh:window-en-US-light.webp}} alt="Nulavio window. At the top left, the band shows the profile's yellow icon, the name Banking and a padlock with the word Protected; beside or below it, the address bar with bank.example/statement. On the left, the vertical list with three tabs: Monthly statement, selected, Bills to pay and Savings; in the middle, a sample statement page." loading="eager">
 </picture>
 <figcaption>
-<p><strong>Figure 1.</strong> Nulavio at commit {{shot:window-en-US-light.webp}}, build {{buildid}}, Firefox {{firefox}}: the protected profile «Work», unlocked, with tabs on the side and a sample page served by this computer (127.0.0.1). Captured by the project's test harness in a throwaway profile. The script removes the automation cue the engine draws while tests control it (striped address bar and robot icon), and nothing else.</p>
+<p><strong>Figure 1.</strong> Nulavio at commit {{shot:window-en-US-light.webp}}, build {{buildid}}, Firefox {{shots_firefox}}: the protected profile «Banking», unlocked, with tabs on the side and a sample page. The name bank.example is reserved for examples and does not exist on the internet: only in this throwaway profile does it lead to a server of test pages on this computer, through a proxy script for that one name and a test certificate authority made for the capture. Captured by the project's test harness. In the window, the script removes only the automation cue the engine draws while tests control it (striped address bar and robot icon).</p>
 <p class="onscreen">{{onscreen:fig-1}}</p>
 </figcaption>
 </figure>
@@ -77,7 +79,7 @@
 <li><h3><span class="num">2</span><a href="#defaults">Trackers blocked from the first launch</a></h3><p>Tracking protection comes set to Strict and uBlock Origin is installed on first launch (section 3.4). Some sites break because of it; section 2 says which default causes what.</p></li>
 <li><h3><span class="num">4</span><a href="#typing">What you type stays with you</a></h3><p>Nothing goes to a search engine while you type, unless you turn suggestions on.</p></li>
 <li><h3><span class="num">5</span><a href="#profiles">Work, banking and personal life kept apart</a></h3><p>Each profile has its own sign-ins and history, and your own rules decide which profile each link opens in.</p></li>
-<li><h3><span class="num">6</span><a href="#vault">Password-protected profiles, encrypted on disk</a></h3><p>A protected profile stays encrypted while it is locked. There is no master key: losing every way to unlock it means losing the data.</p></li>
+<li><h3><span class="num">6</span><a href="#vault">Password-protected profiles, their files encrypted on disk</a></h3><p>A protected profile's files stay encrypted while it is locked. There is no master key: losing every way to unlock it means losing the data.</p></li>
 <li><h3><span class="num">7</span><a href="#guard">Tells you what changed while the browser was closed</a></h3><p>If another program touches your profile while the browser is closed, Nulavio shows the change the next time it starts.</p></li>
 <li><h3><span class="num">8</span><a href="#ai">AI only when you ask</a></h3><p>The assistant does nothing until you set it up, and before sending it says where the message goes and how big it is. It does not work in private windows.</p></li>
 </ul>
@@ -91,12 +93,14 @@
 <li><span class="num">3</span><span><a href="#kept">What we keep on</a> <span class="gist">the engine protections that use the network, and whom they talk to.</span></span></li>
 <li><span class="num">4</span><span><a href="#typing">What you type</a> <span class="gist">nothing goes to a search engine before Enter unless you turn suggestions on; you choose the DNS.</span></span></li>
 <li><span class="num">5</span><span><a href="#profiles">Profiles and routes</a> <span class="gist">work, banking and personal use in separate profiles, and each link in the right one.</span></span></li>
-<li><span class="num">6</span><span><a href="#vault">Protected profiles</a> <span class="gist">encrypted on disk while locked, with no master key.</span></span></li>
+<li><span class="num">6</span><span><a href="#vault">Protected profiles</a> <span class="gist">their files encrypted on disk while locked, with no master key.</span></span></li>
 <li><span class="num">7</span><span><a href="#guard">Guard</a> <span class="gist">what changed in your profile while the browser was closed.</span></span></li>
 <li><span class="num">8</span><span><a href="#ai">AI, only when you ask</a> <span class="gist">nothing runs until you set it up, and you see what goes and where.</span></span></li>
 <li><span class="num">9</span><span><a href="#passwords">Passwords</a> <span class="gist">in the manager you already use; Nulavio does not read the vault.</span></span></li>
 <li><span class="num">10</span><span><a href="#limits">What a browser cannot fix</a> <span class="gist">the limits no browser gets past.</span></span></li>
 <li><span class="num">11</span><span><a href="#verify">How to check</a> <span class="gist">what you can check today and what depends on the code being public.</span></span></li>
+<li><span class="num">12</span><span><a href="#comparison">How Nulavio compares</a> <span class="gist">the full table, with Brave, LibreWolf, Mullvad Browser and Tor Browser.</span></span></li>
+<li><span class="num">13</span><span><a href="#captures">How the captures were made</a> <span class="gist">which build the site's pictures come from, what was changed in them, and the recorded scenes.</span></span></li>
 </ol>
 </nav>
 <section id="status" aria-labelledby="status-h">
@@ -158,7 +162,7 @@
 </li>
 <li class="ledger-row is-partly">
 <p class="state"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-partly"/></svg><span>Partly</span></p>
-<p class="item"><strong>Phone unlock</strong> <span>The Android app passed its device test on a real phone (Galaxy S24+, 2026-11-10). The alpha offers it since 160.0-0.3 (2026-11-11), but the app cannot be downloaded yet: F-Droid lists an app after three months of development (it can be asked again from 2027-01-27), and a signed copy of the app on the project's releases is being prepared.</span></p>
+<p class="item"><strong>Phone unlock</strong> <span>The Android app passed its device test on a real phone (Galaxy S24+, 2026-11-10). The alpha offers it since 160.0-0.3 (2026-11-11), and every alpha release since 160.0-0.5 (2026-11-14) carries the signed app (the Nulavio Companion APK) on the project's releases; the check on a real phone with that signed APK is still to do (issue #227). F-Droid lists an app after three months of development (it can be asked again from 2027-01-27).</span></p>
 <ul class="refs"><li><code class="ref" translate="no">docs/adr/0005-phone-profile-unlock.md</code></li><li><code class="ref" translate="no">docs/security/residual-risks.md › R48</code></li></ul>
 </li>
 <li class="ledger-row is-missing">
@@ -347,7 +351,7 @@
 <section id="kept" aria-labelledby="kept-h">
 <h2 id="kept-h"><span class="num">3</span> What we keep on, and why</h2>
 <p class="opening">Some engine protections need the network. We keep them, because turning them off would leave you less protected.</p>
-<p class="prose">So «Nulavio has no server» does not mean «the browser never connects to anything».</p>
+<p class="prose">So «on its own, the browser sends no data to Nulavio servers» does not mean «the browser never connects to anything».</p>
 <div class="claim" id="s3-1">
 <div class="claim-text">
 <h3><span class="num">3.1</span> Sandbox and site isolation</h3>
@@ -402,6 +406,7 @@
 <h3><span class="num">3.4</span> Signed extensions, and uBlock Origin</h3>
 <p>Extensions load only with Mozilla's signature. uBlock Origin is installed by a build policy: on first launch, the browser downloads the version the project records (today {{ubo}}) from addons.mozilla.org and checks Mozilla's signature. After that it updates like any extension, and its filter lists also update over the network. It works in private windows, and you can disable it or turn it off for one site.</p>
 <p class="limit"><strong>Limit:</strong> On this path the engine checks the signature but not the SHA-256 the project records. The SHA-256 is checked when Nulavio installs a password extension (section 9).</p>
+<p class="limit"><strong>Limit:</strong> On a new profile's first launch, uBlock Origin takes some seconds to start filtering: 10 to 17 seconds in the measurements of November 2026, on a fast network, and about 40 in three of eighteen. On a slow network it takes longer; if its download from addons.mozilla.org fails, it does not filter until it is installed. A page opened in that time, such as a link from another app that starts the browser, can request what its lists would block. After that, the requests its lists block by address were blocked, also in the tabs opened before; what it hides inside a page loaded before was not measured. The engine's tracking protection applies from the first moment.</p>
 </div>
 <div class="receipt">
 <p class="receipt-title">How to check</p>
@@ -593,12 +598,12 @@
 </li>
 <li>
 <picture class="band-shot band-main">
-<source media="(max-width: 47.9375rem) and (prefers-color-scheme: dark)" srcset="/assets/shots/band-work-crop-en-US-dark.webp" {{wh:band-work-crop-en-US-dark.webp}}>
-<source media="(max-width: 47.9375rem)" srcset="/assets/shots/band-work-crop-en-US-light.webp" {{wh:band-work-crop-en-US-light.webp}}>
-<source media="(prefers-color-scheme: dark)" srcset="/assets/shots/band-work-en-US-dark.webp" {{wh:band-work-en-US-dark.webp}}>
-<img src="/assets/shots/band-work-en-US-light.webp" {{wh:band-work-en-US-light.webp}} alt="Nulavio band in the Work, protected state." loading="lazy" decoding="async">
+<source media="(max-width: 47.9375rem) and (prefers-color-scheme: dark)" srcset="/assets/shots/band-protected-crop-en-US-dark.webp" {{wh:band-protected-crop-en-US-dark.webp}}>
+<source media="(max-width: 47.9375rem)" srcset="/assets/shots/band-protected-crop-en-US-light.webp" {{wh:band-protected-crop-en-US-light.webp}}>
+<source media="(prefers-color-scheme: dark)" srcset="/assets/shots/band-protected-en-US-dark.webp" {{wh:band-protected-en-US-dark.webp}}>
+<img src="/assets/shots/band-protected-en-US-light.webp" {{wh:band-protected-en-US-light.webp}} alt="Nulavio band in the Banking, protected state." loading="lazy" decoding="async">
 </picture>
-<dl><dt class="onscreen">{{onscreen:band-work}}</dt><dd>A protected profile, open now; it locks again when its last window closes (section 6).</dd></dl>
+<dl><dt class="onscreen">{{onscreen:band-protected}}</dt><dd>A protected profile, open now; it locks again when its last window closes (section 6).</dd></dl>
 </li>
 <li>
 <picture class="band-shot band-main is-row">
@@ -779,11 +784,11 @@
 </section>
 <section id="vault" aria-labelledby="vault-h">
 <h2 id="vault-h"><span class="num">6</span> Protected profiles</h2>
-<p class="opening">A protected profile stays encrypted on disk while it is locked. Once open, it works like any other.</p>
+<p class="opening">A protected profile's files stay encrypted on disk while it is locked. Once open, it works like any other.</p>
 <div class="claim" id="s6-1">
 <div class="claim-text">
-<h3><span class="num">6.1</span> Encrypted while locked</h3>
-<p>The profile's files live in a gocryptfs volume, with XChaCha20-Poly1305 and the file names encrypted too. While locked, the profile is an empty, read-only folder, and a copy of its files does not open without one of the unlock methods. It locks again when its last window closes. You create a protected profile from the browser itself, in three decisions.</p>
+<h3><span class="num">6.1</span> Its files encrypted while locked</h3>
+<p>The profile's files live in a gocryptfs volume, with XChaCha20-Poly1305 and the file names encrypted too. While locked, the profile is an empty, read-only folder, and a copy of its files does not open without one of the unlock methods. Its name, picture and colour, and the sites your rules send to it, are kept outside the volume, in the browser's list of profiles and the prefs its profiles share, so they stay readable while it is locked: a protected profile can have a name that says nothing, and a site whose name alone says too much can stay out of the rules. It locks again when its last window closes. You create a protected profile from the browser itself, in three decisions.</p>
 <p class="cost"><strong>Cost:</strong> Protected profiles need gocryptfs and FUSE installed on the system; without them, the creation page says what is missing.</p>
 </div>
 <div class="receipt">
@@ -798,6 +803,8 @@
 <dd><code class="ref" translate="no">tests/integration/test_vault_profiles.py › test_profile_data_is_unreadable_when_locked</code></dd>
 <dd><code class="ref" translate="no">tests/integration/test_vault_ui.py › test_01_create_a_protected_profile_in_three_decisions</code></dd>
 <dd><code class="ref" translate="no">tests/integration/test_vault_ui.py › test_06_tools_missing</code></dd>
+<dt>Risk</dt>
+<dd><code class="ref" translate="no">docs/security/residual-risks.md › R89</code></dd>
 </dl>
 </div>
 </div>
@@ -822,7 +829,7 @@
 <figure id="fig-4" class="diagram">
 <svg class="diagram-wide" viewBox="0 0 960 575" role="img" aria-labelledby="d2w-t" aria-describedby="d2w-d" focusable="false">
 <title id="d2w-t">One key per profile, one envelope per unlock method</title>
-<desc id="d2w-d">Three unlock methods work today: the password, with Argon2id; the recovery code, 140 bits, shown once; and the computer login, through the system keyring. Each one opens its own envelope, encrypted with XChaCha20-Poly1305, and the three envelopes hold the same profile key, 32 random bytes, which opens the gocryptfs volume with contents and names encrypted. Not available yet: the phone, built but not yet tested on a device, and the security key, which does not exist yet. While locked, the profile folder is empty and read-only, and a copy does not open without one of the methods. While open, the engine uses the profile, and programs running as you can read its files. There is no Nulavio master key: losing every method means losing the data.</desc>
+<desc id="d2w-d">Three unlock methods work today: the password, with Argon2id; the recovery code, 140 bits, shown once; and the computer login, through the system keyring. Each one opens its own envelope, encrypted with XChaCha20-Poly1305, and the three envelopes hold the same profile key, 32 random bytes, which opens the gocryptfs volume with contents and names encrypted. Not ready yet: the phone, whose signed app the alpha releases carry since 160.0-0.5, not yet checked on a real phone with that app (issue #227), and the FIDO2 security key, planned, which does not exist yet. While locked, the profile folder is empty and read-only, and a copy does not open without one of the methods. While open, the engine uses the profile, and programs running as you can read its files. There is no Nulavio master key: losing every method means losing the data.</desc>
 <text x="300" y="18" class="d-muted">envelope · XChaCha20-Poly1305</text>
 <rect x="0" y="34" width="250" height="69" rx="8" class="d-node"/>
 <text x="14" y="63.12" class="d-strong">Password</text>
@@ -865,11 +872,11 @@
 <text x="784" y="177.62" class="d-muted">encrypted</text>
 <path d="M734 151.5H764" class="d-arrow"/>
 <path d="M757 146.5L764 151.5L757 156.5" class="d-arrow"/>
-<text x="0" y="309" class="d-muted">Not available yet</text>
+<text x="0" y="309" class="d-muted">Not ready yet</text>
 <rect x="0" y="321" width="290" height="90" rx="8" class="d-soft"/>
 <text x="14" y="350.12" class="d-muted">Phone</text>
-<text x="14" y="371.12" class="d-muted">built; not yet tested on a</text>
-<text x="14" y="392.12" class="d-muted">device</text>
+<text x="14" y="371.12" class="d-muted">signed app in the release;</text>
+<text x="14" y="392.12" class="d-muted">real-phone check: #227</text>
 <rect x="310" y="321" width="290" height="90" rx="8" class="d-soft"/>
 <text x="324" y="360.62" class="d-muted">Security key</text>
 <text x="324" y="381.62" class="d-muted">does not exist yet</text>
@@ -885,7 +892,7 @@
 </svg>
 <svg class="diagram-tall" viewBox="0 0 360 1084" role="img" aria-labelledby="d2t-t" aria-describedby="d2t-d" focusable="false">
 <title id="d2t-t">One key per profile, one envelope per unlock method</title>
-<desc id="d2t-d">Three unlock methods work today: the password, with Argon2id; the recovery code, 140 bits, shown once; and the computer login, through the system keyring. Each one opens its own envelope, encrypted with XChaCha20-Poly1305, and the three envelopes hold the same profile key, 32 random bytes, which opens the gocryptfs volume with contents and names encrypted. Not available yet: the phone, built but not yet tested on a device, and the security key, which does not exist yet. While locked, the profile folder is empty and read-only, and a copy does not open without one of the methods. While open, the engine uses the profile, and programs running as you can read its files. There is no Nulavio master key: losing every method means losing the data.</desc>
+<desc id="d2t-d">Three unlock methods work today: the password, with Argon2id; the recovery code, 140 bits, shown once; and the computer login, through the system keyring. Each one opens its own envelope, encrypted with XChaCha20-Poly1305, and the three envelopes hold the same profile key, 32 random bytes, which opens the gocryptfs volume with contents and names encrypted. Not ready yet: the phone, whose signed app the alpha releases carry since 160.0-0.5, not yet checked on a real phone with that app (issue #227), and the FIDO2 security key, planned, which does not exist yet. While locked, the profile folder is empty and read-only, and a copy does not open without one of the methods. While open, the engine uses the profile, and programs running as you can read its files. There is no Nulavio master key: losing every method means losing the data.</desc>
 <rect x="0" y="0" width="228" height="74" rx="8" class="d-node"/>
 <text x="14" y="30.76" class="d-strong">Password</text>
 <text x="14" y="54.76" class="d-muted">Argon2id</text>
@@ -926,10 +933,10 @@
 <rect x="0" y="436" width="360" height="74" rx="8" class="d-node"/>
 <text x="14" y="466.76" class="d-strong">gocryptfs volume</text>
 <text x="14" y="490.76" class="d-muted">contents and names encrypted</text>
-<text x="0" y="546" class="d-muted">Not available yet</text>
+<text x="0" y="546" class="d-muted">Not ready yet</text>
 <rect x="0" y="558" width="360" height="74" rx="8" class="d-soft"/>
 <text x="14" y="588.76" class="d-muted">Phone</text>
-<text x="14" y="612.76" class="d-muted">built; not yet tested on a device</text>
+<text x="14" y="612.76" class="d-muted">signed app ships; check: #227</text>
 <rect x="0" y="644" width="360" height="74" rx="8" class="d-soft"/>
 <text x="14" y="674.76" class="d-muted">Security key</text>
 <text x="14" y="698.76" class="d-muted">does not exist yet</text>
@@ -997,6 +1004,7 @@
 <div class="claim" id="s8-1">
 <div class="claim-text">
 <h3><span class="num">8.1</span> Assistant</h3>
+<p>The assistant uses the AI service you prefer, even a model running on your own computer.</p>
 <p>You choose the provider: any service compatible with OpenAI's chat API, including a model running on your computer, or Anthropic's API. Its address must be HTTPS or on this computer. Nulavio runs no model and no proxy, and has no account. The key stays in the system keyring and never enters the browser. Only profiles you allow can ask. A page's text goes only when you click «Include this page», and only that tab's text; if you switch tabs, it leaves the message, and the panel tells you.</p>
 <p>Before Send, a line says where the message goes (address and port), which model answers and the total size, Nulavio's instructions included. If the recipient or the size changes before sending, the send is refused and nothing leaves. While an assistant task acts, the window's band says so and offers «Stop task».</p>
 <p>In private windows the assistant does not work.</p>
@@ -1212,6 +1220,131 @@
 <h3><span class="num">11.4</span> Found a mismatch?</h3>
 <p>If a claim on this page does not match the code, the mistake is ours. For now, the only address that receives mail is <a href="mailto:security@nulavio.net" translate="no">security@nulavio.net</a>: use it to report a vulnerability and also to point out a mistake on this page. The security policy is at <a href="/.well-known/security.txt" translate="no">/.well-known/security.txt</a>.</p>
 </div>
+</div>
+</section>
+<section id="comparison" aria-labelledby="comparison-h">
+<h2 id="comparison-h"><span class="num">12</span> How Nulavio compares</h2>
+<p class="opening">These browsers take privacy seriously. The difference is in what each one decides for you, and what it leaves to you.</p>
+<div class="table-scroll" role="region" aria-labelledby="t2-cap" tabindex="0">
+<table class="cmp">
+<caption id="t2-cap"><strong>Table 2.</strong> Nulavio compared with Brave, LibreWolf, Mullvad Browser and Tor Browser, as configured out of the box.</caption>
+<thead><tr><th scope="col"><span class="visually-hidden">Criterion</span></th><th scope="col">Nulavio</th><th scope="col">Brave</th><th scope="col">LibreWolf</th><th scope="col">Mullvad Browser</th><th scope="col">Tor Browser</th></tr></thead>
+<tbody>
+<tr><th scope="row">Engine</th><td>Gecko</td><td>Chromium</td><td>Gecko</td><td>Gecko</td><td>Gecko</td></tr>
+<tr><th scope="row">Ad and tracker blocking out of the box</th><td>Yes: uBlock Origin and Strict protection</td><td>Yes: Shields, its own</td><td>Yes: uBlock Origin</td><td>Yes: uBlock Origin</td><td>Isolates sites; ships no ad blocker</td></tr>
+<tr><th scope="row">Telemetry</th><td>None. On its own, the browser contacts no Nulavio server</td><td>Usage metrics (P3A), which can be turned off</td><td>None</td><td>None</td><td>None</td></tr>
+<tr><th scope="row">Phishing protection (Safe Browsing)</th><td>On</td><td>On</td><td>Off by default</td><td>Off</td><td>Off</td></tr>
+<tr><th scope="row">Profiles encrypted on disk</th><td>Yes, the profiles you protect: with a password or the system login; by phone, with the signed app the alpha releases carry since 160.0-0.5, not yet checked on a real phone with that app (issue #227); FIDO2 key planned</td><td>No</td><td>No</td><td>No: clears history and cookies on close; bookmarks and downloaded files stay on disk</td><td>No: clears history and cookies on close; bookmarks, downloads and saved passwords stay on disk</td></tr>
+<tr><th scope="row">AI agents</th><td>Any MCP client, with autonomy levels and an emergency stop</td><td>Its own assistant (Leo); agent mode in testing</td><td>No AI</td><td>No AI</td><td>No AI</td></tr>
+<tr><th scope="row">Fingerprinting protection</th><td>Canvas and WebGL differ on every site; hides extra fonts and the graphics card</td><td>Randomises readings</td><td>Strong: resistance mode on</td><td>The strongest in PrivacyTests.org's No. 106: 21 of the 24 fingerprinting tests shown there; designed so that its users look alike</td><td>The strongest in PrivacyTests.org's No. 106: 21 of the 24 fingerprinting tests shown there; designed so that its users look alike</td></tr>
+<tr><th scope="row">Hides your IP address</th><td>No. For that, use Tor Browser</td><td>In private windows with Tor</td><td>No</td><td>Together with a VPN</td><td>Yes, through the Tor network</td></tr>
+</tbody>
+</table>
+</div>
+<p class="scroll-hint" aria-hidden="true">Swipe the table sideways to see them all.</p>
+<p class="note">Comparison made in November 2026 from each project's public documentation, always as configured out of the box. Browsers change; where this has aged, their documentation is right. On fingerprinting, see also <a href="/en/engineering/fingerprinting/">PrivacyTests.org's probes side by side</a>.</p>
+<div class="choose">
+<div>
+<h3>Choose Nulavio if</h3>
+<p>you use Linux and want a browser for the whole day: protected out of the box, with work and personal life kept apart, and the profiles you protect encrypted on disk, that works with the sites you use and the password manager you already have.</p>
+</div>
+<div>
+<h3>Choose another if</h3>
+<ul>
+<li>you need to hide your IP or get around censorship: <b>Tor Browser</b>.</li>
+<li>you want to vanish in the crowd, in a browser designed so that its users look alike: <b>Mullvad Browser</b>.</li>
+<li>you use Windows or macOS: <b>LibreWolf</b> or <b>Brave</b>. On a phone: <b>Brave</b>.</li>
+</ul>
+</div>
+</div>
+</section>
+<section id="captures" aria-labelledby="captures-h">
+<h2 id="captures-h"><span class="num">13</span> How the captures were made</h2>
+<div class="prose">
+<p>The pictures on this site are captures of real Nulavio windows, made by the project's test harness in throwaway profiles, headless, in a test container. The window of Figure 1, which also opens the home page, is from commit {{shot:window-en-US-light.webp}}; the bands and the Guard review, from commit {{shot:band-personal-en-US-light.webp}}. All of them come from build {{buildid}}, Firefox {{shots_firefox}}.</p>
+<p>The pages inside the windows are test pages with original text, served by the capture script on the same computer. In the window of the «Banking» profile the address is bank.example, a name reserved for examples (RFC 2606) that does not exist on the internet: only in that throwaway profile does it lead to the test server, through a proxy script for that one name and a test certificate authority made for the capture, its key deleted right after. HTTPS-Only Mode stays on, with no exception.</p>
+<p>In the window, the script removes only the automation cue the engine draws while tests control it (striped address bar and robot icon). Each picture is one rectangle of a capture, not retouched and never enlarged; on the home page, some are cut by the edge of the page. What each file is (commit, build, what was read from the window and what changed in the profile) is in <code class="ref" translate="no">site/assets/shots/manifest.json</code>, written by <code class="ref" translate="no">scripts/site/capture_site.py</code>.</p>
+<p>The three scenes below were recorded from the same build, before that change: in them the address bar shows the test server by its address on this computer (127.0.0.1 or localhost). Each has its still picture, the whole video with captions and the transcript, and says what was edited after the capture.</p>
+</div>
+<div class="scenes">
+<h3><span class="num">13.1</span> A profile opens in a window of its own</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/profile-opens-en-US-still-narrow.webp" type="image/webp" width="448" height="280">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/profile-opens-en-US-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/profile-opens-en-US-still.webp" width="800" height="500" alt="The Work window, opened by a click on Open in Settings › Profiles: its band reads “Work · No password”, and its one tab shows a page of open support tickets." loading="lazy" decoding="async">
+</picture>
+<details class="whole">
+<summary>See the whole scene<span class="visually-hidden">: a profile opens in a window of its own</span> <span class="meta">{{clip_s:profile-opens}} s, no sound, with captions</span></summary>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/profile-opens-en-US-poster.webp" width="1280" height="800" aria-label="The whole scene: A profile opens in a window of its own">
+<source src="/assets/clips/profile-opens-en-US.webm" type="video/webm">
+<source src="/assets/clips/profile-opens-en-US.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="/assets/clips/profile-opens-en-US.vtt" default>
+</video>
+<p class="transcript">{{clip_said:profile-opens}}</p>
+</details>
+<figcaption>
+<p class="said">Opening “Work” opens a window that is only its own, with the profile's colour and name on the band.</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/profile-opens-en-US-detail.webp" width="384" height="44" alt="" loading="lazy" decoding="async">
+<p>This window's band, from the same frame</p>
+</div>
+<p class="prov">{{clip:profile-opens}}</p>
+<p class="prov edits">{{clip_edits:profile-opens}}</p>
+</figcaption>
+</figure>
+<h3><span class="num">13.2</span> A link goes to the right profile</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/link-routed-en-US-still-narrow.webp" type="image/webp" width="448" height="280">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/link-routed-en-US-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/link-routed-en-US-still.webp" width="800" height="500" alt="The Work window with the team intranet in a new tab, after its address was typed in the Personal profile: the band reads “Work · No password · Opened by your rule · Change”." loading="lazy" decoding="async">
+</picture>
+<details class="whole">
+<summary>See the whole scene<span class="visually-hidden">: a link goes to the right profile</span> <span class="meta">{{clip_s:link-routed}} s, no sound, with captions</span></summary>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/link-routed-en-US-poster.webp" width="1280" height="800" aria-label="The whole scene: A link goes to the right profile">
+<source src="/assets/clips/link-routed-en-US.webm" type="video/webm">
+<source src="/assets/clips/link-routed-en-US.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="/assets/clips/link-routed-en-US.vtt" default>
+</video>
+<p class="transcript">{{clip_said:link-routed}}</p>
+</details>
+<figcaption>
+<p class="said">The link opens in the “Work” window, and the band says your rule did it: “Opened by your rule · Change”.</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/link-routed-en-US-detail.webp" width="384" height="27" alt="" loading="lazy" decoding="async">
+<p>This window's band, from the same frame</p>
+</div>
+<p class="prov">{{clip:link-routed}}</p>
+<p class="prov edits">{{clip_edits:link-routed}}</p>
+</figcaption>
+</figure>
+<h3><span class="num">13.3</span> A protected profile asks for its password, then opens</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/protected-unlocks-en-US-still-narrow.webp" type="image/webp" width="448" height="272">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/protected-unlocks-en-US-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/protected-unlocks-en-US-still.webp" width="800" height="500" alt="The unlock page of the Banking profile, opened from Settings › Profiles: “This profile is locked”, with the password already typed in the Profile password field, before Unlock is clicked." loading="lazy" decoding="async">
+</picture>
+<details class="whole">
+<summary>See the whole scene<span class="visually-hidden">: a protected profile asks for its password, then opens</span> <span class="meta">{{clip_s:protected-unlocks}} s, no sound, with captions</span></summary>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/protected-unlocks-en-US-poster.webp" width="1280" height="800" aria-label="The whole scene: A protected profile asks for its password, then opens">
+<source src="/assets/clips/protected-unlocks-en-US.webm" type="video/webm">
+<source src="/assets/clips/protected-unlocks-en-US.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="/assets/clips/protected-unlocks-en-US.vtt" default>
+</video>
+<p class="transcript">{{clip_said:protected-unlocks}}</p>
+</details>
+<figcaption>
+<p class="said">“Banking” keeps its files encrypted until it is unlocked, in this scene with its password. Only then does its window open, and the band reads “Protected”.</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/protected-unlocks-en-US-detail.webp" width="384" height="44" alt="" loading="lazy" decoding="async">
+<p>After the password: the band of the “Banking” window</p>
+</div>
+<p class="prov">{{clip:protected-unlocks}}</p>
+<p class="prov edits">{{clip_edits:protected-unlocks}}</p>
+</figcaption>
+</figure>
 </div>
 </section>
 <p id="signoff" class="signoff"><picture>

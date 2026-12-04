@@ -2,6 +2,8 @@
 
 Status: phase 1, 2026-11-27 ([#173](https://github.com/nulavio/nulavio/issues/173)). This document and the recording pipeline are done; the pages are not changed yet. Phase 2 rebuilds the pages on the brand chosen in [#175](https://github.com/nulavio/nulavio/issues/175) (proposal A) once that lands, and adds `media-src 'self'` to the site's policy. The maintainer's decision of 2026-11-27: start now, in parallel, without waiting for the Orion features ([#172](https://github.com/nulavio/nulavio/issues/172)); show what exists today with real recordings, and leave room for #172's features as they ship.
 
+**Changed by the maintainer's decisions of 2026-11-28 and 2026-11-30** ([site-landing-adiante.md](site-landing-adiante.md)): the landing no longer keeps its order and ids nor a media slot per feature. It is short, carries no technical data and no recorded scene; the scenes, the full comparison and the captures' provenance are on the engineering pages, and the policy also allows `font-src 'self'` for the brand's face. The motion rules, the media rules and the recording pipeline below hold as written.
+
 Still open, and the maintainer's: the moodboard and the two or three visual directions of #173's plan (steps 1 and 2), and the choice between them. This document fixes what holds whatever direction is chosen: the structure, the motion rules, the media rules, the budgets and the recording pipeline. It does not choose a look.
 
 ## What stays
@@ -170,7 +172,7 @@ Every recording lists these in the manifest:
 - the window's `remotecontrol` attribute is removed (the striped address bar of automation), as for the screenshots;
 - the cursor is drawn afterwards: a headless window has no pointer, so hover states are not shown;
 - typing is shown at a fixed pace, one frame per key, each key really typed into the field;
-- while a new instance starts, nothing is recorded: the video cuts to its window once it is up, and the manifest says how many real seconds were cut;
+- from the last frame of the window the video cuts from until the window it cuts to is ready to film, nothing is recorded. The manifest says how many real seconds were cut, counted from that last frame. They hold what comes after it: either the rest of a new instance starting and the script preparing its window (its size, layout and fixture pages, then at least 2 s in which the content blocker's button did not mark a tab as loaded before the blocker was ready; that does not show the blocker is installed), or, in `link-routed`, the rest of one already running opening the link, the script selecting that tab and a fixed 0.8 s pause after the page loads, so the tab's loading animation is over. So they are not the browser's start-up or routing time: part of that happens while the window the video cuts from is still filmed (after the click on Open, the typed address or the unlock), and the script's preparation and pause are in them;
 - what the script set up before the scene (the profiles it created, a routing rule, a profile already open, a search engine, the protected profile unlocked and locked once to write its prefs, the fixture pages in each window's tabs, Settings scrolled) is a note of that recording.
 
 Neutrality shapes the scenes too. A new window's own first page names the profile's search engine with nothing beside it; the focused address bar shows that engine's icon and, while an address is typed, offers to search with it; Settings' choice of a new profile's search engine lists providers. None of these is shown with a real provider alone: every window, the first one, one that opens and one already open, gets fixture pages in its tabs before its first frame; the profile where an address is typed searches with a local test engine on loopback (as `test_search` does); and Settings is scrolled so that its provider list stays out of frame. Each of these is a note of the recording, and a unit test reads the notes of the committed samples. A scene about search (planned) shows Settings › Search as it is: every provider in alphabetical order, each with its "Use" button, none recommended. No control of that list is preselected, but a profile always has an engine in use, and the scene shows that too: a new profile starts on DuckDuckGo (first run has no search step), so on a new profile DuckDuckGo's row reads "In use in normal and private windows".
@@ -190,7 +192,7 @@ Reproducible means: the same script on the same build records the same scenes. T
 | Copy Link to Highlight | A link that opens on the passage | Planned |
 | AI Bridge | An agent's workspace and what it may do | Planned |
 
-The samples in [recordings/2026-11](recordings/2026-11/manifest.json) come from a development package of this tree on the published engine (160.0.1-0.2) and the brand before #175. Phase 2 records them again on the new brand; until then they show the pipeline, not the final site.
+The samples in [recordings/2026-11](recordings/2026-11/manifest.json) come from a development package of this tree on the published engine (160.0.1-0.2), recorded again on 2026-11-28 for #894. They stay on that engine until #925 is fixed: on the 161.0 engine, every new window shows a pinned-tabs box with upstream artwork and sample icons. Phase 2 records them again on the new brand; until then they show the pipeline, not the final site.
 
 ### For #176
 

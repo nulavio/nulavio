@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -53,7 +54,7 @@ class GradleRetryTest(unittest.TestCase):
             stub = tmp_path / "gradlew"
             stub.write_text(
                 "#!/usr/bin/env bash\n"
-                f'cd "{tmp}"\n'
+                f"cd {shlex.quote(tmp)}\n"
                 'n=$(cat count 2>/dev/null || echo 0); echo $((n + 1)) > count\n'
                 'echo "args: $* mirror=${NULAVIO_MAVEN_MIRROR-unset}" >> args\n'
                 '[[ -f out$n ]] || { echo "BUILD SUCCESSFUL"; exit 0; }\n'
@@ -62,7 +63,7 @@ class GradleRetryTest(unittest.TestCase):
             stub.chmod(0o755)
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
-            (bin_dir / "sleep").write_text(f'#!/usr/bin/env bash\necho "$1" >> "{tmp}/slept"\n')
+            (bin_dir / "sleep").write_text(f'#!/usr/bin/env bash\necho "$1" >> {shlex.quote(tmp + "/slept")}\n')
             (bin_dir / "sleep").chmod(0o755)
             env = {**os.environ, "NULAVIO_GRADLEW": str(stub), "RUNNER_TEMP": tmp}
             env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"

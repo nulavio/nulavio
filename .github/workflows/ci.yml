@@ -43,8 +43,8 @@ jobs:
         run: python3 -I scripts/brand/build_tokens.py --check
       - name: WCAG contrast of design tokens
         run: python3 -I scripts/brand/contrast.py
-      - name: libsodium and gocryptfs for the Vault tests (decisions D1, D2)
-        run: scripts/ci/apt_install.sh libsodium23 gocryptfs fuse3
+      - name: libsodium and gocryptfs for the Vault tests (decisions D1, D2); Pillow for the site's capture tests (#1104)
+        run: scripts/ci/apt_install.sh libsodium23 gocryptfs fuse3 python3-pil
       - name: Gradle wrapper JAR is an official Gradle release (Dependabot replaces it on wrapper updates)
         uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: Companion protocol library (Java; Gradle and dependencies checksum-verified; run again if Maven refuses, #516)
@@ -56,10 +56,12 @@ jobs:
       - name: Unit tests
         env:
           NULAVIO_REQUIRE_SODIUM: "1"
+          NULAVIO_REQUIRE_GPG: "1" # the signing and release-script tests run the runner's own GnuPG (tests/lib/gpg_tool.py)
           NULAVIO_REQUIRE_GOCRYPTFS: "1"
           NULAVIO_REQUIRE_APKSIGNER: "1" # test_apk_sign checks the Companion's signer with the runner's Android build-tools
           NULAVIO_REQUIRE_GRADLE: "1" # test_ci_gradle runs the Maven mirror's init script in the Gradle the protocol library step unpacked
           NULAVIO_REQUIRE_NODE: "1" # the Shell modules' behavioural tests run under the runner's Node (tests/lib/node_tool.py)
+          NULAVIO_REQUIRE_PILLOW: "1" # the site's capture tests run with the distribution's python3-pil (tests/lib/pillow_tool.py, #1104)
         run: python3 -I tests/run.py unit
       - name: Pinned Firefox source digest is the one Mozilla signed (engine.json)
         if: ${{ !cancelled() }} # reported even when an earlier step failed
@@ -139,12 +141,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The version check (pull requests only) compares the app with the last release's tag and refuses a shallow
+          # clone; a push or the weekly run skips it and keeps the one-commit checkout. 0 is false here, hence the order.
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
       - name: Gradle wrapper JAR is an official Gradle release (Dependabot replaces it on wrapper updates)
         uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       - name: Lint and release build (Gradle and dependencies checksum-verified, run again if Maven refuses; no signing key in CI)
         env:
           NULAVIO_MAVEN_MIRROR: https://maven-central.storage-download.googleapis.com/maven2/ # Google's mirror of Maven Central, asked first; each artifact still checked against the verification metadata (#535)
         run: JAVA_HOME="$JAVA_HOME_21_X64" scripts/ci/gradle.sh -q :app:lintDebug :app:assembleRelease
+      # The release run refuses the same thing (build_companion.sh); here it fails before the merge, not after a full
+      # release build (#906). Only the first change to the app after a release needs the new version.
+      - name: A pull request that changes the app raises its versionCode and versionName (companion_version.py, #286)
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }} # reported even when the build failed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 -I scripts/release/companion_version.py --repo . --changed-since "$BASE"
 
   changes:
     name: does this change need the engine integration run
@@ -203,9 +215,14 @@ jobs:
             sh -c 'cp -r /src "$HOME/nulavio" && cd "$HOME/nulavio" && python3 -I tests/run.py integration'
       - name: KeePassXC native messaging end to end (throwaway database)
         if: matrix.image == 'fedora-itest'
+        # Its report, popup captures and the X screen at a failure go up with the artifacts (#815).
+        # The folder is made here, without -p: the step before could write in artifacts/, and anything it left at
+        # this name (a link to a folder of the runner's included) makes mkdir fail rather than get mounted.
         run: |
-          docker run --rm --security-opt seccomp=unconfined -v "$GITHUB_WORKSPACE":/src:ro "nulavio-$IMAGE" \
-            sh -c 'cp -r /src "$HOME/nulavio" && cd "$HOME/nulavio" && python3 -I scripts/research/keepassxc_native_messaging_spike.py'
+          mkdir -p artifacts && mkdir artifacts/keepassxc && chmod 777 artifacts/keepassxc
+          docker run --rm --security-opt seccomp=unconfined -v "$GITHUB_WORKSPACE":/src:ro \
+            -v "$GITHUB_WORKSPACE/artifacts/keepassxc":/artifacts "nulavio-$IMAGE" \
+            sh -c 'cp -r /src "$HOME/nulavio" && cd "$HOME/nulavio" && python3 -I scripts/research/keepassxc_native_messaging_spike.py --artifacts /artifacts'
       - name: Verify Mozilla release signature for the tested engine version
         run: |
           version=$(docker run --rm "nulavio-$IMAGE" sh -c 'firefox --version 2>/dev/null' | awk '{print $3}')

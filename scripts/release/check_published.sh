@@ -41,9 +41,14 @@ reviewed_copy() {
 dnf_install() {
     local repo_copy
     repo_copy=$(reviewed_copy "$repo_file" "$repo/site/rpm/nulavio.repo") || { echo "$repo_copy"; return 0; }
+    # dnf retries a passing network error, as in sign_repo.sh; nothing is printed but the version, or why not: dnf's
+    # last lines join the attempt's line (#1102, as the APT check does since #1090).
     podman run --rm --security-opt label=disable -v "$repo_copy:/nulavio.repo:ro" "$fedora" bash -euc '
+        net=(--setopt=retries=10 --setopt=timeout=30)
+        dnf_log=$(mktemp)
         cp /nulavio.repo /etc/yum.repos.d/nulavio.repo
-        dnf -y -q --refresh install nulavio >/dev/null 2>&1 || { echo "dnf refused or failed"; exit 4; }
+        dnf -y -q --refresh "${net[@]}" install nulavio >"$dnf_log" 2>&1 \
+            || { echo "dnf refused or failed: $(tail -n 5 "$dnf_log")"; exit 4; }
         rpm -q --qf "%{VERSION}-%{RELEASE}\n" nulavio
     ' 2>&1 || true
     rm -f "$repo_copy"
@@ -52,13 +57,19 @@ dnf_install() {
 apt_install() {
     local sources
     sources=$(reviewed_copy "$sources_file" "$repo/site/apt/nulavio.sources") || { echo "$sources"; return 0; }
+    # apt retries a passing network error, as in make_deb.sh; nothing is printed but the version, or why not (#1090).
     podman run --rm --security-opt label=disable -v "$sources:/nulavio.sources:ro" "$ubuntu" bash -euc '
         export DEBIAN_FRONTEND=noninteractive
-        { apt-get -qq update && apt-get -qq install -y ca-certificates; } >/dev/null 2>&1 || { echo "apt failed (Ubuntu archive)"; exit 5; }
+        net=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+        apt_log=$(mktemp)
+        apt_said() { grep -v -E "^(\(Reading database|Selecting|Preparing to unpack|Unpacking|Setting up|Processing triggers)" "$apt_log" | tail -n "$1"; }
+        { apt-get -qq "${net[@]}" update && apt-get -qq "${net[@]}" install -y ca-certificates; } >"$apt_log" 2>&1 \
+            || { echo "apt failed (Ubuntu archive): $(apt_said 8)"; exit 5; }
         cp /nulavio.sources /etc/apt/sources.list.d/nulavio.sources
         # Any failed fetch or signature problem is an error, not a warning apt carries on past.
-        apt-get -q -o APT::Update::Error-Mode=any update >/tmp/update.log 2>&1 || { echo "apt update refused or failed: $(tail -3 /tmp/update.log)"; exit 4; }
-        apt-get -qq install -y nulavio >/dev/null 2>&1 || { echo "apt install failed"; exit 4; }
+        apt-get -q "${net[@]}" -o APT::Update::Error-Mode=any update >"$apt_log" 2>&1 \
+            || { echo "apt update refused or failed: $(apt_said 3)"; exit 4; }
+        apt-get -qq "${net[@]}" install -y nulavio >"$apt_log" 2>&1 || { echo "apt install failed: $(apt_said 3)"; exit 4; }
         dpkg-query -W -f="\${Version}\n" nulavio
     ' 2>&1 || true
     rm -f "$sources"

@@ -228,25 +228,36 @@ class AssistantUiTest(unittest.TestCase):
     def view(self, which: str | None = None) -> dict:
         return self.panel(VIEW, which)
 
+    def panel_ready(self, which: str | None = None) -> bool:
+        try:
+            return self.panel("return document.documentElement?.dataset.ready === 'true';", which)
+        except AssertionError:
+            return False  # the panel's browser is still being created
+
     def wait_view(self, predicate, which: str | None = None, timeout: float = 20) -> dict:
-        found = harness.wait_until(lambda: (lambda v: v if predicate(v) else None)(self.view(which)), timeout)
-        self.assertTrue(found, self.view(which))
+        # The panel just opened (SidebarController.show) can still hold its browser's first about:blank: wait for its
+        # page, as show_sidebar does. Once it is ready, an error in VIEW still fails at once.
+        # The last view read is the failure's message: a panel that never got ready is said so, not read again.
+        last = {}
+
+        def poll():
+            if not self.panel_ready(which):
+                return None
+            last["view"] = view = self.view(which)
+            return view if predicate(view) else None
+
+        found = harness.wait_until(poll, timeout)
+        if not found:
+            self.fail(f"the side panel showed {last['view']}" if "view" in last else "the side panel never got ready")
         return found
 
     def show_sidebar(self, which: str | None = None, reload: bool = False) -> dict:
         show = f"const w = {WINDOW}; await w.SidebarController.show(args[0]); return w.SidebarController.currentID;"
         self.assertEqual(chrome_async(self.m, show, [SIDEBAR, which]), {"ok": SIDEBAR})
-
-        def ready():
-            try:
-                return self.panel("return document.documentElement?.dataset.ready === 'true';", which)
-            except AssertionError:
-                return False  # the panel's browser is still being created
-
-        self.assertTrue(harness.wait_until(ready, 20))
+        self.assertTrue(harness.wait_until(lambda: self.panel_ready(which), 20))
         if reload:
             self.panel("delete document.documentElement.dataset.ready; content.location.reload();", which)
-            self.assertTrue(harness.wait_until(ready, 20))
+            self.assertTrue(harness.wait_until(lambda: self.panel_ready(which), 20))
         return self.view(which)
 
     def select_new_tab(self, url: str) -> None:
@@ -377,11 +388,18 @@ class AssistantUiTest(unittest.TestCase):
         # Consent is per message: the item went with that one and is gone from the browser.
         self.assertEqual(chrome_async(self.m, f"return {AI}.assistantChips(window);")["ok"], [])
         self.assertEqual(chrome_async(self.m, ASK, ["De novo", [chip["chipId"]]]), {"error": "page-changed"})
-        # Bound to that tab: another selected tab is never read in its place.
+        # Bound to that tab: another selected tab is never read in its place, and while another tab is selected the
+        # item does not go either (#861): the browser refuses before anything is sent, and the item leaves.
         chip = chrome_async(self.m, INCLUDE, [binding])["ok"]
         other = self.server.url("/agent-task?word=QUARTZ")
         self.select_new_tab(other)
         before = self.provider.count
+        self.assertEqual(chrome_async(self.m, ASK, ["Qual é a palavra?", [chip["chipId"]]]), {"error": "tab-changed"})
+        self.assertEqual(self.provider.count, before)
+        self.assertEqual(chrome_async(self.m, f"return {AI}.assistantChips(window);")["ok"], [])
+        # With that tab selected again, its page goes, and only its page.
+        chip = chrome_async(self.m, INCLUDE, [binding])["ok"]
+        self.select_tab(url)
         self.assertGreater(chrome_async(self.m, ASK, ["Qual é a palavra?", [chip["chipId"]]])["ok"]["pageChars"], 0)
         self.assertIn("OBSIDIAN", self.sent_since(before))
         self.assertNotIn("QUARTZ", self.sent_since(before))

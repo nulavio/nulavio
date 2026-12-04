@@ -71,12 +71,14 @@ Mint means **Nulavio / your route / active**. It **never means "safe"**: the sec
 | Role | Typeface | Licence | Why |
 |---|---|---|---|
 | Browser chrome | **System UI font** (Noto Sans on KDE, Cantarell or Adwaita Sans on GNOME) | — | Respects desktop settings, scaling and accessibility |
-| Brand, internal pages | **Inter** | SIL OFL 1.1 | Designed for screens, large x-height, tabular figures, variable weights. *Not bundled yet; falls back to the system font.* |
+| Brand, internal pages | **Inter** | SIL OFL 1.1 | Designed for screens, large x-height, tabular figures, variable weights. *Served by nulavio.net's landing from its own origin (`site/assets/fonts/`, with its licence). Not bundled in the browser yet, where it falls back to the system font.* |
 | Technical (URLs, hashes, keys) | **JetBrains Mono** | SIL OFL 1.1 | Clear `0/O`, `1/l/I` distinction |
 
 Evaluated alternatives: **Atkinson Hyperlegible Next** (OFL; excellent letter differentiation; candidate for an accessibility reading mode); **IBM Plex Sans** (OFL; strongly associated with IBM); **Noto Sans** (OFL; broad scripts; used as fallback). The wordmark is custom-drawn geometry (monoline, round terminals, same stroke logic as the symbol) and needs no font.
 
 Legacy type scale (px, API retained): 12 · 13 · 14 (UI body) · 16 (page body) · 20 · 24 · 32 · 44. Line height 1.5 for body and 1.2 for headings. New `type.{body,label,caption,title,section,code}` roles use 1 / .875 / .8125 / 1.5 / 1.25 / .875 rem, with existing medium/semibold weights and normal/tight line heights.
+
+Display type on nulavio.net's landing goes past this scale, by the maintainer's decision of 2026-11-28 (#173): the slogan up to 7.9375rem at line height 0.98 and tracking -0.04em, never more than 14 % of the viewport's height; the closing line up to 5.5rem; the two figures of the first card up to 6.75rem at 0.8 (numerals only); card headings up to 2.0625rem at 1.12 to 1.14; section headings up to 2.5rem at 1.1. Semibold throughout, Inter's default glyphs, and each size holds its lines in the Noto Sans fallback. The sizes live in `site/landing.css`, not in the tokens.
 
 ## 6. Layout tokens
 

@@ -40,6 +40,7 @@ this.nulavioServices = class extends ExtensionAPI {
     return {
       nulavioServices: {
         menu: call(() => services.menu()),
+        heldMenuIds: call(() => services.heldMenuIds(context.extension)), // this add-on's own items only
         check: call((itemId, _target, tabId) => {
           const tab = tabOf(tabId);
           return services.check(itemId, { target: pageOf(tab), isPrivate: !tab || services.isPrivate(tab.linkedBrowser) });

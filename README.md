@@ -7,7 +7,7 @@
   </a>
 </p>
 
-<p align="center"><strong>The Linux browser that is protected from the start.</strong></p>
+<p align="center"><strong>The Linux browser that comes protected.</strong></p>
 
 <p align="center">
   <a href="https://github.com/nulavio/nulavio/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nulavio/nulavio/actions/workflows/ci.yml/badge.svg?branch=main"></a>
@@ -36,20 +36,20 @@
   </picture>
 </p>
 
-Nulavio is an open-source desktop browser for Linux, built from Mozilla's signature-verified Firefox source. It blocks ads and trackers from the first launch, keeps each part of your life in its own profile, encrypts the profiles you protect, and sends nothing to servers of its own: there is no telemetry and no Nulavio account.
+Nulavio is an open-source desktop browser for Linux, built from Mozilla's signature-verified Firefox source. It blocks trackers from the first launch and ads once uBlock Origin has installed itself and loaded its lists, keeps each part of your life in its own profile and encrypts the profiles you protect. There is no telemetry and no Nulavio account, and on its own the browser contacts no Nulavio server.
 
 ## Highlights
 
 - **Protected before the first click.** uBlock Origin with cookie, newsletter and notification notices hidden, Enhanced Tracking Protection in Strict mode, HTTPS-Only, Global Privacy Control and Google Safe Browsing are on in a new profile. Canvas and WebGL readings differ from site to site, and pages cannot see your extra fonts or your graphics card ([what a page can read](docs/research/fingerprinting.md)).
 - **One profile for each part of your life.** Personal, work, banking and research profiles, each in its own browser instance with its own cookies, logins and extensions. Links from other apps and addresses you type open in the profile your rules say.
 - **Profiles encrypted on disk, and you hold the key.** A protected profile opens with its password, a recovery code or your desktop login. There is no master key, not even for Nulavio ([ADR 0006](docs/adr/0006-nulavio-vault.md)).
-- **You hear about changes made from outside.** Nulavio Guard compares each start with the last one: extensions, certificate authorities, security modules, protective settings, `user.js`. You undo or keep each change.
+- **You hear about changes made from outside.** Nulavio Guard compares each start with the last one: extensions, certificate authorities, security modules, protective settings, `user.js`. You keep each change, or undo it where Guard can; for `user.js` it shows you the file to fix.
 - **AI that goes only as far as you let it.** Connect Claude Code, Codex or any MCP client. Each agent works in a profile of its own, with the permissions you grant, an activity log and an emergency stop ([ADR 0007](docs/adr/0007-ai-bridge.md)).
 - **Also built in:** your password manager (Proton Pass, Bitwarden, KeePassXC or the browser's own), search suggestions only from the engines you allow, your choice of DNS, downloads that never start a program from the browser, links that open a page at a highlighted passage (with a clean version that drops tracking parameters; not in PDFs), split view (two tabs side by side, from the tab's menu; the address bar names the focused side's site), tab groups (named and coloured, never in the colours Nulavio keeps for its alerts; restored with the session), KDE Plasma and desktop portal integration, English and Portuguese.
 
 ## Status
 
-**Alpha.** The public alpha, now [v160.0-0.2](https://github.com/nulavio/nulavio/releases/tag/v160.0-0.2) (Firefox 160.0, a security update of v160.0-0.1), is out for **Fedora**, through a signed dnf repository; Ubuntu (APT) follows. Unlocking a profile with a phone comes with the next release, together with the Nulavio Companion app on F-Droid; a FIDO2 security key comes after 1.0 and is shown as "not available yet" in the browser. The [release criteria](docs/product/release-criteria.md) list what is done and what is left, and the [roadmap](docs/product/roadmap.md) the phases.
+**Alpha.** The public alpha, now <!--release-->[v161.0-0.1](https://github.com/nulavio/nulavio/releases/tag/v161.0-0.1)<!--/release-->, is out for **Fedora** and **Ubuntu**, through signed dnf and APT repositories. A profile can be unlocked with a phone through the Nulavio Companion app for Android, which comes with each release (it is not on F-Droid yet); a FIDO2 security key comes after 1.0 and is shown as "not available yet" in the browser. The [release criteria](docs/product/release-criteria.md) list what is done and what is left, and the [roadmap](docs/product/roadmap.md) the phases.
 
 Nulavio follows Firefox's release channel and aims to ship each Firefox security release within 24 hours, 72 at most ([update policy](docs/architecture/update-policy.md)).
 
@@ -61,6 +61,20 @@ On Fedora 44 or later, x86_64:
 sudo dnf config-manager addrepo --from-repofile=https://nulavio.net/rpm/nulavio.repo
 sudo dnf install nulavio
 ```
+
+On Ubuntu 24.04 or later, x86_64:
+
+```sh
+(d=$(mktemp -d) && cd "$d" &&
+  curl -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources &&
+  echo 'f77857a1515bcf9cb07a5e213f0525e36784e1d47bafb700f9d3e158fc537745  nulavio.sources' | sha256sum --check &&
+  sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&
+  { sudo apt-get update || true; } &&
+  sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/nulavio.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update &&
+  sudo apt install nulavio)
+```
+
+The steps run in a subshell, so your terminal stays where it was. They run in a new folder only your account can open (`mktemp -d`; they stop if it cannot be made), so no other account can swap the file between the check and the install. `sha256sum --check` stops them unless the file has exactly that SHA-256. The first `apt-get update` then refreshes every repository, so that apt knows the packages Nulavio needs and recommends as they are now (gocryptfs for encrypted profiles, the system's codec library for media): from lists that are out of date, apt may not find or download one of them, and it leaves out without an error a recommended package they do not name. `|| true` lets the steps go on when a repository fails, such as another one whose signing key expired; apt still prints which one failed. The second `apt-get update` refreshes Nulavio's repository only, and strictly: `sourcelist` names its file and `sourceparts=-` leaves the others out, `List-Cleanup=0` keeps the lists the first one fetched for the others, and `Error-Mode=any` stops the steps when Nulavio's index cannot be fetched, instead of installing from the list apt had before. The file carries the public key named just below, and apt accepts from Nulavio's repository only what that key signed; like any apt source, though, another repository you added that offers a newer `nulavio` would win ([R83](docs/security/residual-risks.md)).
 
 Packages and the repository metadata are signed with the OpenPGP key `298A 9093 BAAB B26F 79BB  29F4 BF47 E5FA 9EDB 8DB1` ([public key](https://nulavio.net/keys/nulavio-packages.asc)). Every [release](https://github.com/nulavio/nulavio/releases) comes with a CycloneDX SBOM and a signed `SHA256SUMS`. Other systems: [join the waitlist](https://nulavio.net/en/) and you get an e-mail when yours is supported.
 
@@ -76,10 +90,10 @@ The build itself runs in a disposable container limited to 16 GiB of memory and 
 
 ```sh
 git clone https://github.com/nulavio/nulavio.git && cd nulavio
-scripts/build/build_nulavio.sh 160.0.1
+scripts/build/build_nulavio.sh 161.0
 ```
 
-The script checks Mozilla's signed checksums before it builds anything, applies the [patch stack](browser/patches/series), and writes `nulavio-160.0.1.en-US.linux-x86_64.tar.xz`. Packaging, signing and the release rehearsal are described in [build](docs/architecture/build.md) and the [update policy](docs/architecture/update-policy.md).
+The script checks Mozilla's signed checksums before it builds anything, applies the [patch stack](browser/patches/series), and writes `nulavio-161.0.en-US.linux-x86_64.tar.xz`. Packaging, signing and the release rehearsal are described in [build](docs/architecture/build.md) and the [update policy](docs/architecture/update-policy.md).
 
 ### If you used the preview
 
@@ -99,7 +113,7 @@ python3 -I tests/run.py unit          # no engine, no network
 python3 -I tests/run.py integration   # the real engine, headless
 ```
 
-The integration suite drives the real browser through Marionette: 363 tests on the Firefox 160 build, the ones that need the network, a phone or a visible window run on request.
+The integration suite drives the real browser through Marionette; the tests that need the network, a phone or a visible window run on request.
 
 ## Documentation
 

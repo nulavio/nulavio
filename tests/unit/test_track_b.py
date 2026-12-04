@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,12 +21,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "build"))
 sys.path.insert(0, str(ROOT / "scripts" / "upstream"))
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import apply_patches  # noqa: E402
 import fetch_firefox_l10n  # noqa: E402
 import make_distribution  # noqa: E402
 import make_tools  # noqa: E402
 import refresh_extensions_lock  # noqa: E402
+from child_env import child_env  # noqa: E402
 
 
 MOZCONFIG = ROOT / "browser" / "build" / "mozconfig"
@@ -851,7 +854,9 @@ class PackagingTest(unittest.TestCase):
         root = tmp / "root"
         text = (ROOT / "scripts" / "release" / "updates_probe.sh").read_text(encoding="utf-8")
         probe = tmp / "updates_probe.sh"
-        probe.write_text(re.sub(r"(?<![\w.:/])/(etc|usr|tmp)/", lambda m: f"{root}/{m.group(1)}/", text), encoding="utf-8")
+        # The probe's fixed paths point into `root` relative to its working folder `tmp`: the probe splits its list of
+        # shipped files on spaces, as it may with the package's own paths, so they hold no byte from TMPDIR (#1004).
+        probe.write_text(re.sub(r"(?<![\w.:/])/(etc|usr|tmp)/", lambda m: f"root/{m.group(1)}/", text), encoding="utf-8")
         units = root / "usr/lib/systemd/system"
         libexec = root / "usr/libexec/nulavio"
         for d in (units / "timers.target.wants", libexec, root / "usr/share/polkit-1/actions", root / "usr/share/nulavio",
@@ -863,11 +868,15 @@ class PackagingTest(unittest.TestCase):
             f.write_text("x\n", encoding="utf-8")
         (units / "timers.target.wants/nulavio-update.timer").symlink_to("../nulavio-update.timer")
         flag = root / "etc/nulavio/automatic-updates"
+
+        def q(path: Path) -> str:
+            return shlex.quote(str(path))
+
         listed = root / "etc/apt/sources.list.d/nulavio.sources"
         scripts = {
-            libexec / "automatic-updates": f'case "$1" in on) : >"{flag}"; echo on;; off) rm -f "{flag}"; echo off;; esac\n',
+            libexec / "automatic-updates": f'case "$1" in on) : >{q(flag)}; echo on;; off) rm -f {q(flag)}; echo off;; esac\n',
             # The fixed updater: no list, it refuses; a list, its refresh of 127.0.0.1:9 is refused and fails the run.
-            libexec / "update-nulavio": f'[ -f "{listed}" ] || {{ echo "missing" >&2; exit 1; }}\n'
+            libexec / "update-nulavio": f'[ -f {q(listed)} ] || {{ echo "missing" >&2; exit 1; }}\n'
             'echo "E: Failed to fetch http://127.0.0.1:9/apt/dists/stable/InRelease  Could not connect to 127.0.0.1:9'
             ' (127.0.0.1). - connect (111: Connection refused)"; exit 100\n',
             tmp / "bin/rpm": "exit 0\n" if rpm else "exit 1\n",
@@ -881,9 +890,9 @@ class PackagingTest(unittest.TestCase):
             plant(root)
         shipped = [units / "nulavio-update.timer", units / "nulavio-update.service", units / "timers.target.wants",
                    libexec, root / "usr/share/polkit-1", root / "usr/share/nulavio"]  # fmt: skip
-        remove = "rm -rf " + " ".join(f"'{p}'" for p in shipped)
+        remove = "rm -rf " + " ".join(q(p) for p in shipped)
         env = {"PATH": f"{tmp / 'bin'}:/usr/bin:/bin", "TMPDIR": str(root / "tmp"), "LC_ALL": "C"}
-        return root, subprocess.run(["sh", str(probe), "sh", "-c", remove], env=env, capture_output=True, text=True)
+        return root, subprocess.run(["sh", str(probe), "sh", "-c", remove], cwd=tmp, env=env, capture_output=True, text=True)
 
     def test_the_updates_probe_leaves_what_the_image_holds_alone(self):
         """OCR round 3 on #751: the probe's APT-only steps stay on a .deb install, never write through a link the image
@@ -1047,7 +1056,7 @@ class PackagingTest(unittest.TestCase):
             firefox.parent.mkdir()
             firefox.write_text("#!/bin/sh\necho 'Mozilla Firefox 160.0'\n")
             firefox.chmod(0o755)
-            env = {"PATH": f"{firefox.parent}:/usr/bin:/bin"}
+            env = child_env({"PATH": f"{firefox.parent}:/usr/bin:/bin"})
 
             def run(**extra):
                 return subprocess.run([sys.executable, "-I", str(probe), str(install)], env={**env, **extra}, capture_output=True,

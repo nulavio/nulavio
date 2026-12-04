@@ -37,8 +37,13 @@ printf '%s\n' '#!/bin/sh' \
 chmod 755 "$work/aws/bin/aws"
 chmod 644 "$work/aws/kms.json" "$work/aws/fake_aws.py"
 
+# dnf in the container retries a passing network error (retries=10, each try bounded by a 30 s timeout: the image's
+# defaults, made explicit) and, when it still fails, the step fails with dnf's own lines, which say which repository
+# and why (#1094, as make_deb.sh does for apt, #1090).
 podman run --rm --security-opt label=disable -v "$work/packages:/out" "$image" bash -euc '
-    dnf -y -q install rpm-build >/dev/null 2>&1 || { echo "test_kms_signing: dnf failed" >&2; exit 1; }
+    net=(--setopt=retries=10 --setopt=timeout=30)
+    dnf_log=$(mktemp)
+    dnf -y -q "${net[@]}" install rpm-build >"$dnf_log" 2>&1 || { echo "test_kms_signing: dnf failed:" >&2; tail -n 25 "$dnf_log" >&2; exit 1; }
     mkdir -p /tmp/rpmbuild/SPECS
     printf "%s\n" "Name: nulavio-kms-test" "Version: 1" "Release: 1" "Summary: KMS signing test" "License: MPL-2.0" \
         "BuildArch: noarch" "%description" "Test package." "%install" \
@@ -51,11 +56,22 @@ podman run --rm --security-opt label=disable -v "$work/packages:/out" "$image" b
 NULAVIO_KMS_KEY_ID=alias/nulavio-test NULAVIO_PUBLIC_KEY="$work/key.asc" NULAVIO_TEST_AWS_DIR="$work/aws" \
     "$repo_root/scripts/release/sign_repo.sh" "$work/packages" "$work/repo" "$fpr" >/dev/null
 
+# When dnf refuses (the altered copy expects it), its own lines go to stderr, so the log says why; the result
+# stays "refused" with status 3, which only dnf failing gives: a log that cannot be opened ends before dnf runs
+# with another status, and a failed excerpt does not change it (#1102).
 install_from() {
     podman run --rm --security-opt label=disable -v "$1:/repo:ro" "$image" bash -euc '
         printf "%s\n" "[kms-test]" "name=KMS signing test" "baseurl=file:///repo" "gpgcheck=1" "repo_gpgcheck=1" \
             "gpgkey=file:///repo/nulavio-packages.asc" >/etc/yum.repos.d/kms-test.repo
-        dnf -y -q --disablerepo="*" --enablerepo=kms-test install nulavio-kms-test >/dev/null 2>&1 || { echo refused; exit 3; }
+        dnf_log=$(mktemp)
+        exec 3>"$dnf_log"
+        status=0
+        dnf -y -q --disablerepo="*" --enablerepo=kms-test install nulavio-kms-test >&3 2>&3 || status=$?
+        if ((status)); then
+            echo refused
+            { echo "test_kms_signing: dnf refused:"; tail -n 25 "$dnf_log"; } >&2 || true
+            exit 3
+        fi
         rpmkeys --checksig /repo/x86_64/*.rpm | grep -q "digests signatures OK" || { echo "bad package signature"; exit 4; }
         echo installed
     '
@@ -65,7 +81,9 @@ result=$(install_from "$work/repo" || true)
 
 cp -a "$work/repo" "$work/tampered"
 sed -i 's|<revision>|<revision>1|' "$work/tampered/repodata/repomd.xml"
-result=$(install_from "$work/tampered" || true)
-[[ $result == refused ]] || { echo "test_kms_signing: a repository with altered metadata was accepted ($result)" >&2; exit 1; }
+status=0
+result=$(install_from "$work/tampered") || status=$?
+[[ $result == refused && $status == 3 ]] \
+    || { echo "test_kms_signing: a repository with altered metadata was not refused by dnf ($result, status $status)" >&2; exit 1; }
 
 echo "signed through sign_repo.sh and a stand-in KMS: dnf installs it with both checks on and refuses tampered metadata"

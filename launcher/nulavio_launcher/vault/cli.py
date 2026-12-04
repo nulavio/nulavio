@@ -7,6 +7,7 @@ import ctypes
 import getpass
 import json
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ from ..log import event as log_event
 from . import profiles, sodium
 from .core import Vault, VaultError, normalize_recovery_code
 from .providers import Keyring, add_os_keyring, remove_os_keyring
-from .storage import Container, StorageError, encrypt_existing, rekey_space, tools_available
+from .storage import REKEY, Container, StorageError, UnsafeStaging, encrypt_existing, rekey_space, tools_available
 
 PR_SET_DUMPABLE = 4
 
@@ -34,8 +35,25 @@ MESSAGES = {
     "record-missing": "the record inside the profile that its key file belongs with is missing; nothing was opened. "
     "Restore the profile's encrypted files (its .vault folder: cipher/ with vault.json) together from a backup",
     "busy": "files in the profile are still in use",
+    # The one "in-use" StorageError that reaches a command (storage.EngineOnProfile, #1033); the helper's answer keeps
+    # the code, which the Shell words as "that profile is open".
+    "in-use": "protecting this profile was interrupted, and Nulavio has it open now: that is not undone while it is "
+    "open, and nothing was changed. Close the profile's windows, then use it again",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
+    # What is at P.plaintext-migrating is not taken for a protection's set-aside files (storage.UnsafeStaging, #1032): said with
+    # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
+    # Minimal and safe (#1131 review, round 2): every recipe for the interrupted case (try again after unmounting it,
+    # compare the two folders, put one in place of the other) opened a new way to lose the profile's files or P.vault
+    # (a stale undo over an older copy, a key file with no volume, #1181). So the words say that nothing was deleted and
+    # both were left, give the steps only for an entry no protection made (unmounted first, then moved away and kept,
+    # never unmounting alone: #1121 review), and for an interrupted protection, or when the person does not know (round
+    # 3), say to move nothing and point to the docs, which say to leave everything in place and ask for help. "Not
+    # recognized as", never "is not": a folder refused beside a P that holds files may hold this profile's files.
+    "staging-refused": "nothing was deleted: {entry} is {what}, so it was not recognized as this profile's files set "
+    "aside by a protection, and Nulavio left both as they are. If no protection of this profile was interrupted, move "
+    "{entry} away, keep it, and try again (if something is mounted there, unmount it first). If one was, or you do not "
+    'know, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",
@@ -108,6 +126,25 @@ def _err(message: str) -> None:
     print(f"nulavio: {message}", file=sys.stderr)
 
 
+def staging_refused(entry: str | Path, what: str) -> str:
+    """MESSAGES["staging-refused"] for that entry, as bash reads it back, in one line (#1069)."""
+    return MESSAGES["staging-refused"].format(entry=profile.shell_quoted(Path(entry)), what=what)
+
+
+def _as_text(path: str) -> str:
+    """The path as text that UTF-8 output and a strict JSON parser take: each byte of it that is not UTF-8 (a lone
+    surrogate, PEP 383) is written as \\xNN, as doctor._printable writes it (#963)."""
+    return re.sub("[\\udc80-\\udcff]", lambda m: f"\\x{ord(m.group()) - 0xDC00:02x}", path)
+
+
+def refusal(exc: VaultError | StorageError, fallback: str) -> str:
+    """The words for a refused command: its MESSAGES entry, or `fallback` for a code with none; an entry refused at
+    P.plaintext-migrating names that entry and what it is, so that the person knows what to move away (#1069)."""
+    if isinstance(exc, UnsafeStaging) and exc.code == "staging-refused":
+        return staging_refused(exc.entry, exc.what)
+    return MESSAGES.get(exc.code, fallback)
+
+
 def keyring() -> Keyring:
     # NULAVIO_SECRET_TOOL lets tests use a stand-in; it never weakens anything (same user either way).
     return Keyring(os.environ.get("NULAVIO_SECRET_TOOL") or None)
@@ -149,9 +186,10 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
         try:
             return profiles.unlock(prof, keyring=keyring())
         except VaultError as exc:
-            if "password" not in methods:
+            # An entry refused beside the profile refuses the password the same way: said once (#1121 review).
+            if "password" not in methods or exc.code == "staging-refused":
                 raise
-            _err(f"{MESSAGES.get(exc.code, exc.code)}; asking for the password instead")
+            _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:
         raise VaultError("no-such-method", "unlock with `nulavio vault unlock --recovery`")
     secret = read_secret(f"Password for profile '{prof.name}'", from_stdin=password_stdin)
@@ -181,7 +219,7 @@ def cmd(args: argparse.Namespace) -> int:
     try:
         return HANDLERS[args.vault_cmd](args)
     except (VaultError, StorageError) as exc:
-        _err(MESSAGES.get(exc.code, f"{exc.code}: {exc}"))
+        _err(refusal(exc, f"{exc.code}: {exc}"))
         return 1
     except profile.ProfileError as exc:
         _err(str(exc))
@@ -220,23 +258,65 @@ def _encrypt(args) -> int:
     if not args.no_password and password is None:
         _err("no terminal to ask for a password; use --password-stdin")
         return 1
-    box = Container(prof.path)
-    vault = Vault.create(box.vault_path)
-    try:
-        if password:
-            vault.add_password(password)
-        if args.keyring:
-            add_os_keyring(vault, keyring(), label="computer login")
-        if not vault.envelopes():
-            raise VaultError("no-method", "choose a password, the OS keyring, or both")
-        code = vault.add_recovery_code()
-        encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
-    finally:
-        vault.lock()
+    code = _protect(prof, password, with_keyring=args.keyring)
     print(f"Profile '{prof.name}' is now encrypted and locked.")
     print("The old unencrypted files were deleted; on SSDs and in backups, fragments may remain.")
     print(f"\nRecovery code (shown once):\n\n    {code}\n")
     return 0
+
+
+def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool) -> str:
+    """Protect an existing profile (`nulavio vault encrypt`, the helper's `encrypt`); returns the recovery code.
+    The caller has asked is_encrypted() first, which refuses a P.vault that is a link or not a folder before any
+    keyring entry is made (#954). A computer-login entry made here is taken back when the profile did not end up
+    protected (_entry_unused())."""
+    box = Container(prof.path)
+    vault = Vault.create(box.vault_path)
+    made = None
+    try:
+        if password:
+            vault.add_password(password)
+        if with_keyring:
+            store = keyring()
+            made = add_os_keyring(vault, store, label="computer login")
+        if not vault.envelopes():
+            raise VaultError("no-method", "choose a password, the OS keyring, or both")
+        code = vault.add_recovery_code()
+        encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
+    except BaseException:
+        if made is not None and _entry_unused(box, vault):
+            try:
+                store.clear(made.data["attributes"])
+            except (VaultError, OSError) as exc:
+                log_event("vault.keyring-left", code=getattr(exc, "code", type(exc).__name__))
+        raise
+    finally:
+        vault.lock()
+    return code
+
+
+def _entry_unused(box: Container, vault: Vault) -> bool:
+    """Whether a protection that failed left nothing its computer-login entry opens (#964 review, rounds 1 and 2).
+    Its key file never saved (refused, another request's key file there, no method): nothing, and nothing on disk is
+    looked at. Saved: encrypt_existing() removes it when it undoes, so the entry goes only when neither vault.json nor
+    its .bak is there, looked for without reading them and only once P.vault itself is checked. A refused P.vault, or
+    a key file there in any form, keeps the entry: the profile may be protected and open with it. So does a look-up
+    that fails for any other reason than "not there" (EIO, say): os.path.lexists() read that as absent (round 3)."""
+    if "generation" not in vault.meta:  # set by save() before its first write
+        return True
+    try:
+        box.check_root()
+    except StorageError:
+        return False
+    for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
+        try:
+            os.lstat(saved)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
 
 
 def _unlock(args) -> int:
@@ -263,29 +343,64 @@ def _unlock(args) -> int:
 
 def _lock(args) -> int:
     prof = target(args)
-    profiles.lock(prof, force=args.force)
+    try:
+        profiles.lock(prof, force=args.force)
+    except profiles.OtherFileSystem as exc:
+        _err(str(exc))  # it names what is mounted at the folder, which the code's usual line does not (#1111)
+        return 1
     print(f"Profile '{prof.name}' is locked.")
     return 0
 
 
 def _status(args) -> int:
-    targets = [target(args)] if (args.name or args.path) else profile.list_profiles()
-    items = [profiles.status(t) for t in targets]
+    if args.name or args.path:
+        items = [profiles.status(target(args))]
+    else:
+        items = []
+        for prof in profile.list_profiles():
+            try:
+                items.append(profiles.status(prof))
+            except VaultError as exc:
+                # One whose P.vault is refused or whose key file cannot be read is said, and the others are still
+                # listed (#954, #964 review). An entry refused beside it is named, with what it is (#1069).
+                items.append({"profile": prof.name, "error": exc.code})
+                if isinstance(exc, UnsafeStaging) and exc.code == "staging-refused":
+                    items[-1].update(entry=str(exc.entry), what=exc.what)
+            except OSError:  # settling an interrupted protection or new key met the file system (#964 review, round 2)
+                items.append({"profile": prof.name, "error": "storage-failed"})
+    # Folders an older launcher made under a name ending in a line feed: said on stderr, as one line each, so that the
+    # listing (and its JSON) keeps its form (#1056 review).
+    hidden = [] if args.name or args.path else profile.refused_folders()
+    for folder in hidden:
+        _err(profile.refused_folder_message(folder))
+    refused = bool(hidden) or any("error" in item for item in items)
     if args.json:
-        print(json.dumps(items, indent=2))
-        return 0
+        # The refused entry's path as text: a byte of it that is not UTF-8 comes as a lone surrogate (PEP 383), which
+        # JSON carries ("\udcff") but a parser that wants text refuses, the whole listing with it. Written as \xNN,
+        # as `doctor` does (#963), here only: the text listing below quotes the real path (#1121 review, round 3).
+        shown = [{**item, "entry": _as_text(item["entry"])} if "entry" in item else item for item in items]
+        print(json.dumps(shown, indent=2))
+        return 1 if refused else 0
     for item in items:
+        if "error" in item:
+            if "entry" in item:
+                print(f"{item['profile']:16} {staging_refused(item['entry'], item['what'])}")
+            else:
+                print(f"{item['profile']:16} {MESSAGES.get(item['error'], item['error'])}")
+            continue
         if not item["encrypted"]:
             print(f"{item['profile']:16} not encrypted")
             continue
         state = "locked" if item["locked"] else "OPEN (no engine running)" if item["open_without_engine"] else "unlocked"
+        if item.get("other_mount"):  # #984: another file system at the profile's folder, never read as its volume
+            state += ", other mount"
         methods = ", ".join(m["method"] + (" (new, not confirmed)" if m.get("unconfirmed") else "") for m in item["methods"])
         print(f"{item['profile']:16} {state:26} methods: {methods}   protection: {', '.join(item['protection'])}")
         key = item.get("key") or {}
         if key.get("last_removal"):  # what a removal left behind, and what ends it (ADR 0015)
             print(f"{'':16} a method was removed or replaced on {key['last_removal'][:10]}; a copy of the key file from before")
             print(f"{'':16} still opens the files with it until the profile gets a new key: nulavio vault rekey")
-    return 0
+    return 1 if refused else 0
 
 
 def _change(args) -> int:
@@ -532,7 +647,15 @@ def api_request(request: dict) -> dict:
         # "Bloquear agora" for the profile that is open in this browser (UX4): the Shell quits the
         # browser next; this watcher locks the volume once the engine is gone, even if none was
         # started at unlock. A second watcher finds it already locked and stops.
-        if not profiles.is_encrypted(prof):
+        try:
+            encrypted = profiles.is_encrypted(prof)
+        except StorageError:
+            # P.vault refused (#954): an open profile is still closed once its engine is gone, as a lock request
+            # closes it; a closed one is refused, and so is another file system mounted at P (#964 review, round 2).
+            if not profiles.container(prof, closing=True).serves_own_volume():
+                raise
+            encrypted = True
+        if not encrypted:
             raise VaultError("not-encrypted")
         spawn_autolock(prof)
         return {"watching": True}
@@ -552,6 +675,11 @@ def api_request(request: dict) -> dict:
             raise VaultError("unlocked", "lock the profile first")
         if any(prof.path.iterdir()):
             raise VaultError("mountpoint-not-empty")
+        box.check_root()  # never through a P.vault that is a link to another folder (#841)
+        if (box.root / REKEY).exists():
+            # A new key that was interrupted and not settled yet (its state lock refused, say): a copy may still be
+            # mounted under rekey/, and nothing is deleted through a volume (#952 review, round 3).
+            raise StorageError("storage-failed", "an interrupted new key is not settled yet")
         for dirpath, _dirs, _files in os.walk(box.root):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(box.root)
@@ -563,20 +691,8 @@ def api_request(request: dict) -> dict:
             raise VaultError("exists")
         if prof.running_pid():
             raise profile.ProfileInUse("in-use")
-        box = Container(prof.path)
-        vault = Vault.create(box.vault_path)
-        try:
-            if request.get("password"):
-                vault.add_password(str(request["password"]))
-            if request.get("keyring"):
-                add_os_keyring(vault, keyring(), label="computer login")
-            if not vault.envelopes():
-                raise VaultError("no-method")
-            code = vault.add_recovery_code()
-            encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
-        finally:
-            vault.lock()
-        return {"recovery_code": code}
+        password = str(request["password"]) if request.get("password") else None
+        return {"recovery_code": _protect(prof, password, with_keyring=bool(request.get("keyring")))}
     if op == "rekey-check":
         # What a new key would need, before anything is asked (ADR 0015).
         box = profiles.container(prof)

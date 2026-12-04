@@ -61,7 +61,7 @@ def format_value(value: PrefValue) -> str:
 
 
 def format_pref(name: str, value: PrefValue) -> str:
-    if not _VALID_NAME.match(name):
+    if not _VALID_NAME.fullmatch(name):  # not `match`: `$` also matches before one final line feed (#1053)
         raise PrefFileError(f"invalid pref name: {name!r}")
     return f'user_pref("{name}", {format_value(value)});'
 
@@ -113,11 +113,16 @@ def read_user_prefs(path: Path) -> dict[str, PrefValue]:
     Lines that cannot be parsed (e.g. exotic escapes) are skipped: this is
     used for auditing, and the engine remains the source of truth.
     """
-    values: dict[str, PrefValue] = {}
     try:
         text = paths.read_private_file(Path(path)).decode("utf-8", errors="replace")
     except FileNotFoundError:
-        return values
+        return {}
+    return parse_user_prefs(text)
+
+
+def parse_user_prefs(text: str) -> dict[str, PrefValue]:
+    """The ``user_pref`` values of a prefs.js or user.js text, under read_user_prefs's rules."""
+    values: dict[str, PrefValue] = {}
     for line in text.splitlines():
         match = _PREF_LINE.match(line)
         if not match:
