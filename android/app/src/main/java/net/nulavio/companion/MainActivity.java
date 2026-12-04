@@ -131,9 +131,14 @@ public final class MainActivity extends Activity {
             return;
         }
         text(getString(R.string.phone_name, phone.name()), 16, false);
-        String level = box.securityLevel();
-        text(getString(level.equals("STRONGBOX") ? R.string.protection_strongbox
-                : level.equals("TEE") ? R.string.protection_tee : R.string.protection_software), 14, false);
+        int protection = switch (box.securityLevel()) {
+            case STRONGBOX -> R.string.protection_strongbox;
+            case TEE -> R.string.protection_tee;
+            case HARDWARE -> R.string.protection_hardware;
+            case SOFTWARE -> R.string.protection_software;
+            case UNKNOWN -> R.string.protection_unknown;
+        };
+        text(getString(protection), 14, false);
         primaryButton(getString(R.string.scan_button), v -> scan());
         heading(getString(R.string.computers_heading));
         Map<String, String> computers = phone.desktops();
@@ -168,8 +173,9 @@ public final class MainActivity extends Activity {
                 .setNegativeButton(R.string.cancel, null)
                 .setPositiveButton(R.string.remove, (dialog, which) -> {
                     phone.forget(id);
-                    save();
-                    showHome(getString(R.string.removed));
+                    if (save()) {
+                        showHome(getString(R.string.removed));
+                    }
                 })
                 .show();
     }
@@ -532,11 +538,13 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void save() {
+    private boolean save() {
         try {
             box.saveState(phone.toState());
+            return true;
         } catch (Exception e) {
             showProblem(getString(R.string.error_generic, "save"));
+            return false;
         }
     }
 

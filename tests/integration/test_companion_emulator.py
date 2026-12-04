@@ -187,8 +187,13 @@ class CompanionOnEmulatorTest(unittest.TestCase):
         self.tap("Set up this phone")
         self.enter_pin()
         self.wait_text("Computers")
-        level = self.wait_text("Keys protected")["text"]
-        self.assertTrue(level)  # STRONGBOX, TEE or software: shown as the Keystore reports it
+        resources = ET.parse(ROOT / "android/app/src/main/res/values/strings.xml").getroot()
+        levels = {
+            resources.find(f"string[@name='protection_{level}']").text.replace("\\'", "'")
+            for level in ("strongbox", "tee", "hardware", "software", "unknown")
+        }
+        shown = [node["text"] for node in self.ui() if node["text"] in levels]
+        self.assertEqual(len(shown), 1, f"expected one key protection message, found {shown!r}")
 
     def test_02_pairing_shows_the_same_digits_on_both_sides(self):
         session, first, thread = self.start("pair", {"current": PASSWORD})
@@ -236,6 +241,40 @@ class CompanionOnEmulatorTest(unittest.TestCase):
         thread.join(30)
         self.assertEqual(session.state, "cancelled")
         self.assertFalse(profiles.container(self.prof).mounted())
+
+    def test_06_removal_reports_the_result_of_saving(self):
+        state_path = "files/phone.json"
+        temporary_path = state_path + ".tmp"
+
+        def read_state():
+            return adb("exec-out", "run-as", PACKAGE, "cat", state_path)
+
+        before = read_state()
+        (desktop,) = json.loads(before)["desktops"].values()
+        name = desktop["name"]
+
+        def remove():
+            self.tap("Remove")
+            self.wait_text(f"Remove {name}?")
+            self.tap("Remove")
+
+        # A directory at the temporary file path makes KeyBox's file open fail while
+        # leaving the saved state readable. Only the debug APK's test data is involved.
+        adb("shell", "run-as", PACKAGE, "mkdir", temporary_path)
+        try:
+            remove()
+            self.assertEqual(read_state(), before)
+            screen = [node["text"] for node in self.ui()]
+            self.assertIn(name, screen)
+            self.assertIn("Something went wrong (save). Nothing was unlocked.", screen)
+            self.assertFalse(any(text.startswith("Removed.") for text in screen))
+        finally:
+            adb("shell", "run-as", PACKAGE, "rmdir", temporary_path)
+
+        remove()
+        self.wait_text("Removed.")
+        self.wait_text("No computer paired yet.")
+        self.assertEqual(json.loads(read_state())["desktops"], {})
 
 
 if __name__ == "__main__":

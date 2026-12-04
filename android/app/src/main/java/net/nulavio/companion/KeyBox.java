@@ -26,8 +26,9 @@ import net.nulavio.nv1.Secrets;
  * Where the Companion keeps its keys (ADR 0005, phone key storage v1).
  *
  * <p>The phone's nv1 private keys are encrypted with an AES-256-GCM key that lives in the Android
- * Keystore (StrongBox when the phone has it), cannot be exported, and needs the user's biometrics or
- * device credential for every single use (timeout 0, used through a BiometricPrompt CryptoObject).
+ * Keystore (StrongBox preferred, software backing allowed). The Keystore API does not export
+ * this key. Every use requires biometrics or the device credential (timeout 0, used through a
+ * BiometricPrompt CryptoObject).
  * The public state (public keys, paired computers, answered request ids) is a plain file in the
  * app's private storage: it holds nothing that unlocks a profile.
  */
@@ -35,6 +36,10 @@ final class KeyBox {
     private static final String ALIAS = "nv1-secrets";
     private static final String STORE = "AndroidKeyStore";
     private static final int IV_BYTES = 12;
+
+    enum Protection {
+        STRONGBOX, TEE, HARDWARE, SOFTWARE, UNKNOWN
+    }
 
     private final File secretsFile;
     private final File stateFile;
@@ -127,30 +132,46 @@ final class KeyBox {
         write(stateFile, Json.canonical(state));
     }
 
-    /** STRONGBOX, TEE or SOFTWARE, as the Keystore reports it for the key in use. */
-    String securityLevel() {
+    /** The reported protection of the key in use, for display only. */
+    Protection securityLevel() {
+        return protectionReportedBy(KeyBox::readKeyLevel);
+    }
+
+    @FunctionalInterface
+    interface LevelQuery {
+        int read() throws GeneralSecurityException;
+    }
+
+    static Protection protectionReportedBy(LevelQuery query) {
         try {
-            SecretKey k = key();
-            KeyInfo info = (KeyInfo) SecretKeyFactory.getInstance(k.getAlgorithm(), STORE).getKeySpec(k, KeyInfo.class);
-            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
-                return legacyLevel(info); // Android 11: no StrongBox distinction in KeyInfo
-            }
-            int level = info.getSecurityLevel();
-            if (level == KeyProperties.SECURITY_LEVEL_STRONGBOX) {
-                return "STRONGBOX";
-            }
-            if (level == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT) {
-                return "TEE";
-            }
-            return "SOFTWARE";
+            return switch (query.read()) {
+                case KeyProperties.SECURITY_LEVEL_STRONGBOX -> Protection.STRONGBOX;
+                case KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> Protection.TEE;
+                case KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> Protection.HARDWARE;
+                case KeyProperties.SECURITY_LEVEL_SOFTWARE -> Protection.SOFTWARE;
+                default -> Protection.UNKNOWN;
+            };
         } catch (GeneralSecurityException | RuntimeException e) {
-            return "SOFTWARE";
+            return Protection.UNKNOWN;
         }
     }
 
     @SuppressWarnings("deprecation")
-    private static String legacyLevel(KeyInfo info) {
-        return info.isInsideSecureHardware() ? "TEE" : "SOFTWARE";
+    private static int readKeyLevel() throws GeneralSecurityException {
+        SecretKey k = key();
+        if (k == null) {
+            return KeyProperties.SECURITY_LEVEL_UNKNOWN;
+        }
+        KeyInfo info = (KeyInfo) SecretKeyFactory.getInstance(k.getAlgorithm(), STORE).getKeySpec(k, KeyInfo.class);
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
+            return legacyLevel(info.isInsideSecureHardware());
+        }
+        return info.getSecurityLevel();
+    }
+
+    static int legacyLevel(boolean insideSecureHardware) {
+        // Android 11 reports hardware backing without naming the hardware.
+        return insideSecureHardware ? KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE : KeyProperties.SECURITY_LEVEL_SOFTWARE;
     }
 
     /** Forget this phone's identity: the key and both files. Paired computers must remove it too. */
