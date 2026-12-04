@@ -785,11 +785,17 @@ class Session:
         return self.home / "data" / "profiles" / self.profile_name
 
     def prepare(self) -> list[str]:
+        # Gecko uses UTF-8 for the download directory. Recover the filesystem bytes first: under an ASCII locale,
+        # a UTF-8 name in TMPDIR reaches Python as surrogate escapes (#1016).
+        try:
+            download_dir = os.fsencode(self.downloads).decode("utf-8")
+        except UnicodeError as exc:
+            raise ValueError(f"browser.download.dir path is not valid UTF-8: {self.downloads!r}; check TMPDIR") from exc
         self.nulavio("setup", "--yes", "--profile", self.profile_name, *self.setup_args)
         dry = self.nulavio("run", "--dry-run", "--profile", self.profile_name, *self.run_args)
         command = engine_command(dry.stdout)
         prefs = dict(TEST_PREFS)
-        prefs["browser.download.dir"] = str(self.downloads)
+        prefs["browser.download.dir"] = download_dir
         lines = [f'user_pref("{k}", {self._js(v)});' for k, v in prefs.items()]
         with open(self.profile_dir / "user.js", "a", encoding="utf-8") as handle:
             handle.write("// test harness overlay (disposable profile only)\n" + "\n".join(lines) + "\n")
