@@ -1657,7 +1657,8 @@
           engine,
           // Another engine holds the provider's name: the module refuses to add it until that engine is removed.
           taken: !engine && nameTaken(provider),
-          account: provider.account ? (search.state.value?.accounts?.[provider.key] ?? null) : null,
+          needsAccount: provider.account,
+          account: engine?.isDefault || engine?.isDefaultPrivate ? (search.state.value?.accounts?.[provider.key] ?? null) : null,
           suggests: engine ? engine.canSuggest : provider.suggests,
           // Where typed text would go: the engine's own host once the profile has it, the provider's until then.
           suggestHost: engine ? engine.suggestHost : provider.suggestHost,
@@ -1700,10 +1701,12 @@
       if (chooseBench.state.suggest && row.suggests && row.suggestHost) {
         words.push(msg("chooseSuggestTo", row.suggestHost));
       }
-      if (row.account) {
+      if (row.needsAccount) {
         // #152: said before the provider is chosen, with the providers that need no account, by name.
         const free = (search.state.value?.providers ?? []).filter(provider => !provider.account).map(provider => provider.name);
-        words.push(msg("chooseAccountPrivate", free.join(", ")));
+        words.push(msg("chooseAccountPrivate", free.join(", ")), msg("chooseAccountRequired"));
+      }
+      if (row.account) {
         words.push(
           row.account.signedIn === true
             ? msg("chooseSignedIn", row.account.host)
@@ -1763,7 +1766,7 @@
         if (!row) {
           return;
         }
-        if (button.dataset.action === "signin" && row.account?.signIn) {
+        if (button.dataset.action === "signin" && row.account?.signedIn === false && row.account.signIn) {
           top().openTrustedLinkIn(row.account.signIn, "tab");
           return;
         }
