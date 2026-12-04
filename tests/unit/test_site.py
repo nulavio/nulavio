@@ -1120,14 +1120,22 @@ class SiteTest(unittest.TestCase):
         shot = next(d for m, s, d in rules if not m and s == ".hero-shot")
         self.assertIn("--shown", shot)
         self.assertNotIn("--shown", picture)
-        self.assertEqual(next(d for m, s, d in rules if m == wide and s == ".hero-shot")["min-width"], "0")
-        # Nothing else gives the stage a height there: not the viewport, not a fixed number.
+        wide_shot = next(d for m, s, d in rules if m == wide and s == ".hero-shot")
+        self.assertEqual(wide_shot["min-width"], "0")
+        # A tall translation or a large default font can make the copy taller than the crop.
+        self.assertEqual(wide_shot.get("align-self"), "end")
+        # A height override must be confined to a stacked layout, including large default fonts.
         for media, selector, decls in rules:
-            if selector in (".hero-water-inner", ".hero-water", ".hero-shot") and not any(
-                bound in media for bound in ("max-width", "width <")
+            if selector not in (".hero-water-inner", ".hero-water", ".hero-shot") or not {"height", "min-height"}.intersection(
+                decls
             ):
-                with self.subTest(media=media, selector=selector):
-                    self.assertFalse({"height", "min-height"} & set(decls), decls)
+                continue
+            with self.subTest(media=media, selector=selector):
+                if media in ("@media (width < 1100px), (width < 68.75em)", "@media (width >= 1100px) and (width < 68.75em)"):
+                    continue
+                bounded = re.fullmatch(r"@media (?:\(min-width: \d+px\) and )?\(max-width: (\d+)px\)", media)
+                self.assertIsNotNone(bounded, media)
+                self.assertLess(int(bounded[1]), 1100)
         # The line moves up as the window grows, always to 1 px under a row line (see the test above).
         floors = [(int(re.match(r"@media \(min-width: (\d+)px\)", m).group(1)), int(d["--floor"]))
                   for m, s, d in rules if s == ".hero-shot" and "--floor" in d]  # fmt: skip
@@ -1189,6 +1197,17 @@ class SiteTest(unittest.TestCase):
             with self.subTest(selector=selector):
                 tracks = [d["grid-template-columns"] for m, s, d in rules if (m, s) == (media, selector)]
                 self.assertEqual(tracks, ["minmax(0, 1fr)"])
+        # Check every grid override for the hero, including any rule later in the cascade.
+        hero_tracks = [
+            (m, d["grid-template-columns"]) for m, s, d in rules if s == ".hero-water-inner" and "grid-template-columns" in d
+        ]
+        self.assertEqual(
+            hero_tracks,
+            [
+                ("", "minmax(0, clamp(25.5rem, 34vw, 30rem)) 1fr"),
+                ("@media (width < 1100px), (width < 68.75em)", "minmax(0, 1fr)"),
+            ],
+        )
         # After the text breakpoint stacks a true-size capture, keep the floor below a row.
         wide_stacked = "@media (width >= 1100px) and (width < 68.75em)"
         self.assertIn((wide_stacked, ".hero-shot", {"height": "421px"}), rules)

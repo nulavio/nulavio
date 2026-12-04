@@ -167,10 +167,10 @@ a { color: inherit; }
    line at every width, never through a row. (A height that followed the viewport alone, 33vw between 380 and
    470 px, crossed a row at many widths: nearly all from 1250 to 1420 px under a classic scrollbar.) The line
    moves up as the window grows, from under the eighth row to under the third (661 to 461 of the capture's
-   768 css px), which keeps the stage 367 to 480 px tall; the copy needs 344 px at most, and a taller copy
-   would only move the floor down with it. */
+   768 css px). If the copy makes the grid row taller, the window stays against the floor so the same
+   separator remains visible at the bottom of the stage. */
 @media (min-width: 1100px) and (min-width: 68.75em) {
-  .hero-shot { min-width: 0; --floor: 661; }
+  .hero-shot { min-width: 0; align-self: end; --floor: 661; }
   .hero-shot::before {
     content: ""; display: block;
     width: min(var(--shown) / 0.7525, 1366px); aspect-ratio: 1366 / var(--floor);
