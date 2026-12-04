@@ -34,6 +34,8 @@ Even where it may work, hybrid needs Bluetooth, Internet on both devices and a t
 
 ## B. Nulavio Companion (a small app, our own protocol)
 
+The table lists platform capabilities. The Android app prefers StrongBox, accepts software-backed Keystore keys and displays the reported protection level ([ADR 0005, 2026-12-04 clarification](../adr/0005-phone-profile-unlock.md#android-key-protection-clarification-2026-12-04)).
+
 | Capability | Android | iOS | Source |
 |---|---|---|---|
 | Non-exportable hardware keys | TEE or StrongBox; key material never enters the app process; verify with `KeyInfo.getSecurityLevel()` | Secure Enclave keys cannot be exported | [Android Keystore](https://developer.android.com/privacy-and-security/keystore); [CryptoKit SecureEnclave](https://developer.apple.com/documentation/cryptokit/secureenclave) |

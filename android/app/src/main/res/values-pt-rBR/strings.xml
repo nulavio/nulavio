@@ -1,14 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Nulavio Companion</string>
-    <string name="intro">Desbloqueie seus perfis protegidos do Nulavio com este celular. A chave que os abre fica no celular, protegida pela sua digital, rosto ou bloqueio de tela.</string>
+    <string name="intro">Desbloqueie seus perfis protegidos do Nulavio com este celular. Confirme cada desbloqueio com sua digital, reconhecimento facial ou a credencial de bloqueio de tela.</string>
     <string name="setup_button">Configurar este celular</string>
     <string name="setup_needs_lock">Defina primeiro um bloqueio de tela (PIN, padrão ou senha) neste celular. O Nulavio o usa para proteger as chaves.</string>
     <string name="setup_prompt_title">Criar as chaves deste celular</string>
     <string name="phone_name">Este celular: %1$s</string>
     <string name="protection_strongbox">Chaves protegidas pelo chip de segurança do celular (StrongBox).</string>
     <string name="protection_tee">Chaves protegidas pelo hardware seguro do celular (TEE).</string>
+    <string name="protection_hardware">Chaves protegidas por hardware seguro. O Android não informou o tipo.</string>
     <string name="protection_software">Chaves protegidas só por software neste aparelho.</string>
+    <string name="protection_unknown">Não foi possível identificar o nível de proteção das chaves.</string>
     <string name="computers_heading">Computadores</string>
     <string name="no_computers">Nenhum computador pareado ainda. No computador, abra Nulavio → Configurações → Perfis → um perfil protegido → Conectar celular e leia o código.</string>
     <string name="remove">Remover</string>

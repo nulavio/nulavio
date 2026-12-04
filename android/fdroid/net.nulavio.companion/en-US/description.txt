@@ -1,0 +1,9 @@
+Nulavio Companion unlocks the protected (encrypted) profiles of the Nulavio
+web browser on your computer. The app encrypts its keys with Android Keystore
+and asks for your fingerprint, face or screen lock each time it uses them.
+Keystore can protect its key with secure hardware where available or with
+software. Companion shows the protection level reported by Android, or
+tells you when it cannot determine it.
+
+It works on your local network only, without an account, server, cloud,
+Google services or trackers. Pairing compares six digits on both screens.
