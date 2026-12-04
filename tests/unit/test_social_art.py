@@ -16,9 +16,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "brand"))
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import build_logo  # noqa: E402
 import build_social  # noqa: E402
+from pillow_tool import requires_pillow  # noqa: E402
 
 SVG_NS = "{http://www.w3.org/2000/svg}"
 XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
@@ -122,14 +124,8 @@ class SocialArtTest(unittest.TestCase):
         self.assertIsNone(next((e for e in root.iter() if e.get("aria-hidden")), None))
 
     def test_the_github_preview_is_still_read_when_small(self):
-        """Shown 300 px wide, the card is at 0.23 of its size: the name is then 170 px wide and the
-        smallest text over 8 px. The guidelines say so; this holds the numbers they give."""
         root = ET.fromstring(build_social.github_svg())
         self.assertGreaterEqual(min(float(e.get("font-size")) for e in root.iter(f"{SVG_NS}text")), 36)
-        group = next(g for g in root.iter(f"{SVG_NS}g") if g.get("transform", "").startswith("translate("))
-        scale = float(group.get("transform").split("scale(")[1].split(")")[0])
-        view = [float(v) for v in build_logo.initial_lockup_parts(build_logo.MINT, build_logo.CLOUD)[0].split()]
-        self.assertGreaterEqual(view[2] * scale, 720)
 
     def test_the_github_card_is_dithered_over_the_background_this_script_draws(self):
         """rasterise_card draws the glow itself, at 16 bits with a seeded grain, and the rest of the
@@ -628,6 +624,28 @@ class SocialArtTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_social, "OUT", Path(tmp) / "social"):
             written = build_social.write_all(svg_only=True)
             self.assertTrue(all(Path(tmp) / "social" in p.parents for p in written))
+
+
+@requires_pillow
+class PreviewPixelsTest(unittest.TestCase):
+    def test_preview_pixels_keep_the_whole_name_and_copy_in_a_square(self):
+        from PIL import Image
+
+        paths = [build_social.OUT / "github/social-preview.png", *(ROOT / path for path in build_social.SITE_PREVIEWS)]
+        for path in paths:
+            with self.subTest(image=path.name), Image.open(path) as card:
+                # Type and mint strokes are lighter than every stop of the background gradient.
+                ink = card.getchannel("G").point(lambda value: 255 if value >= 125 else 0)
+                left, top, right, bottom = ink.getbbox()
+                square_left = (card.width - card.height) // 2
+                self.assertGreater(left, square_left)
+                self.assertLess(right, square_left + card.height)
+                # The lockup is the first band of ink, separated from the copy by a blank row.
+                rows = ink.getprojection()[1]
+                lockup = ink.crop((left, top, right, rows.index(0, top, bottom))).getbbox()
+                width = lockup[2] - lockup[0]
+                self.assertGreaterEqual(width * 300 / card.width, 89, "minimum lockup at 300 px wide")
+                self.assertGreaterEqual(width * 158 / card.height, 89, "minimum lockup in the 158 px square")
 
 
 if __name__ == "__main__":

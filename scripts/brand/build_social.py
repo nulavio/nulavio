@@ -115,7 +115,7 @@ AVATAR_ZONE = (0, 280, 460, 500)  # x0, y0, x1, y1: the avatar circle and its ri
 GITHUB_SIZE = (1280, 640)
 GITHUB_MARGIN = 96  # nothing that is read sits outside it: a 16:9 centre crop would take 71 px from each side
 GITHUB_MAX_BYTES = 1_000_000
-GITHUB_LINE = "An open-source browser for Linux."
+GITHUB_LINE = "An open-source\nbrowser for Linux."
 GITHUB_FOOTER = "nulavio.net"
 
 SAMPLES = {
@@ -392,18 +392,17 @@ def header_svg(lang: str = "en") -> str:
 
 
 def github_svg() -> str:
-    """The repository's social preview: the name as the picture, one line that says what the project
-    is, and the site's address. Nothing else is drawn: a detail of the mark set beside the name was
-    read as a character after it ("Nulavio !"). The name is 740 px wide and the smallest text 36 px,
-    so that both are still read when the card is shown 300 px wide; nothing leaves the margin."""
+    """Keep the name, description and address inside the central square of the repository card."""
     width, height = GITHUB_SIZE
-    margin, inner = GITHUB_MARGIN, GITHUB_SIZE[0] - 2 * GITHUB_MARGIN
-    lockup_w, line_size, footer_size = 740.0, 52.0, 36.0
+    margin = GITHUB_MARGIN
+    inner = height - 64  # 32 px on each side of the name even in a centre square
+    left = (width - inner) / 2
+    lockup_w, line_size, footer_size = inner, 52.0, 36.0
     lines = GITHUB_LINE.split("\n")
-    footer_x = margin + footer_size * 2.4
+    footer_x = left + footer_size * 2.4
     for what, line, size, weight, room in (
         *(("line", line, line_size, 400, inner) for line in lines),
-        ("footer", GITHUB_FOOTER, footer_size, 600, width - margin - footer_x),
+        ("footer", GITHUB_FOOTER, footer_size, 600, left + inner - footer_x),
     ):
         if advance(line, size, weight) > room:
             raise ValueError(f"the {what} is wider than the GitHub card: shorten it")
@@ -417,9 +416,9 @@ def github_svg() -> str:
     line_y = top + lockup_h + line_size * 1.5
     parts = [
         background(width, height),
-        name(margin, top, lockup_w),
-        text(lines, margin, line_y, line_size, 1.36, MUTED, 400),
-        trail(margin, footer_y - footer_size * 0.35, footer_size * 0.55),
+        name(left, top, lockup_w),
+        text(lines, left, line_y, line_size, 1.36, MUTED, 400),
+        trail(left, footer_y - footer_size * 0.35, footer_size * 0.55),
         text([GITHUB_FOOTER], footer_x, footer_y, footer_size, 1.2, INK, 600),
     ]
     said = " ".join(lines)

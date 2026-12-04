@@ -1006,10 +1006,10 @@ class SiteTest(unittest.TestCase):
                 # The picture stands for every page without one of its own (download, release notes,
                 # engineering): its foot is the address alone, and it invites to nothing.
                 self.assertRegex(shown[3], r"^nulavio\.net(/en)?$")
-                self.assertNotRegex(" ".join(shown).lower(), r"waitlist|lista de espera")
+                self.assertNotRegex(" ".join(shown).lower(), r"waitlist|lista de espera|protegido|protected")
         # The sizes the template's comment and the brand guidelines give for the texts.
         sizes = sorted(int(v) for v in re.findall(r"font-size: (\d+)px", template))
-        self.assertEqual(sizes, [34, 36, 104])
+        self.assertEqual(sizes, [34, 36, 56])
         self.assertRegex(template, r'font-family: "Noto Sans", Inter,', "the face the committed pictures are set in first")
         tokens = json.dumps(json.loads((ROOT / "docs/brand/tokens.json").read_text(encoding="utf-8"))).upper()
         colours = set(re.findall(r"#[0-9A-Fa-f]{6}\b", template))
