@@ -291,6 +291,17 @@ class AssetsTest(unittest.TestCase):
         ):
             self.assertTrue(path.is_file(), path)
 
+    def test_favicon_embeds_the_png_masters_for_tabs_and_shortcuts(self):
+        data = (ASSETS / "favicon" / "favicon.ico").read_bytes()
+        sizes = (16, 24, 32, 48, 128)
+        self.assertEqual(struct.unpack_from("<HHH", data), (0, 1, len(sizes)))
+        for index, size in enumerate(sizes):
+            with self.subTest(size=size):
+                width, height, _, _, _, depth, length, offset = struct.unpack_from("<BBBBHHII", data, 6 + 16 * index)
+                self.assertEqual((width, height, depth), (size, size, 32))
+                master = ASSETS / "icons" / "hicolor" / f"{size}x{size}" / "apps" / "nulavio.png"
+                self.assertEqual(data[offset : offset + length], master.read_bytes())
+
     def test_svgs_are_static_and_self_contained(self):
         svgs = list(ASSETS.rglob("*.svg"))
         self.assertGreaterEqual(len(svgs), 15)

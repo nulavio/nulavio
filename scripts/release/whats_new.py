@@ -50,9 +50,15 @@ VERSION = re.compile(r"(?P<firefox>[0-9]+(?:\.[0-9]+)+)-(?P<release>[0-9]+(?:\.[
 GHSA = re.compile(r"GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}")
 CHANNELS = ("alpha", "beta", "stable")
 SUMMARY_MAX, ITEM_MAX, ITEMS_MAX = 500, 300, 20
-# Plain text: no markup, no link syntax, no address or scheme (GitHub turns "HTTPS://x" into a link),
-# no control, format or line-separator character (bidirectional overrides among them).
-NOT_PLAIN = re.compile(r"[<>`\[\]\x00-\x1f\x7f\u2028\u2029]|\b[a-z][a-z0-9+.-]*://|\bwww\.|@", re.IGNORECASE)
+# GitHub scans back over ASCII letters for a scheme, so a digit or an underscore
+# can precede it. An underscore before www. can also start an autolink.
+NOT_PLAIN = re.compile(
+    r"[<>`\[\]\x00-\x1f\x7f\u2028\u2029]"
+    r"|(?a:(?<![a-z]))[a-z][a-z0-9+.-]*://"
+    r"|(?a:(?<![a-z0-9]))www\."
+    r"|@",
+    re.IGNORECASE,
+)
 
 
 class RecordError(ValueError):
