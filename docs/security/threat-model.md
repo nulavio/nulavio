@@ -1,6 +1,6 @@
 # Nulavio threat model
 
-Version: 2026-10-24 (Phase 0). Applies to the Track A preview and to Track B unless noted. Rows marked **(B)** need Track B.
+Scope: the packaged Nulavio browser (Track B) and the source launcher where named. The Track A preview was retired (#464). References to Track A describe the former preview.
 
 ## Scope and honest boundaries
 
@@ -36,13 +36,13 @@ Nulavio defends against threats that **arrive through the web, through extension
 
 ### Trust boundaries (summary; details in [trust-boundaries.md](../architecture/trust-boundaries.md))
 
-TB1 web content ↔ sandboxed content process · TB2 content process ↔ parent process (IPC) · TB3 extension ↔ browser APIs/pages · TB4 browser ↔ native messaging host (process outside the sandbox) · TB5 browser/launcher ↔ filesystem (profile) · TB6 user session ↔ other local processes · TB7 network ↔ browser (TLS) · TB8 update/supply channels ↔ installation.
+TB1 web content ↔ sandboxed content process · TB2 content process ↔ parent process (IPC) · TB3 extension ↔ browser APIs/pages · TB4 browser ↔ native messaging host (process outside the sandbox) · TB5 browser/launcher ↔ filesystem (profile) · TB6 user session ↔ other local processes · TB7 network ↔ browser (TLS) · TB8 update/supply channels ↔ installation · TB9 source launcher or packaged entry point ↔ engine.
 
 ---
 
 ## Scenarios
 
-Each scenario lists: assets · adversary · preconditions · trust boundary · impact · preventive controls · detective controls · limitations · tests · residual risk. "Now" means implemented and verified in the Track A preview.
+Each scenario lists: assets · adversary · preconditions · trust boundary · impact · preventive controls · detective controls · limitations · tests · residual risk. "Now" identifies implemented controls. Each scenario lists the applicable evidence. See [startup by format](hardening.md#startup-by-format) for source-based coverage of the package entry points.
 
 ### S1 — Malicious web page
 
@@ -98,10 +98,10 @@ Each scenario lists: assets · adversary · preconditions · trust boundary · i
 | Preconditions | Unpatched engine bug |
 | Boundary | TB1 → TB2 |
 | Impact | Code execution inside the sandbox; cross-site data only if isolation also fails |
-| Preventive | **Now:** Fission (one site per process), seccomp-bpf syscall filter, user namespace (no filesystem view beyond brokered paths). The source launcher removes sandbox-disabling variables from its child environment. The RPM and DEB entry points pass the session environment to the engine. **Planned (B):** CI gate that rebuilds and ships each security release |
+| Preventive | **Now:** Fission (one site per process), seccomp-bpf syscall filter, user namespace (no filesystem view beyond brokered paths). The source launcher removes sandbox-disabling variables from its child environment. RPM and DEB pass the invoking environment to the engine. Flatpak passes the environment prepared by Flatpak, without the source launcher’s filter. See [startup by format](hardening.md#startup-by-format) and R92 |
 | Detective | Crash reports kept local (no automatic submission); Guard |
 | Limitations | Sandbox escapes exist in the wild periodically |
-| Tests | `test_04_content_processes_are_sandboxed`, `test_env_strips_sandbox_and_remote_knobs` |
+| Tests | `test_04_content_processes_are_sandboxed` (engine), `test_env_strips_sandbox_and_remote_knobs` (launcher); package startup from source inspection |
 | Residual | **Medium.** Patch latency is the main lever |
 
 ### S5 — Sandbox escape
@@ -143,10 +143,10 @@ Each scenario lists: assets · adversary · preconditions · trust boundary · i
 | Preconditions | User downloads and runs a file |
 | Boundary | TB5, then the user |
 | Impact | Local compromise (becomes S13) |
-| Preventive | **Now:** files saved, never auto-opened; Safe Browsing download checks left on in Track A (Track B: page lists only, download reputation is partner-only, see R15); downloads written with mode 0600 (launcher umask). **Planned:** flow E warning for executable types; "show in folder" instead of "open" for scripts and AppImages |
+| Preventive | **Now:** For a recognized program suffix, the downloads panel and Library disable opening the file and default to Show in folder. On completion, the Shell offers Show in folder or Delete if a window in the same browsing mode is available. Safe Browsing provides page lists (download reputation is partner-only, see R15). The source launcher sets umask 077. [Download permissions](hardening.md#download-permissions) depend on the writing engine’s umask, the download path and the destination |
 | Detective | Download history |
-| Limitations | Linux has no Mark-of-the-Web equivalent honoured by all file managers |
-| Tests | `test_07_download_lands_privately` |
+| Limitations | The program check uses the filename. Gecko handles MIME associations separately. Linux has no Mark-of-the-Web equivalent honoured by all file managers |
+| Tests | `test_07_download_lands_privately` checks that group and other permission bits are clear when the harness starts Gecko with umask 077. Shell tests cover program downloads. Package mode examples come from source inspection (R92). |
 | Residual | **Medium** |
 
 ### S8 — Cookie/session leakage
@@ -246,12 +246,12 @@ Each scenario lists: assets · adversary · preconditions · trust boundary · i
 | Assets | A6 |
 | Adversary | T-SUPPLY, T-NET |
 | Preconditions | Unsigned or downgradeable update channel |
-| Boundary | TB8, TB18 (signing in CI), TB19 (build on Blacksmith) |
+| Boundary | TB8, TB9, TB18 (signing in CI), TB19 (build on Blacksmith) |
 | Impact | Malicious engine or extension installed; rollback to a vulnerable version |
-| Preventive | **Now:** engine updates via Fedora's signed RPM repositories; AMO updates over HTTPS and signed; the source launcher removes `MOZ_ALLOW_DOWNGRADE` from its child environment. For RPM and DEB launches the engine applies its downgrade check using the session environment. **Planned (B):** signed RPM repo, metadata expiry, no silent downgrade |
+| Preventive | **Now:** Nulavio’s signed RPM and APT repositories and signed AMO updates over HTTPS. The engine checks whether the profile was used by a newer version. The source launcher removes `MOZ_ALLOW_DOWNGRADE` from its child environment. RPM and DEB pass through their invoking environment and Flatpak passes its sandbox environment. See [update policy](../architecture/update-policy.md) and [startup by format](hardening.md#startup-by-format) |
 | Detective | `doctor` reports engine package ownership |
-| Limitations | The Track A launcher itself is a git checkout (writable by the user) |
-| Tests | `test_env_strips_sandbox_and_remote_knobs` |
+| Limitations | The source checkout is user-writable. Package entry points rely on the engine’s profile downgrade check with the environment it receives (R92). Profile downgrade checks are separate from repository freshness |
+| Tests | `test_env_strips_sandbox_and_remote_knobs` (launcher), `test_signed_repo.sh`, `test_apt_repo.sh`; packaged startup from source inspection |
 | Residual | **Low-medium** |
 
 ### S15 — Third-party extensions stealing credentials

@@ -76,12 +76,12 @@ Address-bar security states: neutral site-info (HTTPS valid) · **"Not secure"**
 
 ## E. Potentially dangerous download
 
-1. Download completes into `~/Downloads` (mode 0600). **No auto-open.**
-2. For executable or installer types (AppImage, `.sh`, `.run`, `.desktop`, `.deb`, `.rpm`, `.flatpakref`, archives containing them), the panel shows a warning with **Show in folder** and **Delete**. There is no "Open" button for them ([mockup](assets/mockups/download-warning.png)).
+1. The file is saved to the selected download directory. Its [permissions](../security/hardening.md#download-permissions) depend on the engine’s umask and the destination.
+2. For a recognized program suffix such as `.AppImage`, `.sh`, `.deb` or `.rpm`, the downloads panel and Library use **Show in folder** as the default action. They disable **Open** and **Always open similar files**.
 3. Safe Browsing verdicts, when present, replace the generic text with the specific reason.
 
-- **Track B (implemented, Nulavio Shell):** when such a download completes, a Nulavio page opens next to it (in a private window for private downloads) with the file name, size and source, the warning, **Show in folder** (primary, focused) and **Delete**, and "Why am I seeing this?". When a verdict says the file is dangerous, the page turns critical: its own headline, the octagon icon in the critical colour, and **Delete file** as the primary, focused action, before Show in folder. There is no Open action. Firefox's downloads API reports every download as safe today, so the critical state shows only once a verdict reaches the API (no download reputation yet, [R15](../security/residual-risks.md)). Patch 0007 also enforces Show in folder / no Open in the native panel and Library, with a program-type status line; native errors and stronger verdicts retain their own paths. Archives are not inspected.
-- **Track A today:** engine downloads panel; files saved privately; Safe Browsing on.
+- **Track B (implemented, Nulavio Shell):** when such a download completes and a window in the same browsing mode is available, the Shell opens a [warning page](assets/mockups/download-warning.png) in that window. It shows the file name, size and source, explains the warning, and offers **Show in folder** (primary, focused) and **Delete**. When a verdict says the file is dangerous, the page turns critical: its own headline, the octagon icon in the critical colour, and **Delete file** as the primary, focused action, before Show in folder. There is no Open action. Firefox's downloads API reports every download as safe today, so the critical state shows only once a verdict reaches the API (no download reputation yet, [R15](../security/residual-risks.md)). Patch 0007 implements the panel and Library actions and the panel’s program-file status line. Classification uses the filename alone. Gecko handles MIME associations separately.
+- **Track A preview:** the engine downloads panel and Safe Browsing page lists.
 
 **UX3C / D-UX18 (2026-10-29).** The native downloads button now adds a generic
 warning triangle while its public/private Downloads API list contains a program
