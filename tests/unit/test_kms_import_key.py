@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -34,8 +35,7 @@ except ModuleNotFoundError:
     rsa = None
 
 
-FAKE_KMS = r"""#!/usr/bin/env python3
-import base64, json, os, sys
+FAKE_KMS = r"""import base64, json, os, sys
 from pathlib import Path
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -90,6 +90,14 @@ else:
 
 
 PASSPHRASE = b"throwaway passphrase, 2026"
+
+
+def write_fake_aws(bin_dir: Path) -> None:
+    code = bin_dir / "aws.py"
+    code.write_text(FAKE_KMS)
+    aws = bin_dir / "aws"
+    aws.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(code))} "$@"\n')
+    aws.chmod(0o700)
 
 
 @requires_gpg("gpgconf")
@@ -167,8 +175,7 @@ class KmsImportKeyTest(unittest.TestCase):
         state.mkdir()
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
-        (bin_dir / "aws").write_text(FAKE_KMS.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
-        (bin_dir / "aws").chmod(0o700)
+        write_fake_aws(bin_dir)
         runtime = self.tmp / "runtime"  # the import keeps its files in XDG_RUNTIME_DIR; a test run may have none
         runtime.mkdir(mode=0o700)
         env = {
@@ -202,8 +209,7 @@ class KmsImportKeyTest(unittest.TestCase):
         state, bin_dir, runtime = self.tmp / "kms-p8", self.tmp / "bin-p8", self.tmp / "runtime-p8"
         for d in (state, bin_dir, runtime):
             d.mkdir(mode=0o700)
-        (bin_dir / "aws").write_text(FAKE_KMS.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
-        (bin_dir / "aws").chmod(0o700)
+        write_fake_aws(bin_dir)
         der = serialization.Encoding.DER
         key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
         p8 = self.tmp / "companion.p8"
@@ -245,8 +251,7 @@ class KmsImportKeyTest(unittest.TestCase):
         state, bin_dir, runtime = self.tmp / "kms-bad", self.tmp / "bin-bad", self.tmp / "runtime-bad"
         for d in (state, bin_dir, runtime):
             d.mkdir(mode=0o700)
-        (bin_dir / "aws").write_text(FAKE_KMS.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
-        (bin_dir / "aws").chmod(0o700)
+        write_fake_aws(bin_dir)
         bad = self.tmp / "bad.p8"
         bad.write_bytes(kik.pkcs8({**numbers, "p": numbers["p"] + 2}))
         bad.chmod(0o600)
@@ -268,8 +273,7 @@ class KmsImportKeyTest(unittest.TestCase):
         state, bin_dir, runtime = self.tmp / "kms-sig", self.tmp / "bin-sig", self.tmp / "runtime-sig"
         for d in (state, bin_dir, runtime):
             d.mkdir(mode=0o700)
-        (bin_dir / "aws").write_text(FAKE_KMS.replace("#!/usr/bin/env python3", f"#!{sys.executable}"))
-        (bin_dir / "aws").chmod(0o700)
+        write_fake_aws(bin_dir)
         p8 = self.tmp / "sig.p8"
         p8.write_bytes(rsa.generate_private_key(public_exponent=65537, key_size=4096).private_bytes(
             serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))  # fmt: skip

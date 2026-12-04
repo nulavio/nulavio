@@ -98,7 +98,7 @@ Each scenario lists: assets · adversary · preconditions · trust boundary · i
 | Preconditions | Unpatched engine bug |
 | Boundary | TB1 → TB2 |
 | Impact | Code execution inside the sandbox; cross-site data only if isolation also fails |
-| Preventive | **Now:** Fission (one site per process), seccomp-bpf syscall filter, user namespace (no filesystem view beyond brokered paths), no sandbox-disabling env vars (stripped by the launcher). **Planned (B):** CI gate that rebuilds and ships each security release |
+| Preventive | **Now:** Fission (one site per process), seccomp-bpf syscall filter, user namespace (no filesystem view beyond brokered paths). The source launcher removes sandbox-disabling variables from its child environment. The RPM and DEB entry points pass the session environment to the engine. **Planned (B):** CI gate that rebuilds and ships each security release |
 | Detective | Crash reports kept local (no automatic submission); Guard |
 | Limitations | Sandbox escapes exist in the wild periodically |
 | Tests | `test_04_content_processes_are_sandboxed`, `test_env_strips_sandbox_and_remote_knobs` |
@@ -204,7 +204,7 @@ Each scenario lists: assets · adversary · preconditions · trust boundary · i
 | Boundary | TB6 (there is no boundary between same-user processes on a default desktop) |
 | Impact | Theft of cookies/sessions, saved passwords (if no Primary Password, or after capturing it), extension injection (E8: sideloaded XPIs auto-enable), pref tampering |
 | Preventive | Data minimisation: recommend an external vault (KeePassXC locks; Proton/Bitwarden time out) over engine-stored passwords; recommend a Primary Password if the engine store is used; profile 0700 (protects from *other* users only). **Planned:** short session lifetimes for sensitive sites (container + clear on close) |
-| Detective | **Now:** Guard detects weakened security prefs before launch; doctor lists unpinned extensions; **Guard at run time (Track B)** reports changes made outside the browser since the last run: extensions, protective settings, certificate authorities, security modules, native-messaging hosts and their programs, policies, `user.js`, search engines ([hardening](hardening.md#guard-at-run-time-what-it-catches-and-how-it-can-be-bypassed)) |
+| Detective | **Now:** the source launcher audits security preferences before opening a profile; doctor lists unpinned extensions; **Guard at run time (Track B)** reports changes made outside the browser since the last run: extensions, protective settings, certificate authorities, security modules, native-messaging hosts and their programs, policies, `user.js`, search engines ([hardening](hardening.md#guard-at-run-time-what-it-catches-and-how-it-can-be-bypassed)) |
 | Limitations | **Fundamental.** Detection can be bypassed by malware that also edits Nulavio's state. Sandboxing the browser does not stop malware outside the sandbox from reading the browser's files |
 | Tests | Guard unit tests; `test_10_guard_refuses_test_profile`; `test_guard` (tampered closed profile on the real engine) |
 | Residual | **High. Out of scope for prevention; documented in [residual-risks](residual-risks.md)** |
@@ -248,7 +248,7 @@ Each scenario lists: assets · adversary · preconditions · trust boundary · i
 | Preconditions | Unsigned or downgradeable update channel |
 | Boundary | TB8, TB18 (signing in CI), TB19 (build on Blacksmith) |
 | Impact | Malicious engine or extension installed; rollback to a vulnerable version |
-| Preventive | **Now:** engine updates via Fedora's signed RPM repositories; AMO updates over HTTPS and signed; launcher removes `MOZ_ALLOW_DOWNGRADE` (keeps profile-downgrade protection). **Planned (B):** signed RPM repo, metadata expiry, no silent downgrade |
+| Preventive | **Now:** engine updates via Fedora's signed RPM repositories; AMO updates over HTTPS and signed; the source launcher removes `MOZ_ALLOW_DOWNGRADE` from its child environment. For RPM and DEB launches the engine applies its downgrade check using the session environment. **Planned (B):** signed RPM repo, metadata expiry, no silent downgrade |
 | Detective | `doctor` reports engine package ownership |
 | Limitations | The Track A launcher itself is a git checkout (writable by the user) |
 | Tests | `test_env_strips_sandbox_and_remote_knobs` |

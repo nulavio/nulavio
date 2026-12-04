@@ -59,6 +59,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -79,6 +80,7 @@ from test_openpgp_sign import FAKE_AWS, secret_numbers, spki  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import networking_fixture  # noqa: E402
+from child_env import child_env  # noqa: E402
 from gpg_tool import require, requires_gpg  # noqa: E402
 from verify_firefox_release import SIGNING_SUBKEYS  # noqa: E402
 
@@ -158,7 +160,7 @@ APT = textwrap.dedent(
     """\
     import json, os, sys
     from pathlib import Path
-    tool, args = Path(sys.argv[0]).name, sys.argv[1:]
+    tool, args = Path(sys.argv[0]).stem, sys.argv[1:]
     with open(os.environ["STUB_LOG"], "a") as log:
         log.write(json.dumps([tool, *args]) + "\\n")
     fails = os.environ.get("STUB_APT_FAILS", "archive")
@@ -229,8 +231,36 @@ SIGNER = textwrap.dedent(
 
 
 def script(path: Path, body: str) -> None:
-    path.write_text(f"#!{PYTHON} -I\n{body}" if not body.startswith("#!") else body)
+    if not body.startswith("#!"):
+        code = path.with_name(f"{path.name}.py")
+        code.write_text(body)
+        # The kernel splits a shebang at whitespace, so let the shell quote the Python path.
+        body = f'#!/bin/sh\nexec {shlex.quote(PYTHON)} -I {shlex.quote(str(code))} "$@"\n'
+    path.write_text(body)
     path.chmod(0o755)
+
+
+class StandInScriptTest(unittest.TestCase):
+    def test_apt_stand_in_runs_with_a_spaced_python_path(self):
+        with tempfile.TemporaryDirectory(prefix="nulavio stubs-") as tmp:
+            python = Path(tmp) / "python's path"
+            python.symlink_to(sys.executable)
+            log = Path(tmp) / "calls.log"
+            apt = Path(tmp) / "apt-get"
+            with mock.patch(f"{__name__}.PYTHON", str(python)):
+                script(apt, APT)
+            args = ["-o", "option with spaces", "update"]
+            run = subprocess.run(
+                [str(apt), *args],
+                env=child_env({"STUB_LOG": str(log), "STUB_APT_FAILS": "archive"}),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Failed to fetch", run.stderr)
+            self.assertEqual(json.loads(log.read_text()), ["apt-get", *args])
 
 
 class Stubs:
@@ -297,7 +327,7 @@ class SignAptRepoTest(AptCalls, unittest.TestCase):
         (tmp / "kms.json").write_text(json.dumps({"n": n, "d": d, "spki": base64.b64encode(spki(n, e)).decode()}))
         aws = tmp / "aws" / "bin"
         aws.mkdir(parents=True)
-        script(aws / "aws", f"#!{PYTHON} -I\n{FAKE_AWS.split(chr(10), 1)[1]}")
+        script(aws / "aws", FAKE_AWS.partition("\n")[2])
         script(aws / "python3", SIGNER)
         cls.packages = tmp / "packages"
         cls.packages.mkdir()
@@ -611,7 +641,6 @@ class CheckPublishedTest(AptCalls, unittest.TestCase):
     def setUpClass(cls):
         cls.stubs = Stubs("nulavio-published-protections-")
         script(cls.stubs.bin / "curl", textwrap.dedent(f"""\
-            #!{PYTHON} -I
             import os, shutil, sys
             target = sys.argv[sys.argv.index("-o") + 1]
             dnf = any(arg.endswith("/rpm/nulavio.repo") for arg in sys.argv)

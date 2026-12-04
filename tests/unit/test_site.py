@@ -338,6 +338,14 @@ class SiteTest(unittest.TestCase):
                     self.assertTrue(ref.startswith("/"), "from this origin, by an absolute path")
                     self.assertIn(ref.lstrip("/"), self.files)
 
+    def test_every_page_uses_the_multisize_brand_favicon(self):
+        expected = [{"rel": "icon", "href": "/favicon.ico"}]
+        self.assertIn("favicon.ico", self.files)
+        for page in sorted(f for f in self.files if f.endswith(".html")):
+            with self.subTest(page=page):
+                icons = [node.attrs for node in self.tree(page).all("link") if "icon" in (node.attrs.get("rel") or "").split()]
+                self.assertEqual(icons, expected)
+
     def test_security_headers(self):
         headers = (self.out / "_headers").read_text(encoding="utf-8")
         csp = re.search(r"Content-Security-Policy: (.+)", headers).group(1)
@@ -1615,6 +1623,17 @@ class SiteTest(unittest.TestCase):
             with self.subTest(page=page):
                 self.assertIn(["cmp"], classes)
                 self.assertIn(["scroll-hint"], classes)
+
+    def test_full_comparison_releases_its_screen_widths_in_print(self):
+        rules = css_rules(self.read("assets/site.css"))
+        printed = {selector: declarations for media, selector, declarations in rules if media == "@media print"}
+        self.assertEqual(printed.get(".cmp", {}).get("min-width"), "0")
+        self.assertEqual(printed.get(".cmp", {}).get("table-layout"), "fixed")
+        cells = printed.get(".cmp td, .cmp th[scope]", {})
+        self.assertEqual(cells.get("min-width"), "0")
+        self.assertEqual(cells.get("width"), "auto")
+        headings = printed.get(".cmp tbody th, .cmp thead th:first-child", {})
+        self.assertEqual(headings.get("position"), "static")
 
     def test_comparison_names_the_browsers_and_its_date(self):
         for page in LANDING:
