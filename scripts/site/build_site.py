@@ -96,7 +96,6 @@ ASSETS = {
     "assets/nulavio-lockup-horizontal-on-dark.svg": Path("docs/brand/assets/logo/nulavio-lockup-horizontal-on-dark.svg"),
     "assets/nulavio-tile.svg": Path("docs/brand/assets/logo/nulavio-tile.svg"),
     "assets/favicon.svg": Path("docs/brand/assets/favicon/favicon.svg"),
-    "assets/favicon-small.ico": Path("docs/brand/assets/favicon/favicon-small.ico"),
     "favicon.ico": Path("docs/brand/assets/favicon/favicon.ico"),
 }
 # Page -> capture locale (manifest figures are per locale).

@@ -339,12 +339,8 @@ class SiteTest(unittest.TestCase):
                     self.assertIn(ref.lstrip("/"), self.files)
 
     def test_every_page_uses_the_multisize_brand_favicon(self):
-        expected = [
-            {"rel": "icon", "href": "/assets/favicon-small.ico", "media": "(max-resolution: 1.5dppx)"},
-            {"rel": "icon", "href": "/favicon.ico", "media": "(resolution > 1.5dppx)"},
-        ]
-        for icon in expected:
-            self.assertIn(icon["href"].lstrip("/"), self.files)
+        expected = [{"rel": "icon", "href": "/favicon.ico"}]
+        self.assertIn("favicon.ico", self.files)
         for page in sorted(f for f in self.files if f.endswith(".html")):
             with self.subTest(page=page):
                 icons = [node.attrs for node in self.tree(page).all("link") if "icon" in (node.attrs.get("rel") or "").split()]
