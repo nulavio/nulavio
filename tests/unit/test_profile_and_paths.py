@@ -30,6 +30,8 @@ from nulavio_launcher import engine as engine_mod  # noqa: E402
 from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import sodium  # noqa: E402
 
+LOCK_FIXTURE_NOW = 1_800_000_000
+
 
 def without_libsodium(test):
     """For a test of `nulavio vault` on plain profiles, which uses no cryptography: it runs on a machine without
@@ -641,6 +643,7 @@ class ProfileTest(TempHome):
         no exec since (a fork server's child); an engine started from a command line was not."""
         lock = Path(self._tmp.name) / "lock"
         lock.touch()
+        os.utime(lock, (LOCK_FIXTURE_NOW - 120,) * 2)
         cmdline = b"\0".join(os.fsencode(arg) for arg in argv) + b"\0"
         real = Path.read_bytes
         real_readlink = os.readlink
@@ -660,8 +663,7 @@ class ProfileTest(TempHome):
             return real_stat(path, *args, **kwargs)
 
         with (
-            mock.patch.object(profile, "_started_after", return_value=True),
-            mock.patch.object(profile, "_start_time", return_value=time.time() - 60),
+            mock.patch.object(profile, "_start_time", return_value=LOCK_FIXTURE_NOW - 60),
             mock.patch.object(profile, "_forked_without_exec", return_value=forked),
             mock.patch.object(os, "readlink", readlink),
             mock.patch.object(os, "stat", stat),
@@ -725,6 +727,8 @@ class ProfileTest(TempHome):
         # This profile's lock names the process too, and is as recent: only the comparison of the folders as files
         # tells a link to this folder, or another spelling of it, from another profile's (#1074 review).
         (mine / "lock").symlink_to("127.0.0.1:+4242")
+        for folder in (mine, other):
+            os.utime(folder / "lock", (LOCK_FIXTURE_NOW,) * 2, follow_symlinks=False)
         (base / "alias").symlink_to(mine)
         engine = "/usr/lib64/nulavio/nulavio-bin"
         another = {
@@ -766,6 +770,7 @@ class ProfileTest(TempHome):
         third = base / "third"
         third.mkdir()
         (third / "lock").symlink_to("127.0.0.1:+5353")
+        os.utime(third / "lock", (LOCK_FIXTURE_NOW,) * 2, follow_symlinks=False)
         (base / "retargeted").symlink_to(third)
         installed = base / "my -contentproc build" / "nulavio-bin"
         installed.parent.mkdir()
@@ -821,7 +826,7 @@ class ProfileTest(TempHome):
         stale = base / "stale"
         stale.mkdir()
         (stale / "lock").symlink_to("127.0.0.1:+4242")
-        made = time.time() - 3600  # an hour ago; the process started a minute ago
+        made = LOCK_FIXTURE_NOW - 3600  # an hour ago; the process started a minute ago
         os.utime(stale / "lock", (made, made), follow_symlinks=False)
         with self.subTest("another profile's stale lock"):
             self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(stale)], mine))
@@ -831,6 +836,8 @@ class ProfileTest(TempHome):
         elsewhere.mkdir()
         # Its own engine's lock, as recent: this profile's lock (the PID), read with that one's time, would pass.
         (elsewhere / "lock").symlink_to("127.0.0.1:+5353")
+        for folder in (mine, elsewhere):
+            os.utime(folder / "lock", (LOCK_FIXTURE_NOW,) * 2, follow_symlinks=False)
         alias = base / "alias"
         alias.symlink_to(elsewhere)
         real_samefile, real_fstat = os.path.samefile, os.fstat
@@ -863,7 +870,7 @@ class ProfileTest(TempHome):
         # the wall clock's time, so after a step back a new one can be older than the one it replaces. One of the same
         # time, to the nanosecond, is another lock still (its inode): kept too, as any change.
         real_readlink = os.readlink
-        recent = time.time()
+        recent = LOCK_FIXTURE_NOW
         replacements = {
             "a stale lock that names it, replaced after its PID is read": (False, ("4242", made), ("5353", recent)),
             "a recent lock, replaced before its PID is read by a stale one": (True, ("5353", recent), ("4242", made)),

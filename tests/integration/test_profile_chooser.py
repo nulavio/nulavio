@@ -739,42 +739,61 @@ class ProfileChooserTest(unittest.TestCase):
             # As bytes: the process's own name need not be UTF-8; what follows it is ASCII (field 3 first).
             return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
 
-        def of_this_engine(pid: int) -> bool:
+        def of_this_engine(parent: int) -> bool:
             # Its parent, or the fork server's child's parent, up to this session's engine (#1074 review): a child
             # of another browser could be older than the lock.
             for _ in range(8):
-                pid = int(stat_fields(pid)[1])  # field 4, the parent
-                if pid == engine_pid:
+                if parent == engine_pid:
                     return True
-                if pid <= 1:
+                if parent <= 1:
                     return False
+                parent = int(stat_fields(parent)[1])  # field 4, the parent
             return False
 
-        def content_process(entry: Path) -> bool:
+        def content_start_ticks(entry: Path, retitled_only: bool) -> str | None:
             try:
+                fields = stat_fields(int(entry.name))
+                if fields[0] in {"Z", "X", "x"}:
+                    return None
                 exe = Path(os.readlink(entry / "exe")).name
-                argv = (entry / "cmdline").read_bytes().replace(b"\0", b" ").split()
-                return exe in profile.ENGINE_NAMES and b"-contentproc" in argv and of_this_engine(int(entry.name))
+                cmdline = (entry / "cmdline").read_bytes().rstrip(b"\0")
+                if retitled_only and b"\0" in cmdline:
+                    return None
+                argv = cmdline.replace(b"\0", b" ").split()
+                if exe in profile.ENGINE_NAMES and b"-contentproc" in argv and of_this_engine(int(fields[1])):
+                    return fields[19]  # field 22, the start ticks
             except (OSError, ValueError, IndexError):
-                return False  # gone since it was listed, or not ours
+                pass  # gone since it was listed, or not ours
+            return None
 
-        children = [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit() and content_process(entry)]
-        self.assertTrue(children, "the engine runs no content process")
-        self.assertEqual(readings(children[0], before()), (False, False), "a browser's child process")
-        self.assertTrue(Path(f"/proc/{children[0]}").exists(), "the content process ended while it was read")
+        def live_child_readings(retitled_only: bool = False) -> tuple[bool, bool] | None:
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                ticks = content_start_ticks(entry, retitled_only)
+                if ticks is None:
+                    continue
+                pid = int(entry.name)
+                result = readings(pid, before())
+                try:
+                    fields = stat_fields(pid)
+                    if fields[0] not in {"Z", "X", "x"} and fields[19] == ticks:
+                        return result
+                except (OSError, ValueError, IndexError):
+                    continue  # reaped between the two readers, or before the final stat
+            return None
+
+        self.assertEqual(
+            harness.wait_until(live_child_readings, timeout=10), (False, False), "a live browser child across both readings"
+        )
 
         # #1074 round 2: a fork server's child is retitled to one string, which must start with its own executable's
         # path for either reader to take it for a child. The fork server is on by default on Linux.
-        def retitled(pid: int) -> bool:
-            try:
-                return b"\0" not in Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0")
-            except OSError:
-                return False
-
-        forked = [pid for pid in children if retitled(pid)]
-        self.assertTrue(forked, "no fork server's child among the engine's content processes")
-        self.assertEqual(readings(forked[0], before()), (False, False), "a fork server's child")
-        self.assertTrue(Path(f"/proc/{forked[0]}").exists(), "the content process ended while it was read")
+        self.assertEqual(
+            harness.wait_until(lambda: live_child_readings(retitled_only=True), timeout=10),
+            (False, False),
+            "a live fork server child across both readings",
+        )
         other = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
