@@ -229,10 +229,17 @@ class WrapTest(unittest.TestCase):
         options = args[: args.index("--")]
         return [(a, options[i + 1], options[i + 2]) for i, a in enumerate(options) if a.endswith("bind")]
 
-    def visible_folder(self) -> tuple[Path, tuple[str, ...]]:
+    def absolute_setting_root(self) -> Path:
+        # Some layouts need an absolute XDG setting. Give those a plain prefix so these tests exercise the mount
+        # layout even when the resolved TMPDIR cannot round-trip through user-dirs.dirs.
+        folder = Path(tempfile.mkdtemp(prefix="nv-confine-xdg-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        return folder
+
+    def visible_folder(self, *, absolute_setting: bool = False) -> tuple[Path, tuple[str, ...]]:
         # A folder that stays visible inside, and EMPTY_DIRS without the one holding it. Never in /home, which confined
         # mode always hides, wherever $TMPDIR is (no skip, I12).
-        parent = Path("/tmp") if self.tmp.resolve().is_relative_to("/home") else self.tmp
+        parent = Path("/tmp") if absolute_setting or self.tmp.is_relative_to("/home") else self.tmp
         folder = Path(tempfile.mkdtemp(prefix="nv-confine-srv-", dir=parent))
         self.addCleanup(shutil.rmtree, folder, True)
         shown = tuple(f for f in confine.EMPTY_DIRS if not folder.resolve().is_relative_to(Path(f).resolve()))
@@ -371,20 +378,21 @@ class WrapTest(unittest.TestCase):
     def test_a_visible_home_link_keeps_a_downloads_folder_outside_the_home_at_itself(self):
         # Independent check of round 2 on #950: XDG_DOWNLOAD_DIR may be an absolute path outside $HOME. With a home
         # link that is there inside, that folder is bound at itself, not rewritten from the resolved home.
-        srv, shown = self.visible_folder()
+        srv, shown = self.visible_folder(absolute_setting=True)
         linked = srv / "u"
         linked.symlink_to(self.home)
         elsewhere = srv / "elsewhere-dl"
         (self.home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{elsewhere}"\n')
+        self.assertEqual(confine.download_dir(linked), elsewhere)
         with mock.patch.object(confine, "EMPTY_DIRS", shown):
             args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine, home=linked,
                                 binary="/usr/bin/bwrap")  # fmt: skip
         real = str(elsewhere.resolve())
         self.assertEqual(self.binds(args)[-1], (real, real))
 
-    def hidden_home_link(self) -> tuple[Path, Path]:
+    def hidden_home_link(self, parent: Path | None = None) -> tuple[Path, Path]:
         # $HOME a link in a folder hidden inside (`users` stands in for /home), as in #722.
-        users = self.tmp / "users"
+        users = (parent or self.tmp) / "users"
         users.mkdir()
         linked = users / "u"
         linked.symlink_to(self.home)
@@ -412,7 +420,7 @@ class WrapTest(unittest.TestCase):
         (self.home / ".config/fontconfig").mkdir(parents=True, exist_ok=True)  # a setting that would get a copy
         engine = self.home / "eng"
         engine.mkdir()
-        downloads = self.tmp / "dl"
+        downloads = self.absolute_setting_root() / "dl"
         downloads.mkdir()
         (self.tmp / "profiles-disk/p").mkdir(parents=True)
         (self.tmp / "plink").symlink_to(self.tmp / "profiles-disk")
@@ -426,6 +434,7 @@ class WrapTest(unittest.TestCase):
                 linked.symlink_to(self.home)
                 (self.home / ".config/user-dirs.dirs").write_text(setting)
                 try:
+                    self.assertEqual(confine.download_dir(linked), downloads if setting else linked / "Downloads")
                     args = confine.wrap(["/engine/nulavio"], profile_dir=profile, engine_dir=engine, home=linked,
                                         binary="/usr/bin/bwrap")  # fmt: skip
                 finally:
@@ -436,13 +445,15 @@ class WrapTest(unittest.TestCase):
         # OpenCodeReview round 3 on #950: XDG_DOWNLOAD_DIR="/home/u/.fonts/Downloads" (as given) started on main, with
         # binds at both paths. It is bound writable over the read-only copy of ~/.fonts at $HOME too, as at the
         # resolved home, and not refused as a path through a link into it. So is "$HOME/.fonts/Downloads".
-        _, linked = self.hidden_home_link()
         (self.home / ".fonts/Downloads").mkdir(parents=True)
         home = self.home.resolve()
         real = str(home / ".fonts/Downloads")
-        for setting in (f"{linked}/.fonts/Downloads", "$HOME/.fonts/Downloads"):
+        _, linked = self.hidden_home_link(self.absolute_setting_root())
+        downloads = linked / ".fonts/Downloads"
+        for setting in (str(downloads), "$HOME/.fonts/Downloads"):
             with self.subTest(setting):
                 (self.home / ".config/user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{setting}"\n')
+                self.assertEqual(confine.download_dir(linked), downloads)
                 args = confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=self.engine,
                                     home=linked, binary="/usr/bin/bwrap")  # fmt: skip
                 triples = self.triples(args)
@@ -705,7 +716,8 @@ class WrapTest(unittest.TestCase):
         # OCR on #779: a hidden folder under a linked parent (/var/tmp with /var a link) is emptied where the link
         # leads, since the link is still there inside. An engine or Downloads folder bound over that real place
         # would show it again, though it does not hold the folder as spelled.
-        real, link = self.tmp / "var-real", self.tmp / "var-link"
+        root = self.absolute_setting_root()
+        real, link = root / "var-real", root / "var-link"
         (real / "tmp").mkdir(parents=True)
         link.symlink_to(real)
         dirs = self.home / ".config/user-dirs.dirs"
@@ -715,6 +727,7 @@ class WrapTest(unittest.TestCase):
                 dirs.unlink(missing_ok=True)
                 if downloads is not None:
                     dirs.write_text(f'XDG_DOWNLOAD_DIR="{downloads}"\n')
+                    self.assertEqual(confine.download_dir(self.home), downloads)
                 with self.assertRaises(confine.ConfineError) as refused:
                     confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=engine, home=self.home,
                                  binary="/usr/bin/bwrap")  # fmt: skip
@@ -775,11 +788,13 @@ class WrapTest(unittest.TestCase):
         (users / ".local/share/p").mkdir(parents=True)
         (self.tmp / "home-link").symlink_to("var/home")
         bound = [users.resolve() / ".local/share/p"]  # the resolved path, bound writable at itself
-        self.assertIsNone(confine.seen_inside(self.tmp / "home-link/u/.local/share/p", [users], [], bound))
-        with self.assertRaisesRegex(confine.ConfineError, "would lead to .* not to the folder put back writable"):
-            confine.seen_inside(self.tmp / "home-link/u/.local/share/p", [users])  # nothing bound there
+        profile = self.tmp / "home-link/u/.local/share/p"
+        self.assertIsNone(confine.seen_inside(profile, [users], [], bound))
+        with self.assertRaises(confine.ConfineError) as refused:
+            confine.seen_inside(profile, [users])  # nothing bound there
+        self.assertIn(f"{profile} would lead to {bound[0]}, not to the folder put back writable", str(refused.exception))
         with self.assertRaisesRegex(confine.ConfineError, "puts back read-only"):
-            confine.seen_inside(self.tmp / "home-link/u/.local/share/p", [users], [users / ".local"], bound)
+            confine.seen_inside(profile, [users], [users / ".local"], bound)
         (self.tmp / "disk").mkdir()
         (users / "Downloads").symlink_to(self.tmp / "disk")
         self.assertEqual(confine.seen_inside(self.tmp / "home-link/u/Downloads", [users]), users / "Downloads")
@@ -827,7 +842,7 @@ class WrapTest(unittest.TestCase):
              self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
             confine.seen_inside(self.home / "Downloads", [self.tmp / "elsewhere"], [], [disk.resolve()], "Downloads")
         message = str(refused.exception)
-        self.assertIn(str(self.home / "Downloads"), message)
+        self.assertIn(str(self.home / "Downloads").replace("\n", r"\n"), message)
         self.assertIn("Permission denied", message)
         self.assertNotIn("\n", message)
 
@@ -876,7 +891,7 @@ class WrapTest(unittest.TestCase):
                          self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
                         self.wrap()
                     message = str(refused.exception)
-                    self.assertIn(str(target), message)
+                    self.assertIn(str(target).replace("\n", r"\n"), message)
                     self.assertTrue(message.startswith("not starting: "), message)
                     self.assertNotIn("\n", message)
         # In seen_inside()'s own walk: the hidden folder a link is in loops when it is resolved.
@@ -893,7 +908,7 @@ class WrapTest(unittest.TestCase):
         with mock.patch.object(Path, "resolve", autospec=True, side_effect=looping), \
              self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
             confine.seen_inside(self.home / "Downloads", [self.home], [], [disk.resolve()], "Downloads")
-        self.assertIn(str(self.home), str(refused.exception))
+        self.assertIn(str(self.home).replace("\n", r"\n"), str(refused.exception))
 
     def test_a_real_symlink_loop_is_refused_on_every_python_version(self):
         # #976 round 1: from Python 3.13 a non-strict resolve() returns a looping path without raising, so a loop in
@@ -904,10 +919,10 @@ class WrapTest(unittest.TestCase):
         with self.assertRaises(confine.ConfineError) as refused:
             confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=loop, home=self.home,
                          binary="/usr/bin/bwrap")  # fmt: skip
-        self.assertIn(f"the engine's folder {loop}", str(refused.exception))
+        self.assertIn(f"the engine's folder {loop}".replace("\n", r"\n"), str(refused.exception))
         with self.assertRaises(confine.ConfineError) as refused:
             confine.seen_inside(loop / "Downloads", [self.home], [], [], "Downloads")
-        self.assertIn(f"the Downloads folder {loop / 'Downloads'}", str(refused.exception))
+        self.assertIn(f"the Downloads folder {loop / 'Downloads'}".replace("\n", r"\n"), str(refused.exception))
         # A missing part is still resolved as before: a Downloads folder not made yet, a link to an unplugged disk.
         (self.tmp / "unplugged-link").symlink_to(self.tmp / "unplugged/Downloads")
         self.assertEqual(confine._resolved(self.tmp / "unplugged-link"), self.tmp / "unplugged/Downloads")
