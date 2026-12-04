@@ -36,7 +36,7 @@
   </picture>
 </p>
 
-Nulavio is an open-source desktop browser for Linux, built from Mozilla's signature-verified Firefox source. It blocks trackers from the first launch and ads once uBlock Origin has installed itself and loaded its lists, keeps each part of your life in its own profile and encrypts the profiles you protect. There is no telemetry and no Nulavio account, and on its own the browser contacts no Nulavio server.
+Nulavio is an open-source desktop browser for Linux, built from Mozilla's signature-verified Firefox source. The engine’s Strict tracking protection is active from the first launch. uBlock Origin installs itself and adds ad and tracker filtering once its lists are loaded. Nulavio keeps each part of your life in its own profile and encrypts the profiles you protect. There is no telemetry and no Nulavio account, and on its own the browser contacts no Nulavio server.
 
 ## Highlights
 
