@@ -67,8 +67,10 @@ class DnsChoiceTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         try:
-            cls.session.cleanup()
-            cls.doh.stop()
+            try:
+                cls.session.cleanup()
+            finally:
+                cls.doh.stop()
         finally:
             cls.tmp.cleanup()
 
