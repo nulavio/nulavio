@@ -866,13 +866,14 @@ class ImmersiveTest(unittest.TestCase):
                     self.m.chrome("Services.prefs.setIntPref('ui.systemUsesDarkTheme', arguments[0]);", [dark])
                     self.m.chrome(AWAY + "gBrowser.selectedBrowser.focus();")
                     parts(False, False)
-                    # The tab list alone, by the pointer at the edge: right under the band.
+                    # The tab list alone, by the pointer at the edge.
                     self.m.chrome(EDGE)
                     alone = parts(False, True)
                     self.assertLessEqual(alone["band"]["bottom"], alone["tabs"]["top"] + 1, alone)
-                    # The toolbar too, by the keyboard: the list moves under it, and neither covers the other.
+                    # The toolbar too, by the keyboard: the same list target stays put (#1198).
                     self.m.chrome("document.getElementById('Browser:OpenLocation').doCommand();")
                     both = parts(True, True)
+                    self.assertEqual(alone["tabs"]["top"], both["tabs"]["top"], both)
                     self.assertFalse(overlap(both["toolbar"], both["tabs"]), both)
                     self.assertLessEqual(both["toolbar"]["bottom"], both["tabs"]["top"] + 1, both)
                     # The toolbar alone: the list goes; back on the page, the toolbar goes too.
@@ -1251,7 +1252,7 @@ class ImmersiveTest(unittest.TestCase):
                         frames = journey("across", [page, (w // 4, h - 40), (w - 40, 80), page])
                         check(where + ", across the page", frames, panel != "none", False, False)
                         # Out of the toolbar and back while it is held (back after about 0.2 s), then out and back
-                        # while it leaves (about 0.7 s: past the 0.6 s hold, inside the 0.18 s exit), then away.
+                        # after the return interval (about 0.7 s), then away.
                         frames = journey(
                             "back-in",
                             [
@@ -1799,6 +1800,54 @@ class ImmersiveTest(unittest.TestCase):
         self.assertTrue(
             harness.wait_until(lambda: self.m.chrome(state) == {"moving": False, "pointer": "auto"}, 5), self.m.chrome(state)
         )
+
+    def test_31_grazing_the_band_and_returning_to_the_address_field(self):
+        """#1198: a brief visit gives the page its pixels back. After using the toolbar, the
+        same field takes the returning pointer without another trip to the band."""
+        self.rest_pointer()
+        self.assertTrue(harness.wait_until(lambda: not self.window()["toolbar"] and self.m.chrome(STILL), 5))
+        self.m.set_context("chrome")
+        try:
+            result = self.m.execute_async("""
+                const done = arguments[arguments.length - 1];
+                const nav = document.getElementById("nav-bar");
+                const move = (x, y) => window.synthesizeMouseEvent("mousemove", x, y, {}, {});
+                const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+                const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+                (async () => {
+                  const x = Math.round(innerWidth / 2), page = Math.round(innerHeight / 2);
+                  move(x, 2);
+                  await frame();
+                  await frame();
+                  const grazed = +getComputedStyle(nav).opacity;
+                  const navBox = nav.getBoundingClientRect();
+                  const navY = Math.round(navBox.top + navBox.height / 2);
+                  move(x, page);
+                  const pageHit = document.elementFromPoint(x, navY) === gBrowser.selectedBrowser;
+                  await wait(200);
+                  const faded = +getComputedStyle(nav).opacity;
+                  move(x, 2);
+                  await wait(240);
+                  const field = gURLBar.inputField.getBoundingClientRect();
+                  const y = Math.round(field.top + field.height / 2);
+                  const takesPointer = () => gURLBar.contains(document.elementFromPoint(x, y));
+                  move(x, y);
+                  const fieldBefore = takesPointer();
+                  move(x, page);
+                  await wait(100);
+                  move(x, y);
+                  await frame();
+                  const fieldAfter = takesPointer();
+                  move(x, page);
+                  done({grazed, pageHit, faded, fieldBefore, fieldAfter});
+                })();
+            """)
+        finally:
+            self.m.set_context("content")
+        self.assertGreater(result["grazed"], 0, result)
+        self.assertTrue(result["pageHit"], result)
+        self.assertLessEqual(result["faded"], 0.05, result)
+        self.assertTrue(result["fieldBefore"] and result["fieldAfter"], result)
 
     def apply_preset(self, preset: str):
         layout = f"const d = arguments[arguments.length - 1]; {LAYOUT}.apply(window, arguments[0]).then(d, e => d(String(e)));"
