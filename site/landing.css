@@ -81,7 +81,7 @@ a { color: inherit; }
 
 .text-link {
   color: var(--nv-color-text-primary); font-weight: var(--nv-font-weight-medium);
-  text-decoration: underline; text-decoration-color: var(--hairline);
+  text-decoration: underline; text-decoration-color: var(--nv-color-text-muted);
   text-underline-offset: 0.3em; text-decoration-thickness: 1px;
 }
 .text-link:hover { text-decoration-color: currentColor; }
@@ -555,29 +555,18 @@ select.field { appearance: auto; }
   /* The stacked window is at its true size here. Cut one pixel below its second statement row. */
   .hero-shot { height: 421px; }
 }
-/* From 960 px the stacked window is close to its true size, so the stage's floor follows its width: it cuts
-   the statement on the line under its second row, never through a row. */
-@media (min-width: 960px) and (max-width: 1099px) {
+/* Between 520 and 960 px the floor follows the column's width, so a classic scrollbar does not move the cut.
+   It moves up a row line at 660, 720 and 800 px, cutting under the fifth, fourth, third and second rows
+   (541, 501, 461 and 421 of the capture). The upper bound of each range is the start of the next one. */
+@media (520px <= width < 960px) { .hero-water-inner { container-type: inline-size; } }
+@media (520px <= width < 660px) { .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3960); } }
+@media (660px <= width < 720px) { .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3668); } }
+@media (720px <= width < 800px) { .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3375); } }
+@media (800px <= width < 960px) { .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3082); } }
+/* From 960 px the stacked window approaches its true size. The floor keeps the second row's cut. */
+@media (960px <= width < 1100px) {
   .hero-shot { height: calc(min((100vw - var(--gutter)) / 0.7525, 1366px) * 0.3082); }
 }
-/* From 520 to 599 px the window is 660 to 760 px wide, so a flat 300 px floor crossed a row at some widths; the
-   floor follows the width there too and cuts on the line under the statement's fifth row (541 of 768 css px of
-   the capture, as the flat floor did at 600 px). The width is the column's (a container), not 100vw, so a
-   classic scrollbar does not move the cut. */
-@media (min-width: 520px) and (max-width: 599px) {
-  .hero-water-inner { container-type: inline-size; }
-  .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3960); }
-}
-/* From 600 to 959 px the window grows from 760 to 1218 px, so a flat 300 px floor crossed a row at about one
-   width in three. The floor follows the column's width here as well, and moves up one row line at 660,
-   720 and 800 px, which keeps the stage 294 to 375 px tall: it cuts under the fifth row, the fourth, the third,
-   then the second (541, 501, 461 and 421 of the capture), where the rule from 960 px takes over at the same
-   height. */
-@media (min-width: 600px) and (max-width: 959px) { .hero-water-inner { container-type: inline-size; } }
-@media (min-width: 600px) and (max-width: 659px) { .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3960); } }
-@media (min-width: 660px) and (max-width: 719px) { .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3668); } }
-@media (min-width: 720px) and (max-width: 799px) { .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3375); } }
-@media (min-width: 800px) and (max-width: 959px) { .hero-shot { height: calc((100cqw + var(--gutter)) / 0.7525 * 0.3082); } }
 
 @media (max-height: 819px) { .top-inner { min-height: 64px; } }
 
@@ -617,7 +606,7 @@ select.field { appearance: auto; }
 
 /* Phones: the window's top-left corner at its true size (never enlarged): the band and the tab list,
    every word whole; the crop ends left of the address bar and runs off the right edge like the wide one. */
-@media (max-width: 519px) {
+@media (width < 520px) {
   .hero-shot { height: 232px; }
   .hero-shot picture { width: 437px; }
 }

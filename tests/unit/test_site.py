@@ -1117,11 +1117,11 @@ class SiteTest(unittest.TestCase):
         caps = {
             ".guard-plate picture": {"": true_width("guard-top-narrow-") + 2},
             # Below 520 px the <source> is the corner crop (index.html), so the bound there is the corner's.
-            ".hero-shot picture": {"": true_width("window-pt-BR-"), "@media (max-width: 519px)": true_width("window-corner-")},
+            ".hero-shot picture": {"": true_width("window-pt-BR-"), "@media (width < 520px)": true_width("window-corner-")},
         }
         self.assertEqual(true_width("window-pt-BR-"), true_width("window-en-US-"))
         for page in LANDING:
-            self.assertIn('<source media="(max-width: 519px)" srcset="/assets/shots/window-corner-', self.read(page))
+            self.assertIn('<source media="(width < 520px)" srcset="/assets/shots/window-corner-', self.read(page))
         seen = set()
         for media, selector, decls in css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8")):
             for sel in (s.strip() for s in selector.split(",")):
@@ -1141,6 +1141,19 @@ class SiteTest(unittest.TestCase):
         required.add(("@media (max-width: 759px)", ".guard-plate picture"))
         self.assertFalse(required - seen, required - seen)
 
+    def test_landing_text_link_underline_contrasts_with_the_stages(self):
+        rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        decoration = next(d for m, s, d in rules if not m and s == ".text-link")
+        self.assertEqual(decoration["text-decoration"], "underline")
+        match = re.fullmatch(r"var\((--nv-color-[\w-]+)\)", decoration["text-decoration-color"])
+        self.assertIsNotNone(match, "the underline uses an opaque semantic token")
+        foreground = match.group(1)
+        light, dark = tokens((ROOT / "browser" / "startpage" / "tokens.css").read_text(encoding="utf-8"))
+        for scheme, values in (("light", light), ("dark", dark)):
+            for background in ("ambience-from", "ambience-to"):
+                with self.subTest(scheme=scheme, background=background):
+                    self.assertGreaterEqual(ratio(values[foreground], values[f"--nv-color-{background}"]), 3)
+
     def test_the_stacked_heros_floor_falls_under_a_row_line_at_every_width(self):
         # From 520 to 1099 px the stacked hero's floor follows the window's width, so it cuts the capture at a
         # fixed height of it: just under one of the statement's row lines, never through a row. The lines of the
@@ -1158,27 +1171,27 @@ class SiteTest(unittest.TestCase):
         for media, (cut, _) in floors.items():
             with self.subTest(media=media, cut=cut):
                 self.assertTrue(any(line + 0.5 <= cut <= line + 3 for line in range(420, 581, 40)))
+
         # The ranges leave no width between 520 and 1099 px to the flat floor, and none to two rules.
-        spans = sorted(
-            tuple(map(int, re.fullmatch(r"@media \(min-width: (\d+)px\) and \(max-width: (\d+)px\)", m).groups())) for m in floors
-        )
-        self.assertEqual((spans[0][0], spans[-1][1]), (520, 1099))
-        self.assertEqual([low for low, _ in spans[1:]], [high + 1 for _, high in spans[:-1]])
-        self.assertGreaterEqual(len(spans), 6)
-        # Below 960 px the floor reads the column's width, not 100vw, which a classic scrollbar widens by 15 px:
-        # that moved the cut by up to 16 css px of the capture, into the next row's text. The window is under its
-        # true size there, so the column's width alone gives its width.
-        contained = [(low, high) for m, s, d in rules if s == ".hero-water-inner" and d == {"container-type": "inline-size"}
-                     for low, high in [tuple(map(int, re.findall(r"(\d+)px", m)))]]  # fmt: skip
-        self.assertEqual(sorted(contained), [(520, 599), (600, 959)])
-        for media, (_, height) in floors.items():
-            if int(re.search(r"max-width: (\d+)px", media).group(1)) <= 959:
-                with self.subTest(media=media):
-                    self.assertNotIn("vw", height)
-                    self.assertRegex(height, r"^calc\(\(100cqw \+ var\(--gutter\)\) / 0\.7525 \* 0\.\d+\)$")
-        # The cut moves up the statement as the window grows, one row line at a time.
-        self.assertEqual([round(floors[m][0]) for m in sorted(floors, key=lambda m: int(re.search(r"(\d+)px", m).group(1)))],
-                         [541, 541, 501, 461, 421, 421])  # fmt: skip
+        def span(media: str) -> tuple[int, int]:
+            match = re.fullmatch(r"@media \((\d+)px <= width < (\d+)px\)", media)
+            self.assertIsNotNone(match, f"{media} must cover all fractional widths up to its upper bound")
+            return int(match[1]), int(match[2])
+
+        spans = sorted((span(media), cut, height) for media, (cut, height) in floors.items())
+        self.assertEqual([bounds for bounds, _, _ in spans], [(520, 660), (660, 720), (720, 800), (800, 960), (960, 1100)])
+        # Below 960 px the floor reads the column's width, not 100vw, which a classic scrollbar widens by 15 px.
+        contained = [
+            span(media)
+            for media, selector, declarations in rules
+            if selector == ".hero-water-inner" and declarations == {"container-type": "inline-size"}
+        ]
+        self.assertEqual(contained, [(520, 960)])
+        for bounds, _, height in spans[:-1]:
+            with self.subTest(bounds=bounds):
+                self.assertRegex(height, r"^calc\(\(100cqw \+ var\(--gutter\)\) / 0\.7525 \* 0\.\d+\)$")
+        # Keep every cut on the same row line, including the whole-pixel controls.
+        self.assertEqual([round(cut) for _, cut, _ in spans], [541, 501, 461, 421, 421])
 
     def test_the_heros_floor_beside_the_copy_is_a_row_line_of_the_window(self):
         # From 1100 px the window stands beside the copy and the stage's floor cuts it. The stage's height was the
@@ -1210,9 +1223,9 @@ class SiteTest(unittest.TestCase):
             with self.subTest(media=media, selector=selector):
                 if media in ("@media (width < 1100px), (width < 68.75em)", "@media (width >= 1100px) and (width < 68.75em)"):
                     continue
-                bounded = re.fullmatch(r"@media (?:\(min-width: \d+px\) and )?\(max-width: (\d+)px\)", media)
+                bounded = re.fullmatch(r"@media \((?:\d+px <= )?width < (\d+)px\)", media)
                 self.assertIsNotNone(bounded, media)
-                self.assertLess(int(bounded[1]), 1100)
+                self.assertLessEqual(int(bounded[1]), 1100)
         # The line moves up as the window grows, always to 1 px under a row line (see the test above).
         floors = [(int(re.match(r"@media \(min-width: (\d+)px\)", m).group(1)), int(d["--floor"]))
                   for m, s, d in rules if s == ".hero-shot" and "--floor" in d]  # fmt: skip
