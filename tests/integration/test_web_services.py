@@ -674,6 +674,45 @@ class WebServicesTest(unittest.TestCase):
         want = f"https://translate.google.com/?sl=auto&tl=pt&text={enc('Olá & mundo/?#')}&op=translate"
         self.assertEqual(seen, [want], seen)
 
+    def test_09_a_saved_long_libretranslate_instance_can_be_opened(self):
+        # Simulate a preference saved before the fix. The escaped path makes its item ID exceed 300 characters.
+        path = "é" * 60
+        base = "https://lt.invalid/" + path
+        saved = [{"key": "libretranslate", "base": base}]
+        self.m.chrome("Services.prefs.setStringPref('nulavio.services.translate', JSON.stringify(arguments[0]));", [saved])
+        canonical = f"https://lt.invalid/{enc(path)}/"
+        item_id = f"translate-selection|libretranslate:{canonical}"
+        self.assertGreater(len(item_id), 300)
+        self.assertEqual([item["id"] for item in self.ok("return SV.NulavioServices.menu();")], [item_id])
+
+        self.m.chrome(GUARD_START, [["lt.invalid"]])
+        self.addCleanup(self.m.chrome, GUARD_STOP)
+        # Catch the handoff to the browser before it creates a tab or attempts any network request.
+        self.m.chrome(
+            "window.originalServicesOpen = window.openTrustedLinkIn;"
+            "window.servicesOpened = []; window.openTrustedLinkIn = (url, where) => window.servicesOpened.push([url, where]);"
+        )
+        self.addCleanup(
+            self.m.chrome,
+            "window.openTrustedLinkIn = window.originalServicesOpen; delete window.originalServicesOpen;"
+            "delete window.servicesOpened;",
+        )
+        label = "Traduzir seleção com LibreTranslate (lt.invalid)"
+
+        def usable(items: list[dict]) -> bool:
+            return any(i["label"] == label and i["shown"] and not i["disabled"] for i in items)
+
+        self.assertTrue(usable(self.open_menu_on_text(services=[label])), self.m.chrome(DRAWN))
+        opened = "return window.servicesOpened.slice();"
+        self.assertEqual(self.m.chrome(opened), [])
+        self.activate(label, self.open_menu_on_text)
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(opened), 10), self.m.chrome(DRAWN))
+        self.assertEqual(
+            self.m.chrome(opened),
+            [[f"{canonical}?source=auto&target=pt#q={enc('Olá & mundo/?#')}", "tab"]],
+        )
+        self.assertEqual(self.m.chrome(GUARD_SEEN), [])
+
 
 @unittest.skipUnless(
     harness.nulavio_engine() and os.environ.get("NULAVIO_NETWORK_TESTS") == "1",

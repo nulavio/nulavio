@@ -1,14 +1,14 @@
 [
   {
     "namespace": "nulavioServices",
-    "description": "Web services used on a click for translation (#156): the menu items they offer and the address one opens. Built-in Shell only. Logic in browser/shell/modules/NulavioServices.sys.mjs.",
+    "description": "Web services used on a click for translation (#156): the menu items they offer and the address one opens. Built-in Shell only. Logic in browser/shell/modules/NulavioServices.sys.mjs. Item IDs must match a current menu item and can include the full validated LibreTranslate instance URL (#1154).",
     "functions": [
       { "name": "menu", "type": "function", "async": true, "parameters": [] },
       { "name": "heldMenuIds", "type": "function", "async": true, "parameters": [] },
       {
         "name": "check", "type": "function", "async": true,
         "parameters": [
-          { "name": "itemId", "type": "string", "maxLength": 300 },
+          { "name": "itemId", "type": "string" },
           { "name": "target", "type": "string", "maxLength": 8192 },
           { "name": "tabId", "type": "integer", "minimum": 0 }
         ]
@@ -16,7 +16,7 @@
       {
         "name": "open", "type": "function", "async": true,
         "parameters": [
-          { "name": "itemId", "type": "string", "maxLength": 300 },
+          { "name": "itemId", "type": "string" },
           {
             "name": "clicked", "type": "object",
             "properties": {
