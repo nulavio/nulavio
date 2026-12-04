@@ -1616,6 +1616,17 @@ class SiteTest(unittest.TestCase):
                 self.assertIn(["cmp"], classes)
                 self.assertIn(["scroll-hint"], classes)
 
+    def test_full_comparison_releases_its_screen_widths_in_print(self):
+        rules = css_rules(self.read("assets/site.css"))
+        printed = {selector: declarations for media, selector, declarations in rules if media == "@media print"}
+        self.assertEqual(printed.get(".cmp", {}).get("min-width"), "0")
+        self.assertEqual(printed.get(".cmp", {}).get("table-layout"), "fixed")
+        cells = printed.get(".cmp td, .cmp th[scope]", {})
+        self.assertEqual(cells.get("min-width"), "0")
+        self.assertEqual(cells.get("width"), "auto")
+        headings = printed.get(".cmp tbody th, .cmp thead th:first-child", {})
+        self.assertEqual(headings.get("position"), "static")
+
     def test_comparison_names_the_browsers_and_its_date(self):
         for page in LANDING:
             tables = self.tree(page).all("table")
