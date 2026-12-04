@@ -935,19 +935,87 @@ class SiteTest(unittest.TestCase):
                 with self.subTest(page=page, text=text[:60]):
                     self.assertIsNone(TECHNICAL.search(text), text)
 
-    def test_link_preview_image_is_ours_and_has_the_declared_size(self):
-        for page in (*LANDING, *COMPARISON):
+    def test_every_page_to_share_has_a_whole_link_preview(self):
+        """#199: every page a search engine may list has the preview's tags, about itself and in its
+        language, and a picture of ours with the size and the type it declares. A page behind noindex has none."""
+        pages = sorted(str(p.relative_to(self.out)) for p in self.out.rglob("*.html"))
+        shared = set()
+        for page in pages:
             html = self.read(page)
-            image = re.search(r'<meta property="og:image" content="([^"]+)">', html).group(1)
+            head = Tree(html.partition("</head>")[0] + "</head>")
+            metas = [n.attrs for n in head.all("meta")]
+            og = {m["property"]: m.get("content", "") for m in metas if m.get("property", "").startswith("og:")}
+            twitter = {m["name"]: m.get("content", "") for m in metas if m.get("name", "").startswith("twitter:")}
+            named = {m["name"]: m.get("content", "") for m in metas if "name" in m}
+            discovery = build_site.Discovery(html)  # the builder's own reading of robots and canonical
+            canonical = discovery.canonicals
             with self.subTest(page=page):
-                self.assertTrue(image.startswith(SAME_SITE), image)
+                self.assertLessEqual(len([m for m in metas if m.get("property") == "og:image"]), 1, "one picture a page")
+                if discovery.noindex or not canonical:
+                    self.assertEqual((og, twitter), ({}, {}), "an address that is not to be shared has no preview")
+                    continue
+                shared.add(page)
+                language = head.all("html")[0].attrs["lang"]
+                locale, other = {"pt-BR": ("pt_BR", "en_US"), "en": ("en_US", "pt_BR")}[language]
+                self.assertIn(og["og:type"], ("website", "article"))
+                self.assertEqual(og["og:site_name"], "Nulavio")
+                self.assertEqual(og["og:locale"], locale)
+                self.assertEqual(og["og:locale:alternate"], other)
+                self.assertEqual([og["og:url"]], canonical)
+                self.assertTrue(og["og:url"].startswith(SAME_SITE))
+                self.assertTrue(og["og:title"].strip() and og["og:description"].strip())
+                self.assertEqual(og["og:description"], named["description"])
+                image = og["og:image"]
+                self.assertTrue(image.startswith(SAME_SITE + "assets/og-"), "an absolute https address of this site")
+                self.assertIn(f"-{language[:2]}.png", image, "the picture in the page's language")
                 data = (self.out / image.removeprefix(SAME_SITE)).read_bytes()
+                self.assertEqual(og["og:image:type"], "image/png")
                 self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
                 size = (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big"))
-                declared = tuple(
-                    int(re.search(rf'og:image:{side}" content="(\d+)"', html).group(1)) for side in ("width", "height")
-                )
-                self.assertEqual(size, declared)
+                self.assertEqual((int(og["og:image:width"]), int(og["og:image:height"])), size)
+                self.assertEqual(size, build_site.LINK_PREVIEW_SIZE)
+                self.assertLess(len(data), 300_000, "the project's budget for a link-preview picture")
+                self.assertGreater(len(og["og:image:alt"]), 20)
+                self.assertNotEqual(og["og:image:alt"], og["og:title"], "the alternative text says what the picture shows")
+                self.assertEqual(twitter["twitter:card"], "summary_large_image")
+                self.assertEqual((twitter["twitter:image"], twitter["twitter:image:alt"]), (image, og["og:image:alt"]))
+                # The site's picture comes with its alternative text; a page's own picture (the
+                # comparison's) with its own.
+                default = build_site.LINK_PREVIEW[language]
+                self.assertEqual(image == SAME_SITE + default["image"], og["og:image:alt"] == default["alt"])
+        # Every page the build always publishes and lists, and the download pages once a release is out.
+        listed = {*LANDING, *WAITLIST, *DOCUMENT, *COMPARISON}
+        if build_site.release_values(ROOT):
+            listed |= set(build_site.DOWNLOAD_PAGES)
+        self.assertLessEqual(listed, shared)
+
+    def test_the_previews_alternative_text_is_what_the_picture_shows(self):
+        """The site's two pictures are captures of scripts/site/og-template.html: its texts, in each
+        language, are the alternative text, and its colours are the brand's tokens."""
+        template = (ROOT / "scripts" / "site" / "og-template.html").read_text(encoding="utf-8")
+        tree = Tree(template)
+        for language, short in (("pt-BR", "pt"), ("en", "en")):
+            shown = []  # the title's two lines, the line under it, the footer
+            for node in tree.all():
+                if node.attrs.get("data-lang") == short:
+                    lines = [span.text() for span in node.walk() if span.tag == "span" and span is not node] or [node.text()]
+                    shown += [" ".join(line.split()) for line in lines]
+            with self.subTest(language=language):
+                self.assertEqual(len(shown), 4)
+                self.assertEqual(build_site.LINK_PREVIEW[language]["alt"], "Nulavio. " + " ".join(shown))
+                # The picture stands for every page without one of its own (download, release notes,
+                # engineering): its foot is the address alone, and it invites to nothing.
+                self.assertRegex(shown[3], r"^nulavio\.net(/en)?$")
+                self.assertNotRegex(" ".join(shown).lower(), r"waitlist|lista de espera|protegido|protected")
+        # The sizes the template's comment and the brand guidelines give for the texts.
+        sizes = sorted(int(v) for v in re.findall(r"font-size: (\d+)px", template))
+        self.assertEqual(sizes, [34, 36, 56])
+        self.assertRegex(template, r'font-family: "Noto Sans", Inter,', "the face the committed pictures are set in first")
+        tokens = json.dumps(json.loads((ROOT / "docs/brand/tokens.json").read_text(encoding="utf-8"))).upper()
+        colours = set(re.findall(r"#[0-9A-Fa-f]{6}\b", template))
+        self.assertGreaterEqual(len(colours), 4)
+        for colour in colours:
+            self.assertIn(f'"{colour.upper()}"', tokens, f"{colour} in the template is not a brand token")
 
     def test_waitlist_forms_post_to_this_origin(self):
         accepted = re.search(r"PLATFORMS = new Set\(\[(.*?)\]\)", WORKER.read_text(encoding="utf-8")).group(1)
@@ -1060,7 +1128,9 @@ class SiteTest(unittest.TestCase):
                         self.assertIn(decls["width"], ("100%", "auto"))
                         if decls["width"] == "100%":
                             self.assertIn(sel.replace(" img", " picture"), caps)
-        self.assertGreaterEqual(len(seen), 5, seen)
+        required = {(media, selector) for selector, media_caps in caps.items() for media in media_caps}
+        required.add(("@media (max-width: 759px)", ".guard-plate picture"))
+        self.assertFalse(required - seen, required - seen)
 
     def test_the_stacked_heros_floor_falls_under_a_row_line_at_every_width(self):
         # From 520 to 1099 px the stacked hero's floor follows the window's width, so it cuts the capture at a
@@ -1107,7 +1177,7 @@ class SiteTest(unittest.TestCase):
         # crossed a row of the statement at many widths (#1125). Now a box as wide as the window, and as tall as
         # the capture down to one of its row lines, sets the height.
         rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
-        wide = "@media (min-width: 1100px)"
+        wide = "@media (min-width: 1100px) and (min-width: 68.75em)"
         picture = next(d for m, s, d in rules if not m and s == ".hero-shot picture")
         box = [d for m, s, d in rules if s == ".hero-shot::before"]
         self.assertEqual(
@@ -1118,14 +1188,24 @@ class SiteTest(unittest.TestCase):
         shot = next(d for m, s, d in rules if not m and s == ".hero-shot")
         self.assertIn("--shown", shot)
         self.assertNotIn("--shown", picture)
-        self.assertEqual(next(d for m, s, d in rules if m == wide and s == ".hero-shot")["min-width"], "0")
-        # Nothing else gives the stage a height there: not the viewport, not a fixed number.
+        wide_shot = next(d for m, s, d in rules if m == wide and s == ".hero-shot")
+        self.assertEqual(wide_shot["min-width"], "0")
+        # A tall translation or a large default font can make the copy taller than the crop.
+        self.assertEqual(wide_shot.get("align-self"), "end")
+        # A height override must be confined to a stacked layout, including large default fonts.
         for media, selector, decls in rules:
-            if selector in (".hero-water-inner", ".hero-water", ".hero-shot") and "max-width" not in media:
-                with self.subTest(media=media, selector=selector):
-                    self.assertFalse({"height", "min-height"} & set(decls), decls)
+            if selector not in (".hero-water-inner", ".hero-water", ".hero-shot") or not {"height", "min-height"}.intersection(
+                decls
+            ):
+                continue
+            with self.subTest(media=media, selector=selector):
+                if media in ("@media (width < 1100px), (width < 68.75em)", "@media (width >= 1100px) and (width < 68.75em)"):
+                    continue
+                bounded = re.fullmatch(r"@media (?:\(min-width: \d+px\) and )?\(max-width: (\d+)px\)", media)
+                self.assertIsNotNone(bounded, media)
+                self.assertLess(int(bounded[1]), 1100)
         # The line moves up as the window grows, always to 1 px under a row line (see the test above).
-        floors = [(int(re.fullmatch(r"@media \(min-width: (\d+)px\)", m).group(1)), int(d["--floor"]))
+        floors = [(int(re.match(r"@media \(min-width: (\d+)px\)", m).group(1)), int(d["--floor"]))
                   for m, s, d in rules if s == ".hero-shot" and "--floor" in d]  # fmt: skip
         self.assertEqual(floors[0][0], 1100)
         self.assertEqual(floors, sorted(floors, key=lambda f: (f[0], -f[1])))
@@ -1163,7 +1243,7 @@ class SiteTest(unittest.TestCase):
         # Those layouts are gone, and this test does not carry the rule over: it only keeps a column sized in rem
         # from coming back unseen. Today the one such track is the hero's text column, which gives the room to
         # the text (the window beside it takes what is left); every other track is a share of its row, or a label
-        # column in em. What a larger rem does to the cards' drawn visuals is not checked here (#1091).
+        # column in em.
         css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
         tracks = re.findall(r"grid-template-columns: ([^;]+);", css)
         self.assertGreater(len(tracks), 10)
@@ -1172,6 +1252,33 @@ class SiteTest(unittest.TestCase):
         for track in tracks:
             if track not in fixed:
                 self.assertRegex(track, r"^((repeat\(\d+, )?minmax\(0, \d*fr\)\)?|auto|[\d.]+em)( (minmax\(0, \d+fr\)))*$", track)
+
+    def test_larger_reader_fonts_stack_text_layouts_before_the_capture_needs_to_change(self):
+        rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        for media, selector in (
+            ("@media (width < 1100px), (width < 68.75em)", ".hero-water-inner"),
+            ("@media (width < 64em)", ".features"),
+            ("@container (width < 15rem)", ".figures"),
+            ("@container (width < 35rem)", ".lanes .own"),
+            ("@media (width < 20em)", "ul.unlock"),
+        ):
+            with self.subTest(selector=selector):
+                tracks = [d["grid-template-columns"] for m, s, d in rules if (m, s) == (media, selector)]
+                self.assertEqual(tracks, ["minmax(0, 1fr)"])
+        # Check every grid override for the hero, including any rule later in the cascade.
+        hero_tracks = [
+            (m, d["grid-template-columns"]) for m, s, d in rules if s == ".hero-water-inner" and "grid-template-columns" in d
+        ]
+        self.assertEqual(
+            hero_tracks,
+            [
+                ("", "minmax(0, clamp(25.5rem, 34vw, 30rem)) 1fr"),
+                ("@media (width < 1100px), (width < 68.75em)", "minmax(0, 1fr)"),
+            ],
+        )
+        # After the text breakpoint stacks a true-size capture, keep the floor below a row.
+        wide_stacked = "@media (width >= 1100px) and (width < 68.75em)"
+        self.assertIn((wide_stacked, ".hero-shot", {"height": "421px"}), rules)
 
     def test_the_landing_carries_only_attributes_html_knows(self):
         """A value written where an attribute belongs (a generator's `None` once sat in a <details> tag as an
@@ -1482,11 +1589,15 @@ class SiteTest(unittest.TestCase):
     def test_full_comparison_keeps_its_row_labels_wherever_it_scrolls(self):
         """On main's landing the comparison's first column was pinned at every width. Moved to the engineering pages,
         it was pinned only under 48rem, while its five 9.5rem columns and 9rem label overflow the column under
-        59.5rem (OpenCodeReview round 6 on #890): from 768 to 951 px the criteria scrolled away from their values."""
+        59.5rem (OpenCodeReview round 6 on #890): from 768 to 951 px the criteria scrolled away from their values.
+        Very narrow table regions are the intentional exception: pinned labels can obscure all values (#1091)."""
         rules = css_rules((ROOT / "site" / "site.css").read_text(encoding="utf-8"))
         pinned = [d for media, selector, d in rules if media == "" and selector == ".cmp tbody th, .cmp thead th:first-child"]
         self.assertEqual(len(pinned), 1, "pinned outside any media query")
         self.assertEqual((pinned[0].get("position"), pinned[0].get("left")), ("sticky", "0"))
+        self.assertIn(
+            ("@container (width < 17rem)", ".table-scroll :is(tbody th, thead th:first-child)", {"position": "static"}), rules
+        )
         hint = [media for media, selector, d in rules if selector == "#comparison .scroll-hint" and d.get("display") == "block"]
         self.assertEqual(hint, ["@media (max-width: 59.4375rem)"], "the hint shows over the widths where it overflows")
         for page in ("engenharia/index.html", "en/engineering/index.html"):
@@ -1509,6 +1620,57 @@ class SiteTest(unittest.TestCase):
                     self.assertEqual(len(cells), 5, row.text())
                     self.assertTrue(all(c.text().strip() for c in cells), "every cell says something in words, not only an icon")
                 self.assertRegex(self.read(page), r"(novembro de|November) 20\d\d", "the comparison says when it was made")
+
+
+class LinkPreviewTest(unittest.TestCase):
+    """link_preview (#199) reads the head as HTML, as a browser and a network do."""
+
+    HEAD = (
+        '<!doctype html>\n<html lang="en">\n<head>\n<title>Tom &amp; "Jerry"</title>\n{extra}'
+        '<link rel="canonical" href="https://nulavio.net/en/x/">\n'
+        '<link rel="alternate" hreflang="en" href="https://nulavio.net/en/x/">\n{alternate}'
+        "</head>\n<body>\n</body>\n</html>\n"
+    )
+
+    def page(self, extra: str = "", alternate: str = "", description: str = '<meta name="description" content="A page.">\n'):
+        return self.HEAD.format(extra=description + extra, alternate=alternate)
+
+    def card(self, text: str) -> dict[str, str]:
+        return build_site.Discovery(build_site.link_preview(text, "x")).card
+
+    def test_attributes_in_any_order_and_comments_are_html(self):
+        reversed_ = self.page(description='<meta content="A page." name="description">\n')
+        self.assertEqual(self.card(reversed_)["og:description"], "A page.")
+        commented = self.page('<!-- <meta property="og:title" content="old"> -->\n')
+        self.assertEqual(self.card(commented)["og:title"], 'Tom & "Jerry"')
+
+    def test_a_link_to_itself_is_no_translation(self):
+        self.assertNotIn("og:locale:alternate", self.card(self.page()))
+        other = '<link rel="alternate" hreflang="pt-BR" href="https://nulavio.net/x/">\n'
+        self.assertEqual(self.card(self.page(alternate=other))["og:locale:alternate"], "pt_BR")
+
+    def test_a_page_that_writes_its_own_preview_writes_all_of_it(self):
+        with self.assertRaisesRegex(build_site.BuildError, "lacks og:type"):
+            build_site.link_preview(self.page('<meta name="twitter:title" content="Mine">\n'), "x")
+        whole = "".join(f'<meta property="{key}" content="1">\n' for key in build_site.CARD if key.startswith("og:"))
+        whole += "".join(f'<meta name="{key}" content="1">\n' for key in build_site.CARD if key.startswith("twitter:"))
+        text = self.page(whole)
+        self.assertEqual(build_site.link_preview(text, "x"), text)
+        blank = whole.replace('<meta property="og:image" content="1">', '<meta property="og:image" content=" ">')
+        with self.assertRaisesRegex(build_site.BuildError, "lacks og:image$"):
+            build_site.link_preview(self.page(blank), "x")
+
+    def test_a_blank_description_is_no_description(self):
+        with self.assertRaisesRegex(build_site.BuildError, "a description"):
+            build_site.link_preview(self.page(description='<meta name="description" content="  ">\n'), "x")
+
+    def test_a_page_behind_noindex_has_no_preview(self):
+        for robots in ("noindex", "NONE", "NoIndex, follow"):
+            noindex = f'<meta name="robots" content="{robots}">\n'
+            with self.subTest(robots=robots):
+                self.assertEqual(self.card(self.page(noindex)), {})
+                with self.assertRaisesRegex(build_site.BuildError, "behind noindex"):
+                    build_site.link_preview(self.page(noindex + '<meta property="og:title" content="Mine">\n'), "x")
 
 
 @requires_pillow

@@ -248,25 +248,33 @@ class SettingsSearchTest(unittest.TestCase):
     def test_03_a_provider_is_chosen_in_one_step(self):
         """#151: every engine and every provider Nulavio knows, by name in alphabetical order, none marked; "Usar"
         makes one the profile's search, for private windows too unless that box is unticked; a provider with accounts
-        says whether the profile is signed in and offers to sign in."""
+        names the account requirement before the choice and offers sign-in only while chosen."""
         self.open()
         now = self.seen(lambda n: n["choices"])
         names = [row["name"] for row in now["choices"]]
         self.assertEqual(names, sorted(names))
         self.assertTrue({"Brave Search", "DuckDuckGo", "Ecosia", "Kagi", "Mojeek", "Qwant", "Startpage"} <= set(names), names)
         self.assertEqual((now["privateToo"], now["suggest"]), (True, False))
-        kagi = next(row for row in now["choices"] if row["name"] == "Kagi")
+
+        def kagi_row(page):
+            return next((row for row in page["choices"] if row["name"] == "Kagi"), {})
+
+        kagi = kagi_row(now)
         self.assertEqual(
             kagi["says"],
             "Ainda não está neste perfil: entra quando você escolher."
             # #152: said before Kagi is chosen, with the providers that need no account.
             " Nas janelas privadas e nos perfis temporários este perfil não estará conectado."
             " Sem conta: Brave Search, DuckDuckGo, Ecosia, Mojeek, Qwant, Startpage."
-            " Precisa de conta. Este perfil não está conectado em kagi.com.",
+            " Precisa de conta.",
         )
-        self.assertEqual(kagi["buttons"], [["signin", "Entrar"], ["choose", "Usar"]])
+        self.assertEqual(kagi["buttons"], [["choose", "Usar"]])
         in_use = [row["name"] for row in now["choices"] if row["says"].startswith("Em uso")]
         self.assertEqual(len(in_use), 1, now["choices"])
+        kagi_choice = '#nulavio-search-choose moz-button[data-choice="provider-kagi"]'
+        self.m.chrome(CLICK, [kagi_choice + '[data-action="choose"]'])
+        chosen = self.seen(lambda n: ["signin", "Entrar"] in kagi_row(n).get("buttons", []))
+        self.assertIn("Este perfil não está conectado em kagi.com.", kagi_row(chosen)["says"])
         # Mojeek for normal windows only: the box unticked, then "Usar".
         self.m.chrome(CLICK, ["#nulavio-search-choose-privateToo"])
         self.seen(lambda n: n["privateToo"] is False)
@@ -307,6 +315,12 @@ class SettingsSearchTest(unittest.TestCase):
         )
         self.assertIs(told["suggest"], False)
         self.assertEqual(len(self.state()["optIn"]), 1)
+        # Kagi is still the private default. Once both defaults change, its sign-in action disappears.
+        self.assertIn(["signin", "Entrar"], kagi_row(told)["buttons"])
+        self.m.chrome(CLICK, ["#nulavio-search-choose-privateToo"])
+        self.seen(lambda n: n["privateToo"] is True)
+        self.m.chrome(CLICK, [f'#nulavio-search-choose moz-button[data-action="choose"][data-choice="{mojeek["key"]}"]'])
+        self.seen(lambda n: kagi_row(n).get("buttons") == [["choose", "Usar"]])
 
     def run_async(self, body: str, *args):
         """Privileged async JS in the window; returns its value, or the error's text."""
