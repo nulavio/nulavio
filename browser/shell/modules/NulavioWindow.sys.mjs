@@ -77,6 +77,10 @@ const STILL_PANELS = Object.freeze(
 );
 // ADR 0009: the toolbar and the tab list hide; the band stays and carries the origin.
 const PREF_IMMERSIVE = "nulavio.layout.immersive";
+// #1198: a brush across the band gets no return interval. Someone who paused to use the toolbar
+// can cross a strip of page and re-enter the controls directly, without visiting the band again.
+const TOOLBAR_DWELL_MS = 160;
+const TOOLBAR_RETURN_MS = 280;
 // ADR 0009, decision 6 (#627): the devices besides capture whose in-use icon the engine draws in the identity box
 // (browser-sitePermissionPanel.js, updateSharingIndicator): the keys of the browser's sharing state, and the icons.
 const DEVICE_STATES = Object.freeze(["geo", "serial", "xr"]);
@@ -650,8 +654,7 @@ class WindowUI {
     if (noticesBar) {
       notices.observe(noticesBar, { childList: true, subtree: true });
     }
-    // ADR 0009, #238: how tall the toolbars that hang below the band are, so the tab list starts under them while
-    // they are shown instead of under the band, where they covered its top (window-band.css).
+    // Reserve the actual toolbar height above the tab list, even while only the list is visible (#1198).
     const toolbarSize = () => {
       const bars = doc.querySelectorAll("#navigator-toolbox > toolbar:not(#nulavio-band)");
       const height = [...bars].reduce((sum, each) => sum + each.getBoundingClientRect().height, 0);
@@ -719,14 +722,55 @@ class WindowUI {
     if (identityBox) {
       identityObserver.observe(identityBox, { attributes: true, attributeFilter: ["class"] });
     }
+    const pointerReturn = this.#toolbarPointerReturn(win, bar.parentNode);
     const menuItem = this.#addViewMenuItem(win);
     this.#windows.set(win, { bar, compact, fullscreen, line, sheet, progress, header, unload, pointer, screenObserver, identityObserver, edge,
-      popup, sharing, deviceIcons, opened, drag, dialog, downloads, notices, sizes, outside, menuItem, panelEdge, panelShown, panelFocus, sides, holds: new Map(), on: false, named: false, noticeTimer: null, safety: null, restoreGroupPalette: this.#groupPalette(win),
+      popup, sharing, deviceIcons, opened, drag, dialog, downloads, notices, sizes, outside, pointerReturn, menuItem, panelEdge, panelShown, panelFocus, sides, holds: new Map(), on: false, named: false, noticeTimer: null, safety: null, restoreGroupPalette: this.#groupPalette(win),
       restoreIdentity: this.#ownPagesIdentity(win) });
     this.#downloadHold(win);
     this.#noticeHold(win);
     this.#paint(win);
     this.#unifyStartPage(win);
+  }
+
+  #toolbarPointerReturn(win, toolbox) {
+    let entered = null;
+    let timer = null;
+    const clear = () => {
+      entered = null;
+      win.clearTimeout(timer);
+      toolbox.removeAttribute("nulavio-pointer-return");
+    };
+    const enter = event => {
+      if (event.isTrusted && this.#windows.get(win)?.on) {
+        entered = event.timeStamp;
+      }
+    };
+    const leave = event => {
+      if (!event.isTrusted || entered === null) {
+        return;
+      }
+      const dwell = event.timeStamp - entered;
+      clear();
+      if (dwell >= TOOLBAR_DWELL_MS && this.#windows.get(win)?.on) {
+        toolbox.setAttribute("nulavio-pointer-return", "");
+        timer = win.setTimeout(() => toolbox.removeAttribute("nulavio-pointer-return"), TOOLBAR_RETURN_MS);
+      }
+    };
+    toolbox.addEventListener("mouseenter", enter);
+    toolbox.addEventListener("mouseleave", leave);
+    return {
+      activate() {
+        // No mouseenter fires when the shortcut enables Immersive during an existing visit.
+        entered = toolbox.matches(":hover") ? win.performance.now() : null;
+      },
+      clear,
+      detach() {
+        clear();
+        toolbox.removeEventListener("mouseenter", enter);
+        toolbox.removeEventListener("mouseleave", leave);
+      },
+    };
   }
 
   /**
@@ -1056,7 +1100,15 @@ class WindowUI {
       }
     }
     const block = wanted ? this.#immersiveBlock(win) : "";
-    state.on = wanted && !block;
+    const on = wanted && !block;
+    if (on !== state.on) {
+      if (on) {
+        state.pointerReturn.activate();
+      } else {
+        state.pointerReturn.clear();
+      }
+      state.on = on;
+    }
     root.toggleAttribute("nulavio-immersive", state.on);
     const pin = win.document.querySelector(".nv-band-pin"); // also where customizing put the band's widget
     if (!wanted && pin && state.holds.delete(pin)) {
@@ -1711,6 +1763,7 @@ class WindowUI {
       return;
     }
     this.#windows.delete(win);
+    state.pointerReturn.detach();
     state.restoreGroupPalette();
     state.restoreIdentity();
     win.gBrowser.removeProgressListener(state.progress);
