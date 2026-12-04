@@ -101,17 +101,17 @@ class PrepareTest(unittest.TestCase):
 
     def assert_comes_back_whole(self, char: str, in_dry_run: bool = True) -> None:
         """`char` in the download folder, and with `in_dry_run` in the profile path and the engine path too (real
-        paths, so `char` must be one the filesystem encoding can write). The download folder is not under TMPDIR:
-        prepare() never creates it, and under an ASCII filesystem encoding a TMPDIR with a byte that is not ASCII
-        comes back with surrogates, which the UTF-8 overlay cannot hold (OpenCodeReview round 3 on #1009)."""
+        paths, so `char` must be one the filesystem encoding can write). Build the download path from UTF-8 bytes so
+        its file system representation can also be tested under ASCII."""
         tag = char if in_dry_run else ""
-        session = self.session_in(f"nulavio harness{tag}prepare ", Path(f"/nonexistent/down{char}loads"))
+        downloads = f"/nonexistent/down{char}loads"
+        session = self.session_in(f"nulavio harness{tag}prepare ", Path(os.fsdecode(downloads.encode("utf-8"))))
         profile = str(session.profile_dir)
         self.assertIn(tag, profile)
         command = ["/usr/bin/bwrap", "--bind", profile, profile, "--", f"/opt/a{tag}b/nulavio", "--profile", profile]
         got, _ = self.prepare(session, command)
         self.assertEqual(got, command)
-        self.assertEqual(self.download_dir_in_overlay(session), str(session.downloads))
+        self.assertEqual(self.download_dir_in_overlay(session), downloads)
 
     def test_a_path_with_a_space_stays_one_argument(self):
         # The download folder holds what the JS string must escape (a quote, a backslash) and a space; prepare() never
@@ -140,6 +140,42 @@ class PrepareTest(unittest.TestCase):
         # #1009). Only in the download folder, which prepare() never creates: an ASCII filesystem encoding (LC_ALL=C
         # without UTF-8 mode) cannot write it in a real path (OpenCodeReview round 2 on #1009).
         self.assert_comes_back_whole("\x85", in_dry_run=False)
+
+    def check_ascii_tmpdir(self):
+        self.assertEqual(sys.getfilesystemencoding(), "ascii")
+        session = harness.Session()
+        self.addCleanup(session.cleanup)
+        self.assertEqual(session.tmp.parent, Path(os.environ["TMPDIR"]))
+        session.profile_dir.mkdir(parents=True)
+        command = ["/opt/nulavio", "--profile", str(session.profile_dir)]
+        got, _ = self.prepare(session, command)
+        self.assertEqual(got, command)
+        value = self.download_dir_in_overlay(session)
+        self.assertEqual(value.encode("utf-8"), os.fsencode(session.downloads))
+        self.assertTrue(Path(os.fsdecode(value.encode("utf-8"))).samefile(session.downloads))
+
+    def test_utf8_download_path_under_an_ascii_filesystem_encoding(self):
+        # Set the filesystem encoding at interpreter startup, independently of the unit suite's locale.
+        with tempfile.TemporaryDirectory() as scratch:
+            tmpdir = os.fsencode(scratch) + b'/t-\xc3\xa9 \xf0\x9f\x8c\x90"\\\r\n\xc2\x85\xe2\x80\xa8\xe2\x80\xa9'
+            os.mkdir(tmpdir)
+            done = subprocess.run(
+                [sys.executable, "-I", "-X", "utf8=0", __file__, "PrepareTest.check_ascii_tmpdir"],
+                env={**os.environ, "LC_ALL": "C", "TMPDIR": os.fsdecode(tmpdir)},
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", errors="backslashreplace"))
+
+    def test_download_path_with_invalid_utf8_bytes_is_rejected(self):
+        session = self.session_in("nulavio harness ", Path(os.fsdecode(b"/nonexistent/down\xffloads")))
+        user_js = session.profile_dir / "user.js"
+        existing = b"// existing prefs\n"
+        user_js.write_bytes(existing)
+        with self.assertRaisesRegex(ValueError, r"browser\.download\.dir.*not valid UTF-8"):
+            self.prepare(session, ["/opt/nulavio"])
+        self.assertEqual(user_js.read_bytes(), existing)
 
     def test_js_escapes_every_control_character(self):
         js = harness.Session._js
