@@ -1849,6 +1849,35 @@ class ImmersiveTest(unittest.TestCase):
         self.assertLessEqual(result["faded"], 0.05, result)
         self.assertTrue(result["fieldBefore"] and result["fieldAfter"], result)
 
+    def test_32_first_return_when_the_pointer_was_already_on_the_toolbar(self):
+        """Turning the mode on mid-visit still gives the user time to return to the address field."""
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
+        self.assertTrue(harness.wait_until(lambda: not self.window()["on"], 5))
+        self.m.chrome(AWAY)
+        self.m.chrome("window.synthesizeMouseEvent('mousemove', innerWidth / 2, 2, {}, {});")
+        self.assertTrue(self.m.chrome("return gNavToolbox.matches(':hover');"))
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', true);")
+        self.assertTrue(harness.wait_until(lambda: self.window()["on"], 5))
+        self.m.set_context("chrome")
+        try:
+            returned = self.m.execute_async("""
+                const done = arguments[arguments.length - 1];
+                const box = gURLBar.inputField.getBoundingClientRect();
+                const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + box.height / 2);
+                const move = (x, y) => window.synthesizeMouseEvent("mousemove", x, y, {}, {});
+                move(x, y);
+                setTimeout(() => {
+                  move(x, innerHeight / 2);
+                  setTimeout(() => {
+                    move(x, y);
+                    done(gURLBar.contains(document.elementFromPoint(x, y)));
+                  }, 65);
+                }, 450);
+            """)
+        finally:
+            self.m.set_context("content")
+        self.assertTrue(returned, "the first return after activation must reach the address field")
+
     def apply_preset(self, preset: str):
         layout = f"const d = arguments[arguments.length - 1]; {LAYOUT}.apply(window, arguments[0]).then(d, e => d(String(e)));"
         self.m.set_context("chrome")

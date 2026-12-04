@@ -760,6 +760,10 @@ class WindowUI {
     toolbox.addEventListener("mouseenter", enter);
     toolbox.addEventListener("mouseleave", leave);
     return {
+      activate() {
+        // No mouseenter fires when the shortcut enables Immersive during an existing visit.
+        entered = toolbox.matches(":hover") ? win.performance.now() : null;
+      },
       clear,
       detach() {
         clear();
@@ -1096,10 +1100,15 @@ class WindowUI {
       }
     }
     const block = wanted ? this.#immersiveBlock(win) : "";
-    if (state.on && (!wanted || block)) {
-      state.pointerReturn.clear();
+    const on = wanted && !block;
+    if (on !== state.on) {
+      if (on) {
+        state.pointerReturn.activate();
+      } else {
+        state.pointerReturn.clear();
+      }
+      state.on = on;
     }
-    state.on = wanted && !block;
     root.toggleAttribute("nulavio-immersive", state.on);
     const pin = win.document.querySelector(".nv-band-pin"); // also where customizing put the band's widget
     if (!wanted && pin && state.holds.delete(pin)) {
