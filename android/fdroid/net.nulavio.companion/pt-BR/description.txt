@@ -1,0 +1,9 @@
+O Nulavio Companion desbloqueia os perfis protegidos (criptografados) do
+navegador Nulavio no computador. O app criptografa suas chaves com o Android
+Keystore e pede impressão digital, reconhecimento facial ou a credencial de
+bloqueio de tela a cada uso. O Keystore pode proteger sua chave com hardware
+seguro, quando disponível, ou com software. O Companion mostra o nível de
+proteção informado pelo Android ou avisa quando não consegue identificá-lo.
+
+Funciona apenas na rede local, sem conta, servidor, nuvem, serviços do Google
+ou rastreadores. No pareamento, você compara seis dígitos nas duas telas.

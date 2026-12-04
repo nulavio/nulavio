@@ -1557,6 +1557,34 @@ await idle();
 await release();
 out.secondDraftPrompt = $("prompt").value;
 
+// #763: once a stopped or failed run opens the composer, the waiting draft must already be there.
+out.draftAfterRun = {};
+for (const [ending, event] of [
+  ["stop", { type: "done", cancelled: true, sent: true }],
+  ["error", { type: "error", code: "provider-failed" }],
+]) {
+  out.draftAfterRun[ending] = [];
+  for (const edit of ["typed", "offered"]) {
+    await send("Pergunta enviada");
+    offer = { draft: "Rascunho pendente" };
+    await emit({ type: "offer" });
+    holdThread = true;
+    await emit({ ...event, runId: `run-${starts.length}` });
+    const beforeEdit = [$("prompt").readOnly, threadHeld.length, $("prompt").value];
+    if (edit === "typed") {
+      $("prompt").value = "Digitado durante a leitura";
+      $("prompt").fire("input");
+    } else {
+      offer = { draft: "Rascunho mais novo" };
+      await emit({ type: "offer" });
+    }
+    holdThread = false;
+    threadHeld.splice(0).forEach(answer => answer());
+    await idle();
+    out.draftAfterRun[ending].push({ beforeEdit, afterRead: $("prompt").value });
+  }
+}
+
 // #758: the panel opens with an item kept from tab 1 while tab 2 is selected. It is checked against the selected tab
 // before it is drawn: a Send while that tab's reply is on its way carries no item, and the item never comes back.
 selected = otherTab;
@@ -2574,6 +2602,14 @@ class PanelChipsTest(unittest.TestCase):
         out = self._run()
         self.assertEqual(out["refusedTypedPrompt"], "Digitado depois")  # typed during a refused start's error
         self.assertEqual(out["secondDraftPrompt"], "Rascunho novo")  # a second "@ia" during an Ask's end
+
+    def test_a_waiting_draft_never_overwrites_new_text_after_a_stop_or_error(self):
+        out = self._run()
+        for ending, results in out["draftAfterRun"].items():
+            for result, newer in zip(results, ("Digitado durante a leitura", "Rascunho mais novo"), strict=True):
+                with self.subTest(ending=ending, newer=newer):
+                    self.assertEqual(result["afterRead"], newer)
+                    self.assertEqual(result["beforeEdit"], [False, 1, "Rascunho pendente"])
 
     def test_a_list_reply_does_not_bring_back_an_item_removed_meanwhile(self):
         out = self._run()  # #759
