@@ -21,7 +21,7 @@ Tools that are occasional, that an extension does as well without a privilege, a
 
 ## Facts verified on Firefox 158
 
-- Only Mozilla-signed extensions load on release builds (`xpinstall.signatures.required` cannot be relaxed there; Guard blocks attempts in user prefs).
+- Release builds enforce Mozilla signatures even if a profile sets `xpinstall.signatures.required` to false. The source launcher audits that preference before launch. In RPM and DEB installations the Shell reports changes to the watched preference after startup.
 - A signed XPI placed at `<profile>/extensions/<id>.xpi` is handled per engine build. **Fedora's package** (`extensions.autoDisableScopes=0`) enables it at next start without a prompt. **Mozilla's own builds** (default 15, also Nulavio Track B) keep it disabled until the user approves it from the ☰ menu; the start page and `nulavio doctor` show "waiting for your approval". Nulavio never lowers the value, and Guard warns if a user pref does. On Fedora this is also a same-user tampering vector (residual risk R2).
 - Language packs from the distribution (`/usr/lib64/firefox/langpacks/`) are Mozilla-signed. Nulavio copies the one matching the user's locale into the profile and refreshes it when the engine updates.
 - Extensions do not run in private windows unless the user allows them per extension. For uBO, the user enables "Run in Private Windows" in Add-ons. Track B will set `private_browsing: true` for uBO via policy, disclosed at setup.

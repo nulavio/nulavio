@@ -13,7 +13,7 @@
 | 7 | Profile directory isolated and permission-protected | ✅ | `test_09`, registry hash check |
 | 8 | Security documentation and out-of-scope threats | ✅ | [threat model](../security/threat-model.md), [residual risks](../security/residual-risks.md) |
 | 9 | No improper use of Mozilla art or marks | ✅ for Nulavio assets (original). Track A displays Firefox's own UI as installed, with a non-affiliation notice. Track B must remove all marks | [LICENSES](../../LICENSES.md) |
-| 10 | No known critical flaws introduced by the project | ✅ none known; Guard blocks weakened profiles | unit + integration suites |
+| 10 | No known critical flaws introduced by the project | ✅ none known at this assessment. The source launcher blocks startup on critical Guard findings by default. In RPM and DEB installations the Shell reports changes to watched settings after startup | `test_10_guard_refuses_test_profile` (launcher), `test_guard` (Shell) |
 | 11 | Test results and limitations recorded | ✅ | this file, ADR, residual risks |
 | 12 | Original brand assets in the repository | ✅ | `docs/brand/assets/` |
 
