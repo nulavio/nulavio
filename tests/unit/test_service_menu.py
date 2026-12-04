@@ -44,6 +44,8 @@ const vm = await import("node:vm");
 const { readFileSync } = await import("node:fs");
 const text = readFileSync(process.argv[1], "utf8");
 const section = text.slice(text.indexOf('const SERVICE_MENU = "'));
+const [schema] = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const maxItemId = name => schema.functions.find(fn => fn.name === name).parameters[0].maxLength ?? Infinity;
 // A menu id's digest is WebCrypto's, done on a worker thread: a count of event-loop turns alone ends before it on a
 // busy machine (the CI's first digest in a fresh process), so settling also waits for every digest under way.
 const digests = new Set();
@@ -127,6 +129,7 @@ function life({ hold = false, holdChecks = false } = {}) {
       },
       async heldMenuIds() { return [...menus.keys()].filter(id => typeof id === "string" && id.startsWith(PREFIX)); },
       async check(itemId, target, tabId) {
+        if (itemId.length > maxItemId("check")) { throw new Error("itemId is too long"); }
         if (holdChecks) { await new Promise(resolve => checks.push(resolve)); }
         const item = menuItems().find(each => each.id === itemId);
         if (!item) { return { usable: false, reason: "not-found" }; }
@@ -137,6 +140,7 @@ function life({ hold = false, holdChecks = false } = {}) {
         return { usable: true, reason: null };
       },
       async open(itemId, clicked) {
+        if (itemId.length > maxItemId("open")) { throw new Error("itemId is too long"); }
         calls.push(["open", itemId]);
         const item = menuItems().find(each => each.id === itemId);
         if (!item) { throw new Error("not-found"); }
@@ -419,6 +423,21 @@ const out = {};
   out.unaffected = { link, page, later, linkAfterChange: awake.calls.slice(before).some(call => call[0] === "refresh") };
 }
 
+// On either side of the old schema limit, and beyond the limit for custom templates, instance items stay usable.
+out.instanceLengths = {};
+for (const length of [300, 301, 4096]) {
+  const prefix = "libretranslate:https://lt.example/";
+  const id = prefix + "a".repeat(length - "translate-selection|".length - prefix.length - 1) + "/";
+  const name = "LibreTranslate (lt.example)";
+  fresh([{ id, name, selection: true, page: false }]);
+  const page = life();
+  await settle();
+  const item = itemFor("Translate selection with " + name);
+  await page.show(["selection"]);
+  await page.click(item);
+  out.instanceLengths[length] = { visible: menus.get(item)?.visible, sent: page.sent() };
+}
+
 console.log(JSON.stringify(out));
 """
 
@@ -430,7 +449,7 @@ class ServiceMenuLivesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         done = subprocess.run(
-            ["node", "--input-type=module", "-e", DRIVER, str(BACKGROUND)],
+            ["node", "--input-type=module", "-e", DRIVER, str(BACKGROUND), str(SCHEMA)],
             capture_output=True,
             text=True,
             timeout=60,
@@ -544,6 +563,14 @@ class ServiceMenuLivesTest(unittest.TestCase):
         self.assertTrue(empty["removedAwake"], empty)
         self.assertTrue(empty["removedAsleep"], empty)
         self.assertEqual(empty["held"], [], empty)
+
+    def test_instance_items_work_beyond_the_old_schema_limit(self):
+        for length in (300, 301, 4096):
+            with self.subTest(length=length):
+                self.assertEqual(
+                    self.out["instanceLengths"][str(length)],
+                    {"visible": True, "sent": [["LibreTranslate (lt.example)", "translate-selection", "Olá"]]},
+                )
 
     def test_a_menu_without_any_service_item_is_not_drawn_again(self):
         unaffected = self.out["unaffected"]
