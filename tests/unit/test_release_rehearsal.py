@@ -89,8 +89,19 @@ class RehearsalInstallTest(unittest.TestCase):
         packages (#637). It stops before the first step, with the earlier report as it was; a fresh directory and a
         re-run of the same release go on."""
         stale_rpm, stale_deb = "x86_64/nulavio-159.0.1-0.1.fc44.x86_64.rpm", "nulavio_159.0.1-0.1_amd64.deb"
-        this = ["x86_64/nulavio-159.0.1-0.2.fc44.x86_64.rpm", "nulavio_159.0.1-0.2_amd64.deb"]
-        for present, refused in (([stale_rpm], True), ([*this, stale_deb], True), ([], False), (this, False)):
+        stale_archive = "nulavio-159.0.1-0.1.linux-x86_64.tar.xz"
+        this = [
+            "x86_64/nulavio-159.0.1-0.2.fc44.x86_64.rpm",
+            "nulavio_159.0.1-0.2_amd64.deb",
+            "nulavio-159.0.1-0.2.linux-x86_64.tar.xz",
+        ]
+        for present, refused in (
+            ([stale_rpm], True),
+            ([*this, stale_deb], True),
+            ([*this, stale_archive], True),
+            ([], False),
+            (this, False),
+        ):
             with (
                 self.subTest(present=present),
                 tempfile.TemporaryDirectory(prefix="nulavio-rehearsal-test-") as directory,
@@ -207,11 +218,13 @@ class RehearsalSbomTest(unittest.TestCase):
     def test_this_releases_packages_get_their_sboms_again_on_a_rerun(self):
         with tempfile.TemporaryDirectory(prefix="nulavio-rehearsal-sbom-") as directory:
             tmp = Path(directory)
-            out = self.scaffold(tmp, [self.RPM, self.DEB])
+            archive = "nulavio-160.0.1-0.2.linux-x86_64.tar.xz"
+            out = self.scaffold(tmp, [self.RPM, self.DEB, archive])
             for name in (self.RPM, self.DEB):
                 (out / "packages" / (name + ".cdx.json")).write_text("an earlier run of this release\n")
             result = self.run_step(tmp)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((out / "packages" / (archive + ".cdx.json")).exists())
             for name in (self.RPM, self.DEB):
                 written = (out / "packages" / (name + ".cdx.json")).read_text()
                 self.assertIn(f"--package {out / 'packages' / name} ", written)
@@ -243,6 +256,7 @@ class RehearsalSbomTest(unittest.TestCase):
             "x86_64/nulavio-160.0.2-0.2.fc44.x86_64.rpm",
             "nulavio_160.0.1-0.1_amd64.deb",
             "nulavio_160.0.1-0.2.1_amd64.deb",
+            "nulavio-160.0.1-0.20.linux-x86_64.tar.xz",
         ):
             with self.subTest(stale=stale), tempfile.TemporaryDirectory(prefix="nulavio-rehearsal-sbom-") as directory:
                 tmp = Path(directory)

@@ -18,6 +18,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   NulavioAgentNetwork: "resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs",
   callTool: "resource://builtin-addons/nulavio-shell/modules/NulavioTools.sys.mjs",
+  engineOnProfile: "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
   PENDING_FILE: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
   validatePending: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
@@ -51,6 +52,9 @@ export const PREF_START_CHOOSER = "nulavio.profiles.startChooserAdopted";
 export const PREF_START_PROFILE = "nulavio.profiles.startProfile";
 // On SelectableProfileService.launchInstance once Nulavio's lock check stands in front of it: the engine's own method.
 const GUARDED = Symbol.for("nulavio.profiles.launchGuard");
+// The engine's flag that brings a running profile's window forward (SelectableProfileService's COMMAND_LINE_ACTIVATE):
+// what its launchInstance sends a running instance when there are no addresses.
+const ACTIVATE_FLAG = "profiles-activate";
 // The band's profile summary is rebuilt at least this often, even without a change notice.
 const BAND_CACHE_MS = 30000;
 const PREF_COLOR_MIGRATION = "nulavio.profiles.colors.farol";
@@ -652,21 +656,11 @@ class NulavioProfilesClass {
     }
   }
 
-  /** Whether an instance has this profile open now (UX4 profile menu). The engine's lock symlink
-      names its process, "<ip>:+<pid>", on Linux, as the launcher reads it (profile.py); a lock
-      left by a crash names a process that is gone. Elsewhere: not known, so not shown. */
+  /** Whether an instance has this profile open now (UX4 profile menu), from the engine's lock as the launcher reads
+      it (profile.py) and the chooser does: NulavioEngineLock. A lock left by a crash, an engine that exited and was
+      not reaped yet, and a later process that got the crashed engine's PID are none (#1052). */
   async #running(path) {
-    try {
-      const lock = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
-      lock.initWithPath(PathUtils.join(path, "lock"));
-      if (!lock.isSymlink()) {
-        return false;
-      }
-      const pid = /:\+(\d+)$/.exec(lock.target)?.[1];
-      return Boolean(pid) && (await IOUtils.exists(`/proc/${pid}`));
-    } catch {
-      return false;
-    }
+    return lazy.engineOnProfile(path);
   }
 
   async #describe(profile, map, currentId) {
@@ -902,10 +896,21 @@ class NulavioProfilesClass {
       return { action: "current" };
     }
     refuseInAgentEngine();
+    // Before the lock state, as the guarded launch does (#1033 review): a protection stopped after its key file was
+    // written reads as locked until `status` undoes it, and one that cannot be settled now is said, not started.
+    // A file or a link there is no protection's: said as such, for the person to move it away (#1069).
+    if (!(await this.#settled(profile))) {
+      fail(this.#stagingRefused(profile) ? "staging-refused" : "migrating");
+    }
     if ((await lazy.profileLockState(profile.path)) === "locked") {
       fail("locked"); // its files are encrypted until the user unlocks it
     }
-    this.#service.launchInstance(profile, []);
+    const engines = this.#service.launchInstance[GUARDED];
+    if (!engines) {
+      this.#service.launchInstance(profile, []);
+    } else if (!(await this.#launchChecked(engines, profile, []))) {
+      fail("migrating"); // refused at the launch (a protection began meanwhile): nothing was started
+    }
     return { action: "launched" };
   }
 
@@ -918,7 +923,8 @@ class NulavioProfilesClass {
    * starts as the engine meant, except that the addresses it is sent carry the routed flag (#715): moving a tab to
    * a profile is the person's explicit choice, which ADR 0003's precedence puts before any rule, so the other
    * profile opens them and its rules do not send them back or ask; marked "explicit", its band does not credit them to
-   * a rule either. The state is read at each launch, from the
+   * a rule either. A protection left unsettled beside the profile is settled first, as the chooser does, or nothing is
+   * started (#settled, #1033). The state is read at each launch, from the
    * profile's files, as switchTo() and routing read it. Of several addresses meant for a locked profile, the
    * unlock page carries the first. In an engine an agent drives, they start nothing (agent-window, as switchTo()).
    */
@@ -943,10 +949,108 @@ class NulavioProfilesClass {
     }
   }
 
-  async #launchChecked(engines, profile, urls) {
+  /**
+   * What is at `P.plaintext-migrating`: null when nothing is, "folder" for a real folder (not a link), "other" for
+   * anything else, "unreadable" for an entry that cannot be looked up; the chooser's reading (chooser.mjs, staging). A folder there is the profile's files set aside by a
+   * protection that was started and not settled (storage.encrypt_existing): the profile then reads as plain before
+   * `P.vault` is written, as unlocked while the copy's volume stays mounted after a killed launcher (#1023), and as
+   * unreadable before its key file is. None may be started as it reads (#1033). Read as the launcher reads it, with
+   * lstat (storage._staged_folder, #1032; `isSymlink()` reads the entry itself): a link that leads nowhere is an entry
+   * there too ("other"), and only NS_ERROR_FILE_NOT_FOUND is nothing there. A look-up that fails otherwise (EIO, a FUSE
+   * mount whose daemon is gone) is "unreadable": refused too, as the launcher refuses it (#1068 review), but never said
+   * to be moved away (#1069), since it may be the protection's own folder.
+   */
+  #staging(path) {
+    const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    file.initWithPath(PathUtils.join(PathUtils.parent(path), `${PathUtils.filename(path)}.plaintext-migrating`));
+    let link;
+    try {
+      link = file.isSymlink();
+    } catch (e) {
+      return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? null : "unreadable";
+    }
+    return !link && file.isDirectory() ? "folder" : "other";
+  }
+
+  /** Whether what is at `P.plaintext-migrating` is known not to be a protection's (#1069): a file or a link. */
+  #stagingRefused(profile) {
+    try {
+      return this.#staging(profile.path) === "other";
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether the profile may be started as its lock state reads, as the chooser decides it (beforeLaunch, #1028):
+   * "start" with nothing staged beside it; "reuse" when an engine has it open already, which may only be reused as
+   * it is, never started anew (the helper's undo would run under that engine, and the launcher refuses it then too;
+   * #launchChecked settles it again if that engine is gone by the time it is asked, #1043 review). A staged folder
+   * is settled first by the Vault helper's `status` (the launcher's recover_interrupted: undone, or finished), and
+   * the profile is read again after it. Refused (null), and logged ("migrating"), when the helper fails or refuses,
+   * when the staged files are still there afterwards (a protection is running now), or when anything but a folder is
+   * there, which is not handed to the helper: its undo took that entry for the profile's files, and the launcher
+   * refuses it now ("storage-failed", #1032). The engine's menus show no notice for it (the chooser does; switchTo()
+   * and routing fail with "migrating").
+   */
+  async #settled(profile) {
+    let staged;
+    try {
+      staged = this.#staging(profile.path);
+    } catch (e) {
+      console.error("Nulavio profiles: interrupted protection", e); // not started: it may be one
+      return null;
+    }
+    if (!staged) {
+      return "start";
+    }
+    if (await this.#running(profile.path)) {
+      return "reuse";
+    }
+    if (staged === "folder") {
+      try {
+        await lazy.vaultHelper({ op: "status", path: profile.path });
+      } catch (e) {
+        console.error("Nulavio profiles: interrupted protection", e); // without the tools, or it could not be settled
+        return null;
+      }
+      try {
+        staged = this.#staging(profile.path);
+      } catch {
+        staged = "other";
+      }
+      if (!staged) {
+        return "start"; // settled: read now, as any profile (undone, it is plain; finished, it is locked)
+      }
+    }
+    console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
+    return null;
+  }
+
+  /**
+   * #settled for the Shell's other way of starting a profile, routing (NulavioRouting: "Open link in profile", the
+   * ask and blocked pages, rules, the unlock page's held-back link; #1040), so that every launch reads an
+   * interrupted protection the same way: "start", "reuse" or null (refused, logged).
+   */
+  settledForLaunch(profile) {
+    return this.#settled(profile);
+  }
+
+  /** Whether something was done: a profile started or reached, or its unlock page opened; false when refused. */
+  async #launchChecked(engines, profile, urls, again = false) {
     // In an engine an agent drives, these menus start no other profile and open no unlock page for one, as
     // switchTo() and openTemporary() refuse: the engine started would inherit the agent's environment.
     refuseInAgentEngine();
+    // Before the lock state, as the chooser does: a protection that finishes while that is read is still seen.
+    const settled = await this.#settled(profile);
+    if (!settled) {
+      return false;
+    }
+    if (again && settled === "reuse") {
+      // Its engine did not answer and its lock still names a live process: nothing is started beside it.
+      console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
+      return false;
+    }
     let state = null;
     try {
       state = await lazy.profileLockState(profile.path);
@@ -954,26 +1058,51 @@ class NulavioProfilesClass {
       console.error("Nulavio profiles: lock state", e); // not started: it may be a locked one
     }
     if (state === "plain" || state === "unlocked") {
-      if (!urls?.length) {
+      if (!urls?.length && settled === "start") {
         engines.call(this.#service, profile, urls); // only its window: nothing for routing to look at
-        return;
+        return true;
       }
       // The engine's launchInstance with the routed flag in front of its "-new-tab <address>" pairs, as Nulavio's
       // own "Open link in profile" sends them (NulavioRouting.openIn): to the running instance through the remote
       // service, or to a new one started on the profile's folder with an argument list, no shell.
       // "explicit": the band of the other profile does not credit the tab to a rule there (#785 review).
-      const args = [`--${lazy.ROUTED_FLAG}`, `--${lazy.ROUTE_BY_FLAG}`, "explicit", ...urls.flatMap(url => ["-new-tab", url])];
+      // An open profile with a protection's files staged beside it is only reached through the remote service, as
+      // the engine's launchInstance tries first (its window alone: the engine's activation flag); if its engine is
+      // gone by then, it is settled again before anything starts (#1043 review).
+      const args = urls?.length
+        ? [`--${lazy.ROUTED_FLAG}`, `--${lazy.ROUTE_BY_FLAG}`, "explicit", ...urls.flatMap(url => ["-new-tab", url])]
+        : [`--${ACTIVATE_FLAG}`];
       try {
         this.#service.sendCommandLine(profile.path, args, true);
-        return;
+        return true;
       } catch {
         // No running instance of that profile: start one.
       }
+      if (settled === "reuse") {
+        return this.#launchChecked(engines, profile, urls, true);
+      }
       this.#service.execProcess(["--profile", profile.path, ...args]);
-      return;
+      return true;
+    }
+    if (settled === "reuse") {
+      // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,
+      // whose `status` would reach the undo that #settled kept the staged entry from (round 3); for a file or a link
+      // there, the launcher refuses it as well now (#1032).
+      console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
+      return false;
     }
     const url = (urls ?? []).find(u => /^https?:/i.test(u)) ?? null;
-    await lazy.NulavioVault.openUnlockPage(profile.id, url);
+    try {
+      await lazy.NulavioVault.openUnlockPage(profile.id, url, null, profile.path); // only this profile (#1105)
+    } catch (e) {
+      if (!url || e?.code !== "not-found") {
+        throw e;
+      }
+      // Deleted (or its id given to a new profile) while its lock was read: the unlock page bound to it says it is
+      // gone, as it did before the link was bound (#1130 review). The moved tab stays where it was.
+      await lazy.NulavioVault.openUnlockPage(profile.id, null, null, profile.path);
+    }
+    return true;
   }
 
   /**

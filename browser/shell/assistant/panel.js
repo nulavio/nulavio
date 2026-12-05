@@ -33,7 +33,6 @@ let contextVersion = 0; // late page replies cannot restore consent after a send
 // (checkedChips); otherwise the list is read again. So a reply never puts back an item removed, dropped or replaced
 // meanwhile, nor writes over one included. A reply with the list and the tab already drawn writes nothing (#813).
 let revision = 0;
-let sends = 0; // messages started from this panel: a refusal that arrives after one is not about the next
 let restoring = Promise.resolve(); // the panel reading and checking the items it opens with (#758)
 let drawn = false; // a ready render read the conversation and the items since the panel was last in another state
 let tabCheck = null; // the last check of the selected tab (refreshPage) that has not bound the items yet (#816)
@@ -123,7 +122,7 @@ const threadMoved = () => Boolean(thread?.historyTurns && thread.recipient && th
 /** Above Send: where the message goes and how big it is, all of it (Q3). In Task mode the size is
     known only afterwards, since what the assistant reads in its Área de IA goes too (AI-14). */
 function showSendLine() {
-  if (!state?.configured) {
+  if (!drawn) {
     return;
   }
   const task = mode() === "task";
@@ -280,6 +279,9 @@ function chipItem(chip) {
 /** The included items, the offer to include the current page, and the reason one left. `removed`: the person removed
     an item with its Remove button (removeChip). */
 function showContext({ removed = false } = {}) {
+  if (!drawn) {
+    return;
+  }
   const task = mode() === "task";
   $("context").hidden = task;
   $("attached").hidden = !chips.length;
@@ -335,8 +337,10 @@ function removeChip(chip) {
 /** "Incluir esta página" and "Resumir": the tab shown now is read and kept for the next message.
     Resolves to true when the page is in the message. */
 async function includeCurrent() {
+  if (!drawn) {
+    return false;
+  }
   const version = newContext();
-  const sent = sends;
   const page = await ai.assistantPage().catch(() => null); // what the tab shows at this moment
   if (version !== contextVersion || document.body.dataset.state !== "ready") {
     return false;
@@ -350,8 +354,8 @@ async function includeCurrent() {
   try {
     chip = await ai.assistantInclude({ kind: "page", tabId: page.tabId, url: page.url });
   } catch (e) {
-    if (sends !== sent) {
-      return false; // a Send came first: the browser dropped the item it was reading (page-changed), not an error
+    if (version !== contextVersion || document.body.dataset.state !== "ready") {
+      return false; // the reply belongs to a context the person left
     }
     announce(errorText(e), "error");
     await refreshPage();
@@ -499,6 +503,8 @@ async function render() {
     // it knows neither the conversation's size nor the selected tab, so it draws no size and no "no page" hint.
     if (drawn) {
       syncMode();
+    } else if (!run) {
+      $("send").disabled = true; // the composer can take a draft while its conversation and items load
     }
     // Set before any await: an entry point's delivery meanwhile waits for these items to be checked (takeOffer).
     restoring = (async () => {
@@ -523,7 +529,10 @@ async function render() {
     rows = [];
     $("attached").hidden = true;
     $("include-page").hidden = true;
+    $("summarize").hidden = true;
     $("no-page").hidden = true;
+    $("too-large").hidden = true;
+    $("thread-moved").hidden = true;
     $("send-line").textContent = "";
   }
 }
@@ -758,7 +767,7 @@ function setRunning(on) {
   $("send").setAttribute("aria-keyshortcuts", on ? "Escape" : "Control+Enter");
   $("send").classList.toggle("button--primary", !on);
   $("send").classList.toggle("button--secondary", on);
-  $("send").disabled = false;
+  $("send").disabled = !on && !drawn;
   $("summarize").disabled = on;
   $("include-page").disabled = on;
   $("prompt").readOnly = on;
@@ -876,6 +885,7 @@ function onRunEvent(event) {
   } else if (event.type === "error") {
     const { kind, text } = run;
     endRun();
+    applyLaterDraft();
     if (kind === "ask" && text) {
       // What came before the error stays, said to be incomplete, without the "still arriving" cursor.
       $("answer-section").hidden = false;
@@ -885,7 +895,7 @@ function onRunEvent(event) {
       $("interrupted-text").textContent = t("assistantIncomplete");
       $("interrupted").hidden = false;
     }
-    showError({ message: event.code }, kind === "task").then(refreshThread).then(applyLaterDraft);
+    showError({ message: event.code }, kind === "task").then(refreshThread);
   }
 }
 
@@ -923,10 +933,8 @@ async function finishRun(result) {
     $("prompt").value = "";
   }
   endRun();
-  if (!result.cancelled) {
-    // Written in as the composer opens, before any await: text typed or delivered since stays on top of it.
-    applyLaterDraft();
-  }
+  // Written in as the composer opens, before any await: text typed or delivered since stays on top of it.
+  applyLaterDraft();
   // The conversation first, so the panel is whole when it says the answer is ready.
   thread = await ai.assistantThread().catch(() => thread);
   if (!result.cancelled) {
@@ -955,7 +963,6 @@ async function finishRun(result) {
     $("activity-actions").hidden = false;
   }
   announce(result.cutBy ? `${errorText(result.cutBy)} ${why}` : why, "error");
-  applyLaterDraft();
   if (result.cutBy) {
     await render().catch(() => {});
   }
@@ -986,8 +993,8 @@ function cancelWait() {
 }
 
 async function send(question, { retry = false } = {}) {
-  if (waiting) {
-    return; // a Send that waits for the tab check below: one is enough
+  if (!drawn || waiting) {
+    return; // the initial reads or a Send already waiting for the tab check
   }
   const task = mode() === "task";
   // What the line above Send says now is what the tools check: where it goes, and its size. Taken at the press, so a
@@ -1028,7 +1035,6 @@ async function send(question, { retry = false } = {}) {
   const items = task || retry ? [] : chips.map(c => c.chipId);
   const chars = retry ? Number($("retry").dataset.chars) : requestChars(question);
   newContext();
-  ++sends;
   // Consent is per message: what was included goes with this one only, or with none for a Task or a retry.
   // The browser drops its copy too, whatever the start (#678).
   setChips([]);

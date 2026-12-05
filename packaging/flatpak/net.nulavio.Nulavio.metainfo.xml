@@ -17,8 +17,9 @@
     <p>
       Nulavio is an open-source desktop browser for Linux, built from Mozilla's
       signature-verified Firefox source. It blocks ads and trackers from the first
-      launch, keeps each part of your life in its own profile, and sends nothing to
-      servers of its own: there is no telemetry and no Nulavio account.
+      launch and keeps each part of your life in its own profile. There is no
+      telemetry and no Nulavio account, and on its own the browser contacts no
+      Nulavio server.
     </p>
     <ul>
       <li>Ad and tracker blocking from the first start</li>

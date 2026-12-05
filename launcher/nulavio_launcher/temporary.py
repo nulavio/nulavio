@@ -4,7 +4,9 @@ Where it lives: ``$XDG_RUNTIME_DIR/nulavio/temporary/tmp-<random>/``. On
 systemd desktops that directory is a per-user tmpfs, so the profile is kept
 in memory and also disappears at logout or reboot. Memory pages can still
 reach a swap device; :func:`storage` reports which case applies, and the UI
-only says "kept in memory" when no swap on disk is active. Without a private
+only says "kept in memory" when no swap on disk is active (a zram device
+without a backing device is memory; anything else, or what cannot be read,
+counts as disk). Without a private
 runtime directory the profile goes to the cache directory on disk and is
 reported as such.
 
@@ -26,8 +28,10 @@ import datetime as _dt
 import fcntl
 import json
 import os
+import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -85,44 +89,92 @@ def root() -> Path:
     return paths.ensure_private_dir(base)
 
 
-def _unescape(field: str) -> str:
-    # /proc/self/mountinfo escapes space, tab, newline and backslash as octal.
-    return field.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
-
-
 def filesystem_type(path: Path, mountinfo: str | None = None) -> str | None:
-    """Type of the filesystem holding `path` (longest matching mount point)."""
-    if mountinfo is None:
-        try:
-            mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
-        except OSError:
-            return None
+    """Type of the filesystem holding `path` (longest matching mount point).
+
+    The mount table is read and split as the Vault reads it (`paths.mountinfo_lines`): as bytes, split on " "
+    only, so a name with other white space (a non-breaking space) is not cut there, and each name unescaped, then
+    decoded as paths are, so another mount's name that is not UTF-8 does not stop a temporary profile (#942). A
+    caller's own table (`mountinfo`) is encoded as paths are first."""
+    lines = paths.mountinfo_lines() if mountinfo is None else os.fsencode(mountinfo).split(b"\n")
     target = os.path.realpath(path)
     best, best_type = "", None
-    for line in mountinfo.splitlines():
-        before, sep, after = line.partition(" - ")
-        fields = before.split()
+    for line in lines:
+        before, sep, after = line.partition(b" - ")
+        fields = before.split(b" ")
         if not sep or len(fields) < 5 or not after:
             continue
-        mount_point = _unescape(fields[4])
+        mount_point = paths.unescape_mount_field(fields[4])
         inside = target == mount_point or target.startswith(mount_point.rstrip("/") + "/")
         if inside and len(mount_point) >= len(best):
-            best, best_type = mount_point, after.split()[0]
+            best, best_type = mount_point, os.fsdecode(after.split(b" ")[0])
     return best_type
 
 
 def swap_on_disk(swaps: str | None = None) -> bool:
-    """True if a swap area other than compressed RAM (zram) is active."""
+    """True if a swap area other than compressed RAM (zram) without a backing device may be active.
+
+    A row counts as memory only when it is a zram block device (`_zram_in_memory`): its name alone does not say so
+    (#958). Whatever cannot be read or told apart counts as possible swap on disk."""
     if swaps is None:
         try:
-            swaps = Path("/proc/swaps").read_text(encoding="utf-8")
+            swaps = os.fsdecode(Path("/proc/swaps").read_bytes())  # a swap file's name need not be UTF-8 (#942)
         except OSError:
             return True  # unknown: do not claim memory only
-    for line in swaps.splitlines()[1:]:
-        name = line.split()[0] if line.split() else ""
-        if name and not name.startswith("/dev/zram"):
+    for line in swaps.split("\n")[1:]:
+        # Columns are separated by spaces and tabs only (a name may hold other white space); a name's own spaces
+        # and tabs are escaped. Only a zram device is in memory: a swap file is on the disk that holds it, whatever
+        # its path starts with (#951 review, round 1).
+        fields = [field for field in re.split(r"[ \t]+", line) if field]
+        if not fields:
+            continue
+        kind = fields[1] if len(fields) > 1 else ""
+        if kind != "partition" or not re.fullmatch(r"/dev/zram[0-9]+", fields[0]) or not _zram_in_memory(fields[0]):
             return True
     return False
+
+
+def _zram_major() -> int | None:
+    """zram's block-device major number, from the "Block devices:" part of /proc/devices; None if not listed."""
+    try:
+        devices = Path("/proc/devices").read_bytes()
+    except OSError:
+        return None
+    block = False
+    for line in devices.split(b"\n"):
+        if line.endswith(b":"):
+            block = line == b"Block devices:"
+            continue
+        fields = line.split()
+        if block and len(fields) == 2 and fields[1] == b"zram" and fields[0].isdigit():
+            return int(fields[0])
+    return None
+
+
+def _zram_in_memory(node: str) -> bool:
+    """True if the swap area named `node` is a zram device that writes nothing to a disk (#958).
+
+    The node must be a block device whose major number is zram's: an administrator can make a disk partition's node
+    under a zram name. The device must have no backing device (`backing_dev` "none" or empty): with one, zram writes
+    idle or incompressible pages to that partition. A zram device takes a backing device only before it is set up,
+    so this does not change while it is swap. A `backing_dev` that is missing (a kernel without writeback) or cannot
+    be read is not known to be none. The node is read as it is now at that name: a node an administrator mounts over
+    the name after `swapon` is not told apart (root is out of scope, residual risks)."""
+    zram_major = _zram_major()
+    if zram_major is None:
+        return False
+    try:
+        st = os.stat(node)
+    except (OSError, ValueError):
+        return False
+    if not stat.S_ISBLK(st.st_mode) or os.major(st.st_rdev) != zram_major:
+        return False
+    entry = Path("/sys/dev/block") / f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+    try:
+        backing = (entry / "backing_dev").read_bytes()
+    except OSError:
+        return False
+    return backing.strip() in (b"", b"none")
 
 
 def storage(path: Path) -> tuple[bool, bool]:

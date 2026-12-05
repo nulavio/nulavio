@@ -15,7 +15,7 @@
 <link rel="canonical" href="https://nulavio.net/engenharia/">
 <link rel="alternate" hreflang="pt-BR" href="https://nulavio.net/engenharia/">
 <link rel="alternate" hreflang="en" href="https://nulavio.net/en/engineering/">
-<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/assets/tokens.css">
 <link rel="stylesheet" href="/assets/site.css">
 </head>
@@ -56,6 +56,7 @@
 <div><dt>Sistema</dt><dd>Linux: Fedora KDE primeiro, depois Ubuntu</dd></div>
 <div><dt>Motor</dt><dd>Gecko, compilado do código-fonte do Firefox <span class="mono">{{firefox}}</span></dd></div>
 <div><dt>Patches no motor</dt><dd><span class="mono">{{patches}}</span></dd></div>
+<div><dt>Padrões de fábrica alterados, cada um com o motivo e o custo por escrito</dt><dd><span class="mono">{{defaults}}</span></dd></div>
 <div><dt>Licença</dt><dd>MPL-2.0, repositório público</dd></div>
 <div><dt>Servidores do Nulavio que o navegador acessa sozinho</dt><dd>Nenhum</dd></div>
 </dl>
@@ -65,10 +66,10 @@
 <source media="(max-width: 47.9375rem) and (prefers-color-scheme: dark)" srcset="/assets/shots/window-crop-pt-BR-dark.webp" {{wh:window-crop-pt-BR-dark.webp}}>
 <source media="(max-width: 47.9375rem)" srcset="/assets/shots/window-crop-pt-BR-light.webp" {{wh:window-crop-pt-BR-light.webp}}>
 <source media="(prefers-color-scheme: dark)" srcset="/assets/shots/window-pt-BR-dark.webp" {{wh:window-pt-BR-dark.webp}}>
-<img src="/assets/shots/window-pt-BR-light.webp" {{wh:window-pt-BR-light.webp}} alt="Janela do Nulavio. No alto, à esquerda, a faixa mostra o ícone de pasta de trabalho em azul-claro, o nome Trabalho e um cadeado com a palavra Protegido; ao lado dela ou abaixo, a barra de endereço com 127.0.0.1. À esquerda, a lista vertical com três abas: Notas da reunião, selecionada, Planilha de horas e Documentação; no centro, uma página de anotações de exemplo." loading="eager">
+<img src="/assets/shots/window-pt-BR-light.webp" {{wh:window-pt-BR-light.webp}} alt="Janela do Nulavio. No alto, à esquerda, a faixa mostra o ícone amarelo do perfil, o nome Bancos e um cadeado com a palavra Protegido; ao lado dela ou abaixo, a barra de endereço com banco.example/extrato. À esquerda, a lista vertical com três abas: Extrato do mês, selecionada, Contas a pagar e Reserva; no centro, uma página de extrato de exemplo." loading="eager">
 </picture>
 <figcaption>
-<p><strong>Figura 1.</strong> O Nulavio no commit {{shot:window-pt-BR-light.webp}}, build {{buildid}}, Firefox {{firefox}}: o perfil protegido «Trabalho», desbloqueado, com as abas na lateral e uma página de exemplo servida por este computador (127.0.0.1). Capturado pelo harness de testes do projeto num perfil descartável. O script tira a marca de automação que o motor desenha quando é controlado por testes (barra de endereço listrada e ícone de robô), e nada mais.</p>
+<p><strong>Figura 1.</strong> O Nulavio no commit {{shot:window-pt-BR-light.webp}}, build {{buildid}}, Firefox {{shots_firefox}}: o perfil protegido «Bancos», desbloqueado, com as abas na lateral e uma página de exemplo. O nome banco.example é reservado para exemplos e não existe na internet: só neste perfil descartável ele leva a um servidor de páginas de teste neste computador, por um script de proxy para esse único nome e uma autoridade certificadora de teste criada para a captura. Capturado pelo harness de testes do projeto. Na janela, o script tira só a marca de automação que o motor desenha quando é controlado por testes (barra de endereço listrada e ícone de robô).</p>
 <p class="onscreen">{{onscreen:fig-1}}</p>
 </figcaption>
 </figure>
@@ -78,7 +79,7 @@
 <li><h3><span class="num">2</span><a href="#defaults">Rastreadores bloqueados desde a primeira abertura</a></h3><p>A proteção contra rastreamento vem no modo Estrito e o uBlock Origin é instalado na primeira abertura (seção 3.4). Alguns sites quebram com isso; a seção 2 diz quais padrões causam o quê.</p></li>
 <li><h3><span class="num">4</span><a href="#typing">O que você digita fica com você</a></h3><p>Nada vai a um buscador enquanto você digita, a não ser que você ligue as sugestões.</p></li>
 <li><h3><span class="num">5</span><a href="#profiles">Trabalho, banco e vida pessoal sem se misturar</a></h3><p>Cada perfil tem seus próprios logins e histórico, e regras suas decidem em qual perfil cada link abre.</p></li>
-<li><h3><span class="num">6</span><a href="#vault">Perfis com senha, cifrados no disco</a></h3><p>Um perfil protegido fica cifrado enquanto está bloqueado. Não há chave mestra: quem perde todas as formas de desbloquear perde os dados.</p></li>
+<li><h3><span class="num">6</span><a href="#vault">Perfis com senha, com os arquivos cifrados no disco</a></h3><p>Os arquivos de um perfil protegido ficam cifrados enquanto ele está bloqueado. Não há chave mestra: quem perde todas as formas de desbloquear perde os dados.</p></li>
 <li><h3><span class="num">7</span><a href="#guard">Avisa o que mudou com o navegador fechado</a></h3><p>Se outro programa mexer no seu perfil enquanto o navegador está fechado, o Nulavio mostra a mudança na próxima abertura.</p></li>
 <li><h3><span class="num">8</span><a href="#ai">IA só quando você pede</a></h3><p>O assistente fica parado até você configurar, e antes de enviar diz para onde vai a mensagem e qual o tamanho. Em janelas privativas, ele não funciona.</p></li>
 </ul>
@@ -92,12 +93,14 @@
 <li><span class="num">3</span><span><a href="#kept">O que deixamos ligado</a> <span class="gist">as proteções do motor que usam a rede, e com quem elas falam.</span></span></li>
 <li><span class="num">4</span><span><a href="#typing">O que você digita</a> <span class="gist">nada vai a um buscador antes do Enter, a não ser que você ligue sugestões; você escolhe o DNS.</span></span></li>
 <li><span class="num">5</span><span><a href="#profiles">Perfis e rotas</a> <span class="gist">trabalho, banco e uso pessoal em perfis separados, e cada link no perfil certo.</span></span></li>
-<li><span class="num">6</span><span><a href="#vault">Perfis protegidos</a> <span class="gist">cifrados no disco enquanto estão bloqueados, sem chave mestra.</span></span></li>
+<li><span class="num">6</span><span><a href="#vault">Perfis protegidos</a> <span class="gist">com os arquivos cifrados no disco enquanto estão bloqueados, sem chave mestra.</span></span></li>
 <li><span class="num">7</span><span><a href="#guard">Guard</a> <span class="gist">o que mudou no seu perfil enquanto o navegador estava fechado.</span></span></li>
 <li><span class="num">8</span><span><a href="#ai">IA, só quando você pede</a> <span class="gist">tudo parado até você configurar, e você vê o que vai e para onde.</span></span></li>
 <li><span class="num">9</span><span><a href="#passwords">Senhas</a> <span class="gist">no gerenciador que você já usa; o Nulavio não lê o cofre.</span></span></li>
 <li><span class="num">10</span><span><a href="#limits">O que um navegador não resolve</a> <span class="gist">os limites que nenhum navegador supera.</span></span></li>
 <li><span class="num">11</span><span><a href="#verify">Como conferir</a> <span class="gist">o que dá para checar hoje e o que depende do código aberto.</span></span></li>
+<li><span class="num">12</span><span><a href="#comparison">Como o Nulavio se compara</a> <span class="gist">a tabela completa, com Brave, LibreWolf, Mullvad Browser e Tor Browser.</span></span></li>
+<li><span class="num">13</span><span><a href="#captures">Como as capturas foram feitas</a> <span class="gist">de que build vêm as imagens do site, o que foi mudado nelas e as cenas gravadas.</span></span></li>
 </ol>
 </nav>
 <section id="status" aria-labelledby="status-h">
@@ -159,7 +162,7 @@
 </li>
 <li class="ledger-row is-partly">
 <p class="state"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-partly"/></svg><span>Em parte</span></p>
-<p class="item"><strong>Desbloqueio pelo celular</strong> <span>O app Android passou no teste num celular de verdade (Galaxy S24+, 10/11/2026). A alpha o oferece desde a 160.0-0.3 (11/11/2026), mas o app ainda não pode ser baixado: o F-Droid só lista um app depois de três meses de desenvolvimento (o pedido pode ser refeito a partir de 27/01/2027), e uma cópia assinada do app nas versões do projeto está sendo preparada.</span></p>
+<p class="item"><strong>Desbloqueio pelo celular</strong> <span>O app Android passou no teste num celular de verdade (Galaxy S24+, 10/11/2026). A alpha o oferece desde a 160.0-0.3 (11/11/2026), e toda versão alpha desde a 160.0-0.5 (14/11/2026) traz o app assinado (o APK do Nulavio Companion) nas versões do projeto; a verificação num celular de verdade com esse APK assinado ainda falta (issue #227). O F-Droid só lista um app depois de três meses de desenvolvimento (o pedido pode ser refeito a partir de 27/01/2027).</span></p>
 <ul class="refs"><li><code class="ref" translate="no">docs/adr/0005-phone-profile-unlock.md</code></li><li><code class="ref" translate="no">docs/security/residual-risks.md › R48</code></li></ul>
 </li>
 <li class="ledger-row is-missing">
@@ -595,12 +598,12 @@
 </li>
 <li>
 <picture class="band-shot band-main">
-<source media="(max-width: 47.9375rem) and (prefers-color-scheme: dark)" srcset="/assets/shots/band-work-crop-pt-BR-dark.webp" {{wh:band-work-crop-pt-BR-dark.webp}}>
-<source media="(max-width: 47.9375rem)" srcset="/assets/shots/band-work-crop-pt-BR-light.webp" {{wh:band-work-crop-pt-BR-light.webp}}>
-<source media="(prefers-color-scheme: dark)" srcset="/assets/shots/band-work-pt-BR-dark.webp" {{wh:band-work-pt-BR-dark.webp}}>
-<img src="/assets/shots/band-work-pt-BR-light.webp" {{wh:band-work-pt-BR-light.webp}} alt="Faixa do Nulavio no estado Trabalho, protegido." loading="lazy" decoding="async">
+<source media="(max-width: 47.9375rem) and (prefers-color-scheme: dark)" srcset="/assets/shots/band-protected-crop-pt-BR-dark.webp" {{wh:band-protected-crop-pt-BR-dark.webp}}>
+<source media="(max-width: 47.9375rem)" srcset="/assets/shots/band-protected-crop-pt-BR-light.webp" {{wh:band-protected-crop-pt-BR-light.webp}}>
+<source media="(prefers-color-scheme: dark)" srcset="/assets/shots/band-protected-pt-BR-dark.webp" {{wh:band-protected-pt-BR-dark.webp}}>
+<img src="/assets/shots/band-protected-pt-BR-light.webp" {{wh:band-protected-pt-BR-light.webp}} alt="Faixa do Nulavio no estado Bancos, protegido." loading="lazy" decoding="async">
 </picture>
-<dl><dt class="onscreen">{{onscreen:band-work}}</dt><dd>Perfil protegido, aberto agora; volta a bloquear quando a última janela dele fecha (seção 6).</dd></dl>
+<dl><dt class="onscreen">{{onscreen:band-protected}}</dt><dd>Perfil protegido, aberto agora; volta a bloquear quando a última janela dele fecha (seção 6).</dd></dl>
 </li>
 <li>
 <picture class="band-shot band-main is-row">
@@ -781,11 +784,11 @@
 </section>
 <section id="vault" aria-labelledby="vault-h">
 <h2 id="vault-h"><span class="num">6</span> Perfis protegidos</h2>
-<p class="opening">Um perfil protegido fica cifrado no disco enquanto está bloqueado. Aberto, ele funciona como qualquer outro.</p>
+<p class="opening">Os arquivos de um perfil protegido ficam cifrados no disco enquanto ele está bloqueado. Aberto, ele funciona como qualquer outro.</p>
 <div class="claim" id="s6-1">
 <div class="claim-text">
-<h3><span class="num">6.1</span> Cifrado enquanto está bloqueado</h3>
-<p>Os arquivos do perfil ficam num volume gocryptfs, com XChaCha20-Poly1305 e os nomes dos arquivos também cifrados. Bloqueado, o perfil é uma pasta vazia e somente leitura, e uma cópia dos arquivos não abre sem uma das formas de desbloqueio. Ele volta a bloquear quando a última janela dele fecha. Você cria um perfil protegido pelo próprio navegador, em três decisões.</p>
+<h3><span class="num">6.1</span> Arquivos cifrados enquanto está bloqueado</h3>
+<p>Os arquivos do perfil ficam num volume gocryptfs, com XChaCha20-Poly1305 e os nomes dos arquivos também cifrados. Bloqueado, o perfil é uma pasta vazia e somente leitura, e uma cópia dos arquivos não abre sem uma das formas de desbloqueio. O nome, a imagem e a cor dele, e os sites que as suas regras mandam para ele, ficam fora do volume, na lista de perfis do navegador e nas preferências que os perfis dele compartilham, e por isso continuam legíveis com ele bloqueado: um perfil protegido pode ter um nome que não diz nada, e um site cujo nome já diz demais pode ficar fora das regras. Ele volta a bloquear quando a última janela dele fecha. Você cria um perfil protegido pelo próprio navegador, em três decisões.</p>
 <p class="cost"><strong>Custo:</strong> Perfis protegidos precisam do gocryptfs e do FUSE instalados no sistema; sem eles, a página de criação avisa o que falta.</p>
 </div>
 <div class="receipt">
@@ -800,6 +803,8 @@
 <dd><code class="ref" translate="no">tests/integration/test_vault_profiles.py › test_profile_data_is_unreadable_when_locked</code></dd>
 <dd><code class="ref" translate="no">tests/integration/test_vault_ui.py › test_01_create_a_protected_profile_in_three_decisions</code></dd>
 <dd><code class="ref" translate="no">tests/integration/test_vault_ui.py › test_06_tools_missing</code></dd>
+<dt>Risco</dt>
+<dd><code class="ref" translate="no">docs/security/residual-risks.md › R89</code></dd>
 </dl>
 </div>
 </div>
@@ -824,7 +829,7 @@
 <figure id="fig-4" class="diagram">
 <svg class="diagram-wide" viewBox="0 0 960 575" role="img" aria-labelledby="d2w-t" aria-describedby="d2w-d" focusable="false">
 <title id="d2w-t">Uma chave por perfil, um envelope por forma de desbloqueio</title>
-<desc id="d2w-d">Três formas de desbloqueio funcionam hoje: a senha, com Argon2id; o código de recuperação, de 140 bits, mostrado uma vez; e o login do computador, pelo chaveiro do sistema. Cada uma abre o seu próprio envelope, cifrado com XChaCha20-Poly1305, e os três envelopes guardam a mesma chave do perfil, de 32 bytes aleatórios, que abre o volume gocryptfs com o conteúdo e os nomes cifrados. Ainda não disponíveis: o celular, construído mas ainda não testado num aparelho, e a chave de segurança, que ainda não existe. Bloqueado, a pasta do perfil fica vazia e somente leitura, e uma cópia não abre sem uma das formas. Aberto, o motor usa o perfil, e programas rodando como você conseguem ler os arquivos. Não há chave mestra do Nulavio: perder todas as formas é perder os dados.</desc>
+<desc id="d2w-d">Três formas de desbloqueio funcionam hoje: a senha, com Argon2id; o código de recuperação, de 140 bits, mostrado uma vez; e o login do computador, pelo chaveiro do sistema. Cada uma abre o seu próprio envelope, cifrado com XChaCha20-Poly1305, e os três envelopes guardam a mesma chave do perfil, de 32 bytes aleatórios, que abre o volume gocryptfs com o conteúdo e os nomes cifrados. Ainda não prontas: o celular, cujo app assinado vem nas versões alpha desde a 160.0-0.5, ainda sem a verificação num celular de verdade com esse app (issue #227), e a chave de segurança FIDO2, planejada, que ainda não existe. Bloqueado, a pasta do perfil fica vazia e somente leitura, e uma cópia não abre sem uma das formas. Aberto, o motor usa o perfil, e programas rodando como você conseguem ler os arquivos. Não há chave mestra do Nulavio: perder todas as formas é perder os dados.</desc>
 <text x="300" y="18" class="d-muted">envelope · XChaCha20-Poly1305</text>
 <rect x="0" y="34" width="250" height="69" rx="8" class="d-node"/>
 <text x="14" y="63.12" class="d-strong">Senha</text>
@@ -867,11 +872,11 @@
 <text x="784" y="177.62" class="d-muted">cifrados</text>
 <path d="M734 151.5H764" class="d-arrow"/>
 <path d="M757 146.5L764 151.5L757 156.5" class="d-arrow"/>
-<text x="0" y="309" class="d-muted">Ainda não disponíveis</text>
+<text x="0" y="309" class="d-muted">Ainda não prontas</text>
 <rect x="0" y="321" width="290" height="90" rx="8" class="d-soft"/>
 <text x="14" y="350.12" class="d-muted">Celular</text>
-<text x="14" y="371.12" class="d-muted">construído; falta testar num</text>
-<text x="14" y="392.12" class="d-muted">aparelho</text>
+<text x="14" y="371.12" class="d-muted">app assinado na versão;</text>
+<text x="14" y="392.12" class="d-muted">teste no celular: #227</text>
 <rect x="310" y="321" width="290" height="90" rx="8" class="d-soft"/>
 <text x="324" y="360.62" class="d-muted">Chave de segurança</text>
 <text x="324" y="381.62" class="d-muted">ainda não existe</text>
@@ -887,7 +892,7 @@
 </svg>
 <svg class="diagram-tall" viewBox="0 0 360 1132" role="img" aria-labelledby="d2t-t" aria-describedby="d2t-d" focusable="false">
 <title id="d2t-t">Uma chave por perfil, um envelope por forma de desbloqueio</title>
-<desc id="d2t-d">Três formas de desbloqueio funcionam hoje: a senha, com Argon2id; o código de recuperação, de 140 bits, mostrado uma vez; e o login do computador, pelo chaveiro do sistema. Cada uma abre o seu próprio envelope, cifrado com XChaCha20-Poly1305, e os três envelopes guardam a mesma chave do perfil, de 32 bytes aleatórios, que abre o volume gocryptfs com o conteúdo e os nomes cifrados. Ainda não disponíveis: o celular, construído mas ainda não testado num aparelho, e a chave de segurança, que ainda não existe. Bloqueado, a pasta do perfil fica vazia e somente leitura, e uma cópia não abre sem uma das formas. Aberto, o motor usa o perfil, e programas rodando como você conseguem ler os arquivos. Não há chave mestra do Nulavio: perder todas as formas é perder os dados.</desc>
+<desc id="d2t-d">Três formas de desbloqueio funcionam hoje: a senha, com Argon2id; o código de recuperação, de 140 bits, mostrado uma vez; e o login do computador, pelo chaveiro do sistema. Cada uma abre o seu próprio envelope, cifrado com XChaCha20-Poly1305, e os três envelopes guardam a mesma chave do perfil, de 32 bytes aleatórios, que abre o volume gocryptfs com o conteúdo e os nomes cifrados. Ainda não prontas: o celular, cujo app assinado vem nas versões alpha desde a 160.0-0.5, ainda sem a verificação num celular de verdade com esse app (issue #227), e a chave de segurança FIDO2, planejada, que ainda não existe. Bloqueado, a pasta do perfil fica vazia e somente leitura, e uma cópia não abre sem uma das formas. Aberto, o motor usa o perfil, e programas rodando como você conseguem ler os arquivos. Não há chave mestra do Nulavio: perder todas as formas é perder os dados.</desc>
 <rect x="0" y="0" width="228" height="74" rx="8" class="d-node"/>
 <text x="14" y="30.76" class="d-strong">Senha</text>
 <text x="14" y="54.76" class="d-muted">Argon2id</text>
@@ -929,11 +934,11 @@
 <rect x="0" y="460" width="360" height="74" rx="8" class="d-node"/>
 <text x="14" y="490.76" class="d-strong">Volume gocryptfs</text>
 <text x="14" y="514.76" class="d-muted">conteúdo e nomes cifrados</text>
-<text x="0" y="570" class="d-muted">Ainda não disponíveis</text>
+<text x="0" y="570" class="d-muted">Ainda não prontas</text>
 <rect x="0" y="582" width="360" height="98" rx="8" class="d-soft"/>
 <text x="14" y="612.76" class="d-muted">Celular</text>
-<text x="14" y="636.76" class="d-muted">construído; falta testar num</text>
-<text x="14" y="660.76" class="d-muted">aparelho</text>
+<text x="14" y="636.76" class="d-muted">app assinado na versão;</text>
+<text x="14" y="660.76" class="d-muted">teste no celular: #227</text>
 <rect x="0" y="692" width="360" height="74" rx="8" class="d-soft"/>
 <text x="14" y="722.76" class="d-muted">Chave de segurança</text>
 <text x="14" y="746.76" class="d-muted">ainda não existe</text>
@@ -1001,6 +1006,7 @@
 <div class="claim" id="s8-1">
 <div class="claim-text">
 <h3><span class="num">8.1</span> Assistente</h3>
+<p>O assistente usa o serviço de IA que você preferir, até um modelo rodando no seu computador.</p>
 <p>Você escolhe o provedor: um serviço compatível com a API de chat da OpenAI, inclusive um modelo rodando no seu computador, ou a API da Anthropic. O endereço precisa ser HTTPS ou deste computador. O Nulavio não roda modelo nem intermediário e não tem conta. A chave fica no chaveiro do sistema e não entra no navegador. Só perfis que você liberar podem perguntar. O texto de uma página só vai quando você clica em «Incluir esta página», e só o daquela aba; se você trocar de aba, ele sai da mensagem, e o painel avisa.</p>
 <p>Antes de Enviar, uma linha diz para onde a mensagem vai (endereço e porta), qual modelo responde e o tamanho total, contando as instruções do Nulavio. Se o destino ou o tamanho mudar antes do envio, ele é recusado e nada sai. Enquanto uma tarefa do assistente age, a faixa da janela diz isso e oferece «Parar tarefa».</p>
 <p>Em janelas privativas, o assistente não funciona.</p>
@@ -1216,6 +1222,131 @@
 <h3><span class="num">11.4</span> Achou uma diferença?</h3>
 <p>Se uma afirmação desta página não bater com o código, o erro é nosso. Por enquanto, o único endereço que recebe mensagens é <a href="mailto:security@nulavio.net" translate="no">security@nulavio.net</a>: use-o para relatar uma vulnerabilidade e também para apontar um erro nesta página. A política de segurança está em <a href="/.well-known/security.txt" translate="no">/.well-known/security.txt</a>.</p>
 </div>
+</div>
+</section>
+<section id="comparison" aria-labelledby="comparison-h">
+<h2 id="comparison-h"><span class="num">12</span> Como o Nulavio se compara</h2>
+<p class="opening">Estes navegadores levam privacidade a sério. A diferença está no que cada um decide por você, e no que deixa por sua conta.</p>
+<div class="table-scroll" role="region" aria-labelledby="t2-cap" tabindex="0">
+<table class="cmp">
+<caption id="t2-cap"><strong>Tabela 2.</strong> Nulavio comparado a Brave, LibreWolf, Mullvad Browser e Tor Browser, na configuração de fábrica.</caption>
+<thead><tr><th scope="col"><span class="visually-hidden">Critério</span></th><th scope="col">Nulavio</th><th scope="col">Brave</th><th scope="col">LibreWolf</th><th scope="col">Mullvad Browser</th><th scope="col">Tor Browser</th></tr></thead>
+<tbody>
+<tr><th scope="row">Motor</th><td>Gecko</td><td>Chromium</td><td>Gecko</td><td>Gecko</td><td>Gecko</td></tr>
+<tr><th scope="row">Bloqueio de anúncios e rastreadores de fábrica</th><td>Sim: uBlock Origin e proteção Estrita</td><td>Sim: Shields, próprio</td><td>Sim: uBlock Origin</td><td>Sim: uBlock Origin</td><td>Isola os sites; não traz bloqueador de anúncios</td></tr>
+<tr><th scope="row">Telemetria</th><td>Nenhuma. Sozinho, o navegador não acessa nenhum servidor do Nulavio</td><td>Métricas de uso (P3A), que dá para desligar</td><td>Nenhuma</td><td>Nenhuma</td><td>Nenhuma</td></tr>
+<tr><th scope="row">Proteção contra phishing (Safe Browsing)</th><td>Ligada</td><td>Ligada</td><td>Desligada de fábrica</td><td>Desligada</td><td>Desligada</td></tr>
+<tr><th scope="row">Perfis cifrados no disco</th><td>Sim, os perfis que você protege: com senha ou login do sistema; pelo celular, com o app assinado que vem nas versões alpha desde a 160.0-0.5, ainda sem a verificação num celular de verdade com esse app (issue #227); chave FIDO2 planejada</td><td>Não</td><td>Não</td><td>Não: apaga histórico e cookies ao fechar; favoritos e arquivos baixados ficam no disco</td><td>Não: apaga histórico e cookies ao fechar; favoritos, downloads e senhas salvas ficam no disco</td></tr>
+<tr><th scope="row">Agentes de IA</th><td>Qualquer cliente MCP, com níveis de autonomia e parada de emergência</td><td>Assistente próprio (Leo); modo agente em teste</td><td>Sem IA</td><td>Sem IA</td><td>Sem IA</td></tr>
+<tr><th scope="row">Proteção contra impressão digital</th><td>Canvas e WebGL diferentes em cada site; esconde fontes extras e a placa de vídeo</td><td>Embaralha as leituras</td><td>Forte: modo de resistência ligado</td><td>A mais forte na edição nº 106 do PrivacyTests.org: 21 dos 24 testes de impressão digital mostrados lá; feito para que os usuários se pareçam</td><td>A mais forte na edição nº 106 do PrivacyTests.org: 21 dos 24 testes de impressão digital mostrados lá; feito para que os usuários se pareçam</td></tr>
+<tr><th scope="row">Esconde seu endereço IP</th><td>Não. Para isso, use o Tor Browser</td><td>Em janelas privativas com Tor</td><td>Não</td><td>Junto com uma VPN</td><td>Sim, pela rede Tor</td></tr>
+</tbody>
+</table>
+</div>
+<p class="scroll-hint" aria-hidden="true">Deslize a tabela para o lado para ver todos.</p>
+<p class="note">Comparação feita em novembro de 2026 com a documentação pública de cada projeto, sempre na configuração de fábrica. Navegadores mudam; se algo aqui envelheceu, vale a documentação deles. Sobre impressão digital, veja também <a href="/engenharia/impressao-digital/">os testes do PrivacyTests.org lado a lado</a>.</p>
+<div class="choose">
+<div>
+<h3>Escolha o Nulavio se</h3>
+<p>você usa Linux e quer um navegador para o dia inteiro: protegido de fábrica, com trabalho e vida pessoal separados, e cifrados no disco os perfis que você protege, que funciona com os sites que você usa e com o gerenciador de senhas que você já tem.</p>
+</div>
+<div>
+<h3>Escolha outro se</h3>
+<ul>
+<li>precisa esconder seu IP ou contornar censura: <b>Tor Browser</b>.</li>
+<li>quer sumir na multidão, num navegador feito para que os usuários se pareçam: <b>Mullvad Browser</b>.</li>
+<li>usa Windows ou macOS: <b>LibreWolf</b> ou <b>Brave</b>. No celular: <b>Brave</b>.</li>
+</ul>
+</div>
+</div>
+</section>
+<section id="captures" aria-labelledby="captures-h">
+<h2 id="captures-h"><span class="num">13</span> Como as capturas foram feitas</h2>
+<div class="prose">
+<p>As imagens deste site são capturas de janelas reais do Nulavio, feitas pelo harness de testes do projeto em perfis descartáveis, sem tela, num contêiner de teste. A janela da Figura 1, que também abre a página inicial, é do commit {{shot:window-pt-BR-light.webp}}; as faixas e a revisão do Guard, do commit {{shot:band-personal-pt-BR-light.webp}}. Todas vêm do build {{buildid}}, Firefox {{shots_firefox}}.</p>
+<p>As páginas dentro das janelas são páginas de teste com texto próprio, servidas pelo script de captura no mesmo computador. Na janela do perfil «Bancos» o endereço é banco.example, um nome reservado para exemplos (RFC 2606) que não existe na internet: só naquele perfil descartável ele leva ao servidor de teste, por um script de proxy para esse único nome e uma autoridade certificadora de teste criada para a captura, com a chave apagada em seguida. O modo Somente HTTPS continua ligado, sem exceção.</p>
+<p>Na janela, o script tira só a marca de automação que o motor desenha quando é controlado por testes (barra de endereço listrada e ícone de robô). Cada imagem é um retângulo de uma captura, sem retoque e nunca ampliado; na página inicial, algumas aparecem cortadas pela borda da página. O que cada arquivo é (commit, build, o que foi lido da janela e o que mudou no perfil) está em <code class="ref" translate="no">site/assets/shots/manifest.json</code>, escrito por <code class="ref" translate="no">scripts/site/capture_site.py</code>.</p>
+<p>As três cenas abaixo foram gravadas do mesmo build, antes dessa mudança: nelas a barra de endereço mostra o servidor de teste pelo endereço dele neste computador (127.0.0.1 ou localhost). Cada uma tem a imagem parada, o vídeo inteiro com legendas e a transcrição, e diz o que foi editado depois da captura.</p>
+</div>
+<div class="scenes">
+<h3><span class="num">13.1</span> Um perfil abre na sua própria janela</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/profile-opens-pt-BR-still-narrow.webp" type="image/webp" width="448" height="280">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/profile-opens-pt-BR-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/profile-opens-pt-BR-still.webp" width="800" height="500" alt="A janela do Trabalho, aberta por um clique em Abrir em Configurações › Perfis: a faixa diz «Trabalho · Sem senha», e a única aba mostra uma página de chamados abertos." loading="lazy" decoding="async">
+</picture>
+<div>
+<p class="scene-video-meta">{{clip_s:profile-opens}} s, sem som, com legendas</p>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/profile-opens-pt-BR-poster.webp" width="1280" height="800" aria-label="Cena inteira: Um perfil abre na sua própria janela">
+<source src="/assets/clips/profile-opens-pt-BR.webm" type="video/webm">
+<source src="/assets/clips/profile-opens-pt-BR.mp4" type="video/mp4">
+<track kind="captions" srclang="pt-BR" label="Português" src="/assets/clips/profile-opens-pt-BR.vtt" default>
+</video>
+<p class="transcript">{{clip_said:profile-opens}}</p>
+</div>
+<figcaption>
+<p class="said">Abrir «Trabalho» abre uma janela só dele, com a cor e o nome do perfil na faixa.</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/profile-opens-pt-BR-detail.webp" width="384" height="44" alt="" loading="lazy" decoding="async">
+<p>A faixa dessa janela, do mesmo quadro</p>
+</div>
+<p class="prov">{{clip:profile-opens}}</p>
+<p class="prov edits">{{clip_edits:profile-opens}}</p>
+</figcaption>
+</figure>
+<h3><span class="num">13.2</span> Um link vai ao perfil certo</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/link-routed-pt-BR-still-narrow.webp" type="image/webp" width="448" height="280">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/link-routed-pt-BR-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/link-routed-pt-BR-still.webp" width="800" height="500" alt="A janela do Trabalho com a intranet da equipe numa aba nova, depois de o endereço ser digitado no perfil Pessoal: a faixa diz «Trabalho · Sem senha · Aberto pela sua regra · Mudar»." loading="lazy" decoding="async">
+</picture>
+<div>
+<p class="scene-video-meta">{{clip_s:link-routed}} s, sem som, com legendas</p>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/link-routed-pt-BR-poster.webp" width="1280" height="800" aria-label="Cena inteira: Um link vai ao perfil certo">
+<source src="/assets/clips/link-routed-pt-BR.webm" type="video/webm">
+<source src="/assets/clips/link-routed-pt-BR.mp4" type="video/mp4">
+<track kind="captions" srclang="pt-BR" label="Português" src="/assets/clips/link-routed-pt-BR.vtt" default>
+</video>
+<p class="transcript">{{clip_said:link-routed}}</p>
+</div>
+<figcaption>
+<p class="said">O link abre na janela do «Trabalho», e a faixa diz que foi a sua regra: «Aberto pela sua regra · Mudar».</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/link-routed-pt-BR-detail.webp" width="384" height="27" alt="" loading="lazy" decoding="async">
+<p>A faixa dessa janela, do mesmo quadro</p>
+</div>
+<p class="prov">{{clip:link-routed}}</p>
+<p class="prov edits">{{clip_edits:link-routed}}</p>
+</figcaption>
+</figure>
+<h3><span class="num">13.3</span> Um perfil protegido pede a senha e abre</h3>
+<figure class="scene">
+<picture>
+<source media="(max-width: 47.9375rem)" srcset="/assets/clips/protected-unlocks-pt-BR-still-narrow.webp" type="image/webp" width="448" height="272">
+<source media="(prefers-reduced-motion: no-preference)" srcset="/assets/clips/protected-unlocks-pt-BR-loop.webp" type="image/webp" width="800" height="500">
+<img class="shot" src="/assets/clips/protected-unlocks-pt-BR-still.webp" width="800" height="500" alt="A página de desbloqueio do perfil Bancos, aberta em Configurações › Perfis: «Este perfil está bloqueado», com a senha já digitada no campo Senha do perfil, antes do clique em Desbloquear." loading="lazy" decoding="async">
+</picture>
+<div>
+<p class="scene-video-meta">{{clip_s:protected-unlocks}} s, sem som, com legendas</p>
+<video class="scene-video" controls preload="none" playsinline muted poster="/assets/clips/protected-unlocks-pt-BR-poster.webp" width="1280" height="800" aria-label="Cena inteira: Um perfil protegido pede a senha e abre">
+<source src="/assets/clips/protected-unlocks-pt-BR.webm" type="video/webm">
+<source src="/assets/clips/protected-unlocks-pt-BR.mp4" type="video/mp4">
+<track kind="captions" srclang="pt-BR" label="Português" src="/assets/clips/protected-unlocks-pt-BR.vtt" default>
+</video>
+<p class="transcript">{{clip_said:protected-unlocks}}</p>
+</div>
+<figcaption>
+<p class="said">Os arquivos do «Bancos» ficam cifrados até ele ser desbloqueado, nesta cena com a senha. Só então a janela dele abre, e a faixa passa a dizer «Protegido».</p>
+<div class="detail" aria-hidden="true">
+<img class="shot" src="/assets/clips/protected-unlocks-pt-BR-detail.webp" width="384" height="44" alt="" loading="lazy" decoding="async">
+<p>Depois da senha: a faixa da janela do «Bancos»</p>
+</div>
+<p class="prov">{{clip:protected-unlocks}}</p>
+<p class="prov edits">{{clip_edits:protected-unlocks}}</p>
+</figcaption>
+</figure>
 </div>
 </section>
 <p id="signoff" class="signoff"><picture>

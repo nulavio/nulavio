@@ -26,13 +26,13 @@ RULE_CASES = ROOT / "tests" / "fixtures" / "sast"
 WRAPPER = ROOT / "android" / "gradle" / "wrapper"
 
 # Gradle's own checksums for the wrapper this repository pins, from
-#   https://services.gradle.org/distributions/gradle-9.8.2-wrapper.jar.sha256
-#   https://services.gradle.org/distributions/gradle-9.8.2-bin.zip.sha256
+#   https://services.gradle.org/distributions/gradle-9.9.2-wrapper.jar.sha256
+#   https://services.gradle.org/distributions/gradle-9.9.2-bin.zip.sha256
 # Upgrading Gradle: regenerate the wrapper, then copy both published values here.
 GRADLE_PUBLISHED = {
-    "9.8.2": {
-        "wrapper_jar": "3b8a25775a69158b5ad2b1d17a80a88dc7b40a352a73eb27d06c612a7ce68e98",
-        "bin_zip": "21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607",
+    "9.9.2": {
+        "wrapper_jar": "621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8",
+        "bin_zip": "971fcd7150ca4ba04852c0b2ca0d2d0ab9468e14b03473eab19528809914c76b",
     },
 }
 TOOLS = {"actionlint", "gitleaks", "opengrep", "shellcheck", "zizmor"}

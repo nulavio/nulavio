@@ -30,17 +30,19 @@ this.nulavioVault = class extends ExtensionAPI {
     return {
       nulavioVault: {
         capabilities: call(() => vault.capabilities()),
-        status: call(id => vault.status(id)),
-        unlock: call((id, method, secret, url) => vault.unlock(id, method, secret ?? null, url ?? null)),
+        status: call((id, path) => vault.status(id, path ?? null)),
+        unlock: call((id, method, secret, url, path) => vault.unlock(id, method, secret ?? null, url ?? null, path ?? null)),
         lockCurrent: call(() => vault.lockCurrent()),
         createProtected: call(details => vault.createProtected(details)),
         change: call((id, op, details) => vault.change(id, op, details)),
         rekeyCheck: call(id => vault.rekeyCheck(id)),
         rekey: call((id, details) => vault.rekey(id, details)),
-        openUnlockPage: call((id, url) => vault.openUnlockPage(id, url ?? null, "selector")),
-        phoneStart: call((id, kind, details) => vault.phoneStart(id, kind, { current: details?.current ?? null })),
+        openUnlockPage: call((id, url, path) => vault.openUnlockPage(id, url ?? null, "selector", path ?? null)),
+        phoneStart: call((id, kind, details) =>
+          vault.phoneStart(id, kind, { current: details?.current ?? null, path: details?.path ?? null })
+        ),
         phoneSession: call((session, action, match) => vault.phoneSession(session, action, match ?? false)),
-        phoneOpen: call((id, url) => vault.phoneOpen(id, url ?? null)),
+        phoneOpen: call((id, url, path) => vault.phoneOpen(id, url ?? null, path ?? null)),
       },
     };
   }

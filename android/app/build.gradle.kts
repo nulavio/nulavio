@@ -12,8 +12,8 @@ android {
         applicationId = "net.nulavio.companion"
         minSdk = 30 // BiometricPrompt with a CryptoObject and device-credential fallback, per-use Keystore keys
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = 4
+        versionName = "0.2.2"
     }
 
     buildTypes {
@@ -47,6 +47,7 @@ android {
 
 dependencies {
     implementation(project(":nv1"))
+    testImplementation("junit:junit:4.13.2")
     // QR scanning with the camera (Apache-2.0), no Google services.
     implementation("com.journeyapps:zxing-android-embedded:4.3.0") { isTransitive = false }
     implementation("com.google.zxing:core:3.5.4")

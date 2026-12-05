@@ -304,6 +304,34 @@ class WebServicesTest(unittest.TestCase):
         for bad, code in (("http://lt.example.org/", "service-needs-https"), ("https://lt.example.org/?x=1", "invalid-url")):
             self.assertEqual(self.error("return SV.validateInstance(args[0]);", bad), code)
         self.assertEqual(self.ok("return SV.validateInstance('https://lt.example.org');"), "https://lt.example.org/")
+        # Saved names with a lone surrogate (a hand edit) and with U+FFFD where it was: two services, each item goes to
+        # its own, and removing one keeps the other (#1145 round 2). Results cross as JSON text, which escapes the
+        # lone surrogate, so nothing on the way can make it U+FFFD.
+        saved = json.dumps(
+            [
+                {"key": "custom", "name": "Mine \ud800", "selection": "https://a.example.org/?q={text}"},
+                {"key": "custom", "name": "Mine \ufffd", "selection": "https://b.example.org/?q={text}"},
+                {"key": "deepl"},
+            ]
+        )
+        got = json.loads(
+            self.ok(
+                "const S = SV.NulavioServices; Services.prefs.setStringPref('nulavio.services.translate', args[0]);"
+                " const ids = S.menu().map(item => item.id);"
+                " const hosts = ids.map(id => new URL(S.build(id, {text: 'x'}).open).host);"
+                " S.removeTranslator('custom:Mine \\ud800');"
+                " return JSON.stringify([ids, hosts, S.translators().map(t => t.id)]);",
+                saved,
+            )
+        )
+        self.assertEqual(
+            got,
+            [
+                ["translate-selection|custom:Mine \ud800", "translate-selection|custom:Mine \ufffd", "translate-selection|deepl"],
+                ["a.example.org", "b.example.org", "www.deepl.com"],
+                ["custom:Mine \ufffd", "deepl"],
+            ],
+        )
 
     def test_03_each_service_gets_its_own_address(self):
         text = "Olá & mundo/?#"
@@ -564,6 +592,126 @@ class WebServicesTest(unittest.TestCase):
         self.assertEqual([t["id"] for t in self.ok("return SV.NulavioServices.translators();")], ["google"])
         self.assertTrue(self.m.chrome(click, ['#nulavio-translate-added moz-button[data-service="google"]']))
         self.assertTrue(harness.wait_until(lambda: self.ok("return SV.NulavioServices.translators();") == [], 10))
+
+    def test_08_after_the_shell_page_was_suspended_an_item_sends_only_to_the_service_it_names(self):
+        """#1145: the Shell's background is an event page, which the engine suspends when idle and keeps the menu items
+        of meanwhile; Settings writes the list without waking it. The list was [DeepL, Google Translate] when the page
+        drew it; DeepL is removed in Settings while the page is suspended; the menu then wakes a fresh page. On main
+        (54e313bd) "Traduzir seleção com DeepL" kept its label and sent the selection to Google Translate."""
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        stopped = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
+        stop = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
+        )
+
+        def suspend() -> None:
+            self.assertTrue(harness.wait_until(lambda: self.sv(stop).get("ok") == "stopped", 20), self.sv(stop))
+
+        # Each page below starts afresh, so both draw their first drawing: on main its items had the same ids
+        # (`nulavio-svc-1-<i>`), and the second page's map gave the first page's items to other services.
+        # No service left from an earlier test, drawn by the page that lives now, before it is suspended.
+        self.assertEqual(self.open_menu_on_text(services=[]), [], self.m.chrome(DRAWN))
+        self.m.chrome(CLOSE_MENU)
+        suspend()
+        self.ok("return SV.NulavioServices.addTranslator({key: 'deepl'});")
+        self.ok("return SV.NulavioServices.addTranslator({key: 'google'});")
+        deepl, google = "Traduzir seleção com DeepL", "Traduzir seleção com Google Translate"
+        self.assertEqual(sorted(i["label"] for i in self.open_menu_on_text(services=[deepl, google])), [deepl, google])
+        first = self.m.chrome(DRAWN)  # for a failure's message: the first page's items
+        self.m.chrome(CLOSE_MENU)
+        self.m.chrome(GUARD_START, [list(WATCHED)])
+        self.addCleanup(self.m.chrome, GUARD_STOP)
+        tabs = self.m.chrome("return gBrowser.tabs.length;")
+        self.addCleanup(
+            self.m.chrome, "while (gBrowser.tabs.length > arguments[0]) gBrowser.removeTab(gBrowser.tabs.at(-1));", [tabs]
+        )
+        suspend()
+        # DeepL removed with Settings' own button.
+        DOC = "const d = gBrowser.selectedBrowser.contentDocument;"
+        self.m.navigate("about:preferences#languages")
+        click = DOC + "const el = d?.querySelector(arguments[0]); if (!el) return false; el.click(); return true;"
+        remove = '#nulavio-translate-added moz-button[data-service="deepl"]'
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(click, [remove]), 20))
+        listed = lambda: [t["id"] for t in self.ok("return SV.NulavioServices.translators();")]  # noqa: E731
+        self.assertTrue(harness.wait_until(lambda: listed() == ["google"], 10), listed())
+        # Otherwise the change reached a live page, and this test would check nothing.
+        self.assertEqual(self.m.chrome(stopped), "stopped", "the change woke the Shell's page")
+        # The menu wakes the page, which draws the list as it is now: this same open menu is drawn again, without the
+        # item the earlier page drew for DeepL and with Google Translate's (CodeRabbit on #1153). A stale item's click
+        # sends nothing either way: tests/unit/test_service_menu.py.
+        self.show("/service-links")
+        self.m.execute(
+            "const p = document.getElementById('text'); const r = document.createRange(); r.selectNodeContents(p);"
+            "getSelection().removeAllRanges(); getSelection().addRange(r);"
+        )
+        self.addCleanup(self.m.chrome, CLOSE_MENU)
+        self.m.context_click("#text")
+        self.assertTrue(harness.wait_until(self.m.menu_open, 10))
+        shown = (first, self.m.chrome(DRAWN))  # for a failure's message: what the menus showed
+
+        def labels() -> list[str]:
+            return sorted(label for _, label, hidden in self.m.chrome(DRAWN)["items"] if not hidden)
+
+        redrawn = harness.wait_until(lambda: self.m.menu_open() and labels() == [google], 10)
+        self.assertTrue(redrawn, (shown, self.m.menu_open(), self.m.chrome(DRAWN)))
+        self.assertFalse(
+            harness.wait_until(lambda: self.m.chrome(GUARD_SEEN), 2),
+            f"the menu sent to {self.m.chrome(GUARD_SEEN)}; shown: {shown}; now: {self.m.chrome(DRAWN)}",
+        )
+        clicked = (shown, self.m.chrome(DRAWN))
+        self.assertEqual(self.m.chrome("return gBrowser.tabs.length;"), tabs, clicked)
+        # The woken page drew the list as it is now: Google Translate's item only, which sends to Google Translate.
+        self.m.chrome(CLOSE_MENU)
+        drawn = self.open_menu_on_text(services=[google]) or self.m.chrome(DRAWN)
+        self.assertEqual([i["label"] for i in drawn if isinstance(i, dict)], [google], (drawn, clicked))
+        self.activate(google, self.open_menu_on_text)
+        self.assertTrue(
+            harness.wait_until(lambda: self.m.chrome("return gBrowser.tabs.length;") == tabs + 1, 10), self.m.chrome(DRAWN)
+        )
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(GUARD_SEEN), 10))
+        seen = self.m.chrome(GUARD_SEEN)
+        want = f"https://translate.google.com/?sl=auto&tl=pt&text={enc('Olá & mundo/?#')}&op=translate"
+        self.assertEqual(seen, [want], seen)
+
+    def test_09_a_saved_long_libretranslate_instance_can_be_opened(self):
+        # Simulate a preference saved before the fix. The escaped path makes its item ID exceed 300 characters.
+        path = "é" * 60
+        base = "https://lt.invalid/" + path
+        saved = [{"key": "libretranslate", "base": base}]
+        self.m.chrome("Services.prefs.setStringPref('nulavio.services.translate', JSON.stringify(arguments[0]));", [saved])
+        canonical = f"https://lt.invalid/{enc(path)}/"
+        item_id = f"translate-selection|libretranslate:{canonical}"
+        self.assertGreater(len(item_id), 300)
+        self.assertEqual([item["id"] for item in self.ok("return SV.NulavioServices.menu();")], [item_id])
+
+        self.m.chrome(GUARD_START, [["lt.invalid"]])
+        self.addCleanup(self.m.chrome, GUARD_STOP)
+        # Catch the handoff to the browser before it creates a tab or attempts any network request.
+        self.m.chrome(
+            "window.originalServicesOpen = window.openTrustedLinkIn;"
+            "window.servicesOpened = []; window.openTrustedLinkIn = (url, where) => window.servicesOpened.push([url, where]);"
+        )
+        self.addCleanup(
+            self.m.chrome,
+            "window.openTrustedLinkIn = window.originalServicesOpen; delete window.originalServicesOpen;"
+            "delete window.servicesOpened;",
+        )
+        label = "Traduzir seleção com LibreTranslate (lt.invalid)"
+
+        def usable(items: list[dict]) -> bool:
+            return any(i["label"] == label and i["shown"] and not i["disabled"] for i in items)
+
+        self.assertTrue(usable(self.open_menu_on_text(services=[label])), self.m.chrome(DRAWN))
+        opened = "return window.servicesOpened.slice();"
+        self.assertEqual(self.m.chrome(opened), [])
+        self.activate(label, self.open_menu_on_text)
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(opened), 10), self.m.chrome(DRAWN))
+        self.assertEqual(
+            self.m.chrome(opened),
+            [[f"{canonical}?source=auto&target=pt#q={enc('Olá & mundo/?#')}", "tab"]],
+        )
+        self.assertEqual(self.m.chrome(GUARD_SEEN), [])
 
 
 @unittest.skipUnless(

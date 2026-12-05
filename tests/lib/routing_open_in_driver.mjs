@@ -6,43 +6,103 @@
 // profile tracks the tab as a routed arrival (the band's "Aberto pela sua regra" notice, D-UX19) or not. Used by
 // tests/unit/test_routing_open_in.py; the real engine is exercised by tests/integration/test_routing.py.
 //
-//     node tests/lib/routing_open_in_driver.mjs <NulavioRouting module> <NulavioRouter module>
+// A profile id can be reused: a profile deleted, and a new one that got its id (#1105). Rules carry the destination's
+// path since then, openIn and the Vault's calls for the unlock page take the path the caller checked, and the unlock
+// page's held link holds it: the real NulavioVault module runs here too, its helper played by `callTool`.
+//
+// A profile can have an interrupted protection's staged files beside it (#1023, #1040): openIn and a rule's launch
+// (NulavioRouting.routeNavigation, the address bar's way to a rule) then read it through the real NulavioProfiles
+// module (settledForLaunch, the menus' and the chooser's reading), whose Vault helper `status` settles it, leaves it or
+// refuses, as tests/lib/profiles_launch_driver.mjs plays it for the menus. Each case also says what the helper was
+// asked, which Nulavio pages opened (the unlock page, the blocked page) and what was logged.
+//
+//     node tests/lib/routing_open_in_driver.mjs <NulavioRouting module> <NulavioRouter module> <NulavioProfiles module>
+//         <NulavioVault module>
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 // -- stand-ins for what the engine and the other Shell modules give the module ------------------------
 
-const state = { driven: false, lock: "plain", running: true };
+// running: an instance of the profile answers the remote service. files: path -> "folder", "file" or "link" (a link
+// to a folder), and "/proc/<pid>" for a process that is there; targets: a link's path -> what it points to (the
+// engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once. exitOnSend: the profile's engine exits
+// as a command line is sent to it (it does not answer, and its process is gone). runningPaths: when set, only the
+// profiles at these paths answer the remote service (a command line with links for two destinations).
+// processes: pid -> what /proc says of it (ENGINE below), read by the real NulavioEngineLock (#1052).
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), settle: null };
 
-const profiles = new Map([
+// The group's profiles, as each case starts with them (reset): a case's `status` may delete one meanwhile.
+const PROFILES = [
   [1, { id: 1, path: "/profiles/current" }],
   [2, { id: 2, path: "/profiles/other" }],
-]);
+  [3, { id: 3, path: "/profiles/third" }],
+];
+const profiles = new Map(PROFILES);
 
 const service = {
   currentProfile: profiles.get(1),
   initialized: true,
   async init() {},
   async getProfile(id) {
+    if (state.lookupFails) {
+      throw new Error("the profiles database could not be read");
+    }
     return profiles.get(id) ?? null;
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
+    state.calls.push(`send ${path}`);
+    if (state.runningPaths) {
+      if (!state.runningPaths.has(path)) {
+        throw new Error("no running instance");
+      }
+      state.sent.push({ path, args, activate });
+      return;
+    }
+    if (state.exitOnSend) {
+      state.files.delete("/proc/4242");
+      state.processes.delete(4242);
+    }
     if (!state.running) {
       throw new Error("no running instance");
     }
     state.sent.push({ path, args, activate });
   },
   execProcess(args) {
+    state.calls.push(`start ${args[1]}`);
+    if (state.startFails) {
+      throw new Error("could not start");
+    }
     state.started.push(args);
   },
 };
 
+// The menus' reading of the engine's lock is the Shell's own module (#1052), run as it is against /proc below.
+const { engineOnProfile } = await import(new URL("NulavioEngineLock.sys.mjs", pathToFileURL(process.argv[4])).href);
+
 const stand = {
+  engineOnProfile,
   NulavioAgentNetwork: { driven: () => state.driven },
   profileLockState: async () => state.lock,
   SelectableProfileService: service,
+  PrivateBrowsingUtils: { permanentPrivateBrowsing: false },
+  vaultHelper: async request => {
+    state.helper.push(request.op);
+    state.calls.push(`helper ${request.op}`);
+    if (request.op === "status" && state.settle) {
+      const settle = state.settle;
+      state.settle = null; // once: a later `status` sees the profile as it is then
+      return settle();
+    }
+    throw Object.assign(new Error("not here"), { code: "helper-failed" });
+  },
+  // The Vault module's own helper call (unlock, phone): `tool` says what it was asked; onTool plays the answer.
+  callTool: async (_args, request) => {
+    state.tool.push(request.op);
+    return state.onTool ? state.onTool(request) : {};
+  },
+  // NulavioProfiles, NulavioRouting: the real modules, loaded below.
 };
 
 globalThis.ChromeUtils = {
@@ -70,28 +130,140 @@ const tabStrip = {
 };
 const windows = [{ closed: false, gBrowser: { tabContainer: tabStrip } }];
 
-const uri = spec => {
-  const url = new URL(spec);
-  return { scheme: url.protocol.slice(0, -1), spec: url.href };
-};
+class URI {
+  constructor(spec) {
+    const url = new URL(spec);
+    this.scheme = url.protocol.slice(0, -1);
+    this.spec = url.href;
+    this.asciiHost = url.hostname;
+    this.displayHost = url.hostname;
+  }
+}
+const uri = spec => new URI(spec);
 
 class FileURL {}
 
 globalThis.Ci = {
+  nsIURI: URI,
   nsIFileURL: FileURL,
+  nsIFile: {},
   nsITimer: { TYPE_ONE_SHOT: 0 },
   nsICommandLine: { STATE_INITIAL_LAUNCH: 0, STATE_REMOTE_AUTO: 1 },
 };
-globalThis.Cc = { "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {} }) } };
+globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Cc = {
+  "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {} }) },
+  "@mozilla.org/file/local;1": {
+    createInstance: () => ({
+      initWithPath(path) {
+        this.path = path;
+      },
+      exists() {
+        return state.files.has(this.path);
+      },
+      // As the engine's nsLocalFileUnix: isSymlink() is lstat, which throws when nothing is there (#1068).
+      isSymlink() {
+        if (!state.files.has(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: Cr.NS_ERROR_FILE_NOT_FOUND });
+        }
+        return state.files.get(this.path) === "link";
+      },
+      isDirectory() {
+        return ["folder", "link"].includes(state.files.get(this.path));
+      },
+      normalize() {},
+      get target() {
+        if (this.path.startsWith("/proc/")) {
+          return proc(this.path).held.exe;
+        }
+        return state.targets.get(this.path) ?? "";
+      },
+      get lastModifiedTimeOfLink() {
+        return Date.now() - LOCK_AGE;
+      },
+    }),
+  },
+};
+// /proc as the engine's lock reader sees it (as tests/lib/profiles_launch_driver.mjs plays it): booted BOOT_AGE ms
+// ago, the lock made LOCK_AGE ms ago, and the profile's engine started before it, with the profile in its command line.
+const BOOT_AGE = 1e7;
+const LOCK_AGE = 6e5;
+const ENGINE_EXE = "/usr/lib64/nulavio/nulavio-bin";
+const proc = path => {
+  const [, pid, what] = /^\/proc\/(\d+)\/(\w+)$/.exec(path) ?? [];
+  const held = state.processes.get(Number(pid));
+  if (!held) {
+    throw new Error(`no such file: ${path}`);
+  }
+  return { held, what };
+};
+globalThis.IOUtils = {
+  exists: async path => state.files.has(path),
+  // /proc/uptime, /proc/<pid>/stat and /proc/<pid>/cmdline, as bytes, up to maxBytes.
+  read: async (path, { maxBytes } = {}) => {
+    let text;
+    if (path === "/proc/uptime") {
+      text = `${BOOT_AGE / 1000} 1234.5\n`;
+    } else {
+      const { held, what } = proc(path);
+      if (what === "stat") {
+        const ticks = Math.round((BOOT_AGE - held.age) / 10);
+        const after = Array.from({ length: 16 }, () => "0"); // fields 4 to 19
+        text = `4242 (nulavio-bin) S ${after.join(" ")} 60 0 ${ticks} 0 0\n`;
+      } else if (what === "cmdline") {
+        text = held.argv.map(arg => `${arg}\0`).join("");
+      } else {
+        throw new Error(`no stand-in for ${path}`);
+      }
+    }
+    return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
+  },
+};
+globalThis.PathUtils = {
+  join: (...parts) => parts.join("/"),
+  parent: path => path.split("/").slice(0, -1).join("/"),
+  filename: path => path.split("/").pop(),
+};
+
+// The rules: bank.example opens in the other profile (id 2), mail.example in the third (id 3). The address bar's
+// navigations and the command lines from other apps are routed by them.
+// These are rules from before #1105, with no path: they keep working as before. A case can give rules of its own.
+const RULES = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2 },
+  { id: "mail", match: "host", value: "mail.example", action: "open-in", profileId: 3 },
+]);
+const PREFS = { "browser.profiles.created": true, "nulavio.routing.rules": RULES };
+
+let uuids = 0;
+// The window Nulavio pages open in: which of them opened (the unlock page, the blocked page), and every tab opened
+// there in order (opened: a Nulavio page by its path, a site by its address).
+const window = {
+  delayedStartupPromise: Promise.resolve(),
+  openTrustedLinkIn(url) {
+    const page = new URL(url);
+    state.opened.push(page.protocol === "moz-extension:" ? page.pathname.slice(1) : url);
+    state.pages.push(page.pathname.slice(1));
+    const id = page.searchParams.get("h"); // why the link is held there (the blocked page's reason), if it is
+    const held = id ? NulavioRouting.held(id, page.pathname.slice(1)) : null;
+    state.why.push(held?.why ?? null);
+    state.holds.push(held ? { p: held.p, path: held.path ?? null } : null); // the profile the page is bound to
+  },
+};
+globalThis.WebExtensionPolicy = { getByID: () => ({ getURL: page => `moz-extension://shell/${page}` }) };
+
 globalThis.Services = {
   io: { newURI: uri },
+  eTLD: { getBaseDomainFromHost: host => host.split(".").slice(-2).join(".") },
   uriFixup: { FIXUP_FLAG_FIX_SCHEME_TYPOS: 0, getFixupURIInfo: value => ({ preferredURI: uri(value) }) },
   prefs: {
-    getBoolPref: (_name, fallback) => fallback,
-    getIntPref: (_name, fallback) => fallback,
-    getStringPref: (_name, fallback) => fallback,
+    getBoolPref: (name, fallback) => PREFS[name] ?? fallback,
+    getIntPref: (name, fallback) => PREFS[name] ?? fallback,
+    getStringPref: (name, fallback) => PREFS[name] ?? fallback,
   },
+  // A new id each time: the held-link store keys its records by it (held_budget).
+  uuid: { generateUUID: () => ({ toString: () => `{00000000-0000-0000-0000-${String(++uuids).padStart(12, "0")}}` }) },
   wm: {
+    getMostRecentBrowserWindow: () => window,
     getEnumerator(type) {
       state.enumerated.push(type);
       return windows;
@@ -105,12 +277,15 @@ globalThis.Services = {
   },
 };
 
-/** The engine's nsICommandLine for a command line the remote service delivered, as far as the module uses it. */
-function commandLine(args) {
+/**
+ * The engine's nsICommandLine for a command line the remote service delivered (or, with initial, the one that started
+ * this instance), as far as the module uses it.
+ */
+function commandLine(args, { initial = false } = {}) {
   const list = [...args];
   const at = name => list.findIndex(a => a === `-${name}` || a === `--${name}`);
   return {
-    state: Ci.nsICommandLine.STATE_REMOTE_AUTO,
+    state: initial ? Ci.nsICommandLine.STATE_INITIAL_LAUNCH : Ci.nsICommandLine.STATE_REMOTE_AUTO,
     get length() {
       return list.length;
     },
@@ -152,36 +327,149 @@ if (source.split(routerImport).length !== 2) {
 const routerUrl = pathToFileURL(process.argv[3]).href;
 const loaded = source.replace(routerImport, `from ${JSON.stringify(routerUrl)}`);
 const { ROUTED_FLAG, ROUTE_BY_FLAG } = await import(routerUrl);
+console.error = (...args) => {
+  state.logged.push(args.map(a => a?.code ?? String(a)).join(" "));
+};
+// The real NulavioProfiles, so that routing reads an interrupted protection exactly as the menus do.
+stand.NulavioProfiles = (await import(pathToFileURL(process.argv[4]).href)).NulavioProfiles;
 let NulavioRouting;
+let NulavioVault;
 try {
   ({ NulavioRouting } = await import(`data:text/javascript;base64,${Buffer.from(loaded).toString("base64")}`));
+  stand.NulavioRouting = NulavioRouting;
+  // The Vault module has lazy imports only: loaded as it is, with the stand-ins above.
+  ({ NulavioVault } = await import(`data:text/javascript;base64,${readFileSync(process.argv[5]).toString("base64")}`));
 } catch (e) {
   // A stack here would print the whole module as its address.
-  process.stderr.write(`NulavioRouting did not load: ${e?.name}: ${e?.message}\n`);
+  process.stderr.write(`NulavioRouting or NulavioVault did not load: ${e?.name}: ${e?.message}\n`);
   process.exit(1);
 }
 
+const PROFILE = "/profiles/other";
+// The new profile that got profile 2's id after it was deleted (#1105).
+const HEIR = { id: 2, path: "/profiles/new" };
+const STAGING = `${PROFILE}.plaintext-migrating`;
+const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
+// staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
+// profile open (its lock names a process that is there), "gone" when the lock was left by a crash. rules: the stored
+// rules (RULES by default). reused: profile 2 was deleted and a new profile at another path got its id (#1105).
 function reset(conditions = {}) {
-  Object.assign(state, { driven: false, lock: "plain", running: true }, conditions, {
+  const { staged = false, engine = null, rules = RULES, reused = false, ...rest } = conditions;
+  PREFS["nulavio.routing.rules"] = rules;
+  const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null };
+  Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false }, rest, {
+    calls: [],
+    opened: [],
     sent: [],
     started: [],
     enumerated: [],
     observed: [],
     listened: [],
+    helper: [],
+    pages: [],
+    why: [],
+    holds: [],
+    tool: [],
+    logged: [],
   });
+  profiles.clear();
+  for (const [id, profile] of PROFILES) {
+    profiles.set(id, profile);
+  }
+  if (reused) {
+    profiles.set(2, HEIR);
+  }
+  state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
+  state.targets = new Map();
+  state.processes = new Map();
+  if (engine) {
+    state.files.set(`${PROFILE}/lock`, "link");
+    state.targets.set(`${PROFILE}/lock`, "127.0.1.1:+4242");
+    if (engine === "running") {
+      state.files.set("/proc/4242", "folder");
+      state.processes.set(4242, { age: LOCK_AGE + 5e3, exe: ENGINE_EXE, argv: [ENGINE_EXE, "--profile", PROFILE] });
+    }
+  }
 }
 
-/** openIn in the given conditions: what it sent or started, and what it answered. */
-async function openIn(profileId, url, conditions = {}) {
+function outcome() {
+  return {
+    sent: state.sent,
+    started: state.started,
+    helper: state.helper,
+    pages: state.pages,
+    why: state.why,
+    holds: state.holds,
+    tool: state.tool,
+    logged: state.logged,
+    staged: state.files.has(STAGING),
+  };
+}
+
+/** openIn in the given conditions (with the path its caller checked, if any): what it sent or started, and what it
+answered. */
+async function openIn(profileId, url, conditions = {}, path = undefined) {
   reset(conditions);
   let answer = null;
   let error = null;
   try {
-    answer = await NulavioRouting.openIn(profileId, url);
+    answer = await (path === undefined ? NulavioRouting.openIn(profileId, url) : NulavioRouting.openIn(profileId, url, path));
   } catch (e) {
     error = e?.code ?? String(e);
   }
-  return { answer, error, sent: state.sent, started: state.started };
+  return { answer, error, ...outcome() };
+}
+
+/** A navigation typed in the address bar that the rule sends to the other profile, in the given conditions. */
+async function routed(conditions = {}) {
+  reset(conditions);
+  const taken = NulavioRouting.routeNavigation({ url: "https://bank.example/page" });
+  for (let i = 0; i < 20; i++) {
+    await flush();
+  }
+  return { taken, ...outcome() };
+}
+
+// What the launcher's `status` does with a staged protection: undone (the files back at P, no P.vault), finished (the
+// staged copy deleted, the profile locked), left as it is (another run holds the protection's lock), or refused
+// (another file system at P; or "in-use", an engine has the profile open, #1033).
+const undone = () => {
+  state.files.delete(STAGING);
+  state.lock = "plain";
+  return { encrypted: false };
+};
+const finished = () => {
+  state.files.delete(STAGING);
+  state.lock = "locked";
+  return { encrypted: true, locked: true, methods: [] };
+};
+const left = () => ({ encrypted: state.lock !== "plain", locked: state.lock === "locked", methods: [] });
+// Undone while the person deleted the profile in Settings (#1066 review, round 2), or deleted it and made another that
+// got its id: the profile resolved before `status` is no longer in the group as it was.
+const deleted = () => {
+  profiles.delete(2);
+  return undone();
+};
+const reused = () => {
+  profiles.set(2, { id: 2, path: "/profiles/new" });
+  return undone();
+};
+const refused = () => {
+  throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
+};
+
+/** A call to the Vault module in the given conditions: what it answered, asked its helper, sent, started or opened. */
+async function vault(conditions, call) {
+  reset(conditions);
+  let answer = null;
+  let error = null;
+  try {
+    answer = await call(NulavioVault);
+  } catch (e) {
+    error = e?.code ?? String(e);
+  }
+  return { answer, error, ...outcome() };
 }
 
 /** The receiving profile's handler for a command line: what it left for the browser, and whether it tracks arrivals. */
@@ -205,6 +493,256 @@ const results = {
   agent: await openIn(2, "https://bank.example/page", { driven: true }),
   not_web: await openIn(2, "file:///etc/passwd"),
 };
+// #1040: "Open link in profile" (and the ask, blocked and unlock pages) to a profile with an interrupted protection
+// beside it. Window 1 (#1023): stopped before P.vault was written, it reads as plain; window 2: a launcher killed
+// during the copy, the volume still mounted, it reads as unlocked.
+const bank = "https://bank.example/page";
+Object.assign(results, {
+  staged_plain_undone: await openIn(2, bank, { running: false, staged: true, settle: undone }),
+  staged_unlocked_undone: await openIn(2, bank, { lock: "unlocked", staged: true, settle: undone }),
+  staged_unlocked_finished: await openIn(2, bank, { lock: "unlocked", staged: true, settle: finished }),
+  staged_plain_left: await openIn(2, bank, { running: false, staged: true, settle: left }),
+  staged_unlocked_left: await openIn(2, bank, { lock: "unlocked", staged: true, settle: left }),
+  staged_plain_refused: await openIn(2, bank, { staged: true, settle: refused }),
+  staged_tools_missing: await openIn(2, bank, { staged: true }),
+  staged_file: await openIn(2, bank, { staged: "file" }),
+  staged_link: await openIn(2, bank, { staged: "link", lock: "unlocked" }),
+  // A locked profile (its P.vault there, no engine) with a file or a link at the staging path: refused before its
+  // lock is read, so the pages never take it for locked and open its unlock page, whose `status` reaches the undo.
+  staged_file_locked: await openIn(2, bank, { staged: "file", lock: "locked" }),
+  staged_link_locked: await openIn(2, bank, { staged: "link", lock: "locked" }),
+  staged_open: await openIn(2, bank, { lock: "unlocked", staged: true, settle: undone, engine: "running" }),
+  staged_plain_stale_lock: await openIn(2, bank, { running: false, staged: true, settle: undone, engine: "gone" }),
+  staged_open_silent: await openIn(2, bank, { staged: true, settle: undone, engine: "running", running: false }),
+  staged_open_exits: await openIn(2, bank, { staged: true, settle: undone, engine: "running", running: false, exitOnSend: true }),
+  staged_open_exits_left: await openIn(2, bank, { staged: true, settle: left, engine: "running", running: false, exitOnSend: true }),
+  staged_open_locked: await openIn(2, bank, { lock: "locked", staged: true, settle: undone, engine: "running" }),
+  staged_file_open_locked: await openIn(2, bank, { lock: "locked", staged: "file", engine: "running" }),
+  staged_deleted: await openIn(2, bank, { running: false, staged: true, settle: deleted }),
+  staged_id_reused: await openIn(2, bank, { running: false, staged: true, settle: reused }),
+  staged_deleted_finished: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), finished()) }),
+  staged_open_exits_deleted: await openIn(2, bank, { staged: true, settle: deleted, engine: "running", running: false, exitOnSend: true }),
+});
+// The same through a rule (the address bar's navigation to bank.example): its launch, or the unlock page.
+results.rule = {
+  plain: await routed({ running: false }),
+  locked: await routed({ lock: "locked" }),
+  staged_plain_undone: await routed({ running: false, staged: true, settle: undone }),
+  staged_unlocked_undone: await routed({ lock: "unlocked", staged: true, settle: undone }),
+  staged_unlocked_finished: await routed({ lock: "unlocked", staged: true, settle: finished }),
+  staged_plain_left: await routed({ running: false, staged: true, settle: left }),
+  staged_unlocked_left: await routed({ lock: "unlocked", staged: true, settle: left }),
+  staged_tools_missing: await routed({ staged: true }),
+  staged_file: await routed({ staged: "file" }),
+  staged_link: await routed({ staged: "link", lock: "unlocked" }),
+  staged_file_locked: await routed({ staged: "file", lock: "locked" }),
+  staged_link_locked: await routed({ staged: "link", lock: "locked" }),
+  staged_open: await routed({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
+  staged_open_silent: await routed({ staged: true, settle: undone, engine: "running", running: false }),
+  staged_open_exits_finished: await routed({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }),
+  staged_open_locked: await routed({ lock: "locked", staged: true, settle: undone, engine: "running" }),
+  staged_deleted: await routed({ running: false, staged: true, settle: deleted }),
+  staged_id_reused: await routed({ running: false, staged: true, settle: reused }),
+  staged_deleted_finished: await routed({ staged: true, settle: () => (profiles.delete(2), finished()) }),
+};
+/**
+ * A command line from another app with these links, received by this running instance (handleCommandLine), while the
+ * helper's `status` for the staged protection beside profile 2 is held until the case lets it end: what was asked,
+ * sent and started (in order) before it ended, and in all.
+ */
+async function commandLineWhileHeld(urls, conditions = {}, { initial = false } = {}) {
+  let release;
+  const gate = new Promise(resolve => (release = resolve));
+  const settled = conditions.settle ?? undone;
+  const settle = async () => {
+    await gate;
+    return settled();
+  };
+  reset({ ...conditions, staged: true, settle });
+  NulavioRouting.handleCommandLine(commandLine(urls, { initial }));
+  for (let i = 0; i < 40; i++) {
+    await flush();
+  }
+  const whileHeld = [...state.calls];
+  const openedWhileHeld = [...state.opened];
+  release();
+  for (let i = 0; i < 40; i++) {
+    await flush();
+  }
+  return { while_held: whileHeld, opened_while_held: openedWhileHeld, calls: state.calls, opened: state.opened, ...outcome() };
+}
+
+/** The command line that starts this instance, with these links, in the given conditions: every tab it opened here. */
+async function startedWith(urls, conditions = {}, meanwhile = () => {}) {
+  reset(conditions);
+  NulavioRouting.handleCommandLine(commandLine(urls, { initial: true }));
+  meanwhile();
+  for (let i = 0; i < 60; i++) {
+    await flush();
+  }
+  return { opened: state.opened, calls: state.calls, ...outcome() };
+}
+
+// #1066 review, F6: one command line with links for two destinations. Profile 2's protection is staged and its
+// `status` slow; profile 3 is open. Profile 3's link is sent at once, as on main, not after profile 2's `status`.
+// Two links for the same staged profile go one after the other: its `status` runs once (#1093 not made worse).
+results.command_line = {
+  other_destination: await commandLineWhileHeld(["https://bank.example/page", "https://mail.example/inbox"], {
+    running: false,
+    runningPaths: new Set(["/profiles/third"]),
+  }),
+  same_destination: await commandLineWhileHeld(["https://bank.example/page", "https://bank.example/other"], { running: false }),
+};
+// #1066 review, round 6: the tabs a command line opens here (the sites that stay, and the unlock or blocked page that
+// holds a link for another profile) open in command-line order, as on main, while the sends still go at once.
+const MIXED = [
+  "https://a.example/1",
+  "https://bank.example/page",
+  "https://b.example/2",
+  "https://mail.example/inbox",
+  "https://c.example/3",
+  "https://d.example/4",
+];
+Object.assign(results.command_line, {
+  order_locked: await startedWith(MIXED, { lock: "locked", runningPaths: new Set() }),
+  order_driven: await startedWith(MIXED, { driven: true }),
+  // Both destinations deleted after the command line was taken, before their links are sent.
+  order_missing: await startedWith(MIXED, {}, () => {
+    profiles.delete(2);
+    profiles.delete(3);
+  }),
+  // Profile 2's protection finishes (locked) after a slow `status`; profile 3 is open and gets its link meanwhile.
+  order_held: await commandLineWhileHeld(
+    ["https://a.example/1", "https://bank.example/page", "https://b.example/2", "https://mail.example/inbox"],
+    { running: false, runningPaths: new Set(["/profiles/third"]), settle: finished },
+    { initial: true },
+  ),
+});
+// #1105: a rule names its destination by id and path; a new profile that got a deleted one's id is not it. Rules from
+// before (no path) work as before. A stored path that is not a path drops the rule, as any malformed rule.
+const BOUND = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2, profilePath: PROFILE },
+]);
+const BAD_PATH = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 2, profilePath: 7 },
+]);
+const ASK_BOUND = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "ask", profileId: 2, profilePath: PROFILE },
+]);
+results.identity = {
+  rule_bound: await routed({ running: false, rules: BOUND }),
+  rule_bound_locked: await routed({ lock: "locked", rules: BOUND }),
+  rule_bound_launch_fails: await routed({ running: false, rules: BOUND, startFails: true }),
+  rule_reused: await routed({ running: false, rules: BOUND, reused: true }),
+  rule_reused_running: await routed({ rules: BOUND, reused: true }),
+  rule_reused_locked: await routed({ lock: "locked", rules: BOUND, reused: true }),
+  rule_legacy_reused: await routed({ running: false, reused: true }),
+  rule_bad_path: await routed({ running: false, rules: BAD_PATH }),
+  // An "ask" rule asks first, before any profile is read: its page offers no profile for a rule state() reads as missing.
+  rule_ask_reused: await routed({ running: false, rules: ASK_BOUND, reused: true }),
+  command_line_reused: await startedWith(["https://bank.example/page"], { rules: BOUND, reused: true }),
+  // openIn with the path its caller checked: the blocked page's "Try again" (the rule's, the default destination's),
+  // "Open in …", "Unlock and open", the link menu, the unlock page.
+  open_in_checked: await openIn(2, bank, { running: false }, PROFILE),
+  open_in_reused: await openIn(2, bank, { running: false, reused: true }, PROFILE),
+  open_in_reused_locked: await openIn(2, bank, { lock: "locked", reused: true }, PROFILE),
+  open_in_current_reused: await openIn(1, bank, {}, "/profiles/deleted"),
+  // The current profile is answered from the service's record, as on main: a lookup that fails is not asked (#1130 review).
+  open_in_current_lookup_fails: await openIn(1, bank, { lookupFails: true }),
+  open_in_current_checked_lookup_fails: await openIn(1, bank, { lookupFails: true }, "/profiles/current"),
+  open_in_unchecked_reused: await openIn(2, bank, { running: false, reused: true }),
+};
+const replaceDuringUnlock = request => {
+  if (request.op === "unlock") {
+    profiles.set(2, HEIR); // deleted and replaced while the unlock (Argon2id, mounting) ran
+  }
+  return {};
+};
+results.vault = {
+  page_unchecked: await vault({}, V => V.openUnlockPage(2, bank)),
+  page_checked: await vault({}, V => V.openUnlockPage(2, bank, null, PROFILE)),
+  page_reused: await vault({ reused: true }, V => V.openUnlockPage(2, bank, null, PROFILE)),
+  page_no_link: await vault({}, V => V.openUnlockPage(2)),
+  // No link, but the directory the engine's menus checked: the page is bound to it, and says a profile that got the id
+  // since is gone (#1130 review).
+  page_no_link_checked: await vault({}, V => V.openUnlockPage(2, null, null, PROFILE)),
+  page_no_link_reused: await vault({ reused: true }, V => V.openUnlockPage(2, null, null, PROFILE)),
+  status_reused: await vault({ reused: true }, V => V.status(2, PROFILE)),
+  unlock_reused: await vault({ reused: true }, V => V.unlock(2, "password", "secret", bank, PROFILE)),
+  unlock_checked: await vault({ running: false }, V => V.unlock(2, "password", "secret", bank, PROFILE)),
+  unlock_replaced_meanwhile: await vault({ running: false, onTool: replaceDuringUnlock }, V =>
+    V.unlock(2, "password", "secret", bank, PROFILE),
+  ),
+  unlock_unchecked_replaced_meanwhile: await vault({ running: false, onTool: replaceDuringUnlock }, V =>
+    V.unlock(2, "password", "secret", bank),
+  ),
+  phone_start_reused: await vault({ reused: true }, V => V.phoneStart(2, "unlock", { path: PROFILE })),
+  phone_open_reused: await vault({ running: false, reused: true }, V => V.phoneOpen(2, bank, PROFILE)),
+};
+// The held-link store keeps the newest 64 links (HELD_MAX). An unlock page with no link but a directory (the engine's
+// menus) holds that directory, and on main it held nothing: it must not push a link out, and it has a budget of its
+// own (OpenCodeReview round 3 on #1130). `after`: what is done once the store is full of links.
+async function heldAfterFullStore(after) {
+  reset();
+  const page = "routing/ask.html";
+  const links = Array.from({ length: 64 }, (_, i) => NulavioRouting.hold(page, { u: `https://bank.example/${i}` }));
+  const bindings = [];
+  const open = window.openTrustedLinkIn;
+  window.openTrustedLinkIn = url => (bindings.push(new URL(url).searchParams.get("h")), open(url));
+  for (const step of after) {
+    if (step === "binding") {
+      await NulavioVault.openUnlockPage(2, null, null, PROFILE);
+    } else {
+      links.push(NulavioRouting.hold(page, { u: "https://bank.example/newer" }));
+    }
+  }
+  window.openTrustedLinkIn = open;
+  const kept = (ids, where) =>
+    ids.map(id => {
+      try {
+        return Boolean(NulavioRouting.held(id, where));
+      } catch {
+        return false;
+      }
+    });
+  return { links: kept(links, page), bindings: kept(bindings, "vault/unlock.html"), holds: state.holds };
+}
+results.held_budget = {
+  binding: await heldAfterFullStore(["binding"]),
+  bindings_65: await heldAfterFullStore(Array(65).fill("binding")),
+  link: await heldAfterFullStore(["link"]),
+};
+// state() and the Vault's `status` read the group's list too (NulavioProfiles.list, played here with `listed`): the
+// profile each names is the one with the id and the directory, never a newer one that got the id (#1130 review).
+async function withList(listed, call) {
+  const P = stand.NulavioProfiles;
+  P.availability = () => ({ available: true, reason: null });
+  P.list = async () => ({ available: true, reason: null, profiles: listed });
+  try {
+    return await call();
+  } finally {
+    delete P.availability;
+    delete P.list;
+  }
+}
+async function ruleState(rules, listed) {
+  reset({ rules });
+  const { rules: read } = await withList(listed, () => NulavioRouting.state());
+  return read
+    .filter(r => r.id === "bank")
+    .map(r => ({ missing: r.missing, profileName: r.profileName, profileColor: r.profileColor, targetPath: r.targetPath }));
+}
+const OTHER = { id: 2, path: PROFILE, name: "Bancos", color: "sky" };
+const NEW = { ...HEIR, name: "Novo", color: "coral" };
+results.listed = {
+  state_bound: await ruleState(BOUND, [OTHER]),
+  state_bound_reused: await ruleState(BOUND, [NEW]),
+  state_legacy: await ruleState(RULES, [OTHER]),
+  state_legacy_reused: await ruleState(RULES, [NEW]),
+  // Replaced between the Vault's own read of the profile and the list's.
+  status_replaced_meanwhile: await vault({}, V => withList([NEW], () => V.status(2, PROFILE))),
+  status_listed: await vault({}, V => withList([OTHER], () => V.status(2, PROFILE))),
+};
 const link = ["-new-tab", "https://bank.example/page"];
 results.received = {
   // What openIn sent, as the other profile's engine receives it.
@@ -213,4 +751,106 @@ results.received = {
   rule: receive([`--${ROUTED_FLAG}`, ...link]),
   default: receive([`--${ROUTED_FLAG}`, `--${ROUTE_BY_FLAG}`, "default", ...link]),
 };
+// #1067: the link menu's refusal, shown in the window of the tab the menu was opened in (NulavioRouting.showRefusal).
+// A window's notification box as far as the module uses it; `localize` plays the extension's localizeMessage, which
+// answers "" for a message the Shell does not have.
+const MESSAGES = {
+  err_migrating: "That profile was not opened: protection",
+  err_agent_route: "An agent uses this window",
+  err_invalid_profile: "That profile does not exist.",
+  err_locked: "That profile is locked.",
+  err_staging_refused: "Beside this profile's folder",
+  err_not_found: "Not found.",
+  err_unexpected: "Something went wrong.",
+};
+// pending: appendNotification waits before it inserts the bar, as the engine's does for a window's first bar (it
+// defines the bar's element then, toolkit/content/widgets/notificationbox.js).
+function fakeWindow({ pending = false } = {}) {
+  const bars = [];
+  const box = {
+    PRIORITY_WARNING_MEDIUM: 6,
+    getNotificationWithValue: value => bars.find(bar => bar.value === value && !bar.closed) ?? null,
+    async appendNotification(value, { label, priority }, buttons) {
+      if (pending) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      bars.push({ value, label, priority, buttons: buttons ?? null, closed: false, close() { this.closed = true; } });
+    },
+  };
+  return { closed: false, gNotificationBox: box, bars };
+}
+async function shownRefusal(codes, win = fakeWindow()) {
+  if (typeof NulavioRouting.showRefusal !== "function") {
+    return { missing: true }; // before #1067: the other cases still run
+  }
+  const asked = [];
+  const localize = key => (asked.push(key), MESSAGES[key] ?? "");
+  const answers = [];
+  for (const code of codes) {
+    answers.push(await NulavioRouting.showRefusal(win, code, localize));
+  }
+  const bars = (win?.bars ?? []).map(({ value, label, priority, buttons, closed }) => ({ value, label, priority, buttons, closed }));
+  return { answers, asked, bars };
+}
+// Two refusals in one window, the second before the first bar is in (OCR review of #1133, round 1): one bar is left.
+async function overlappingRefusals(codes) {
+  if (typeof NulavioRouting.showRefusal !== "function") {
+    return { missing: true };
+  }
+  const win = fakeWindow({ pending: true });
+  const localize = key => MESSAGES[key] ?? "";
+  const answers = await Promise.all(codes.map(code => NulavioRouting.showRefusal(win, code, localize)));
+  const bars = win.bars.map(({ label, closed }) => ({ label, closed }));
+  return { answers, bars };
+}
+// The bridge's lookup of the menu's tab (tabManager.get(tabId, null)), as NulavioRouting.tabWindow asks it (OCR review of
+// #1133, round 2): `answers` plays it call by call, undefined while a tab being moved to a new window has no wrapper
+// yet (that window has not adopted it), null for a tab closed meanwhile; the last answer repeats. The module's sleep
+// fires at once here, so a lookup that never settles still ends.
+async function refusalForTab(answers) {
+  if (typeof NulavioRouting.tabWindow !== "function") {
+    return { missing: true };
+  }
+  const factory = Cc["@mozilla.org/timer;1"];
+  const createInstance = factory.createInstance;
+  let slept = 0;
+  factory.createInstance = () => ({
+    initWithCallback(callback, ms) {
+      slept += ms;
+      setTimeout(callback, 0);
+    },
+  });
+  let lookups = 0;
+  try {
+    const win = fakeWindow();
+    const lookup = () => {
+      const answer = answers[Math.min(lookups++, answers.length - 1)];
+      return answer === "tab" ? { window: win } : answer;
+    };
+    const localize = key => MESSAGES[key] ?? "";
+    const shown = await NulavioRouting.showRefusal(await NulavioRouting.tabWindow(lookup), "migrating", localize);
+    return { shown, lookups, slept, bars: win.bars.map(({ label, closed }) => ({ label, closed })) };
+  } finally {
+    factory.createInstance = createInstance;
+  }
+}
+results.refusal = {
+  migrating: await shownRefusal(["migrating"]),
+  agent_route: await shownRefusal(["agent-route"]),
+  invalid_profile: await shownRefusal(["invalid-profile"]),
+  locked: await shownRefusal(["locked"]),
+  staging_refused: await shownRefusal(["staging-refused"]),
+  not_found: await shownRefusal(["not-found"]),
+  unknown: await shownRefusal(["no-such-code"]),
+  not_a_code: await shownRefusal(["Type error for parameter <b>"]),
+  again: await shownRefusal(["migrating", "agent-route"]),
+  overlapping: await overlappingRefusals(["migrating", "agent-route"]),
+  no_window: await shownRefusal(["migrating"], null),
+  closed_window: await shownRefusal(["migrating"], { ...fakeWindow(), closed: true }),
+  tab_here: await refusalForTab(["tab"]),
+  tab_moving: await refusalForTab([undefined, undefined, "tab"]),
+  tab_closed: await refusalForTab([null]),
+  tab_never_settles: await refusalForTab([undefined]),
+};
+
 process.stdout.write(JSON.stringify(results));

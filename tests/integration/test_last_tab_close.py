@@ -180,6 +180,12 @@ class LastTabCloseTest(unittest.TestCase):
 
     def test_02_a_held_link_page_in_a_windows_only_tab_leaves_the_window_on_a_new_tab(self):
         other = chrome_async(self.m, PROFILES + "return P.create({name: 'Bancos'});")
+        other_path = chrome_async(
+            self.m,
+            'const {SelectableProfileService} = ChromeUtils.importESModule("resource:///modules/profiles/SelectableProfileService.sys.mjs");'
+            "return (await SelectableProfileService.getProfile(args[0])).path;",
+            [other],
+        )
         # A recorder instead of what would start the other profile; put back when the test ends.
         chrome_async(
             self.m,
@@ -200,9 +206,9 @@ class LastTabCloseTest(unittest.TestCase):
                     [page, rule if record.get("rule") else None, record.get("why")],
                 )
                 self.close_alone(page, None, button, f"?h={held}")
-        # "Open in Bancos" went to the recorder, with the held link, and nothing else did.
+        # Only "Open in Bancos" forwards the held link and its bound profile directory.
         calls = chrome_async(self.m, ROUTING + "return R.__calls;")
-        self.assertEqual(calls, [[other, "https://held.example/page"]])
+        self.assertEqual(calls, [[other, "https://held.example/page", other_path]])
 
     def close_two_at_once(self) -> None:
         (first, _, first_button), (second, _, second_button) = PAGES[0], PAGES[1]  # neither shows a state

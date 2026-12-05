@@ -18,13 +18,17 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import errno
 import fcntl
 import hashlib
 import html
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
+import struct
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,40 +50,266 @@ ENGINE_NAMES = {"nulavio", "nulavio-bin", "firefox", "firefox-bin"}
 
 
 def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
-    """Whether `pid` is a later process that got the number of the engine that made the lock.
+    """Whether `pid` is a later process that got the number of the engine that made the lock. Asked only when the
+    engine's own fcntl lock on the profile's `.parentlock` cannot be read or is not the engine's (`Profile.running_pid`,
+    #1083).
 
     It must have started after the lock was made *and* not look like an engine for this
     profile. The start time alone is not enough: a step of the wall clock (time sync, a manual
     correction) moves it, and a live engine must never be taken for gone (autolock would
     unmount its profile). A process caught in the middle of exec shows an empty command line and
     is taken for another one: the engine that made the lock is past that point (#280).
+
+    An engine executable (`ENGINE_NAMES`) is taken for this profile's engine unless it shows it is not (#1052): a
+    browser's child process (`-contentproc`: the engine that made the lock is its parent, never a child), or the engine
+    of another profile (`_another_profiles_engine`: its command line names that folder, whose own lock names it and was
+    made after it started). One
+    that names no profile (started by the engine's own start-up chooser, or on its default profile) or a path that
+    cannot be told apart from this one stays the engine: a Firefox or Nulavio of another profile started that way
+    still holds the undo of an interrupted protection back until it exits.
     """
-    if not _started_after(pid, lock):
+    try:
+        started = _start_time(pid)  # read once, for this profile's lock and another's (#1074 review)
+    except (OSError, ValueError, IndexError):
+        return False
+    if not _started_after(started, lock):
         return False
     try:
-        if Path(os.readlink(f"/proc/{pid}/exe")).name in ENGINE_NAMES:
-            return False
-        if str(profile_dir) in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0"):
-            return False
+        exe = _executable_path(pid)
+        # Read as paths are: a profile directory whose name is not UTF-8 keeps its bytes (#942).
+        argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).split("\0")
     except OSError:
         return False
-    return True
+    if Path(exe).name in ENGINE_NAMES:
+        return _engine_child(argv, exe, pid) or _another_profiles_engine(argv, profile_dir, pid, started)
+    # Any other executable is this profile's when it names the folder, as an argument or by `--profile=` (#1074 review).
+    return str(profile_dir) not in argv and _profile_argument(argv) != str(profile_dir)
 
 
-def _started_after(pid: int, lock: Path) -> bool:
-    """Whether process `pid` started after the lock was made (by the wall clock)."""
+_DELETED = " (deleted)"
+
+
+def _executable_path(pid: int) -> str:
+    """The path of process `pid`'s executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable
+    was replaced (a package update) while the process ran, and is taken off, unless the file of that literal name is
+    the process's executable (compared as files): an executable whose own name ends so. A file of that name beside a
+    replaced executable is not (#1074 review)."""
+    exe = f"/proc/{pid}/exe"
+    target = os.readlink(exe)
+    if target.endswith(_DELETED):
+        try:
+            literal, running = os.stat(target), os.stat(exe)
+            if (literal.st_dev, literal.st_ino) == (running.st_dev, running.st_ino):
+                return target
+        except OSError:
+            pass
+        return target.removesuffix(_DELETED)
+    return target
+
+
+def _engine_child(argv: list[str], exe: str, pid: int) -> bool:
+    """Whether an engine's command line is one of its child processes' (content, the fork server's), never the
+    parent that holds a profile's lock. The engine starts them as `<executable> -contentproc ...`, by its own
+    executable's path (GetPathToBinary, from /proc/self/exe); a child forked by the fork server rewrites its title to
+    that same line, as one string with nothing after it (SetProcessTitle), which is no file. So the one string starts
+    with `exe`, the process's executable, and " -contentproc ": an engine run by another path (relative, removed, in a
+    folder whose name holds " -contentproc ") is not one (#1074 review). The title alone is not enough: an engine run
+    with no argument by a file of that very name, removed since, shows the same one string. A fork server's child was
+    forked and never ran exec (`_forked_without_exec`); an engine that holds a lock ran it (#1074 review, round 3)."""
+    if len(argv) > 1 and argv[1] == "-contentproc":
+        return True
+    title = argv[0]
+    return (
+        f"{title} ".startswith(f"{exe} -contentproc ")
+        and not any(argv[1:])
+        and not os.path.lexists(title)
+        and _forked_without_exec(pid)
+    )
+
+
+_PF_FORKNOEXEC = 0x40  # include/linux/sched.h: forked but did not exec
+
+
+def _forked_without_exec(pid: int) -> bool:
+    """Whether process `pid` was forked and has not run exec since (PF_FORKNOEXEC in the flags of /proc/<pid>/stat,
+    field 9): a fork server's child is, an engine started from a command line is not. Unreadable, it is not: the
+    process stays the engine."""
     try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        started_ticks = int(fields[19])  # field 22, starttime, in clock ticks after boot
-        uptime = float(Path("/proc/uptime").read_text().split()[0])
-        started = time.time() - uptime + started_ticks / os.sysconf("SC_CLK_TCK")
+        return bool(int(_stat_fields(pid)[6]) & _PF_FORKNOEXEC)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _profile_argument(argv: list[str]) -> str | None:
+    """The folder an engine's command line opens, as the engine reads it (CheckArg in CmdLineAndEnvUtils.h): the
+    first `-profile` or `--profile` in any case, with its value in the next argument or after `=`; None without one."""
+    for i, arg in enumerate(argv[1:], start=1):
+        if not arg.startswith("-"):
+            continue
+        option = arg[2:] if arg.startswith("--") else arg[1:]
+        name, eq, value = option.partition("=")
+        if name.lower() != "profile":
+            continue
+        if eq:
+            return value
+        following = argv[i + 1] if i + 1 < len(argv) else ""
+        return following if following and not following.startswith("-") else None
+    return None
+
+
+def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, started: float) -> bool:
+    """Whether process `pid`, started at `started`, is the engine of another profile than `profile_dir`: its command
+    line opens an existing folder (an absolute path) that is not this one (compared as files, so a link or another
+    spelling of this folder is this one), and that folder's own lock names `pid` and was made after it started (with the
+    same slack as `_started_after`). The command line alone is not enough (#1074 review): a link it names may lead to
+    another folder now than when the engine started, and an engine restarted with XRE_PROFILE_PATH runs that profile
+    whatever its command line says. The PID alone is not either: that folder's lock may be a stale one, made by the
+    crashed process that had the PID before. The folder is opened once, and its lock read in what was opened: a link
+    retargeted meanwhile does not change which folder's lock it is. The lock is the same entry (inode and time) before
+    and after its PID is read: a lock replaced meanwhile would give the PID of the old one and the time of the new one,
+    which neither has alone (#1074 review). When that folder's own engine lock (`parentlock_holder`) can be read and
+    names an engine in this PID namespace, or none, it settles it instead of the lock's PID and time (#1083), before
+    that lock is read: an engine starting there holds it before it makes the lock (#1142 review). Anything
+    less certain (no profile named, a relative path, one that cannot be
+    read, a lock that names another process or is older than it, a time that cannot be read) is not."""
+    named = _profile_argument(argv)
+    if not named or not os.path.isabs(named):
+        return False
+    try:
+        folder = os.open(named, os.O_PATH | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:
+        there, mine = os.fstat(folder), os.stat(profile_dir)
+        if (there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino):
+            return False
+        holder = parentlock_holder(folder)
+        if holder is not None and (not holder[0] or holder[1]):
+            # That folder's engine lock is free, or held by an engine in this PID namespace: it settles it before its
+            # lock link is read, which an engine starting there makes only after it holds that lock (#1142 review).
+            return holder == (True, pid)
+        made = os.stat("lock", dir_fd=folder, follow_symlinks=False)
+        match = re.search(r":\+(\d+)$", os.readlink("lock", dir_fd=folder))
+        again = os.stat("lock", dir_fd=folder, follow_symlinks=False)
+    except OSError:
+        return False
+    finally:
+        os.close(folder)
+    if (made.st_ino, made.st_mtime_ns) != (again.st_ino, again.st_mtime_ns):
+        return False  # replaced while it was read
+    return bool(match) and int(match.group(1)) == pid and started <= made.st_mtime + 2.0
+
+
+def parentlock_holder(folder: int) -> tuple[bool, int | None] | None:
+    """What the engine's own lock on a profile folder says, read through `folder`, a handle on that folder: (True, pid)
+    when a process holds a lock on its `.parentlock` as the engine takes it (a POSIX write lock over the whole file),
+    (True, None) when a lock is held there that does not name the engine of this folder (a read lock, a lock on part
+    of the file, an open-file-description lock, whose holder the kernel gives as -1, or any lock on a `.parentlock`
+    with another name as well, a hard link from another folder), (False, 0) when none is held, None when that cannot be
+    told (no `.parentlock`, one that is not a file, or an open or fcntl that fails, as on a file system without POSIX
+    locks). (True, None) is still a held lock for whoever only asks whether one is there (`storage._engine_in_bare`):
+    a hard link's other folder's engine may be what holds it (#1142 review).
+
+    The engine takes that lock before it makes its `+` lock link and removes the link before it lets the lock go
+    (nsProfileLock::Lock and ::Unlock), and the kernel lets it go when the process ends, so a lock link whose
+    `.parentlock` nobody holds was left by a crash (#1076 review, round 3; #1083). Only asked (F_GETLK: whether a write
+    lock over the whole file would meet another process's): nothing is locked here, so an engine starting meanwhile
+    gets its own, and closing this handle drops no lock, since this process holds none there. The kernel gives the
+    holder's PID as seen from this process's PID namespace: 0 when the holder is in another one it cannot see (a
+    sandbox). gocryptfs (FUSE) volumes carry the lock: the kernel keeps it, as on a local folder (#1083)."""
+    try:
+        held = os.open(".parentlock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=folder)
+    except OSError:
+        return None
+    try:
+        status = os.fstat(held)
+        if not stat.S_ISREG(status.st_mode):
+            return None
+        # struct flock, its type first and the holder's PID last; room to spare for the kernel's struct.
+        asked = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b"\0")
+        kind, _whence, start, length, pid = struct.unpack_from("hhqqi", fcntl.fcntl(held, fcntl.F_GETLK, asked))
+    except OSError:
+        return None
+    finally:
+        os.close(held)
+    if kind == fcntl.F_UNLCK:
+        return (False, 0)
+    # nsProfileLock::LockWithFcntl takes F_WRLCK from 0 to the end (l_len 0) with F_SETLK, a POSIX lock (#1142 review).
+    if kind != fcntl.F_WRLCK or start != 0 or length != 0 or pid < 0 or status.st_nlink > 1:
+        return (True, None)
+    return (True, pid)
+
+
+def _stat_fields(pid: int) -> list[str]:
+    """The fields of /proc/<pid>/stat after the command name (field 3, the state, comes first). The name is the
+    process's own and need not be UTF-8; what follows it is ASCII."""
+    return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
+
+
+def _start_time(pid: int) -> float:
+    """When process `pid` started, in seconds since the epoch by the wall clock now; raises what reading /proc raises."""
+    started_ticks = int(_stat_fields(pid)[19])  # field 22, starttime, in clock ticks after boot
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    return time.time() - uptime + started_ticks / os.sysconf("SC_CLK_TCK")
+
+
+def _started_after(started: float, lock: Path) -> bool:
+    """Whether a process that started at `started` (`_start_time`) started after the lock was made (by the wall
+    clock)."""
+    try:
         return started > os.lstat(lock).st_mtime + 2.0  # slack for clock rounding
+    except OSError:
+        return False
+
+
+def _exited(pid: int) -> bool:
+    """Whether `pid` has exited and is only waiting for its parent to reap it (a zombie, state Z): an engine that
+    crashed is one until then, and holds nothing (#1052). A thread-group leader that ended while other threads of
+    its process still run shows Z too; that process is not gone, and its thread count (field 20) says so."""
+    try:
+        fields = _stat_fields(pid)
+        return fields[0] == "Z" and int(fields[17]) <= 1
     except (OSError, ValueError, IndexError):
         return False
 
 
 class ProfileError(RuntimeError):
     pass
+
+
+# The type of each field of settings.json the launcher reads, when it is there (#675). A field of another type ended a
+# command with a traceback where it was read (start page, seed states, pending prefs).
+SETTINGS_FIELDS: dict[str, tuple[type, str]] = {
+    "provider": (str, "a string"),
+    "locale": (str, "a string"),
+    "baseline_version": (str, "a string"),
+    "seeded": (dict, "an object"),
+    "seeded_values": (dict, "an object"),
+    "introduced_protections": (dict, "an object"),
+    "pending_prefs": (dict, "an object"),
+}
+
+
+SEED_RECORD_FIELDS = ("seeded", "seeded_values", "introduced_protections")
+
+
+def _settings_problem(data: dict[str, Any]) -> str | None:
+    """What makes a settings object unreadable by the launcher, or None."""
+    # A string must also be writable as UTF-8: it is printed, and written to the start page and prefs.js.
+    for field, (kind, described) in SETTINGS_FIELDS.items():
+        if field in data and not (paths.is_text(data[field]) if kind is str else isinstance(data[field], kind)):
+            return f"'{field}' is not {described}"
+    for field in ("seeded", "seeded_values", "introduced_protections", "pending_prefs"):
+        if not all(paths.is_text(name) for name in data.get(field, {})):
+            return f"'{field}' has a name that is not a string"
+    for field in ("seeded_values", "introduced_protections"):
+        for name, value in data.get(field, {}).items():
+            if not paths.is_text(value):
+                return f"'{field}' has a value for {name!r} that is not a string"
+    for name, value in data.get("pending_prefs", {}).items():
+        if not (isinstance(value, (bool, int)) or paths.is_text(value)):
+            return f"'pending_prefs' has a value for {name!r} that is not true, false, a whole number or a string"
+    return None
 
 
 class ProfileInUse(ProfileError):
@@ -99,6 +329,11 @@ class Profile:
     def settings_path(self) -> Path:
         return self.meta_dir / "settings.json"
 
+    def staged_prefs(self, transaction: str) -> Path:
+        if not isinstance(transaction, str) or not re.fullmatch(r"[a-f0-9]{32}", transaction):
+            raise ProfileError(f"invalid seed transaction ID in {self.settings_path}")
+        return self.path / f".nulavio-prefs.pending-{transaction}"
+
     @property
     def startpage_dir(self) -> Path:
         return self.meta_dir / "startpage"
@@ -108,20 +343,43 @@ class Profile:
         return (self.startpage_dir / "index.html").as_uri()
 
     # -- settings ---------------------------------------------------------
-    def load_settings(self) -> dict[str, Any]:
+    def load_settings(self, *, checked: bool = True) -> dict[str, Any]:
+        """The profile's settings. `checked=False` leaves the type of each field to the caller, which checks them
+        with `check_settings` once it has replaced the fields it repairs."""
         try:
             # The folder too: the browser can write the profile, and a link there could lead to another profile's.
             paths.check_private(self.meta_dir, paths.PRIVATE_DIR_MODE)
             data = json.loads(paths.read_private_file(self.settings_path).decode("utf-8"))
         except FileNotFoundError:
             raise ProfileError(f"profile '{self.name}' has no Nulavio settings; run `nulavio setup`") from None
-        except ValueError:  # not UTF-8, or not JSON
+        except (ValueError, RecursionError):  # not UTF-8, or not JSON; RecursionError: nested deeper than the decoder goes
             raise ProfileError(f"unreadable Nulavio settings in {self.settings_path}") from None
         if not isinstance(data, dict):
             raise ProfileError(f"unreadable Nulavio settings in {self.settings_path}")
         if data.get("schema") != SETTINGS_SCHEMA:
             raise ProfileError(f"unsupported settings schema in {self.settings_path}")
+        if "pending_seed_write" in data:
+            # Only prefs.js and its staging marker take part in the rename. Recover the entire
+            # batch, including ordinary introductions and legacy history, from the same decision.
+            record = data["pending_seed_write"]
+            if not isinstance(record, dict) or set(record) != {"transaction", *SEED_RECORD_FIELDS}:
+                raise ProfileError(f"invalid pending seed record in {self.settings_path}")
+            staged = self.staged_prefs(record["transaction"])
+            self.check_settings(record)
+            try:
+                staged.lstat()
+            except FileNotFoundError:
+                data.update({key: record[key] for key in SEED_RECORD_FIELDS})
+                data["pending_prefs"] = {}
+                del data["pending_seed_write"]
+        if checked:
+            self.check_settings(data)
         return data
+
+    def check_settings(self, data: dict[str, Any]) -> None:
+        problem = _settings_problem(data)
+        if problem:
+            raise ProfileError(f"unreadable Nulavio settings in {self.settings_path}: {problem}")
 
     def save_settings(self, data: dict[str, Any]) -> None:
         paths.ensure_private_dir(self.meta_dir)
@@ -131,26 +389,90 @@ class Profile:
     def exists(self) -> bool:
         return self.settings_path.exists()
 
-    def running_pid(self) -> int | None:
-        """PID of the engine using this profile, from the engine's lock symlink."""
+    def running_pid(self, *, strict: bool = False) -> int | None:
+        """PID of the engine using this profile, from the engine's lock symlink and the fcntl lock the engine holds on
+        `.parentlock` beside it (#1083); the process the PID names is read from /proc (`_reused_pid`) only when that
+        fcntl lock cannot be read, or a lock held there is not the one this folder's engine takes (#1142 review).
+
+        `strict`: a lock that is there and cannot be read (an I/O error, no permission) raises that OSError instead of
+        being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none.
+        """
         lock = self.path / "lock"
+        # The link and the engine's lock are read in the same folder, through one handle: a folder moved to P in
+        # between does not pair this folder's link with that one's free lock (#1142 review, round 3). A folder that
+        # cannot be opened otherwise (no permission, a link loop) is read as before, by its path, and from /proc.
         try:
-            target = os.readlink(lock)
+            folder: int | None = os.open(self.path, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
         except OSError:
+            folder = None
+        try:
+            pid = self._link_pid(folder, strict=strict)
+            held = parentlock_holder(folder) if pid is not None and folder is not None else None
+        finally:
+            if folder is not None:
+                os.close(folder)
+        if pid is None:
+            return None
+        # The engine's own lock answers first (#1083): nobody holds P/.parentlock, so no engine has this profile,
+        # whatever process got the PID and whatever its command line says; someone does, so an engine has it, whatever
+        # its executable's name or the spelling of P it was given. Its PID is then the holder's, as the kernel gives it
+        # (the link's, unless a later engine took the lock before it replaced a crashed one's link, or another process
+        # holds a lock of the engine's shape: `vault lock --force` signals only a holder the link names, #1142 review
+        # round 2), or the link's when the holder is in a PID namespace this process cannot see (0). Only when that
+        # lock cannot be read is the process read from /proc, as below, and so is it when the lock held there is not
+        # one this folder's engine takes (a read lock, part of the file, an open-file-description lock, a hard link:
+        # #1142 review).
+        if held is not None and held[1] is not None:
+            return (held[1] or pid) if held[0] else None
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return None  # stale lock after a crash
+        except OverflowError:
+            return None  # a PID no process can have: a damaged lock (#675)
+        except PermissionError:
+            return pid
+        if _exited(pid):
+            return None  # the engine crashed and was not reaped yet (#1052)
+        if _reused_pid(pid, lock, self.path):
+            return None  # the engine is gone and another process got its PID (audit V7)
+        return pid
+
+    def lock_link_pid(self, *, strict: bool = False) -> int | None:
+        """The PID the engine's `+` lock link names, as it is written (nothing is read from /proc or asked of
+        `.parentlock`), or None: no link, not a link, not an engine's, or PID 0. `strict` as in `running_pid`."""
+        return self._link_pid(None, strict=strict)
+
+    def may_signal(self, pid: int) -> bool:
+        """Whether `pid`, which `running_pid()` gave, may be sent a signal as this profile's engine
+        (`nulavio vault lock --force`): the engine's `+` link names it too, and /proc does not show it as a later process
+        that got a crashed engine's PID (`_reused_pid`: started after that link was made, and not this profile's engine
+        by its command line). An engine takes its `.parentlock` lock before it makes the link, so a holder that started
+        after the link is not the engine that made it; when a clock step or a renamed engine misleads that reading,
+        nothing is signalled, the safe side. So `--force` signals no process that the /proc reading takes for gone
+        (#1142 review, rounds 2 and 3)."""
+        return pid == self.lock_link_pid() and not _reused_pid(pid, self.path / "lock", self.path)
+
+    def _link_pid(self, folder: int | None, *, strict: bool) -> int | None:
+        """`lock_link_pid`, with the link read through `folder`, a handle on the profile folder, or by its path when
+        None."""
+        try:
+            target = os.readlink("lock", dir_fd=folder) if folder is not None else os.readlink(self.path / "lock")
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            if strict and exc.errno != errno.EINVAL:  # EINVAL: there, and not a link
+                raise
             return None
         # Firefox on Linux: "<ip>:+<pid>"
         match = re.search(r":\+(\d+)$", target)
         if not match:
             return None
         pid = int(match.group(1))
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return None  # stale lock after a crash
-        except PermissionError:
-            return pid
-        if _reused_pid(pid, lock, self.path):
-            return None  # the engine is gone and another process got its PID (audit V7)
+        if pid == 0:
+            return None  # os.kill(0, 0) asks about the launcher's own process group: a damaged lock (#675)
         return pid
 
     def require_not_running(self) -> None:
@@ -160,13 +482,20 @@ class Profile:
 
 
 def validate_name(name: str) -> str:
-    if not NAME_RE.match(name):
+    # fullmatch: `$` also matches before one final line feed, and "work\n" split one-line messages (#1053).
+    if not NAME_RE.fullmatch(name):
         raise ProfileError("profile names: 1-32 chars, lowercase letters, digits and '-', not starting with '-'")
     return name
 
 
 def get(name: str) -> Profile:
-    validate_name(name)
+    try:
+        validate_name(name)
+    except ProfileError:
+        # A folder an older launcher made under such a name is said, with the way back to it (#1056 review).
+        if isinstance(name, str) and NAME_RE.match(name) and _refused_state(paths.profiles_root() / name):
+            raise ProfileError(refused_folder_message(paths.profiles_root() / name)) from None
+        raise
     return Profile(name=name, path=paths.profiles_root() / name)
 
 
@@ -174,11 +503,123 @@ def list_profiles() -> list[Profile]:
     root = paths.profiles_root()
     if not root.is_dir():
         return []
-    return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.match(p.name)]
+    return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.fullmatch(p.name)]
+
+
+_STAGING = ".plaintext-migrating"  # vault/storage.py: where a protection keeps the profile's files while it copies them
+
+
+def _refused_state(path: Path) -> str | None:
+    """What is there under a refused name: a "link" (never followed), an "interrupted" protection (its staging folder
+    is there, with or without the folder itself), an "unreachable" folder (P cannot be looked at, as a protection's
+    volume left at P with no daemon: ENOTCONN), a "folder", a protected profile's "vault" folder restored alone, with
+    no folder to mount it at (round 3), or None (#1056 review, round 2)."""
+    staging = path.with_name(path.name + _STAGING)
+    interrupted = staging.is_dir() and not staging.is_symlink()
+    try:
+        # os.lstat itself: Path.is_symlink() raises on Python 3.11 to 3.13 for an errno other than ENOENT, ENOTDIR,
+        # EBADF or ELOOP, and on 3.14 it, is_dir() and lexists() return False, which made a dead volume at P look
+        # like no P at all (#1056 review, round 5).
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError:
+        # With its staging folder there, it is the interrupted protection `vault status --path` settles: on main this
+        # name reached recover_interrupted(), which handles that (round 4). Without it, never "vault": P is there.
+        return "interrupted" if interrupted else "unreachable"
+    if mode is not None and stat.S_ISLNK(mode):
+        return "link"
+    if interrupted:
+        return "interrupted"
+    if mode is not None and stat.S_ISDIR(mode):
+        return "folder"
+    vault = path.with_name(path.name + ".vault")
+    return "vault" if mode is None and vault.is_dir() and not vault.is_symlink() else None
+
+
+def refused_folders() -> list[Path]:
+    """Profile folders that a launcher before #1053 made and listed, and this one no longer opens: a name that ends
+    in one line feed (`NAME_RE.match` took it, `fullmatch` does not). Their data is still there, so `profile list`,
+    doctor and `vault status` say where each one is instead of leaving it out unseen (#1056 review). A protection
+    interrupted while the folder itself was moved aside leaves only `<name>.plaintext-migrating`, and a backup restored
+    without the folder its volume mounts at leaves only `<name>.vault`: those are found too."""
+    root = paths.profiles_root()
+    if not root.is_dir():
+        return []
+    found = set()
+    for entry in root.iterdir():
+        name = entry.name.removesuffix(_STAGING).removesuffix(".vault")
+        if NAME_RE.match(name) and not NAME_RE.fullmatch(name) and _refused_state(root / name):
+            found.add(root / name)
+    return sorted(found)
+
+
+def shell_quoted(path: Path) -> str:
+    """The path as bash reads it back, in one line: `$'...'` turns `\\n` into the line feed again. A plain repr pasted
+    into a shell is a different path, with a backslash and an `n` (#1056 review, round 2)."""
+    out = []
+    for char in str(path):
+        code = ord(char)
+        if char in "\\'":
+            out.append("\\" + char)
+        elif char in "\n\t\r":
+            out.append({"\n": "\\n", "\t": "\\t", "\r": "\\r"}[char])
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        elif 0xDC80 <= code <= 0xDCFF:  # a byte that is not UTF-8, kept by the file system encoding
+            out.append(f"\\x{code - 0xDC00:02x}")
+        else:
+            out.append(char)
+    return "$'" + "".join(out) + "'"
+
+
+def refused_folder_message(path: Path) -> str:
+    """One line for a refused name, with the path as bash reads it, and the way back that fits what is there."""
+    quoted = shell_quoted(path)
+    state = _refused_state(path)
+    if state == "link":
+        # Never followed: a lock through it would lock what it leads to, and a rename would move only the link.
+        return (
+            f"the profile entry {quoted} is a link whose name ends in a line feed: this launcher does not open it, "
+            "nor what it leads to through it; remove or rename the link itself if you no longer need it"
+        )
+    if state == "interrupted":
+        # Settled first, by path: until then the profile's files may be only in the staging folder beside it.
+        return (
+            f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and a protection of it was interrupted: with Nulavio closed, run `nulavio vault status --path {quoted}` "
+            "first, which settles it, then `nulavio profile list` again"
+        )
+    if state == "unreachable":
+        # Something at P cannot be looked at (a protection's volume left mounted with no daemon, ENOTCONN): unmounted
+        # first, then settled by path. Never the "vault" way back, which would have a folder made beside a mount.
+        return (
+            f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and it cannot be read (a protected profile's volume left mounted?): close Nulavio, unmount it with "
+            f"`fusermount -u {quoted}` (or `fusermount3 -u`), then run `nulavio vault status --path {quoted}`"
+        )
+    if state == "vault":
+        # Only P.vault (a backup restored as one folder, docs/architecture/vault-and-unlock.md): no P to lock or rename.
+        return (
+            f"the protected profile {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
+            f"and only its encrypted folder {shell_quoted(path.with_name(path.name + '.vault'))} is there: rename that "
+            "folder to NEW.vault, for a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating exists yet, "
+            "and make an empty folder NEW beside it (`mkdir -m 700 NEW`), where its files are opened"
+        )
+    return (
+        f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens; "
+        f"its data is still there. With Nulavio closed (and the profile locked with `nulavio vault lock --path {quoted}` "
+        "if it is protected), rename that folder to a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating "
+        "exists yet, and the '.vault' folder beside it, if there is one, to NEW.vault"
+    )
 
 
 def baseline_prefs() -> list[prefs.Pref]:
-    return prefs.parse_annotated(paths.config_dir() / "prefs" / "baseline.js")
+    baseline = prefs.parse_annotated(paths.config_dir() / "prefs" / "baseline.js")
+    for pref in baseline:
+        if pref.mode == "seed" and pref.meta.get("seed") not in {"ordinary", "protective"}:
+            raise prefs.PrefFileError(f"{pref.source}: {pref.name} needs @seed ordinary or protective")
+    return baseline
 
 
 def load_providers() -> dict[str, Any]:
@@ -219,13 +660,19 @@ def set_provider(profile: Profile, provider: str, *, _creating: bool = False) ->
     providers = load_providers()["providers"]
     if provider not in providers:
         raise ProfileError(f"unknown provider '{provider}' (choose: {', '.join(providers)})")
-    if not _creating:
-        profile.require_not_running()
-    settings = profile.load_settings()
-    settings["provider"] = provider
-    # Provider prefs are explicit user decisions: queue them even if seeded.
-    settings.setdefault("pending_prefs", {}).update(providers[provider]["prefs"])
-    profile.save_settings(settings)
+    with _profile_write_lock(profile):
+        if not _creating:
+            profile.require_not_running()
+        # Setting the provider repairs one of another type (#675); the other fields are still checked.
+        settings = profile.load_settings(checked=False)
+        settings["provider"] = provider
+        # Provider prefs are explicit user decisions: queue them even if seeded. They replace the entries this command
+        # owns, so one of those of another type is repaired too; the other fields are checked once they are in.
+        pending = settings.setdefault("pending_prefs", {})
+        if isinstance(pending, dict):
+            pending.update(providers[provider]["prefs"])
+        profile.check_settings(settings)
+        profile.save_settings(settings)
     log.event("provider.set", profile=profile.name, provider=provider)
     return providers[provider]
 
@@ -257,11 +704,17 @@ def _variables(profile: Profile) -> dict[str, str]:
 
 
 def seed_history() -> dict[str, list[prefs.PrefValue]]:
-    """Earlier values the baseline shipped for a seed pref whose value changed (seed-history.json)."""
+    """Earlier values the baseline shipped for a seed pref whose value changed (seed-history.json).
+
+    PrefFileError, naming the file, when it is not UTF-8 JSON: `run` says so (cli.main), and `doctor`, which reads it
+    for the next launch, reports it for the profile instead of stopping (review 3 of #962)."""
+    path = paths.config_dir() / "prefs" / "seed-history.json"
     try:
-        data = json.loads((paths.config_dir() / "prefs" / "seed-history.json").read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    except (ValueError, RecursionError) as exc:  # not UTF-8, or not JSON; RecursionError: nested too deep
+        raise prefs.PrefFileError(f"{path}: not valid JSON ({exc})") from None
     return data.get("earlier", {})
 
 
@@ -270,9 +723,8 @@ def _digest(value: prefs.PrefValue) -> str:
     return hashlib.sha256(prefs.format_value(value).encode()).hexdigest()
 
 
-# In settings["seeded_values"], for a value that is the person's: this, then the digest of the baseline's value
-# when the launcher last had the profile's value as its own (empty for a profile seeded before #384, where that
-# is not known). It says whether the baseline has moved since the person chose (default_moved).
+# In settings["seeded_values"], mark a saved value the launcher leaves alone. The suffix identifies the baseline
+# when this was first kept, or when the launcher last owned the value (empty if unknown before #384).
 KEPT = "kept:"
 
 
@@ -284,14 +736,19 @@ KEPT = "kept:"
 SHELL_WRITTEN = {"privacy.fingerprintingProtection.overrides": "nulavio.fingerprinting.overridesWritten"}
 
 
-def seed_states(profile: Profile, settings: dict[str, Any]) -> dict[str, tuple[str, prefs.PrefValue]]:
+def seed_states(
+    profile: Profile, settings: dict[str, Any], *, baseline: list[prefs.Pref] | None = None
+) -> dict[str, tuple[str, prefs.PrefValue]]:
     """Each seed pref of the baseline: (where the profile stands, the baseline's value for this profile).
 
-    - "new": never seeded here; the next launch writes it.
+    - "new": not yet encountered and no saved value.
+    - "pending": an explicit queued setting supplies the first value instead.
+    - "preserve": a different saved value predates an ordinary seed. Record the encounter without writing it.
+    - "protect": a different saved value predates a protective seed. Replace it once and explain why.
     - "current": the profile has the baseline's value.
     - "follows": the profile has a value the launcher wrote and nobody changed, and the baseline's value has
       changed since; the next launch writes the baseline's.
-    - "kept": the profile has a value the person chose; it stays.
+    - "kept": the profile has a different saved value; it stays.
     - "managed": the profile has a value the Nulavio build's Shell wrote for a setting of the person's
       (SHELL_WRITTEN); the Shell keeps it up to date and the launcher leaves it.
     - "default": prefs.js has no value, so the engine's default applies. It stays that way, with one
@@ -309,12 +766,21 @@ def seed_states(profile: Profile, settings: dict[str, Any]) -> dict[str, tuple[s
     history = seed_history()
     have = prefs.read_user_prefs(profile.path / "prefs.js")
     states: dict[str, tuple[str, prefs.PrefValue]] = {}
-    for pref in baseline_prefs():
+    if baseline is None:
+        baseline = baseline_prefs()
+    for pref in baseline:
         if pref.mode != "seed":
             continue
         want = prefs.substitute(pref.value, variables)
         if pref.name not in seeded:
-            state = "new"
+            if pref.name in settings.get("pending_prefs", {}):
+                state = "pending"
+            elif pref.name not in have:
+                state = "new"
+            elif _digest(have[pref.name]) == _digest(want):
+                state = "current"
+            else:
+                state = "protect" if pref.meta["seed"] == "protective" else "preserve"
         elif pref.name not in have:
             recorded = written.get(pref.name, KEPT)
             changed = not recorded.startswith(KEPT) and recorded != _digest(want)
@@ -332,6 +798,10 @@ def seed_states(profile: Profile, settings: dict[str, Any]) -> dict[str, tuple[s
     return states
 
 
+def introduced_value_matches(settings: dict[str, Any], name: str, want: prefs.PrefValue) -> bool:
+    return settings.get("introduced_protections", {}).get(name) == _digest(want)
+
+
 def default_moved(settings: dict[str, Any], name: str, want: prefs.PrefValue) -> bool:
     """For a seed pref whose value in the profile is the person's ("kept"): whether the baseline's value changed
     after they chose, so that what the baseline now asks for is not in effect there."""
@@ -340,6 +810,43 @@ def default_moved(settings: dict[str, Any], name: str, want: prefs.PrefValue) ->
         return name in seed_history()
     # With the prefix or not yet: the person may have changed the value since the last launch (review of #400).
     return recorded.removeprefix(KEPT) != _digest(want)
+
+
+def _appended_prefs(
+    settings: dict[str, Any], states: dict[str, tuple[str, prefs.PrefValue]]
+) -> list[tuple[str, prefs.PrefValue]]:
+    """What prepare_for_launch() appends to prefs.js, in order: the seed prefs that are new or follow the baseline,
+    then the pending prefs."""
+    seeds = [(name, want) for name, (state, want) in states.items() if state in ("new", "protect", "follows")]
+    return seeds + list(settings.get("pending_prefs", {}).items())
+
+
+def _enforced_prefs(profile: Profile) -> list[tuple[str, prefs.PrefValue]]:
+    """The prefs prepare_for_launch() writes to user.js, which it replaces whole: the baseline's enforced ones."""
+    variables = _variables(profile)
+    return [(p.name, prefs.substitute(p.value, variables)) for p in baseline_prefs() if p.mode == "enforce"]
+
+
+def next_launch_prefs(profile: Profile, settings: dict[str, Any] | None) -> dict[str, Any]:
+    """The prefs the engine loads at the profile's next launch, without writing anything (#782): prefs.js with
+    what prepare_for_launch() appends to it, and the user.js it writes over that, not the user.js there now.
+
+    `settings`: the profile's, or None when they cannot be read; then only user.js is the one of the next launch.
+    Both files are rendered as that launch writes them and read back as the launch's audit reads them (review of
+    #962). ProfileError or PrefFileError: what stops that launch before it writes them.
+    """
+    target = profile.path / "prefs.js"
+    try:
+        appended = _appended_prefs(settings, seed_states(profile, settings)) if settings is not None else []
+    except UnicodeEncodeError:
+        # A value in prefs.js that is not text, such as an escaped lone surrogate: the launch stops on its digest.
+        raise ProfileError(f"{target} has a value that cannot be written as UTF-8") from None
+    if appended:
+        values = prefs.parse_user_prefs(_appended_text(_read_prefs_js(target), appended))
+    else:
+        values = prefs.read_user_prefs(target)
+    values.update(prefs.parse_user_prefs(prefs.render(_enforced_prefs(profile), USER_JS_HEADER)))
+    return values
 
 
 def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
@@ -351,25 +858,52 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     Must run while the profile is not in use. Returns the names of prefs that
     were newly written into prefs.js.
     """
+    with _profile_write_lock(profile):
+        return _prepare_locked(profile, context)
+
+
+@contextlib.contextmanager
+def _profile_write_lock(profile: Profile):
+    """Serialize settings writers with the pending prefs.js replacement."""
+    try:
+        with prefs_js_lock(profile.path, wait=PREFS_JS_WAIT):
+            yield
+    except PrefsJsBusy:
+        raise ProfileError(
+            f"profile '{profile.name}' is being changed by another Nulavio command; try again in a moment"
+        ) from None
+
+
+def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
     profile.require_not_running()
     settings = profile.load_settings()
-    variables = _variables(profile)
-    seeded: dict[str, str] = settings.setdefault("seeded", {})
+    previous = settings.pop("pending_seed_write", None)
+    if previous:
+        # Staging still exists: the previous replacement did not commit. Drop that plan
+        # before planning from the current file, which the person may have edited since.
+        profile.save_settings(settings)
+        profile.staged_prefs(previous["transaction"]).unlink(missing_ok=True)
     states = seed_states(profile, settings)
-    # For each seed pref: the digest of what the launcher last wrote or found, or KEPT for the person's value.
+    # Keep the current settings intact until the rename; prepare a separate completion
+    # record. It contains only baseline versions and digests, never the old prefs.js values.
+    seeded = dict(settings.get("seeded", {}))
+    written = dict(settings.get("seeded_values", {}))
+    introduced = dict(settings.get("introduced_protections", {}))
+    introduced.update({name: _digest(want) for name, (state, want) in states.items() if state == "protect"})
+    completed = {"seeded": seeded, "seeded_values": written, "introduced_protections": introduced}
+    # For each seed: the digest of the baseline value last seen, with KEPT for a different saved value.
     first_look = "seeded_values" not in settings
     changed_before = seed_history()
-    written: dict[str, str] = settings.setdefault("seeded_values", {})
-    to_write: list[tuple[str, prefs.PrefValue]] = []
+    to_write = _appended_prefs(settings, states)
     followed = []
     for name, (state, want) in states.items():
-        if state in ("new", "follows"):
-            to_write.append((name, want))
-            if state == "new":
-                seeded[name] = settings.get("baseline_version", BASELINE_VERSION)
-            else:
-                followed.append(name)
-        if state != "kept":
+        if name not in seeded:
+            seeded[name] = settings.get("baseline_version", BASELINE_VERSION)
+        elif state == "follows":
+            followed.append(name)
+        if state == "preserve":
+            written[name] = KEPT + _digest(want)
+        elif state != "kept":
             # Also for a missing value: it is looked at again when the baseline changes.
             written[name] = _digest(want)
         elif not written.get(name, "").startswith(KEPT):
@@ -380,17 +914,23 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
             written[name] = KEPT + ("" if unknown else written.get(name, _digest(want)))
     if followed:
         log.event("prefs.followed_baseline", profile=profile.name, prefs=sorted(followed))
-    for name, value in settings.get("pending_prefs", {}).items():
-        to_write.append((name, value))
     if to_write:
-        _append_prefs_js(profile, to_write)
+        transaction = secrets.token_hex(16)
+        staged = profile.staged_prefs(transaction)
+        os.close(os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.PRIVATE_FILE_MODE))
+        try:
+            profile.save_settings({**settings, "pending_seed_write": {"transaction": transaction, **completed}})
+        except OSError:
+            staged.unlink()
+            raise
+        _append_locked(profile, profile.path / "prefs.js", to_write, staged)
+    settings.update(completed)
     settings["pending_prefs"] = {}
 
-    enforced = [(p.name, prefs.substitute(p.value, variables)) for p in baseline_prefs() if p.mode == "enforce"]
-    _remove_preview_theme(profile)
-    paths.write_private_file(profile.path / "user.js", prefs.render(enforced, USER_JS_HEADER))
-    render_startpage(profile, settings, context)
     profile.save_settings(settings)
+    _remove_preview_theme(profile)
+    paths.write_private_file(profile.path / "user.js", prefs.render(_enforced_prefs(profile), USER_JS_HEADER))
+    render_startpage(profile, settings, context)
     return [name for name, _ in to_write]
 
 
@@ -436,36 +976,34 @@ def prefs_js_lock(profile_dir: Path, *, wait: float | None = None):
         os.close(fd)  # releases the lock
 
 
-def _append_prefs_js(profile: Profile, items: list[tuple[str, prefs.PrefValue]]) -> None:
-    target = profile.path / "prefs.js"
-    try:
-        with prefs_js_lock(profile.path, wait=PREFS_JS_WAIT):
-            _append_locked(profile, target, items)
-    except PrefsJsBusy:
-        # Nothing was written, and the pending prefs stay queued: prepare_for_launch saves the settings only after.
-        raise ProfileError(
-            f"profile '{profile.name}' is being changed by another Nulavio command; try again in a moment"
-        ) from None
-
-
-def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]]) -> None:
+def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]], staged: Path) -> None:
     # Checked again under the lock, which may have been waited for behind the AI Bridge: a profile an engine
     # opened meanwhile is that engine's (review 2 of #826).
     profile.require_not_running()
+    text = _appended_text(_read_prefs_js(target), items)
+    paths.write_private_file(target, text, via=staged)
+
+
+def _read_prefs_js(target: Path) -> str:
+    """prefs.js as the launcher appends to it."""
     try:
         # Never through a symlink or from a FIFO: the browser writes this folder, and this runs outside its
         # confinement.
-        existing = paths.read_private_file(target).decode("utf-8")
+        return paths.read_private_file(target).decode("utf-8")
     except FileNotFoundError:
-        existing = ""
+        return ""
     except UnicodeDecodeError:
         raise ProfileError(f"{target} is not valid UTF-8; the launcher does not append to it") from None
+
+
+def _appended_text(existing: str, items: list[tuple[str, prefs.PrefValue]]) -> str:
+    """prefs.js with `items` appended to it, as the launcher writes them."""
     stamp = _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds")
     block = [f"// Nulavio launcher: applied {len(items)} pref(s) at {stamp}"]
     block += [prefs.format_pref(name, value) for name, value in items]
     if existing and not existing.endswith("\n"):
         existing += "\n"
-    paths.write_private_file(target, existing + "\n".join(block) + "\n")
+    return existing + "\n".join(block) + "\n"
 
 
 PREVIEW_THEME_MARKER = "Nulavio Preview chrome theme (Track A, userChrome.css)"

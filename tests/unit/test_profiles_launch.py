@@ -56,7 +56,19 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         cls.cases = drive("profiles_launch_driver.mjs", MODULE, ROUTED_FLAG, ROUTE_BY_FLAG)
 
     def test_a_profile_without_a_password_starts_as_the_engine_meant(self):
-        self.assertEqual(self.cases["plain"], {"launched": 1, "sent": [], "started": [], "unlockPages": 0, "logged": []})
+        self.assertEqual(
+            self.cases["plain"],
+            {
+                "launched": 1,
+                "sent": [],
+                "started": [],
+                "unlockPages": 0,
+                "unlockCalls": [],
+                "logged": [],
+                "helper": [],
+                "staged": False,
+            },
+        )
 
     def test_a_moved_tab_reaches_the_running_profile_with_the_routed_flag(self):
         """#715: "Move tab to profile" is the person's explicit choice, first in ADR 0003's precedence (R21). The
@@ -91,6 +103,22 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual(self.cases[name]["started"], [])
                 self.assertEqual(self.cases[name]["unlockPages"], 1)
 
+    def test_the_unlock_page_names_the_profile_checked_and_says_when_it_is_gone(self):
+        """#1105: the unlock page for a moved tab is bound to the directory whose lock was read. OpenCodeReview round
+        2 on #1130: when that profile was deleted (or its id given to a new one) meanwhile, the Vault refuses the page
+        with the link, and the menu's handoff only logged it; on main the page opened and said the profile was gone.
+        It opens again, bound to that directory with no link, so it says so."""
+        case = self.cases["locked"]
+        self.assertEqual(case["unlockCalls"], [["other", "https://example.org/moved", "/profiles/other"]], case)
+        case = self.cases["locked_gone"]
+        self.assertEqual(
+            case["unlockCalls"],
+            [["other", "https://example.org/moved", "/profiles/other"], ["other", None, "/profiles/other"]],
+            case,
+        )
+        self.assertEqual((case["unlockPages"], case["logged"], case.get("error")), (1, [], None), case)
+        self.assertEqual((case["sent"], case["started"], case["launched"]), ([], [], 0), case)
+
     def test_an_engine_an_agent_drives_starts_no_other_profile_from_the_engines_menus(self):
         """The same refusal as switchTo and openTemporary (agent-window), whatever the other profile's lock state:
         a started engine would inherit the agent's environment, and the unlock page would lead to one."""
@@ -102,6 +130,223 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual(case["started"], [], case)
                 self.assertEqual(case["unlockPages"], 0, case)
                 self.assertEqual(case["logged"], ["Nulavio profiles: launch agent-window"], case)
+
+    def assert_nothing_started(self, case: dict) -> None:
+        self.assertEqual(case["launched"], 0, case)
+        self.assertEqual(case["sent"], [], case)
+        self.assertEqual(case["started"], [], case)
+
+    def test_an_interrupted_protection_is_settled_by_the_helper_before_the_menus_start_the_profile(self):
+        """#1033: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
+        written), as unlocked (a launcher killed during the copy, its volume still mounted at P) or as unreadable went
+        from the Shell's menus straight to the engine (or to the unlock page), on P or on the half-copied volume. The
+        helper's `status` settles it first, as in the chooser (#1028); the profile is then read again: undone, it
+        starts; finished, it is locked and gets the unlock page."""
+        for name in ("staged_plain_undone", "staged_unlocked_undone", "staged_unreadable_undone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+                self.assertEqual((case["launched"], case["unlockPages"], case["logged"]), (1, 0, []), case)
+        case = self.cases["staged_unlocked_finished"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assert_nothing_started(case)
+        self.assertEqual(case["unlockPages"], 1, case)
+        case = self.cases["staged_moved_cold_undone"]  # "Move tab to profile": the addresses go once it is settled
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        args = ["--profile", "/profiles/other", *EXPLICIT, "-new-tab", "https://example.org/moved"]
+        self.assertEqual(case["started"], [args], case)
+
+    def test_an_interrupted_protection_the_helper_does_not_settle_is_never_started_from_the_menus(self):
+        """Left as it was (another run holds the protection's lock), refused (another file system at P), or the helper
+        failed (the Vault's tools missing): nothing is started or sent, and no unlock page opens; the refusal is
+        logged. A tab moved there is not sent either."""
+        expected = {
+            "staged_plain_left": "migrating",
+            "staged_unlocked_left": "migrating",
+            "staged_moved_cold_left": "migrating",
+            "staged_plain_refused": "storage-failed",
+            "staged_tools_missing": "helper-failed",
+        }
+        for name, code in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
+                self.assert_nothing_started(case)
+                self.assertEqual(case["unlockPages"], 0, case)
+                self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {code}"], case)
+
+    def test_anything_but_a_folder_at_the_staging_path_is_refused_from_the_menus_without_the_helper(self):
+        """The helper's undo took what is at `P.plaintext-migrating` for the profile's files (#1032): a file or a link
+        there is not handed to it, and no unlock page opens, whose `status` would reach the same undo. A link that leads
+        nowhere is one too, read with lstat as the launcher reads it, which refuses all three now. So is an entry whose
+        look-up fails (EIO): only "not found" is nothing there (#1068 review, round 1)."""
+        for name in ("staged_file", "staged_link", "staged_dangling", "staged_unreadable"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assert_nothing_started(case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+
+    def test_a_staged_profile_that_is_already_open_is_reused_from_the_menus_without_the_helper(self):
+        """An engine has the profile open (its lock names a live process): reused, as the chooser does, and the helper
+        is not asked, whose undo would run under that engine. Only reached through the remote service, as the
+        engine's launchInstance tries first (its window alone: the engine's activation flag), never through the
+        engine's own launch, which starts a new engine when that fails (#1043 review). A lock left by a crash is no
+        engine."""
+        for name in ("staged_plain_open", "staged_file_open", "staged_unreadable_open"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["launched"], case["started"]), ([], True, 0, []), case)
+                self.assertEqual(case["sent"], [{"path": "/profiles/other", "args": ["--profiles-activate"], "activate": True}])
+        case = self.cases["staged_moved_open"]
+        self.assertEqual((case["helper"], case["staged"], case["started"]), ([], True, []), case)
+        self.assertEqual([s["args"][:3] for s in case["sent"]], [EXPLICIT], case)
+        case = self.cases["staged_plain_stale_lock"]
+        self.assertEqual((case["helper"], case["staged"], case["launched"]), (["status"], False, 1), case)
+
+    def test_a_staged_profile_whose_engine_does_not_answer_is_not_started_beside_it(self):
+        """#1043 review: open when it was looked at, its engine did not answer when it was reached (it exited meanwhile,
+        or its remote service is not there). The engine's own launch, or the moved tab's fallback, then started a new
+        engine on P with the protection's files still staged. Settled again first: while the lock still names a live
+        process nothing is started (logged "migrating"); once that process is gone, it is settled as any profile."""
+        for name in ("staged_plain_open_silent", "staged_moved_open_silent"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+        case = self.cases["staged_plain_open_exits"]  # undone once its engine is gone, then started as the engine meant
+        self.assertEqual((case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 1, []), case)
+        case = self.cases["staged_moved_open_exits_left"]  # gone, and the protection still not settled: not started
+        self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
+        self.assert_nothing_started(case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+
+    def test_a_staged_profile_that_reads_as_locked_beside_a_live_lock_gets_no_unlock_page(self):
+        """#1043 review, round 3: a lock naming a live process took the profile for open ("reuse") before the file at
+        the staging path was looked at, and a profile that read as locked or unreadable then got the unlock page, whose
+        `status` reaches the undo that takes that file for the profile's files (#1032). An engine runs on a plain or
+        unlocked profile only: nothing is started or opened, and the refusal is logged."""
+        for name in ("staged_file_open_locked", "staged_plain_open_locked", "staged_plain_open_unreadable"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                # The unreadable one logs the failed read first, as any profile whose lock state cannot be read.
+                self.assertEqual(case["logged"][-1], "Nulavio profiles: interrupted protection migrating", case)
+
+    def test_a_live_process_that_is_not_the_profile_s_engine_does_not_hold_it_back(self):
+        """#1052: the menus took any live process the lock named for the profile's engine, so a staged profile whose
+        crashed engine's PID went to another process (not an engine, a browser of another profile, a browser's child
+        process) or whose engine was not reaped yet (a zombie) was refused ("migrating") until that process exited.
+        Read as the launcher reads it (NulavioEngineLock), such a lock is no engine: the profile is settled as one left
+        by a crash and started, and one that reads as locked once settled gets its unlock page."""
+        for name in (
+            "staged_plain_reused_pid",
+            "staged_plain_other_profile",
+            "staged_plain_content_process",
+            "staged_plain_zombie",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 1, []), case
+                )
+        case = self.cases["staged_moved_reused_pid"]
+        self.assertEqual((case["helper"], case["staged"], case["logged"]), (["status"], False, []), case)
+        self.assertEqual([args[:2] + args[2:5] for args in case["started"]], [["--profile", "/profiles/other", *EXPLICIT]], case)
+        case = self.cases["staged_locked_reused_pid"]
+        self.assertEqual((case["helper"], case["staged"], case["unlockPages"], case["logged"]), (["status"], False, 1, []), case)
+        self.assert_nothing_started(case)
+
+    def test_a_live_process_that_may_be_the_profile_s_engine_still_holds_it_back(self):
+        """#1052: what may be the profile's engine stays it: a thread-group leader that ended while its other threads
+        run (it shows as a zombie), and an engine started after the lock with no profile in its command line (the
+        engine's start-up chooser starts one so). It does not answer here, so nothing is started beside it."""
+        for name in ("staged_plain_zombie_leader", "staged_plain_unnamed_engine"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+
+
+@requires_node
+class SwitchToTest(unittest.TestCase):
+    """The profile panel's "Open" and Settings' (NulavioProfiles.switchTo), against the same stand-ins."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive("profiles_launch_driver.mjs", MODULE, ROUTED_FLAG, ROUTE_BY_FLAG)
+
+    def test_a_plain_profile_is_launched_and_a_locked_one_refused_as_before(self):
+        case = self.cases["switch_plain"]
+        self.assertEqual((case.get("answer"), case["launched"], case["helper"]), ({"action": "launched"}, 1, []), case)
+        case = self.cases["switch_locked"]
+        self.assertEqual((case.get("error"), case["launched"], case["unlockPages"]), ("locked", 0, 0), case)
+
+    def test_an_interrupted_protection_is_settled_before_the_lock_state_is_read(self):
+        """#1043 review: a protection stopped after its key file was written reads as locked until `status` undoes it.
+        switchTo() read the lock state first and refused ("locked") without settling it; it settles it now, and the
+        profile, plain again, starts."""
+        case = self.cases["switch_staged_locked_undone"]
+        self.assertEqual((case.get("answer"), case["helper"], case["staged"]), ({"action": "launched"}, ["status"], False), case)
+        self.assertEqual(case["launched"], 1, case)
+
+    def test_a_lock_whose_pid_another_process_got_does_not_refuse_the_profile(self):
+        """#1052: a staged profile whose lock names a process that got its crashed engine's PID, or an engine not reaped
+        yet, failed with "migrating" until that process exited. It is settled and launched now."""
+        for name in ("switch_staged_reused_pid", "switch_staged_zombie"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case.get("answer"), case["helper"], case["staged"], case["launched"]),
+                    ({"action": "launched"}, ["status"], False, 1),
+                    case,
+                )
+
+    def test_a_refused_launch_is_an_error_the_panel_shows_not_launched(self):
+        """#1043 review: when the guard refused a staged profile (a protection running, the helper failing, a file at
+        the staging path, an open engine that does not answer), switchTo() still answered "launched", and the panel
+        and Settings said the profile was opening. It fails with "migrating" now, which both word."""
+        for name in ("switch_staged_left", "switch_staged_tools_missing", "switch_staged_open_silent"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("error"), "migrating", case)
+                self.assertNotIn("answer", case)
+                self.assertEqual((case["launched"], case["sent"], case["started"], case["unlockPages"]), (0, [], [], 0), case)
+                self.assertTrue(case["staged"], case)
+        # The same code comes from a file or a link at the staging path, or a look there that failed, with no
+        # protection behind it: the words do not say one was left unfinished, only what could not be done (#1043
+        # review, round 4).
+        unconfirmed = {"en": ("unfinished", "left"), "pt_BR": ("ficou por terminar", "ficou")}
+        for locale in ("en", "pt_BR"):
+            with self.subTest(locale):
+                messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
+                words = json.loads(messages.read_text(encoding="utf-8"))
+                self.assertIn("err_migrating", words)
+                for claim in unconfirmed[locale]:
+                    self.assertNotIn(claim, words["err_migrating"]["message"])
+
+    def test_a_file_or_a_link_at_the_staging_path_is_said_to_be_moved_away(self):
+        """#1069: a file or a link at `P.plaintext-migrating` is no protection's, and the launcher refuses it until it is
+        moved away; the panel and Settings said only "migrating", which asks the person to wait for a protection that is
+        not there. switchTo() fails with "staging-refused" now, whose words say what to move. An entry that cannot be
+        looked up may be the protection's own folder: it stays "migrating", never said to be moved away."""
+        for name in ("switch_staged_file", "switch_staged_link", "switch_staged_dangling", "switch_staged_unreadable"):
+            with self.subTest(name):
+                case = self.cases[name]
+                expected = "migrating" if name == "switch_staged_unreadable" else "staging-refused"
+                self.assertEqual(case.get("error"), expected, case)
+                self.assertNotIn("answer", case)
+                self.assertEqual((case["helper"], case["launched"], case["started"], case["unlockPages"]), ([], 0, [], 0), case)
+                self.assertTrue(case["staged"], case)
+        for locale in ("en", "pt_BR"):
+            with self.subTest(locale):
+                messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
+                words = json.loads(messages.read_text(encoding="utf-8"))["err_staging_refused"]["message"]
+                self.assertIn(".plaintext-migrating", words)
+                self.assertNotIn("nulavio vault", words)  # bare `vault status` would undo through a protection's folder
 
 
 @requires_node
@@ -129,6 +374,363 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["helper"], [], case)
                 self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-agent-headline", "password": False}], case)
                 self.assertEqual(case["logged"], ["Nulavio chooser: launch agent-window"], case)
+
+    def test_an_unlocked_profile_with_nothing_staged_starts_without_the_vault_s_tools(self):
+        case = self.cases["unlocked"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+
+    def test_the_mount_table_is_read_with_a_bound_and_one_past_it_is_not_taken_as_read(self):
+        """#1080: /proc's files stat as empty, and without maxBytes the engine reads no more than that, so the chooser
+        never saw a volume mounted and took every unlocked profile for a locked one (the driver reads as the engine does
+        now). A busy table is read in full; one that fills the bound may have been cut short: the profile's state is
+        then not known, and it is not started, as any profile whose state cannot be read."""
+        case = self.cases["unlocked_busy_table"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["unlocked_table_past_bound"]
+        self.assertEqual(case["helper"], [], case)
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"]), (False, unread), case)
+
+    def test_another_file_system_at_the_folder_is_never_taken_for_the_open_volume(self):
+        """#1096 review: with the mount table read, any mount at P with a copy of the volume's record read as unlocked,
+        and the profile started on it. As `nulavio run` (mount_kinds, #984): unlocked only with a gocryptfs volume alone
+        at P; another file system there, alone, over the volume or under it, is not started and not handed to the
+        helper. The card still counts the profile as a protected one, without a lock, as for a table that fills the
+        bound, so the start-up checkbox does not become a choice again."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in ("unlocked_foreign", "unlocked_foreign_over_volume", "unlocked_foreign_under_volume"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+        self.assertEqual(self.cases["cards_unlocked"]["states"], {"other": {"protected": True, "locked": False, "label": None}})
+        self.assertEqual(self.cases["cards_unlocked"]["mustChoose"], "nulavio-chooser-must-choose")
+        for name in ("cards_table_past_bound", "cards_foreign"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+                self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+                self.assertEqual(case["reads"], 1, case)  # the files are read once: the card is from one look
+
+    def test_two_volumes_at_the_folder_read_as_open_as_the_launcher_has_it(self):
+        """#1096 review, round 3: one gocryptfs volume over another at P is open for the launcher's mount_kinds, so for
+        `status` and `nulavio run`; the chooser reads it so too. Only the undo of an interrupted protection asks for
+        one volume alone, and the helper enforces that itself."""
+        case = self.cases["unlocked_two_volumes"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+
+    def test_a_folder_whose_name_has_a_space_is_found_and_settled_where_it_is(self):
+        """#1096 review, round 3: the mount table escapes a space in a mount point (\\040); the driver wrote it raw, and
+        put the staging folder beside the usual profile whatever the case's path. An unlocked profile there starts, and
+        a staged one is handed to the helper."""
+        case = self.cases["unlocked_spaced"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["staged_spaced_refused"]
+        self.assertEqual(case["helper"], ["status"], case)
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"], case["staged"]), (False, migrating, True), case)
+
+    def test_a_mount_table_that_cannot_be_read_leaves_a_protected_profile_protected(self):
+        """#1096 review, round 2: a read of the mount table that fails (the engine's rejection, with no word of the
+        profile) dropped the profile from the cards, as one whose files could not be read, so a group of protected
+        profiles could have the start-up checkbox turned off. Its files said it is protected: it stays so, its lock
+        state unknown, and it is not started."""
+        case = self.cases["cards_table_unreadable"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        case = self.cases["unlocked_table_unreadable"]
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+
+    def test_the_mount_table_is_compared_byte_for_byte_as_the_launcher_does(self):
+        """#1096 review, round 2: decoded with replacement, a name whose byte is not UTF-8 read as one with U+FFFD in
+        its place. Byte for byte, as the launcher's os.fsdecode: a tmpfs at that other folder does not stop the
+        profile's open volume from being started, and a volume there does not make the profile read as open, so it
+        is asked for its secret."""
+        case = self.cases["unlocked_twin_other"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        case = self.cases["unlocked_twin_volume"]
+        self.assertEqual(case["helper"], ["status"], case)
+        asked = [{"headline": "nulavio-chooser-headline", "password": True}]
+        self.assertEqual((case["answer"], case["dialogs"]), (False, asked), case)
+
+    def test_an_interrupted_protection_is_settled_by_the_helper_before_the_profile_starts(self):
+        """#1023: with `P.plaintext-migrating` beside it, a profile that reads as plain (stopped before `P.vault` was
+        written) or as unlocked (a launcher killed during the copy, its volume still mounted at P) went straight to the
+        engine. The helper's `status` settles the protection first; once undone, the profile is read again and starts."""
+        for name in ("staged_plain_undone", "staged_unlocked_undone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["helper"], ["status"], case)
+                self.assertFalse(case["staged"], case)
+                self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+
+    def test_an_interrupted_protection_the_helper_does_not_settle_is_never_started(self):
+        """Left as it was (another run holds the protection's lock), refused (another file system at P) or with the
+        Vault's tools missing: a notice, and no engine on P or on the half-copied volume."""
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        expected = {
+            "staged_plain_running": migrating,
+            "staged_unlocked_running": migrating,
+            "staged_plain_refused": migrating,
+            "staged_unlocked_refused": migrating,
+            "staged_tools_missing": [{"headline": "nulavio-chooser-unavailable-headline", "password": False}],
+        }
+        for name, dialogs in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["helper"], ["status"], case)
+                self.assertEqual((case["answer"], case["dialogs"]), (False, dialogs), case)
+                self.assertTrue(case["staged"], case)
+
+    def test_a_protection_stopped_before_its_key_file_was_written_is_settled_too(self):
+        """#1028 review: `P.vault` made, its key file not yet written, the files in staging. The lock state cannot be read
+        there, and the chooser refused before it looked for staging, every time; staging is looked for first now."""
+        case = self.cases["staged_keyless_undone"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+
+    def test_a_protection_that_finishes_while_the_chooser_looks_never_starts_the_locked_folder(self):
+        """#1028 review: read as unlocked (the copy's volume mounted), then finished (unmounted, staging removed) before
+        staging was looked for, the profile started on its locked folder. Finished during `status`, the stale unlocked
+        answer then sent the person back as unreadable: the profile is read again and its secret asked for."""
+        case = self.cases["staged_unlocked_finished_on_read"]
+        self.assertEqual(case["answer"], False, case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-migrating-headline", "password": False}], case)
+        case = self.cases["staged_unlocked_finished_meanwhile"]
+        self.assertEqual((case["helper"], case["staged"]), (["status", "status"], False), case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
+        self.assertEqual(case["answer"], False, case)  # the person went back
+
+    def test_a_staged_profile_that_is_already_open_is_reused_without_the_helper(self):
+        """#1028 review, round 2: with the profile open already (the Shell's menus started it, #1033), `status` undid the
+        protection under the live engine: it unmounted and deleted P and lost what the session wrote. On main the click
+        only reused the instance; it does so again, and the helper is not asked. A lock left by a crash is no engine."""
+        case = self.cases["staged_plain_open"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        self.assertTrue(case["staged"], case)
+        case = self.cases["staged_plain_stale_lock"]
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+        for name in ("staged_file_open", "staged_unreadable_open"):
+            case = self.cases[name]
+            self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        # Only the staged step is skipped: read as locked, it is asked for its secret as on main.
+        case = self.cases["staged_locked_open"]
+        self.assertEqual(case["helper"], ["status"], case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-headline", "password": True}], case)
+        self.assertEqual(case["answer"], False, case)  # the person went back
+
+    def test_a_live_process_that_is_not_the_profile_s_engine_is_no_open_profile(self):
+        """#1052: the chooser took any live process its lock named for the profile's engine, and started a staged
+        profile without settling it (on the half-copied files) when that process was not its engine. Read as the
+        launcher reads it (NulavioEngineLock): a process that got the crashed engine's PID (not an engine, an engine of
+        another profile, a browser's child process) or an engine not reaped yet is none, and the profile is settled
+        first. What may be its engine is still reused as it is: a leader whose other threads run, an engine started
+        with no profile in its command line, a wrapper on this profile."""
+        for name in (
+            "staged_plain_reused_pid",
+            "staged_plain_other_profile",
+            "staged_plain_content_process",
+            "staged_plain_zombie",
+            "staged_unlocked_zombie",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
+        for name in ("staged_plain_zombie_leader", "staged_plain_unnamed_engine", "staged_plain_wrapper"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+
+    def test_what_the_command_line_cannot_tell_keeps_the_engine_and_what_is_gone_is_not(self):
+        """#1074 review. Kept for the engine, as the launcher keeps it: an engine whose command line names another
+        profile whose own lock does not name it (a link it was started through that leads elsewhere now, a restart
+        onto this profile), one installed in a folder whose name holds " -contentproc ", a wrapper whose command line
+        is longer than the bound read (cut, it hid the profile), an engine whose profile argument is not UTF-8 (decoded
+        with a stand-in character it named another folder), and a later process whose lock's time cannot be read. Not
+        kept: the engine reaped while it was read (it was kept, and the staged profile started unsettled)."""
+        for name in (
+            "staged_plain_retargeted",
+            "staged_plain_install_path",
+            "staged_plain_long_wrapper",
+            "staged_plain_lossy",
+            "staged_plain_lock_time_unread",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        case = self.cases["staged_plain_reaped"]
+        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
+
+    def test_only_positive_evidence_makes_a_live_process_another_one(self):
+        """#1074 review, round 2: what made a live process no engine of this profile was the absence of something, and a
+        live engine read so had its staged profile settled (the launcher's undo) under it. Kept now:
+        - an engine run with no argument by a path holding " -contentproc " that is not its executable's path (a
+          relative one, one an update removed), taken for a fork server's child; a child's one string starts with its
+          own executable's path (the engine starts its children by it), and is no file;
+        - an engine whose command line names another profile whose lock names its PID but was made before it started
+          (a stale lock of the crashed process that had that PID);
+        - an executable of another name on this profile by `--profile=<folder>`;
+        - a Firefox on its default profile whose executable an update replaced, beside a file named "firefox (deleted)".
+          The Shell cannot tell it from that file's own process (its file APIs give no file identity), so an executable
+          whose own name ends in " (deleted)" is kept too: it was settled in round 1;
+        - an engine whose second argument is U+FEFF then "-contentproc" (decoded per argument, the mark was dropped);
+        - round 3: an engine whose command line names another profile whose stale lock naming its PID is replaced, just
+          after that PID is read, by a recent one naming another PID: the PID of one with the time of the other. That
+          case pins the order (time read before the PID);
+        - round 4: the other way round, a recent lock naming another PID replaced, just after its time is read, by a
+          stale one naming this PID. That case pins the second read of the time, after the PID;
+        - round 3 of OpenCodeReview: an engine run with no argument by a file named as a fork server's child's title,
+          removed since: the same one string, but the process ran exec (no PF_FORKNOEXEC), as no child does.
+        A fork server's child is still none."""
+        for name in (
+            "staged_plain_relative_title",
+            "staged_plain_removed_title",
+            "staged_plain_title_file",
+            "staged_plain_title_exec",
+            "staged_plain_stale_other",
+            "staged_plain_replaced_other",
+            "staged_plain_replaced_early_other",
+            "staged_plain_custom_inline",
+            "staged_plain_deleted_beside_literal",
+            "staged_plain_literal_deleted",
+            "staged_plain_bom",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        case = self.cases["staged_plain_fork_child"]
+        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
+
+    def test_another_executable_is_dropped_only_when_it_names_no_profile_and_reads_whole(self):
+        """#1074 review, round 4. On main the Shell took any live process for the engine. Another executable (a renamed
+        engine, a wrapper) that started after the lock stays the engine now unless it shows it is not this profile's:
+        kept when an argument is not UTF-8 (an alias of P whose name has such a byte), when it spells P another way
+        (`P/.`, `P/`, a link to P, P as a bare argument), and when it names another profile (that profile may be P under
+        a link). Kept, the chooser reuses the staged profile as it is, as main did. Only one that names no profile,
+        every argument decoded, is a later process, and the staged profile is settled: a dangling `--profile` names
+        none."""
+        for name in (
+            "staged_plain_renamed_lossy",
+            "staged_plain_renamed_dot",
+            "staged_plain_renamed_slash",
+            "staged_plain_renamed_link",
+            "staged_plain_renamed_other",
+            "staged_plain_renamed_positional",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
+        for name in ("staged_plain_renamed_no_profile", "staged_plain_renamed_dangling"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
+
+    def test_an_unfinished_copy_s_volume_is_never_started_on_a_lock_that_names_a_live_process(self):
+        """#1096 review, round 3: read as unlocked beside staging, P is the protection's copy, still mounted. A lock
+        copied into it from a crashed engine whose PID another process got (#1052) read as an open engine, and once the
+        mount table was read the chooser started the engine on the unfinished volume, whose undo would later drop what
+        it wrote. On main the table read as empty, so the profile went to the helper, which tells an engine from a
+        reused PID (Profile.running_pid). It goes there again: refused while an engine has it open, undone otherwise.
+        With #1074 the Shell reads the lock as the launcher does, but it still keeps for the engine what it cannot tell
+        apart (an executable named "firefox (deleted)", say, which only the launcher's stat tells from a replaced
+        engine): such a profile still goes to the helper, never reused on the unfinished volume."""
+        case = self.cases["staged_unlocked_open"]
+        self.assertEqual(case["helper"], ["status"], case)
+        migrating = [{"headline": "nulavio-chooser-migrating-headline", "password": False}]
+        self.assertEqual((case["answer"], case["dialogs"], case["staged"]), (False, migrating, True), case)
+        for name in ("staged_unlocked_reused_pid", "staged_unlocked_kept_by_the_shell"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+                self.assertEqual((case["answer"], case["dialogs"]), (True, []), case)
+
+    def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
+        """#1028 review: the helper's undo takes what is at `P.plaintext-migrating` for the profile's files, deletes P and
+        renames it there. A file or a link there is not a protection's: refused with the notice, the helper not asked.
+        A link that leads nowhere is one too, read with lstat as the launcher reads it (#1032), and so is an entry whose
+        look-up fails (EIO): only "not found" is nothing there (#1068 review, round 1)."""
+        for name in ("staged_file", "staged_link", "staged_dangling", "staged_unreadable"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["reads"]), (False, [], 0), case)
+                # #1069: a file or a link is said as such, for the person to move it away; an entry that cannot be
+                # looked up may be the protection's own folder, and keeps the notice of an unfinished protection.
+                headline = "migrating" if name == "staged_unreadable" else "staging-refused"
+                self.assertEqual(case["dialogs"], [{"headline": f"nulavio-chooser-{headline}-headline", "password": False}], case)
+                self.assertTrue(case["staged"], case)
+
+    def test_a_folder_the_helper_refuses_as_no_protections_is_said_as_a_file_or_a_link_is(self):
+        """#1069: the chooser reads another user's folder, or a file system mounted there, as a folder, and asks the
+        helper, which refuses it ("staging-refused"): the same notice as for a file or a link, not "migrating"."""
+        case = self.cases["staged_folder_not_a_protections"]
+        self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-staging-refused-headline", "password": False}], case)
+
+    def test_the_staging_refused_notice_names_the_entry_and_no_command(self):
+        """#1069: the notice says which entry to move away (`$entry`, the path), in both locales, and names no
+        `nulavio vault` command, as the notice of an unfinished protection does not (#1028 review)."""
+        for locale in ("en-US", "pt-BR"):
+            with self.subTest(locale):
+                text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+                line = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
+                self.assertIn("{ $entry }", line)
+                self.assertNotIn("nulavio vault", line)
+
+    def test_the_staging_refused_words_are_minimal_and_give_no_recipe_for_an_interrupted_protection(self):
+        """#1131 review, round 2. The words had grown a recipe for every rare state (retry after unmounting, compare the
+        two folders, put one in place of the other), and each step opened a new way to lose the profile's files or
+        P.vault: a stale undo over an older copy, a key file with no volume, a nonempty locked mount point (#1181). Now:
+        nothing was deleted and both were left; the steps (unmount first, move away and keep, try again; never
+        unmounting alone, #1121 review) only for an entry that no interrupted protection left; for an interrupted one,
+        move nothing and see the docs. The chooser's notice and the pages' error, in both locales."""
+        said = {
+            "en-US": ("Nothing was deleted.", "was not recognized as this profile's files set aside by a protection, so "
+                      "Nulavio left both as they are.", "If no protection of this profile was interrupted, move ",
+                      " keep it, and ", "(if something is mounted there, unmount it first)."),
+            "pt-BR": ("Nada foi apagado.", "não foi reconhecido como o conjunto de arquivos deste perfil guardado à parte "
+                      "por uma proteção, então o Nulavio deixou os dois como estão.",
+                      "Se nenhuma proteção deste perfil foi interrompida, mova ", " guarde-o e ",
+                      "(se houver algo montado ali, desmonte-o antes)."),
+        }  # fmt: skip
+        interrupted = {
+            "en-US": "If one was, or you do not know, move nothing and see \u201cAn interrupted protection\u201d in "
+            "Nulavio's Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+            "pt-BR": "Se uma foi, ou se você não sabe, não mova nada e veja \u201cAn interrupted protection\u201d na "
+            "documentação do Vault do Nulavio (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+        }
+        unsaid = {
+            "en-US": ("place of the other", "which of the two", "compare", "or unmount it", "Nothing was changed",
+                      "can be used again", "is not this profile's files", "nulavio vault"),
+            "pt-BR": ("no lugar da outra", "qual das duas", "compare", "ou desmonte-o", "Nada foi alterado",
+                      "pode ser usado de novo", "não é o conjunto", "nulavio vault"),
+        }  # fmt: skip
+        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            notice = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-staging-refused ="))
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8")
+            )
+            for name, line in (("chooser", notice), ("pages", messages["err_staging_refused"]["message"])):
+                with self.subTest(locale, words=name):
+                    for words in said[locale]:
+                        self.assertIn(words, line)
+                    self.assertTrue(line.endswith(interrupted[locale]), line)  # nothing after it: no retry promised
+                    for words in unsaid[locale]:
+                        self.assertNotIn(words, line)
+
+    def test_the_unfinished_protection_notice_names_no_command_that_misses_the_profile(self):
+        """#1028 review: bare `nulavio vault status` settles only the launcher's own profiles, not one made in the browser,
+        and run on a staging path that is not a folder it would undo through it. The notice names no command."""
+        for locale in ("en-US", "pt-BR"):
+            with self.subTest(locale):
+                text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+                line = next(line for line in text.splitlines() if line.startswith("nulavio-chooser-migrating ="))
+                self.assertNotIn("nulavio vault", line)
 
 
 @requires_node

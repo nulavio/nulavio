@@ -50,13 +50,12 @@ if (url && HOST.test(similar) && site) {
   // In a private window (the module says so, from the engine), "continue" is kept in memory for private windows
   // only, until the last one closes, and nothing is written to the profile: the note and the reason say that instead.
   // The reason is hidden, with no text, until this answer, so it never says the other one (or shows an empty line)
-  // while the page waits for it.
+  // while the page waits for it. It says "you can continue", so it is shown only with the button and its note (#862).
   const inPrivate = verdict.inPrivate === true;
   note.textContent = t(inPrivate ? "lookalikeContinueNotePrivate" : "lookalikeContinueNote", [site, similar]);
   const why = document.getElementById("why-continue");
   why.textContent = t(inPrivate ? "lookalikeWhy3Private" : "lookalikeWhy3");
-  why.hidden = false;
-  button.hidden = note.hidden = !onward;
+  button.hidden = note.hidden = why.hidden = !onward;
   button.addEventListener("click", async () => {
     button.disabled = true;
     let answer;
@@ -68,7 +67,7 @@ if (url && HOST.test(similar) && site) {
       // page to go back to any more, only the real site is left.
       console.error("look-alike: could not remember the choice", e);
       button.disabled = false;
-      button.hidden = note.hidden = e?.message === "no-way-back";
+      button.hidden = note.hidden = why.hidden = e?.message === "no-way-back";
       announce(t("lookalikeDismissFailed"), "error");
       return;
     }

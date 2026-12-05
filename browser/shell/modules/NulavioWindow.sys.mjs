@@ -77,10 +77,18 @@ const STILL_PANELS = Object.freeze(
 );
 // ADR 0009: the toolbar and the tab list hide; the band stays and carries the origin.
 const PREF_IMMERSIVE = "nulavio.layout.immersive";
+// #1198: a brush across the band gets no return interval. Someone who paused to use the toolbar
+// can cross a strip of page and re-enter the controls directly, without visiting the band again.
+const TOOLBAR_DWELL_MS = 160;
+const TOOLBAR_RETURN_MS = 280;
 // ADR 0009, decision 6 (#627): the devices besides capture whose in-use icon the engine draws in the identity box
 // (browser-sitePermissionPanel.js, updateSharingIndicator): the keys of the browser's sharing state, and the icons.
 const DEVICE_STATES = Object.freeze(["geo", "serial", "xr"]);
 const DEVICE_ICONS = Object.freeze(["geo-sharing-icon", "serial-sharing-icon", "xr-sharing-icon"]);
+// #821: the engine's capture icon in the identity box. Besides a capture of the selected tab, the engine draws it,
+// marked paused, while a camera or microphone grace period of that tab lasts (hasMicCamGracePeriodsSolely): once a
+// capture ends, the site may start it again without a prompt for privacy.webrtc.deviceGracePeriodTimeoutMs.
+const CAPTURE_ICON = "webrtc-sharing-icon";
 // ADR 0009, decision 4: how long a tab opened in the background keeps its part of the chrome in view.
 const BACKGROUND_TAB_MS = 1500;
 // The first run owns the window (ADR 0010): the same pref the new tab's sequence writes.
@@ -592,9 +600,10 @@ class WindowUI {
     win.gBrowser.tabContainer.addEventListener("TabAttrModified", sharing);
     // ...and so is the engine's in-use icon for the location, a serial port or a VR device (#627). The engine marks
     // no tab for those: it sets the browser's sharing state and redraws these icons of the identity box, for the
-    // selected tab only (gPermissionPanel.updateSharingIndicator), also when another tab is selected.
+    // selected tab only (gPermissionPanel.updateSharingIndicator), also when another tab is selected. The capture
+    // icon too: the engine draws it for a grace period from the site's permissions, and marks no tab for it (#821).
     const deviceIcons = new win.MutationObserver(() => this.#applyImmersive(win));
-    for (const id of DEVICE_ICONS) {
+    for (const id of [CAPTURE_ICON, ...DEVICE_ICONS]) {
       const icon = doc.getElementById(id);
       if (icon) {
         deviceIcons.observe(icon, { attributes: true, attributeFilter: ["sharing"] });
@@ -645,8 +654,7 @@ class WindowUI {
     if (noticesBar) {
       notices.observe(noticesBar, { childList: true, subtree: true });
     }
-    // ADR 0009, #238: how tall the toolbars that hang below the band are, so the tab list starts under them while
-    // they are shown instead of under the band, where they covered its top (window-band.css).
+    // Reserve the actual toolbar height above the tab list, even while only the list is visible (#1198).
     const toolbarSize = () => {
       const bars = doc.querySelectorAll("#navigator-toolbox > toolbar:not(#nulavio-band)");
       const height = [...bars].reduce((sum, each) => sum + each.getBoundingClientRect().height, 0);
@@ -714,14 +722,55 @@ class WindowUI {
     if (identityBox) {
       identityObserver.observe(identityBox, { attributes: true, attributeFilter: ["class"] });
     }
+    const pointerReturn = this.#toolbarPointerReturn(win, bar.parentNode);
     const menuItem = this.#addViewMenuItem(win);
     this.#windows.set(win, { bar, compact, fullscreen, line, sheet, progress, header, unload, pointer, screenObserver, identityObserver, edge,
-      popup, sharing, deviceIcons, opened, drag, dialog, downloads, notices, sizes, outside, menuItem, panelEdge, panelShown, panelFocus, sides, holds: new Map(), on: false, named: false, noticeTimer: null, safety: null, restoreGroupPalette: this.#groupPalette(win),
+      popup, sharing, deviceIcons, opened, drag, dialog, downloads, notices, sizes, outside, pointerReturn, menuItem, panelEdge, panelShown, panelFocus, sides, holds: new Map(), on: false, named: false, noticeTimer: null, safety: null, restoreGroupPalette: this.#groupPalette(win),
       restoreIdentity: this.#ownPagesIdentity(win) });
     this.#downloadHold(win);
     this.#noticeHold(win);
     this.#paint(win);
     this.#unifyStartPage(win);
+  }
+
+  #toolbarPointerReturn(win, toolbox) {
+    let entered = null;
+    let timer = null;
+    const clear = () => {
+      entered = null;
+      win.clearTimeout(timer);
+      toolbox.removeAttribute("nulavio-pointer-return");
+    };
+    const enter = event => {
+      if (event.isTrusted && this.#windows.get(win)?.on) {
+        entered = event.timeStamp;
+      }
+    };
+    const leave = event => {
+      if (!event.isTrusted || entered === null) {
+        return;
+      }
+      const dwell = event.timeStamp - entered;
+      clear();
+      if (dwell >= TOOLBAR_DWELL_MS && this.#windows.get(win)?.on) {
+        toolbox.setAttribute("nulavio-pointer-return", "");
+        timer = win.setTimeout(() => toolbox.removeAttribute("nulavio-pointer-return"), TOOLBAR_RETURN_MS);
+      }
+    };
+    toolbox.addEventListener("mouseenter", enter);
+    toolbox.addEventListener("mouseleave", leave);
+    return {
+      activate() {
+        // No mouseenter fires when the shortcut enables Immersive during an existing visit.
+        entered = toolbox.matches(":hover") ? win.performance.now() : null;
+      },
+      clear,
+      detach() {
+        clear();
+        toolbox.removeEventListener("mouseenter", enter);
+        toolbox.removeEventListener("mouseleave", leave);
+      },
+    };
   }
 
   /**
@@ -922,6 +971,13 @@ class WindowUI {
     if (DEVICE_STATES.some(key => devices?.[key])) {
       return "sharing";
     }
+    // A camera or microphone grace period on the selected tab (#821): the capture has ended, so neither the
+    // sharing state nor the tab says it, but the site may start again without a prompt, and the engine draws its
+    // capture icon as paused in the identity box while that lasts. That permission's state is the engine's own
+    // (hasMicCamGracePeriodsSolely), so the icon it drew is what counts, for as long as it is drawn.
+    if (win.document.getElementById(CAPTURE_ICON)?.hasAttribute("sharing")) {
+      return "sharing";
+    }
     // A prompt on the selected tab (HTTP authentication, alert, confirm, before-unload). For a cross-site
     // authentication request the engine rewrites the address bar and the tab's label to the site that asks
     // (currentAuthPromptURI): that must be seen, and the band's site would be the wrong one.
@@ -1044,7 +1100,15 @@ class WindowUI {
       }
     }
     const block = wanted ? this.#immersiveBlock(win) : "";
-    state.on = wanted && !block;
+    const on = wanted && !block;
+    if (on !== state.on) {
+      if (on) {
+        state.pointerReturn.activate();
+      } else {
+        state.pointerReturn.clear();
+      }
+      state.on = on;
+    }
     root.toggleAttribute("nulavio-immersive", state.on);
     const pin = win.document.querySelector(".nv-band-pin"); // also where customizing put the band's widget
     if (!wanted && pin && state.holds.delete(pin)) {
@@ -1699,6 +1763,7 @@ class WindowUI {
       return;
     }
     this.#windows.delete(win);
+    state.pointerReturn.detach();
     state.restoreGroupPalette();
     state.restoreIdentity();
     win.gBrowser.removeProgressListener(state.progress);

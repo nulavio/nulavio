@@ -75,7 +75,7 @@ In Portuguese and English: https://nulavio.net/novidades/161.0-0.1/ and https://
 - site: the manual download check matches the key file before importing it (#752) ([cb6eb08805a8](https://github.com/nulavio/nulavio/commit/cb6eb08805a829eefd0fc95afdfb9b10f11b26fa))
 - release: keep package SBOMs valid CycloneDX 1.6 (#767) ([e3ac6558168d](https://github.com/nulavio/nulavio/commit/e3ac6558168d3317b1360cdf0a8313b8e532c28b))
 - assistant: check the items the panel opens with against the selected tab before drawing them (#773) ([c38755b43c52](https://github.com/nulavio/nulavio/commit/c38755b43c5289b910d70dbdd1e2d9c09f0c8e2f))
-- search: keep the assistant's &#64;ia keyword from every search engine (#772) ([5edc45eb991d](https://github.com/nulavio/nulavio/commit/5edc45eb991d4adf2d9d8f56e8f171ebab50a3ec))
+- search: keep the assistant's `@ia` keyword from every search engine (#772) ([5edc45eb991d](https://github.com/nulavio/nulavio/commit/5edc45eb991d4adf2d9d8f56e8f171ebab50a3ec))
 - companion: show 'not a Nulavio code' for a malformed QR code instead of crashing (#769) ([19fdc36f510b](https://github.com/nulavio/nulavio/commit/19fdc36f510b041824c9712d7bc3807c45a05c85))
 - ai: a page\_read or page\_snapshot result of another shape is a tool error (#771) ([37449b9aaae9](https://github.com/nulavio/nulavio/commit/37449b9aaae9c49ee11dd8d182f8cdb2d1f16340))
 - profiles: a tab moved with the engine's own profile menus keeps the profile chosen (#785) ([b64a4c293695](https://github.com/nulavio/nulavio/commit/b64a4c293695058bab9ccb60732d169d018bd6df))
@@ -140,7 +140,7 @@ On Ubuntu, `nulavio.sources` from the download page has the SHA-256 `f77857a1515
 
 Nulavio Companion, the Android app for phone unlock: `nulavio-companion-0.2.1.apk`. Its signing certificate's SHA-256 is `d78d255ac7d83cc3e70d946921a5921c76dd92d9b865fcd12893b36d2ae9d3be` (`apksigner verify --print-certs nulavio-companion-0.2.1.apk` prints it).
 
-Every release asset is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` (key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1`): check that first, as the download page shows. Each also has a GitHub build-provenance attestation from the release workflow on `main`; check it with both of these options:
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
 
 ```sh
 gh attestation verify <file> --repo nulavio/nulavio \
@@ -170,7 +170,8 @@ The side panel can open on the other side of the tabs, the engine an AI agent us
 #### What is new
 
 - Side panel opposite the tabs, in Settings, under Appearance: the assistant, the bookmarks and the history open on the side of the page opposite the sidebar, in every layout. In Immersive it leaves by its own edge and comes back from it, as the tab list does. It starts off.
-- In an engine opened for an AI agent, a page at your computer or the local network that the agent opens, or whose address you type in that engine's window, is refused before the request is sent (for https on the local network, after the TLS handshake), unless the agent may reach the place.
+- The agent’s browser checks the destination of direct connections when the agent opens a page or you type an address in its window. If it identifies a destination on your computer or local network that the agent lacks permission to access, it normally refuses the request before sending it.
+- For HTTPS on the local network, that check comes after the TLS handshake. If the engine resumes a TLS session for that host and port, it may already have sent the request as early data. This possibility has not been reproduced.
 - In your own profile opened for an AI agent, a site you allowed to reach the local network loses that permission during the run. It stays saved, and the windows you browse do not change.
 - The per-site noise on generated audio also reaches what a node reads inside an offline rendering (analyser, script processor, worklet and compressor). Sound that plays does not change.
 - The nulavio-doctor command warns when the engine is not the Nulavio build and says the Bridge will refuse it.
@@ -248,7 +249,7 @@ On Ubuntu, `nulavio.sources` from the download page has the SHA-256 `f77857a1515
 
 Nulavio Companion, the Android app for phone unlock: `nulavio-companion-0.2.0.apk`. Its signing certificate's SHA-256 is `d78d255ac7d83cc3e70d946921a5921c76dd92d9b865fcd12893b36d2ae9d3be` (`apksigner verify --print-certs nulavio-companion-0.2.0.apk` prints it).
 
-Every release asset is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` (key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1`): check that first, as the download page shows. Each also has a GitHub build-provenance attestation from the release workflow on `main`; check it with both of these options:
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
 
 ```sh
 gh attestation verify <file> --repo nulavio/nulavio \
@@ -337,7 +338,7 @@ On Ubuntu, `nulavio.sources` from the download page has the SHA-256 `f77857a1515
 
 Nulavio Companion, the Android app for phone unlock: `nulavio-companion-0.1.0.apk`. Its signing certificate's SHA-256 is `d78d255ac7d83cc3e70d946921a5921c76dd92d9b865fcd12893b36d2ae9d3be` (`apksigner verify --print-certs nulavio-companion-0.1.0.apk` prints it).
 
-Every release asset is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` (key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1`): check that first, as the download page shows. Each also has a GitHub build-provenance attestation from the release workflow on `main`; check it with both of these options:
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
 
 ```sh
 gh attestation verify <file> --repo nulavio/nulavio \
@@ -490,7 +491,7 @@ On Ubuntu, `nulavio.sources` from the download page has the SHA-256 `f77857a1515
 
 Nulavio Companion, the Android app for phone unlock: `nulavio-companion-0.1.0.apk`. Its signing certificate's SHA-256 is `d78d255ac7d83cc3e70d946921a5921c76dd92d9b865fcd12893b36d2ae9d3be` (`apksigner verify --print-certs nulavio-companion-0.1.0.apk` prints it).
 
-Every release asset is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` (key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1`): check that first, as the download page shows. Each also has a GitHub build-provenance attestation from the release workflow on `main`; check it with both of these options:
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
 
 ```sh
 gh attestation verify <file> --repo nulavio/nulavio \
@@ -638,7 +639,7 @@ flatpak install --user nulavio-160.0-0.6.x86_64.flatpak
 
 Nulavio Companion, the Android app for phone unlock: `nulavio-companion-0.1.0.apk`. Its signing certificate's SHA-256 is `d78d255ac7d83cc3e70d946921a5921c76dd92d9b865fcd12893b36d2ae9d3be` (`apksigner verify --print-certs nulavio-companion-0.1.0.apk` prints it).
 
-Every release asset is listed in `SHA256SUMS`, signed in `SHA256SUMS.asc` (key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1`): check that first, as the download page shows. Each also has a GitHub build-provenance attestation from the release workflow on `main`; check it with both of these options:
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
 
 ```sh
 gh attestation verify <file> --repo nulavio/nulavio \
@@ -749,7 +750,7 @@ flatpak install --user nulavio-160.0-0.5.x86_64.flatpak
 
 Nulavio Companion, the Android app for phone unlock: `nulavio-companion-0.1.0.apk`. Its signing certificate's SHA-256 is `d78d255ac7d83cc3e70d946921a5921c76dd92d9b865fcd12893b36d2ae9d3be` (`apksigner verify --print-certs nulavio-companion-0.1.0.apk` prints it).
 
-Every release asset is covered by `SHA256SUMS.asc` (key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1`) and a GitHub build-provenance attestation.
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
 
 ```sh
 gh attestation verify <file> --repo nulavio/nulavio \
@@ -844,7 +845,7 @@ Other distributions, with Flatpak:
 flatpak install --user nulavio-160.0-0.4.x86_64.flatpak
 ```
 
-Every release asset is covered by `SHA256SUMS.asc` (key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1`) and a GitHub build-provenance attestation.
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
 
 ```sh
 gh attestation verify <file> --repo nulavio/nulavio \
@@ -863,7 +864,7 @@ Nulavio 160.0-0.3, built from Firefox 160.0 (commit 123b12def4eb).
 
 Install or upgrade on Fedora: https://nulavio.net/en/download/
 
-Every file here is signed (SHA256SUMS.asc, key 298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1) and has a GitHub build-provenance attestation:
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
 
     gh attestation verify <file> --repo nulavio/nulavio \
       --signer-workflow nulavio/nulavio/.github/workflows/release.yml --source-ref refs/heads/main

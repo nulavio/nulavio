@@ -164,6 +164,16 @@ class AdvisoryReaderTest(unittest.TestCase):
             sorted(names, key=mfsa.sort_key), ["mfsa2025-120.yml", "mfsa2026-9.yml", "mfsa2026-99.yml", "mfsa2026-100.yml"]
         )
 
+    def test_an_advisory_file_name_with_a_trailing_line_feed_is_not_one(self):
+        # Python's "$" also matches before a final line feed (#1058).
+        for name in ("mfsa2026-118.yml\n", "mfsa2026-118.yml\r\n", "mfsa2026-118.yml\nx"):
+            with self.subTest(name=name):
+                self.assertIsNone(mfsa.NAME_RE.fullmatch(name))
+                with self.assertRaises(mfsa.MfsaFormatError):
+                    mfsa.parse(fixture("mfsa/mfsa2026-118.yml"), name)
+                with self.assertRaises(ValueError):
+                    mfsa.sort_key(name)
+
     def test_major_matches_firefox_without_dot_zero(self):
         self.assertTrue(mfsa.applies_to(advisory("mfsa2026-106.yml"), "158.0"))
         self.assertTrue(mfsa.applies_to(advisory("mfsa2026-118.yml"), "159.0"))
@@ -461,6 +471,50 @@ class WatcherTest(TempDirTest):
                 self.assertEqual(target["target_hours"], 24)
                 self.assertEqual(any(e.startswith("advisories unavailable") for e in report["errors"]), status != "found")
                 self.assertEqual(report["exit_code"], 0)
+
+    def test_a_listed_name_with_a_trailing_line_feed_is_skipped(self):
+        """#1058: such a name is not an advisory file; the run reads the real ones as before."""
+        fetched = []
+
+        class Response(io.BytesIO):
+            status = 200
+
+        class Opener:
+            def open(self, request, timeout):
+                fetched.append(request.full_url)
+                return Response((FIXTURES / "mfsa" / request.full_url.rsplit("/", 1)[1]).read_bytes())
+
+        class Listing(watch_upstream.Offline):
+            """The recorded data, with a malformed name in the listing and advisories read through Network."""
+
+            def __init__(self, root):
+                super().__init__(root)
+                self.network = watch_upstream.Network(opener=Opener(), sleep=lambda seconds: None)
+
+            def advisory_names(self, year):
+                names = super().advisory_names(year)
+                return [*names, *(f"{name}\n" for name in names)]
+
+            def advisory_text(self, year, name):
+                return self.network.advisory_text(year, name)
+
+        root = offline_tree(self.tmp, verified={"158.0.1": (D158, SUBKEY), "159.0": (D159, SUBKEY)})
+        report = watch_upstream.check(
+            pinned="158.0.1", pinned_sha256=D158, src=Listing(root), now=at("2026-10-28T00:00:00"), verify=True
+        )
+        target = report["targets"][0]
+        self.assertEqual((target["version"], target["advisory_status"]), ("159.0", "found"))
+        self.assertEqual([a["id"] for a in target["advisories"]], ["mfsa2026-118"])
+        self.assertFalse(report["errors"])
+        self.assertTrue(fetched)
+        self.assertEqual(len(fetched), len(set(fetched)))
+
+        def refuse(request, timeout):
+            raise AssertionError(f"fetched {request.full_url!r}")
+
+        network = watch_upstream.Network(opener=mock.Mock(open=refuse), sleep=lambda seconds: None)
+        with self.assertRaises(ValueError):
+            network.advisory_text(2026, "mfsa2026-118.yml\n")  # urllib strips the line feed and would fetch the real file
 
     def test_only_a_new_years_advisory_listing_may_be_missing(self):
         class Src:
@@ -854,10 +908,11 @@ class BumpTest(TempDirTest):
         super().setUp()
         # The repository's file shape with a fixed pin, so these tests survive every real engine bump.
         self.engine = self.tmp / "engine.json"
-        shape = json.loads((ROOT / "browser" / "build" / "engine.json").read_text())
-        shape.update(firefox="158.0.1", source_sha256=D158)
-        self.engine.write_text(json.dumps(shape, indent=2) + "\n")
-        self.original = self.engine.read_text()
+        shape = json.loads((ROOT / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))
+        # A comment that is not ASCII: bump_engine.py writes it back as UTF-8, so every read here names UTF-8.
+        shape.update(firefox="158.0.1", source_sha256=D158, comment=shape["comment"] + " Pin \u00e9.")
+        self.engine.write_text(json.dumps(shape, indent=2) + "\n", encoding="utf-8")
+        self.original = self.engine.read_text(encoding="utf-8")
 
     def bump(self, version, *, published=True, verify=(D159, SUBKEY), staged=False):
         def answer(value):
@@ -878,17 +933,18 @@ class BumpTest(TempDirTest):
         return caught.exception.code
 
     def test_engine_json_pins_a_verified_digest(self):
-        engine = json.loads((ROOT / "browser" / "build" / "engine.json").read_text())
+        engine = json.loads((ROOT / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))
         self.assertRegex(engine["firefox"], watch_upstream.RELEASE_RE)
         self.assertRegex(engine["source_sha256"], r"^[0-9a-f]{64}$")
 
     def test_bump_writes_the_verified_digest_and_keeps_the_file_shape(self):
         result = self.bump("159.0")
         self.assertEqual((result["previous"], result["version"], result["source_sha256"]), ("158.0.1", "159.0", D159))
-        data = json.loads(self.engine.read_text())
+        data = json.loads(self.engine.read_text(encoding="utf-8"))
         self.assertEqual(list(data), ["comment", "firefox", "source_sha256"])
+        self.assertTrue(data["comment"].endswith(" Pin \u00e9."))
         self.assertEqual((data["firefox"], data["source_sha256"]), ("159.0", D159))
-        self.assertTrue(self.engine.read_text().endswith("}\n"))
+        self.assertTrue(self.engine.read_text(encoding="utf-8").endswith("}\n"))
 
     def test_bump_refuses_downgrade_esr_unshipped_and_unverified(self):
         cases = [
@@ -905,7 +961,7 @@ class BumpTest(TempDirTest):
         for version, kwargs, code in cases:
             with self.subTest(version=version, kwargs=kwargs):
                 self.assertEqual(self.code(version, **kwargs), code)
-                self.assertEqual(self.engine.read_text(), self.original)
+                self.assertEqual(self.engine.read_text(encoding="utf-8"), self.original)
         self.assertEqual(self.bump("159.0", published=False, staged=True)["version"], "159.0")
 
     def test_check_detects_a_missing_or_different_digest(self):
@@ -925,7 +981,7 @@ class BumpTest(TempDirTest):
             fetch_firefox_source.check_pin("158.0.1", D159, self.engine)
 
     def test_fetch_checks_the_pin_before_downloading(self):
-        pinned = json.loads((ROOT / "browser" / "build" / "engine.json").read_text())["firefox"]  # the real pin
+        pinned = json.loads((ROOT / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))["firefox"]  # the real pin
         with (
             mock.patch.object(fetch_firefox_source, "signed_source_digest", return_value=("f" * 64, SUBKEY)),
             mock.patch.object(fetch_firefox_source, "download", side_effect=AssertionError("downloaded")),
@@ -1097,8 +1153,9 @@ class FakeMachine:
     """Stands in for git, bump_engine.py, systemd-inhibit and rehearse_release.sh."""
 
     def __init__(self, *, bump_rc=0, bump_digest=D159, rehearse_rc=0, manifest_digest=D159, rehearse_error=None,
-                 networking="passed", leaves_manifest=False):  # fmt: skip
+                 networking="passed", leaves_manifest=False, git_fails=None):  # fmt: skip
         self.calls: list = []
+        self.git_fails = git_fails  # (subcommand, git's stderr as bytes)
         self.bump_rc, self.bump_digest, self.manifest_digest = bump_rc, bump_digest, manifest_digest
         self.networking, self.leaves_manifest = networking, leaves_manifest
         self.rehearse_rc, self.rehearse_error = rehearse_rc, rehearse_error
@@ -1106,13 +1163,17 @@ class FakeMachine:
     def __call__(self, command, **kwargs):
         self.calls.append((list(map(str, command)), kwargs))
         done = subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        if command[0] == "git":
+        if command[0] == "git":  # Autobuild.git() reads bytes
+            done.stdout, done.stderr = b"", b""
+            if self.git_fails and self.git_fails[0] in command:
+                done.returncode, done.stderr = 128, self.git_fails[1]
+                return done
             if "remove" in command:
                 shutil.rmtree(command[-1], ignore_errors=True)
             if "add" in command:
                 Path(command[command.index("--detach") + 1]).mkdir(parents=True)
             if "rev-parse" in command:
-                done.stdout = "0123abcd\n"
+                done.stdout = b"0123abcd\n"
             return done
         if any(str(part).endswith("bump_engine.py") for part in command):
             done.returncode, done.stdout = self.bump_rc, json.dumps({"source_sha256": self.bump_digest})
@@ -1241,6 +1302,98 @@ class AutobuildRunTest(TempDirTest):
         self.assertEqual(state["builds"]["159.0"]["failed_step"], "autobuild")
         self.assertEqual(autobuild.failed_step(Path("/nonexistent")), None)
 
+    def test_a_git_failure_is_reported_with_gits_message_on_one_line(self):
+        machine = FakeMachine(git_fails=("add", b"fatal: invalid reference: main\nhint: second line\n"))
+        result, code = self.runner(self.shipped, machine).once()
+        tree = self.tmp / "work" / "worktrees" / "firefox-159.0"
+        said = f"git worktree add --detach {tree} main failed: fatal: invalid reference: main; hint: second line"
+        self.assertEqual((code, result["phase"], result["reason"]), (1, "failed", f"{said} (step worktree)"))
+        self.assertFalse(any(any(p.endswith("bump_engine.py") for p in call[0]) for call in machine.calls))
+        result, code = self.runner(self.shipped, FakeMachine(git_fails=("add", b"")), retry=True).once()
+        self.assertTrue(result["reason"].endswith(" main failed: exit 128 (step worktree)"), result["reason"])
+
+    def test_a_work_path_with_a_line_break_does_not_split_gits_failure(self):
+        # OCR round 3 on #998: the git call in the reason names the --work path, which may hold a line break. The
+        # reason escapes it, so it stays on one line; git still gets the real path.
+        runner = self.runner(self.shipped, machine := FakeMachine(git_fails=("add", b"fatal: invalid reference: main\n")))
+        runner.work = self.tmp / "a\nb"
+        result, code = runner.once()
+        tree = runner.work / "worktrees" / "firefox-159.0"
+        self.assertIn(str(tree), next(call[0] for call in machine.calls if "add" in call[0]))
+        said = f"git worktree add --detach {self.tmp}/a\\nb/worktrees/firefox-159.0 main failed: fatal: invalid reference: main"
+        self.assertEqual((code, result["reason"]), (1, f"{said} (step worktree)"))
+        self.assertEqual(autobuild.one_line("a\r\nb\x0bc\u2028d"), "a\\r\\nb\\x0bc\\u2028d")
+
+    def test_git_messages_python_cannot_decode_are_reported_in_one_line_not_a_traceback(self):
+        # #989, as #957: git writes its messages in the locale's charset ("não existe" in Latin-1), which need not be
+        # the one Python decodes with (UTF-8 mode here). `--prune` runs with its git calls replaced, in subprocess.run
+        # with the script's own arguments, by a /bin/sh that fails with such a message: the one JSON object names the
+        # git call and git's message, with the bytes replaced. Nothing is put on PATH or run from the temporary
+        # folder, which may be mounted noexec or have a colon in its name (OCR on #988).
+        fails = r"printf 'fatal: n\343o existe\nhint: outra linha\n' >&2; exit 128"
+        wrapper = (
+            "import runpy, subprocess, sys\n"
+            "real = subprocess.run\n"
+            "def run(command, *args, **kwargs):\n"
+            "    if command[:1] == ['git']:\n"
+            f"        command = ['/bin/sh', '-c', {fails!r}]\n"
+            "    return real(command, *args, **kwargs)\n"
+            "subprocess.run = run\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        repo, work = self.tmp / "repo", self.tmp / "work"
+        (repo / "browser" / "build").mkdir(parents=True)
+        shutil.copy(ROOT / "browser" / "build" / "engine.json", repo / "browser" / "build" / "engine.json")
+        old = work / "worktrees" / "firefox-100.0"
+        old.mkdir(parents=True)
+        script = ROOT / "scripts" / "release" / "autobuild.py"
+        command = [sys.executable, "-I", "-X", "utf8", "-c", wrapper, str(script), "--prune", "--repo", str(repo)]
+        command += ["--work", str(work), "--state", str(self.tmp / "state" / "autobuild.json")]
+        env = child_env({**os.environ, "XDG_RUNTIME_DIR": str(self.tmp / "run")})
+        run = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env, check=False)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+        self.assertEqual(run.stderr, "")
+        self.assertEqual(len(run.stdout.splitlines()), 1, run.stdout)
+        # The script resolves --work; TMPDIR may point through a symlink (OCR round 1 on #998). The child, in UTF-8
+        # mode, spells the path's bytes in UTF-8, which need not be this process's spelling (OCR round 3 on #998).
+        shown = os.fsencode(old.resolve()).decode("utf-8", "surrogateescape")
+        said = f"git worktree remove --force {shown} failed: fatal: n\ufffdo existe; hint: outra linha"
+        self.assertEqual(json.loads(run.stdout), {"action": "prune", "error": said, "exit_code": 1})
+        self.assertTrue(old.is_dir())  # nothing removed behind git's back
+
+    def test_a_notifier_that_cannot_encode_the_message_does_not_stop_the_run(self):
+        # OCR round 1 on #998: git's message, its undecodable bytes replaced by U+FFFD, goes into the failure notice. A
+        # process's arguments are encoded in the filesystem encoding (ASCII with LC_ALL=C and -X utf8=0), so
+        # subprocess.run raises UnicodeEncodeError before notify-send starts. The run still records the failure.
+        def ascii_run(command, **kwargs):
+            for part in command:
+                str(part).encode("ascii")  # as os.fsencode does under an ASCII locale
+            sent.append(command[-2])  # the title
+            return subprocess.CompletedProcess(command, 0)
+
+        sent: list = []
+
+        def notifier(notice):
+            autobuild.desktop_notify(notice, run=ascii_run, which=lambda name: f"/usr/bin/{name}")
+
+        machine = FakeMachine(git_fails=("add", b"fatal: n\343o existe\n"))
+        runner = self.runner(self.shipped, machine)
+        runner.notifier = notifier
+        # git's output decodes in UTF-8 here, as on most hosts: under a Latin-1 locale 0xe3 is "ã", not U+FFFD, and the
+        # expected reason below would not hold (OCR round 2 on #998). The notifier's ASCII stays simulated by ascii_run.
+        utf8 = mock.patch.object(autobuild.locale, "getpreferredencoding", return_value="UTF-8")
+        with utf8, contextlib.redirect_stderr(io.StringIO()) as err:
+            result, code = runner.once()
+        self.assertEqual((code, result["phase"]), (1, "failed"))
+        self.assertIn("n\ufffdo existe (step worktree)", result["reason"])
+        self.assertIn("desktop notification failed", err.getvalue())
+        self.assertIn("Nulavio: Building Firefox 159.0", sent)  # the ASCII notices went out
+        self.assertFalse([title for title in sent if "FAILED" in title], sent)  # the failure's could not
+        state = json.loads((self.tmp / "state" / "autobuild.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["builds"]["159.0"]["phase"], "failed")
+
     def test_rehearsal_failure_names_the_step_and_is_not_retried_alone(self):
         result, code = self.runner(self.shipped, FakeMachine(rehearse_rc=1)).once()
         self.assertIn("step build", result["reason"])
@@ -1284,7 +1437,7 @@ class AutobuildRunTest(TempDirTest):
         third.close()
 
     def test_safe_browsing_key_is_the_file_build_nulavio_reads(self):
-        script = (ROOT / "scripts" / "build" / "build_nulavio.sh").read_text()
+        script = (ROOT / "scripts" / "build" / "build_nulavio.sh").read_text(encoding="utf-8")
         self.assertIn(
             "NULAVIO_SAFEBROWSING_KEYFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/nulavio-build/google-safebrowsing.key", script
         )
@@ -1299,7 +1452,7 @@ class AutobuildRunTest(TempDirTest):
         self.assertEqual(autobuild.key_state(self.tmp / "absent"), "missing")
 
     def test_autobuild_never_commits_pushes_or_fetches(self):
-        source = (ROOT / "scripts" / "release" / "autobuild.py").read_text()
+        source = (ROOT / "scripts" / "release" / "autobuild.py").read_text(encoding="utf-8")
         for git_call in re.findall(r"self\.git\(([^)]*)\)", source):
             self.assertNotRegex(git_call, r'"(commit|push|fetch|pull|reset|checkout)"')
         self.assertNotRegex(source, r'"git",\s*"(commit|push)')
@@ -1326,7 +1479,7 @@ class AutobuildRunTest(TempDirTest):
 
 class ReleaseFilesTest(TempDirTest):
     def test_rehearsal_writes_a_manifest_of_what_it_checked(self):
-        script = (ROOT / "scripts" / "release" / "rehearse_release.sh").read_text()
+        script = (ROOT / "scripts" / "release" / "rehearse_release.sh").read_text(encoding="utf-8")
         match = re.search(
             r"manifest\(\) \{\n    python3 -I - \"\$out\" \"\$version\" \"\$repo\" \"\$work/firefox-\$version\""
             r" \"\$install\" <<'EOF'\n"
@@ -1336,7 +1489,7 @@ class ReleaseFilesTest(TempDirTest):
         )
         self.assertIsNotNone(match, "rehearse_release.sh must end with the manifest step")
         writer = self.tmp / "manifest_writer.py"
-        writer.write_text(match.group(1))
+        writer.write_text(match.group(1), encoding="utf-8")
         repo = self.tmp / "repo"
         (repo / "browser" / "build").mkdir(parents=True)
         (repo / "browser" / "build" / "engine.json").write_text(json.dumps({"firefox": "159.0", "source_sha256": D159}))
@@ -1375,7 +1528,8 @@ class ReleaseFilesTest(TempDirTest):
 
         def write():
             command = [sys.executable, "-I", str(writer), str(out), "159.0", str(repo), str(tree), str(install)]
-            return subprocess.run(command, capture_output=True, text=True, env=env)
+            # Under LC_ALL=C the writer's Python is in UTF-8 mode (PEP 540): it names paths in UTF-8 (#986).
+            return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env)
 
         run = write()
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -1425,7 +1579,7 @@ class ReleaseFilesTest(TempDirTest):
         self.assertNotEqual(write().returncode, 0)
 
     def test_upstream_workflow_is_least_privilege_and_takes_no_outside_data_into_shell(self):
-        text = (ROOT / ".github" / "workflows" / "upstream.yml").read_text()
+        text = (ROOT / ".github" / "workflows" / "upstream.yml").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r'cron: "([^"]+)"', text), ["47 4 * * *", "47 14 * * *"])
         self.assertIn("\npermissions:\n  contents: read\n", text)
         self.assertEqual(re.findall(r"(?m)^\s+(\w[\w-]*): write(?:\s+#.*)?$", text), ["issues"])
@@ -1453,8 +1607,8 @@ class ReleaseFilesTest(TempDirTest):
             self.assertNotIn("${{", "\n".join(block), f"expression expanded into a shell command near line {index + 1}")
 
     def test_systemd_units_are_inert_and_run_isolated_python(self):
-        service = (ROOT / "contrib" / "systemd" / "nulavio-upstream.service").read_text()
-        timer = (ROOT / "contrib" / "systemd" / "nulavio-upstream.timer").read_text()
+        service = (ROOT / "contrib" / "systemd" / "nulavio-upstream.service").read_text(encoding="utf-8")
+        timer = (ROOT / "contrib" / "systemd" / "nulavio-upstream.timer").read_text(encoding="utf-8")
         for path in (ROOT / "contrib" / "systemd").iterdir():
             self.assertFalse(path.stat().st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH), path.name)
         self.assertIn("ExecStart=/usr/bin/python3 -I ${NULAVIO_REPO}/scripts/release/autobuild.py --notify", service)
@@ -1463,7 +1617,7 @@ class ReleaseFilesTest(TempDirTest):
         self.assertNotIn("sudo", service + timer)
         self.assertIn("OnCalendar=*-*-* *:07,37:00", timer)
         self.assertIn("Persistent=true", timer)
-        policy = (ROOT / "docs" / "architecture" / "update-policy.md").read_text()
+        policy = (ROOT / "docs" / "architecture" / "update-policy.md").read_text(encoding="utf-8")
         for command in (
             "install -Dm644 contrib/systemd/nulavio-upstream.service contrib/systemd/nulavio-upstream.timer"
             " -t ~/.config/systemd/user/",

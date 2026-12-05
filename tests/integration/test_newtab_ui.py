@@ -7,6 +7,7 @@ e ajuda". Nothing on the page is a live region at load. Captures go to the test 
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 import unittest
@@ -17,6 +18,8 @@ import harness
 
 PROFILES = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioProfiles.sys.mjs").NulavioProfiles'
 ROUTING = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioRouting.sys.mjs").NulavioRouting'
+SEARCH = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs").NulavioSearch'
+UBLOCK = "uBlock0@raymondhill.net"
 
 STATE = """
 const who = document.getElementById('here-who');
@@ -35,7 +38,9 @@ return {
   warn: facts.filter(d => d.dataset.level === 'warn').map(d => d.previousElementSibling.textContent),
   detailsOpen: document.getElementById('here-details').open,
   helpOpen: document.getElementById('help').open,
-  live: [...document.querySelectorAll('#here [aria-live], #here [role=status], #here [role=alert]')].map(e => e.id),
+  live: [...document.querySelectorAll('#here [aria-live], #here [role=status], #here [role=alert]')]
+    .map(e => ({id: e.id, text: e.textContent})),
+  filterLine: document.querySelector('#status [data-status=filter]').textContent,
   routes: document.getElementById('here-routes').hidden ? null : document.getElementById('here-routes').textContent,
   sites: [...document.querySelectorAll('#here-sites li')].map(li => li.textContent),
   settings: !document.getElementById('open-settings').hidden && document.getElementById('open-settings').getAttribute('href'),
@@ -106,7 +111,10 @@ class NewTabHereTest(unittest.TestCase):
             self.assertTrue(state["detailsOpen"])
         else:
             self.assertEqual(state["summary"], {"level": "ok", "text": self.message("protectionsOn")})
-            self.assertFalse(state["detailsOpen"])
+            # Closed when it started healthy. A filter that was still loading its lists when the page opened has
+            # opened them and said its change since (#898): they stay open, as the person may be reading them.
+            if not [e["text"] for e in state["live"] if e["id"] == "filter-now" and e["text"]]:
+                self.assertFalse(state["detailsOpen"])
             # "Proteções ativas" is a state, not a seal: no check mark before it (audit 2026-11 S-02).
             self.assertEqual(state["mark"], "none")
         # What needs attention, or could not be read, keeps its mark before the words.
@@ -118,7 +126,12 @@ class NewTabHereTest(unittest.TestCase):
         )
         self.assertEqual(marks, {"warn": '""', "unknown": '""'})
         self.assertFalse(state["helpOpen"])
-        self.assertEqual(state["live"], [], "a live region at load would read the whole status aloud")
+        # A live region at load would read the whole status aloud. The one there is the content filter's (#898): empty
+        # at load, it says only a change of that one line after the first reading (uBlock Origin may finish loading
+        # its lists meanwhile).
+        self.assertEqual([e["id"] for e in state["live"]], ["filter-now"], "a live region at load would read the status")
+        said = state["live"][0]["text"]
+        self.assertTrue(said == "" or said.endswith(f": {state['filterLine']}"), f"more than the filter's change: {said!r}")
         self.shoot("here")
 
     def test_02_rules_that_open_sites_here(self):
@@ -367,6 +380,124 @@ return { shown: !row.hidden && row.checkVisibility(), checked: input.checked, di
                     self.assertNotIn("firstrun-welcome", self.cards()["cards"])
                 finally:
                     self.m.chrome("Services.prefs.clearUserPref(arguments[0]);", [pref])
+
+    def test_09_the_search_box_names_an_engine_that_is_not_curated_with_its_host(self):
+        """#828: an engine names itself, so two engines can have names that read the same (here one holds a U+200B ZERO
+        WIDTH SPACE) while their searches go to different hosts. The search box names a curated provider alone and any
+        other engine with its host; tests/unit/test_engine_in_sentence.py fills the same sentence in both locales."""
+        placeholder = "return document.getElementById('search-input').placeholder;"
+        # The Shell's page first: its messages are read from it, in the session's language (review of #927).
+        self.open()
+        empty = self.message("searchPlaceholder")
+
+        def shown() -> str:
+            self.open()
+            harness.wait_until(lambda: self.m.execute(placeholder) != empty, 10)
+            return self.m.execute(placeholder)
+
+        engines = f"return {SEARCH}.list();"
+        before = self.m.chrome(engines)
+        normal = next(e for e in before if e["isDefault"])
+        private = next(e for e in before if e["isDefaultPrivate"])
+        # A new profile starts with a curated provider: its name alone.
+        self.assertTrue(normal["provider"], normal)
+        self.assertEqual(shown(), self.message("searchWith", f"\u2068{normal['name']}\u2069"))
+        add = f"return {SEARCH}.addCustom({{name: arguments[0], url: arguments[1]}});"
+        one = self.m.chrome(add, ["Busca Igual", "https://busca.example/?q=%s"])
+        self.addCleanup(self.m.chrome, f"return {SEARCH}.remove(arguments[0]);", [one])
+        two = self.m.chrome(add, ["Busca\u200b Igual", "https://other.example/?q=%s"])
+        self.addCleanup(self.m.chrome, f"return {SEARCH}.remove(arguments[0]);", [two])
+        self.addCleanup(
+            self.m.chrome,
+            f"return {SEARCH}.setDefault(arguments[0]).then(() => {SEARCH}.setDefault(arguments[1], {{private: true}}));",
+            [normal["id"], private["id"]],
+        )
+        choose = f"return {SEARCH}.choose({{id: arguments[0], privateToo: true}}).then(() => true);"
+        seen = {}
+        for engine, name, host in ((one, "Busca Igual", "busca.example"), (two, "Busca\u200b Igual", "other.example")):
+            with self.subTest(engine=engine):
+                self.assertTrue(self.m.chrome(choose, [engine]))
+                seen[engine] = shown()
+                words = self.message("engineNamedHost", f"\u2068{name}\u2069", host)
+                self.assertEqual(seen[engine], self.message("searchWith", words))
+                # Both locales put the host after the isolated name.
+                self.assertIn(f"\u2068{name}\u2069 ({host})", seen[engine])
+        self.assertNotEqual(seen[one].replace("\u200b", ""), seen[two].replace("\u200b", ""))
+        self.shoot("search-host")
+
+    # As the person does in about:addons: uBlock Origin is installed by the policy as normal_installed, so it can be
+    # disabled; the test puts it back on (#945).
+    UBLOCK_ON = (
+        'const {AddonManager} = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");'
+        "const a = await AddonManager.getAddonByID(args[0]); if (!a) return null;"
+        "await (args[1] ? a.enable() : a.disable()); return a.isActive;"
+    )
+    FILTER = """
+const line = document.querySelector('#status [data-status=filter]');
+const row = document.querySelector('#firstrun-facts [data-fact=filter]');
+return {
+  line: line.textContent, level: line.dataset.level ?? null,
+  row: row && {text: row.textContent, level: row.dataset.level, mark: getComputedStyle(row, '::before').backgroundColor},
+  said: document.getElementById('firstrun-filter-now').textContent,
+  summary: document.getElementById('here-summary').dataset.level ?? null,
+};
+"""
+
+    UBLOCK_THERE = (
+        'const {AddonManager} = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");'
+        "return Boolean(await AddonManager.getAddonByID(args[0]));"
+    )
+
+    def ublock_there(self) -> bool:
+        # A probe that fails (an error object) is a failure with its error, never "not installed" and a skip (#977).
+        there = self.chrome_async(self.UBLOCK_THERE, UBLOCK)
+        if isinstance(there, dict) and "error" in there:
+            self.fail(f"the add-on manager probe failed: {there['error']}")
+        return there is True
+
+    def ublock_back_on(self) -> None:
+        # Only an exact `true` (active again) ends the wait; an error object or a timeout fails the cleanup (#977).
+        back = harness.wait_until(lambda: self.chrome_async(self.UBLOCK_ON, UBLOCK, True) is True, 30)
+        self.assertIs(back, True, "uBlock Origin was not enabled again: later tests would run unfiltered")
+
+    def filter_until(self, done, timeout: float) -> dict:
+        found = harness.wait_until(lambda: (lambda now: now if done(now) else None)(self.m.execute(self.FILTER)), timeout)
+        self.assertTrue(found, self.m.execute(self.FILTER))
+        return found
+
+    def test_10_the_welcome_row_follows_a_content_filter_turned_off(self):
+        """#945: the welcome lists the content filter once it filters. Disabled from another window while the welcome
+        is shown, the row says so with the warning mark, as the line and the summary do; on again, it says active."""
+        self.open()
+        name = self.message("statusFilter")  # on the Shell page: run alone, the tab may be elsewhere before (#977)
+        # Installed by the policy on this profile's first start from addons.mozilla.org: without the network it is
+        # not, a skip unless the run requires the network (as test_content_filter.py does). Once it is there, it
+        # must come to filter: it may still be loading its lists (#898).
+        if not harness.wait_until(self.ublock_there, 120, 1.0):
+            message = "uBlock Origin was not installed by the policy in two minutes (no network?)"
+            if os.environ.get("NULAVIO_REQUIRE_NETWORK") == "1":
+                self.fail(message)
+            self.skipTest(message)
+        self.filter_until(lambda now: now["level"] == "ok", 120)
+        self.first_run()
+        self.open()
+        self.wait_card("firstrun-welcome")
+        on = self.m.execute(self.FILTER)
+        self.assertEqual(on["row"] and on["row"]["level"], "ok", on)
+        self.assertEqual(on["row"]["text"], f"{name}: {on['line']}")
+        self.addCleanup(self.ublock_back_on)
+        self.assertIs(self.chrome_async(self.UBLOCK_ON, UBLOCK, False), False)
+        disabled = self.message("filterDisabled")
+        off = self.filter_until(lambda now: now["line"] == disabled, 15)
+        self.assertEqual((off["level"], off["summary"]), ("warn", "warn"), off)
+        self.assertEqual((off["row"]["text"], off["row"]["level"]), (f"{name}: {disabled}", "warn"), off)
+        self.assertNotEqual(off["row"]["mark"], on["row"]["mark"], "the warning mark, not the positive one")
+        self.assertEqual(off["said"], f"{name}: {disabled}")
+        self.shoot("firstrun-welcome-filter-off")
+        self.assertIs(self.chrome_async(self.UBLOCK_ON, UBLOCK, True), True)
+        back = self.filter_until(lambda now: now["level"] == "ok", 60)
+        self.assertEqual((back["row"]["text"], back["row"]["level"]), (f"{name}: {back['line']}", "ok"), back)
+        self.assertEqual(back["row"]["mark"], on["row"]["mark"])
 
 
 if __name__ == "__main__":

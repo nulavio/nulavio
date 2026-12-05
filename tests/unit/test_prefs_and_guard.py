@@ -45,6 +45,8 @@ class BaselineTest(unittest.TestCase):
             with self.subTest(pref=pref.name):
                 self.assertIn(pref.mode, prefs.VALID_MODES)
                 self.assertTrue(pref.category, "missing @category")
+                if pref.mode == "seed":
+                    self.assertIn(pref.meta.get("seed"), {"ordinary", "protective"})
                 self.assertGreater(len(pref.why), 20, "missing or too short @why")
 
     def test_no_protection_is_weakened(self):
@@ -79,6 +81,13 @@ class BaselineTest(unittest.TestCase):
             with self.assertRaises(prefs.PrefFileError):
                 prefs.parse_annotated(bad)
 
+    def test_gecko_saved_strings_have_literal_controls_and_escaped_line_endings(self):
+        value = 'a\tb\v\f\x08\x1c\x85\u2028\u2029"\\\r\nend'
+        raw = '"a\tb\v\f\x08\x1c\x85\u2028\u2029' + r'\"\\\r\nend"'
+        self.assertEqual(prefs.parse_user_prefs(f'user_pref("example", {raw});\r\n'), {"example": value})
+        with self.assertRaises(prefs.PrefFileError):
+            prefs.parse_value(raw)
+
     def test_format_roundtrip_and_escaping(self):
         line = prefs.format_pref("x.y", 'say "hi" \\ there')
         with tempfile.TemporaryDirectory() as tmp:
@@ -89,6 +98,12 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(values["n"], 4, "last value must win, as in the engine")
         with self.assertRaises(prefs.PrefFileError):
             prefs.format_pref('bad"); evil("', True)
+
+    def test_a_pref_name_with_a_trailing_line_feed_is_refused(self):
+        # #1053: `$` also matches before one final line feed; the line written would be split in two.
+        for bad in ("a.b\n", "a.b\r\n", "\n"):
+            with self.subTest(name=bad), self.assertRaises(prefs.PrefFileError):
+                prefs.format_pref(bad, True)
 
 
 MOZILLA_AI_OFF = {  # decision D-UX7: the Nulavio assistant (ADR 0007) is the one AI path
@@ -112,6 +127,11 @@ NO_REGION_LOOKUP = {  # no request to Mozilla's location service on a new profil
 NO_DRM_UPDATE_PROBE = {  # no request to Google about a DRM module that is off (issue #103)
     "media.gmp-widevinecdm.allow-chromium-update": False,
 }
+# No feature tips from Mozilla's messaging system (#929): since the 161 engine the tab group tips have no gate of their
+# own, and they load Mozilla's artwork from its CDN. A default the person turns on in Settings, never locked.
+NO_FEATURE_TIPS = {
+    "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features": False,
+}
 # The two daily checks at Mozilla's update server say nothing about the system or the distribution (issue #126).
 UPDATE_CHECKS = {
     "media.gmp-manager.url": "GMP",
@@ -131,6 +151,7 @@ NEVER_BY_DEFAULT = {
 TRACK_B_ONLY = {  # Mozilla account, promos and artwork in the Nulavio build (D-UX8, WCS-10)
     "identity.fxaccounts.enabled": False,
     "browser.aboutaddons.novaThemesPickerEnabled": False,
+    "sidebar.verticalTabs.dragToPinPromo.dismissed": True,  # #925: no drag-to-pin card with Mozilla artwork
     "browser.topsites.useRemoteSetting": False,
     "browser.newtabpage.activity-stream.default.sites": "",
     "nulavio.vault.phone.pairing": True,  # D10 revised 2026-11-10: connecting a phone is offered
@@ -179,6 +200,17 @@ class MozillaAiAndAccountTest(unittest.TestCase):
                 {"media.eme.enabled", "media.gmp-widevinecdm.enabled", "media.gmp-provider.enabled"} & names,
                 "DRM itself stays the engine's and the person's switch",
             )
+
+    def test_no_feature_tips_from_mozilla_in_either_track(self):
+        baseline = {p.name: p for p in profile.baseline_prefs()}
+        branding_text = (ROOT / "browser" / "branding" / "nulavio" / "pref" / "firefox-branding.js").read_text(encoding="utf-8")
+        for name, value in NO_FEATURE_TIPS.items():
+            with self.subTest(pref=name):
+                self.assertEqual(baseline[name].value, value, "Track A (baseline.js)")
+                self.assertEqual(baseline[name].mode, "seed", "the switch in Settings must keep working")
+                self.assertEqual(branding_prefs().get(name), value, "Track B default (firefox-branding.js)")
+                self.assertNotIn(f'lockPref("{name}"', branding_text)
+                self.assertNotRegex(branding_text, rf'pref\("{re.escape(name)}",[^)]*sticky')
 
     def test_the_update_checks_name_neither_the_system_nor_the_distribution(self):
         """The values as written. That they are still the engine's own addresses with only those three fields

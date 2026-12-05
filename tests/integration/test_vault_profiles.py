@@ -20,11 +20,13 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
 from marionette import Marionette
 
+from nulavio_launcher import profile
 from nulavio_launcher.vault import sodium, storage
 from nulavio_launcher.vault.core import Vault
 
@@ -56,15 +58,14 @@ class EncryptedLauncherProfileTest(unittest.TestCase):
         self.box = storage.Container(self.profile_dir)
 
     def nulavio(self, *args, stdin: str = "") -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [str(ROOT / "bin" / "nulavio"), *args], env=self.env, input=stdin, capture_output=True, text=True, timeout=300
-        )
+        # As bytes, not text=True, so a carriage return in the engine's path from the dry run comes back whole (#1006).
+        return harness.run_captured([str(ROOT / "bin" / "nulavio"), *args], env=self.env, input=stdin, timeout=300)
 
     def test_profile_data_is_unreadable_when_locked(self):
         created = self.nulavio("vault", "create", "work", "--password-stdin", stdin=f"{PASSWORD}\n{PASSWORD}\n")
         self.assertEqual(created.returncode, 0, created.stderr)
         self.assertEqual(self.nulavio("vault", "unlock", "work", "--password-stdin", stdin=PASSWORD + "\n").returncode, 0)
-        command = self.nulavio("run", "--dry-run", "--profile", "work").stdout.strip().split()
+        command = harness.engine_command(self.nulavio("run", "--dry-run", "--profile", "work").stdout)
         prefs = dict(harness.TEST_PREFS)
         with open(self.profile_dir / "user.js", "a", encoding="utf-8") as handle:
             handle.write("".join(f"user_pref({k!r}, {harness.Session._js(v)});\n".replace("'", '"') for k, v in prefs.items()))
@@ -106,6 +107,38 @@ class EncryptedLauncherProfileTest(unittest.TestCase):
             direct.wait()
         self.assertEqual(list(self.profile_dir.iterdir()), [])
         self.assertFalse(self.box.mounted())
+
+    def test_a_link_where_a_protection_sets_files_aside_is_named_and_moving_it_away_opens_the_profile(self):
+        """#1069: a plain profile with a link that leads nowhere at `P.plaintext-migrating` (left by a restore or a sync
+        tool) is refused since #1032, and `nulavio run` and `nulavio vault status` said only that the encrypted storage
+        could not be opened or checked. They say, in one line, which entry was not recognized as a protection's files and
+        that it is moved away when no protection was interrupted; once it is moved, the profile runs."""
+        with mock.patch.dict(os.environ, {"NULAVIO_HOME": self.env["NULAVIO_HOME"]}):
+            profile.create("work")  # plain, as `nulavio setup` makes it, without its plan and add-ons
+        (self.profile_dir / "kept.txt").write_text("the profile's own file")
+        staging = self.profile_dir.with_name("work.plaintext-migrating")
+        staging.symlink_to(self.tmp / "gone")
+        quoted = profile.shell_quoted(staging)  # as bash reads it back
+        for args in (("run", "--dry-run", "--profile", "work"), ("vault", "status", "work")):
+            with self.subTest(args[0]):
+                done = self.nulavio(*args)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                lines = done.stderr.splitlines()
+                self.assertEqual(len(lines), 1, lines)
+                # The words of #1131 (round 2, round 3): nothing was deleted, and the entry is moved away only when no
+                # protection of this profile was interrupted; otherwise, or when the person does not know, nothing is.
+                self.assertTrue(lines[0].startswith(f"nulavio: nothing was deleted: {quoted} is a link, "), lines)
+                self.assertIn(f"If no protection of this profile was interrupted, move {quoted} away, keep it", lines[0])
+                self.assertIn("If one was, or you do not know, move nothing", lines[0])
+                self.assertTrue(staging.is_symlink())
+                self.assertEqual((self.profile_dir / "kept.txt").read_text(), "the profile's own file")
+        listed = self.nulavio("vault", "status")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        self.assertIn(f"{quoted} is a link, ", listed.stdout)
+        staging.unlink()
+        done = self.nulavio("run", "--dry-run", "--profile", "work")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.profile_dir / "kept.txt").read_text(), "the profile's own file")
 
 
 SHELL = "resource://builtin-addons/nulavio-shell/modules"
@@ -153,11 +186,7 @@ class LockedGroupProfileTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         try:
-            if cls.box.mounted():
-                cls.box.unmount()
-            for top in (cls.box.root, cls.path):
-                for dirpath, _d, _f in os.walk(top):
-                    os.chmod(dirpath, 0o700)
+            # The engines first, those on a volume too, then each volume, then the folder (harness, #1038).
             cls.session.cleanup()
         finally:
             cls.server.__exit__(None, None, None)

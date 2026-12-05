@@ -996,6 +996,495 @@ class UpgradeTest(VaultTestCase):
         vault.unlock_password(self.secrets["password"])
         self.assertTrue(vault.unlocked)
 
+    def test_an_envelope_with_fields_of_the_wrong_kind_is_refused_as_unreadable(self):
+        # #972: a key file put back by hand or damaged, whose envelope has an unknown method or an id that is not a
+        # string, loaded, and `vault status` then ended in a KeyError or TypeError instead of the Vault's message.
+        damages = {
+            "unknown method": ("method", "fingerprint"),
+            "method a list": ("method", ["password"]),
+            "id a list": ("id", ["a", "b"]),
+            "id a number": ("id", 7),
+            "nonce null": ("nonce", None),
+            "ct a number": ("ct", 3),
+            "created a list": ("created", []),
+            "data a list": ("data", []),
+            "label a number": ("label", 1),
+        }
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        for name, (field, value) in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                meta["envelopes"][1][field] = value
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(json.dumps(meta))
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                # A good copy beside it is used, as for any damaged key file.
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.protection_states(), ["password_protected"])
+                self.assertIsNone(kept.pending_recovery_code())
+
+    def test_a_pending_replacement_with_an_id_that_is_not_a_string_is_not_pending(self):
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.replace_recovery_code(FAST)
+        vault.meta["pending_recovery"]["new"] = [vault.meta["pending_recovery"]["new"]]
+        self.assertIsNone(vault.pending_recovery_code())
+
+    def test_a_damaged_replacement_record_reads_as_damaged_not_as_no_replacement(self):
+        # #972 review: read as "no replacement", the new code (shown to nobody, maybe) would be listed and counted as
+        # a way in, and removing the old one allowed. The key file is damaged: a good copy is used, or "unreadable".
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.replace_recovery_code(FAST)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        damages = {
+            "new a list": ("new", [good["pending_recovery"]["new"]]),
+            "old a string": ("old", "x"),
+            "old ids numbers": ("old", [1]),
+            # Round 2: Nulavio never writes null there (it takes the record away), so a null is damage too.
+            "the record null": (None, None),
+        }
+        for name, (field, value) in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                if field is None:
+                    meta["pending_recovery"] = value
+                else:
+                    meta["pending_recovery"][field] = value
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(json.dumps(meta))
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.pending_recovery_code(), good["pending_recovery"])
+
+    def test_a_damaged_key_file_never_falls_back_to_an_older_backup(self):
+        # #972 review: versions up to 160.0-0.1 kept the previous file as the .bak, with methods since removed. A
+        # vault.json that now reads as damaged (a label that is a number) must not bring that copy back as current.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        older = vault.path.read_text()
+        vault.remove(vault.envelopes("recovery-code")[0].id)
+        vault.save()
+        meta = json.loads(vault.path.read_text())
+        meta["envelopes"][0]["label"] = 1
+        vault.path.write_text(json.dumps(meta))
+        backup = vault.path.with_suffix(".json.bak")
+        backup.write_text(older)
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        self.assertTrue(backup.exists())  # left for the person, as any damaged key file's copy
+
+    def test_a_damaged_key_file_never_falls_back_to_another_profiles_copy(self):
+        # #972 review, round 3: with another profile's key file put back as the .bak, a vault.json that now reads as
+        # damaged (a label that is a number) showed that profile's methods under this one's name. On `main` the label
+        # alone did not make the loader switch files. A damaged vault.json that still names its profile keeps a copy
+        # of that profile only.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        other, _, _ = self.new_vault("other.json", recovery=True)
+        for _ in range(3):
+            other.save()  # a newer generation than this profile's: no generation check turns it away
+        backup = vault.path.with_suffix(".json.bak")
+        good = json.loads(vault.path.read_text())
+        damages = {
+            "a label that is a number": lambda e: e.update(label=1),
+            "an envelope without its id": lambda e: e.pop("id"),
+        }
+        for name, damage in damages.items():
+            with self.subTest(name):
+                meta = json.loads(json.dumps(good))
+                damage(meta["envelopes"][0])
+                vault.path.write_text(json.dumps(meta))
+                backup.write_text(other.path.read_text())
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                # Its own good copy is still used.
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.profile_id, vault.profile_id)
+
+    def test_a_generation_that_reads_as_infinity_is_an_unknown_generation(self):
+        # #972 review, round 2: JSON 1e309 decodes as infinity, and int() of it raised OverflowError, which no caller
+        # catches: `nulavio vault status` stopped before the healthy profiles. It is a generation nobody can compare.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+
+        def damaged(generation: str) -> str:
+            meta = json.loads(json.dumps(good))
+            meta["envelopes"][0]["label"] = 1
+            meta["generation"] = "GEN"
+            return json.dumps(meta).replace('"GEN"', generation)
+
+        with self.subTest("the damaged vault.json's"):
+            # Unknown, as when vault.json does not parse: its good copy is used.
+            vault.path.write_text(damaged("1e309"))
+            backup.write_text(json.dumps(good))
+            self.assertTrue(Vault.load(vault.path).from_backup)
+        with self.subTest("the copy's"):
+            # Not newer than the damaged vault.json, so never shown as the profile's methods.
+            vault.path.write_text(damaged(str(good["generation"])))
+            backup.write_text(json.dumps(good).replace(f'"generation": {good["generation"]}', '"generation": 1e309'))
+            self.assertIn("1e309", backup.read_text())
+            with self.assertRaises(VaultError) as ctx:
+                Vault.load(vault.path)
+            self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_two_envelopes_with_one_id_are_refused_as_unreadable(self):
+        # #1022: a key file put back by hand or damaged, with two envelopes of one id, loaded; removing one then took
+        # both away, and an unlock by that id tried only the first. Nulavio never writes it: a good copy, or unreadable.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        meta = json.loads(json.dumps(good))
+        meta["envelopes"][1]["id"] = meta["envelopes"][0]["id"]
+        vault.path.write_text(json.dumps(meta))
+        backup.write_text(json.dumps(meta))
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        backup.write_text(json.dumps(good))
+        kept = Vault.load(vault.path)
+        self.assertTrue(kept.from_backup)
+        self.assertEqual(len({e.id for e in kept.envelopes()}), 2)
+
+    def test_add_kek_refuses_an_id_that_an_envelope_already_has(self):
+        # #1027 review round 3: add_kek takes the caller's id. One already in the key file was appended, and save()
+        # wrote both files with two envelopes of one id, which load refuses as unreadable: the profile no longer
+        # opened, not even with its password. The id is refused before anything changes.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        before = json.loads(json.dumps(vault.meta))
+        existing = vault.envelopes()[0].id
+        kek = bytes(range(32))
+        for method in ("os-keyring", "phone", "combined"):
+            with self.subTest(method):
+                with self.assertRaises(VaultError) as ctx:
+                    vault.add_kek(method, kek, {}, "copy", existing)
+                self.assertEqual(ctx.exception.code, "duplicate-id")
+                self.assertEqual(vault.meta, before)
+        added = vault.add_kek("os-keyring", kek, {}, "new")
+        self.assertNotEqual(added.id, existing)
+        vault.save()
+        vault.lock()
+        loaded = Vault.load(vault.path)
+        self.assertFalse(loaded.from_backup)
+        loaded.unlock_password(PASSWORD)
+        self.assertEqual(len({e.id for e in loaded.envelopes()}), 3)
+
+    def test_a_generation_that_is_not_a_whole_number_is_refused_as_unreadable(self):
+        # #1022: save() writes a whole number there. Anything else loaded, and the next save() either ended in a
+        # traceback (ValueError for "x", TypeError for null or a list, OverflowError for 1e309) or counted on from a
+        # value nobody wrote (2.5, "2", true, -1).
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        for value in ("2.5", "2.0", '"2"', '"x"', "true", "null", "-1", "1e309", "[2]"):
+            with self.subTest(value):
+                meta = json.loads(json.dumps(good))
+                meta["generation"] = "GEN"
+                damaged = json.dumps(meta).replace('"GEN"', value)
+                vault.path.write_text(damaged)
+                backup.write_text(damaged)
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unreadable")
+                backup.write_text(json.dumps(good))
+                kept = Vault.load(vault.path)
+                self.assertTrue(kept.from_backup)
+                self.assertEqual(kept.meta["generation"], good["generation"])
+        # A key file Nulavio wrote, and one from before the counter (no generation yet), still load as themselves.
+        vault.path.write_text(json.dumps(good))
+        self.assertFalse(Vault.load(vault.path).from_backup)
+        first = {k: v for k, v in good.items() if k != "generation"}
+        vault.path.write_text(json.dumps(first))
+        self.assertFalse(Vault.load(vault.path).from_backup)
+
+    def test_a_damaged_key_file_with_a_fractional_generation_falls_back_to_its_copy(self):
+        # #1022, from the #972 review round 3: a generation-1 vault.json damaged (a label that is a number) and with
+        # generation 2.5 was read as generation 2, so its intact generation-1 copy was turned away as older, and the
+        # profile read as unreadable. 2.5 is no counter Nulavio wrote: unknown, as for a vault.json that does not
+        # parse. A whole number stays a generation to compare with: 2 still turns that copy away.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        self.assertEqual(good["generation"], 1)
+        backup = vault.path.with_suffix(".json.bak")
+
+        def damaged(generation: str) -> str:
+            meta = json.loads(json.dumps(good))
+            meta["envelopes"][0]["label"] = 1
+            meta["generation"] = "GEN"
+            return json.dumps(meta).replace('"GEN"', generation)
+
+        backup.write_text(json.dumps(good))
+        vault.path.write_text(damaged("2.5"))
+        kept = Vault.load(vault.path)
+        self.assertTrue(kept.from_backup)
+        self.assertEqual(kept.meta["generation"], 1)
+        vault.path.write_text(damaged("2"))
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_an_infinite_generation_on_both_files_is_refused_as_unreadable(self):
+        # #1022, from the #972 review round 3: a damaged vault.json with generation 1e309 has an unknown generation, so
+        # the copy's was not compared, and a copy whose generation was also 1e309 (its envelopes well formed) was used:
+        # `vault status` listed its methods, and only an unlock refused it as changed outside Nulavio. The copy is
+        # damaged too, so the profile reads as unreadable at load, as for the other damaged copies.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        meta = json.loads(json.dumps(good))
+        meta["envelopes"][0]["label"] = 1
+        meta["generation"] = "GEN"
+        vault.path.write_text(json.dumps(meta).replace('"GEN"', "1e309"))
+        meta = json.loads(json.dumps(good))
+        meta["generation"] = "GEN"
+        backup.write_text(json.dumps(meta).replace('"GEN"', "1e309"))
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_a_damaged_copy_next_to_a_good_key_file_never_stops_the_load(self):
+        # #1024: with a good vault.json, load compares its copy's generation to drop a stale .bak. A copy whose
+        # generation is JSON 1e309 (infinity) raised OverflowError from int(), and one nested too deep for the JSON
+        # decoder raised RecursionError: neither is a VaultError, so `nulavio vault status` stopped with a traceback
+        # before the healthy profiles. The good vault.json loads; the copy is no newer one, and is never used.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        infinite = json.dumps(good).replace(f'"generation": {good["generation"]}', '"generation": 1e309')
+        for name, copy in (("generation 1e309", infinite), ("nested too deep", "[" * 100000)):
+            with self.subTest(name):
+                self.assertNotEqual(copy, json.dumps(good))
+                vault.path.write_text(json.dumps(good))
+                backup.write_text(copy)
+                loaded = Vault.load(vault.path)
+                self.assertFalse(loaded.from_backup)
+                self.assertEqual(loaded.meta["generation"], good["generation"])
+                loaded.unlock_password(PASSWORD)
+                self.assertTrue(loaded.unlocked)
+
+    def test_a_key_file_nested_too_deep_to_parse_is_unreadable(self):
+        # #1024: a vault.json nested too deep for the JSON decoder raised RecursionError out of load, so `nulavio vault
+        # status` stopped with a traceback. Neither a crash nor Nulavio writes such a file (save() replaces the whole
+        # file; a torn one does not parse as ValueError), and nothing in it can be read to check a copy against: its
+        # profile, its generation, its format (round-1 review). So the profile reads as unreadable, and no copy stands
+        # in for it, neither its own good copy nor an older one nor another profile's.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        copies = {
+            "its good copy": json.dumps(good),
+            "an older copy": json.dumps(dict(good, generation=0)),
+            "another profile's copy": json.dumps(dict(good, profile_id="0" * 32)),
+            "no copy": None,
+        }
+        for name, text in (("a list", "[" * 100000), ("inside the key file", '{"format": ' + "[" * 100000)):
+            for copy_name, copy in copies.items():
+                with self.subTest(name, copy=copy_name):
+                    vault.path.write_text(text)
+                    if copy is None:
+                        backup.unlink(missing_ok=True)
+                    else:
+                        backup.write_text(copy)
+                    with self.assertRaises(VaultError) as ctx:
+                        Vault.load(vault.path)
+                    self.assertEqual(ctx.exception.code, "unreadable")
+                    if copy is not None:
+                        self.assertEqual(backup.read_text(), copy)
+
+    def _cut_short(self, path: Path) -> dict[str, str]:
+        """Ways a vault.json says nothing of the profile, generation or format it was (#1048): it does not parse, or
+        it parses as something that is not a key file of this format, or as one without its profile's id."""
+        text = path.read_text()
+        meta = json.loads(text)
+        return {
+            "cut short": text[: len(text) // 2],
+            "not UTF-8": "\udcff",
+            "not JSON": "vault",
+            "a list": "[]",
+            "another format": json.dumps(dict(meta, format="nulavio-vault-2")),
+            "damaged, with no profile id": json.dumps({k: v for k, v in meta.items() if k != "profile_id"}),
+        }
+
+    def assert_copy_not_shown(self, path: Path) -> Vault | None:
+        """The copy that stands in for `path` is not shown: `status` reads the profile as unreadable. A damaged
+        vault.json whose generation is known still turns an older copy away at load, as since the #972 review."""
+        try:
+            loaded = Vault.load(path)
+        except VaultError as exc:
+            self.assertEqual(exc.code, "unreadable")
+            return None
+        self.assertTrue(loaded.from_backup)
+        with self.assertRaises(VaultError) as ctx:
+            loaded.check_shown()
+        self.assertEqual(ctx.exception.code, "unreadable")
+        return loaded
+
+    def test_a_key_file_cut_short_never_shows_another_profiles_copy(self):
+        # #1048: a vault.json that does not parse fell back to any .bak, without the profile check a damaged vault.json
+        # that names its profile gets (#972 review), so `vault status` listed another profile's methods under this
+        # profile's name. Nothing outside the key file names the profile while it is locked, so such a copy cannot be
+        # checked: it is not shown (`unreadable`). An unlock still tries it, and the profile's own key, its MAC and the
+        # record inside its volume (S5) turn another profile's copy away there.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        other, _, _ = self.new_vault("other.json", recovery=True)
+        for _ in range(3):
+            other.save()  # a newer generation than this profile's: no generation check turns it away
+        backup = vault.path.with_suffix(".json.bak")
+        for name, text in self._cut_short(vault.path).items():
+            with self.subTest(name):
+                vault.path.write_text(text, errors="surrogateescape")
+                backup.write_text(other.path.read_text())
+                loaded = self.assert_copy_not_shown(vault.path)
+                # An unlock still tries the copy: it opens with that profile's key, under that profile's id, which the
+                # volume's own key and record refuse (test_vault_storage).
+                self.assertEqual(loaded.profile_id, other.profile_id)
+                self.assertEqual(backup.read_text(), other.path.read_text())  # left for the person
+
+    def test_a_key_file_cut_short_never_shows_an_older_copy(self):
+        # #1048: with a .bak older than vault.json (versions up to 160.0-0.1 kept the previous file there, audit V2),
+        # a vault.json that does not parse showed that copy's methods, a recovery code since removed among them.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        older = vault.path.read_text()
+        vault.remove(vault.envelopes("recovery-code")[0].id)
+        vault.save()
+        backup = vault.path.with_suffix(".json.bak")
+        for name, text in self._cut_short(vault.path).items():
+            with self.subTest(name):
+                vault.path.write_text(text, errors="surrogateescape")
+                backup.write_text(older)
+                self.assert_copy_not_shown(vault.path)
+
+    def test_a_key_file_cut_short_beside_its_own_copy_still_unlocks_and_a_change_repairs_it(self):
+        # #1048: a key file cut short by a disk or a copy outside Nulavio keeps its fallback for an unlock: its own copy
+        # still opens the profile. It is not shown in `status` (nothing says it is the profile's own), until a change
+        # to the unlock methods writes both files again.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = vault.path.read_text()
+        backup = vault.path.with_suffix(".json.bak")
+        self.assertEqual(backup.read_text(), good)
+        vault.lock()
+        vault.path.write_text(good[: len(good) // 2])
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        with self.assertRaises(VaultError):
+            loaded.check_shown()
+        loaded.unlock_password(PASSWORD)
+        self.assertTrue(loaded.unlocked)
+        self.assertFalse(loaded.tampered)
+        loaded.add_password("a second password", FAST, label="second")
+        loaded.save()
+        repaired = Vault.load(vault.path)
+        self.assertFalse(repaired.from_backup)
+        repaired.check_shown()
+        self.assertEqual(len(repaired.envelopes("password")), 2)
+
+    def test_a_damaged_key_file_that_names_its_profile_shows_its_own_copy(self):
+        # #1048: the copy of a damaged vault.json that names its profile is checked against it (profile, generation)
+        # and shown, as since the #972 review: only a copy nothing could be checked against is kept from `status`.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        meta = json.loads(vault.path.read_text())
+        meta["envelopes"][0]["label"] = 1
+        vault.path.write_text(json.dumps(meta))
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        loaded.check_shown()
+        self.assertEqual(loaded.profile_id, meta["profile_id"])
+
+    def test_a_copy_with_no_whole_generation_is_kept_next_to_a_good_key_file(self):
+        # #1024 review, round 1: with a good vault.json, load drops a .bak older than it (audit V2), comparing with
+        # int(), which rounded a hand-restored copy's generation 0.5 down to 0 and read "0" as 0, so such a copy was
+        # deleted. A generation that is no whole number is no copy Nulavio wrote: it is kept, as the copy with 1e309
+        # is, and never used. A copy with a lower whole generation, or none (versions up to 160.0-0.1), is still
+        # removed, and one as new is kept.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        self.assertEqual(good["generation"], 2)
+        backup = vault.path.with_suffix(".json.bak")
+        without = {k: v for k, v in good.items() if k != "generation"}
+        cases = (
+            ("0.5", dict(good, generation=0.5), True),
+            ("1.5", dict(good, generation=1.5), True),
+            ('"0"', dict(good, generation="0"), True),
+            ("true", dict(good, generation=True), True),
+            ("-1", dict(good, generation=-1), True),
+            ("as new", good, True),
+            ("1", dict(good, generation=1), False),
+            ("none", without, False),
+        )
+        for name, copy, kept in cases:
+            with self.subTest(generation=name):
+                vault.path.write_text(json.dumps(good))
+                backup.write_text(json.dumps(copy))
+                loaded = Vault.load(vault.path)
+                self.assertFalse(loaded.from_backup)
+                self.assertEqual(backup.exists(), kept)
+
+    def test_a_version_nested_deep_is_refused_as_unsupported(self):
+        # #1024: a vault.json that parses, with a version or suite nested just shallow enough for the JSON decoder,
+        # raised RecursionError when load made the refusal's message. It is refused as a version Nulavio does not
+        # know, as before, never downgraded to the copy; a list or an object is named by its kind in the message.
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        backup = vault.path.with_suffix(".json.bak")
+        backup.write_text(json.dumps(good))
+        low, high = 1, 200000  # the deepest list this Python parses: it depends on the stack, so it is looked up
+        while low < high:
+            middle = (low + high + 1) // 2
+            try:
+                json.loads("[" * middle + "]" * middle)
+                low = middle
+            except RecursionError:
+                high = middle - 1
+        for field in ("version", "suite"):
+            # A few levels less, for the key file's own object around it.
+            deep = "[" * (low - 10) + "]" * (low - 10)
+            for name, value in (("deep", deep), ("a list", "[[1]]"), ("an object", '{"v": 2}')):
+                with self.subTest(field=field, value=name):
+                    meta = json.loads(json.dumps(good))
+                    meta[field] = "VALUE"
+                    vault.path.write_text(json.dumps(meta).replace('"VALUE"', value))
+                    with self.assertRaises(VaultError) as ctx:
+                        Vault.load(vault.path)
+                    self.assertEqual(ctx.exception.code, "unsupported-version")
+                    self.assertLess(len(str(ctx.exception)), 40)
+                    self.assertNotIn("[", str(ctx.exception))
+        meta = dict(good, version=2)
+        vault.path.write_text(json.dumps(meta))
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(str(ctx.exception), f"2/{good['suite']}")
+
     def test_real_password_parameters(self):
         vault = Vault.create(self.dir / "defaults.json")
         env = vault.add_password(PASSWORD)

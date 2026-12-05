@@ -138,7 +138,7 @@ def set_stopped(value: bool) -> None:
 def add(name: str, client: str, autonomy: str, *, domains: list[str] | None = None, disposable: bool = False,
         accept_full_control: bool = False) -> tuple[dict, str]:  # fmt: skip
     """Register an agent; returns (record, token). The token is shown once."""
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):  # not `match`: `$` also matches before one final line feed (#1053)
         raise RegistryError("name: 1-48 letters, digits, spaces, '.', '+', '-'")
     if client not in CLIENTS:
         raise RegistryError(f"client must be one of {', '.join(CLIENTS)}")

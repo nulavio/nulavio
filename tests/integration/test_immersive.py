@@ -2,7 +2,8 @@
 
 The window decides where the mode applies: never where the band cannot name the page, never in a
 pop-up, never while the camera, the microphone or the screen is shared, nor while the engine draws its in-use icon
-for the location or a serial port on the selected tab; and a panel anchored on the toolbar keeps it shown."""
+for the location or a serial port, or its paused capture icon for a camera or microphone grace period, on the selected
+tab; and a panel anchored on the toolbar keeps it shown."""
 
 from __future__ import annotations
 
@@ -453,6 +454,75 @@ class ImmersiveTest(unittest.TestCase):
         self.m.chrome(serial, [False])
         self.assertTrue(harness.wait_until(lambda: self.window()["on"], 10), self.window())
 
+    def test_06e_a_camera_or_microphone_grace_period_keeps_the_toolbar(self):
+        """#821: once a capture ends, the engine keeps a temporary permission for the tab (its grace period), so the
+        site may start again without a prompt, and draws its capture icon as paused in the identity box while it
+        lasts, for the selected tab only. Neither the sharing state nor the tab says so. The toolbar stays while the
+        engine draws that icon."""
+        self.assertFalse(self.settled(False)["toolbar"])
+        perms = "const SP = ChromeUtils.importESModule('resource:///modules/SitePermissions.sys.mjs').SitePermissions;"
+        first = "const browser = gBrowser.tabs[0].linkedBrowser;"
+        # The capture's state as the engine records it (WebRTCParent.updateIndicators -> updateBrowserSharing).
+        share = first + "gBrowser.updateBrowserSharing(browser, {webRTC: arguments[0]});"
+        ended = {"sharing": "", "camera": 0, "microphone": 0, "screen": "", "paused": False}
+        # The grace period as the engine gives it when a device stops (WebRTCParent.deactivateDevicePerm): a
+        # temporary allow for that device of the site, scoped to the tab, for the time the engine's pref says.
+        grace = (
+            perms + first + "SP.setForPrincipal(browser.contentPrincipal, arguments[0], SP.ALLOW, SP.SCOPE_TEMPORARY,"
+            " browser, arguments[1]);"
+        )
+        revoke = perms + first + "SP.removeFromPrincipal(browser.contentPrincipal, arguments[0], browser);"
+        icon = (
+            "const e = document.getElementById('webrtc-sharing-icon');"
+            "return [e.getAttribute('sharing'), e.getAttribute('paused')];"
+        )
+        for device in ("camera^nulavio-test", "microphone^nulavio-test"):
+            self.addCleanup(self.m.chrome, revoke, [device])
+        self.addCleanup(self.m.chrome, share, [None])
+        self.m.chrome(share, [{"sharing": "camera", "camera": 1, "microphone": 0, "screen": "", "paused": False}])
+        self.assertTrue(harness.wait_until(lambda: self.window()["off"] == "sharing", 15), self.window())
+        # The capture ends and the grace period begins: the engine draws the paused camera icon, the toolbar stays.
+        self.m.chrome(grace, ["camera^nulavio-test", 600000])
+        self.m.chrome(share, [ended])
+        self.assertEqual(self.m.chrome(icon), ["camera", "true"])
+        self.assertFalse(self.m.chrome("return gBrowser.tabs[0].hasAttribute('sharing');"))
+        state = self.settled(True)
+        self.assertEqual((state["on"], state["off"], state["toolbar"]), (False, "sharing", True), state)
+        # Another tab selected: it has no grace period, the engine draws no icon for it, and the mode is back; the
+        # first tab again: not.
+        self.m.chrome("gBrowser.selectedTab = gBrowser.addTrustedTab(arguments[0]);", [self.page])
+        self.addCleanup(self.m.chrome, "while (gBrowser.tabs.length > 1) gBrowser.removeTab(gBrowser.tabs.at(-1));")
+        self.assertTrue(harness.wait_until(lambda: self.window()["on"], 15), self.window())
+        self.assertEqual(self.m.chrome(icon), [None, None])
+        self.m.chrome("gBrowser.selectedTab = gBrowser.tabs[0];")
+        self.assertTrue(harness.wait_until(lambda: self.window()["off"] == "sharing", 10), self.window())
+        self.assertEqual(self.m.chrome(icon), ["camera", "true"])
+        # The permission removed, as the identity panel's button does: the engine's icon goes, and the mode is back.
+        self.m.chrome(revoke, ["camera^nulavio-test"])
+        self.assertTrue(harness.wait_until(lambda: self.window()["on"], 15), self.window())
+        self.assertEqual(self.m.chrome(icon), [None, None])
+        # A microphone grace period that runs out by itself: the toolbar stays while it lasts and leaves with it. Its
+        # five seconds run in the browser, so the browser records the mode and the icon together at every change of
+        # either, from before the grant: a driver call that comes late cannot miss the period (OCR, #938).
+        record = (
+            "const root = document.documentElement, e = document.getElementById('webrtc-sharing-icon');"
+            "const seen = (window.nvGrace = []);"
+            "const note = () => seen.push([root.getAttribute('nulavio-immersive-off'), e.getAttribute('sharing'),"
+            " e.getAttribute('paused')]);"
+            "window.nvGraceObserver = new MutationObserver(note);"
+            "window.nvGraceObserver.observe(root, {attributes: true, attributeFilter: ['nulavio-immersive-off']});"
+            "window.nvGraceObserver.observe(e, {attributes: true, attributeFilter: ['sharing', 'paused']});"
+            "note();"
+        )
+        self.addCleanup(self.m.chrome, "window.nvGraceObserver?.disconnect(); delete window.nvGrace;")
+        self.m.chrome(record + grace, ["microphone^nulavio-test", 5000])
+        self.assertTrue(harness.wait_until(lambda: self.window()["on"], 30), self.window())
+        self.assertEqual(self.m.chrome(icon), [None, None])
+        seen = self.m.chrome("window.nvGraceObserver.disconnect(); return window.nvGrace;")
+        self.assertEqual(seen[0], [None, None, None], seen)
+        self.assertIn(["sharing", "microphone", "true"], seen, seen)
+        self.assertEqual(seen[-1], [None, None, None], seen)
+
     def test_06b_a_prompt_on_the_tab_brings_the_full_window_back(self):
         """Independent review (2026-11-11): the engine's tab prompts are not panels. For a cross-site HTTP
         authentication request it rewrites the address bar to the site that asks; that must be in view."""
@@ -796,13 +866,14 @@ class ImmersiveTest(unittest.TestCase):
                     self.m.chrome("Services.prefs.setIntPref('ui.systemUsesDarkTheme', arguments[0]);", [dark])
                     self.m.chrome(AWAY + "gBrowser.selectedBrowser.focus();")
                     parts(False, False)
-                    # The tab list alone, by the pointer at the edge: right under the band.
+                    # The tab list alone, by the pointer at the edge.
                     self.m.chrome(EDGE)
                     alone = parts(False, True)
                     self.assertLessEqual(alone["band"]["bottom"], alone["tabs"]["top"] + 1, alone)
-                    # The toolbar too, by the keyboard: the list moves under it, and neither covers the other.
+                    # The toolbar too, by the keyboard: the same list target stays put (#1198).
                     self.m.chrome("document.getElementById('Browser:OpenLocation').doCommand();")
                     both = parts(True, True)
+                    self.assertEqual(alone["tabs"]["top"], both["tabs"]["top"], both)
                     self.assertFalse(overlap(both["toolbar"], both["tabs"]), both)
                     self.assertLessEqual(both["toolbar"]["bottom"], both["tabs"]["top"] + 1, both)
                     # The toolbar alone: the list goes; back on the page, the toolbar goes too.
@@ -1181,7 +1252,7 @@ class ImmersiveTest(unittest.TestCase):
                         frames = journey("across", [page, (w // 4, h - 40), (w - 40, 80), page])
                         check(where + ", across the page", frames, panel != "none", False, False)
                         # Out of the toolbar and back while it is held (back after about 0.2 s), then out and back
-                        # while it leaves (about 0.7 s: past the 0.6 s hold, inside the 0.18 s exit), then away.
+                        # after the return interval (about 0.7 s), then away.
                         frames = journey(
                             "back-in",
                             [
@@ -1729,6 +1800,83 @@ class ImmersiveTest(unittest.TestCase):
         self.assertTrue(
             harness.wait_until(lambda: self.m.chrome(state) == {"moving": False, "pointer": "auto"}, 5), self.m.chrome(state)
         )
+
+    def test_31_grazing_the_band_and_returning_to_the_address_field(self):
+        """#1198: a brief visit gives the page its pixels back. After using the toolbar, the
+        same field takes the returning pointer without another trip to the band."""
+        self.rest_pointer()
+        self.assertTrue(harness.wait_until(lambda: not self.window()["toolbar"] and self.m.chrome(STILL), 5))
+        self.m.set_context("chrome")
+        try:
+            result = self.m.execute_async("""
+                const done = arguments[arguments.length - 1];
+                const nav = document.getElementById("nav-bar");
+                const move = (x, y) => window.synthesizeMouseEvent("mousemove", x, y, {}, {});
+                const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+                const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+                (async () => {
+                  const x = Math.round(innerWidth / 2), page = Math.round(innerHeight / 2);
+                  move(x, 2);
+                  await frame();
+                  await frame();
+                  const grazed = +getComputedStyle(nav).opacity;
+                  const navBox = nav.getBoundingClientRect();
+                  const navY = Math.round(navBox.top + navBox.height / 2);
+                  move(x, page);
+                  const pageHit = document.elementFromPoint(x, navY) === gBrowser.selectedBrowser;
+                  await wait(200);
+                  const faded = +getComputedStyle(nav).opacity;
+                  move(x, 2);
+                  await wait(240);
+                  const field = gURLBar.inputField.getBoundingClientRect();
+                  const y = Math.round(field.top + field.height / 2);
+                  const takesPointer = () => gURLBar.contains(document.elementFromPoint(x, y));
+                  move(x, y);
+                  const fieldBefore = takesPointer();
+                  move(x, page);
+                  await wait(100);
+                  move(x, y);
+                  await frame();
+                  const fieldAfter = takesPointer();
+                  move(x, page);
+                  done({grazed, pageHit, faded, fieldBefore, fieldAfter});
+                })();
+            """)
+        finally:
+            self.m.set_context("content")
+        self.assertGreater(result["grazed"], 0, result)
+        self.assertTrue(result["pageHit"], result)
+        self.assertLessEqual(result["faded"], 0.05, result)
+        self.assertTrue(result["fieldBefore"] and result["fieldAfter"], result)
+
+    def test_32_first_return_when_the_pointer_was_already_on_the_toolbar(self):
+        """Turning the mode on mid-visit still gives the user time to return to the address field."""
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', false);")
+        self.assertTrue(harness.wait_until(lambda: not self.window()["on"], 5))
+        self.m.chrome(AWAY)
+        self.m.chrome("window.synthesizeMouseEvent('mousemove', innerWidth / 2, 2, {}, {});")
+        self.assertTrue(self.m.chrome("return gNavToolbox.matches(':hover');"))
+        self.m.chrome("Services.prefs.setBoolPref('nulavio.layout.immersive', true);")
+        self.assertTrue(harness.wait_until(lambda: self.window()["on"], 5))
+        self.m.set_context("chrome")
+        try:
+            returned = self.m.execute_async("""
+                const done = arguments[arguments.length - 1];
+                const box = gURLBar.inputField.getBoundingClientRect();
+                const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + box.height / 2);
+                const move = (x, y) => window.synthesizeMouseEvent("mousemove", x, y, {}, {});
+                move(x, y);
+                setTimeout(() => {
+                  move(x, innerHeight / 2);
+                  setTimeout(() => {
+                    move(x, y);
+                    done(gURLBar.contains(document.elementFromPoint(x, y)));
+                  }, 65);
+                }, 450);
+            """)
+        finally:
+            self.m.set_context("content")
+        self.assertTrue(returned, "the first return after activation must reach the address field")
 
     def apply_preset(self, preset: str):
         layout = f"const d = arguments[arguments.length - 1]; {LAYOUT}.apply(window, arguments[0]).then(d, e => d(String(e)));"

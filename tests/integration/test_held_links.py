@@ -40,9 +40,12 @@ PRELUDE = (
 ELSEWHERE = "https://elsewhere.example/landing?id=from-the-other-extension"
 
 PAGE = """
+if (document.documentElement?.dataset.ready !== 'true') {
+  return {ready: false};
+}
 const seen = e => e && !e.hidden && e.checkVisibility();
 return {
-  ready: document.documentElement.dataset.ready === 'true',
+  ready: true,
   state: document.body.dataset.state ?? null,
   title: document.title,
   text: document.querySelector('main').textContent,
@@ -57,6 +60,8 @@ WINDOWS = (
     " tabs: w.gBrowser.browsers.map(b => b.currentURI.spec)}));"
 )
 TOP_IS_PRIVATE = PBU + "return PBU.isWindowPrivate(Services.wm.getMostRecentBrowserWindow());"
+# The routing pages' buttons that name the link's destination (page.js marks them; routing/blocked.html, ask.html).
+TARGETS = "return document.querySelectorAll('#actions button[data-target]').length;"
 
 
 def chrome_async(m, body: str, args=()):
@@ -81,6 +86,8 @@ class HeldLinksTest(unittest.TestCase):
         cls.home = cls.m.window_handles()[0]
         cls.other = cls.call("return P.create({name: 'Bancos'});")
         cls.current = cls.call("return (await P.current()).id;")
+        # Each profile's directory: a held link names its profile by id and directory (#1105).
+        cls.paths = {p["id"]: p["path"] for p in cls.call("return (await P.list()).profiles;")}
         cls.addons = tempfile.TemporaryDirectory(prefix="nulavio-held-")
         cls.count = 0
 
@@ -159,6 +166,19 @@ class HeldLinksTest(unittest.TestCase):
             except MarionetteError:
                 return  # the tab was closed
 
+    def test_00_the_page_snapshot_waits_for_the_document(self):
+        early_states = self.m.execute(
+            "const page = document.implementation.createHTMLDocument();"
+            "const root = page.documentElement;"
+            "root.remove();"
+            f"const snapshot = function(document) {{ {PAGE} }};"
+            "const withoutRoot = snapshot(page);"
+            "page.append(root);"
+            "root.replaceChildren();"
+            "return [withoutRoot, snapshot(page)];"
+        )
+        self.assertEqual(early_states, [{"ready": False}, {"ready": False}])
+
     def test_01_the_blocked_page_offers_no_other_profile_from_its_address(self):
         page = self.open_from_another_extension(
             f"routing/blocked.html?by=default&why=launch&p={self.other}&u={ELSEWHERE.replace('&', '%26')}"
@@ -202,16 +222,20 @@ class HeldLinksTest(unittest.TestCase):
         self.assertEqual(self.call("return W.listConfirmed();"), [])
 
     def test_05_a_held_link_is_shown_only_on_its_own_page_and_for_its_own_profile(self):
+        path = self.paths[self.current]
         held = self.call(
-            "return R.hold('vault/unlock.html', {u: args[0], p: args[1]});", "https://held.example/page", self.current
+            "return R.hold('vault/unlock.html', {u: args[0], p: args[1], path: args[2]});",
+            "https://held.example/page",
+            self.current,
+            path,
         )
-        # The unlock page's own `p` names another profile: the held record decides.
+        # The unlock page's own `p` names another profile: the held record decides, and its send names the directory.
         page = self.open_from_another_extension(f"vault/unlock.html?p={self.other}&h={held}")
         self.assertEqual(page["url"], "https://held.example/page", page)
         self.assertEqual(page["state"], "not-locked", page)
         self.m.execute("document.querySelector('#alternatives button').click();")
         self.assertTrue(harness.wait_until(self.calls, timeout=10))
-        self.assertEqual(self.calls(), [["openIn", self.current, "https://held.example/page"]])
+        self.assertEqual(self.calls(), [["openIn", self.current, "https://held.example/page", path]])
         self.m.switch_to(self.home)
         self.call("R.__calls.length = 0;")
         # The same id on another kind of page shows nothing it could act on.
@@ -253,10 +277,12 @@ class HeldLinksTest(unittest.TestCase):
             )
 
     def test_07_the_default_destination_page_tries_again_only_the_profile_it_held(self):
+        path = self.paths[self.other]
         held = self.call(
-            "return R.hold('routing/blocked.html', {u: args[0], p: args[1], why: 'launch', by: 'default'});",
+            "return R.hold('routing/blocked.html', {u: args[0], p: args[1], path: args[2], why: 'launch', by: 'default'});",
             "https://held.example/default",
             self.other,
+            path,
         )
         page = self.open_from_another_extension(f"routing/blocked.html?h={held}&p={self.current}")
         self.assertEqual(page["url"], "https://held.example/default", page)
@@ -264,7 +290,109 @@ class HeldLinksTest(unittest.TestCase):
         self.m.execute("document.querySelector('#actions button').click();")
         self.m.switch_to(self.home)  # the page closes its tab after the call
         self.assertTrue(harness.wait_until(self.calls, timeout=10))
-        self.assertEqual(self.calls(), [["openIn", self.other, "https://held.example/default"]])
+        self.assertEqual(self.calls(), [["openIn", self.other, "https://held.example/default", path]])
+
+    def test_07b_a_rules_try_again_is_bound_to_the_profile_the_link_was_held_for(self):
+        """#1130 review: the blocked page looked the rule's profile up by the rule alone, so a profile that got the id
+        after the link was held there (or a rule stored without a directory) was offered "Try again" with the link.
+        Held for another directory than the rule's profile has now, the page offers no profile; held for it, "Try
+        again" sends with that directory."""
+        rule = self.call(
+            "return R.addRule({site: 'banco.example', match: 'host', action: 'open-in', profileId: args[0]});", self.other
+        )
+        hold = "return R.hold('routing/blocked.html', {u: args[0], r: args[1], p: args[2], path: args[3], why: 'launch'});"
+        try:
+            url = "https://banco.example/replaced"
+            held = self.call(hold, url, rule, self.other, self.paths[self.other] + "-deleted")
+            page = self.open_from_another_extension(f"routing/blocked.html?h={held}")
+            self.assertEqual(page["url"], url, page)
+            self.assertNotIn("Bancos", page["text"], page)
+            self.assertEqual([b[0] for b in page["buttons"]], ["button button--secondary", "button button--quiet"], page)
+            # No button names a destination: the two left open the link here or close the tab, so none is clicked
+            # (OpenCodeReview round 2: clicking "Open in Pessoal anyway" loaded the address in the test's profile).
+            self.assertEqual(self.m.execute(TARGETS), 0, page)
+            self.m.switch_to(self.home)
+            url = "https://banco.example/held"
+            held = self.call(hold, url, rule, self.other, self.paths[self.other])
+            page = self.open_from_another_extension(f"routing/blocked.html?h={held}")
+            self.assertIn("Bancos", page["buttons"][0][1], page)  # "try again"
+            self.assertEqual(self.m.execute(TARGETS), 1, page)
+            self.m.execute("document.querySelector('#actions button').click();")
+            self.m.switch_to(self.home)
+            self.assertTrue(harness.wait_until(self.calls, timeout=10))
+            self.assertEqual(self.calls(), [["openIn", self.other, url, self.paths[self.other]]])
+        finally:
+            self.m.switch_to(self.home)
+            self.call("await R.removeRule(args[0]);", rule)
+
+    def test_07c_remember_is_kept_only_for_a_link_that_went(self):
+        """#1130 review: "Remember" made the rule "open in" before the send, so a send refused as "invalid-profile" (its
+        profile replaced since) still left a rule that sent the next links unasked."""
+        rule = self.call(
+            "return R.addRule({site: 'banco.example', match: 'host', action: 'ask', profileId: args[0]});", self.other
+        )
+        self.call(
+            "R.openIn = async (...a) => { R.__calls.push(['openIn', ...a]);"
+            " throw Object.assign(new Error('invalid-profile'), {code: 'invalid-profile'}); };"
+        )
+        try:
+            held = self.call("return R.hold('routing/ask.html', {u: args[0], r: args[1]});", "https://banco.example/ask", rule)
+            page = self.open_from_another_extension(f"routing/ask.html?h={held}")
+            self.assertIn("Bancos", page["buttons"][0][1], page)  # "Open in Bancos"
+            self.m.execute("document.getElementById('remember').checked = true;")
+            self.m.execute("document.querySelector('#actions button').click();")
+            self.assertTrue(harness.wait_until(self.calls, timeout=10))
+            self.assertEqual(self.calls(), [["openIn", self.other, "https://banco.example/ask", self.paths[self.other]]])
+            # The click is over once the page shows the refusal and gives its buttons back: "Remember" was saved
+            # before the send on `main`, so by then a remembered rule would read "open in".
+            refused = (
+                "const s = document.getElementById('status');"
+                " return s?.dataset.level === 'error' && s.textContent === arguments[0]"
+                " && !document.querySelector('#actions button').disabled;"
+            )
+            gone = self.message("err_invalid_profile")
+            self.assertTrue(harness.wait_until(lambda: self.m.execute(refused, [gone]), timeout=10), self.m.execute(PAGE))
+            rules = self.call("return (await R.state()).rules;")
+            self.assertEqual([r["action"] for r in rules if r["id"] == rule], ["ask"], "a refused send was remembered")
+            # OpenCodeReview round 2: the refusal says the profile is gone, so the button that names it goes too and
+            # a click cannot repeat the refusal; "open here" and "don't open" stay.
+            page = self.m.execute(PAGE)
+            self.assertEqual(self.m.execute(TARGETS), 0, page)
+            self.assertFalse([b for b in page["buttons"] if "Bancos" in b[1]], page)
+            self.assertEqual([b[0] for b in page["buttons"]], ["button button--secondary", "button button--quiet"], page)
+        finally:
+            self.m.switch_to(self.home)
+            self.call("await R.removeRule(args[0]);", rule)
+
+    def test_07d_a_choice_not_saved_after_the_link_went_is_said_as_such(self):
+        """OpenCodeReview round 2 on #1130: "Remember" is saved after the send, so a rule removed meanwhile made the
+        page show "not found" for a link that had gone, and leave only "Don't open". It now says the link went and
+        the choice was not saved, and its one button left closes the tab."""
+        rule = self.call(
+            "return R.addRule({site: 'banco.example', match: 'host', action: 'ask', profileId: args[0]});", self.other
+        )
+        self.call("R.setRuleAction = async () => { throw Object.assign(new Error('not-found'), {code: 'not-found'}); };")
+        try:
+            held = self.call("return R.hold('routing/ask.html', {u: args[0], r: args[1]});", "https://banco.example/ask", rule)
+            page = self.open_from_another_extension(f"routing/ask.html?h={held}")
+            self.assertIn("Bancos", page["buttons"][0][1], page)  # "Open in Bancos"
+            self.m.execute("document.getElementById('remember').checked = true;")
+            self.m.execute("document.querySelector('#actions button').click();")
+            self.assertTrue(harness.wait_until(self.calls, timeout=10))
+            self.assertEqual(self.calls(), [["openIn", self.other, "https://banco.example/ask", self.paths[self.other]]])
+            said = self.m.execute("return browser.i18n.getMessage('routingRememberNotSaved', ['Bancos', 'banco.example']);")
+            close = self.message("warnCloseTab")
+            shown = (
+                "const s = document.getElementById('status');"
+                " const open = [...document.querySelectorAll('#actions button')].filter(b => !b.disabled);"
+                " return s?.dataset.level === 'error' && s.textContent === arguments[0]"
+                " && open.length === 1 && open[0].textContent === arguments[1];"
+            )
+            self.assertTrue(harness.wait_until(lambda: self.m.execute(shown, [said, close]), timeout=10), self.m.execute(PAGE))
+        finally:
+            self.m.switch_to(self.home)
+            self.call("delete R.setRuleAction;")
+            self.call("await R.removeRule(args[0]);", rule)
 
     # -- #670: never in a private window -------------------------------------------------------------
 

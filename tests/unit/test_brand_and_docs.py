@@ -291,6 +291,17 @@ class AssetsTest(unittest.TestCase):
         ):
             self.assertTrue(path.is_file(), path)
 
+    def test_favicon_embeds_the_png_masters_for_tabs_and_shortcuts(self):
+        data = (ASSETS / "favicon" / "favicon.ico").read_bytes()
+        sizes = (16, 24, 32, 48, 128)
+        self.assertEqual(struct.unpack_from("<HHH", data), (0, 1, len(sizes)))
+        for index, size in enumerate(sizes):
+            with self.subTest(size=size):
+                width, height, _, _, _, depth, length, offset = struct.unpack_from("<BBBBHHII", data, 6 + 16 * index)
+                self.assertEqual((width, height, depth), (size, size, 32))
+                master = ASSETS / "icons" / "hicolor" / f"{size}x{size}" / "apps" / "nulavio.png"
+                self.assertEqual(data[offset : offset + length], master.read_bytes())
+
     def test_svgs_are_static_and_self_contained(self):
         svgs = list(ASSETS.rglob("*.svg"))
         self.assertGreaterEqual(len(svgs), 15)
@@ -395,6 +406,36 @@ class AssetsTest(unittest.TestCase):
                     self.assertEqual(generated.read_text(), committed.read_text(), "run scripts/brand/build_logo.py")
 
 
+# Why the Ubuntu install block refreshes twice, as the README and the download pages say it (#1084, OCR on #1085). The
+# first refresh covers every source and tolerates a failure: from a stale system index apt may not find or download a
+# dependency, and leaves out without an error a recommended package (gocryptfs, the codec library) that the lists do
+# not name; a later install of nulavio does not add it (OCR round 2 on #1085, checked in containers). The second covers
+# Nulavio's source alone and stops the steps when it fails.
+REFRESH = {
+    "README.md": (
+        "The first `apt-get update` then refreshes every repository, so that apt knows the packages Nulavio needs and"
+        " recommends as they are now (gocryptfs for encrypted profiles, the system's codec library for media): from lists"
+        " that are out of date, apt may not find or download one of them, and it leaves out without an error a"
+        " recommended package they do not name. `|| true` lets the steps go on when a repository fails, such as another"
+        " one whose signing key expired; apt still prints which one failed. The second `apt-get update` refreshes"
+        " Nulavio's repository only, and strictly: `sourcelist` names its file and `sourceparts=-` leaves the others out,"
+        " `List-Cleanup=0` keeps the lists the first one fetched for the others, and `Error-Mode=any` stops the steps"
+        " when Nulavio's index cannot be fetched, instead of installing from the list apt had before."
+    ),
+    "README.pt-BR.md": (
+        "Depois, o primeiro `apt-get update` atualiza todos os repositórios, para o apt conhecer como estão hoje os"
+        " pacotes de que o Nulavio precisa e os que ele recomenda (o gocryptfs, para os perfis criptografados, e a"
+        " biblioteca de codecs do sistema, para mídia): com listas desatualizadas, o apt pode não encontrar ou não"
+        " conseguir baixar um deles, e deixa de fora, sem erro, um pacote recomendado que elas não citam. O `|| true`"
+        " deixa os passos seguirem quando um repositório falha, como outro cuja chave de assinatura expirou; o apt ainda"
+        " mostra qual falhou. O segundo `apt-get update` atualiza só o repositório do Nulavio, e de forma estrita: o"
+        " `sourcelist` aponta o arquivo dele e o `sourceparts=-` deixa os outros de fora, o `List-Cleanup=0` mantém as"
+        " listas que o primeiro baixou dos outros, e o `Error-Mode=any` interrompe os passos quando o índice do Nulavio"
+        " não pode ser baixado, em vez de instalar pela lista que o apt já tinha."
+    ),
+}
+
+
 class DocsTest(unittest.TestCase):
     REQUIRED = (
         "README.md",
@@ -452,6 +493,22 @@ class DocsTest(unittest.TestCase):
                 broken.append(f"{md.relative_to(ROOT)} -> {target}")
         self.assertEqual(broken, [])
 
+    def test_the_site_mockups_show_the_pictures_they_were_drawn_with(self):
+        # The mock-ups are a dated record (docs/design/site-visual-direction.md): what they load resolves, and comes
+        # from their own folder, so capturing the site's pictures again neither breaks nor changes them.
+        broken, live = [], []
+        for page in sorted((ROOT / "docs" / "design" / "mockups" / "site").glob("*.html")):
+            for target in re.findall(r'(?:src|srcset|href)="([^"#?]+)', page.read_text(encoding="utf-8")):
+                if re.match(r"^[a-z]+:", target) or target.startswith("/"):
+                    continue
+                path = (page.parent / target).resolve()
+                if not path.exists():
+                    broken.append(f"{page.name} -> {target}")
+                if path.is_relative_to(ROOT / "site" / "assets" / "shots"):
+                    live.append(f"{page.name} -> {target}")
+        self.assertEqual(broken, [])
+        self.assertEqual(live, [], "a mock-up loads the site's current captures, which the next capture replaces")
+
     def test_readme_status_names_the_published_release_and_its_systems(self):
         # #857: the status names packaging/release.json's version (release_metadata.py keeps it there), and Ubuntu's
         # steps check the sources file the site serves.
@@ -476,12 +533,26 @@ class DocsTest(unittest.TestCase):
                     f"  curl -fsSLO --proto '=https' {release['apt_sources']} &&\n"
                     f"  echo '{digest}  nulavio.sources' | sha256sum --check &&\n"
                     "  sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&\n"
-                    "  sudo apt-get -o APT::Update::Error-Mode=any update &&\n"
+                    "  { sudo apt-get update || true; } &&\n"
+                    "  sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/nulavio.sources -o Dir::Etc::sourceparts=-"
+                    " -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update &&\n"
                     "  sudo apt install nulavio)\n",
                     text,
                 )
+                # Every source first, tolerating a failure, then Nulavio's alone, strictly (#1084, OCR on #1085): the README
+                # says why, and gives no recovery for what the first refresh now prevents (OCR round 2 on #1085).
+                self.assertIn(REFRESH[readme], text)
+                self.assertNotIn("Recommended packages:", text)
                 # A test count goes stale with the next test; the README names none.
                 self.assertNotRegex(text, r"\b\d+ (tests|testes)\b")
+
+    def test_readmes_state_the_ai_workspace_default_and_profile_grant(self):
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        _, english, portuguese, *_ = next(line for line in claims.splitlines() if line.startswith("| C15 |")).split(" | ")
+        for readme, claim, start in (("README.md", english, "By default"), ("README.pt-BR.md", portuguese, "Por padrão")):
+            with self.subTest(readme=readme):
+                sentence = next(sentence for sentence in claim.split(". ") if sentence.startswith(start))
+                self.assertIn(f"{sentence}.", (ROOT / readme).read_text(encoding="utf-8"))
 
     def test_adr_has_required_sections(self):
         text = (ROOT / "docs" / "adr" / "0001-engine-selection.md").read_text()

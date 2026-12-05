@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -76,7 +77,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     _out(f"  Passwords  {providers[args.provider]['label']}")
     if eng.builtin_theme:
         _out("  Theme      Nulavio Horizon, built into this engine")
-    _out("  Network    nothing is sent to Nulavio; there is no Nulavio server\n")
+    _out("  Network    no telemetry; on its own, the browser contacts no Nulavio server\n")
     if not _confirm("Create this profile?", args.yes):
         return 1
     prof = profile.create(args.profile, provider=args.provider)
@@ -106,7 +107,9 @@ def _filter_context(prof: profile.Profile) -> dict[str, str]:
     ublock = lock["ublock-origin"]
     for ext in extensions.installed_in_profile(prof.path):
         if ext["id"] == ublock.id:
-            return {"filter": f"{ublock.name} {ext['version'] or ublock.version}", "filter_state": extensions.state_of(ext)}
+            # One not registered yet is the pinned file; a registered one whose version is unknown shows no version.
+            version = ext["version"] or ("" if ext["registered"] else ublock.version)
+            return {"filter": f"{ublock.name} {version}".strip(), "filter_state": extensions.state_of(ext)}
     return {"filter": "", "filter_state": "absent"}
 
 
@@ -117,14 +120,49 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.temporary:
         return _run_temporary(args, eng)
     prof = profile.get(args.profile)
+    from .vault import cli as vault_cli
     from .vault import profiles as vault_profiles
+    from .vault.storage import StorageError
 
-    if vault_profiles.is_encrypted(prof) and not vault_profiles.container(prof).mounted():
-        return _run_encrypted(args, eng, prof)
-    return _run(args, eng, prof)
+    try:
+        # A P.vault that is a link or not a folder is refused here, never run as a plain profile (#954).
+        # The second look too: one put back in between is said the same way (#964 review).
+        box = vault_profiles.container(prof) if vault_profiles.is_encrypted(prof) else None
+    except StorageError as exc:
+        _err(vault_cli.refusal(exc, str(exc)))  # an entry refused beside the profile is named (#1069)
+        return 1
+    gocryptfs = other = False
+    if box is not None:
+        try:
+            # Open only with a gocryptfs volume alone at P, by the mount table's type field, from one read of it
+            # (#984): the engine is never started on another file system mounted there (SSHFS, say), alone or over the
+            # volume. A strict read, as the last look's: a mount table that cannot be read (ENOMEM) is not taken for a
+            # locked profile, and a P that cannot be resolved (EACCES, ENOENT, a link loop) is not looked up as given
+            # nor a traceback (#1050).
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError) as exc:
+            _refuse_unchecked(prof, exc)
+            return 1
+    if other:
+        _refuse_other_mount(prof)
+        return 1
+    locked = box is not None and not gocryptfs
+    if locked:
+        return _run_encrypted(args, eng, prof, box)
+    return _run(args, eng, prof, box=box)
 
 
-def _run_encrypted(args: argparse.Namespace, eng, prof) -> int:
+def _refuse_other_mount(prof) -> None:
+    _err(f"another file system is mounted at the folder of protected profile '{prof.name}'; nothing was started")
+
+
+def _refuse_unchecked(prof, exc: Exception, when: str = "") -> None:
+    """A look at P that could not be made: the mount table unreadable, or P unresolvable (#1042 review, #1050)."""
+    detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+    _err(f"could not check the folder of protected profile '{prof.name}'{when} ({detail}); nothing was started")
+
+
+def _run_encrypted(args: argparse.Namespace, eng, prof, box) -> int:
     """Locked profile: unlock, run the engine as a child, lock again when it exits (ADR 0006: lock)."""
     from .vault import cli as vault_cli
     from .vault import profiles as vault_profiles
@@ -135,7 +173,7 @@ def _run_encrypted(args: argparse.Namespace, eng, prof) -> int:
     try:
         vault = vault_cli.unlock_for_run(prof, password_stdin=args.password_stdin)
     except (VaultError, StorageError) as exc:
-        _err(vault_cli.MESSAGES.get(exc.code, str(exc)))
+        _err(vault_cli.refusal(exc, str(exc)))
         return 1
     vault.lock()  # the DEK is not needed while the volume is mounted
     if vault.settled:  # a recovery code replacement left unfinished, settled by this unlock (#187)
@@ -144,7 +182,7 @@ def _run_encrypted(args: argparse.Namespace, eng, prof) -> int:
         _err(vault_cli.MESSAGES["not-recorded"])
     vault_cli.restore_core_limit(core_limit)  # the engine keeps the system's own setting
     try:
-        return _run(args, eng, prof, supervise=True)
+        return _run(args, eng, prof, supervise=True, box=box)
     finally:
         try:
             vault_profiles.lock(prof, after_exit=True)
@@ -188,7 +226,9 @@ def _guard_allows(args: argparse.Namespace, prof) -> bool:
     return True
 
 
-def _run(args: argparse.Namespace, eng, prof, supervise: bool = False) -> int:
+def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None) -> int:
+    """Prepare the profile, audit it and start the engine on it. `box`: a protected profile's container, whose folder
+    is looked at once more right before the engine is started (#1013)."""
     if not prof.exists():
         _err(f"profile '{prof.name}' does not exist yet; run `nulavio setup` first")
         return 1
@@ -232,6 +272,28 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False) -> int:
         # Preparing checked the lock, and the audit and the confinement came after it: a profile another start
         # opened meanwhile is refused as in use, as it was when preparing came last.
         prof.require_not_running()
+    if box is not None:
+        # cmd_run looked at P before the unlock, preparing and the audit: another file system mounted over the volume
+        # since (SSHFS, say) is what the engine would open by that path, and a `nulavio vault lock` meanwhile leaves
+        # it the bare, read-only folder. Asked again as the last step before the start, after the in-use check and a
+        # supervised unlock too, each in one line. This narrows the gap to the engine's own start, it does not close
+        # it: the engine gets a path, not the volume (vault-and-unlock.md, #1013, #1042 review).
+        try:
+            # A strict read: a mount table that cannot be read (ENOMEM) is not taken for a locked profile, P met as a
+            # link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) is no traceback (round 2), and a P
+            # that cannot be resolved (its folder made unreachable after preparing: EACCES) is not looked up as given
+            # (#1050).
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError) as exc:
+            _refuse_unchecked(prof, exc, " before it started")
+            return 1
+        if other:
+            _refuse_other_mount(prof)
+            return 1
+        if not gocryptfs:
+            _err(f"protected profile '{prof.name}' was locked before it could start; nothing was started")
+            return 1
+    if pid is None:
         log.event(
             "launch", profile=prof.name, engine=eng.label, private=args.private, url_given=bool(args.url), seeded=len(applied),
             confined=confined,
@@ -240,7 +302,9 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False) -> int:
         # The engine forwards the request to the instance already using this profile.
         log.event("launch.forward", profile=prof.name, private=args.private, url_given=bool(args.url))
     if args.dry_run:
-        _out(" ".join(command))
+        # Quoted for a POSIX shell: a path with a space in it reads back as one argument, in a shell or with
+        # shlex.split (the integration harness, #956). A command with nothing to quote reads as it did.
+        _out(shlex.join(command))
         return 0
     if supervise:
         # The volume must stay mounted exactly as long as the engine runs.
@@ -265,13 +329,26 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False) -> int:
 
 def cmd_profile(args: argparse.Namespace) -> int:
     if args.profile_cmd == "list":
+        damaged = False
         for prof in profile.list_profiles():
-            settings = prof.load_settings() if prof.exists() else {}
+            try:
+                # A link, the settings file or its folder, is read too, so that it is refused, even one that leads nowhere.
+                # The folder first, and before anything through it: on Python 3.11 to 3.13 a look through a link into
+                # a folder this user cannot enter raises PermissionError, which would name the file, not the link (#947).
+                link = prof.meta_dir.is_symlink() or prof.settings_path.is_symlink()
+                settings = prof.load_settings() if link or prof.exists() else {}
+            except (profile.ProfileError, paths.UnsafePathError, OSError) as exc:
+                # One damaged profile is reported, and the others are still listed (#675).
+                _err(str(exc))
+                settings, damaged = {}, True
             running = prof.running_pid()
             _out(
                 f"{prof.name:16} provider={settings.get('provider', '?'):12} {'running' if running else 'stopped':8} {prof.path}"
             )
-        return 0
+        for folder in profile.refused_folders():  # made by an older launcher; not listed above, but not hidden either
+            _err(profile.refused_folder_message(folder))
+            damaged = True
+        return 1 if damaged else 0
     prof = profile.get(args.name)
     if args.profile_cmd == "path":
         _out(str(prof.path))
@@ -298,7 +375,12 @@ def cmd_extensions(args: argparse.Namespace) -> int:
         for ext_id, state in installed.items():
             if ext_id not in {e.id for e in lock.values()}:
                 _out(f"{'(unpinned)':18} {state['version'] or '?':12} {state['name']}")
-        return 0
+        damaged = sorted(ext_id for ext_id, state in installed.items() if state["malformed"])
+        for ext_id in damaged:
+            # Quoted with its control characters escaped: the id comes from a file the browser writes, and a line
+            # break in it would split this message or start one that looks like another (round 3).
+            _err(f"extensions.json of profile '{prof.name}': the entry {ext_id!r} has a name or version that is not text")
+        return 1 if damaged else 0
     if args.ext_cmd == "fetch":
         keys = args.keys or list(lock)
         for key in keys:
@@ -468,7 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--private", action="store_true", help="open a private window")
     p.add_argument("--allow-weakened", action="store_true", help="start even if Guard reports critical findings")
     p.add_argument("--engine-output", action="store_true", help="keep engine stdout/stderr (may include page console noise)")
-    p.add_argument("--dry-run", action="store_true", help="prepare the profile and print the engine command")
+    p.add_argument("--dry-run", action="store_true", help="prepare the profile and print the engine command, shell-quoted")
     p.add_argument("--password-stdin", action="store_true", help="encrypted profile: read its password from stdin")
     p.add_argument("--temporary", action="store_true", help="a new profile, deleted when Nulavio closes (ignores --profile)")
     p.add_argument(
@@ -544,6 +626,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     args = build_parser().parse_args(argv)
+    report = _err
+    if getattr(args, "ai_cmd", None) == "serve":
+        from .ai.log import log
+
+        def report(message: str) -> None:  # a stderr pipe its client leaves unread: the line never waits for it (#1035)
+            log(f"nulavio: {message}")
+
     try:
         return args.func(args)
     except (
@@ -553,11 +642,11 @@ def main(argv: list[str] | None = None) -> int:
         paths.UnsafePathError,
         prefs_mod.PrefFileError,
     ) as exc:
-        _err(str(exc))
+        report(str(exc))
         return 1
     except KeyError as exc:
-        _err(f"unknown item: {exc}")
+        report(f"unknown item: {exc}")
         return 2
     except OSError as exc:
-        _err(f"{exc.__class__.__name__}: {exc}")
+        report(f"{exc.__class__.__name__}: {exc}")
         return 1

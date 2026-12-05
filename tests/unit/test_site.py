@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -30,7 +31,9 @@ import verify_live  # noqa: E402
 import waitlist_remove  # noqa: E402
 from child_env import child_env  # noqa: E402
 from contrast import ratio  # noqa: E402
+from gpg_tool import requires_gpg  # noqa: E402
 from node_tool import requires_node  # noqa: E402
+from pillow_tool import requires_pillow  # noqa: E402
 
 # The landing (what Nulavio is at launch, the comparison, the waitlist form), the waitlist pages, the
 # link page a sign-up is answered with (site/_worker.js serves it with the key in its address) and
@@ -46,6 +49,22 @@ FORM_LANG = {"pt-BR": "pt-BR", "en-US": "en"}  # the page's locale -> the form's
 WORKER = ROOT / "site" / "_worker.js"
 SAME_SITE = "https://nulavio.net/"
 SHOTS = ROOT / "site" / "assets" / "shots"
+# The recorded scenes (scripts/site/record_site.py), on the engineering pages since the landing became short
+# (#173, the maintainer's decision of 2026-11-28): per scene and language a still frame, a loop that plays
+# once, the whole scene as WebM and MP4, and its captions; manifest.json says what each one is.
+CLIPS = ROOT / "site" / "assets" / "clips"
+CSP = (
+    "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; media-src 'self'; "
+    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+FONTS = ROOT / "site" / "assets" / "fonts"
+# What the landing may not show since the redesign (#173): where a capture comes from is on the engineering
+# pages, and so are versions. A commit, a build, a hash, a loopback address, a version of the engine.
+TECHNICAL = re.compile(
+    r"(?i)\bcommit\b|\bbuild\b|buildid|sha-?256|127\.0\.0\.1|localhost|\b1[5-9]\d\.\d|\b20\d{12}\b"
+    r"|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"
+)
+PAGE_LANG = {"pt-BR": "pt-BR", "en-US": "en"}  # the page's locale -> the language its captions are marked with
 # The latest real-site regression run (tests/regression/run_sites.py), behind the landing's compatibility figure.
 SITE_RUN = ROOT / "docs" / "research" / "evidence" / "site-regression-2026-11-20.json"
 MONTHS = {
@@ -167,6 +186,72 @@ class Tree(HTMLParser):
         return [n for n in self.root.walk() if tag is None or n.tag == tag]
 
 
+def iter_parents(node: Node):
+    """The node's ancestors, nearest first."""
+    while node.parent is not None:
+        node = node.parent
+        yield node
+
+
+def webp_animation(data: bytes) -> tuple[int, int, int]:
+    """(times it plays, frames, total milliseconds) of an animated WebP; plays 0 means for ever."""
+    assert data[:4] == b"RIFF" and data[8:12] == b"WEBP", "not a WebP file"
+    plays, frames, total, at = -1, 0, 0, 12
+    while at + 8 <= len(data):
+        kind, size = data[at : at + 4], int.from_bytes(data[at + 4 : at + 8], "little")
+        body = data[at + 8 : at + 8 + size]
+        if kind == b"ANIM":
+            plays = int.from_bytes(body[4:6], "little")
+        elif kind == b"ANMF":
+            frames, total = frames + 1, total + int.from_bytes(body[12:15], "little")
+        at += 8 + size + (size & 1)
+    return plays, frames, total
+
+
+def without_blocks(css: str, opening: str) -> str:
+    """The style sheet without the blocks that start with ``opening`` (an at-rule's prelude), nested ones included."""
+    out, at = [], 0
+    while (start := css.find(opening, at)) != -1:
+        out.append(css[at:start])
+        depth, at = 0, css.index("{", start)
+        while True:
+            depth += {"{": 1, "}": -1}.get(css[at], 0)
+            at += 1
+            if depth == 0:
+                break
+    return "".join(out) + css[at:]
+
+
+def css_rules(css: str) -> list[tuple[str, str, dict[str, str]]]:
+    """Each style rule of a sheet as (the @media prelude it sits in, or "", its selector, its declarations)."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    rules, media, at = [], [], 0
+    for match in re.finditer(r"[{}]", css):
+        if match.group() == "{":
+            prelude = " ".join(css[at : match.start()].split())
+            media.append(prelude if prelude.startswith("@") else None)
+            if not prelude.startswith("@"):
+                end = css.index("}", match.end())
+                body = css[match.end() : end]
+                decls = dict((k.strip(), v.strip()) for k, _, v in (d.partition(":") for d in body.split(";")) if v.strip())
+                outer = next((m for m in reversed(media[:-1]) if m), "")
+                rules.append((outer, prelude, decls))
+        else:
+            media.pop()
+        at = match.end()
+    return rules
+
+
+def css_px_bound(value: str) -> float | None:
+    """The largest width in css px a width or max-width value can give, when the value itself bounds it: a length
+    in px, or a min() whose last argument is one. A percentage, a calc() or `none` give no bound of their own."""
+    if match := re.fullmatch(r"(\d+(?:\.\d+)?)px", value):
+        return float(match.group(1))
+    if value.startswith("min(") and (match := re.search(r",\s*(\d+(?:\.\d+)?)px\)$", value)):
+        return float(match.group(1))
+    return None
+
+
 # The blocks of prose the server-claim check reads, one by one: text() joins neighbouring cells with no
 # space between them, so a page's text is not read as one string.
 PROSE = {"p", "li", "td", "th", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "figcaption", "blockquote", "title"}
@@ -234,19 +319,41 @@ class SiteTest(unittest.TestCase):
             self.assertIn("mailto:security@nulavio.net", (self.out / page).read_text(encoding="utf-8"))
 
     def test_local_references_resolve(self):
-        for page in PAGES:
+        for page in sorted(f for f in self.files if f.endswith(".html")):
             html = (self.out / page).read_text(encoding="utf-8")
-            for ref in re.findall(r'(?:src|href|srcset)="(/[^"]*)"', html):
-                target = ref.lstrip("/").partition("#")[0]
+            for ref in re.findall(r'(?:src|href|srcset|poster)="(/[^"]*)"', html):
+                target, _, fragment = ref.lstrip("/").partition("#")
                 with self.subTest(page=page, ref=ref):
                     if not target or target.endswith("/"):
-                        self.assertIn(f"{target}index.html", self.files)
-                    else:
-                        self.assertIn(target, self.files)
+                        target = f"{target}index.html"
+                    self.assertIn(target, self.files)
+                    if fragment:  # a link to a place in a page names a place that page has
+                        ids = {n.attrs.get("id") for n in self.tree(target).all()}
+                        self.assertIn(fragment, ids, f"{target} has no #{fragment}")
+        # A style sheet's own references (the landing's font) resolve too.
+        for sheet in build_site.STYLESHEETS:
+            css = (self.out / "assets" / sheet).read_text(encoding="utf-8")
+            for ref in re.findall(r'url\("?([^")]+)"?\)', css):
+                with self.subTest(sheet=sheet, ref=ref):
+                    self.assertTrue(ref.startswith("/"), "from this origin, by an absolute path")
+                    self.assertIn(ref.lstrip("/"), self.files)
+
+    def test_every_page_uses_the_multisize_brand_favicon(self):
+        expected = [{"rel": "icon", "href": "/favicon.ico"}]
+        self.assertIn("favicon.ico", self.files)
+        for page in sorted(f for f in self.files if f.endswith(".html")):
+            with self.subTest(page=page):
+                icons = [node.attrs for node in self.tree(page).all("link") if "icon" in (node.attrs.get("rel") or "").split()]
+                self.assertEqual(icons, expected)
 
     def test_security_headers(self):
         headers = (self.out / "_headers").read_text(encoding="utf-8")
         csp = re.search(r"Content-Security-Policy: (.+)", headers).group(1)
+        # The whole policy, so that a directive is never added by the way. The redesign (#173) changed it twice:
+        # media-src 'self' for the recorded scenes, and font-src 'self' for the brand's face on the landing,
+        # one file from this origin (the maintainer's decision of 2026-11-28).
+        self.assertEqual(csp, CSP)
+        self.assertIn(f'"{CSP}"', WORKER.read_text(encoding="utf-8"), "the link page the worker serves carries the same policy")
         self.assertIn("default-src 'none'", csp)
         self.assertIn("frame-ancestors 'none'", csp)
         self.assertNotIn("unsafe", csp)
@@ -459,7 +566,10 @@ class SiteTest(unittest.TestCase):
             tree = self.tree(page)
             # Decorative: the sign-off symbol, and what sits inside a drawing that is one image with its own label.
             drawings = [n for n in tree.all() if n.attrs.get("role") == "img" and n.tag != "svg"]
-            around = [*drawings, *(n for n in tree.all() if n.attrs.get("id") == "signoff")]
+            # A scene's detail is its still frame again, cut at real size: hidden from assistive technology as a
+            # whole, because the scene's own picture carries the text.
+            details = [n for n in tree.all() if "detail" in n.classes() and n.attrs.get("aria-hidden") == "true"]
+            around = [*drawings, *details, *(n for n in tree.all() if n.attrs.get("id") == "signoff")]
             decorative = {id(n) for parent in around for n in parent.walk()}
             for img in tree.all("img"):
                 with self.subTest(page=page, src=img.attrs.get("src")):
@@ -503,6 +613,31 @@ class SiteTest(unittest.TestCase):
             with self.subTest(shot=shot.name):
                 self.assertIn(shot.name, entries)
                 self.assertEqual(hashlib.sha256(shot.read_bytes()).hexdigest(), entries[shot.name]["sha256"])
+        # No capture's words or changes name a loopback address where the picture shows a reserved name.
+        for entry in manifest["files"]:
+            if entry.get("host"):
+                self.assertRegex(entry["host"], r"^[a-z]+\.example$")
+                self.assertNotRegex(entry["transcript"], r"127\.0\.0\.1|localhost")
+                self.assertTrue(entry["profile_changes"], "what maps the reserved name is written down")
+        # A cut for the landing is one rectangle of a composed picture, pixel for pixel: LandingCutsTest, with Pillow.
+        self.assertTrue([f for f in manifest["files"] if "cut_of" in f])
+        # The landing shows captures only, each with the size its manifest entry gives, and says nothing of a
+        # loopback address in their words.
+        for page, locale in LANDING.items():
+            tree = self.tree(page)
+            pictures = [
+                n
+                for n in tree.all()
+                if n.tag in ("img", "source") and "/assets/shots/" in (n.attrs.get("src") or n.attrs.get("srcset") or "")
+            ]
+            self.assertGreaterEqual(len(pictures), 8)
+            for node in pictures:
+                name = Path(node.attrs.get("src") or node.attrs["srcset"]).name
+                with self.subTest(page=page, shot=name):
+                    self.assertIn(f"-{locale}-", name)
+                    entry = entries[name]
+                    shown = (round(entry["width"] / entry["scale"]), round(entry["height"] / entry["scale"]))
+                    self.assertEqual((int(node.attrs["width"]), int(node.attrs["height"])), shown)
         for page, locale in DOCUMENT.items():
             tree = self.tree(page)
             onscreen = [" ".join(n.text().split()) for n in tree.all() if "onscreen" in n.classes()]
@@ -514,6 +649,222 @@ class SiteTest(unittest.TestCase):
                 if transcript and any(key in n or entries[n].get("figure") == key for n in used):
                     with self.subTest(page=page, figure=key):
                         self.assertIn(" ".join(transcript.split()), onscreen)
+
+    def test_the_served_recordings_are_the_recorders_last_and_the_page_has_words_for_its_edits(self):
+        """The site serves the recordings record_site.py composed (docs/design/recordings), byte for byte: a copy
+        left behind kept the cut sentence and the captions that #928 corrected (#894). And the page has words for
+        what the recorder writes today, not only for an older manifest."""
+        recorded = ROOT / "docs" / "design" / "recordings" / "2026-11"
+        for source in sorted(recorded.iterdir()):
+            with self.subTest(file=source.name):
+                served, made = (hashlib.sha256(p.read_bytes()).hexdigest() for p in (CLIPS / source.name, source))
+                self.assertEqual(served, made, "copy it again, then run scene_stills.py")
+        import record_site  # the recorder's own sentences (scripts/site is on the path)
+
+        clips = build_site.load_clips(ROOT)
+        for locale in ("pt-BR", "en-US"):
+            with self.subTest(locale=locale):
+                line = build_site.clip_edits({**clips, "_edits": list(record_site.EDITS)}, "link-routed", locale)
+                # The seconds cut hold the script's preparation and a fixed pause too: not called waiting.
+                self.assertNotRegex(line, r"(?i)espera|waiting")
+                cut = clips[f"link-routed-{locale}"]["cuts"][0]["real_seconds_cut"]
+                self.assertIn(build_site.seconds(cut, locale) + (" s cortados" if locale == "pt-BR" else " s cut"), line)
+
+    def test_recorded_scenes_match_the_manifest_and_say_what_they_show(self):
+        manifest = json.loads((CLIPS / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn(str(Path.home()), json.dumps(manifest), "the manifest must not hold personal paths")
+        listed = {f["file"]: f for clip in manifest["recordings"].values() for f in clip["files"]}
+        # The stills are cut from the same captures' frames by scene_stills.py, which records each one.
+        record = json.loads((CLIPS / "stills.json").read_text(encoding="utf-8"))
+        stills = record["stills"]
+        self.assertNotIn(str(Path.home()), json.dumps(record))
+        on_disk = {p.name for p in CLIPS.iterdir()} - {"manifest.json", "stills.json"}
+        self.assertEqual(on_disk, set(listed) | set(stills), "every served file is in a manifest, and nothing else is served")
+        for name, entry in sorted(stills.items()):
+            data = (CLIPS / name).read_bytes()
+            clip = manifest["recordings"][entry["recording"]]
+            with self.subTest(file=name):
+                self.assertEqual(hashlib.sha256(data).hexdigest(), entry["sha256"])
+                self.assertLess(len(data), 150_000)
+                self.assertEqual(webp_animation(data)[1], 0, "a still frame does not move")
+                self.assertTrue(name.startswith(entry["recording"] + "-"))
+                self.assertLessEqual(entry["t"], clip["duration_s"], "a frame of that recording")
+                self.assertLessEqual(entry["shown_s"][1], clip["duration_s"] + 1e-3, "on screen in that recording")
+                # One rectangle of one frame, inside the window, at the capture's scale: never enlarged.
+                crop, (width, height) = entry["crop_css"], clip["window_css"]
+                self.assertTrue(
+                    crop["x"] >= 0 and crop["x"] + crop["w"] <= width and crop["y"] >= 0 and crop["y"] + crop["h"] <= height
+                )
+                self.assertEqual(entry["scale"], clip["scale"])
+                self.assertEqual(entry["px"], [round(crop["w"] * clip["scale"]), round(crop["h"] * clip["scale"])])
+        for name, entry in sorted(listed.items()):
+            data = (CLIPS / name).read_bytes()
+            with self.subTest(file=name):
+                self.assertEqual(hashlib.sha256(data).hexdigest(), entry["sha256"])
+                self.assertLess(len(data), 150_000 if name.endswith("-poster.webp") else 2_000_000)
+                if name.endswith("-loop.webp"):
+                    # Nothing on the page can pause it, so it stops by itself within five seconds (WCAG 2.2.2).
+                    plays, frames, milliseconds = webp_animation(data)
+                    self.assertEqual(plays, 1, "a loop plays once")
+                    self.assertGreater(frames, 1)
+                    self.assertLessEqual(milliseconds, 5000)
+                if name.endswith("-poster.webp"):
+                    self.assertEqual(webp_animation(data)[1], 0, "a still frame does not move")
+                if name.endswith(".vtt"):
+                    self.assertTrue(data.startswith(b"WEBVTT"))
+        self.assertLess(sum(f["bytes"] for f in listed.values()), 5_000_000, "the recordings as a whole")
+        for page in LANDING:
+            self.assertEqual(re.findall(r"/assets/clips/", self.read(page)), [], "no recording on the landing")
+            self.assertEqual(self.tree(page).all("video"), [])
+        for page, locale in DOCUMENT.items():
+            tree, html = self.tree(page), self.read(page)
+            used = set(re.findall(r'/assets/clips/([^"]+)', html))
+            scenes = [n for n in tree.all("figure") if "scene" in n.classes()]
+            with self.subTest(page=page):
+                mine = {name for name in (*listed, *stills) if f"-{locale}" in name}
+                self.assertEqual(used, mine, "the page's own language, all of it")
+                self.assertEqual(len(scenes), len(manifest["recordings"]) // 2)
+                self.assertEqual(len(tree.all("video")), len(scenes))
+            for scene in scenes:
+                nodes = list(scene.walk())
+                videos = [n for n in nodes if n.tag == "video"]
+                self.assertEqual(len(videos), 1)
+                (video,) = videos
+                clip = manifest["recordings"][Path(video.attrs["poster"]).name.removesuffix("-poster.webp")]
+                with self.subTest(page=page, scene=clip["scene"]):
+                    # On a phone, the smaller cut, whatever the motion setting: the loop is the whole window, which a
+                    # phone's column shrinks past reading. Elsewhere the loop only for whoever did not ask for less
+                    # motion, and the still frame for everyone else. The first source that matches is the one shown.
+                    picture = next(n for n in nodes if n.tag == "picture")
+                    sources = [n for n in picture.children if isinstance(n, Node) and n.tag == "source"]
+                    # The still is the frame the scene's title names, cut so that it is read; a smaller cut on a phone.
+                    media = [n.attrs.get("media") for n in sources]
+                    self.assertEqual(media, ["(max-width: 47.9375rem)", "(prefers-reduced-motion: no-preference)"])
+                    narrow, loop = sources
+                    self.assertTrue(loop.attrs["srcset"].endswith("-loop.webp"))
+                    self.assertTrue(narrow.attrs["srcset"].endswith("-still-narrow.webp"))
+                    still = next(n for n in picture.children if isinstance(n, Node) and n.tag == "img")
+                    self.assertTrue(still.attrs["src"].endswith("-still.webp"))
+                    self.assertGreater(len(still.attrs["alt"]), 60, "the picture says what the scene shows")
+                    detail = next(n for n in nodes if n.tag == "img" and n.attrs["src"].endswith("-detail.webp"))
+                    for node in (narrow, still, detail):
+                        crop = stills[Path(node.attrs.get("srcset") or node.attrs["src"]).name]["crop_css"]
+                        self.assertEqual((int(node.attrs["width"]), int(node.attrs["height"])), (crop["w"], crop["h"]))
+                    for node in (*sources, still, video):
+                        self.assertTrue(node.attrs.get("width") and node.attrs.get("height"), "no layout shift from media")
+                    # Playback controls must remain reachable while the video is playing.
+                    self.assertFalse(
+                        any(n.tag == "details" or "hidden" in n.attrs for n in iter_parents(video)),
+                        "a visitor can hide the playing video and its controls",
+                    )
+                    # The whole scene: no video bytes fetched before play, never by itself, never with sound.
+                    self.assertEqual(video.attrs.get("preload"), "none")
+                    for attr in ("controls", "muted", "playsinline"):
+                        self.assertIn(attr, video.attrs)
+                    for attr in ("autoplay", "loop"):
+                        self.assertNotIn(attr, video.attrs)
+                    kinds = [n.attrs.get("type") for n in video.children if isinstance(n, Node) and n.tag == "source"]
+                    self.assertEqual(kinds, ["video/webm", "video/mp4"])
+                    tracks = [n for n in video.children if isinstance(n, Node) and n.tag == "track"]
+                    marked = [(t.attrs.get("kind"), t.attrs.get("srclang")) for t in tracks]
+                    self.assertEqual(marked, [("captions", PAGE_LANG[locale])])
+                    self.assertIn("default", tracks[0].attrs)
+                    # What it shows is on the page in words, and what it is comes from the manifest.
+                    said = [" ".join(n.text().split()) for n in nodes if "transcript" in n.classes()]
+                    self.assertEqual(said, [" ".join(clip["transcript"].split())])
+                    webm = next(f for f in clip["files"] if f["file"].endswith(".webm"))
+                    origin, edits = (" ".join(n.text().split()) for n in nodes if "prov" in n.classes())
+                    # What was done to the recording after its capture is on the page: each edit the manifest
+                    # records, this recording's own cut with its seconds, and which frame the still is.
+                    self.assertEqual(edits, build_site.clip_edits(build_site.load_clips(ROOT), clip["scene"], locale))
+                    typed = bool(build_site.TYPED.search(clip["transcript"]))
+                    self.assertEqual(edits.count(" · ") + 1, len(manifest["edits"]) - 2 + typed + len(clip["cuts"]))
+                    self.assertEqual(typed, clip["scene"] != "profile-opens", "typing is said where something is typed")
+                    for cut in clip["cuts"]:
+                        self.assertIn(build_site.seconds(cut["real_seconds_cut"], locale) + " s ", edits)
+                    entry = stills[Path(still.attrs["src"]).name]
+                    # The time given is one at which the video shows that frame: not before it is on screen.
+                    when = build_site.still_time(entry)
+                    self.assertTrue(entry["t"] <= entry["shown_s"][0] <= when < entry["shown_s"][1], entry)
+                    self.assertIn(build_site.seconds(when, locale, tenths=True) + " s,", edits)
+                    for part in (
+                        clip["capture"]["buildid"],
+                        f"Firefox {clip['capture']['firefox']}",
+                        "WebM sha256 " + webm["sha256"][:12],
+                    ):
+                        self.assertIn(part, origin)
+                    metadata = next(n.text() for n in nodes if "scene-video-meta" in n.classes())
+                    self.assertIn(f"{round(clip['duration_s'])} s", metadata)
+        # An edit the page has no words for stops the build, and so does a cut the manifest's edits do not explain.
+        clips = build_site.load_clips(ROOT)
+        self.assertRaises(
+            build_site.BuildError, build_site.clip_edits, {**clips, "_edits": ["frames interpolated"]}, "link-routed", "en-US"
+        )
+        self.assertRaises(
+            build_site.BuildError, build_site.clip_edits, {**clips, "_edits": clips["_edits"][:2]}, "link-routed", "en-US"
+        )
+        # A known sentence that goes on to say more is a sentence the page has no words for.
+        longer = [clips["_edits"][0].removesuffix(")") + "; frames interpolated)", *clips["_edits"][1:]]
+        self.assertRaises(build_site.BuildError, build_site.clip_edits, {**clips, "_edits": longer}, "link-routed", "en-US")
+        # A scene whose still is not recorded is not built: the page would not say which frame it shows.
+        self.assertRaises(build_site.BuildError, build_site.clip_edits, {**clips, "_stills": {}}, "link-routed", "en-US")
+        # 6.414 s rounded down was 6.4 s, when the video still showed the window before; the page gives 6.5 s.
+        self.assertEqual(build_site.still_time({"shown_s": [6.433, 8.5]}), 6.5)
+        self.assertEqual(build_site.still_time({"shown_s": [6.6, 7.4]}), 6.6)
+        self.assertRaises(
+            build_site.BuildError, build_site.still_time, {"shown_s": [6.433, 6.467], "frame": "f", "recording": "r"}
+        )
+        # From ten seconds up a cut's length is said in whole seconds, but a still's time keeps its tenth: rounded,
+        # a still first on screen at 10.033 s was said to be "the frame at 10 s", the frame before it.
+        late = {**clips["_stills"]["link-routed-en-US-still.webp"], "shown_s": [10.033, 12.0]}
+        for locale, said in (("en-US", "the frame at 10.1 s,"), ("pt-BR", "o quadro dos 10,1 s,")):
+            with self.subTest(locale=locale):
+                stills_late = {**clips["_stills"], f"link-routed-{locale}-still.webp": late}
+                self.assertIn(said, build_site.clip_edits({**clips, "_stills": stills_late}, "link-routed", locale))
+        self.assertEqual(build_site.seconds(18.6, "pt-BR"), "19")
+        self.assertEqual(build_site.seconds(0.8, "pt-BR"), "0,8")
+        self.assertEqual(build_site.seconds("0.6", "en-US"), "0.6")
+        # Neutral about third parties: no recording's words name a search engine or another service.
+        words = json.dumps([[c["transcript"], c["captions"]] for c in manifest["recordings"].values()], ensure_ascii=False)
+        self.assertNotRegex(words, r"(?i)duckduckgo|google|bing|kagi|brave|startpage|proton|bitwarden|claude|codex|chatgpt")
+
+    def test_nothing_moves_for_whoever_asked_for_less_motion(self):
+        """Every animation, and every transition of something that moves, is opted into under no-preference."""
+        for sheet in build_site.STYLESHEETS:
+            css = re.sub(r"/\*.*?\*/", "", (ROOT / "site" / sheet).read_text(encoding="utf-8"), flags=re.S)
+            rest = without_blocks(css, "@media (prefers-reduced-motion: no-preference)")
+            rest = without_blocks(rest, "@keyframes")
+            with self.subTest(sheet=sheet):
+                self.assertNotRegex(rest, r"\banimation(-[a-z]+)?\s*:", "an animation outside the opt-in")
+                self.assertNotIn("scroll-behavior", rest)
+                for transition in re.findall(r"transition(?:-property)?\s*:([^;}]+)", rest):
+                    moving = r"\b(all|transform|translate|rotate|scale|width|height|top|left|right|bottom|margin|padding)\b"
+                    self.assertNotRegex(transition, moving)
+                self.assertNotIn("0.01ms", css, "no blanket override: each animation is declared under the opt-in")
+        for page in PAGES:
+            self.assertNotRegex(self.read(page), r"<video[^>]*\b(autoplay|loop)\b", page)
+
+    def test_the_landing_first_view_is_light(self):
+        """What a landing page loads before any scroll or click (#173's budget: 1.5 MB), counted generously:
+        the page, its style sheets, every picture that is not lazy and every video's still frame."""
+        for page in LANDING:
+            html = self.read(page)
+            tree = self.tree(page)
+            wanted = set(re.findall(r'<link rel="(?:stylesheet|icon)" href="(/[^"]+)"', html))
+            wanted |= {n.attrs["poster"] for n in tree.all("video")}
+            for picture in tree.all("picture"):
+                img = next(n for n in picture.children if isinstance(n, Node) and n.tag == "img")
+                if img.attrs.get("loading") != "lazy":
+                    wanted |= {n.attrs.get("srcset") or n.attrs.get("src") for n in picture.children if isinstance(n, Node)}
+            wanted |= {n.attrs["src"] for n in tree.all("img") if n.attrs.get("loading") != "lazy"}
+            # What the style sheets fetch: the brand's face, counted whole although text shows before it arrives.
+            for sheet in sorted(ref for ref in wanted if ref.endswith(".css")):
+                wanted |= set(re.findall(r'url\("?([^")]+)"?\)', (self.out / sheet.lstrip("/")).read_text(encoding="utf-8")))
+            total = len(html.encode()) + sum((self.out / ref.lstrip("/")).stat().st_size for ref in wanted)
+            with self.subTest(page=page):
+                self.assertLess(total, 1_500_000)
+                self.assertIn("/assets/landing.css", wanted)
+                self.assertIn("/assets/fonts/InterVariable.ttf", wanted)
 
     def test_excerpts_are_generated_from_the_tree(self):
         headers = (ROOT / "site" / "_headers").read_text(encoding="utf-8")
@@ -537,8 +888,9 @@ class SiteTest(unittest.TestCase):
         text_pairs += [("status-warning", bg) for bg in ("bg-canvas", "bg-surface", "bg-sunken")]
         border_pairs = [("border-control", bg) for bg in ("bg-canvas", "bg-surface", "bg-sunken")]
         border_pairs += [("focus", "bg-canvas"), ("focus", "bg-sunken")]
-        # The landing (site/landing.css). Text: buttons, the Nulavio column of the comparison, the
-        # notices, the mock-ups' own chrome. Icons, large type and control edges need 3:1.
+        # The landing and the waitlist pages (site/landing.css, site/waitlist.css). Text: buttons, the notices.
+        # Icons, large type and control edges need 3:1. The band and selected-control pairs are the tokens'
+        # own promise; no page element of the site wears them (see the off-limits families below).
         text_pairs += [("accent-on", "accent-default"), ("text-muted", "bg-surface")]
         tinted = ("accent-tint", "status-warningTint", "bg-raised")
         text_pairs += [(fg, bg) for fg in ("text-primary", "text-secondary") for bg in tinted]
@@ -548,6 +900,14 @@ class SiteTest(unittest.TestCase):
         border_pairs += [("accent-default", bg) for bg in ("bg-canvas", "bg-surface", "bg-sunken", "accent-tint")]
         border_pairs += [("status-warning", "accent-tint"), ("text-muted", "accent-tint"), ("status-critical", "bg-surface")]
         border_pairs += [("control-selected-edge", "bg-sunken"), ("security-temporary-edge", "bg-canvas")]
+        # The landing's dark stages (ambience-from, and ambience-to where the current is brightest): the slogan,
+        # the lead, the mint line and the route tick. Its drawn visuals: the sample profiles' letters on their
+        # identity colours, the agent's ink on a plate, the Guard card's edge.
+        stage = ("ambience-from", "ambience-to")
+        text_pairs += [(fg, bg) for fg in ("text-primary", "text-secondary", "accent-default") for bg in stage]
+        text_pairs += [("identity-on", f"identity-{hue}") for hue in ("lima", "sky", "sand")]
+        text_pairs += [("security-agent-ink", "bg-sunken"), ("focusOnAccent", "accent-default")]
+        border_pairs += [("security-guard-edge", "bg-surface"), ("route-vertical", "ambience-from"), ("focus", "ambience-from")]
         # The fingerprinting comparison's marks (#437): on the table and in the tinted Nulavio column.
         border_pairs += [
             (mark, bg) for mark in ("accent-default", "status-critical", "text-secondary") for bg in ("bg-surface", "accent-tint")
@@ -561,6 +921,12 @@ class SiteTest(unittest.TestCase):
         for sheet in build_site.STYLESHEETS:
             css = (ROOT / "site" / sheet).read_text(encoding="utf-8")
             self.assertNotRegex(css, r"#[0-9A-Fa-f]{3,8}\b|rgb\(|hsl\(", f"{sheet} takes every colour from the tokens")
+        # Nothing the landing draws wears the browser's trusted band or chrome: a page styled like them teaches
+        # the spoofing the product guards against. Those appear only inside real captures.
+        landing = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
+        self.assertNotRegex(landing, r"--nv-color-(band|chrome|control-selected|fullscreen|group)-")
+        # text-muted is too faint for small text on a plate in the light theme (4.2:1): never used there.
+        self.assertLess(ratio(light["--nv-color-text-muted"], light["--nv-color-bg-sunken"]), 4.5)
 
     # -- landing and waitlist -------------------------------------------------------------
 
@@ -568,26 +934,105 @@ class SiteTest(unittest.TestCase):
         prefs = (ROOT / "browser" / "config" / "prefs" / "baseline.js").read_text(encoding="utf-8")
         defaults = len(re.findall(r"^// @why ", prefs, re.M))
         self.assertEqual(build_site.default_count(ROOT), defaults, "every counted default is an annotated one")
-        for page in LANDING:
-            numbers = [n.text().strip() for n in self.tree(page).all("dd")]
+        # On the engineering pages since the landing lost its technical data (#173, 2026-11-28): the count of
+        # changed defaults, the uBlock Origin version the build installs and the engine's Firefox version.
+        for page in DOCUMENT:
+            tree = self.tree(page)
+            numbers = [n.text().strip() for n in tree.all("dd")]
             with self.subTest(page=page):
                 self.assertIn(str(defaults), numbers)
-                self.assertIn(f"uBlock Origin {build_site.ublock_version(ROOT)}", self.read(page))
+                ublock = [n.text() for n in tree.all("p") if "uBlock Origin" in n.text()]
+                self.assertTrue(any(build_site.ublock_version(ROOT) in text for text in ublock), ublock)
                 self.assertIn(f"Firefox {build_site.firefox_version(ROOT)}", self.read(page))
+        for page in LANDING:  # and none of it on the landing, nor where a capture comes from
+            tree = self.tree(page)
+            said = [n.text() for n in tree.all() if n.tag in PROSE]
+            said += [v for n in tree.all() for k, v in n.attrs.items() if k in ("alt", "aria-label", "title", "content")]
+            for text in said:
+                with self.subTest(page=page, text=text[:60]):
+                    self.assertIsNone(TECHNICAL.search(text), text)
 
-    def test_link_preview_image_is_ours_and_has_the_declared_size(self):
-        for page in (*LANDING, *COMPARISON):
+    def test_every_page_to_share_has_a_whole_link_preview(self):
+        """#199: every page a search engine may list has the preview's tags, about itself and in its
+        language, and a picture of ours with the size and the type it declares. A page behind noindex has none."""
+        pages = sorted(str(p.relative_to(self.out)) for p in self.out.rglob("*.html"))
+        shared = set()
+        for page in pages:
             html = self.read(page)
-            image = re.search(r'<meta property="og:image" content="([^"]+)">', html).group(1)
+            head = Tree(html.partition("</head>")[0] + "</head>")
+            metas = [n.attrs for n in head.all("meta")]
+            og = {m["property"]: m.get("content", "") for m in metas if m.get("property", "").startswith("og:")}
+            twitter = {m["name"]: m.get("content", "") for m in metas if m.get("name", "").startswith("twitter:")}
+            named = {m["name"]: m.get("content", "") for m in metas if "name" in m}
+            discovery = build_site.Discovery(html)  # the builder's own reading of robots and canonical
+            canonical = discovery.canonicals
             with self.subTest(page=page):
-                self.assertTrue(image.startswith(SAME_SITE), image)
+                self.assertLessEqual(len([m for m in metas if m.get("property") == "og:image"]), 1, "one picture a page")
+                if discovery.noindex or not canonical:
+                    self.assertEqual((og, twitter), ({}, {}), "an address that is not to be shared has no preview")
+                    continue
+                shared.add(page)
+                language = head.all("html")[0].attrs["lang"]
+                locale, other = {"pt-BR": ("pt_BR", "en_US"), "en": ("en_US", "pt_BR")}[language]
+                self.assertIn(og["og:type"], ("website", "article"))
+                self.assertEqual(og["og:site_name"], "Nulavio")
+                self.assertEqual(og["og:locale"], locale)
+                self.assertEqual(og["og:locale:alternate"], other)
+                self.assertEqual([og["og:url"]], canonical)
+                self.assertTrue(og["og:url"].startswith(SAME_SITE))
+                self.assertTrue(og["og:title"].strip() and og["og:description"].strip())
+                self.assertEqual(og["og:description"], named["description"])
+                image = og["og:image"]
+                self.assertTrue(image.startswith(SAME_SITE + "assets/og-"), "an absolute https address of this site")
+                self.assertIn(f"-{language[:2]}.png", image, "the picture in the page's language")
                 data = (self.out / image.removeprefix(SAME_SITE)).read_bytes()
+                self.assertEqual(og["og:image:type"], "image/png")
                 self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
                 size = (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big"))
-                declared = tuple(
-                    int(re.search(rf'og:image:{side}" content="(\d+)"', html).group(1)) for side in ("width", "height")
-                )
-                self.assertEqual(size, declared)
+                self.assertEqual((int(og["og:image:width"]), int(og["og:image:height"])), size)
+                self.assertEqual(size, build_site.LINK_PREVIEW_SIZE)
+                self.assertLess(len(data), 300_000, "the project's budget for a link-preview picture")
+                self.assertGreater(len(og["og:image:alt"]), 20)
+                self.assertNotEqual(og["og:image:alt"], og["og:title"], "the alternative text says what the picture shows")
+                self.assertEqual(twitter["twitter:card"], "summary_large_image")
+                self.assertEqual((twitter["twitter:image"], twitter["twitter:image:alt"]), (image, og["og:image:alt"]))
+                # The site's picture comes with its alternative text; a page's own picture (the
+                # comparison's) with its own.
+                default = build_site.LINK_PREVIEW[language]
+                self.assertEqual(image == SAME_SITE + default["image"], og["og:image:alt"] == default["alt"])
+        # Every page the build always publishes and lists, and the download pages once a release is out.
+        listed = {*LANDING, *WAITLIST, *DOCUMENT, *COMPARISON}
+        if build_site.release_values(ROOT):
+            listed |= set(build_site.DOWNLOAD_PAGES)
+        self.assertLessEqual(listed, shared)
+
+    def test_the_previews_alternative_text_is_what_the_picture_shows(self):
+        """The site's two pictures are captures of scripts/site/og-template.html: its texts, in each
+        language, are the alternative text, and its colours are the brand's tokens."""
+        template = (ROOT / "scripts" / "site" / "og-template.html").read_text(encoding="utf-8")
+        tree = Tree(template)
+        for language, short in (("pt-BR", "pt"), ("en", "en")):
+            shown = []  # the title's two lines, the line under it, the footer
+            for node in tree.all():
+                if node.attrs.get("data-lang") == short:
+                    lines = [span.text() for span in node.walk() if span.tag == "span" and span is not node] or [node.text()]
+                    shown += [" ".join(line.split()) for line in lines]
+            with self.subTest(language=language):
+                self.assertEqual(len(shown), 4)
+                self.assertEqual(build_site.LINK_PREVIEW[language]["alt"], "Nulavio. " + " ".join(shown))
+                # The picture stands for every page without one of its own (download, release notes,
+                # engineering): its foot is the address alone, and it invites to nothing.
+                self.assertRegex(shown[3], r"^nulavio\.net(/en)?$")
+                self.assertNotRegex(" ".join(shown).lower(), r"waitlist|lista de espera|protegido|protected")
+        # The sizes the template's comment and the brand guidelines give for the texts.
+        sizes = sorted(int(v) for v in re.findall(r"font-size: (\d+)px", template))
+        self.assertEqual(sizes, [34, 36, 56])
+        self.assertRegex(template, r'font-family: "Noto Sans", Inter,', "the face the committed pictures are set in first")
+        tokens = json.dumps(json.loads((ROOT / "docs/brand/tokens.json").read_text(encoding="utf-8"))).upper()
+        colours = set(re.findall(r"#[0-9A-Fa-f]{6}\b", template))
+        self.assertGreaterEqual(len(colours), 4)
+        for colour in colours:
+            self.assertIn(f'"{colour.upper()}"', tokens, f"{colour} in the template is not a brand token")
 
     def test_waitlist_forms_post_to_this_origin(self):
         accepted = re.search(r"PLATFORMS = new Set\(\[(.*?)\]\)", WORKER.read_text(encoding="utf-8")).group(1)
@@ -596,7 +1041,7 @@ class SiteTest(unittest.TestCase):
             tree = self.tree(page)
             forms = tree.all("form")
             with self.subTest(page=page):
-                self.assertEqual(len(forms), 2 if page in LANDING else 1)  # the landing asks twice; nothing leaves by address
+                self.assertEqual(len(forms), 1)  # one form a page (the landing's hero links to it); nothing leaves by address
                 labelled = {n.attrs.get("for") for n in tree.all("label")}
                 for form in forms:
                     self.assertEqual((form.attrs.get("action"), form.attrs.get("method")), ("/api/waitlist", "post"))
@@ -628,9 +1073,465 @@ class SiteTest(unittest.TestCase):
                 ids = {n.attrs.get("id") for n in tree.all()}
                 self.assertLessEqual({"data", "leave"}, ids, "what is kept and how to leave, linked from the landing")
                 self.assertIn("SHA-256", self.read(page), "what is kept names the fingerprint of the link")
-        css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
+        css = (ROOT / "site" / "waitlist.css").read_text(encoding="utf-8")
         self.assertRegex(css, r"\.notice \{[^}]*display: none", "a message shows only when its fragment is the target")
         self.assertIn(".notice:target", css)
+        # The four pages keep the look they had with main's landing.css, which this sheet was cut from: its column,
+        # its bold headings, its lead and the pressed button's 1 px (OpenCodeReview round 4 on #890; their
+        # computed styles at 1280 and 390 px, light and dark, equal those of main's build).
+        for kept in (
+            "--page: 75rem;",
+            "h1 {\n  font-size: clamp(2.625rem, 1.35rem + 5.6vw, 4.75rem);\n  font-weight: 700;\n  line-height: 1.02;\n"
+            "  letter-spacing: -0.035em;\n}",
+            "h2 {\n  font-size: clamp(1.875rem, 1.4rem + 2.1vw, 2.875rem);\n  font-weight: 700;\n  line-height: 1.08;\n"
+            "  letter-spacing: -0.025em;\n}",
+            "font-size: 1.125rem;\n  line-height: 1.5;\n}",
+            ".lead { font-size: 1.3125rem; }",
+            ".btn:active { transform: translateY(1px); }",
+        ):
+            self.assertIn(kept, css)
+        self.assertNotIn(".btn-primary:active", css, "main's pressed primary button only moves")
+
+    def test_pictures_shown_at_their_real_size_keep_their_pixels_inside_the_hairline(self):
+        # The pages size every box with its border (border-box); a capture shown at its real size would lose 2 px
+        # of its width to its hairline and be scaled. A scene's detail (on the engineering pages since the scenes
+        # moved there) has its frame outside; the landing's Guard review sits in a box 2 px wider than it is.
+        # The bands of the old landing (".bands img") are gone: the landing's bands have no frame.
+        css = (ROOT / "site" / "site.css").read_text(encoding="utf-8")
+        rule = re.search(r"(?m)^" + re.escape(".detail .shot") + r" \{([^}]*)\}", css)
+        self.assertIsNotNone(rule)
+        self.assertIn("box-sizing: content-box", rule.group(1))
+        self.assertIn("max-width: calc(100% - 2px)", rule.group(1), "and the frame still fits a narrow page")
+        landing = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
+        manifest = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))
+        widths = {f["width"] // f["scale"] for f in manifest["files"] if f["file"].startswith("guard-top-narrow-")}
+        self.assertEqual(len(widths), 1)
+        self.assertIn(f".guard-plate picture {{ display: block; width: {widths.pop() + 2}px; max-width: 100%; }}", landing)
+        self.assertRegex(landing, r"\.guard-plate img \{\s*width: 100%;[^}]*border: 1px solid")
+
+    def test_no_landing_capture_is_drawn_wider_than_its_true_size(self):
+        # site/AGENTS.md: a capture is never enlarged. A rule that sets a capture box's width replaces the width of
+        # the rules before it, and a percentage grows with the box, so the bound sits in the same rule: a width in
+        # px, a min() that ends in px, or a max-width in px, no larger than the capture's true size (its pixels over
+        # its scale; the Guard review's box adds its 1 px hairline on each side). The Guard capture below 760 px
+        # once took `width: 100%` alone and was drawn up to 1.62 times its size between 500 and 759 px.
+        files = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))["files"]
+
+        def true_width(prefix: str) -> float:
+            widths = {f["width"] / f["scale"] for f in files if f["file"].startswith(prefix)}
+            self.assertEqual(len(widths), 1, prefix)
+            return widths.pop()
+
+        caps = {
+            ".guard-plate picture": {"": true_width("guard-top-narrow-") + 2},
+            # Below 520 px the <source> is the corner crop (index.html), so the bound there is the corner's.
+            ".hero-shot picture": {"": true_width("window-pt-BR-"), "@media (width < 520px)": true_width("window-corner-")},
+        }
+        self.assertEqual(true_width("window-pt-BR-"), true_width("window-en-US-"))
+        for page in LANDING:
+            self.assertIn('<source media="(width < 520px)" srcset="/assets/shots/window-corner-', self.read(page))
+        seen = set()
+        for media, selector, decls in css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8")):
+            for sel in (s.strip() for s in selector.split(",")):
+                if sel in caps and ("width" in decls or "max-width" in decls):
+                    bounds = [b for b in (css_px_bound(decls.get(k, "")) for k in ("width", "max-width")) if b is not None]
+                    with self.subTest(media=media, rule=sel, decls=decls):
+                        self.assertTrue(bounds, "a width with no bound in px in its own rule")
+                        self.assertLessEqual(min(bounds), caps[sel].get(media, caps[sel][""]))
+                    seen.add((media, sel))
+                elif re.search(r"(^|\s)img$", sel) and "width" in decls and sel != ".brand img":
+                    # A capture's own <img> fills its bounded box or keeps its own size.
+                    with self.subTest(media=media, rule=sel, decls=decls):
+                        self.assertIn(decls["width"], ("100%", "auto"))
+                        if decls["width"] == "100%":
+                            self.assertIn(sel.replace(" img", " picture"), caps)
+        required = {(media, selector) for selector, media_caps in caps.items() for media in media_caps}
+        required.add(("@media (max-width: 759px)", ".guard-plate picture"))
+        self.assertFalse(required - seen, required - seen)
+
+    def test_landing_text_link_underline_contrasts_with_the_stages(self):
+        rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        decoration = next(d for m, s, d in rules if not m and s == ".text-link")
+        self.assertEqual(decoration["text-decoration"], "underline")
+        match = re.fullmatch(r"var\((--nv-color-[\w-]+)\)", decoration["text-decoration-color"])
+        self.assertIsNotNone(match, "the underline uses an opaque semantic token")
+        foreground = match.group(1)
+        light, dark = tokens((ROOT / "browser" / "startpage" / "tokens.css").read_text(encoding="utf-8"))
+        for scheme, values in (("light", light), ("dark", dark)):
+            for background in ("ambience-from", "ambience-to"):
+                with self.subTest(scheme=scheme, background=background):
+                    self.assertGreaterEqual(ratio(values[foreground], values[f"--nv-color-{background}"]), 3)
+
+    def test_the_stacked_heros_floor_falls_under_a_row_line_at_every_width(self):
+        # From 520 to 1099 px the stacked hero's floor follows the window's width, so it cuts the capture at a
+        # fixed height of it: just under one of the statement's row lines, never through a row. The lines of the
+        # capture of 2026-11-30 are at 420, 460, 500, 540 and 580 css px in both languages (rows of 40 px; the
+        # text of a row starts 10 px under its line); a new capture checks these again. A flat 300 px floor from
+        # 600 to 959 px crossed a row at about one width in three (#1125).
+        width = {f["width"] / f["scale"] for f in json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))["files"]
+                 if re.fullmatch(r"window-(pt-BR|en-US)-(light|dark)\.webp", f["file"])}  # fmt: skip
+        self.assertEqual(width, {1366})
+        floors, rules = {}, css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        for media, selector, decls in rules:
+            if selector == ".hero-shot" and (match := re.search(r"\* (0\.\d+)\)$", decls.get("height", ""))):
+                self.assertNotIn(media, floors)
+                floors[media] = (float(match.group(1)) * 1366, decls["height"])
+        for media, (cut, _) in floors.items():
+            with self.subTest(media=media, cut=cut):
+                self.assertTrue(any(line + 0.5 <= cut <= line + 3 for line in range(420, 581, 40)))
+
+        # The ranges leave no width between 520 and 1099 px to the flat floor, and none to two rules.
+        def span(media: str) -> tuple[int, int]:
+            match = re.fullmatch(r"@media \((\d+)px <= width < (\d+)px\)", media)
+            self.assertIsNotNone(match, f"{media} must cover all fractional widths up to its upper bound")
+            return int(match[1]), int(match[2])
+
+        spans = sorted((span(media), cut, height) for media, (cut, height) in floors.items())
+        self.assertEqual([bounds for bounds, _, _ in spans], [(520, 660), (660, 720), (720, 800), (800, 960), (960, 1100)])
+        # Below 960 px the floor reads the column's width, not 100vw, which a classic scrollbar widens by 15 px.
+        contained = [
+            span(media)
+            for media, selector, declarations in rules
+            if selector == ".hero-water-inner" and declarations == {"container-type": "inline-size"}
+        ]
+        self.assertEqual(contained, [(520, 960)])
+        for bounds, _, height in spans[:-1]:
+            with self.subTest(bounds=bounds):
+                self.assertRegex(height, r"^calc\(\(100cqw \+ var\(--gutter\)\) / 0\.7525 \* 0\.\d+\)$")
+        # Keep every cut on the same row line, including the whole-pixel controls.
+        self.assertEqual([round(cut) for _, cut, _ in spans], [541, 501, 461, 421, 421])
+
+    def test_the_heros_floor_beside_the_copy_is_a_row_line_of_the_window(self):
+        # From 1100 px the window stands beside the copy and the stage's floor cuts it. The stage's height was the
+        # viewport's (33vw between 380 and 470 px) while the window's width follows its column, so the floor
+        # crossed a row of the statement at many widths (#1125). Now a box as wide as the window, and as tall as
+        # the capture down to one of its row lines, sets the height.
+        rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        wide = "@media (min-width: 1100px) and (min-width: 68.75em)"
+        picture = next(d for m, s, d in rules if not m and s == ".hero-shot picture")
+        box = [d for m, s, d in rules if s == ".hero-shot::before"]
+        self.assertEqual(
+            box, [{"content": '""', "display": "block", "width": picture["width"], "aspect-ratio": "1366 / var(--floor)"}]
+        )
+        self.assertIn((wide, ".hero-shot::before", box[0]), rules)
+        # The box and the picture read the same --shown, set on their parent, which may not grow to hold the box.
+        shot = next(d for m, s, d in rules if not m and s == ".hero-shot")
+        self.assertIn("--shown", shot)
+        self.assertNotIn("--shown", picture)
+        wide_shot = next(d for m, s, d in rules if m == wide and s == ".hero-shot")
+        self.assertEqual(wide_shot["min-width"], "0")
+        # A tall translation or a large default font can make the copy taller than the crop.
+        self.assertEqual(wide_shot.get("align-self"), "end")
+        # A height override must be confined to a stacked layout, including large default fonts.
+        for media, selector, decls in rules:
+            if selector not in (".hero-water-inner", ".hero-water", ".hero-shot") or not {"height", "min-height"}.intersection(
+                decls
+            ):
+                continue
+            with self.subTest(media=media, selector=selector):
+                if media in ("@media (width < 1100px), (width < 68.75em)", "@media (width >= 1100px) and (width < 68.75em)"):
+                    continue
+                bounded = re.fullmatch(r"@media \((?:\d+px <= )?width < (\d+)px\)", media)
+                self.assertIsNotNone(bounded, media)
+                self.assertLessEqual(int(bounded[1]), 1100)
+        # The line moves up as the window grows, always to 1 px under a row line (see the test above).
+        floors = [(int(re.match(r"@media \(min-width: (\d+)px\)", m).group(1)), int(d["--floor"]))
+                  for m, s, d in rules if s == ".hero-shot" and "--floor" in d]  # fmt: skip
+        self.assertEqual(floors[0][0], 1100)
+        self.assertEqual(floors, sorted(floors, key=lambda f: (f[0], -f[1])))
+        self.assertEqual(len({low for low, _ in floors}), len(floors))
+        self.assertEqual([cut for _, cut in floors], sorted({cut for _, cut in floors}, reverse=True))
+        for low, cut in floors:
+            with self.subTest(low=low, cut=cut):
+                self.assertIn(cut - 1, range(420, 701, 40))
+
+    def test_no_scene_still_is_drawn_wider_than_its_true_size(self):
+        # The engineering pages' scene stills: the narrow one (448 css px) is chosen below 47.9375rem and the wide
+        # one (800 css px) above. `width: 100%` alone drew the narrow one up to about 1.6 times its size from 480
+        # to 767 px, and a column of 46rem under a larger root font would do the same to the wide one.
+        stills = json.loads((CLIPS / "stills.json").read_text(encoding="utf-8"))["stills"]
+        sizes = {
+            kind: {s["crop_css"]["w"] for name, s in stills.items() if name.endswith(f"-still{suffix}.webp")}
+            for kind, suffix in (("wide", ""), ("narrow", "-narrow"))
+        }
+        self.assertEqual({k: len(v) for k, v in sizes.items()}, {"wide": 1, "narrow": 1})
+        narrow_media = "@media (max-width: 47.9375rem)"
+        for page in DOCUMENT:
+            self.assertIn('<source media="(max-width: 47.9375rem)" srcset="/assets/clips/', self.read(page))
+        bounds = {}
+        for media, selector, decls in css_rules((ROOT / "site" / "site.css").read_text(encoding="utf-8")):
+            if ".scene picture .shot" in (s.strip() for s in selector.split(",")):
+                for key in ("width", "max-width"):
+                    if (bound := css_px_bound(decls.get(key, ""))) is not None:
+                        bounds[media] = min(bound, bounds.get(media, bound))
+        self.assertLessEqual(bounds.get("", 1e9), sizes["wide"].pop())
+        self.assertLessEqual(bounds.get(narrow_media, 1e9), sizes["narrow"].pop())
+
+    def test_the_landing_has_one_column_sized_in_rem_and_it_is_the_heros_text(self):
+        # The old landing capped the columns it sized in rem (".hero-grid", ".feature", ".scene": min(<n>rem, <n>%)),
+        # so that a reader whose own style sheet makes the rem larger still had room for the text beside them.
+        # Those layouts are gone, and this test does not carry the rule over: it only keeps a column sized in rem
+        # from coming back unseen. Today the one such track is the hero's text column, which gives the room to
+        # the text (the window beside it takes what is left); every other track is a share of its row, or a label
+        # column in em.
+        css = (ROOT / "site" / "landing.css").read_text(encoding="utf-8")
+        tracks = re.findall(r"grid-template-columns: ([^;]+);", css)
+        self.assertGreater(len(tracks), 10)
+        fixed = [t for t in tracks if re.search(r"\d(rem|px|vw|ch)\b", t)]
+        self.assertEqual(fixed, ["minmax(0, clamp(25.5rem, 34vw, 30rem)) 1fr"])
+        for track in tracks:
+            if track not in fixed:
+                self.assertRegex(track, r"^((repeat\(\d+, )?minmax\(0, \d*fr\)\)?|auto|[\d.]+em)( (minmax\(0, \d+fr\)))*$", track)
+
+    def test_larger_reader_fonts_stack_text_layouts_before_the_capture_needs_to_change(self):
+        rules = css_rules((ROOT / "site" / "landing.css").read_text(encoding="utf-8"))
+        for media, selector in (
+            ("@media (width < 1100px), (width < 68.75em)", ".hero-water-inner"),
+            ("@media (width < 64em)", ".features"),
+            ("@container (width < 15rem)", ".figures"),
+            ("@container (width < 35rem)", ".lanes .own"),
+            ("@media (width < 20em)", "ul.unlock"),
+        ):
+            with self.subTest(selector=selector):
+                tracks = [d["grid-template-columns"] for m, s, d in rules if (m, s) == (media, selector)]
+                self.assertEqual(tracks, ["minmax(0, 1fr)"])
+        # Check every grid override for the hero, including any rule later in the cascade.
+        hero_tracks = [
+            (m, d["grid-template-columns"]) for m, s, d in rules if s == ".hero-water-inner" and "grid-template-columns" in d
+        ]
+        self.assertEqual(
+            hero_tracks,
+            [
+                ("", "minmax(0, clamp(25.5rem, 34vw, 30rem)) 1fr"),
+                ("@media (width < 1100px), (width < 68.75em)", "minmax(0, 1fr)"),
+            ],
+        )
+        # After the text breakpoint stacks a true-size capture, keep the floor below a row.
+        wide_stacked = "@media (width >= 1100px) and (width < 68.75em)"
+        self.assertIn((wide_stacked, ".hero-shot", {"height": "421px"}), rules)
+
+    def test_the_landing_carries_only_attributes_html_knows(self):
+        """A value written where an attribute belongs (a generator's `None` once sat in a <details> tag as an
+        attribute named "none") still parses; only a list of the names the landing may use catches it."""
+        known = {
+            "action", "alt", "autocapitalize", "autocomplete", "charset", "class", "content", "cx", "cy", "fetchpriority",
+            "fill", "fill-opacity", "focusable", "for", "height", "href", "hreflang", "id", "itemid", "itemprop", "itemscope",
+            "itemtype", "lang", "loading", "maxlength", "media", "method", "name", "open", "property", "r", "rel",
+            "required", "role", "scope", "spellcheck", "src", "srcset", "tabindex", "type", "value", "viewbox", "width",
+        }  # fmt: skip
+        for page in LANDING:
+            names = {name for n in self.tree(page).all() for name in n.attrs}
+            unknown = {n for n in names - known if not re.fullmatch(r"(aria|data)-[a-z]+(-[a-z]+)*", n)}
+            with self.subTest(page=page):
+                self.assertEqual(unknown, set())
+
+    def test_the_landing_keeps_lists_wordmarks_and_the_guards_words_for_every_reader(self):
+        """OpenCodeReview round 4 on #890: what a reader of the landing gets beside its look."""
+        manifest = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        c13 = next(line for line in claims.splitlines() if line.startswith("| C13 |")).split(" | ")
+        undo = {
+            "en-US": "You keep each one, or undo it where Guard can.",
+            "pt-BR": "Você mantém cada uma, ou desfaz quando o Guard consegue.",
+        }
+        for page, locale in LANDING.items():
+            tree = self.tree(page)
+            with self.subTest(page=page):
+                # WebKit drops the list role of a list styled without markers: the cards' lists say it themselves.
+                for node in tree.all():
+                    if node.tag in ("ul", "ol") and any("feature" in a.classes() for a in iter_parents(node)):
+                        self.assertEqual(node.attrs.get("role"), "list", node.attrs)
+                # The wordmark is drawn for the dark stages; a light forced-colours palette repaints the stage, not
+                # the picture, so it gets the dark-ink lockup there.
+                for link in (n for n in tree.all("a") if "brand" in n.classes()):
+                    sources = [n for n in link.walk() if n.tag == "source"]
+                    self.assertEqual(
+                        [(s.attrs.get("media"), s.attrs.get("srcset")) for s in sources],
+                        [("(forced-colors: active) and (prefers-color-scheme: light)", "/assets/nulavio-lockup-horizontal.svg")],
+                    )
+                # Guard undoes some changes and only shows others (user.js, a native-messaging manifest): the card
+                # says what the claims sheet says (C13), not that every change can be undone.
+                guard = next(n for n in tree.all("section") if n.attrs.get("id") == "guard")
+                said = " ".join(guard.text().split())
+                self.assertIn(undo[locale], said)
+                self.assertIn(undo[locale][:-1], c13[1] if locale == "en-US" else c13[2])  # C13 goes on: «…: <the list>»
+                self.assertNotRegex(said, r"(?i)decide whether to undo|decide se desfaz")
+                # The plate's floor hides the first finding (its title is the cut's last 50 px): the alt text says
+                # what the page shows, not that finding.
+                img = next(n for n in guard.walk() if n.tag == "img")
+                self.assertNotIn(manifest["figures"]["fig-5"][locale]["cards"][0], img.attrs["alt"])
+
+    def test_the_landing_is_short_and_says_alfa_in_portuguese(self):
+        """The maintainer's decisions of 2026-11-28 and 2026-11-30 on the landing (#173), as far as a test can
+        read them: its sections and their order, one idea a card, and the Portuguese spelling."""
+        order = ["main", "hero", "hero-h", "features", "protect", "protect-h", "profiles", "profiles-h", "vault", "vault-h",
+                 "guard", "guard-h", "ai", "ai-h", "compare", "compare-h", "faq", "faq-h", "faq-anonymity", "faq-price",
+                 "join", "join-h", "join-email", "join-os"]  # fmt: skip
+        for page in LANDING:
+            tree = self.tree(page)
+            with self.subTest(page=page):
+                self.assertEqual([n.attrs["id"] for n in tree.all() if "id" in n.attrs], order)
+                features = [n for n in tree.all("section") if "feature" in n.classes()]
+                self.assertEqual(len(features), 5)
+                for feature in features:
+                    # A number, a heading, at most one sentence of its own, one visual, the fine line.
+                    self.assertEqual(len([n for n in feature.walk() if n.tag == "h2"]), 1, feature.attrs)
+                    self.assertEqual(len([n for n in feature.walk() if "plate" in n.classes()]), 1, feature.attrs)
+                # The assistant's line left card 05 for the engineering page; the card names agents only.
+                ai = next(n for n in features if n.attrs.get("id") == "ai")
+                self.assertEqual([n for n in ai.walk() if "caption" in n.classes()], [])
+                self.assertNotRegex(ai.text(), r"(?i)\bassistente\b|\bassistant\b")
+                # No strip of links under the hero, and the comparison keeps four rows: the full table is on the
+                # engineering page, which the landing links to.
+                self.assertEqual([n for n in tree.all("nav") if "index" in n.classes()], [])
+                body = next(n for n in tree.all("table")[0].walk() if n.tag == "tbody")
+                self.assertEqual(len([n for n in body.walk() if n.tag == "tr"]), 4)
+        pt = self.read("index.html")
+        self.assertNotRegex(pt, r"(?i)alpha", "the Portuguese page spells it alfa, in its text and in its head")
+        tree = self.tree("index.html")
+        self.assertTrue(next(n for n in tree.all("p") if "eyebrow" in n.classes()).text().startswith("Alfa "))
+        self.assertTrue(next(n for n in tree.all("title")).text().endswith("· Alfa"))
+        self.assertEqual(pt.count("versão alfa"), 3, "the description, and its copies for link previews")
+        self.assertIn("Alfa: mantenha outro navegador instalado.", pt)
+        # The full comparison is where the landing says it is, with the row that left the landing, and so is
+        # how the captures were made.
+        for page, row, assistant in (
+            ("engenharia/index.html", "Proteção contra impressão digital",
+             "O assistente usa o serviço de IA que você preferir, até um modelo rodando no seu computador."),
+            ("en/engineering/index.html", "Fingerprinting protection",
+             "The assistant uses the AI service you prefer, even a model running on your own computer."),
+        ):  # fmt: skip
+            tree = self.tree(page)
+            # Card 05's assistant line, moved verbatim into the AI section (D11).
+            ai = next(n for n in tree.all("section") if n.attrs.get("id") == "ai")
+            self.assertIn(assistant, [n.text() for n in ai.walk() if n.tag == "p"])
+            section = next(n for n in tree.all("section") if n.attrs.get("id") == "comparison")
+            (table,) = [n for n in section.walk() if n.tag == "table"]
+            columns = [n.text().strip() for n in table.walk() if n.tag == "th" and n.attrs.get("scope") == "col"]
+            self.assertEqual(columns[1:], ["Nulavio", "Brave", "LibreWolf", "Mullvad Browser", "Tor Browser"])
+            rows = [n for n in table.walk() if n.tag == "tr" and any(c.tag == "td" for c in n.children if isinstance(c, Node))]
+            self.assertIn(row, [next(c.text() for c in r.children if isinstance(c, Node) and c.tag == "th") for r in rows])
+            for r in rows:
+                cells = [c for c in r.children if isinstance(c, Node) and c.tag == "td"]
+                self.assertEqual(len(cells), 5, r.text())
+                self.assertTrue(all(c.text().strip() for c in cells))
+            self.assertRegex(section.text(), r"(novembro de|November) 20\d\d")
+            captures = next(n for n in tree.all("section") if n.attrs.get("id") == "captures")
+            self.assertRegex(captures.text(), r"ban(co|k)\.example")
+            self.assertIn("RFC 2606", captures.text())
+
+    def test_the_ai_card_says_what_is_the_default_and_what_full_control_leaves_closed(self):
+        """#1147: card 05 said an agent's own profile and Full control with no limit. The AI Workspace is the default
+        (an agent given one of the user's profiles works in the user's sessions there), and the browser's internal
+        pages stay closed at every level (policy.PRESETS["full_control"]); the claims sheet (C15) says both."""
+        said = {
+            "en-US": ("By default each agent works in a profile of its own, away from your logins",
+                      "it enters one of your profiles only if you allow it",
+                      "The browser's internal pages stay closed to every agent"),
+            "pt-BR": ("Por padrão, cada agente trabalha num perfil próprio, longe dos seus logins",
+                      "ele só entra num perfil seu se você liberar",
+                      "As páginas internas do navegador continuam fechadas para qualquer agente"),
+        }  # fmt: skip
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        c15 = next(line for line in claims.splitlines() if line.startswith("| C15 |")).split(" | ")
+        for page, locale in LANDING.items():
+            with self.subTest(page=page):
+                ai = next(n for n in self.tree(page).all("section") if n.attrs.get("id") == "ai")
+                default, given, closed = said[locale]
+                texts = [" ".join(n.text().split()) for n in ai.walk() if n.tag == "p"]
+                # The default and its exception are one sentence, and the limit is in the fine line.
+                self.assertTrue(any(default in t and given in t for t in texts), texts)
+                fine = " ".join(next(n for n in ai.walk() if "fine" in n.classes()).text().split())
+                self.assertIn(closed, fine)
+                # The sheet's sentence carries the same limit (its own words for the profile; the fine line's, whole).
+                self.assertIn(closed[0].lower() + closed[1:], c15[1] if locale == "en-US" else c15[2])
+        # The two sentences that said more than the Bridge does are on no page, with or without the default in front.
+        for path in sorted(self.out.rglob("*.html")):
+            page = " ".join(path.read_text(encoding="utf-8").split())
+            with self.subTest(page=str(path.relative_to(self.out))):
+                self.assertNotRegex(page, r"(?i)faz o que você faria|does what you would do")
+                self.assertNotRegex(page, r"(?<!Por padrão, )[Cc]ada agente trabalha num perfil próprio")
+                self.assertNotRegex(page, r"(?<!By default )[Ee]ach agent works in a profile of its own")
+
+    def test_claims_on_encryption_fingerprinting_and_the_phone_stay_within_the_sheet(self):
+        """#1122: only a protected profile is encrypted, and the system login leaves the key to the keyring (C09).
+        #1123: Mullvad Browser and Tor Browser aim to make their users look alike; no page promises it of everyone.
+        #1124: the release carries the signed Companion APK, and its check on a real phone is #227."""
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        c09 = next(line for line in claims.splitlines() if line.startswith("| C09 |")).split(" | ")
+        keyring = {"en-US": "If you choose the system login as a way to open it", "pt-BR": "Se você escolher o login do sistema"}
+        for page, locale in LANDING.items():
+            with self.subTest(page=page):
+                tree = self.tree(page)
+                lead = " ".join(next(n for n in tree.all("p") if "lead" in n.classes()).text().split())
+                self.assertRegex(lead, r"cifra no disco os perfis que você protege|encrypts the profiles you protect")
+                vault = next(n for n in tree.all("section") if n.attrs.get("id") == "vault")
+                fine = " ".join(next(n for n in vault.walk() if "fine" in n.classes()).text().split())
+                # The fine line carries C09's sentence on the system login, whole, with the empty keyring (U-T1).
+                empty = {
+                    "en-US": "no password at all if the keyring's password is empty or automatic login leaves it unprotected",
+                    "pt-BR": "sem senha nenhuma se a senha do chaveiro for vazia ou o login automático o deixar desprotegido",
+                }
+                self.assertIn(empty[locale], fine)
+                sentence = next(s for s in re.split(r"(?<=\.) ", c09[1 if locale == "en-US" else 2]) if keyring[locale] in s)
+                self.assertIn(sentence[0].lower() + sentence[1:], fine)
+                # #1187: the opening promises no more than its fine line: a copy is read with one of the ways to open it.
+                taken = {"en-US": "takes the laptop", "pt-BR": "levar o notebook"}[locale]
+                opening = next(" ".join(n.text().split()) for n in vault.walk() if n.tag == "p" and taken in n.text())
+                qualified = {"en-US": "or other files without one of its ways to open it.",
+                             "pt-BR": "nem os outros arquivos dele sem uma das formas de abri-lo."}  # fmt: skip
+                self.assertTrue(opening.endswith(qualified[locale]), opening)
+        # #1188: Mullvad's and Tor's "strongest" ranks PrivacyTests.org's published browsers, not Nulavio's
+        # results, which were measured apart: both cells name that source, its edition and the score.
+        published = json.loads((ROOT / "tests" / "fixtures" / "privacytests" / "published.json").read_text(encoding="utf-8"))
+        passed = {b["id"]: 0 for b in published["browsers"]}
+        for cells_of_probe in published["rows"].values():
+            for browser, cell in cells_of_probe.items():
+                passed[browser] += cell["verdict"] == "passed"
+        issue, probes, top = published["issue"], len(published["rows"]), max(passed.values())  # rows: the tests on its page
+        # Both cells claim the top score: they hold while Mullvad and Tor are among the leaders, also tied with another.
+        self.assertLessEqual({"mullvad", "tor"}, {b for b, n in passed.items() if n == top})
+        for page, locale in DOCUMENT.items():
+            with self.subTest(page=page, row="fingerprinting"):
+                section = next(n for n in self.tree(page).all("section") if n.attrs.get("id") == "comparison")
+                criterion = {"en-US": "Fingerprinting protection", "pt-BR": "Proteção contra impressão digital"}[locale]
+                rows = [[c for c in r.children if isinstance(c, Node)] for r in section.walk() if r.tag == "tr"]
+                (row,) = [r for r in rows if any(c.tag == "th" and c.text() == criterion for c in r)]
+                cells = [" ".join(c.text().split()) for c in row if c.tag == "td"]
+                # The edition and the score come from the fixture the comparison page shows: a refresh that moves
+                # either fails here until the cells say so (one that drops Mullvad or Tor from the top fails above).
+                scoped = {
+                    "en-US": f"The strongest in PrivacyTests.org's No. {issue}: {top} of the {probes} fingerprinting tests "
+                    "shown there; designed so that its users look alike",
+                    "pt-BR": f"A mais forte na edição nº {issue} do PrivacyTests.org: {top} dos {probes} testes de impressão "
+                    "digital mostrados lá; feito para que os usuários se pareçam",
+                }
+                self.assertEqual(cells[3:], [scoped[locale]] * 2)
+                self.assertNotRegex(" ".join(self.read(page).split()), r"A mais forte:|The strongest:")
+        shipped = (build_site.release_values(ROOT) or {}).get("companion") == "on"
+        for page in [*LANDING, *DOCUMENT]:
+            text = " ".join(self.read(page).split())
+            with self.subTest(page=page):
+                self.assertNotRegex(text, r"(?i)cifra seus perfis|encrypts your profiles")
+                self.assertNotRegex(text, r"(?i)separados e cifrados|kept apart and encrypted")
+                self.assertNotRegex(text, r"(?i)todos parecem iguais|everyone looks alike|igual a todos|identical to every")
+                if shipped:
+                    self.assertNotRegex(text, r"(?i)ainda não pode ser baixado|cannot be downloaded yet")
+                    self.assertNotRegex(text, r"(?i)ainda não testado num aparelho|not yet tested on a device")
+        # The engineering pages are not built from release.json's companion_apk: they date the claim to the
+        # releases that carried the APK (160.0-0.5 on), never point at the download page, which can omit it.
+        for page in DOCUMENT:
+            text = " ".join(self.read(page).split())
+            with self.subTest(page=page, apk="dated"):
+                self.assertNotRegex(text, r"(?i)como diz a página de download|as the download page says")
+                self.assertNotRegex(text, r"(?i)the alpha's release carries|vem na versão alpha")
+                self.assertRegex(text, r"toda versão alpha desde a 160\.0-0\.5|every alpha release since 160\.0-0\.5")
+        # The landing keeps the phone "coming soon" until #227 closes (C11); the engineering pages say what ships.
+        for page in DOCUMENT:
+            if shipped:
+                text = " ".join(self.read(page).split())
+                self.assertNotRegex(text, r"(?i)celular e chave FIDO2 em breve|phone and FIDO2 key coming soon")
+                self.assertIn("#227", text)
 
     def test_the_link_page_is_one_form_that_posts_to_its_own_address(self):
         """What a sign-up is answered with: the worker serves it with the key in the address (?k=…), and
@@ -661,7 +1562,7 @@ class SiteTest(unittest.TestCase):
                     [n.classes() >= {"notice-on"} for n in shown], [True], "its message does not wait for a fragment"
                 )
                 self.assertIn("mailto:security@nulavio.net", html, "what to do when the link is lost")
-        self.assertRegex((ROOT / "site" / "landing.css").read_text(encoding="utf-8"), r"\.notice-on \{ display: block; \}")
+        self.assertRegex((ROOT / "site" / "waitlist.css").read_text(encoding="utf-8"), r"\.notice-on \{ display: block; \}")
 
     def test_only_the_api_and_the_link_pages_reach_the_worker(self):
         routes = json.loads((self.out / "_routes.json").read_text(encoding="utf-8"))
@@ -701,6 +1602,52 @@ class SiteTest(unittest.TestCase):
                 self.assertIn(f" {reached} ", text)
                 self.assertIn(SITE_RUN.name, text)
 
+    def test_no_control_fades_for_whoever_asked_for_less_motion(self):
+        """Main's landing.css, which styled the waitlist pages too, switched the buttons' and the fields' transitions
+        off under reduced motion; waitlist.css, cut from it, had left the colour fades on (OpenCodeReview round 6
+        on #890). Every transition is now opted into, as every animation is."""
+        for sheet in build_site.STYLESHEETS:
+            css = (ROOT / "site" / sheet).read_text(encoding="utf-8")
+            for media, selector, declarations in css_rules(css):
+                if any(name.startswith("transition") for name in declarations):
+                    with self.subTest(sheet=sheet, selector=selector):
+                        self.assertIn("(prefers-reduced-motion: no-preference)", media)
+        waitlist = css_rules((ROOT / "site" / "waitlist.css").read_text(encoding="utf-8"))
+        faded = {s for media, s, d in waitlist if "transition" in d and "no-preference" in media}
+        self.assertEqual(faded, {".btn", ".field"}, "and whoever did not ask for less keeps main's two fades")
+
+    def test_full_comparison_keeps_its_row_labels_wherever_it_scrolls(self):
+        """On main's landing the comparison's first column was pinned at every width. Moved to the engineering pages,
+        it was pinned only under 48rem, while its five 9.5rem columns and 9rem label overflow the column under
+        59.5rem (OpenCodeReview round 6 on #890): from 768 to 951 px the criteria scrolled away from their values.
+        Very narrow table regions are the intentional exception: pinned labels can obscure all values (#1091)."""
+        rules = css_rules((ROOT / "site" / "site.css").read_text(encoding="utf-8"))
+        pinned = [d for media, selector, d in rules if media == "" and selector == ".cmp tbody th, .cmp thead th:first-child"]
+        self.assertEqual(len(pinned), 1, "pinned outside any media query")
+        self.assertEqual((pinned[0].get("position"), pinned[0].get("left")), ("sticky", "0"))
+        self.assertIn(
+            ("@container (width < 17rem)", ".table-scroll :is(tbody th, thead th:first-child)", {"position": "static"}), rules
+        )
+        hint = [media for media, selector, d in rules if selector == "#comparison .scroll-hint" and d.get("display") == "block"]
+        self.assertEqual(hint, ["@media (max-width: 59.4375rem)"], "the hint shows over the widths where it overflows")
+        for page in ("engenharia/index.html", "en/engineering/index.html"):
+            section = next(n for n in self.tree(page).all("section") if n.attrs.get("id") == "comparison")
+            classes = [sorted(n.classes()) for n in section.walk() if n.tag in ("table", "p")]
+            with self.subTest(page=page):
+                self.assertIn(["cmp"], classes)
+                self.assertIn(["scroll-hint"], classes)
+
+    def test_full_comparison_releases_its_screen_widths_in_print(self):
+        rules = css_rules(self.read("assets/site.css"))
+        printed = {selector: declarations for media, selector, declarations in rules if media == "@media print"}
+        self.assertEqual(printed.get(".cmp", {}).get("min-width"), "0")
+        self.assertEqual(printed.get(".cmp", {}).get("table-layout"), "fixed")
+        cells = printed.get(".cmp td, .cmp th[scope]", {})
+        self.assertEqual(cells.get("min-width"), "0")
+        self.assertEqual(cells.get("width"), "auto")
+        headings = printed.get(".cmp tbody th, .cmp thead th:first-child", {})
+        self.assertEqual(headings.get("position"), "static")
+
     def test_comparison_names_the_browsers_and_its_date(self):
         for page in LANDING:
             tables = self.tree(page).all("table")
@@ -714,6 +1661,79 @@ class SiteTest(unittest.TestCase):
                     self.assertEqual(len(cells), 5, row.text())
                     self.assertTrue(all(c.text().strip() for c in cells), "every cell says something in words, not only an icon")
                 self.assertRegex(self.read(page), r"(novembro de|November) 20\d\d", "the comparison says when it was made")
+
+
+class LinkPreviewTest(unittest.TestCase):
+    """link_preview (#199) reads the head as HTML, as a browser and a network do."""
+
+    HEAD = (
+        '<!doctype html>\n<html lang="en">\n<head>\n<title>Tom &amp; "Jerry"</title>\n{extra}'
+        '<link rel="canonical" href="https://nulavio.net/en/x/">\n'
+        '<link rel="alternate" hreflang="en" href="https://nulavio.net/en/x/">\n{alternate}'
+        "</head>\n<body>\n</body>\n</html>\n"
+    )
+
+    def page(self, extra: str = "", alternate: str = "", description: str = '<meta name="description" content="A page.">\n'):
+        return self.HEAD.format(extra=description + extra, alternate=alternate)
+
+    def card(self, text: str) -> dict[str, str]:
+        return build_site.Discovery(build_site.link_preview(text, "x")).card
+
+    def test_attributes_in_any_order_and_comments_are_html(self):
+        reversed_ = self.page(description='<meta content="A page." name="description">\n')
+        self.assertEqual(self.card(reversed_)["og:description"], "A page.")
+        commented = self.page('<!-- <meta property="og:title" content="old"> -->\n')
+        self.assertEqual(self.card(commented)["og:title"], 'Tom & "Jerry"')
+
+    def test_a_link_to_itself_is_no_translation(self):
+        self.assertNotIn("og:locale:alternate", self.card(self.page()))
+        other = '<link rel="alternate" hreflang="pt-BR" href="https://nulavio.net/x/">\n'
+        self.assertEqual(self.card(self.page(alternate=other))["og:locale:alternate"], "pt_BR")
+
+    def test_a_page_that_writes_its_own_preview_writes_all_of_it(self):
+        with self.assertRaisesRegex(build_site.BuildError, "lacks og:type"):
+            build_site.link_preview(self.page('<meta name="twitter:title" content="Mine">\n'), "x")
+        whole = "".join(f'<meta property="{key}" content="1">\n' for key in build_site.CARD if key.startswith("og:"))
+        whole += "".join(f'<meta name="{key}" content="1">\n' for key in build_site.CARD if key.startswith("twitter:"))
+        text = self.page(whole)
+        self.assertEqual(build_site.link_preview(text, "x"), text)
+        blank = whole.replace('<meta property="og:image" content="1">', '<meta property="og:image" content=" ">')
+        with self.assertRaisesRegex(build_site.BuildError, "lacks og:image$"):
+            build_site.link_preview(self.page(blank), "x")
+
+    def test_a_blank_description_is_no_description(self):
+        with self.assertRaisesRegex(build_site.BuildError, "a description"):
+            build_site.link_preview(self.page(description='<meta name="description" content="  ">\n'), "x")
+
+    def test_a_page_behind_noindex_has_no_preview(self):
+        for robots in ("noindex", "NONE", "NoIndex, follow"):
+            noindex = f'<meta name="robots" content="{robots}">\n'
+            with self.subTest(robots=robots):
+                self.assertEqual(self.card(self.page(noindex)), {})
+                with self.assertRaisesRegex(build_site.BuildError, "behind noindex"):
+                    build_site.link_preview(self.page(noindex + '<meta property="og:title" content="Mine">\n'), "x")
+
+
+@requires_pillow
+class LandingCutsTest(unittest.TestCase):
+    """A cut for the landing is one rectangle of a composed picture, pixel for pixel (#1104: Pillow is required in CI)."""
+
+    def test_each_cut_is_its_rectangle_of_the_whole_picture(self):
+        from PIL import Image
+
+        manifest = json.loads((SHOTS / "manifest.json").read_text(encoding="utf-8"))
+        entries = {f["file"]: f for f in manifest["files"]}
+        cuts = [f for f in manifest["files"] if "cut_of" in f]
+        self.assertTrue(cuts)
+        for entry in cuts:
+            parent = entries[entry["cut_of"]]
+            with self.subTest(cut=entry["file"]):
+                scale, box, origin = entry["scale"], entry["crop_css"], parent["crop_css"] or {"x": 0, "y": 0}
+                left, top = round((box["x"] - origin["x"]) * scale), round((box["y"] - origin["y"]) * scale)
+                whole = Image.open(SHOTS / parent["file"]).convert("RGB")
+                made = Image.open(SHOTS / entry["file"]).convert("RGB")
+                self.assertEqual((made.width, made.height), (entry["width"], entry["height"]))
+                self.assertEqual(made.tobytes(), whole.crop((left, top, left + made.width, top + made.height)).tobytes())
 
 
 @requires_node
@@ -1486,7 +2506,7 @@ def throwaway_key(home: Path) -> tuple[str, str]:
     return fpr, armored
 
 
-@unittest.skipUnless(shutil.which("gpg"), "gpg is not installed")
+@requires_gpg
 class DownloadPagesTest(unittest.TestCase):
     """The download pages appear only for a published release whose key is in the repository."""
 
@@ -1556,6 +2576,11 @@ class DownloadPagesTest(unittest.TestCase):
         sources.write_text(re.sub(r"(?m)^ =\S+$", " =AAAA", sources.read_text(encoding="ascii")), encoding="ascii")
         with self.assertRaises(build_site.BuildError):
             build_site.release_values(src)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme_block = re.search(r"(?m)^\(d=\$\(mktemp -d\) .*?nulavio\)$", readme, re.S).group(0)
+        readme_digest = hashlib.sha256((ROOT / build_site.SOURCES_FILE).read_bytes()).hexdigest()
+        self.assertIn(f"echo '{readme_digest}  nulavio.sources' | sha256sum --check &&", readme_block)
+        readme_block = readme_block.replace("https://nulavio.net/apt/nulavio.sources", on["sources_file"])
         pages = {}
         for name, values in (("off", off), ("on", on)):
             out = self.tmp / f"apt-site-{name}"
@@ -1573,6 +2598,7 @@ class DownloadPagesTest(unittest.TestCase):
                     self.assertNotIn("<!--/apt:", html)
                     self.assertNotIn("\n\n<h3", html)
                 self.assertNotIn("apt update", pages["off"][page])
+                self.assertNotIn("apt-get", pages["off"][page])
                 self.assertNotIn("nulavio.sources", pages["off"][page])
                 self.assertIn("APT", pages["off"][page])  # "not yet: there is no APT repository"
                 on_page = pages["on"][page]
@@ -1580,9 +2606,19 @@ class DownloadPagesTest(unittest.TestCase):
                 self.assertIn("curl -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources", on_page)
                 self.assertNotIn("sudo curl", on_page)
                 self.assertIn(on["sources_sha256"], on_page)
-                self.assertLess(on_page.index("sha256sum nulavio.sources"), on_page.index("sudo install -m 0644 nulavio.sources"))
-                self.assertLess(on_page.index("sudo install -m 0644 nulavio.sources"), on_page.index("sudo apt update"))
-                self.assertIn("sudo apt install nulavio", on_page)
+                # #897: the README's steps (#878), with this release's file and digest. The checksum gates the install
+                # when the block is pasted whole, in a private folder, and a failed refresh stops it too.
+                self.assertIn(readme_block.replace(readme_digest, on["sources_sha256"]), html_module.unescape(on_page))
+                self.assertNotIn("sha256sum nulavio.sources", on_page, "a digest printed for the eye gates nothing")
+                # Every source is refreshed first, tolerating a failure, then Nulavio's alone, strictly (#1084): the page
+                # says why as the README does (OCR rounds 1 and 2 on #1085).
+                readme = "README.pt-BR.md" if build_site.DOWNLOAD_PAGES[page] == "pt-BR" else "README.md"
+                refresh = re.search(
+                    r"(?:The first|Depois, o primeiro) `apt-get update` .*? (?:had before|já tinha)\.",
+                    (ROOT / readme).read_text(encoding="utf-8"),
+                )
+                self.assertIsNotNone(refresh, readme)
+                self.assertIn(refresh.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
                 self.assertIn("sudo apt remove nulavio\nsudo rm /etc/apt/sources.list.d/nulavio.sources", on_page)
                 self.assertNotIn("apt remove", pages["off"][page])
                 self.assertIn("Ubuntu 24.04", on_page)
@@ -1590,6 +2626,86 @@ class DownloadPagesTest(unittest.TestCase):
                 self.assertNotIn("repositório APT</dd>", on_page)
         ids = [[m for m in re.findall(r'id="([^"]+)"', pages["on"][page])] for page in build_site.DOWNLOAD_PAGES]
         self.assertEqual(ids[0], ids[1], "both languages have the same sections")
+
+    def test_the_ubuntu_steps_install_nothing_unless_the_file_checks_out(self):
+        # #897: pasted whole, the steps put nulavio.sources where apt reads it only once its SHA-256 matched, and
+        # install the package only once apt refreshed Nulavio's repository (only that one since #1084, so another
+        # source that fails does not stop the install). Run as bash runs a paste, with curl and sudo faked: curl writes
+        # the file it would download, sudo records what it was asked to do.
+        on = build_site.release_values(self.source("apt-run", "159.0.1-0.1", self.fpr, self.armored, apt=True))
+        served = (self.tmp / "apt-run" / build_site.SOURCES_FILE).read_bytes()
+        out = self.tmp / "apt-run-site"
+        real = build_site.release_values
+        build_site.release_values = lambda src: on
+        try:
+            build_site.build(out)
+        finally:
+            build_site.release_values = real
+
+        # Only the README's block runs (#878), with this release's file and digest: a changed block fails here before
+        # bash sees it (OCR on #914).
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        expected = re.search(r"(?m)^\(d=\$\(mktemp -d\) .*?nulavio\)$", readme, re.S).group(0)
+        expected = re.sub(r"[0-9a-f]{64}", on["sources_sha256"], expected)
+        expected = expected.replace("https://nulavio.net/apt/nulavio.sources", on["sources_file"])
+        # curl and sudo are shell functions, and so are the tools the block needs, which call them by their full
+        # path; PATH finds nothing, so not even `command curl` or `command sudo` reaches the real ones, and nothing is
+        # run from the temporary folder, which may be mounted noexec (OCR on #914).
+        # Made absolute: bash runs in another folder, where a relative PATH entry's tool is not found (OCR on #914).
+        tools = {name: shutil.which(name) for name in ("mktemp", "sha256sum", "cat", "cmp")}
+        bash = shutil.which("bash")
+        if bash is None or None in tools.values():
+            self.skipTest(f"needs bash and {', '.join(tools)}")
+        bash = os.path.abspath(bash)
+        tools = {name: os.path.abspath(target) for name, target in tools.items()}
+
+        def run(page: str, case: str, body: bytes, curl_ok: bool = True, fail: str = "") -> list[str]:
+            work = self.tmp / f"apt-run-{case}-{page.split('/')[0]}"
+            tmpdir = work / "tmp"
+            tmpdir.mkdir(parents=True)
+            (work / "nulavio.sources").write_text("the reader's own file\n", encoding="ascii")
+            served_copy = work / "body"
+            served_copy.write_bytes(body)
+            log = work / "sudo.log"
+            # The paths reach the fakes through the environment: a TMPDIR with a colon, quotes or non-ASCII letters
+            # cannot break them. curl writes the file it would download; sudo records what it was asked to do and
+            # checks that the file installed is the one checked.
+            curl = 'cat "$FAKE_BODY" > nulavio.sources' if curl_ok else "return 22"
+            # sudo fails the command whose arguments start with `fail`: a source apt cannot refresh, or a file it
+            # cannot install.
+            failing = f'case "$*" in {shlex.quote(fail)}*) return 100;; esac; ' if fail else ""
+            sudo = f'echo "$*" >> "$FAKE_LOG"; {failing}if [ "$1" = install ]; then cmp -s "$4" "$FAKE_BODY"; fi'
+            fakes = f"curl() {{ {curl}; }}\nsudo() {{ {sudo}; }}\n"
+            fakes += "".join(f'{name}() {{ "$TOOL_{name.upper()}" "$@"; }}\n' for name in tools)
+            block = re.search(r'id="install-ubuntu-h".*?<code>(.*?)</code>', (out / page).read_text(encoding="utf-8"), re.S)
+            self.assertEqual(html_module.unescape(block.group(1)), expected)
+            env = {"PATH": os.devnull, "HOME": str(work), "TMPDIR": str(tmpdir), "LC_ALL": "C",
+                   "FAKE_BODY": str(served_copy), "FAKE_LOG": str(log)}  # fmt: skip
+            env.update({f"TOOL_{name.upper()}": target for name, target in tools.items()})
+            subprocess.run([bash, "--noprofile", "--norc"], input=fakes + expected + "\n", cwd=work, env=env,
+                           capture_output=True, text=True, timeout=60)  # fmt: skip
+            # The reader's folder is left alone: the file is fetched into a new one.
+            self.assertEqual((work / "nulavio.sources").read_text(encoding="ascii"), "the reader's own file\n")
+            return log.read_text(encoding="ascii").splitlines() if log.exists() else []
+
+        install = "install -m 0644 nulavio.sources /etc/apt/sources.list.d/"
+        update = (
+            "apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/nulavio.sources -o Dir::Etc::sourceparts=-"
+            " -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any update"
+        )
+        for page in build_site.DOWNLOAD_PAGES:
+            with self.subTest(page=page):
+                steps = [install, "apt-get update", update, "apt install nulavio"]
+                self.assertEqual(run(page, "good", served), steps)
+                # Nothing runs as root, not even the tolerant refresh, unless the file checks out: `|| true` is grouped,
+                # so it forgives that refresh alone.
+                self.assertEqual(run(page, "tampered", served + b"Types: deb\n"), [])
+                self.assertEqual(run(page, "no-download", served, curl_ok=False), [])
+                self.assertEqual(run(page, "no-install", served, fail="install "), [install])
+                # A source that fails the full refresh, such as a third party's expired key, does not stop the steps
+                # (#1084); Nulavio's own does (#1084, OCR on #1085).
+                self.assertEqual(run(page, "full-refresh-fails", served, fail="apt-get update"), steps)
+                self.assertEqual(run(page, "nulavio-refresh-fails", served, fail="apt-get -o"), steps[:3])
 
     def test_no_flatpak_bundle_is_offered_until_flathub(self):
         # #467: the bundle never updated itself (R75), so the pages offer none until Flathub (#88-#91), tell people who

@@ -301,6 +301,9 @@ class PrivilegedApiTest(unittest.TestCase):
             "invalid-profile",
             "invalid-url",
             "locked",
+            # "That profile was not opened: Nulavio could not check or settle the state of its protection now": the
+            # profile panel's switchTo() and routing's openIn() refuse the same staged profile with it (#1040).
+            "migrating",
             "name-taken",
             "no-window",
             "not-found",
@@ -537,6 +540,16 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         create = self.assert_errortext_only_in("create.js", ["failureText"])
         self.assertIn('t("vaultCreateGone")', create)
 
+    def test_the_unlock_page_says_why_its_open_button_was_refused(self):
+        """#1043 review, round 3: the "Open" button of a profile that is not locked only followed a success, so a
+        refusal (switchTo's "migrating", for a protection it cannot settle) left the page with no word of it."""
+        unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
+        start = unlock.index("const open = () =>")
+        handler = unlock[start : unlock.index(";\n", start)]
+        self.assertIn("browser.nulavioProfiles.switchTo(profileId)", handler)
+        refused = r'async e => setState\("error", await failureText\(e\), "error"\)'
+        self.assertRegex(handler, r"\.then\(\s*closeSoon,\s*" + refused + r"\s*\)")
+
     def test_the_words_exist_in_both_languages_and_say_nothing_about_a_refreshed_list(self):
         for name in ("en", "pt_BR"):
             with self.subTest(locale=name):
@@ -741,7 +754,12 @@ class RoutingTest(unittest.TestCase):
         background = (SHELL / "background.js").read_text(encoding="utf-8")
         self.assertIn('targetUrlPatterns: ["http://*/*", "https://*/*"]', background)
         self.assertIn("tab?.incognito", background)
-        self.assertIn("browser.nulavioRouting.openIn(", background)
+        # Through lib/reach.js since #1067: openIn, the unlock page for a locked profile, a refusal shown.
+        # With the directory the item names (#1105): a profile that got its id since is refused, and that is shown.
+        self.assertIn("openFromLinkMenu(chosen.id, info.linkUrl, tab?.id, chosen.path)", background)
+        self.assertIn(
+            "await routing.openIn(profileId, href, ...checked);", (SHELL / "lib" / "reach.js").read_text(encoding="utf-8")
+        )
 
     def test_handler_only_hands_over(self):
         handler = (self.BRANDING / "NulavioCommandLine.sys.mjs").read_text(encoding="utf-8")
@@ -800,6 +818,15 @@ class RoutingTest(unittest.TestCase):
         self.assertIn('win.openTrustedLinkIn(url, "tab", { forceNonPrivate })', opener)
         self.assertIn("this.#openFrom(await this.#browserWindow(), url);", routing)
         self.assertIn("await this.#openInNormalWindow(url); // held at start-up", routing)
+        # The Vault's own opener of the unlock page (the link menu, the held-link pages' "Unlock and open" and "Try
+        # again", the engine's menus): its callers may wait first, so the last window used may be a private one
+        # (#1066 review, round 2).
+        vault = module_text("NulavioVault.sys.mjs")
+        opener = vault[vault.index("async openUnlockPage(") :]
+        opener = opener[: opener.index("\n  }\n")]
+        self.assertEqual(len(re.findall(r"openTrustedLinkIn\(", vault)), 1, vault)
+        self.assertIn("const forceNonPrivate = !lazy.PrivateBrowsingUtils.permanentPrivateBrowsing;", opener)
+        self.assertIn('"tab", { forceNonPrivate });', opener)
 
     def test_rules_are_never_inferred(self):
         # Only the settings page, the toolbar selector and the ask page create or change rules.
@@ -1176,8 +1203,14 @@ class LastTabCloseTest(unittest.TestCase):
         # "Open in …", "Try again" and "Unlock and open" send the link, then close the tab. When only the close
         # fails, the buttons that send it stay off for good; "Don't open" (which only closes) comes back.
         text = (SHELL / "routing" / "page.js").read_text(encoding="utf-8")
-        sends = [m.start() for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage)\(", text)]
-        self.assertEqual(len(sends), 3)
+        # Each sends through openOrUnlock (lib/reach.js, #1040 review): openIn, then the unlock page when locked.
+        # The page calls it in one place, send(), which takes away the buttons of a destination routing says is gone
+        # (#1130 review); the buttons send through send().
+        sender = text[text.index("async function send(") :]
+        sender = sender[: sender.index("\n}\n")]
+        self.assertEqual(text.count("openOrUnlock("), sender.count("openOrUnlock("))
+        sends = [m.start() for m in re.finditer(r"await (?:routing\.openIn|browser\.nulavioVault\.openUnlockPage|send)\(", text)]
+        self.assertEqual(len(sends), 2)
         for start in sends:
             after = text[start:]
             with self.subTest(call=after[: after.index("(")]):
@@ -1536,11 +1569,31 @@ class PasswordsTest(unittest.TestCase):
         html = (SHELL / "passwords" / "lookalike.html").read_text(encoding="utf-8")
         self.assertIn('<li id="why-continue" hidden></li>', html)
         shown = page.index('why.textContent = t(inPrivate ? "lookalikeWhy3Private" : "lookalikeWhy3");')
-        self.assertGreater(page.index("why.hidden = false;"), shown)
+        self.assertGreater(page.index("button.hidden = note.hidden = why.hidden = !onward;"), shown)
         schema = json.loads((SHELL / "experiments" / "passwords" / "schema.json").read_text(encoding="utf-8"))[0]
         params = {f["name"]: [p["name"] for p in f["parameters"]] for f in schema["functions"]}
         self.assertEqual(params["dismiss"], ["url", "site", "similar", "back"])
         self.assertEqual((params["check"], params["canGoBack"]), (["url"], []))
+
+    def test_the_warning_says_you_can_continue_only_when_continue_is_offered(self):
+        """#862: the third reason under "Why am I seeing this?" says, in both languages, that the person can continue.
+        It is hidden with the button and its note: at load when there is no page to go back to, and when "continue"
+        fails with `no-way-back`. Other failures keep all three, since the button is offered again."""
+        page = (SHELL / "passwords" / "lookalike.js").read_text(encoding="utf-8")
+        for locale in ("en", "pt_BR"):
+            messages = json.loads((SHELL / "_locales" / locale / "messages.json").read_text(encoding="utf-8"))
+            for key in ("lookalikeWhy3", "lookalikeWhy3Private"):
+                with self.subTest(locale=locale, key=key):
+                    self.assertIn("continu", messages[key]["message"].lower())
+                    self.assertIn(f'"{key}"', page)
+        self.assertEqual(
+            re.findall(r"^\s*(button\.hidden = [^;]+);$", page, re.M),
+            [
+                "button.hidden = note.hidden = why.hidden = !onward",
+                'button.hidden = note.hidden = why.hidden = e?.message === "no-way-back"',
+            ],
+        )
+        self.assertNotIn("why.hidden = false", page)
 
 
 class LayoutModuleTest(unittest.TestCase):
@@ -1637,7 +1690,7 @@ class ImmersiveDevicesTest(unittest.TestCase):
     def test_a_change_of_icon_decides_again_and_the_observer_goes_with_the_window(self):
         attach = self.SOURCE[self.SOURCE.index("const deviceIcons = new win.MutationObserver") :]
         self.assertRegex(attach, r"^const deviceIcons = new win\.MutationObserver\(\(\) => this\.#applyImmersive\(win\)\);")
-        self.assertRegex(attach, r"for \(const id of DEVICE_ICONS\) \{")
+        self.assertRegex(attach, r"for \(const id of \[CAPTURE_ICON, \.\.\.DEVICE_ICONS\]\) \{")
         self.assertRegex(attach, r'deviceIcons\.observe\(icon, \{ attributes: true, attributeFilter: \["sharing"\] \}\);')
         self.assertIn("deviceIcons, opened,", self.SOURCE)
         self.assertIn("state.deviceIcons.disconnect();", self.method("#detach"))
@@ -1659,6 +1712,54 @@ class ImmersiveDevicesTest(unittest.TestCase):
         self.assertIn("[R64](residual-risks.md)", limitations)
         matrix = (ROOT / "docs/security/threat-matrix.md").read_text(encoding="utf-8")
         self.assertIn("R64", next(line for line in matrix.splitlines() if line.startswith("| S6 |")))
+
+
+class ImmersiveGracePeriodTest(unittest.TestCase):
+    """#821: after a capture ends, the engine keeps a camera or microphone grace period for the tab (a temporary
+    permission, `privacy.webrtc.deviceGracePeriodTimeoutMs`) and draws its capture icon `#webrtc-sharing-icon` with
+    `sharing` and `paused` while it lasts, for the selected tab only (browser-sitePermissionPanel.js,
+    updateSharingIndicator and hasMicCamGracePeriodsSolely). Neither the browser's sharing state nor the tab says
+    so, so Immersive reads the icon the engine drew. `test_immersive` 06e drives the real path."""
+
+    SOURCE = ImmersiveDevicesTest.SOURCE
+
+    def method(self, name: str) -> str:
+        start = self.SOURCE.index(f"  {name}(")
+        end = self.SOURCE.index("\n  }\n", start)
+        return self.SOURCE[start:end]
+
+    def test_the_capture_icon_is_the_engines(self):
+        self.assertRegex(self.SOURCE, r'(?m)^const CAPTURE_ICON = "webrtc-sharing-icon";$')
+
+    def test_the_icon_drawn_for_the_selected_tab_keeps_the_toolbar_as_sharing(self):
+        block = self.method("#immersiveBlock")
+        found = re.search(
+            r'if \(win\.document\.getElementById\(CAPTURE_ICON\)\?\.hasAttribute\("sharing"\)\) \{\s*return "sharing";',
+            block,
+        )
+        self.assertIsNotNone(found, "the grace-period icon does not keep the toolbar")
+        # It is decided with the other in-use icons, before the reasons that would name something else.
+        self.assertLess(block.index("DEVICE_STATES.some"), found.start())
+        self.assertLess(found.start(), block.index('return "prompt"'))
+
+    def test_a_redraw_of_the_icon_decides_again(self):
+        attach = self.SOURCE[self.SOURCE.index("const deviceIcons = new win.MutationObserver") :]
+        loop = attach[: attach.index("// ...and a tab opened in the background")]
+        self.assertIn("for (const id of [CAPTURE_ICON, ...DEVICE_ICONS]) {", loop)
+        self.assertIn('deviceIcons.observe(icon, { attributes: true, attributeFilter: ["sharing"] });', loop)
+
+    def test_the_docs_say_the_grace_period_keeps_the_toolbar(self):
+        adr = (ROOT / "docs/adr/0009-immersive-layout.md").read_text(encoding="utf-8")
+        self.assertIn("(#821): while the engine draws its capture icon for a camera or microphone grace period", adr)
+        risks = (ROOT / "docs/security/residual-risks.md").read_text(encoding="utf-8")
+        r64 = next(line for line in risks.splitlines() if line.startswith("| R64 |"))
+        principles = (ROOT / "docs/design/ux-principles.md").read_text(encoding="utf-8")
+        for name, text in (("R64", r64), ("ux-principles", principles)):
+            with self.subTest(doc=name):
+                self.assertIn("camera or microphone grace period", text)
+        self.assertIn("06e", r64)
+        changelog = (ROOT / "docs/security/changelog.md").read_text(encoding="utf-8")
+        self.assertIn("(#821)", changelog)
 
 
 if __name__ == "__main__":

@@ -87,6 +87,30 @@ def assets_dir() -> Path:
     return repo_root() / "docs" / "brand" / "assets"
 
 
+def mountinfo_lines(*, strict: bool = False) -> list[bytes]:
+    """/proc/self/mountinfo, one line per mount, as bytes. Split its fields on b" " only: the kernel escapes that
+    one, not other white space a name may hold, and :func:`unescape_mount_field` turns a field back into the name,
+    decoded as paths are (os.fsdecode), so a mount point whose name is not valid in that encoding (another disk's, a
+    user's) neither raises nor hides the one asked about (#926 review, round 2; #942). Empty when it cannot be
+    read, or with `strict` the OSError is raised: for a caller to whom an empty table would say "nothing mounted"
+    when it means "not known" (#1042 review, round 2)."""
+    try:
+        return Path("/proc/self/mountinfo").read_bytes().split(b"\n")
+    except OSError:
+        if strict:
+            raise
+        return []
+
+
+def unescape_mount_field(field: bytes) -> str:
+    """A path field of /proc/self/mountinfo, which escapes space, tab, newline and backslash as octal, decoded as
+    paths are. It is unescaped before it is decoded: in an encoding whose second byte of a character may be a
+    backslash (GBK, Big5, Shift-JIS), decoding first would take the escape's backslash into the character (#951
+    review, round 2)."""
+    unescaped = field.replace(b"\\040", b" ").replace(b"\\011", b"\t").replace(b"\\012", b"\n")
+    return os.fsdecode(unescaped.replace(b"\\134", b"\\"))
+
+
 def ensure_private_dir(path: Path) -> Path:
     """Create ``path`` (and missing parents) with mode 0700.
 
@@ -124,6 +148,17 @@ def check_private(path: Path, mode: int, fix: bool = False) -> list[str]:
     return problems
 
 
+def is_text(value: object) -> bool:
+    """A string that can be printed or written as UTF-8. JSON allows a lone surrogate ("\\ud800"), which cannot (#675)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def read_private_file(path: Path) -> bytes:
     """Read a file the launcher trusts, such as one in a profile the browser can write.
 
@@ -148,8 +183,9 @@ def read_private_file(path: Path) -> bytes:
         return handle.read()
 
 
-def write_private_file(path: Path, data: str | bytes) -> None:
-    """Atomically write ``data`` to ``path`` with mode 0600."""
+def write_private_file(path: Path, data: str | bytes, *, via: Path | None = None) -> None:
+    """Atomically replace path with a 0600 file. For a journaled write, consume the caller's empty
+    staging marker in the final rename. Leave it empty on failure, even on a full filesystem."""
     path = Path(path)
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -159,6 +195,16 @@ def write_private_file(path: Path, data: str | bytes) -> None:
             handle.write(data.encode("utf-8") if isinstance(data, str) else data)
             handle.flush()
             os.fsync(handle.fileno())
+            if via is not None:
+                os.replace(tmp, via)
+                try:
+                    os.replace(via, path)
+                except OSError:
+                    # This descriptor still names our private inode. Discard the staged contents without
+                    # following a pathname or allocating another file on a possibly full filesystem.
+                    os.ftruncate(handle.fileno(), 0)
+                    raise
+                return
         os.replace(tmp, path)
     except BaseException:
         try:

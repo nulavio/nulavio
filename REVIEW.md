@@ -10,7 +10,7 @@ Security is reviewed on every change, not only in files with security in their n
 
 Cite the ID in every security finding. A break of one of these is a finding even when nothing fails at run time.
 
-**I1-protections.** Never disable or weaken a protection, not temporarily and not in CI or tests: the content sandbox (seccomp-bpf, user namespaces, sandbox levels), Fission, TLS and certificate checks, HTTPS-Only, extension signatures, Safe Browsing (Track B needs its key), Remote Settings (OneCRL, CRLite, add-on blocklist), extension and engine security updates, downgrade protection (`MOZ_ALLOW_DOWNGRADE` stays stripped). Flag:
+**I1-protections.** Never disable or weaken a protection, not temporarily and not in CI or tests: the content sandbox (seccomp-bpf, user namespaces, sandbox levels), Fission, TLS and certificate checks, HTTPS-Only, extension signatures, Safe Browsing (Track B needs its key), Remote Settings (OneCRL, CRLite, add-on blocklist), extension and engine security updates, downgrade protection (keep `MOZ_ALLOW_DOWNGRADE` stripped from every environment built by `launch_env()`). Flag:
 - environment variables `MOZ_*SANDBOX*`, `MOZ_MARIONETTE*`, `MOZ_REMOTE*`;
 - prefs `security.sandbox.*`, `xpinstall.signatures.required`, `browser.safebrowsing.*`, `services.settings.*`, `app.update.*`, `devtools.chrome.enabled` or `devtools.debugger.remote-enabled` set to true, `devtools.selfxss.count` other than 0;
 - the launcher forwarding remote-control flags or non-http(s)/file URLs;

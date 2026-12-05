@@ -17,6 +17,12 @@
           {
             "name": "profileId",
             "type": "integer"
+          },
+          {
+            "name": "path",
+            "type": "string",
+            "optional": true,
+            "maxLength": 4096
           }
         ]
       },
@@ -49,6 +55,12 @@
             "type": "string",
             "optional": true,
             "maxLength": 8192
+          },
+          {
+            "name": "path",
+            "type": "string",
+            "optional": true,
+            "maxLength": 4096
           }
         ]
       },
@@ -184,6 +196,12 @@
             "type": "string",
             "optional": true,
             "maxLength": 8192
+          },
+          {
+            "name": "path",
+            "type": "string",
+            "optional": true,
+            "maxLength": 4096
           }
         ]
       },
@@ -213,6 +231,11 @@
                 "type": "string",
                 "optional": true,
                 "maxLength": 1024
+              },
+              "path": {
+                "type": "string",
+                "optional": true,
+                "maxLength": 4096
               }
             }
           }
@@ -258,6 +281,12 @@
             "type": "string",
             "optional": true,
             "maxLength": 8192
+          },
+          {
+            "name": "path",
+            "type": "string",
+            "optional": true,
+            "maxLength": 4096
           }
         ]
       }

@@ -16,6 +16,11 @@ is left alone, a new tab is opened again and again with a new address until the 
 moment the filter is ready for a new page. Then the early tab is checked, in this order (each step hides the one
 before it): an image added to the page it shows, a new address in the same tab, a reload.
 
+The new tab's content-filter line (#898): before each new tab's page the Shell's reading of uBlock Origin
+(`NulavioPrivacy.filter()`, the one the line shows) is recorded, and no page it let through may follow a reading that
+said it filters. A new tab opened after the early page and left open must turn to "active" by itself once the filter
+is ready, and in `test_02` the new tab the person sees before opening the page is read too.
+
 What is asserted holds however fast the network is: uBlock Origin is installed, a new tab is filtered within
 `READY_WITHIN` seconds of the start, and once it is, nothing the test asks for afterwards leaves, in new tabs or in
 the early tab (R91 says so). Whether the first page's image left, and how long each part of the window lasted, is
@@ -23,6 +28,15 @@ recorded and not asserted: a JSON file per run in NULAVIO_TEST_ARTIFACTS and one
 before its end, failed or skipped, still writes what it measured, with `complete` false). The times depend on
 the network, addons.mozilla.org and the machine, and the residual-risk entry gives what the runs measured. What
 uBlock Origin hides inside a page (by element, not by request) is not measured here.
+
+Two traces come from the browser's own clocks: the new tab's line and uBlock Origin's toolbar button. Each takes its
+clock's zero when its script runs, somewhere between the test sending the Marionette command and its answer, so each
+of their times is a span on the test's clock, `at: [earliest, latest]`, from the reading before it that still saw the
+state before (`after`) to its own (tests/lib/trace_clock.py: `placed`). An entry no reading came before has no
+earliest (null): the state was already there when its trace began. The record keeps each trace's `*_base` span. A time
+the test took itself, a fixture request or a probe, is a point. `order` compares two times and says "unordered" when
+they are closer than their spans: that is how the record is read, and `line_vs_toolbar` uses it, setting each
+"active" of the line against the own icon of the start of uBlock Origin running then, which it names.
 
 It needs the network, as a first start does: without it uBlock Origin is never installed, and the module is skipped
 and says so, or fails where the run requires the network (NULAVIO_REQUIRE_NETWORK=1).
@@ -39,6 +53,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from trace_clock import ceil2, floor2, line_vs_toolbar, placed, said_active
 
 UBLOCK = "uBlock0@raymondhill.net"
 READY_WITHIN = 180  # seconds after the engine process started: a new tab is filtered by then
@@ -59,6 +74,92 @@ Promise.all([AddonManager.getAddonByID(arguments[0]), AddonManager.getAllInstall
   active: addon ? addon.isActive : null,
   installs: all.filter(install => /ublock/i.test(install.sourceURI?.spec ?? "")).map(install => install.state),
 }), e => done({error: String(e)}));
+"""
+# What the new tab's content-filter line shows: uBlock Origin installed, active, and whether it filters yet (#898).
+FILTER = """return ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioPrivacy.sys.mjs")
+  .NulavioPrivacy.filter();"""
+NEWTAB = "return WebExtensionPolicy.getByID('shell@nulavio.net').getURL('newtab/newtab.html');"
+LINE = """const dd = document.querySelector('#status [data-status=filter]');
+return dd?.dataset.level ? {level: dd.dataset.level, text: dd.textContent} : null;"""
+# The same line in a tab left open, each change with `t`, its seconds after this script ran on the page's monotonic
+# clock, and `after`, the reading before it, which still saw the line as it was (null for a line that already had a
+# level when the watch began). The page's observer is called after the script that changed the line has run, so its
+# time is only the latest; the line is also read every 100 ms (a background tab's timers may run less often) so that
+# `after` is close. The test places them on its own clock (`placed`). Also what the page said in its polite status line
+# (#filter-now) when the watch began and by the end. Set up in one call that does not wait, so the probes after it
+# start at once; read with LINE_TRACE.
+LINE_WATCH = """
+const base = performance.now();
+window.nulavioSaidAtWatch = document.getElementById('filter-now')?.textContent ?? null;
+const dd = document.querySelector('#status [data-status=filter]');
+const seen = (window.nulavioLineTrace = []);
+let previous = null;
+const note = () => {
+  const t = (performance.now() - base) / 1000;
+  const last = seen[seen.length - 1];
+  if (dd.dataset.level && (!last || last.level !== dd.dataset.level || last.text !== dd.textContent)) {
+    seen.push({t, after: previous, level: dd.dataset.level, text: dd.textContent});
+  }
+  previous = t;
+};
+note();
+setInterval(note, 100);
+new MutationObserver(note).observe(dd, {attributes: true, childList: true, characterData: true, subtree: true});
+"""
+LINE_TRACE = """return {trace: window.nulavioLineTrace ?? null, said_at_watch: window.nulavioSaidAtWatch ?? null,
+  announced: document.getElementById('filter-now')?.textContent ?? null};"""
+# uBlock Origin's toolbar button, every 100 ms from Marionette's first answer, each change with `t`, its seconds after
+# this script ran on the window's monotonic clock, and `after`, the last sample before it that could read the button
+# (null when none could: the first, or only "unreadable" ones before; null too when it reads again what that sample
+# read, after "unreadable" ones, since the button did not change), so the change came after it (#898); from a new start
+# on, at least the sample just before it, readable or not, since that one still saw the start before (OpenCodeReview
+# rounds 1 and 2 on #1008). The test places them on its own clock (`placed`). "loading" from the start of its
+# background, "own" once its request listener took over, and its badge "!" when a request went out while it had no
+# listener (vAPI.Net in its js/vapi-background.js). A new `start` is a new start of the add-on. The Shell keeps the
+# add-on manager's word where it cannot read the button (ublockReady() in NulavioPrivacy.sys.mjs returns null), so the
+# trace says "unreadable", with the error and going on, both for a button that throws when read and for an engine
+# without the browserAction API ("no browserActionFor"); "none" is the Shell's false: no add-on yet (`start` 0: the
+# Shell reads it as not active before it looks at the API), or a readable API that gives no button yet.
+# Read-only; it shows what NulavioPrivacy.filterReady() reads.
+TRACE_START = """
+const win = Services.wm.getMostRecentWindow("navigator:browser");
+const { ExtensionParent } = ChromeUtils.importESModule("resource://gre/modules/ExtensionParent.sys.mjs");
+const [id] = arguments, base = win.performance.now();
+const trace = (win.nulavioFilterTrace = []);
+let last = "", seen = null, starts = 0, previous = null, readable = "", sampled = null;
+const look = () => {
+  const t = (win.performance.now() - base) / 1000;
+  const policy = WebExtensionPolicy.getByID(id);
+  const ext = policy?.extension ?? null;
+  const began = Boolean(ext && ext !== seen);
+  if (began) { seen = ext; starts++; previous = sampled; }
+  let data = null, error = null;
+  if (ext) {
+    try {
+      const browserActionFor = ExtensionParent.apiManager.global.browserActionFor;
+      if (typeof browserActionFor !== "function") {
+        error = "no browserActionFor";
+      } else {
+        data = browserActionFor(ext)?.action?.getContextData(null) ?? null;
+      }
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  const loading = data && JSON.stringify(data.icon ?? null).includes("-loading.");
+  const icon = error ? "unreadable" : !data ? "none" : !Object.hasOwn(data, "icon") ? "manifest" : loading ? "loading" : "own";
+  const now = {active: Boolean(policy?.active), icon, badge: data ? data.badgeText : null, start: starts, ...(error && {error})};
+  const key = JSON.stringify(now);
+  if (key !== last) { last = key; trace.push({t, after: key === readable ? null : previous, ...now}); }
+  if (!error) { previous = t; readable = key; }
+  sampled = t;
+};
+look();
+win.nulavioFilterTraceTimer = win.setInterval(look, 100);
+"""
+TRACE_READ = """
+const win = Services.wm.getMostRecentWindow("navigator:browser");
+return win?.nulavioFilterTrace ?? null;
 """
 IMAGES_DONE = "return document.readyState === 'complete' && [...document.images].every(i => i.complete);"
 ADD_IMAGES = """
@@ -107,8 +208,21 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         self.m.set_context("chrome")
         try:
             self.record["ublock_at_first_answer"] = {"at": self.now(), **self.m.execute_async(FIRST_ANSWER, [UBLOCK])}
+            self.toolbar_base = self.bracket(lambda: self.m.execute(TRACE_START, [UBLOCK]))
+            self.record["ublock_trace_base"] = self.toolbar_base
         finally:
             self.m.set_context("content")
+
+    def bracket(self, call) -> list[float]:
+        """Run a Marionette call whose script takes a browser clock's zero, and return when it ran on the test's clock:
+        [earliest, latest], from before the command was sent to after its answer came."""
+        before = self.elapsed()
+        call()
+        return [floor2(before), ceil2(self.elapsed())]
+
+    def toolbar_trace(self) -> object:
+        """The toolbar trace, placed; as the browser gave it if TRACE_START's answer never came (no `toolbar_base`)."""
+        return placed(self.m.chrome(TRACE_READ), getattr(self, "toolbar_base", None))
 
     def elapsed(self, moment: float | None = None) -> float:
         return (time.monotonic() if moment is None else moment) - self.zero
@@ -157,9 +271,14 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         n = self.fresh("p")
         handle = self.m.new_tab()
         self.m.switch_to(handle)
+        # What the new tab's line says now: "active" unless the reading is false (null, an unreadable button, leaves
+        # the add-on manager's word, so "active" when it is active: filter() is false when it is not).
+        ready = self.m.chrome(FILTER).get("ready")
         asked = self.now()
         self.m.navigate(self.server.url(f"/ads-fixture?n={n}"))
-        into.append(self.read(n, asked))
+        into.append({**self.read(n, asked), "shell_ready": ready, "shell_says_active": ready is not False})
+        if ready is not False and self.record.get("shell_ready_at") is None:
+            self.record["shell_ready_at"] = asked
         self.m.send("WebDriver:CloseWindow")
         self.m.switch_to(self.early)
 
@@ -227,12 +346,21 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         if self.saved:
             return
         case = self.record.get("case", "unknown")
+        if "ublock_trace" not in self.record and getattr(self, "m", None) is not None:
+            # A case that stopped early keeps uBlock Origin's toolbar trace too, if Marionette can still read it.
+            try:
+                self.record["ublock_trace"] = self.toolbar_trace()
+            except Exception as e:  # the record is kept whatever the browser can still say
+                self.record["ublock_trace"] = {"unreadable": str(e)}
         self.saved = f"first-start-filter-{case}-{time.strftime('%Y%m%dT%H%M%S')}.json"
         (self.artifacts / self.saved).write_text(json.dumps(self.record, indent=2) + "\n")
         if not self.record["complete"]:
             print(f"\nfirst-start-filter {case}: stopped before the end, partial record {self.saved}", file=sys.stderr)
 
     def finish(self) -> None:
+        self.record["ublock_trace"] = self.toolbar_trace()
+        # The tab left open against the toolbar: two browser clocks, so "unordered" when closer than their spans (#946).
+        self.record["line_vs_toolbar"] = line_vs_toolbar(self.record.get("status_tab_line"), self.record["ublock_trace"])
         self.record["engine"] = self.m.chrome("return Services.appinfo.version + ' ' + Services.appinfo.appBuildID;")
         self.record["complete"] = True
         self.save()
@@ -241,12 +369,18 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         def word(entry: dict) -> str:
             return f"LEAKED@{entry['leaked_at']}s" if entry["leaked"] else f"blocked@{entry['requested']}s"
 
+        def said(c: dict) -> str:
+            # Which start the own icon came from, and whether the line said it in that one (#1007), or that it never did.
+            return said_active(c, r.get("status_tab_line"))
+
         print(
             f"\nfirst-start-filter {case}: first page asked@{r['first_page']['asked']}s {word(r['first_page'])},"
             f" uBlock Origin at the first answer {r['ublock_at_first_answer']}, active@{r['ublock_active_at']}s,"
             f" last new tab leaked@{r['last_new_tab_leaked_at']}s, new tab filtered@{r['new_tab_filtered_at']}s,"
             f" early page after ready {[word(e) for e in r['early_page_after_ready']]},"
             f" new address {word(r['early_tab_new_address'])}, reload {word(r['early_tab_reload'])};"
+            f" the tab left open {said(r['line_vs_toolbar'])}, last {said(r['line_vs_toolbar']['last'])}"
+            f" ({r['line_vs_toolbar']['starts']} starts in the toolbar trace);"
             f" new tabs after ready leaked {sum(p['leaked'] for p in r['new_tabs_after_ready'])}"
             f"/{len(r['new_tabs_after_ready'])}; uBlock Origin {r.get('ublock_version')}, engine {r['engine']}; {name}",
             file=sys.stderr,
@@ -254,6 +388,52 @@ class FirstStartFilterWindowTest(unittest.TestCase):
         # What R91 says of the time after the window: once a new tab is filtered, everything is, the early tab too.
         after = [*r["new_tabs_after_ready"], *r["early_page_after_ready"], r["early_tab_new_address"], r["early_tab_reload"]]
         self.assertEqual([e for e in after if e["leaked"]], [], f"a request left after the filter was ready: {name}")
+        # #898: the new tab's line says "active" only once uBlock Origin filters, and says it once it does.
+        probes = [*r["probes"], *r["new_tabs_after_ready"]]
+        said_ready = [p for p in probes if p["shell_says_active"] and p["leaked"]]
+        self.assertEqual(said_ready, [], f"the Shell said uBlock Origin filtered before a page it let through: {name}")
+        still = [p for p in r["new_tabs_after_ready"] if not p["shell_says_active"]]
+        self.assertEqual(still, [], f"still 'loading' once it filters: {name}")
+        line = r.get("newtab_line_at_first_page")
+        if line is not None and r["first_page"]["leaked"]:
+            self.assertNotEqual(line["level"], "ok", f"the new tab said 'active' before a page it let through: {name}")
+
+    # -- a new tab left open (#898) ---------------------------------------------------------------------------
+    def open_status_tab(self) -> None:
+        """A new tab of the Shell, opened once the early page is read and left open: its content-filter line is read
+        again by the page itself until uBlock Origin filters, without a reload. Its line is traced from here, without
+        waiting for it, so the probes start at once."""
+        self.status_tab = self.m.new_tab()
+        self.m.switch_to(self.status_tab)
+        self.m.navigate(self.m.chrome(NEWTAB))
+        self.line_base = self.bracket(lambda: self.m.execute(LINE_WATCH))
+        self.record["status_tab_line_base"] = self.line_base
+        self.m.switch_to(self.early)
+
+    def read_status_tab(self) -> None:
+        self.m.switch_to(self.status_tab)
+        version = [self.record.get("ublock_version")]
+        self.active_words = self.m.execute("return browser.i18n.getMessage('filterActive', [arguments[0]]);", version)
+        turned = harness.wait_until(lambda: (lambda x: x if x and x["level"] == "ok" else None)(self.m.execute(LINE)), timeout=5)
+        self.record["status_tab_after_ready"] = {"at": self.now(), **(turned or self.m.execute(LINE) or {})}
+        line = self.m.execute(LINE_TRACE)
+        self.record["status_tab_line"] = placed(line["trace"], self.line_base)
+        self.record["status_tab_opened"] = (self.record["status_tab_line"] or [None])[0]
+        self.record["status_tab_announced"] = line["announced"]
+        self.record["status_tab_said_at_watch"] = line["said_at_watch"]
+        self.m.switch_to(self.early)
+
+    def assert_status_tab_turned(self) -> None:
+        r = self.record
+        self.assertEqual(r["status_tab_after_ready"].get("text"), self.active_words,
+                         "the new tab left open did not turn to 'active' once it filtered")  # fmt: skip
+        # It says so to a screen reader once, and only a real change: a tab that opened 'active' announces nothing. A
+        # change said before the watch began (an install event right after the first reading) is a change too.
+        if r["status_tab_said_at_watch"] or any(entry["level"] != "ok" for entry in r["status_tab_line"] or []):
+            announced = r["status_tab_announced"] or ""
+            self.assertTrue(announced.endswith(self.active_words), f"the change to 'active' was not announced: {announced!r}")
+        else:
+            self.assertEqual(r["status_tab_announced"], "", "the new tab announced its first reading")
 
     def find_tab(self, address: str) -> str:
         for handle in self.m.window_handles():
@@ -272,9 +452,12 @@ class FirstStartFilterWindowTest(unittest.TestCase):
             raise AssertionError(f"could not measure: the address given at the start never loaded; {self.server.hits[-6:]}")
         self.early = self.find_tab(f"/ads-fixture?n={n}")
         self.record["first_page"] = self.read(n, asked=0.0)
+        self.open_status_tab()
         self.wait_for_the_filter()
         self.check_the_early_tab(n)
+        self.read_status_tab()
         self.finish()
+        self.assert_status_tab_turned()
 
     def test_02_a_page_opened_as_soon_as_the_welcome_lets_the_person_through(self):
         self.record["case"] = "welcome"
@@ -294,13 +477,20 @@ class FirstStartFilterWindowTest(unittest.TestCase):
 
         self.assertTrue(harness.wait_until(ended, timeout=READING), "the welcome did not end")
         self.record["welcome_ended_at"] = self.now()
+        # The new tab the person sees before going to the page: its content-filter line (#898).
+        line = harness.wait_until(lambda: self.m.execute(LINE), timeout=READING)
+        self.assertTrue(line, "the new tab's content-filter line did not show before the page was opened")
+        self.record["newtab_line_at_first_page"] = {"at": self.now(), **line}
         n = self.fresh("s")
         asked = self.now()
         self.m.navigate(self.server.url(f"/ads-fixture?n={n}"))
         self.record["first_page"] = self.read(n, asked)
+        self.open_status_tab()
         self.wait_for_the_filter()
         self.check_the_early_tab(n)
+        self.read_status_tab()
         self.finish()
+        self.assert_status_tab_turned()
 
 
 if __name__ == "__main__":

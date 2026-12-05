@@ -157,10 +157,9 @@ class Passwords {
   #generation = 0; // a change to the saved logins makes a read under way stale
   #observing = false;
   #warnings = new WeakMap(); // a tab's browser -> the warning the engine's actor opened in it for a field in a frame
-  // Pairs confirmed in a private window: in memory only, for private windows only, until the last one closes. A
-  // private window leaves no record in the profile (prefs.js, Settings).
+  // Pairs confirmed in a private window stay in memory and apply only to private windows. See #watchPrivate().
   #privatePairs = new Set();
-  #privateSession = 0; // advances when the last private window closes: a "Continue" under way from before keeps nothing
+  #privateSession = 0; // advances on last-pb-context-exited to invalidate a "Continue" already under way
   #watchingPrivate = false;
   // The profile's confirmed pairs as checkLogin() compares them, built once per value of the pref: the list has no
   // limit, so a check looks a pair up in this set instead of going through the list. Kept by the pref's text, so a
@@ -327,8 +326,9 @@ class Passwords {
     try {
       const list = JSON.parse(raw);
       // Only entries of the form dismiss() writes, two sites with one space between them: anything else (the pref
-      // edited by hand: not text, one site, a third field, an empty field) is not a pair, confirms nothing and is
-      // skipped rather than read, so the pairs around it still count.
+      // edited by hand: not text, one site, a third field, an empty field, a tab or other whitespace in a field or as
+      // the separator) is not a pair, confirms nothing and is skipped rather than read, so the pairs around it still
+      // count; Settings does not list it and the next write (Continue, Remove) leaves it out.
       return Array.isArray(list) ? list.filter(isPairEntry) : [];
     } catch {
       return [];
@@ -369,8 +369,7 @@ class Passwords {
     return similar ? { site: siteOf(parsed.hostname), similar, saved } : null;
   }
 
-  /** Whether the pair of `site` and `similar` was confirmed: in this profile, or, `inPrivate`, also in a private
-     window since the private windows were last all closed. */
+  /** Whether the pair of `site` and `similar` was confirmed in this profile or, if `inPrivate`, is in memory. */
   #confirmed(site, similar, inPrivate = false) {
     const pair = pairEntry(site, similar);
     if (inPrivate && this.#privatePairs.has(pair)) {
@@ -388,7 +387,11 @@ class Passwords {
     return this.#confirmed(found.site, found.similar, inPrivate) ? null : found;
   }
 
-  /** Forget the pairs kept for private windows when the engine says the last private window closed. */
+  /** Clear private pairs on last-pb-context-exited. Gecko sends it when the last private context exits
+   * in ordinary private browsing, and skips that notification when browser.privatebrowsing.autostart
+   * is enabled (CanonicalBrowsingContext.cpp). In that mode the pairs stay in memory until process exit
+   * or a private session restart, which sends the same notification in either mode (ClearDataService.sys.mjs).
+   */
   #watchPrivate() {
     if (!this.#watchingPrivate) {
       this.#watchingPrivate = true;
@@ -399,9 +402,7 @@ class Passwords {
     }
   }
 
-  /** Remember a pair for private windows only, in memory, until the engine says the last private window closed. No
-     pair is dropped before then, as the page says: each one is a "Continue" the person pressed on a pair the module
-     found, and they all go when the private windows close. */
+  /** Remember a confirmed pair in memory for private windows only. See #watchPrivate() for its lifetime. */
   #confirmPrivate(pair) {
     this.#privatePairs.add(pair);
   }
@@ -476,13 +477,13 @@ class Passwords {
    * pair they read, not another one. Otherwise nothing is remembered (`dismissed: false`), and the page says so.
    * What is saved is the module's own pair, never a site the page names.
    * `inPrivate` (the engine says the warning is in a private window): the pair is kept in memory for private windows
-   * only, until the last one closes, and nothing is written to the profile.
+   * only. See #watchPrivate() for its lifetime.
    */
   async dismissFor(url, { site, similar, back = false, browser = null, inPrivate = false } = {}) {
     if (typeof site !== "string" || typeof similar !== "string" || !site || !similar) {
       return { dismissed: false };
     }
-    // Watched before the read below: if the last private window closes while it is under way, nothing is kept.
+    // Start observing before the read below so a private session ending during the read invalidates it.
     if (inPrivate === true) {
       this.#watchPrivate();
     }
@@ -504,7 +505,7 @@ class Passwords {
     }
     if (inPrivate === true) {
       if (session !== this.#privateSession) {
-        return { dismissed: false }; // the private windows all closed while the saved logins were read
+        return { dismissed: false }; // Gecko ended the private session during the read
       }
       this.#confirmPrivate(shown);
       return { dismissed: true };
@@ -576,13 +577,13 @@ class Passwords {
   }
 }
 
-/** Whether an entry of the stored list has the form pairEntry() gives: text with exactly two fields, neither empty. */
+/** Two fields without whitespace (ECMAScript's \s and Unicode's White_Space, which adds U+0085) and one space. */
+const PAIR_ENTRY = /^[^\s\p{White_Space}]+ [^\s\p{White_Space}]+$/u;
+
+/** Whether an entry of the stored list has the form pairEntry() gives: text with exactly two fields, neither empty nor
+   holding any whitespace (a tab, a line break, a no-break or ideographic space...), one ASCII space between them. */
 function isPairEntry(entry) {
-  if (typeof entry !== "string") {
-    return false;
-  }
-  const fields = entry.split(" ");
-  return fields.length === 2 && fields.every(Boolean);
+  return typeof entry === "string" && PAIR_ENTRY.test(entry);
 }
 
 /** A stored pair: both sites in the engine's ASCII form, as checkLogin() compares them. */

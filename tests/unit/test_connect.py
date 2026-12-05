@@ -73,19 +73,18 @@ class DiscoveryTest(unittest.TestCase):
         self.home = self.tmp / "home"
         (self.tmp / "run").mkdir(mode=0o700)
         (self.home / ".config").mkdir(parents=True)  # exists in every real account; xdg-mime writes there
-        bus = f"unix:path={self.tmp / 'run' / 'bus'}"
         self.env = {
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_DATA_HOME": str(self.home / ".local" / "share"),
             "XDG_RUNTIME_DIR": str(self.tmp / "run"),
             "PATH": "/usr/bin:/bin",
-            "DBUS_SESSION_BUS_ADDRESS": bus,
             "NULAVIO_HOME": str(self.tmp / "nulavio"),
         }
         sys.path.insert(0, str(ROOT / "tests" / "lib"))
-        from harness import private_bus_config
+        from harness import dbus_address, private_bus_config
 
+        self.env["DBUS_SESSION_BUS_ADDRESS"] = dbus_address(self.tmp / "run" / "bus")
         (self.tmp / "dbus.conf").write_text(private_bus_config(self.tmp / "run" / "bus"))
         self.processes = [
             subprocess.Popen(
@@ -180,15 +179,21 @@ class DiscoveryTest(unittest.TestCase):
         services.mkdir()
         marker = self.tmp / "started"
         # Reading a property of an absent name would start it; discovery must ask first.
+        # No TMPDIR byte reaches the service file or the XML config (#956): the bus decodes Exec's escapes (a
+        # backslash, a space) and reads both files as UTF-8 (a Latin-1 locale writes another encoding). The service
+        # folder is named relative to the config file, and Exec names the marker relative to the bus's working
+        # folder, which the services it starts inherit; the positive control below fails if either stops holding.
         for name in ("org.freedesktop.secrets", "org.freedesktop.portal.Desktop"):
-            (services / f"{name}.service").write_text(f"[D-BUS Service]\nName={name}\nExec=/usr/bin/touch {marker}\n")
+            (services / f"{name}.service").write_text(f"[D-BUS Service]\nName={name}\nExec=/usr/bin/touch {marker.name}\n")
         sock = self.tmp / "run" / "bus"
         sock.unlink(missing_ok=True)
-        config = (self.tmp / "dbus.conf").read_text().replace("</busconfig>", f"<servicedir>{services}</servicedir></busconfig>")
+        servicedir = f"<servicedir>{services.name}</servicedir>"
+        config = (self.tmp / "dbus.conf").read_text().replace("</busconfig>", f"{servicedir}</busconfig>")
         (self.tmp / "dbus.conf").write_text(config)
         self.processes = [
             subprocess.Popen(
                 ["dbus-daemon", f"--config-file={self.tmp / 'dbus.conf'}", "--nofork", "--nopidfile"],
+                cwd=self.tmp,
                 env=self.env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -202,6 +207,18 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(found["xdg-portals"]["state"], "unavailable")
         time.sleep(0.5)
         self.assertFalse(marker.exists(), "discovery started an activatable service")
+        # The fixture itself works: asked to start the service, this bus does start it and the marker appears.
+        # Without this, a bus that never came up or an Exec line that misses the marker would pass the test too.
+        # No reply is awaited: `touch` never takes the name, and the bus would wait out its activation timeout.
+        subprocess.run(
+            ["busctl", "--user", "--expect-reply=no", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+             "org.freedesktop.DBus", "StartServiceByName", "su", "org.freedesktop.secrets", "0"],
+            env=self.env, capture_output=True, timeout=30, check=False,
+        )  # fmt: skip
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), "the activation fixture did not start its service")
 
     def test_a_broken_host_is_reported_not_trusted(self):
         hosts = self.home / ".mozilla" / "native-messaging-hosts"
