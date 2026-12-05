@@ -86,6 +86,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import privacytests_pages
 import whats_new_pages
+from clip_identity import checked_sha256, webm_sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = {
@@ -350,17 +351,36 @@ def load_manifest(src: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def load_clips(src: Path) -> dict:
-    """The recorded scenes' manifest: "<scene>-<locale>" -> what record_site.py wrote about that recording."""
+def load_clips(src: Path, captures_buildid: str) -> dict:
+    """Check each recording against the captures' build and each of its stills against the WebM being served."""
     path = src / "site" / "assets" / "clips" / "manifest.json"
     if not path.exists():
         return {}
     record = json.loads(path.read_text(encoding="utf-8"))
     clips = record["recordings"]
-    clips["_edits"] = record.get("edits", [])
-    stills = path.with_name("stills.json")
-    clips["_stills"] = json.loads(stills.read_text(encoding="utf-8"))["stills"] if stills.exists() else {}
-    return clips
+    stills_path = path.with_name("stills.json")
+    stills = json.loads(stills_path.read_text(encoding="utf-8"))["stills"] if stills_path.exists() else {}
+    expected = set()
+    for key, clip in clips.items():
+        buildid = clip.get("capture", {}).get("buildid")
+        if not re.fullmatch(r"[0-9]{14}", captures_buildid):
+            raise BuildError(f"{key}: no valid captures' BuildID to compare with recording build {buildid!r}")
+        if buildid != captures_buildid:
+            raise BuildError(f"{key}: recording build {buildid!r} differs from captures' build {captures_buildid!r}")
+        try:
+            digest = webm_sha256(path.parent, key, clip)
+            for suffix in ("still", "still-narrow", "detail"):
+                name = f"{key}-{suffix}.webp"
+                expected.add(name)
+                still = stills.get(name, {})
+                if still.get("recording") != key or still.get("source_webm_sha256") != digest:
+                    raise BuildError(f"{name}: stills.json must identify {key}.webm with SHA-256 {digest}")
+                checked_sha256(path.parent / name, still.get("sha256"))
+        except ValueError as e:
+            raise BuildError(str(e)) from e
+    if extra := stills.keys() - expected:
+        raise BuildError(f"stills without a matching recording: {sorted(extra)}")
+    return {**clips, "_edits": record.get("edits", []), "_stills": stills}
 
 
 # What was done to a recording after its capture, as the page says it: one phrase for each sentence of the
@@ -490,6 +510,8 @@ def stamps(src: Path, commit: str, manifest: dict) -> dict[str, str]:
     buildids = {f["buildid"] for f in manifest["files"]}
     if len(buildids) > 1:
         raise BuildError(f"the captures come from different builds: {sorted(buildids)}")
+    if buildids and "buildid" in manifest and manifest["buildid"] not in buildids:
+        raise BuildError(f"the captures' manifest names build {manifest['buildid']!r}, but its files name {sorted(buildids)}")
     values = {
         "commit": git("rev-parse", "--short=7", commit),
         "date_pt": date.strftime("%d/%m/%Y"),
@@ -727,7 +749,6 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
     with tempfile.TemporaryDirectory(prefix="nulavio-site-") as tmp:
         src = release_tree(commit, Path(tmp)) if release else ROOT
         manifest = load_manifest(src)
-        clips = load_clips(src)
         if release and manifest["files"]:
             wanted = git("rev-parse", "--short=7", commit)
             found = {f["commit"] for f in manifest["files"]}
@@ -737,6 +758,7 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
             if unfit:
                 raise BuildError(f"captures from a changed tree or a build older than {wanted}: {unfit[:3]}…; capture again")
         values = stamps(src, commit, manifest)
+        clips = load_clips(src, values.get("buildid", ""))
         values["source_dirty"] = "" if release else git("status", "--porcelain", "--untracked-files=normal")
         if out.exists():
             shutil.rmtree(out)

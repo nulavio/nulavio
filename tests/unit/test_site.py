@@ -286,6 +286,7 @@ class SiteTest(unittest.TestCase):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.out = cls.tmp / "site"
         cls.files = set(build_site.build(cls.out))
+        cls.clips = build_site.load_clips(ROOT, build_site.load_manifest(ROOT)["buildid"])
 
     @classmethod
     def tearDownClass(cls):
@@ -661,7 +662,7 @@ class SiteTest(unittest.TestCase):
                 self.assertEqual(served, made, "copy it again, then run scene_stills.py")
         import record_site  # the recorder's own sentences (scripts/site is on the path)
 
-        clips = build_site.load_clips(ROOT)
+        clips = self.clips
         for locale in ("pt-BR", "en-US"):
             with self.subTest(locale=locale):
                 line = build_site.clip_edits({**clips, "_edits": list(record_site.EDITS)}, "link-routed", locale)
@@ -776,7 +777,7 @@ class SiteTest(unittest.TestCase):
                     origin, edits = (" ".join(n.text().split()) for n in nodes if "prov" in n.classes())
                     # What was done to the recording after its capture is on the page: each edit the manifest
                     # records, this recording's own cut with its seconds, and which frame the still is.
-                    self.assertEqual(edits, build_site.clip_edits(build_site.load_clips(ROOT), clip["scene"], locale))
+                    self.assertEqual(edits, build_site.clip_edits(self.clips, clip["scene"], locale))
                     typed = bool(build_site.TYPED.search(clip["transcript"]))
                     self.assertEqual(edits.count(" · ") + 1, len(manifest["edits"]) - 2 + typed + len(clip["cuts"]))
                     self.assertEqual(typed, clip["scene"] != "profile-opens", "typing is said where something is typed")
@@ -796,7 +797,7 @@ class SiteTest(unittest.TestCase):
                     metadata = next(n.text() for n in nodes if "scene-video-meta" in n.classes())
                     self.assertIn(f"{round(clip['duration_s'])} s", metadata)
         # An edit the page has no words for stops the build, and so does a cut the manifest's edits do not explain.
-        clips = build_site.load_clips(ROOT)
+        clips = self.clips
         self.assertRaises(
             build_site.BuildError, build_site.clip_edits, {**clips, "_edits": ["frames interpolated"]}, "link-routed", "en-US"
         )
