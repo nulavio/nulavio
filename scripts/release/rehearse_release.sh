@@ -232,23 +232,26 @@ except networking_check.CannotCheck as error:
     sys.exit(f"manifest: which Rust compiler built this release cannot be said ({error}): refusing")
 
 
-def sha256(path):
-    hashed = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            hashed.update(chunk)
-    return hashed.hexdigest()
+sys.path.insert(0, str(Path(repo) / "scripts" / "release"))
+from release_manifest import ManifestError, checked_sbom_sha256, sha256
 
 
 def git(*args):
     return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True).stdout
 
 
-packages = sorted(Path(name) for name in sys.argv[6:])
-sboms = [Path(f"{path}.cdx.json") for path in packages if path.suffix in (".rpm", ".deb")]
-for path in sboms:
-    if not path.is_file():
-        sys.exit(f"manifest: missing SBOM {path.relative_to(out)}")
+packages = []
+sboms = []
+for path in sorted(Path(name) for name in sys.argv[6:]):
+    package_digest = sha256(path)
+    packages.append({"file": str(path.relative_to(out)), "sha256": package_digest})
+    if path.suffix in (".rpm", ".deb"):
+        sidecar = Path(f"{path}.cdx.json")
+        try:
+            sidecar_digest = checked_sbom_sha256(sidecar, package_digest)
+        except ManifestError as error:
+            sys.exit(f"manifest: {error}")
+        sboms.append({"file": str(sidecar.relative_to(out)), "sha256": sidecar_digest})
 engine = json.loads((Path(repo) / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))
 try:
     notes = json.loads((install / "distribution" / "whats-new.json").read_text(encoding="utf-8"))
@@ -263,8 +266,8 @@ manifest = {
     "nulavio_base_commit": git("rev-parse", "HEAD").decode().strip(),
     "worktree_diff_sha256": hashlib.sha256(git("diff", "HEAD", "--binary")).hexdigest(),
     "untracked": sorted(git("ls-files", "--others", "--exclude-standard").decode().splitlines()),
-    "packages": [{"file": str(path.relative_to(out)), "sha256": sha256(path)} for path in packages],
-    "sboms": [{"file": str(path.relative_to(out)), "sha256": sha256(path)} for path in sboms],
+    "packages": packages,
+    "sboms": sboms,
     # The version whose notes the packages carry (make_distribution.py, #198), or null: publishing
     # refuses packages without their own version's notes (release_manifest.py).
     "whats_new": notes.get("version") if isinstance(notes, dict) else None,

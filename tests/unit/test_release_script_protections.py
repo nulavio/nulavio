@@ -544,9 +544,11 @@ class RehearsalRepo:
         out = self.tmp / name
         files = [f"packages/x86_64/nulavio-{VERSION}.fc44.x86_64.rpm"] + ([f"packages/{DEB_NAME}"] if with_deb else [])
         for file in files:
-            for path, body in ((out / file, file.encode()), (out / f"{file}.cdx.json", b"{}")):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(body)
+            package = out / file
+            package.parent.mkdir(parents=True, exist_ok=True)
+            package.write_bytes(file.encode())
+            hashes = [{"alg": "SHA-256", "content": hashlib.sha256(package.read_bytes()).hexdigest()}]
+            Path(f"{package}.cdx.json").write_text(json.dumps({"metadata": {"component": {"hashes": hashes}}}))
         digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()  # noqa: E731
         source = "b" * 64
         manifest = {

@@ -105,9 +105,12 @@ class ReleaseManifestTest(unittest.TestCase):
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "unreviewed"], check=True)
         self.side = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         self.out = self.tmp / "rehearsal"
-        for name, body in ((RPM, b"rpm"), (DEB, b"deb"), (RPM + ".cdx.json", b"{}"), (DEB + ".cdx.json", b"{}")):
-            (self.out / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.out / name).write_bytes(body)
+        for name, body in ((RPM, b"rpm"), (DEB, b"deb")):
+            package = self.out / name
+            package.parent.mkdir(parents=True, exist_ok=True)
+            package.write_bytes(body)
+            hashes = [{"alg": "SHA-256", "content": digest(package)}]
+            Path(f"{package}.cdx.json").write_text(json.dumps({"metadata": {"component": {"hashes": hashes}}}))
         self.manifest = {
             "firefox": "159.0.1",
             "source_sha256": SOURCE,
@@ -184,6 +187,23 @@ class ReleaseManifestTest(unittest.TestCase):
         info = self.verify()
         self.assertEqual(info["sboms"], [RPM + ".cdx.json"])
         self.assertEqual(info["debs"], [])
+
+    def test_a_sidecar_must_name_its_packages_digest_even_when_its_own_digest_matches(self):
+        for entry in self.manifest["sboms"]:
+            sidecar = self.out / entry["file"]
+            original = sidecar.read_bytes()
+            for invalid in (
+                json.dumps({"metadata": {"component": {"hashes": [{"alg": "SHA-256", "content": "a" * 64}]}}}).encode(),
+                b'{"metadata":{"component":{"hashes":[]}}}',
+                b"not JSON",
+            ):
+                with self.subTest(sidecar=sidecar.name, invalid=invalid):
+                    sidecar.write_bytes(invalid)
+                    entry["sha256"] = digest(sidecar)
+                    self.write()
+                    self.refused(sidecar.name)
+            sidecar.write_bytes(original)
+            entry["sha256"] = digest(sidecar)
 
     def test_packages_without_their_own_versions_notes_are_refused(self):
         # A security pre-build made before packaging/whats-new/<version>.json existed packs no notes (#198).

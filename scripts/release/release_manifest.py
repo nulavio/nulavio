@@ -157,8 +157,23 @@ def check_tree(manifest: dict) -> None:
         raise ManifestError("engine.json does not pin the Firefox source this rehearsal built")
 
 
-def check_files(manifest: dict, out: Path) -> None:
-    for entry in [*manifest["packages"], *manifest["sboms"]]:
+def checked_sbom_sha256(path: Path, package_digest: str) -> str:
+    """Read the sidecar once, so its own digest covers the component hash that was checked."""
+    try:
+        raw = path.read_bytes()
+        hashes = json.loads(raw)["metadata"]["component"]["hashes"]
+        if not isinstance(hashes, list):
+            raise ValueError
+        package_hashes = [item["content"] for item in hashes if item["alg"] == "SHA-256"]
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ManifestError(f"{path.name}: cannot read the CycloneDX root component hashes") from exc
+    if package_hashes != [package_digest]:
+        raise ManifestError(f"{path.name}: the CycloneDX root component must identify the package by SHA-256 {package_digest}")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def check_package_files(manifest: dict, out: Path) -> None:
+    for entry in manifest["packages"]:
         path = out / entry["file"]
         if not path.is_file():
             raise ManifestError(f"{entry['file']} is listed but missing")
@@ -596,7 +611,7 @@ def debs(manifest: dict, release_tag: str) -> list[str]:
 def verify(out: Path, repo: Path, ref: str) -> dict:
     manifest = load(out / "manifest.json")
     check_tree(manifest)
-    check_files(manifest, out)
+    check_package_files(manifest, out)
     check_base(manifest["nulavio_base_commit"], repo, ref)
     check_networking(manifest, repo)
     release_tag, rpms = tag(manifest)
@@ -605,6 +620,11 @@ def verify(out: Path, repo: Path, ref: str) -> dict:
     expected_sboms = sorted({name + ".cdx.json" for name in [*rpms, *deb_files]})
     if sorted(sboms) != expected_sboms:
         raise ManifestError(f"expected one SBOM per RPM and .deb: expected {expected_sboms}, got {sorted(sboms)}")
+    package_digests = {e["file"]: e["sha256"] for e in manifest["packages"]}
+    for entry in manifest["sboms"]:
+        name = entry["file"]
+        if checked_sbom_sha256(out / name, package_digests[name.removesuffix(".cdx.json")]) != entry["sha256"]:
+            raise ManifestError(f"{name} changed since the rehearsal (SHA-256 differs)")
     archives = [e["file"] for e in manifest["packages"] if e["file"].endswith(ARCHIVE_SUFFIX)]
     expected_archive = f"nulavio-{release_tag.removeprefix('v')}{ARCHIVE_SUFFIX}"
     for name in archives:

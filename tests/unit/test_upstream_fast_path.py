@@ -1493,6 +1493,8 @@ class ReleaseFilesTest(TempDirTest):
         (repo / "browser" / "build").mkdir(parents=True)
         (repo / "browser" / "build" / "engine.json").write_text(json.dumps({"firefox": "159.0", "source_sha256": D159}))
         # The manifest step asks the reading's own module which Rust compiler the build names (#472).
+        (repo / "scripts" / "release").mkdir(parents=True)
+        shutil.copy(ROOT / "scripts/release/release_manifest.py", repo / "scripts/release")
         (repo / "scripts" / "build").mkdir(parents=True)
         for name in ("networking_check.py", "apply_patches.py"):
             shutil.copy(ROOT / "scripts" / "build" / name, repo / "scripts" / "build" / name)
@@ -1517,7 +1519,9 @@ class ReleaseFilesTest(TempDirTest):
         deb = out / "packages" / "nulavio_159.0-0.1_amd64.deb"
         deb.write_bytes(b"deb")
         for package in (rpm, deb):
-            Path(f"{package}.cdx.json").write_text(package.name)
+            package_digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            hashes = [{"alg": "SHA-256", "content": package_digest}]
+            Path(f"{package}.cdx.json").write_text(json.dumps({"metadata": {"component": {"hashes": hashes}}}))
         archive = out / "packages" / "nulavio-159.0-0.1.linux-x86_64.tar.xz"
         archive.write_bytes(b"portable")
         # Left behind when its package was moved out after the SBOM step.
@@ -1548,9 +1552,18 @@ class ReleaseFilesTest(TempDirTest):
         self.assertEqual(files["packages/x86_64/nulavio-159.0-0.1.fc44.x86_64.rpm"], hashlib.sha256(b"rpm").hexdigest())
         self.assertEqual(set(files), {str(p.relative_to(out)) for p in (rpm, deb, archive)})
         expected = [
-            {"file": f"{p.relative_to(out)}.cdx.json", "sha256": hashlib.sha256(p.name.encode()).hexdigest()} for p in (deb, rpm)
+            {"file": f"{p.relative_to(out)}.cdx.json", "sha256": hashlib.sha256(Path(f"{p}.cdx.json").read_bytes()).hexdigest()}
+            for p in (deb, rpm)
         ]
         self.assertEqual(manifest["sboms"], expected)
+        # The filename survived a rebuild but the SBOM still describes the previous package.
+        saved = (out / "manifest.json").read_bytes()
+        rpm.write_bytes(b"rebuilt rpm")
+        run = write()
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn(f"{rpm.name}.cdx.json", run.stderr)
+        self.assertEqual((out / "manifest.json").read_bytes(), saved)
+        rpm.write_bytes(b"rpm")
         # A package added since the SBOM step needs its sidecar and must belong to this release.
         late = rpm.with_name(rpm.name.replace("fc44", "fc42"))
         late.write_bytes(b"another RPM")
