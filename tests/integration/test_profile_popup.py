@@ -17,10 +17,11 @@ if (document.documentElement.dataset.ready !== "true") return null;
 const names = [...document.querySelectorAll(".popup__name")];
 const actions = [...document.querySelectorAll(".popup__footer > button:not([hidden])")];
 const width = document.documentElement.clientWidth;
-return {names: names.map(e => e.textContent), width, clipped: [...names, ...actions].filter(e => {
+const clipped = [...names, ...actions].filter(e => {
   const box = e.getBoundingClientRect();
   return !e.checkVisibility() || !box.width || box.left < 0 || box.right > width + 1;
-}).map(e => e.textContent)};
+}).map(e => e.textContent);
+return {names: names.map(e => e.textContent), actions: actions.map(e => e.id), width, clipped};
 """
 CLICK = """
 const el = document.querySelector(arguments[0]), r = el.getBoundingClientRect();
@@ -62,6 +63,7 @@ class ProfilePopupTest(unittest.TestCase):
         try:
             self.assertTrue(harness.wait_until(fits, 5), f"popup did not fit its names and actions: {state}")
             self.assertEqual(state["names"], ["Personal", "Work"])
+            self.assertCountEqual(state["actions"], ["new-profile", "new-temporary", "manage", "settings"])
         finally:
             m.chrome(OPEN_POPUP + 'browser?.closest("panel").hidePopup();')
             self.assertTrue(harness.wait_until(lambda: m.chrome(OPEN_POPUP + "return !browser;")))
