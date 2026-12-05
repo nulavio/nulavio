@@ -43,3 +43,6 @@ nulavio-chooser-migrating-headline = Protecting this profile is not finished
 nulavio-chooser-migrating = Its files are still set aside: a protection is running, or one was stopped and could not be settled now. It is not started until that is done. Try again in a moment.
 nulavio-chooser-staging-refused-headline = This profile was not opened
 nulavio-chooser-staging-refused = Nothing was deleted. { $entry } was not recognized as this profile's files set aside by a protection, so Nulavio left both as they are. If no protection of this profile was interrupted, move { $entry } away, keep it, and open the profile again (if something is mounted there, unmount it first). If one was, or you do not know, move nothing and see “An interrupted protection” in Nulavio's Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).
+nulavio-chooser-copy-guide = Copy recovery guide address
+nulavio-chooser-guide-copied = Address copied.
+nulavio-chooser-guide-copy-failed = Could not copy the address.
