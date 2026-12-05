@@ -60,7 +60,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     engine_mod.require_nulavio(eng)
     prof = profile.get(args.profile)
     if prof.exists():
-        _err(f"profile '{prof.name}' already exists at {prof.path}")
+        _err(_profile_display(f"profile '{prof.name}' already exists at {prof.path}"))
         return 1
     lock = extensions.load_lock()
     ublock = lock["ublock-origin"]
@@ -360,7 +360,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
         return 0
     if args.profile_cmd == "delete":
         if not args.yes:
-            _err(f"this permanently deletes {prof.path} (history, cookies, saved logins). Re-run with --yes")
+            _err(_profile_display(f"this permanently deletes {prof.path} (history, cookies, saved logins). Re-run with --yes"))
             return 1
         profile.delete(prof)
         _out(f"deleted profile '{prof.name}'")

@@ -2053,6 +2053,17 @@ class MalformedInputTest(TempHome):
                 self.assertEqual((code, said), (0, ""))
                 self.assertEqual(out.splitlines(), [f"{'work':16} provider={'builtin':12} {'stopped':8} {shown}"])
 
+            for argv, warning in (
+                (("setup", "--profile", "work"), f"profile 'work' already exists at {shown}"),
+                (
+                    ("profile", "delete", "work"),
+                    f"this permanently deletes {shown} (history, cookies, saved logins). Re-run with --yes",
+                ),
+            ):
+                with self.subTest(argv=argv):
+                    self.assertEqual(self.cli(*argv), (1, "", f"nulavio: {warning}\n"))
+                    self.assertTrue(prof.exists())
+
             paths.write_private_file(prof.settings_path, '{"schema": 1, "provider": 5}')
             detail = f"unreadable Nulavio settings in {prof.settings_path}: 'provider' is not a string"
             for argv in (("profile", "list"), ("provider", "show", "--profile", "work")):
