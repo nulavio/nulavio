@@ -1,0 +1,24 @@
+{
+  "version": "161.0.1-0.1",
+  "date": "2026-12-05",
+  "channel": "alpha",
+  "firefox": "161.0.1",
+  "pt-BR": {
+    "summary": "A alpha passa ao Firefox 161.0.1, com correções no uso de HTTPS, na impressão e nos menus do KDE Plasma. Também há mudanças no assistente e na escolha do serviço de pesquisa.",
+    "fixed": [
+      "Quando um site pede que o navegador troque HTTP por HTTPS, o motor passa a respeitar esse pedido também quando ele vem em uma política de segurança de conteúdo separada.",
+      "Imagens com filtros de CSS voltam a aparecer na impressão. Em alguns sistemas com KDE Plasma no Wayland, o motor corrige menus distorcidos e consumo excessivo de memória.",
+      "Você pode escrever enquanto o assistente carrega a conversa. O botão Enviar fica disponível depois que o assistente confere a conversa e os itens incluídos.",
+      "Em Configurações de pesquisa, a opção de entrar na conta do Kagi aparece depois que você escolhe o serviço para janelas normais ou privativas."
+    ]
+  },
+  "en-US": {
+    "summary": "The alpha moves to Firefox 161.0.1, with fixes for HTTPS upgrades, printing and KDE Plasma menus. It also updates the assistant and search provider settings.",
+    "fixed": [
+      "When a site asks the browser to upgrade HTTP requests to HTTPS, the engine now honors the request even when it arrives in a separate Content Security Policy.",
+      "Images with CSS filters appear in print again. On some systems running KDE Plasma on Wayland, the engine fixes distorted menus and excessive memory use.",
+      "You can type while the assistant loads the conversation. Send becomes available once the assistant has checked the conversation and the included items.",
+      "Search settings offer Kagi sign-in after you choose the service for regular or private windows."
+    ]
+  }
+}
