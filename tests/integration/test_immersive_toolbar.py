@@ -34,8 +34,24 @@ class ImmersiveToolbarPaintTest(unittest.TestCase):
                 ),
                 "vertical tabs must put the window controls on the navigation toolbar",
             )
-            for dark in (False, True):
-                with self.subTest(dark=dark):
+            for dark, native in ((False, False), (True, False), (False, True)):
+                with self.subTest(dark=dark, native=native):
+                    if native:
+                        # GTK themes can supply a translucent headerbar colour.
+                        m.chrome("""
+                            Services.prefs.setBoolPref("nulavio.horizon.enabled", false);
+                            Services.prefs.setBoolPref("browser.theme.native-theme", true);
+                            Services.prefs.setStringPref("ui.activecaption", "rgba(20, 40, 60, 0.5)");
+                            Services.prefs.setStringPref("ui.inactivecaption", "rgba(20, 40, 60, 0.5)");
+                        """)
+                        self.assertTrue(
+                            harness.wait_until(
+                                lambda: m.chrome(
+                                    f"return getComputedStyle({nav}).backgroundImage.includes('rgba(20, 40, 60, 0.5)');"
+                                )
+                            ),
+                            "the toolbar must use the translucent native frame for this case",
+                        )
                     m.chrome("Services.prefs.setIntPref('ui.systemUsesDarkTheme', arguments[0]);", [int(dark)])
                     self.assertTrue(
                         harness.wait_until(

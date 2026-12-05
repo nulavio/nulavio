@@ -540,7 +540,8 @@
     #nav-bar {
       --nulavio-frame-fill: var(--toolbox-background-color);
       --nulavio-toolbar-tint: image(var(--toolbar-background-color));
-      background-color: ActiveCaption;
+      /* GTK can supply a translucent frame colour. Canvas stays opaque beneath the theme. */
+      background-color: Canvas;
       background-image: var(--nulavio-toolbar-tint), var(--toolbox-background-image), image(var(--nulavio-frame-fill));
       background-repeat: no-repeat, var(--toolbox-background-repeat), no-repeat;
       background-position: top left, var(--toolbox-background-position), top left;
