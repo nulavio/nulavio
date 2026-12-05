@@ -27,6 +27,12 @@ def _err(message: str) -> None:
     print(f"nulavio: {message}", file=sys.stderr)
 
 
+def _profile_display(text: str) -> str:
+    """Keep a path's line feed inside its profile row or diagnostic. A shell_quoted recovery command already
+    spells LF as backslash-n; leave every other character in its arguments alone."""
+    return text.replace("\n", r"\n")
+
+
 def _confirm(question: str, assume_yes: bool) -> bool:
     if assume_yes:
         return True
@@ -339,12 +345,11 @@ def cmd_profile(args: argparse.Namespace) -> int:
                 settings = prof.load_settings() if link or prof.exists() else {}
             except (profile.ProfileError, paths.UnsafePathError, OSError) as exc:
                 # One damaged profile is reported, and the others are still listed (#675).
-                _err(str(exc))
+                _err(_profile_display(str(exc)))
                 settings, damaged = {}, True
-            running = prof.running_pid()
-            _out(
-                f"{prof.name:16} provider={settings.get('provider', '?'):12} {'running' if running else 'stopped':8} {prof.path}"
-            )
+            state = "running" if prof.running_pid() else "stopped"
+            row = f"{prof.name:16} provider={settings.get('provider', '?'):12} {state:8} {prof.path}"
+            _out(_profile_display(row))
         for folder in profile.refused_folders():  # made by an older launcher; not listed above, but not hidden either
             _err(profile.refused_folder_message(folder))
             damaged = True
@@ -467,7 +472,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             if check.area != area:
                 area = check.area
                 _out(f"\n[{area}]")
-            _out(f"  {icons[check.status]} {check.name}: {check.detail}")
+            row = f"  {icons[check.status]} {check.name}: {check.detail}"
+            _out(_profile_display(row) if area in ("profile", "guard") else row)
     return 1 if any(c.status == "fail" for c in checks) else 0
 
 
@@ -642,7 +648,8 @@ def main(argv: list[str] | None = None) -> int:
         paths.UnsafePathError,
         prefs_mod.PrefFileError,
     ) as exc:
-        report(str(exc))
+        message = str(exc)
+        report(_profile_display(message) if args.func in (cmd_profile, cmd_provider, cmd_run) else message)
         return 1
     except KeyError as exc:
         report(f"unknown item: {exc}")

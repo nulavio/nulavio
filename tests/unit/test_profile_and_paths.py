@@ -2042,6 +2042,32 @@ class MalformedInputTest(TempHome):
         self.assertIn("provider=?", out.splitlines()[0])
         self.assertIn("provider=builtin", out.splitlines()[2])
 
+    def test_a_line_feed_in_the_profile_path_is_escaped_only_for_display(self):
+        with mock.patch.dict(os.environ, locale_env(self.home / "a '\"\\dir\nnext")):
+            prof = profile.create("work")
+            path = str(prof.path)
+            shown = path.replace("\n", r"\n")
+            self.assertEqual(self.cli("profile", "path", "work"), (0, path + "\n", ""))
+            with self.subTest("profile list"):
+                code, out, said = self.cli("profile", "list")
+                self.assertEqual((code, said), (0, ""))
+                self.assertEqual(out.splitlines(), [f"{'work':16} provider={'builtin':12} {'stopped':8} {shown}"])
+
+            paths.write_private_file(prof.settings_path, '{"schema": 1, "provider": 5}')
+            detail = f"unreadable Nulavio settings in {prof.settings_path}: 'provider' is not a string"
+            for argv in (("profile", "list"), ("provider", "show", "--profile", "work")):
+                with self.subTest(argv=argv):
+                    code, _, said = self.cli(*argv)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(said.splitlines(), ["nulavio: " + detail.replace("\n", r"\n")])
+            with mock.patch.object(doctor, "run_all", side_effect=doctor.check_profiles):
+                code, report, said = self.cli("doctor", "--json")
+                self.assertEqual((code, said), (1, ""))
+                self.assertEqual([c["detail"] for c in json.loads(report) if c["name"] == "work settings"], [as_reported(detail)])
+                code, report, said = self.cli("doctor")
+                self.assertEqual((code, said), (1, ""))
+                self.assertIn("  ✗ work settings: " + as_reported(detail).replace("\n", r"\n"), report.splitlines())
+
     def test_a_native_messaging_manifest_of_another_shape_is_reported_and_doctor_goes_on(self):
         hosts = self.home / "native-messaging-hosts"
         hosts.mkdir(parents=True)
