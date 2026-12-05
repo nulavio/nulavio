@@ -187,7 +187,9 @@
 
 /* Toolbar profile selector */
 .popup { min-height: 0; background: var(--nv-color-bg-canvas); font-family: var(--nv-font-family-ui); }
-.popup__main { width: min(20rem, 100vw); padding: var(--nv-space-5); display: grid; gap: var(--nv-space-5); }
+/* Gecko measures the document to size the toolbar popup. Give it a preferred width
+   independent of its initial viewport, then fit the menu or create sheet to the space it gets. */
+.popup__main { width: 20rem; max-width: 100%; padding: var(--nv-space-5); display: grid; gap: var(--nv-space-5); }
 .popup__label {
   margin: 0 0 var(--nv-space-3);
   font-size: var(--nv-type-label-size);
