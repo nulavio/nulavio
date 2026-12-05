@@ -880,7 +880,7 @@ class GuardTest(unittest.TestCase):
             self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - tabs, 10))
             self.m.switch_to((set(self.m.window_handles()) - tabs).pop())
             self.assertTrue(
-                harness.wait_until(lambda: self.m.execute("return document.documentElement.dataset.ready === 'true';"), 15)
+                harness.wait_until(lambda: self.m.execute("return document.documentElement?.dataset.ready === 'true';"), 15)
             )
 
         def run_case(missing, message):
