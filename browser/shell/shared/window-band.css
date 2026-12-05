@@ -535,6 +535,24 @@
       block-size: var(--nulavio-band-size);
       border-block-end: 1px solid var(--nv-color-border-subtle);
     }
+    /* Over the page the nav-bar no longer has the window frame behind it. Paint the theme's
+       frame here, with its toolbar tint only when the nav-bar isn't the titlebar. */
+    #nav-bar {
+      --nulavio-frame-fill: var(--toolbox-background-color);
+      --nulavio-toolbar-tint: image(var(--toolbar-background-color));
+      /* GTK can supply a translucent frame colour. Canvas stays opaque beneath the theme. */
+      background-color: Canvas;
+      background-image: var(--nulavio-toolbar-tint), var(--toolbox-background-image), image(var(--nulavio-frame-fill));
+      background-repeat: no-repeat, var(--toolbox-background-repeat), no-repeat;
+      background-position: top left, var(--toolbox-background-position), top left;
+      background-size: auto, var(--toolbox-background-size), auto;
+      &.browser-titlebar {
+        --nulavio-toolbar-tint: none;
+      }
+      &:-moz-window-inactive {
+        --nulavio-frame-fill: var(--toolbox-background-color-inactive);
+      }
+    }
     #navigator-toolbox > toolbar:not(#nulavio-band) {
       /* Out of view, never out of reach: still focusable, so Ctrl+L, F6 and Tab bring it back. */
       translate: 0 calc(-1 * var(--nv-space-3));
