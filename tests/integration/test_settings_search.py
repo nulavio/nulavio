@@ -590,7 +590,7 @@ class SettingsSearchTest(unittest.TestCase):
     def own_suggesting(self) -> str:
         own = self.m.chrome(
             S + "return S.addCustom({name: 'Busca Sugerida', url: arguments[0], suggestUrl: arguments[1]});",
-            ["https://sugerida.example/?q=%s", "https://suggest.example/s?q=%s"],
+            ["https://sugerida.example/?q=%s", "https://sugerida.example/s?q=%s"],
         )
         self.assertIsInstance(own, str, own)
         return own
@@ -640,25 +640,24 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertNotIn(ddg, [e["id"] for e in self.state()["engines"]])
 
     def check_suggestion_words(self, private: bool, expected: str) -> None:
-        own = self.own_suggesting()
         self.m.chrome(S + "return S.setSuggestPrivate(arguments[0]);", [private])
         self.open()
-        self.seen(lambda n: n["privateToo"] is True and any(r["key"] == f"engine-{own}" for r in n["choices"]))
+        self.seen(lambda n: n["privateToo"] is True and any(r["key"] == "provider-ecosia" for r in n["choices"]))
         self.assertTrue(self.m.chrome(CLICK, ["#nulavio-search-choose-suggest"]))
         self.seen(lambda n: n["suggest"] is True)
-        button = f'#nulavio-search-choose moz-button[data-action="choose"][data-choice="engine-{own}"]'
+        button = '#nulavio-search-choose moz-button[data-action="choose"][data-choice="provider-ecosia"]'
         self.assertTrue(self.m.chrome(CLICK, [button]))
-        done = self.seen(lambda n: n["chose"] and any(r["id"] == own and r["on"] for r in n["engines"]))
-        row = next(r for r in done["engines"] if r["id"] == own)
-        chosen = "\u2068Busca Sugerida\u2069 (sugerida.example) é a pesquisa deste perfil nas janelas normais e nas privadas."
+        done = self.seen(lambda n: n["chose"] and any(r["name"] == "Ecosia" and r["on"] for r in n["engines"]))
+        row = next(r for r in done["engines"] if r["name"] == "Ecosia")
+        chosen = "\u2068Ecosia\u2069 é a pesquisa deste perfil nas janelas normais e nas privadas."
         self.assertEqual((row["says"], done["chose"]), (expected, f"{chosen} {expected}"))
         self.assertIs(self.m.chrome(S + "return S.state().then(s => s.suggestionsPrivate);"), private)
 
     def test_14_suggestions_off_in_private_windows_are_said_to_send_only_in_normal_windows(self):
-        self.check_suggestion_words(False, NORMAL_ONLY.format(host="suggest.example"))
+        self.check_suggestion_words(False, NORMAL_ONLY.format(host="ac.ecosia.org"))
 
     def test_15_suggestions_on_in_private_windows_keep_the_sending_sentence(self):
-        self.check_suggestion_words(True, "Ligado: o que você digita é enviado a suggest.example enquanto você digita.")
+        self.check_suggestion_words(True, "Ligado: o que você digita é enviado a ac.ecosia.org enquanto você digita.")
 
 
 if __name__ == "__main__":
