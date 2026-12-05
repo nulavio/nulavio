@@ -80,6 +80,36 @@ class SceneMediaTest(unittest.TestCase):
         for page in ("engenharia", "en/engineering"):
             self.assertIn(f"build {new_build}", (self.out / page / "index.html").read_text(encoding="utf-8"))
 
+    def test_a_screenshot_replaced_before_its_manifest_is_refused(self):
+        shots = self.clips.parent / "shots"
+        name = "band-personal-crop-pt-BR-dark.webp"
+        (shots / name).write_bytes((shots / "band-personal-crop-en-US-dark.webp").read_bytes())
+        with self.assertRaisesRegex(build_site.BuildError, name):
+            build_site.build(self.out)
+
+    def test_pages_describe_the_staged_apt_source_and_headers_during_a_refresh(self):
+        apt = build_site.ROOT / build_site.SOURCES_FILE
+        headers = build_site.ROOT / "site/_headers"
+        marker = "X-Nulavio-Test: after-copy"
+        load_manifest = build_site.load_manifest
+
+        def refresh(site):
+            apt.write_bytes(apt.read_bytes() + b"\n")
+            with headers.open("a", encoding="utf-8") as stream:
+                stream.write(f"\n/*\n  {marker}\n")
+            return load_manifest(site)
+
+        with patch.object(build_site, "load_manifest", refresh):
+            build_site.build(self.out)
+        digest = hashlib.sha256((self.out / "apt/nulavio.sources").read_bytes()).hexdigest()
+        for page in build_site.DOWNLOAD_PAGES:
+            with self.subTest(page=page):
+                self.assertIn(digest, (self.out / page).read_text(encoding="utf-8"))
+        self.assertNotIn(marker, (self.out / "_headers").read_text(encoding="utf-8"))
+        for page in build_site.ENGINEERING_PAGES:
+            with self.subTest(page=page):
+                self.assertNotIn(marker, (self.out / page).read_text(encoding="utf-8"))
+
     def test_each_still_variant_needs_its_own_recordings_digest(self):
         key = "link-routed-en-US"
         manifest = self.clips / "stills.json"

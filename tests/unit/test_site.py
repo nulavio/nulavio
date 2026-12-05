@@ -2586,7 +2586,7 @@ class DownloadPagesTest(unittest.TestCase):
         for name, values in (("off", off), ("on", on)):
             out = self.tmp / f"apt-site-{name}"
             real = build_site.release_values
-            build_site.release_values = lambda src, values=values: values
+            build_site.release_values = lambda src, *, site, values=values: values
             try:
                 build_site.build(out)
             finally:
@@ -2637,7 +2637,7 @@ class DownloadPagesTest(unittest.TestCase):
         served = (self.tmp / "apt-run" / build_site.SOURCES_FILE).read_bytes()
         out = self.tmp / "apt-run-site"
         real = build_site.release_values
-        build_site.release_values = lambda src: on
+        build_site.release_values = lambda src, *, site: on
         try:
             build_site.build(out)
         finally:
@@ -2720,7 +2720,7 @@ class DownloadPagesTest(unittest.TestCase):
         values = build_site.release_values(self.source("fp-none", "159.0.1-0.1", self.fpr, self.armored, apt=True))
         out = self.tmp / "fp-site"
         real = build_site.release_values
-        build_site.release_values = lambda src: values
+        build_site.release_values = lambda src, *, site: values
         try:
             build_site.build(out)
         finally:
@@ -2780,7 +2780,7 @@ class DownloadPagesTest(unittest.TestCase):
         real = build_site.release_values
         for name, released in (("on", values), ("off", None)):
             out = self.tmp / f"eng-{name}"
-            build_site.release_values = lambda src, released=released: released
+            build_site.release_values = lambda src, *, site, released=released: released
             try:
                 build_site.build(out)
             finally:
@@ -2814,7 +2814,7 @@ class DownloadPagesTest(unittest.TestCase):
         built = {}
         for name, values in (("on", current), ("off", None), ("older", {**current, "release_version": "159.0.1-0.1"})):
             out = self.tmp / f"whats-new-{name}"
-            build_site.release_values = lambda src, values=values: values
+            build_site.release_values = lambda src, *, site, values=values: values
             try:
                 built[name] = (out, set(build_site.build(out)))
             finally:
@@ -2875,7 +2875,7 @@ class DownloadPagesTest(unittest.TestCase):
         real = build_site.release_values
         for name, values in (("on", on), ("off", {**on, "companion": "off"})):
             out = self.tmp / f"companion-site-{name}"
-            build_site.release_values = lambda src, values=values: values
+            build_site.release_values = lambda src, *, site, values=values: values
             try:
                 build_site.build(out)
             finally:
@@ -2897,7 +2897,7 @@ class DownloadPagesTest(unittest.TestCase):
         self.assertEqual(values["key_fpr"].replace(" ", ""), self.fpr)
         out = self.tmp / "released-site"
         real = build_site.release_values
-        build_site.release_values = lambda src: values
+        build_site.release_values = lambda src, *, site: values
         try:
             files = set(build_site.build(out))
         finally:
@@ -2969,7 +2969,7 @@ class DownloadPagesTest(unittest.TestCase):
             values = build_site.release_values(self.source(name, "159.0.1-0.1", fpr, key))
             built = self.tmp / f"{name}-site"
             real = build_site.release_values
-            build_site.release_values = lambda src: values
+            build_site.release_values = lambda src, *, site: values
             try:
                 build_site.build(built)
             finally:
