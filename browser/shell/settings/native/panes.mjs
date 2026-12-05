@@ -2670,7 +2670,7 @@
       );
     }
 
-    for (const id of ["nulavio-layout-moved", "nulavio-profiles-box", "nulavio-protections-box"]) {
+    for (const id of ["nulavio-layout-moved", "nulavio-profiles-box", "nulavio-google-sign-in", "nulavio-protections-box"]) {
       setting({ id });
     }
 
@@ -2775,6 +2775,7 @@
         l10nId: "nulavio-routing-group",
         headingLevel: 2,
         items: [
+          { id: "nulavio-google-sign-in", l10nId: "nulavio-google-sign-in", control: "moz-box-item" },
           failureNote("nulavio-routing-failed", routes),
           ...routingBars.slice(0, 1),
           ...routingBars.slice(2),
