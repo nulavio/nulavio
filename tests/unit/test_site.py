@@ -286,7 +286,7 @@ class SiteTest(unittest.TestCase):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.out = cls.tmp / "site"
         cls.files = set(build_site.build(cls.out))
-        cls.clips = build_site.load_clips(ROOT, build_site.load_manifest(ROOT)["buildid"])
+        cls.clips = build_site.load_clips(cls.out, build_site.load_manifest(cls.out)["buildid"])
 
     @classmethod
     def tearDownClass(cls):

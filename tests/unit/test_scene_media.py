@@ -98,3 +98,18 @@ class SceneMediaTest(unittest.TestCase):
                     manifest.write_text(json.dumps(record), encoding="utf-8")
                     with self.assertRaisesRegex(build_site.BuildError, name):
                         build_site.build(self.out)
+
+    def test_a_refresh_after_validation_cannot_change_the_webm_in_the_output(self):
+        name = "profile-opens-pt-BR.webm"
+        original = (self.clips / name).read_bytes()
+        load_clips = build_site.load_clips
+
+        def refresh(*args):
+            verified = load_clips(*args)
+            (self.clips / name).write_bytes((self.clips / "profile-opens-en-US.webm").read_bytes())
+            return verified
+
+        with patch.object(build_site, "load_clips", refresh):
+            build_site.build(self.out)
+        served = (self.out / "assets/clips" / name).read_bytes()
+        self.assertEqual(hashlib.sha256(served).digest(), hashlib.sha256(original).digest())

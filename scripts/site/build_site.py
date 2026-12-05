@@ -344,16 +344,16 @@ def shot_notes(entry: dict, manifest: dict) -> list[str]:
     return notes
 
 
-def load_manifest(src: Path) -> dict:
-    path = src / "site" / "assets" / "shots" / "manifest.json"
+def load_manifest(site: Path) -> dict:
+    path = site / "assets" / "shots" / "manifest.json"
     if not path.exists():
         return {"files": [], "figures": {}}
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def load_clips(src: Path, captures_buildid: str) -> dict:
+def load_clips(site: Path, captures_buildid: str) -> dict:
     """Check each recording against the captures' build and each of its stills against the WebM being served."""
-    path = src / "site" / "assets" / "clips" / "manifest.json"
+    path = site / "assets" / "clips" / "manifest.json"
     if not path.exists():
         return {}
     record = json.loads(path.read_text(encoding="utf-8"))
@@ -748,7 +748,10 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
         raise BuildError(f"evidence mode {evidence!r} is not implemented; the repository is private (spec §2.2)")
     with tempfile.TemporaryDirectory(prefix="nulavio-site-") as tmp:
         src = release_tree(commit, Path(tmp)) if release else ROOT
-        manifest = load_manifest(src)
+        # A capture can be refreshed while a local build runs. Check the bytes this build will serve.
+        site = Path(tmp) / "site"
+        shutil.copytree(src / "site", site)
+        manifest = load_manifest(site)
         if release and manifest["files"]:
             wanted = git("rev-parse", "--short=7", commit)
             found = {f["commit"] for f in manifest["files"]}
@@ -758,11 +761,12 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
             if unfit:
                 raise BuildError(f"captures from a changed tree or a build older than {wanted}: {unfit[:3]}…; capture again")
         values = stamps(src, commit, manifest)
-        clips = load_clips(src, values.get("buildid", ""))
+        clips = load_clips(site, values.get("buildid", ""))
         values["source_dirty"] = "" if release else git("status", "--porcelain", "--untracked-files=normal")
         if out.exists():
             shutil.rmtree(out)
-        shutil.copytree(src / "site", out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(site, out)
         (out / "assets").mkdir(exist_ok=True)
         for sheet in STYLESHEETS:
             shutil.move(out / sheet, out / "assets" / sheet)
