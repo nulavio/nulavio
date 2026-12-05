@@ -1277,10 +1277,7 @@ class StartupChooserTest(unittest.TestCase):
         result = self.chrome(
             m,
             "const id = await P.create({name: 'Banco'});"
-            # A plain launch must choose the group that the harness started by name.
-            "const toolkit = Cc['@mozilla.org/toolkit/profile-service;1'].getService(Ci.nsIToolkitProfileService);"
-            "toolkit.defaultProfile = toolkit.currentProfile; toolkit.currentProfile.showProfileSelector = true;"
-            "await toolkit.asyncFlush();"
+            "await SPS.setShowProfileSelectorWindow(true);"
             "return {id, path: (await SPS.getProfile(id)).path};",
         )
         self.assertIn("ok", result, result)
@@ -1315,6 +1312,15 @@ class StartupChooserTest(unittest.TestCase):
         self.assertTrue(m.execute(refusal), "copy feedback replaced the refusal")
         self.session.stop()
         plain = {k: v for k, v in self.session.env.items() if k != "MOZ_MARIONETTE"}
+        # The harness used -P. Let the first unnamed start register this group as the installation default.
+        ini = next(Path(plain["HOME"]).rglob("profiles.ini"))
+        self.assertIn("ShowSelector=1", ini.read_text())
+        first = self.plain_start(plain | {"MOZ_HEADLESS": "1"})
+        self.assertTrue(harness.wait_until(lambda: "Default=1" in ini.read_text(), timeout=60))
+        os.killpg(first.pid, signal.SIGTERM)
+        first.wait(30)
+        self.assertIn("ShowSelector=1", ini.read_text())
+
         self.plain_start(plain)
         cards = keyboard.drawn()
         self.assertIsNotNone(cards, "the start-up chooser did not appear")
