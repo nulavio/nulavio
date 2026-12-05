@@ -17,7 +17,8 @@
 from a tree with uncommitted or untracked changes, an engine pin that differs
 from the source it built, a listed file missing or with another SHA-256, a base
 commit that is not on ``--on`` (default origin/main), a .deb or portable archive
-whose release does not match the RPM's, or a release the networking check's
+whose release does not match the RPM's, an SBOM list that does not name exactly
+one sidecar per RPM and .deb, or a release the networking check's
 record does not cover: at the base commit, browser/build/networking-check.json
 is missing, names another Firefox release or source digest, was read with
 another mozconfig, variant or patch stack,
@@ -600,6 +601,10 @@ def verify(out: Path, repo: Path, ref: str) -> dict:
     check_networking(manifest, repo)
     release_tag, rpms = tag(manifest)
     deb_files = debs(manifest, release_tag)
+    sboms = [e["file"] for e in manifest["sboms"]]
+    expected_sboms = sorted({name + ".cdx.json" for name in [*rpms, *deb_files]})
+    if sorted(sboms) != expected_sboms:
+        raise ManifestError(f"expected one SBOM per RPM and .deb: expected {expected_sboms}, got {sorted(sboms)}")
     archives = [e["file"] for e in manifest["packages"] if e["file"].endswith(ARCHIVE_SUFFIX)]
     expected_archive = f"nulavio-{release_tag.removeprefix('v')}{ARCHIVE_SUFFIX}"
     for name in archives:
@@ -619,7 +624,7 @@ def verify(out: Path, repo: Path, ref: str) -> dict:
         "rpms": rpms,
         "debs": deb_files,
         "archives": archives,
-        "sboms": [e["file"] for e in manifest["sboms"]],
+        "sboms": sboms,
     }
 
 
