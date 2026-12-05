@@ -170,7 +170,7 @@ The side panel can open on the other side of the tabs, the engine an AI agent us
 #### What is new
 
 - Side panel opposite the tabs, in Settings, under Appearance: the assistant, the bookmarks and the history open on the side of the page opposite the sidebar, in every layout. In Immersive it leaves by its own edge and comes back from it, as the tab list does. It starts off.
-- In an engine opened for an AI agent, a page on your computer or the local network that the agent opens, or whose address you type in that engine's window, is blocked unless the agent may reach it. The engine normally refuses the request before sending it.
+- The agent’s browser checks the destination of direct connections when the agent opens a page or you type an address in its window. If it identifies a destination on your computer or local network that the agent lacks permission to access, it normally refuses the request before sending it.
 - For HTTPS on the local network, that check comes after the TLS handshake. If the engine resumes a TLS session for that host and port, it may already have sent the request as early data. This possibility has not been reproduced.
 - In your own profile opened for an AI agent, a site you allowed to reach the local network loses that permission during the run. It stays saved, and the windows you browse do not change.
 - The per-site noise on generated audio also reaches what a node reads inside an offline rendering (analyser, script processor, worklet and compressor). Sound that plays does not change.
