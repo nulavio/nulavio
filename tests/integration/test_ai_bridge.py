@@ -1539,6 +1539,49 @@ class AiBridgeTest(unittest.TestCase):
         self.assertEqual(self.fx.requests_to("/page/linked"), [])  # the click never happened
         self.assertNotIn("interact", registry.get(agent["id"]).get("session_grants", {}))
 
+    def test_36_profile_window_closes_and_the_bridge_reopens_it(self):
+        agent, _ = self.agent()
+        work = self.home / "user-profiles" / "work"
+        work.mkdir(parents=True)
+        own_prefs = prefs_lines({"termsofuse.acceptedVersion": 4, "termsofuse.acceptedDate": "1761436800000"})
+        (work / "user.js").write_text(own_prefs)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(work)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        bridge = tools.Bridge(agent["id"], "s-close-window", approver=registry.Approver(), headless=True)
+        self.addCleanup(bridge.close)
+
+        workspace_tab = bridge.call("tab_new", {"url": self.fx.url("/page/workspace")})
+        self.assertFalse(workspace_tab["isError"], workspace_tab)
+        args = {"profile": "Trabalho", "url": self.fx.url("/page/profile")}
+        opened = bridge.call("tab_new", args)
+        self.assertFalse(opened["isError"], opened)
+        target = bridge.profiles["Trabalho"]
+        process, bidi = target.process, target.bidi
+        # A clean Gecko shutdown while the MCP session stays up. The Bridge's stop() is not involved yet.
+        bidi.command("browser.close", {}, timeout=10)
+        self.assertEqual(process.wait(timeout=15), 0)
+
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        tabs = listed["structuredContent"]["tabs"]
+        self.assertEqual({tab["profile"] for tab in tabs}, {"AI Workspace"})
+        self.assertIn(workspace_tab["structuredContent"]["tab"], [tab["tab"] for tab in tabs])
+        self.assertEqual((work / "user.js").read_text(), own_prefs)
+        saved = (work / "prefs.js").read_text()
+        self.assertIn('user_pref("termsofuse.acceptedVersion", 4);', saved)
+        self.assertFalse(any(f'"{pref}"' in saved for pref in workspace.TEMPORARY_PREFS))
+        self.assertFalse((work / workspace.GUARD_READY).exists())
+
+        reopened = bridge.call("tab_new", args)
+        self.assertFalse(reopened["isError"], reopened)
+        self.assertIsNot(bridge.profiles["Trabalho"].process, process)
+        read = bridge.call("page_read", {"tab": reopened["structuredContent"]["tab"]})
+        self.assertFalse(read["isError"], read)
+        local_file = bridge._local_file
+        bridge.close()
+        self.assertFalse(local_file.exists())
+        self.assertEqual((work / "user.js").read_text(), own_prefs)
+
 
 if __name__ == "__main__":
     unittest.main()

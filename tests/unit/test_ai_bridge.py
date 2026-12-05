@@ -3231,7 +3231,7 @@ class OpenProfileTest(Home):
 
         engine = mock.Mock(events=[])
         engine.command.side_effect = command
-        target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH))
+        target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH), process=None)
         target.start.return_value = engine
         bridge.profiles["Trabalho"] = target
         bridge.owner["w1"] = "Trabalho"
@@ -4408,12 +4408,6 @@ class WorkspaceTest(Home):
         class Started(Exception):
             pass
 
-        seen = {}
-
-        def popen(_command, env, **_kwargs):
-            seen.update(env)
-            raise Started
-
         engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")  # the Bridge drives only Nulavio's
         targets = (
             (Workspace("ag-1", engine=engine, headless=True), "ag-1"),
@@ -4424,12 +4418,15 @@ class WorkspaceTest(Home):
         )
         (self.home / "p").mkdir(parents=True)
         for target, marker in targets:
-            seen.clear()
+
+            def popen(_command, env, *, expected=marker, profile_dir=target.profile_dir, **_kwargs):
+                self.assertEqual(env[workspace.WORKSPACE_ENV], expected)
+                user_js = (profile_dir / "user.js").read_text()
+                self.assertIn(f'user_pref("nulavio.ai.workspace", "{expected}");', user_js)
+                raise Started
+
             with mock.patch.object(workspace.subprocess, "Popen", side_effect=popen), self.assertRaises(Started):
                 target.start()
-            self.assertEqual(seen[workspace.WORKSPACE_ENV], marker)
-            user_js = (target.profile_dir / "user.js").read_text()
-            self.assertIn(f'user_pref("nulavio.ai.workspace", "{marker}");', user_js)
         root = Path(__file__).resolve().parents[2]
         shell = (root / "browser" / "shell" / "modules" / "NulavioAI.sys.mjs").read_text(encoding="utf-8")
         self.assertIn(f'const WORKSPACE_ENV = "{workspace.WORKSPACE_ENV}";', shell)
@@ -5048,6 +5045,136 @@ class WorkspaceTest(Home):
             self.assertRaises(Started),
         ):
             Workspace("ag-4", engine=firefox, headless=True).start()
+
+    def test_closed_profile_leaves_live_tabs_and_can_be_reopened(self):
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "ask")
+        approver = Approve("once")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+        live = mock.Mock()
+        live.command.return_value = {
+            "contexts": [{"context": "live", "url": "about:blank"}],
+            "script": "guard",
+            "intercept": "network",
+        }
+        bridge.workspace = mock.Mock(bidi=live, downloads_dir=self.home / "downloads")
+        bridge.workspace.start.return_value = live
+        self.addCleanup(bridge.close)
+        targets = []
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None:
+                return target.bidi
+            targets.append(target)
+            tab = f"work-{len(targets)}"
+            target._write_prefs()
+            (folder / GUARD_READY).touch()
+            target.process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            target.bidi = mock.Mock(disconnected=False)
+
+            def command(method, params, **kwargs):
+                if target.process.poll() is not None or target.bidi.disconnected:
+                    raise bidi_mod.BidiError("disconnected")
+                if method == "browsingContext.create":
+                    return {"context": tab}
+                if method == "browsingContext.getTree":
+                    return {"contexts": [{"context": tab, "url": "about:blank"}]}
+                return {"script": "guard", "intercept": "network"}
+
+            target.bidi.command.side_effect = command
+            return target.bidi
+
+        open_args = {"profile": "Trabalho"}
+        with mock.patch.object(workspace.Workspace, "start", start):
+            before = bridge.call("tab_new", open_args)
+            self.assertFalse(before["isError"], before)
+            old = targets[0]
+            old_bidi = old.bidi
+            bridge.elements["work-1"] = {"e1": "old"}
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+            old.process.poll.return_value = 0  # the last window closed normally
+
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["live"])
+            self.assertNotIn("work-1", bridge.owner)
+            self.assertNotIn("work-1", bridge.elements)
+            self.assertNotIn("Trabalho", bridge._downloads_mode)
+            old_bidi.ws.close.assert_called_once()
+            self.assertEqual((folder / "user.js").read_text(), user_pref)
+            self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+            self.assertFalse((folder / GUARD_READY).exists())
+            profiles = bridge.call("profiles_list", {})["structuredContent"]["profiles"]
+            self.assertIn({"profile": "Trabalho", "open": False}, profiles)
+
+            with mock.patch.object(ProfileTarget, "check", autospec=True, side_effect=ProfileTarget.check) as check:
+                reopened = bridge.call("tab_new", open_args)
+                self.assertFalse(reopened["isError"], reopened)
+                self.assertEqual(reopened["structuredContent"]["tab"], "work-2")
+                check.assert_called_once_with(targets[1])
+
+            # The reader can report the end of the connection before poll reports that the process exited.
+            targets[1].bidi.disconnected = True
+            reopened = bridge.call("tab_new", open_args)
+            self.assertFalse(reopened["isError"], reopened)
+            self.assertEqual(reopened["structuredContent"]["tab"], "work-3")
+            self.assertEqual(approver.asked, [("authenticated_sessions", None)] * 3)
+
+            # If the connection ends during getTree, the list still returns the other engine's tabs.
+            connection = targets[2].bidi
+            command = connection.command.side_effect
+
+            def disconnect_during_tree(method, params, **kwargs):
+                if method == "browsingContext.getTree":
+                    connection.disconnected = True
+                return command(method, params, **kwargs)
+
+            connection.command.side_effect = disconnect_during_tree
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["live"])
+            self.assertNotIn("Trabalho", bridge.profiles)
+
+        local_file = bridge._local_file
+        bridge.close()
+        self.assertFalse(local_file.exists())
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertFalse((folder / GUARD_READY).exists())
+
+    def test_profile_engine_that_exits_during_start_cleans_up(self):
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
+                               engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+        self.addCleanup(target.stop)
+        exited = mock.Mock(returncode=1, **{"poll.return_value": 1, "wait.return_value": 1})
+
+        def popen(*args, **kwargs):
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+            (folder / GUARD_READY).touch()
+            return exited
+
+        with (
+            mock.patch.object(engine, "require_nulavio"),
+            mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+            self.assertRaisesRegex(workspace.WorkspaceError, "engine exited with 1"),
+        ):
+            target.start()
+        self.assertIsNone(target.process)
+        self.assertFalse((folder / "user.js").exists())
+        self.assertFalse((folder / GUARD_READY).exists())
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
 
     def test_disposable_workspace_is_deleted(self):
         ws = Workspace("ag-2", disposable=True, engine=mock.Mock(path=Path("/x")))

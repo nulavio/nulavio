@@ -26,7 +26,7 @@ from .. import paths
 from ..engine import EngineError
 from . import audit, policy, registry
 from .bidi import Bidi, BidiError, Cancelled, Node, PageError, script_result
-from .workspace import ProfileTarget, TargetError, Workspace
+from .workspace import ProfileTarget, TargetError, Workspace, WorkspaceError
 
 TAB = {"type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$", "description": "Tab id from tabs_list or tab_new"}
 ELEMENT = {"type": "string", "pattern": "^e[0-9]{1,5}$", "description": "Element id from page_snapshot (e.g. e12)"}
@@ -876,17 +876,19 @@ class Bridge:
                 self._capability = tool.capability or name
                 if name != "session_state":  # the one tool a held session keeps: it says why
                     self._refuse_if_held(tool.capability or name, checked)
+                self._reap_profiles()
                 self._sync_profiles()
-                self._sync_downloads()
-                self._sync_forms()
-                self._sync_network()
                 try:
+                    self._sync_downloads()
+                    self._sync_forms()
+                    self._sync_network()
                     result, target_url = getattr(self, "_t_" + name)(arguments, cancel, checked)
                 finally:
                     self._local_ok = set()  # what the user allowed for this call ends with it
                     self._approved = set()
                     self._checked, self._entered = None, set()
                     self._write_local()
+                    self._reap_profiles()
             outcome, decision, reason = "ok", "allow", None
         except Denied as denied:
             d = denied.decision
@@ -896,7 +898,7 @@ class Bridge:
             result = self._error(f"Denied by Nulavio: '{policy.CAPABILITIES.get(d.capability, d.capability)}' is "
                                  f"{_why(d)}.{who}" + (f" {denied.detail}" if denied.detail else ""))  # fmt: skip
             outcome, decision, reason = "denied", "deny", d.reason
-        except (ToolError, EngineError) as exc:  # EngineError: no engine, or one the Bridge does not drive
+        except (ToolError, EngineError, WorkspaceError) as exc:
             result, outcome, decision, reason = self._error(str(exc)), "error:tool", "allow", None
         except BidiError as exc:
             message = f"Browser error: {exc}"
@@ -1031,12 +1033,23 @@ class Bridge:
             return known
         engines = self._engines() or [("", self._workspace())]
         for label, target in engines:
-            bidi = self._start(target) if not label else target.bidi
-            for context in bidi.command("browsingContext.getTree", {"maxDepth": 0}).get("contexts", []):
+            for context in self._contexts(label, target):
                 self.owner[context["context"]] = label
         if tab not in self.owner:
             raise ToolError(f"no tab {tab}; call tabs_list")
         return self.owner[tab]
+
+    def _contexts(self, label: str, target: Workspace, cancel=None) -> list[dict]:
+        bidi = self._start(target) if not label else target.bidi
+        if bidi is None:
+            return []  # end() closed this profile since _engines took its list
+        try:
+            return bidi.command("browsingContext.getTree", {"maxDepth": 0}, cancel=cancel).get("contexts", [])
+        except BidiError as exc:
+            if not label or exc.error != "disconnected" or not bidi.disconnected:
+                raise
+            self._close_profile(label)
+            return []
 
     @staticmethod
     def _profile_site(agent: dict, url: str | None) -> str | None:
@@ -1110,13 +1123,25 @@ class Bridge:
             for label in list(self.profiles):
                 self._close_profile(label)
 
+    def _reap_profiles(self) -> None:
+        """Stop profiles whose window or BiDi connection ended, before doing more work with them."""
+        with self._closing:
+            for label, target in list(self.profiles.items()):
+                if target.bidi is not None and (
+                    target.bidi.disconnected is True or (target.process is not None and target.process.poll() is not None)
+                ):
+                    self._close_profile(label)
+
     def _close_profile(self, label: str) -> None:
-        target = self.profiles.pop(label)
-        target.stop()
-        for tab in [t for t, owner in self.owner.items() if owner == label]:
-            del self.owner[tab]
-            self.elements.pop(tab, None)
-        self._downloads_mode.pop(label, None)
+        with self._closing:
+            target = self.profiles.pop(label, None)
+            if target is None:
+                return
+            for tab in [t for t, owner in self.owner.items() if owner == label]:
+                del self.owner[tab]
+                self.elements.pop(tab, None)
+            self._downloads_mode.pop(label, None)
+            target.stop()
 
     def end(self) -> None:
         """The agent's client went away (the MCP server's stdin ended): the engines close, and a call that is still
@@ -1180,8 +1205,7 @@ class Bridge:
         engines = self._engines() or [("", self._workspace())]
         out = []
         for label, target in engines:
-            bidi = self._start(target) if not label else target.bidi
-            for context in bidi.command("browsingContext.getTree", {"maxDepth": 0}, cancel=cancel).get("contexts", []):
+            for context in self._contexts(label, target, cancel):
                 self.owner[context["context"]] = label
                 out.append({**context, "profile": label or "AI Workspace"})
         return out
@@ -1806,6 +1830,7 @@ class Bridge:
         if {name for name, _ in self._engines()} - {label}:
             self.require("multiple_profiles", checked=checked, place=label)  # about the places: it names no site
         # (_opening_needs says the same, for tab_new to look at before it asks anything.)
+        self._reap_profiles()  # the engine may have closed while the user answered
         target = self.profiles.get(label)
         if target is None:
             target = ProfileTarget(self.agent_id, label, Path(entry["path"]), downloads_dir=self._workspace().downloads_dir,
@@ -1823,7 +1848,7 @@ class Bridge:
                 "profile-busy": f"the profile {label} is being locked or changed right now; try again in a minute",
             }
             raise ToolError(messages.get(exc.code, f"the profile {label} could not be opened")) from None
-        except (EngineError, Cancelled):  # Cancelled: a call cancelled before its engine started (_start, #646)
+        except (WorkspaceError, EngineError, BidiError):  # includes Cancelled before its engine started (#646)
             self.profiles.pop(label, None)  # not open: profiles_list says so, and the next call looks again
             raise
         self._sync_downloads()
