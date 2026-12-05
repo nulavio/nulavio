@@ -21,7 +21,6 @@ globalThis.Ci = {
   nsIX509CertDB: {},
   nsIPKCS11ModuleDB: {},
   nsITimer: { TYPE_ONE_SHOT: 0 },
-  nsISearchService: { CHANGE_REASON_USER: 1 },
 };
 globalThis.Cc = {
   "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback: () => {}, cancel: () => {} }) },
@@ -64,7 +63,10 @@ globalThis.Services = {
   dirsvc: { get: key => ({ path: `/${key}` }) },
   appinfo: { appBuildID: "20261127000000" },
   policies: { status: 0 },
-  search: {
+};
+const fakes = {
+  SearchService: {
+    CHANGE_REASON: { USER: "user", USER_PRIVATE_SPLIT: "user_private_split" },
     init: async () => {
       if (search.unreadable) {
         throw new Error("the search service could not be read");
@@ -82,8 +84,6 @@ globalThis.Services = {
       search.private = e.name;
     },
   },
-};
-const fakes = {
   AddonManager: {
     STATE_POSTPONED: 7,
     getAddonsByTypes: async () => [],

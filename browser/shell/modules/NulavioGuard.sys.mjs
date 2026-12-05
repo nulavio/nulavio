@@ -18,6 +18,7 @@
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
   SessionStore: "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
   AddonManagerPrivate: "resource://gre/modules/AddonManager.sys.mjs",
@@ -405,10 +406,10 @@ class Guard {
 
   async #search() {
     try {
-      await Services.search.init();
+      await lazy.SearchService.init();
       return {
-        default: (await Services.search.getDefault())?.name ?? null,
-        private: (await Services.search.getDefaultPrivate())?.name ?? null,
+        default: (await lazy.SearchService.getDefault())?.name ?? null,
+        private: (await lazy.SearchService.getDefaultPrivate())?.name ?? null,
       };
     } catch {
       return null;
@@ -979,7 +980,7 @@ class Guard {
         const back = [];
         const left = [];
         for (const part of Guard.searchChanges(before, finding.after)) {
-          const engine = before[part] ? Services.search.getEngineByName(before[part]) : null;
+          const engine = before[part] ? lazy.SearchService.getEngineByName(before[part]) : null;
           if (engine) {
             back.push([part, engine]);
           } else {
@@ -991,9 +992,9 @@ class Guard {
         }
         for (const [part, engine] of back) {
           if (part === "default") {
-            await Services.search.setDefault(engine, Ci.nsISearchService.CHANGE_REASON_USER);
+            await lazy.SearchService.setDefault(engine, lazy.SearchService.CHANGE_REASON.USER);
           } else {
-            await Services.search.setDefaultPrivate(engine, Ci.nsISearchService.CHANGE_REASON_USER);
+            await lazy.SearchService.setDefaultPrivate(engine, lazy.SearchService.CHANGE_REASON.USER_PRIVATE_SPLIT);
           }
         }
         if (left.length) {

@@ -811,6 +811,138 @@ class GuardTest(unittest.TestCase):
         self.assertIsNotNone(found, self.guard("return G.findings();"))
         self.assertEqual((found["before"], found["after"]), (earlier, current))
 
+    def test_08_restore_previous_search_engines(self):
+        """#896: replace only Gecko's search settings in a closed profile. Review the change and reopen the profile."""
+        previous = {"default": "Previous regular", "private": "Previous private"}
+        changed = {"default": "Current regular", "private": "Current private"}
+        card_id = "search-changed:search"
+        store = self.profile / "search.json.mozlz4"
+        record = self.profile / "nulavio-guard.json"
+
+        def search(script, *args):
+            return self.guard(
+                'const {SearchService: S} = ChromeUtils.importESModule("moz-src:///toolkit/components/search/SearchService.sys.mjs");'
+                "await S.init();" + script,
+                *args,
+            )
+
+        def configure(defaults, available, removed):
+            search(
+                """
+                const [defaults, available, removed] = args;
+                for (const name of [...Object.values(defaults), ...available]) {
+                  if (!S.getEngineByName(name)) {
+                    await S.addUserEngine({name, url: "https://127.0.0.1/?q={searchTerms}"});
+                  }
+                }
+                await S.setDefault(S.getEngineByName(defaults.default), S.CHANGE_REASON.USER);
+                await S.setDefaultPrivate(S.getEngineByName(defaults.private), S.CHANGE_REASON.USER_PRIVATE_SPLIT);
+                for (const name of removed) {
+                  const engine = S.getEngineByName(name);
+                  if (engine) await S.removeEngine(engine, S.CHANGE_REASON.USER);
+                }
+                """,
+                defaults,
+                available,
+                removed,
+            )
+
+        def restart():
+            self.m = type(self).m = self.session.restart()
+            self.guard("await G.check();")
+
+        def persisted():
+            state = json.loads(record.read_text())
+            pending = next((f for f in state["pending"] if f["id"] == card_id), None)
+            return state["snapshot"]["search"], pending
+
+        def word(key, *subs):
+            return self.m.execute("return browser.i18n.getMessage(arguments[0], arguments[1]);", [key, list(subs)])
+
+        def detail(parts):
+            lines = []
+            for part in parts:
+                difference = f"{previous[part]} → {changed[part]}"
+                lines.append(difference if part == "default" else word("guardSearchPrivate", difference))
+            return "\n".join(lines)
+
+        def undo():
+            selector = f'[data-finding-id="{card_id}"] [data-action="undo"]'
+            self.m.send("WebDriver:ElementClick", {"id": self.m.find_element(selector)})
+
+        def open_from_bar():
+            button = 'gNotificationBox.getNotificationWithValue("nulavio-guard")'
+            self.assertTrue(
+                harness.wait_until(lambda: self.m.chrome(f"return {button} && !{button}._clickjackingDelayActive;"), 10)
+            )
+            tabs = set(self.m.window_handles())
+            self.m.chrome(f'{button}.buttonContainer.querySelector("button").click();')
+            self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - tabs, 10))
+            self.m.switch_to((set(self.m.window_handles()) - tabs).pop())
+            self.assertTrue(
+                harness.wait_until(lambda: self.m.execute("return document.documentElement.dataset.ready === 'true';"), 15)
+            )
+
+        def run_case(missing, message):
+            # Both files are written by Gecko in this profile, including its default-engine verification hashes.
+            configure(changed, [name for part, name in previous.items() if part not in missing], [previous[p] for p in missing])
+            self.session.stop()
+            changed_file = store.read_bytes()
+            restart()
+            configure(previous, [], [])
+            self.assertTrue(harness.wait_until(lambda: persisted() == (previous, None), 15), persisted())
+            self.session.stop()
+            store.write_bytes(changed_file)
+            restart()
+            self.assertEqual(persisted()[1]["before"], previous)
+            self.assertEqual(persisted()[1]["after"], changed)
+            open_from_bar()
+            cards = self.cards()
+            self.assertEqual(cards[card_id]["detail"], detail(previous))
+            self.assertEqual(cards[card_id]["actions"], ["undo", "keep"])
+            expected = word(message)
+            if not missing and len(cards) == 1:
+                expected += " " + word("guardAllReviewed")
+            undo()
+            status = lambda: self.m.execute("return document.getElementById('status').textContent;")  # noqa: E731
+            self.assertTrue(harness.wait_until(lambda: status() == expected, 15), status())
+            restored = {part: changed[part] if part in missing else name for part, name in previous.items()}
+            actual = "return {default: (await S.getDefault()).name, private: (await S.getDefaultPrivate()).name};"
+            self.assertEqual(search(actual), restored)
+            residual = detail(missing) if missing else None
+            visible = lambda: self.cards().get(card_id, {}).get("detail")  # noqa: E731
+            self.assertTrue(harness.wait_until(lambda: visible() == residual, 10), self.cards())
+            case = "-".join(missing) or "full"
+            (self.shots / f"search-restore-{case}.png").write_bytes(self.m.screenshot_png())
+            print(f"missing={missing} defaults={restored} card={residual!r} status={status()!r}", file=sys.stderr)
+            saved_defaults, pending = persisted()
+            self.assertEqual(saved_defaults, restored)
+            if missing:
+                self.assertEqual((pending["before"], pending["after"]), (previous, restored))
+            else:
+                self.assertIsNone(pending)
+            restart()
+            self.assertEqual(search(actual), restored)
+            self.assertEqual(persisted(), (saved_defaults, pending))
+            self.open_review()
+            self.assertEqual(visible(), residual)
+            if missing:
+                undo()
+                self.assertTrue(harness.wait_until(lambda: status() == word("err_engine_gone"), 10), status())
+                self.assertEqual(search(actual), restored)
+                self.assertEqual(persisted(), (saved_defaults, pending))
+                self.click(card_id, "keep")
+
+        self.guard("await G.check();")
+        for missing, message in [
+            (["default"], "err_engine_gone_default"),
+            (["private"], "err_engine_gone_private"),
+            ([], "guardUndone"),
+            (["default", "private"], "err_engine_gone"),
+        ]:
+            with self.subTest(missing=missing):
+                run_case(missing, message)
+
 
 def tearDownModule():
     shutil.rmtree(FETCHED, ignore_errors=True)

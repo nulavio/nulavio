@@ -1000,7 +1000,7 @@ class GuardSearchUndoTest(unittest.TestCase):
         # The private one is put back; the regular one stays as it was changed, and the page says so.
         self.assertEqual(first["error"], "engine-gone-default")
         self.assertEqual(first["engine"], {"default": "C", "private": "B"})
-        self.assertEqual(first["set"], [["private", "B", 1]])
+        self.assertEqual(first["set"], [["private", "B", "user_private_split"]])
         # The finding stays, saying only the change that is left, in the record as on the page.
         left = {"before": self.WAS, "after": {"default": "C", "private": "B"}}
         self.assertEqual(first["finding"], left)
@@ -1016,7 +1016,7 @@ class GuardSearchUndoTest(unittest.TestCase):
         first, second = case["clicks"]
         self.assertEqual(first["error"], "engine-gone-private")
         self.assertEqual(first["engine"], {"default": "A", "private": "D"})
-        self.assertEqual(first["set"], [["default", "A", 1]])
+        self.assertEqual(first["set"], [["default", "A", "user"]])
         left = {"before": self.WAS, "after": {"default": "A", "private": "D"}}
         self.assertEqual(first["finding"], left)
         self.assertEqual(first["saved"], left)
@@ -1032,7 +1032,7 @@ class GuardSearchUndoTest(unittest.TestCase):
         gone = self.out["privateOnlyGone"]["clicks"][0]
         self.assertEqual((gone["error"], gone["set"]), ("engine-gone", []))
         there = self.out["privateOnly"]["clicks"][0]
-        self.assertEqual((there["left"], there["set"]), (0, [["private", "B", 1]]))
+        self.assertEqual((there["left"], there["set"]), (0, [["private", "B", "user_private_split"]]))
 
     def test_a_record_without_search_defaults_is_not_compared_against(self):
         for name in ("recordNull", "recordWithout"):
