@@ -972,6 +972,14 @@ class Keyboard:
         if not self.display:
             raise RuntimeError(f"no X display at {display}")
 
+    def clipboard_owner(self) -> int:
+        """Which window owns CLIPBOARD on this private display (zero before anything is copied)."""
+        self.x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.x.XInternAtom.restype = ctypes.c_ulong
+        self.x.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x.XGetSelectionOwner.restype = ctypes.c_ulong
+        return self.x.XGetSelectionOwner(self.display, self.x.XInternAtom(self.display, b"CLIPBOARD", 0))
+
     def windows(self) -> int:
         """How many top-level windows the display has."""
         root, parent, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_uint()
@@ -1259,6 +1267,68 @@ class StartupChooserTest(unittest.TestCase):
         self.assertEqual(sections(), [f"Path={path.name}", "[Profile0]"], "a profile was made outside the group")
         self.assertEqual(sorted(entry.name for entry in path.parent.iterdir()), folders, "a new profile folder was made")
         self.assertFalse(gone.exists(), "the deleted profile's folder was made again")
+
+    def test_copy_recovery_guide_from_unlock_and_from_a_plain_start(self):
+        """#1193: a regular file beside a disposable profile is enough to show the refusal on both surfaces."""
+        display, keyboard = self.private_display()
+        self.session.env.pop("MOZ_HEADLESS", None)
+        self.session.env.update(DISPLAY=display, GDK_BACKEND="x11")
+        m = self.session.start()
+        result = self.chrome(
+            m,
+            "const id = await P.create({name: 'Banco'});"
+            # A plain launch must choose the group that the harness started by name.
+            "const toolkit = Cc['@mozilla.org/toolkit/profile-service;1'].getService(Ci.nsIToolkitProfileService);"
+            "toolkit.defaultProfile = toolkit.currentProfile; toolkit.currentProfile.showProfileSelector = true;"
+            "await toolkit.asyncFlush();"
+            "return {id, path: (await SPS.getProfile(id)).path};",
+        )
+        self.assertIn("ok", result, result)
+        made = result["ok"]
+        path = Path(made["path"])
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        staging.write_text("fixture")
+        base = m.chrome("return WebExtensionPolicy.getByID('shell@nulavio.net').getURL('vault/unlock.html');")
+        m.navigate(f"{base}?p={made['id']}")
+        self.assertTrue(harness.wait_until(lambda: m.execute("return document.body.dataset.state === 'error';")))
+        refusal = "return document.getElementById('status').textContent === browser.i18n.getMessage('err_staging_refused');"
+        self.assertTrue(m.execute(refusal))
+        focused = "return document.activeElement.matches('#recovery-guide button:focus-visible');"
+        keyboard.key("Tab")
+        self.assertTrue(m.execute(focused), "Tab did not focus the guide on the unlock page")
+        self.capture(display, "unlock-recovery-guide-focus")
+        self.assertTrue(m.execute("return document.activeElement.textContent === browser.i18n.getMessage('vaultCopyGuide');"))
+        self.assertEqual(keyboard.clipboard_owner(), 0, "showing the refusal or focusing the button wrote the clipboard")
+        keyboard.key("Return")
+        self.assertTrue(
+            harness.wait_until(
+                lambda: m.execute(
+                    "const feedback = document.querySelector('#recovery-guide [role=status]');"
+                    "return feedback.textContent === browser.i18n.getMessage('vaultGuideCopied');"
+                )
+            )
+        )
+        self.assertEqual(
+            m.chrome("return navigator.clipboard.readText();"),
+            "https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection",
+        )
+        self.assertTrue(m.execute(refusal), "copy feedback replaced the refusal")
+        self.session.stop()
+        plain = {k: v for k, v in self.session.env.items() if k != "MOZ_MARIONETTE"}
+        self.plain_start(plain)
+        cards = keyboard.drawn()
+        self.assertIsNotNone(cards, "the start-up chooser did not appear")
+        keyboard.key("Tab")  # Banco, the first card
+        keyboard.key("Return")
+        self.assertIsNotNone(keyboard.drawn(after=cards), "the refusal did not appear")
+        self.assertEqual(keyboard.clipboard_owner(), 0)
+        keyboard.key("Tab")  # from Back to the next control in the modal
+        self.assertEqual(keyboard.clipboard_owner(), 0)
+        keyboard.key("space")
+        self.assertTrue(harness.wait_until(keyboard.clipboard_owner), "the start-up chooser did not copy the guide")
+        self.capture(display, "startup-recovery-guide-copied")
+        self.assertFalse(self.session.processes_for(path), "copying launched the refused profile")
+        self.assertEqual(staging.read_text(), "fixture")
 
     def test_a_locked_profile_chosen_at_start_up_is_unlocked_and_started(self):
         m = self.session.start()

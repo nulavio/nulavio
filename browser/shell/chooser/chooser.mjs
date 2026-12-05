@@ -30,6 +30,8 @@
    offered here: its session needs the Shell. A secret goes from the field to the helper's stdin and
    the field is emptied; nothing else keeps it. */
 
+import { recoveryGuide } from "../lib/recovery-guide.mjs";
+
 const { helper } = ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs");
 const { profileLockState, PLAIN, LOCKED, UNLOCKED } = ChromeUtils.importESModule(
   "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs"
@@ -57,6 +59,7 @@ const IDS = [
   "unlocking", "no-master-key", "wrong-password", "wrong-recovery", "recovery-malformed", "recovery-required",
   "keyring-unavailable", "unavailable-headline", "storage-missing", "gone-headline", "gone", "unread-headline", "unexpected",
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
+  "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
 ];
 let l10n = null;
@@ -469,13 +472,13 @@ function unlockDialog(document, profile, state, texts) {
  * A step that only says something (the Vault is missing, the profile is gone) and goes back. `path`: the text names a
  * path, drawn with every space it has and broken anywhere when it is longer than a line (#1121 review, round 2).
  */
-function noticeDialog(document, headline, text, { path = false } = {}) {
+function noticeDialog(document, headline, text, { path = false, actions = [] } = {}) {
   stylesheet(document);
   const close = el(document, "button", { type: "button", class: "primary", id: "nulavio-unlock-cancel", text: t("back") });
   const dialog = el(document, "dialog", { class: "nulavio-unlock", id: "nulavio-unlock", "aria-labelledby": "nulavio-unlock-headline" }, [
     el(document, "h2", { id: "nulavio-unlock-headline", text: headline }),
     el(document, "p", { class: path ? "nulavio-unlock__status nulavio-unlock__path" : "nulavio-unlock__status", role: "status", "data-level": "error", text }),
-    el(document, "div", { class: "nulavio-unlock__actions" }, [close]),
+    el(document, "div", { class: "nulavio-unlock__actions" }, [close, ...actions]),
   ]);
   return new Promise(resolve => {
     const finish = () => {
@@ -501,7 +504,10 @@ function noticeDialog(document, headline, text, { path = false } = {}) {
 async function stagingRefused(document, profile) {
   const entry = PathUtils.join(PathUtils.parent(profile.path), `${PathUtils.filename(profile.path)}.plaintext-migrating`);
   const text = await l10n.formatValue("nulavio-chooser-staging-refused", { entry });
-  return noticeDialog(document, t("staging-refused-headline"), text, { path: true });
+  return noticeDialog(document, t("staging-refused-headline"), text, {
+    path: true,
+    actions: recoveryGuide(document, t("copy-guide"), t("guide-copied"), t("guide-copy-failed")),
+  });
 }
 
 // One launch is asked about at a time in a chooser window: a second activation while the first is still
