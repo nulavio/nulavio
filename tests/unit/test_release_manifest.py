@@ -150,6 +150,41 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(info["rpms"], [RPM])
         self.assertEqual(info["commit"], self.base)
 
+    def test_verify_requires_exactly_one_sidecar_per_rpm_and_deb(self):
+        rpm, deb = self.manifest["sboms"]
+        orphan = {**rpm, "file": rpm["file"].replace("fc44", "fc43")}
+        (self.out / orphan["file"]).write_bytes((self.out / rpm["file"]).read_bytes())
+        cli = [sys.executable, "-I", str(ROOT / "scripts/release/release_manifest.py"), "verify",
+               str(self.out), "--repo", str(self.repo), "--on", "main"]  # fmt: skip
+        for sidecars, refused in (
+            ([deb, rpm], None),
+            ([deb], rpm["file"]),
+            ([rpm], deb["file"]),
+            ([deb, orphan], orphan["file"]),
+            ([deb, rpm, orphan], orphan["file"]),
+            ([deb, rpm, rpm], rpm["file"]),
+            ([deb, rpm], None),
+        ):
+            with self.subTest(sidecars=sidecars):
+                self.manifest["sboms"] = sidecars
+                self.write()
+                run = subprocess.run(cli, capture_output=True, text=True)
+                if refused:
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertIn(refused, run.stderr)
+                    self.assertEqual(run.stdout, "")
+                else:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(json.loads(run.stdout)["sboms"], [e["file"] for e in sidecars])
+
+    def test_a_manifest_with_only_an_rpm_still_verifies_with_its_sidecar(self):
+        self.manifest["packages"] = self.manifest["packages"][:1]
+        self.manifest["sboms"] = self.manifest["sboms"][:1]
+        self.write()
+        info = self.verify()
+        self.assertEqual(info["sboms"], [RPM + ".cdx.json"])
+        self.assertEqual(info["debs"], [])
+
     def test_packages_without_their_own_versions_notes_are_refused(self):
         # A security pre-build made before packaging/whats-new/<version>.json existed packs no notes (#198).
         self.write(notes=False)
