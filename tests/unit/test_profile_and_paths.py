@@ -2148,7 +2148,7 @@ class MalformedInputTest(TempHome):
         settings.symlink_to(self.home / "nowhere.json")
         code, out, said = self.cli("profile", "list")
         self.assertEqual(code, 1, said)
-        self.assertOneLineError(said, "symlink", str(settings))
+        self.assertOneLineError(said, "symlink", str(settings).replace("\n", r"\n"))
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
     @without_libsodium
@@ -2511,7 +2511,8 @@ class MalformedInputTest(TempHome):
         self.assertRegex(details[("native-messaging", "\\xff.json")], "^unreadable manifest: ")
         for (area, name), detail in details.items():
             self.assertNotRegex(detail, "[\ud800-\udfff]", (area, name))
-            self.assertIn(f"{name}: {detail}", as_text)
+            row = f"{name}: {detail}"
+            self.assertIn(row.replace("\n", r"\n") if area in ("profile", "guard") else row, as_text)
 
     def test_doctor_escapes_each_lone_surrogate_on_its_own(self):
         # Review 1 of #975: two escaped bytes that are UTF-8 together (as a rule's text in guard-rules.json may hold)
@@ -2583,7 +2584,7 @@ class MalformedInputTest(TempHome):
         finally:
             os.chmod(locked, 0o700)
         self.assertEqual(code, 1, said)
-        self.assertOneLineError(said, f"refusing to use symlink: {meta}")
+        self.assertOneLineError(said, f"refusing to use symlink: {meta}".replace("\n", r"\n"))
         self.assertNotIn("settings.json", said)
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
@@ -2610,7 +2611,7 @@ class MalformedInputTest(TempHome):
         meta.symlink_to(self.home / "nowhere")
         code, out, said = self.cli("profile", "list")
         self.assertEqual(code, 1, said)
-        self.assertOneLineError(said, "symlink", str(meta))
+        self.assertOneLineError(said, "symlink", str(meta).replace("\n", r"\n"))
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
     def test_a_host_that_cannot_be_inspected_is_not_called_missing(self):
