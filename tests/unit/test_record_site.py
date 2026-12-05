@@ -278,6 +278,7 @@ class ComposeChecksTest(unittest.TestCase):
         self.assertEqual(found(manifest, [*seen, "the band reads “someone · desk-7”"], "/root", "someone", "desk-7"),
                          ["someone", "desk-7"])  # fmt: skip
         self.assertEqual(found(manifest, ["the address “http://desk-7.example:1/” is typed"], "/", "", "desk-7"), [])
+        self.assertEqual(found(manifest, ["desk-7.example and sub.desk-7"], "/", "", "desk-7"), [])
         self.assertEqual(found(manifest, ["encrypted"], "", "en", "crypt"), [])  # a word, not a part of one
 
     def test_only_browser_words_of_the_persisted_recording_are_personal(self):
@@ -341,6 +342,7 @@ class ComposeChecksTest(unittest.TestCase):
                 (transcript.replace("Opened by rule", "desk-7"), {}),
                 (transcript + " desk-7", {}),
                 (transcript, {"notes": ["/nv-test-home-q7/file"]}),
+                (transcript.replace("Opened by rule", "Computer desk-7."), {}),
             ):
                 with self.subTest(text=text, fields=fields):
                     self.assertEqual(compose(text, **fields), 1)

@@ -29,10 +29,14 @@ def personal_values(text: str, seen: list[str], home: str, user: str, host: str)
     `en-US`, `fedora` in the container's name), so they are looked for as whole words, and only in `seen`: what the
     capture read from the screen. A host with no name of its own (`localhost`) is not a personal value."""
     found = [home] if home and home != "/" and json.dumps(home, ensure_ascii=False)[1:-1] in text else []
-    for name in (user, host):
-        if not name or name in ("localhost", "localhost.localdomain"):
+    names = [user]
+    if host not in ("localhost", "localhost.localdomain"):
+        names.append(host)
+    for name in names:
+        if not name:
             continue
-        word = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])")
+        # A dot between labels belongs to the name. A full stop at the end of a sentence does not.
+        word = re.compile(rf"(?<![\w-])(?<![\w-]\.){re.escape(name)}(?![\w-]|\.[\w-])")
         if any(word.search(s) for s in seen):
             found.append(name)
     return found

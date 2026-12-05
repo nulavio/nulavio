@@ -151,6 +151,21 @@ class ComposeTest(unittest.TestCase):
                     capture_site.compose(self.raw)
                 self.assertEqual(self.tree(), {})
 
+    def test_guard_titles_check_sentence_final_names_and_the_localhost_login(self):
+        self.record([shot("window-en-US-light")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        before = self.tree()
+        for locale, title, user in (
+            ("pt-BR", "Computador nv-test-host-q7.", "en"),
+            ("en-US", "Account localhost", "localhost"),
+        ):
+            with self.subTest(title=title), unittest.mock.patch.dict(os.environ, {"USER": user}):
+                guard = capture_site.guard_transcript(locale, title, ["TLS"])
+                self.record([shot("window-en-US-light")], {"fig-5": {locale: {"transcript": guard}}})
+                with self.assertRaisesRegex(SystemExit, "personal value"):
+                    capture_site.compose(self.raw)
+                self.assertEqual(self.tree(), before)
+
     def test_home_with_a_quote_is_checked_as_it_is_written_in_json(self):
         home = Path('/nv-test-home-"q7"')
         entry = shot("window-en-US-light")
