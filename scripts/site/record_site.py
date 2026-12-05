@@ -66,6 +66,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from capture_manifest import personal_values, transcript_fields
+
 ROOT = Path(__file__).resolve().parents[2]
 
 SCENES = ("profile-opens", "link-routed", "protected-unlocks")
@@ -223,21 +226,6 @@ def captured(path: Path) -> Path:
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError(f"{path} is not a regular file of the capture")
     return path
-
-
-def personal_values(text: str, seen: list[str], home: str, user: str, host: str) -> list[str]:
-    """Values of this machine that a manifest must not hold. The home directory is looked for in the whole manifest
-    (`text`); the user and host names are short words that the manifest's own fixed text can contain (`en` in
-    `en-US`, `fedora` in the container's name), so they are looked for as whole words, and only in `seen`: what the
-    capture read from the screen. A host with no name of its own (`localhost`) is not a personal value."""
-    found = [home] if home and home != "/" and home in text else []
-    for name in (user, host):
-        if not name or name in ("localhost", "localhost.localdomain"):
-            continue
-        word = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])")
-        if any(word.search(s) for s in seen):
-            found.append(name)
-    return found
 
 
 def vtt_time(seconds: float) -> str:
@@ -898,6 +886,58 @@ def make_removable(tmp: Path) -> None:
 # -- capture: scenes -----------------------------------------------------------------------------
 
 
+def profile_transcript(locale: str, band: str) -> str:
+    t = TEXT[locale]
+    if locale == "pt-BR":
+        return (f"Na tela: Configurações › Perfis, com «{t['first']}» e «{t['work']}»; clique em Abrir no «{t['work']}»;"
+                f" a janela do «{t['work']}» abre, com a faixa «{band}».")  # fmt: skip
+    return (f"On screen: Settings › Profiles, with “{t['first']}” and “{t['work']}”; a click on Open for “{t['work']}”;"
+            f" the “{t['work']}” window opens, its band reading “{band}”.")  # fmt: skip
+
+
+def routed_transcript(locale: str, target: str, said: str) -> str:
+    t = TEXT[locale]
+    if locale == "pt-BR":
+        return (f"Na tela: no perfil «{t['first']}», o endereço «{target}» é digitado; ele abre na janela do"
+                f" «{t['work']}», cuja faixa diz «{said}».")  # fmt: skip
+    return (f"On screen: in the “{t['first']}” profile, the address “{target}” is typed; it opens in the"
+            f" “{t['work']}” window, whose band says “{said}”.")  # fmt: skip
+
+
+def unlock_transcript(locale: str, band: str, said: str | None) -> str:
+    t = TEXT[locale]
+    if locale == "pt-BR":
+        says = f" ela diz «{said}»;" if said else ""
+        return (f"Na tela: Configurações › Perfis, com «{t['bank']}» bloqueado; clique em Desbloquear; a página de"
+                f" desbloqueio pede a senha, que é digitada;{says} a janela do «{t['bank']}» abre, com a"
+                f" faixa «{band}».")  # fmt: skip
+    says = f" it says “{said}”;" if said else ""
+    return (f"On screen: Settings › Profiles, with “{t['bank']}” locked; a click on Unlock; the unlock page asks for the"
+            f" password, which is typed;{says} the “{t['bank']}” window opens, its band reading"
+            f" “{band}”.")  # fmt: skip
+
+
+def recording_words(recording: dict) -> list[str]:
+    """Recover the DOM strings from the transcript that will be published. Only discount fixed narration if
+    the scene reproduces the entire saved sentence. Older or edited wording gets the full transcript check."""
+    transcript, locale = recording["transcript"], recording["locale"]
+    fields = None
+    if recording["scene"] == "profile-opens":
+        fields = transcript_fields(transcript, profile_transcript(locale, "{}"))
+    elif recording["scene"] == "link-routed":
+        # The fixture supplies the address the script types. Only the band's answer comes from the DOM.
+        template = routed_transcript(locale, "http://localhost:{}/intranet", "{}")
+        parts = transcript_fields(transcript, template)
+        if parts and re.fullmatch(r"[1-9][0-9]{0,4}", parts[0]) and int(parts[0]) <= 65535:
+            fields = parts[1:]
+    elif recording["scene"] == "protected-unlocks":
+        # The unlock page can close before the capture reads its success message.
+        fields = transcript_fields(transcript, unlock_transcript(locale, "{}", "{}"))
+        if fields is None:
+            fields = transcript_fields(transcript, unlock_transcript(locale, "{}", None))
+    return fields if fields is not None else [transcript]
+
+
 class Scenes:
     """The scenes, each on its own throwaway session. `harness` is tests/lib/harness (passed in, so this file imports
     nothing of the engine's side when compose runs on the host)."""
@@ -1024,11 +1064,7 @@ class Scenes:
         rec.shot(child)
         rec.hold(3.4)
         cues = band(child)
-        if locale == "pt-BR":
-            return (f"Na tela: Configurações › Perfis, com «{t['first']}» e «{t['work']}»; clique em Abrir no «{t['work']}»;"
-                    f" a janela do «{t['work']}» abre, com a faixa «{' · '.join(cues)}».")  # fmt: skip
-        return (f"On screen: Settings › Profiles, with “{t['first']}” and “{t['work']}”; a click on Open for “{t['work']}”;"
-                f" the “{t['work']}” window opens, its band reading “{' · '.join(cues)}”.")  # fmt: skip
+        return profile_transcript(locale, " · ".join(cues))
 
     def link_routed(self, rec: Recorder, s, fx: Fixtures, locale: str, others: list) -> str:
         t, cap = TEXT[locale], self.caps(locale, "link-routed")
@@ -1086,11 +1122,7 @@ class Scenes:
         rec.notes.append("the routing rule (localhost opens in the work profile) was added by the script before the scene")
         rec.notes.append("the personal profile's search engine was set by the script to a local test engine on loopback")
         rec.notes.append("the work profile was started by the script before the scene")
-        if locale == "pt-BR":
-            return (f"Na tela: no perfil «{t['first']}», o endereço «{target}» é digitado; ele abre na janela do"
-                    f" «{t['work']}», cuja faixa diz «{said}».")  # fmt: skip
-        return (f"On screen: in the “{t['first']}” profile, the address “{target}” is typed; it opens in the"
-                f" “{t['work']}” window, whose band says “{said}”.")  # fmt: skip
+        return routed_transcript(locale, target, said)
 
     def protected_unlocks(self, rec: Recorder, s, fx: Fixtures, locale: str, others: list) -> str:
         t, cap = TEXT[locale], self.caps(locale, "protected-unlocks")
@@ -1170,15 +1202,7 @@ class Scenes:
         rec.hold(3.0)
         cues = band(child)
         said = seen.get("unlocked")  # quoted only if the page was read while it said so (it closes itself)
-        if locale == "pt-BR":
-            says = f" ela diz «{said}»;" if said else ""
-            return (f"Na tela: Configurações › Perfis, com «{t['bank']}» bloqueado; clique em Desbloquear; a página de"
-                    f" desbloqueio pede a senha, que é digitada;{says} a janela do «{t['bank']}» abre, com a"
-                    f" faixa «{' · '.join(cues)}».")  # fmt: skip
-        says = f" it says “{said}”;" if said else ""
-        return (f"On screen: Settings › Profiles, with “{t['bank']}” locked; a click on Unlock; the unlock page asks for the"
-                f" password, which is typed;{says} the “{t['bank']}” window opens, its band reading"
-                f" “{' · '.join(cues)}”.")  # fmt: skip
+        return unlock_transcript(locale, " · ".join(cues), said)
 
 
 # -- compose (host) ------------------------------------------------------------------------------
@@ -1378,7 +1402,7 @@ def compose(frames_root: Path, out: Path = OUT) -> int:
             "recordings": recordings,
         }
         text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
-        seen = [recording["transcript"] for recording in recordings.values()]
+        seen = [word for recording in recordings.values() for word in recording_words(recording)]
         private = personal_values(text, seen, str(Path.home()), os.environ.get("USER", ""), os.uname().nodename)
         problems += [f"the manifest would contain a personal value ({value!r})" for value in private]
         if problems:

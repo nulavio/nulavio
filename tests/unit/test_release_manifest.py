@@ -606,6 +606,37 @@ class ReleaseManifestTest(unittest.TestCase):
         publish = (ROOT / "scripts" / "release" / "publish_release.sh").read_text(encoding="utf-8")
         self.assertIn("field archives", publish)
 
+    def test_verify_checks_every_portable_archive_against_the_release_tag(self):
+        cli = [sys.executable, "-I", str(ROOT / "scripts/release/release_manifest.py")]
+        packages = self.manifest["packages"].copy()
+        current = "packages/nulavio-159.0.1-0.1.linux-x86_64.tar.xz"
+        other_revision = "packages/nulavio-159.0.1-0.10.linux-x86_64.tar.xz"
+        other_firefox = "packages/nulavio-159.0.2-0.1.linux-x86_64.tar.xz"
+        for files, refused in (
+            ([], None),
+            ([current], None),
+            ([current, other_revision], other_revision),
+            ([other_revision, current], other_revision),
+            ([other_firefox], other_firefox),
+        ):
+            with self.subTest(files=files):
+                self.manifest["packages"] = packages.copy()
+                for name in files:
+                    (self.out / name).write_bytes(b"tree")
+                    self.manifest["packages"].append({"file": name, "sha256": digest(self.out / name)})
+                self.write()
+                result = subprocess.run(
+                    [*cli, "verify", self.out, "--repo", self.repo, "--on", "main"], capture_output=True, text=True
+                )
+                if refused:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(refused, result.stderr)
+                    self.assertIn("v159.0.1-0.1", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["archives"], files)
+
     def test_the_deb_is_listed_with_the_rpms_version(self):
         self.assertEqual(self.verify()["debs"], [DEB])
         other = "packages/nulavio_159.0.1-0.2_amd64.deb"
