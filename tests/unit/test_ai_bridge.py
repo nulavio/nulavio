@@ -12,6 +12,7 @@ import datetime as _dt
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
 import queue
@@ -3127,6 +3128,303 @@ class AuditTest(Home):
         self.assertEqual(entry["input_chars"], len("document.cookie + 'TOPSECRET'"))
         self.assertNotIn("TOPSECRET", text)
         self.assertNotIn("msg=42", text)
+
+    # #761: the lookups a call makes before its first question (the tab's own address, navigate's and tab_new's
+    # destination, a link the look reads, and require_url's lookup once navigate is allowed) waited as long as this
+    # computer's resolver took. They are made as a held request's are (Bridge._lookup): in a thread, with
+    # LOCAL_LOOKUP_TIMEOUT, and a name that does not answer in time counts as local (fail closed).
+    HANGS_FOR = 10.0  # how long the resolver below holds a name it does not answer, at most
+
+    def hanging_resolver(self, hosts: list[tuple[str, str]], hangs: tuple[str, ...]):
+        """A patch of this computer's lookup that lists (host, thread) and does not answer for `hangs` (released at the
+        end of the test); every other name is public. LOCAL_LOOKUP_TIMEOUT is short."""
+        released = threading.Event()
+        self.addCleanup(released.set)
+
+        def resolves(host):
+            hosts.append((host, threading.current_thread().name))
+            if host in hangs:
+                released.wait(self.HANGS_FOR)
+            return False  # public, had it answered
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(policy, "_resolves_locally", side_effect=resolves))
+        stack.enter_context(mock.patch.object(tools, "LOCAL_LOOKUP_TIMEOUT", 0.05))
+        stack.callback(released.set)
+        return stack
+
+    def assert_cut_short(self, started: float, hosts: list[tuple[str, str]], host: str):
+        self.assertLess(time.monotonic() - started, self.HANGS_FOR / 2)
+        self.assertIn(host, [name for name, _ in hosts])
+        self.assertEqual({thread for _, thread in hosts}, {"bridge-dns"}, hosts)  # never on the call's own thread
+
+    def test_a_destination_that_does_not_resolve_in_time_counts_as_local(self):
+        for tool in ("navigate", "tab_new"):
+            with self.subTest(tool=tool):
+                bridge = self.destination_bridge("restricted")
+                hosts: list[tuple[str, str]] = []
+                arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                started = time.monotonic()
+                with (
+                    self.hanging_resolver(hosts, ("other.example",)),
+                    mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                    mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                ):
+                    result = bridge.call(tool, arguments)
+                self.assert_cut_short(started, hosts, "other.example")
+                # Restricted blocks local_resources: refused for it before anything is asked, nothing opened.
+                self.assert_destination_refused(result, bridge, [h for h, _ in hosts], True, "local_resources",
+                                                "preset:restricted")  # fmt: skip
+
+    def test_a_destination_looked_up_once_navigate_is_allowed_that_does_not_resolve_in_time_counts_as_local(self):
+        # require_url's lookup after a block on navigate ended (#754) has the same deadline.
+        address = tools.Bridge._address
+
+        def unblocked_meanwhile(self_, url, **kwargs):
+            target, resolved = address(self_, url, **kwargs)
+            if not resolved:
+                registry.grant(self_.agent_id, "navigate", "allow")
+            return target, resolved
+
+        bridge = self.destination_bridge("restricted", (("navigate", "block"),))
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools.Bridge, "_address", unblocked_meanwhile),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("navigate", {"tab": "t1", "url": self.DESTINATION})
+        self.assert_cut_short(started, hosts, "other.example")
+        self.assert_destination_refused(result, bridge, [h for h, _ in hosts], True, "local_resources", "preset:restricted")
+
+    def test_a_tab_or_a_link_whose_host_does_not_resolve_in_time_counts_as_local(self):
+        # The tab's own address (_looked_at), and the link the look reads before interact is asked (#748): both
+        # refused for local_resources, which Restricted blocks, before any question.
+        for hangs in ("example.org", "other.example"):
+            with self.subTest(hangs=hangs):
+                approver = Approve("once")
+                bridge, done, _page = self.element_page("restricted", approver, self.LINK)
+                hosts: list[tuple[str, str]] = []
+                started = time.monotonic()
+                with self.hanging_resolver(hosts, (hangs,)):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assert_cut_short(started, hosts, hangs)
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(approver.asked, [])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]),
+                                 ("local_resources", "preset:restricted"))  # fmt: skip
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_link_lookup_cut_short_by_the_look_adds_nothing(self):
+        # The look's budget is shorter than the lookup's deadline: the lookup stops with it, and what the link needs is
+        # checked after the question, as before (#748), not refused before it as local.
+        approver = Approve("deny")
+        bridge, done, _page = self.element_page("restricted", approver, self.LINK)
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools, "LOOK_SECONDS", 0.05),
+            mock.patch.object(tools, "LOCAL_LOOKUP_TIMEOUT", 1.0),
+        ):
+            result = bridge.call("click", {"tab": "t1", "element": "e1"})
+        self.assertLess(time.monotonic() - started, 0.9)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(approver.asked, [("interact", "https://example.org")])
+        self.assertNotIn("input.performActions", done)
+
+    def test_a_name_counts_as_local_while_too_many_are_looked_up(self):
+        # As for a held request: no thread is started past LOOKUPS_AT_ONCE, and the name counts as local.
+        bridge = self.destination_bridge("restricted")
+        hosts: list[str] = []
+        with (
+            self.resolver(hosts),
+            mock.patch.object(tools, "LOOKUPS_AT_ONCE", 0),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("tab_new", {"url": "https://public.example/"})
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(hosts, [])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]), ("local_resources", "preset:restricted"))
+
+    def test_a_calls_lookup_is_made_again_not_taken_from_an_earlier_answer(self):
+        # A held request keeps a name's answer for LOCAL_HOST_TTL; a call looks the name up again (after a question it
+        # may point to this computer now), and keeps that answer for the requests that follow.
+        bridge = self.destination_bridge("restricted")
+        bridge._local_hosts["other.example"] = (time.monotonic(), False)
+        hosts: list[str] = []
+        with (
+            self.resolver(hosts),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("tab_new", {"url": self.DESTINATION})
+        self.assert_destination_refused(result, bridge, hosts, True, "local_resources", "preset:restricted")
+        self.assertTrue(bridge._local_hosts["other.example"][1])
+
+    # #843: a host looked up only to word a result (where a tab went: still_at's error, _landed, _where, tabs_list) was
+    # looked up with no check of the call after it, and for most of them none before it either.
+    ANOTHER_SITE = "https://other.example/x"
+
+    def called_off(self, how: str, bridge, cancel: threading.Event):
+        """What ends the call while a host is looked up: the refusal (or cancel) it then gets, and the change."""
+        changes = {
+            "paused": lambda: registry.pause(bridge.agent_id, True),
+            "stopped": lambda: registry.set_stopped(True),
+            "revoked": lambda: registry.revoke(bridge.agent_id),
+            "key-replaced": lambda: registry.rotate_token(bridge.agent_id),
+            "cancelled": cancel.set,
+        }
+        if how == "key-replaced":
+            bridge.key_sha256 = registry.get(bridge.agent_id)["token_sha256"]
+        return changes[how]
+
+    CALLED_OFF = ("paused", "stopped", "revoked", "key-replaced", "cancelled")
+
+    def assert_called_off(self, result, how: str):
+        self.assertTrue(result["isError"], result)
+        self.assertNotIn("other.example", json.dumps(result))
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        if how == "cancelled":
+            self.assertEqual(entry["outcome"], "error:cancelled")
+        else:
+            self.assertEqual((entry["decision"], entry["reason"]), ("deny", how))
+
+    def during_lookup_of(self, host: str, change: Callable[[], None], hosts: list[str]):
+        """A patch of this computer's lookup that lists the hosts and makes `change` while `host` is looked up."""
+
+        def resolves(name):
+            hosts.append(name)
+            if name == host:
+                change()
+            return False
+
+        return mock.patch.object(policy, "_resolves_locally", side_effect=resolves)
+
+    def test_a_call_ended_while_the_site_a_tab_moved_to_is_looked_up_gets_its_own_refusal(self):
+        # still_at, after the question: the tab moved to another of the agent's sites, whose host is looked up to know
+        # whether the error may name it. A pause, a stop, a revocation, a new key or a cancel during that lookup ends
+        # the call with its own refusal, not "the tab moved to ...".
+        self.addCleanup(registry.set_stopped, False)
+        for how in self.CALLED_OFF:
+            with self.subTest(how=how):
+                registry.set_stopped(False)
+                where, moving = self.moving_tab()
+                approver = Approve("once", meanwhile=lambda where=where: where.update(url=self.ANOTHER_SITE))
+                bridge, done, _page = self.element_page("restricted", approver, {"connected": True})
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with moving, self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"}, cancel)
+                self.assertIn("other.example", hosts)
+                self.assertNotIn("the tab moved to", result["content"][0]["text"])
+                self.assert_called_off(result, how)
+                self.assertEqual(approver.asked, [("interact", "https://example.org")])
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_call_ended_while_where_an_action_left_the_tab_is_looked_up_does_not_say_it(self):
+        # _where, after a click or typing: the page took the tab to another of the agent's sites, whose host is looked
+        # up to word the result. A call ended during that lookup gets its own refusal, and the result is not given.
+        self.addCleanup(registry.set_stopped, False)
+        typing = ("type", {"tab": "t1", "element": "e1", "text": "abc"})
+        for action in (self.CLICK, typing):
+            for how in self.CALLED_OFF:
+                with self.subTest(action=action[0], how=how):
+                    registry.set_stopped(False)
+                    bridge, page = self.page(registry.Approver())
+                    page.click = lambda page=page: page.goes(self.ANOTHER_SITE, held=0)
+                    cancel = threading.Event()
+                    hosts: list[str] = []
+                    with self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts):
+                        result = bridge.call(action[0], action[1], cancel)
+                    self.assertIn("other.example", hosts)
+                    self.assert_called_off(result, how)
+
+    def test_a_call_ended_before_where_an_action_left_the_tab_is_looked_up_looks_nothing_up(self):
+        # Paused while the click was done: nothing is looked up to word the result.
+        bridge, page = self.page(registry.Approver())
+
+        def click():
+            page.goes(self.ANOTHER_SITE, held=0)
+            registry.pause(bridge.agent_id, True)
+
+        page.click = click
+        hosts: list[str] = []
+        with self.resolver(hosts):
+            result = bridge.call(*self.CLICK)
+        self.assertNotIn("other.example", hosts)
+        self.assert_called_off(result, "paused")
+
+    def test_a_call_ended_while_where_a_navigation_ended_is_looked_up_does_not_say_it(self):
+        # _landed, after navigate: the page moved on to another of the agent's sites after the address was checked,
+        # and that host is looked up to word the result. A call ended during that lookup gets its own refusal.
+        self.addCleanup(registry.set_stopped, False)
+        for how in self.CALLED_OFF:
+            with self.subTest(how=how):
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"landed-{how}", "other", "autonomous")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                engine = mock.Mock()
+                engine.command.return_value = {}
+                titled: list[bool] = []
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", return_value=False),
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, t=titled, **_k: self.ANOTHER_SITE if t else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=lambda *_a, t=titled: t.append(True) or "t"),
+                    self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
+                ):  # fmt: skip
+                    result = bridge.call("navigate", {"tab": "t1", "url": self.CART}, cancel)
+                self.assertIn("other.example", hosts)
+                self.assert_called_off(result, how)
+
+    def test_a_call_ended_while_tabs_list_looks_a_tab_up_lists_nothing(self):
+        # Checked after each tab's lookup: ended during the last one, or during one before others (not looked up).
+        self.addCleanup(registry.set_stopped, False)
+        first = {"context": "t1", "profile": "AI Workspace", "url": "https://example.org/a"}
+        third = {"context": "t3", "profile": "AI Workspace", "url": "https://third.example/"}
+        for last, how in itertools.product((False, True), self.CALLED_OFF):
+            with self.subTest(last=last, how=how):
+                tabs = [first, *([third] if last else []), {"context": "t2", "profile": "AI Workspace", "url": self.ANOTHER_SITE},
+                        *([] if last else [third])]  # fmt: skip
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"listed-{how}", "other", "restricted")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with (
+                    mock.patch.object(tools.Bridge, "_tabs", return_value=tabs),
+                    mock.patch.object(tools.Bridge, "_title", return_value="t"),
+                    self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
+                ):
+                    result = bridge.call("tabs_list", {}, cancel)
+                self.assertEqual(hosts[-1], "other.example")  # nothing more looked up for it
+                self.assert_called_off(result, how)
+
+    def test_tabs_list_does_not_describe_a_tab_whose_host_does_not_resolve_in_time(self):
+        agent, _ = registry.add("listed-slow", "other", "restricted")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        tabs = [{"context": "t1", "profile": "AI Workspace", "url": self.ANOTHER_SITE}]
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools.Bridge, "_tabs", return_value=tabs),
+            mock.patch.object(tools.Bridge, "_title", return_value="t"),
+        ):
+            result = bridge.call("tabs_list", {})
+        self.assert_cut_short(started, hosts, "other.example")
+        entry = result["structuredContent"]["tabs"][0]
+        self.assertEqual((entry["url"], entry["needs_permission"]), (None, ["local_resources"]))
 
 
 def _s(value: str) -> dict:

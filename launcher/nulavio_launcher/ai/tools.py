@@ -221,13 +221,13 @@ FORMS_OPEN_FN = "() => (globalThis.nulavioForms ? globalThis.nulavioForms.open()
 DIALOG = "dialog"  # in place of a count: sending the form opened a dialog (a submit handler that asks), which holds it
 FORMS_FRAMES = 60  # documents of one tab asked directly; the others still carry the guard from their creation
 # The look before a call's first question (Bridge._act_here): its reads of the page together, not each. Past it the look
-# adds nothing, and the call is checked after its question, as before. A link's host looked up on this computer is not
-# cut short (policy.classify_url, as for the tab's own address); an answer that comes after it adds nothing either.
+# adds nothing, and the call is checked after its question, as before. A link's host is looked up within it too
+# (Bridge._lookup): a lookup the budget cuts short adds nothing, one cut short by LOCAL_LOOKUP_TIMEOUT counts as local.
 LOOK_SECONDS = 5.0
 READING = "while the page was read"  # still_at's `during` after a read of the page, as opposed to a question (#764)
 LOCAL_HOST_TTL = 60.0  # seconds a name's answer (local or not) is kept for the requests that follow
 LOCAL_HOSTS_KEPT = 2048  # names whose answer is kept; the older half goes when it is full
-LOCAL_LOOKUP_TIMEOUT = 3.0  # seconds a name may take to resolve before its request fails
+LOCAL_LOOKUP_TIMEOUT = 3.0  # seconds a name may take to resolve before its request fails, or a call counts it as local
 LOCAL_REFUSED_NOTED = 20  # places a session's refused requests are listed for in the activity
 # Schemes whose requests reach no host: a page's own data, and the engine's own pages and icons.
 HOSTLESS_SCHEMES = frozenset({"data", "blob", "about", "moz-extension", "resource", "chrome", "moz-icon",
@@ -382,11 +382,13 @@ def descriptor(tool: Tool) -> dict:
 
 
 class _Busy(Exception):
-    """A name could not be looked up in time, or too many were out: its request fails, as if it were local."""
+    """A name could not be looked up in time, or too many were out: its request fails, as if it were local (and a call
+    counts it as local, Bridge._lookup)."""
 
 
 class _Lookup:
-    """A name being looked up for held requests; those that need it while it runs wait for this one."""
+    """A name being looked up for held requests or a call (Bridge._lookup); those that need it while it runs wait for
+    this one."""
 
     def __init__(self) -> None:
         self.done = threading.Event()
@@ -436,7 +438,7 @@ class Bridge:
         self._local_session: dict[str, frozenset[tuple[str, int]]] = {}
         self._net_labels: weakref.WeakKeyDictionary[Bidi, str] = weakref.WeakKeyDictionary()  # connection -> its place
         self._net_state = threading.Lock()  # what the request threads share
-        self._lookups: dict[str, _Lookup] = {}  # names being looked up for held requests
+        self._lookups: dict[str, _Lookup] = {}  # names being looked up for held requests and calls
         self._net_waiting = 0  # held requests waiting for a name
         # What the Shell in each engine reads before it shows a page from a local address (workspace.LOCAL_ENV):
         # _local_all and _local_ok, as they are now. Written by the call's thread only.
@@ -643,7 +645,7 @@ class Bridge:
             target = policy.classify_url(url, resolve=False)
             resolve = resolve and (always or self._looks_up(url))
             if resolve:
-                target = policy.classify_url(url)
+                target = policy.classify_url(url, self._lookup)
         except policy.UrlRefused as exc:
             self._target = url
             raise ToolError(str(exc)) from None
@@ -700,7 +702,7 @@ class Bridge:
         if resolve:
             self._go_on(checked=checked, at=url)
         try:
-            target = policy.classify_url(url, resolve)
+            target = policy.classify_url(url, self._lookup if resolve else False)
         except policy.UrlRefused as exc:
             raise ToolError(f"the tab is at an address agents do not act on: {exc}") from None
         if resolve:
@@ -850,7 +852,9 @@ class Bridge:
         The call is checked again too, before anything is looked up for the error or done after it (_go_on): a cancel,
         a stop, a pause, a revocation or a new key that came during the read. That check reads the registry, so the
         address is read once more after it and judged then: the last read before the action is the tab's address, as
-        it was before that check came (OpenCodeReview on #812, round 3)."""
+        it was before that check came (OpenCodeReview on #812, round 3). A move to another of the agent's sites has its
+        host looked up to know whether the error may name it (_hidden), and the call is checked before and after that
+        lookup too (#843): one ended or cancelled meanwhile gets its own refusal, not the move."""
         self._url_of(tab, cancel, timeout=timeout)
         self._go_on()
         now = self._url_of(tab, cancel, timeout=timeout)
@@ -1514,17 +1518,20 @@ class Bridge:
         # What the user allowed is the place the prompt named; the engine's upgrade of it to https is the same.
         return not local or self._local_all or place in allowed or (port == 443 and (host, 80) in allowed)
 
-    def _is_local(self, host: str, wait: bool = True) -> bool | None:
+    def _is_local(self, host: str, wait: bool = True, *, timeout: float | None = None,
+                  fresh: bool = False) -> bool | None:  # fmt: skip
         """An address is read at once, and a name already looked up. Otherwise the name is looked up, once
         however many requests need it, with a deadline: one that does not answer in time counts as local,
-        and so does every new name while LOOKUPS_AT_ONCE of them are still out."""
+        and so does every new name while LOOKUPS_AT_ONCE of them are still out (_Busy). `timeout`: that deadline
+        (LOCAL_LOOKUP_TIMEOUT by default); `fresh`: an answer kept from before is not used (a call's own lookup,
+        _lookup), and the one it gets is kept for the requests that follow."""
         if policy.local_host(host, resolve=False):
             return True
         if policy.is_address(host):
             return False
         with self._net_state:
             known = self._local_hosts.get(host)
-            if known is not None and time.monotonic() - known[0] <= LOCAL_HOST_TTL:
+            if not fresh and known is not None and time.monotonic() - known[0] <= LOCAL_HOST_TTL:
                 return known[1]
             if not wait:
                 return None
@@ -1538,14 +1545,26 @@ class Bridge:
                 except RuntimeError:  # no thread to be had: the slot is given back
                     del self._lookups[host]
                     raise _Busy() from None
-        if not lookup.done.wait(LOCAL_LOOKUP_TIMEOUT):
+        if not lookup.done.wait(LOCAL_LOOKUP_TIMEOUT if timeout is None else timeout):
             raise _Busy()
         return lookup.local
+
+    def _lookup(self, host: str, *, timeout: float | None = None) -> bool:
+        """Whether a name a call classifies is this computer or the local network, looked up as held requests look it
+        up (_is_local: in a thread of its own, one lookup however many need it, with LOCAL_LOOKUP_TIMEOUT or
+        `timeout`), so a resolver that does not answer holds the call no longer than that (#761). Looked up now, not
+        taken from an earlier answer: after a question the name may point elsewhere (_recheck). One that does not
+        answer in time, or while LOOKUPS_AT_ONCE names are out, counts as local, as for a request (fail closed): the
+        call then needs local_resources there. For policy.classify_url's `resolve`."""
+        try:
+            return self._is_local(host, fresh=True, timeout=timeout) is not False
+        except _Busy:
+            return True
 
     def _resolve(self, host: str, lookup: _Lookup) -> None:
         local = True
         with contextlib.suppress(Exception):
-            local = policy.local_host(host)
+            local = bool(policy.local_host(host))
         with self._net_state:
             if len(self._local_hosts) >= LOCAL_HOSTS_KEPT:
                 for old in list(self._local_hosts)[: LOCAL_HOSTS_KEPT // 2]:
@@ -1804,11 +1823,21 @@ class Bridge:
         return self._ok({"tabs": tabs}, ("tabs[].url", "tabs[].title")), None
 
     def _needs_not_allowed(self, agent: dict, url: str, place: str = "") -> list[str]:
-        """The capabilities the address needs that this agent does not have without asking, there (`place`)."""
+        """The capabilities the address needs that this agent does not have without asking, there (`place`). Its host
+        is looked up only to word a result (tabs_list, _hidden), and the call is checked before and after that lookup
+        (_go_on, #843): one cancelled, stopped, paused, revoked or re-keyed meanwhile ends with its own refusal, and
+        nothing is looked up for it or said of the site."""
+
+        def lookup(host: str) -> bool:
+            self._go_on()
+            local = self._lookup(host)
+            self._go_on()
+            return local
+
         if not url:
             return []
         try:
-            needs = policy.classify_url(url).needs
+            needs = policy.classify_url(url, lookup).needs
         except policy.UrlRefused:
             return ["local_resources"]  # blob:, data: and the like: no tool acts there either
         return [c for c in needs if not self._quiet(agent, c, policy.origin(url), place)]
@@ -2177,8 +2206,15 @@ class Bridge:
             resolve = False
         else:
             resolve = policy.in_scope(agent, policy.host_of(href))
+
+        def lookup(host: str) -> bool:
+            # Within the look's budget too: a lookup cut short by it adds nothing (_left after it), one cut short by
+            # its own deadline counts as local (_lookup).
+            left = _left(deadline)
+            return self._lookup(host, timeout=min(LOCAL_LOOKUP_TIMEOUT, left))
+
         try:
-            target = policy.classify_url(href, resolve)
+            target = policy.classify_url(href, lookup if resolve else False)
         except policy.UrlRefused as exc:
             return needs, self._fails(str(exc), at=href)
         if resolve:
