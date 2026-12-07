@@ -55,6 +55,10 @@ Mutations each test below must catch (rerun them after a change to the scripts):
      caller taking any failure of the tampered install as the refusal
  16. (#1134) in this file's stand-ins: SignRepoTest's or TestKmsSigningTest's folder taken under a long TMPDIR that
      leaves no room for gpg-agent's socket path (the case fails before dnf where the sockets are in GNUPGHOME)
+ 17. (#1271) in this file's stand-ins: Stubs.env() no longer checking that PATH finds each stand-in first (a ':' in
+     TMPDIR splits the stand-ins' entry, and the host's podman, curl and sleep would run), or no longer checking the
+     jail's; or its message blaming a ':' in TMPDIR for a stand-in that cannot run
+ 18. (#1271) the stand-in podman splitting a mount at its first ':' instead of reading its target from the right
 """
 
 from __future__ import annotations
@@ -139,7 +143,8 @@ PODMAN = textwrap.dedent(
 
     # A mount from the test's own folder is applied by rewriting its destination in the script, longest first.
     root = os.path.realpath(os.environ["STUB_ROOT"]) + os.sep
-    mounts = [args[i + 1].split(":")[:2] for i, arg in enumerate(args[:-1]) if arg == "-v"]
+    # The host path may hold a ':' (#1271): the target is after the last one, once an optional :ro is dropped.
+    mounts = [args[i + 1].removesuffix(":ro").rsplit(":", 1) for i, arg in enumerate(args[:-1]) if arg == "-v"]
     for src, dst in sorted(mounts, key=lambda mount: -len(mount[1])):
         if os.path.realpath(src).startswith(root):
             marks = quoting(body)
@@ -324,10 +329,30 @@ class Stubs:
 
     def env(self, **extra: str) -> dict[str, str]:
         self.log.write_text("")
-        return {**host_environment(), "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
-                "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), "STUB_LIB": str(ROOT / "tests" / "lib"),
-                "STUB_FAILS": "", "STUB_CUT": "",  # a mode exported in this shell is not the case's (mutation 11)
-                **extra}  # fmt: skip
+        env = {**host_environment(), "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(self.log),
+               "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), "STUB_LIB": str(ROOT / "tests" / "lib"),
+               "STUB_FAILS": "", "STUB_CUT": "",  # a mode exported in this shell is not the case's (mutation 11)
+               **extra}  # fmt: skip
+        self.check_found_first(env["PATH"])
+        return env
+
+    def check_found_first(self, path: str) -> None:
+        """Each stand-in is what its PATH finds, before any script runs with it (#1271, as #1113 in
+        test_release_script_protections.py): a TMPDIR holding ':' splits the folder's entry, and the scripts would reach
+        the host's podman, curl and sleep instead. A failure, not a skip (I12). The jail's stand-ins are checked on the
+        PATH the stand-in podman gives the container's script, the jail alone. Only stand-ins are checked (a script
+        beside its .py, or a link to a tool): the jail is also the container's HOME and TMPDIR, and keeps what the
+        scripts leave there."""
+        for folder, search in ((self.bin, path), (self.jail, str(self.jail))):
+            for tool in sorted(p.name for p in folder.iterdir() if p.is_symlink() or p.with_name(f"{p.name}.py").exists()):
+                found = shutil.which(tool, path=search)
+                if found == str(folder / tool):
+                    continue
+                if os.pathsep in str(folder):
+                    why = f"TMPDIR holds a {os.pathsep!r}: set it to a folder without one"
+                else:  # shutil.which passes over a file it cannot run
+                    why = "the stand-in cannot run (no x bit, or TMPDIR on a noexec mount?)"
+                raise RuntimeError(f"PATH does not find the stand-in {folder / tool} first (it finds {found}): {why}")
 
     def calls(self, tool: str) -> list[list[str]]:
         calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -1093,13 +1118,14 @@ class StandInsTest(unittest.TestCase):
         outside = {name: value for name, value in os.environ.items() if name != gpg_tool.KNOB}
         for hidden in ("gpg-connect-agent", "gpgconf"):  # not AGENT_TOOLS: a tool dropped from it must still be hidden
             lacking = [tool for tool in ("gpg-connect-agent", "gpgconf") if tool == hidden or not real(tool)]
+
+            def which(name, path=None, hidden=hidden):  # Stubs.env() looks up its stand-ins on a PATH of its own
+                return None if name == hidden else real(name, path=path)
+
             for knob in ({}, {gpg_tool.KNOB: "1"}):
                 with self.subTest(hidden=hidden, knob=knob):
                     result = unittest.TestResult()
-                    with (
-                        mock.patch.dict(os.environ, outside | knob, clear=True),
-                        mock.patch.object(shutil, "which", lambda name, hidden=hidden: None if name == hidden else real(name)),
-                    ):
+                    with mock.patch.dict(os.environ, outside | knob, clear=True), mock.patch.object(shutil, "which", which):
                         test = SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")
                         unittest.TestSuite([test]).run(result)
                     self.assertEqual(result.failures, [])
@@ -1184,6 +1210,53 @@ class StandInsTest(unittest.TestCase):
                              env=stubs.env(), capture_output=True, text=True, timeout=30, check=False)  # fmt: skip
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), [f"{src}/{n}" for n in (1, 2, 3, 4)])
+
+    def test_the_stand_in_podman_reads_a_mount_from_the_right(self):  # mutation 18
+        # A host path may hold a ':' (#1271): the target is after the last one, once an optional :ro is dropped. Split at
+        # the first, `cd /work` would stay the host's /work.
+        stubs = Stubs()
+        self.addCleanup(stubs.close)
+        work, repo = stubs.tmp / "a:work", stubs.tmp / "b:c.repo"
+        work.mkdir()
+        repo.write_text("[nulavio]\n")
+        body = 'cd /work; printf "[%s]\\n" "$PWD" "$(< /nulavio.repo)"'
+        args = ["run", "--rm", "-v", f"{work}:/work", "-v", f"{repo}:/nulavio.repo:ro", FEDORA, "bash", "-euc", body]
+        run = subprocess.run([str(stubs.bin / "podman"), *args], env=stubs.env(), capture_output=True, text=True,
+                             timeout=30, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), [f"[{work}]", "[[nulavio]]"])
+
+    def test_a_stand_in_path_does_not_find_stops_the_case_before_any_script(self):  # mutation 17
+        """#1271, as #1113 in test_release_script_protections.py: a TMPDIR holding ':' splits the stand-ins' PATH entry,
+        and the scripts would run the host's podman, curl and sleep (the network, a real minute's wait). No script runs
+        here: env() refuses."""
+        base = Path(tempfile.mkdtemp(prefix=PREFIX))
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        colon = base / "tmp:colon"
+        colon.mkdir()
+        stubs = Stubs(str(colon))
+        self.addCleanup(stubs.close)
+        script(stubs.bin / "curl", CURL)  # added after the others, as CheckPublishedDnfTest does
+        with self.assertRaisesRegex(RuntimeError, r"PATH does not find the stand-in .*/bin/\w+ first .*TMPDIR holds a ':'"):
+            stubs.env()
+        # A stand-in its PATH would pass over (it cannot run): on the host's PATH, the host's would run instead.
+        stubs = Stubs(str(base))
+        self.addCleanup(stubs.close)
+        script(stubs.bin / "curl", CURL)
+        env = stubs.env()
+        for tool in ("podman", "curl"):
+            self.assertEqual(shutil.which(tool, path=env["PATH"]), str(stubs.bin / tool))
+        (stubs.bin / "curl").chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/bin/curl first .*: the stand-in cannot run") as caught:
+            stubs.env()
+        self.assertNotIn("TMPDIR holds", str(caught.exception))  # no ':' in this TMPDIR to blame
+        # The jail's, on the container's PATH; not what a script left in the jail (its HOME and TMPDIR).
+        (stubs.bin / "curl").chmod(0o755)
+        (stubs.jail / "tmp.dnf-log").write_text("")
+        stubs.env()
+        (stubs.jail / "dnf").chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/jail/dnf first .*: the stand-in cannot run"):
+            stubs.env()
 
     def test_the_cases_pass_where_the_temporary_folder_holds_a_space(self):
         if os.environ.get("NULAVIO_TEST_SPACED_TMPDIR"):

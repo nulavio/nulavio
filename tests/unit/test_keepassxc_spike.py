@@ -2026,7 +2026,7 @@ class Issue1065Test(unittest.TestCase):
     """#1065: an interrupted write of report.json never leaves one that does not parse. The interruption tests fail on
     main 055cfd4f, where report.json was written in place with Path.write_text; the last two guard what that write
     already did (the file's mode, a report path that is a folder). The files are read when main() prints the report:
-    run_main removes the folder after main() returns."""
+    run_main removes the folder after main() returns. Issue1065EveryStepTest interrupts each step of the write once."""
 
     run_main = RoundOneReviewTest.run_main
 
@@ -2125,11 +2125,12 @@ class Issue1065Test(unittest.TestCase):
                 self.assertIsNone(text)
                 self.assertEqual(left, [])
 
-    def test_an_interrupted_write_over_an_earlier_report_is_in_place_as_on_main(self):
+    def test_a_write_over_an_earlier_report_interrupted_at_every_attempt_is_in_place(self):
         # Round 6 of #1118 (the coordinator's decision, open to the maintainer's veto): a report already there is
-        # written in place, exactly as main did, so everything about that file stays. An interruption in the middle
-        # can therefore leave it partial, as on main (#1161, point 3); the step's log says the write failed and holds
-        # the whole report. Until 7240c95c the writer's own plain report was replaced atomically here.
+        # written in place, exactly as main did, so everything about that file stays. Until 7240c95c the writer's own
+        # plain report was replaced atomically here. Since #1065's fix a write an interruption ends is made again
+        # (Issue1065EveryStepTest); this half write interrupts every one of them, so the last can still leave the
+        # report partial, and the step's log says the write failed and holds the whole report.
         earlier = {"steps": {}, "earlier": True}
         seen = {}
 
@@ -2846,7 +2847,8 @@ class Pr1118RoundSixTest(unittest.TestCase):
         self.assertIn("boom", report["error"])
         self.assertEqual(left, [])
 
-    def test_a_file_system_without_hard_links_gets_the_report_through_a_rename(self):
+    def test_a_file_system_without_hard_links_gets_the_report(self):
+        # Through os.replace until #1161's fix (point 2), in place since.
         def link(*args, **kwargs):
             raise OSError(errno.EPERM, "Operation not permitted")  # as on a file system without hard links
 
@@ -2957,6 +2959,389 @@ class Pr1118RoundSevenTest(unittest.TestCase):
         )
         self.assertIsInstance(error, KeyboardInterrupt)
         self.assertEqual(seen["left"], [])  # f6cfad0b left an empty .report.json.<pid>.<hex>.part
+
+
+class OneInterruption:
+    """One KeyboardInterrupt, a Ctrl-C, at one step of the report's write: the `at`-th call it makes to the os functions
+    in NAMES or to the methods of a file os.fdopen gives. `when` is "before" (the call is not made), "returning" (made,
+    then interrupted before its result is used) or "halfway" (a write: half of the data, then interrupted). One only:
+    a Ctrl-C is one signal, so a step done again after it is not interrupted again. `faults` maps a name to a function
+    of the call's arguments that may raise an OSError in place of the call (a file system without hard links, say)."""
+
+    NAMES = ("open", "fdopen", "fstat", "lstat", "fsync", "link", "replace", "unlink", "close")
+
+    def __init__(self, at=None, when="before", faults=None):
+        self.at, self.when, self.faults = at, when, faults or {}
+        self.calls: list[list] = []  # [name, detail, whether it returned]
+        self.fired: tuple[str, str] | None = None
+        self.unclosed: list[int] = []  # descriptors a close interrupted before it was made left open
+        self.files: list = []
+        self.real = {name: getattr(os, name) for name in self.NAMES}
+
+    def step(self, name, call, detail=None, after=None):
+        index = len(self.calls)
+        self.calls.append([name, detail, False])
+        hit = self.fired is None and index == self.at
+        if hit and self.when == "before":
+            self.fired = (name, "before")
+            raise KeyboardInterrupt
+        result = call()
+        self.calls[index][2] = True
+        if hit and self.when == "returning":
+            self.fired = (name, "returning")
+            if after is not None:
+                after(result)  # what the interpreter drops as the interruption unwinds (a file object it closes)
+            raise KeyboardInterrupt
+        return result
+
+    def wrapped(self, name):
+        real = self.real[name]
+
+        def call(*args, **kwargs):
+            detail = None
+            if name == "fsync":
+                detail = "folder" if stat.S_ISDIR(self.real["fstat"](args[0]).st_mode) else "file"
+            if name == "close" and self.fired is None and len(self.calls) == self.at and self.when == "before":
+                self.unclosed.append(args[0])
+
+            def made():
+                fault = self.faults.get(name)
+                if fault is not None:
+                    fault(*args, **kwargs)
+                return real(*args, **kwargs)
+
+            after = {"open": self.real["close"], "fdopen": lambda handle: handle.close()}.get(name)
+            result = self.step(name, made, detail, after)
+            if name == "fdopen":
+                self.files.append(result)
+                return self.File(self, result)
+            return result
+
+        return call
+
+    class File:
+        def __init__(self, steps, handle):
+            self.steps, self.handle = steps, handle
+
+        def write(self, data):
+            steps = self.steps
+            if steps.when == "halfway" and steps.fired is None and len(steps.calls) == steps.at:
+                steps.calls.append(["write", None, False])
+                steps.fired = ("write", "halfway")
+                self.handle.write(data[: len(data) // 2])
+                self.handle.flush()
+                raise KeyboardInterrupt
+            return steps.step("write", lambda: self.handle.write(data))
+
+        def flush(self):
+            return self.steps.step("flush", self.handle.flush)
+
+        def close(self):
+            return self.steps.step("close-file", self.handle.close)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+            return False
+
+    def __enter__(self):
+        self.patches = [mock.patch.object(spike.os, name, self.wrapped(name)) for name in self.NAMES]
+        for patch in self.patches:
+            patch.start()
+        return self
+
+    def __exit__(self, *exc):
+        for patch in reversed(self.patches):
+            patch.stop()
+        for handle in self.files:  # what a garbage collection would close later
+            handle.close()
+        for fd in self.unclosed:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return False
+
+
+def no_temporary_file(path, *args, **kwargs):
+    if str(path).endswith(".part"):
+        raise OSError(errno.EACCES, "Permission denied")  # a folder that cannot take the temporary file
+
+
+class Issue1065EveryStepTest(unittest.TestCase):
+    """#1065: a Ctrl-C at any one step of the write of report.json leaves no report.json that does not parse, also when
+    the report is written in place (a report already there, or a new one where the temporary file cannot be made or
+    linked). Each step is interrupted in turn: before it, as it returns, and a write halfway. The interruption is never
+    lost: it is raised (the write failed: nothing new is in report.json) or returned (the report is written, the caller
+    raises it after printing the report). The in-place cases fail on 23eb7ec4, which wrote in place with no second
+    attempt, and so does an interruption as the folder's descriptor is closed, which it raised as a failed write."""
+
+    NEW = json.dumps({"steps": {}, "error": "boom", "padding": "x" * 20000}, indent=2)  # more than one buffer's worth
+    EARLIER = json.dumps({"steps": {}, "earlier": True})
+
+    def write(self, folder, steps):
+        """write_atomically under `steps`: returns (interruption raised, interruption returned)."""
+        with steps:
+            try:
+                return None, spike.write_atomically(folder / "report.json", self.NEW)
+            except KeyboardInterrupt as exc:
+                return exc, None
+
+    def each_step(self, prepare, faults=None):
+        """Runs the write once per step and kind of interruption, each in a new folder made by `prepare`; yields
+        (step, folder, raised, returned, steps) with the folder still there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = Path(tmp) / "clean"
+            prepare(clean)
+            steps = OneInterruption(faults=faults)
+            raised, returned = self.write(clean, steps)
+            self.assertEqual((raised, returned), (None, None))
+            self.assertEqual(json.loads((clean / "report.json").read_text())["error"], "boom")
+            calls = steps.calls
+        for at, (name, _, returned) in enumerate(calls):
+            for when in ("before", *(["returning"] if returned else []), *(["halfway"] if name == "write" else [])):
+                with tempfile.TemporaryDirectory() as tmp:
+                    folder = Path(tmp) / "artifacts"
+                    prepare(folder)
+                    steps = OneInterruption(at, when, faults)
+                    raised, returned = self.write(folder, steps)
+                    yield f"{name} #{at} {when}", folder, raised, returned, steps
+
+    def check(self, label, folder, raised, returned, steps, earlier):
+        """What every interrupted write leaves: the interruption, raised or returned; no file besides report.json; and a
+        report.json that parses, this run's when the write returned, else the one there before (`earlier`, or none)."""
+        self.assertIsNotNone(steps.fired, label)
+        self.assertIsInstance(raised or returned, KeyboardInterrupt, label)
+        self.assertFalse(raised and returned, label)
+        names = sorted(p.name for p in folder.iterdir())
+        self.assertEqual([n for n in names if n != "report.json"], [], label)
+        text = (folder / "report.json").read_text() if "report.json" in names else None
+        if text is not None:
+            json.loads(text)  # parses
+        self.assertEqual(text, earlier if raised else self.NEW, label)
+
+    @staticmethod
+    def new_folder(folder):
+        folder.mkdir(parents=True)
+
+    def earlier_folder(self, folder):
+        folder.mkdir(parents=True)
+        (folder / "report.json").write_text(self.EARLIER)
+        (folder / "report.json").chmod(0o640)
+
+    def test_a_new_report(self):
+        for label, folder, raised, returned, steps in self.each_step(self.new_folder):
+            with self.subTest(label):
+                self.check(label, folder, raised, returned, steps, None)
+
+    def test_a_report_already_there_is_written_whole_in_place(self):
+        for label, folder, raised, returned, steps in self.each_step(self.earlier_folder):
+            with self.subTest(label):
+                inode = (folder / "report.json").stat().st_ino
+                self.check(label, folder, raised, returned, steps, self.EARLIER)
+                self.assertEqual((folder / "report.json").stat().st_ino, inode, label)  # in place: the same file
+                self.assertEqual((folder / "report.json").stat().st_mode & 0o777, 0o640, label)
+
+    def test_a_new_report_where_the_temporary_file_cannot_be_made(self):
+        for label, folder, raised, returned, steps in self.each_step(self.new_folder, {"open": no_temporary_file}):
+            with self.subTest(label):
+                self.check(label, folder, raised, returned, steps, None)
+
+    def test_an_interrupted_write_over_an_earlier_report_is_done_again_and_the_interruption_raised_after(self):
+        # main(): a Ctrl-C halfway through the in-place write. 23eb7ec4 left half a report and said the write failed.
+        seen = {}
+
+        def prepare(artifacts):
+            self.earlier_folder(artifacts)
+            seen["inode"] = (artifacts / "report.json").stat().st_ino
+            seen["artifacts"] = artifacts
+
+        real_print = print
+
+        def print_and_look(*args, **kwargs):
+            path = seen["artifacts"] / "report.json"
+            seen["looked"] = (path.read_text(), path.stat().st_ino)
+            real_print(*args, **kwargs)
+
+        def halfway(tmp):
+            steps = OneInterruption(when="halfway")
+            real_fdopen = steps.wrapped("fdopen")
+
+            def fdopen(fd, *args, **kwargs):
+                if steps.at is None and os.readlink(f"/proc/self/fd/{fd}").endswith("/report.json"):
+                    steps.at = len(steps.calls) + 1  # the write right after this fdopen
+                return real_fdopen(fd, *args, **kwargs)
+
+            return mock.patch.object(spike.os, "fdopen", fdopen)
+
+        error, written = RoundOneReviewTest.run_main(
+            self,
+            raises=KeyboardInterrupt,
+            prepare=prepare,
+            extra=[halfway, lambda tmp: mock.patch("builtins.print", print_and_look)],
+        )
+        text, inode = seen["looked"]
+        printed = json.loads(self.printed.getvalue())
+        self.assertIsInstance(error, KeyboardInterrupt)  # still raised, after the report is printed
+        self.assertNotIn("report_write_error", printed)  # "KeyboardInterrupt()" on 23eb7ec4
+        self.assertIn("boom", printed["error"])
+        self.assertEqual(json.loads(text), printed)  # the whole report, in the same file
+        self.assertEqual(inode, seen["inode"])
+        self.assertEqual(written, printed)
+
+
+def no_hard_links(*args, **kwargs):
+    raise OSError(errno.EPERM, "Operation not permitted")  # as on a file system without hard links
+
+
+class Issue1161Test(unittest.TestCase):
+    """#1161: the folder is synced also when an interruption comes as the report is published (point 1), and where
+    os.link fails with anything but EEXIST the report is written in place, as main, rather than renamed over an entry
+    that appeared just before (point 2). Point 3, an interruption of the in-place write, is #1065's fix
+    (Issue1065EveryStepTest). Each test fails on 2c27942f, which skipped that sync and fell back to os.replace."""
+
+    each_step = Issue1065EveryStepTest.each_step
+    write = Issue1065EveryStepTest.write
+    check = Issue1065EveryStepTest.check
+    new_folder = staticmethod(Issue1065EveryStepTest.new_folder)
+    NEW = Issue1065EveryStepTest.NEW
+
+    def test_the_folder_is_synced_after_the_link_whatever_step_is_interrupted(self):
+        for label, folder, raised, returned, steps in self.each_step(self.new_folder):
+            with self.subTest(label):
+                self.check(label, folder, raised, returned, steps, None)
+                linked = [i for i, (name, _, done) in enumerate(steps.calls) if name == "link" and done]
+                if linked:  # the report is published: its name is synced, also after an interruption of the sync
+                    synced = [name for name, detail, done in steps.calls[linked[0] :] if detail == "folder" and done]
+                    self.assertIn("fsync", synced, label)
+
+    def test_a_new_report_on_a_file_system_without_hard_links(self):
+        for label, folder, raised, returned, steps in self.each_step(self.new_folder, {"link": no_hard_links}):
+            with self.subTest(label):
+                self.check(label, folder, raised, returned, steps, None)
+
+    def test_an_entry_that_appears_where_the_link_fails_is_not_replaced(self):
+        # The rename that followed a link error replaced it; main's in-place write followed a regular file and the
+        # write leaves any other entry as it is (round 1 of #1118).
+        real_link = os.link  # os.link is the step's failing one while the report is written
+
+        def regular(folder):
+            (folder / "report.json").write_text('{"planted": true}')
+            real_link(folder / "report.json", folder.parent / "planted")
+
+        def link_to_elsewhere(folder):
+            (folder.parent / "planted").write_text('{"planted": true}')
+            (folder / "report.json").symlink_to(folder.parent / "planted")
+
+        for plant, error in ((regular, None), (link_to_elsewhere, FileExistsError)):
+            with self.subTest(plant.__name__), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp) / "artifacts"
+                folder.mkdir()
+
+                def link(*args, plant=plant, folder=folder, **kwargs):
+                    plant(folder)  # appears right before the publication
+                    no_hard_links()
+
+                steps = OneInterruption(faults={"link": link})
+                with steps:
+                    try:
+                        outcome = spike.write_atomically(folder / "report.json", self.NEW)
+                    except OSError as exc:
+                        outcome = exc
+                planted = folder.parent / "planted"
+                left = sorted(p.name for p in folder.iterdir())
+                self.assertEqual(left, ["report.json"])
+                if error is None:
+                    self.assertIsNone(outcome)
+                    self.assertTrue((folder / "report.json").samefile(planted))  # written into it, in place
+                    self.assertEqual(planted.read_text(), self.NEW)
+                else:
+                    self.assertIsInstance(outcome, error)
+                    self.assertTrue((folder / "report.json").is_symlink())  # neither replaced nor followed
+                    self.assertEqual(planted.read_text(), '{"planted": true}')
+
+
+class InterruptionThenErrorTest(unittest.TestCase):
+    """#1065: a Ctrl-C that ends one write, followed by an OSError in the write made after it, raises the Ctrl-C with
+    that error as its cause, so main() still raises it after printing the report. Without that, the OSError took its
+    place: main() said the write failed (report_write_error) and the Ctrl-C was lost. Two places do it: write_existing,
+    when the in-place write made again fails, and write_in_folder, when the staged file's removal after a failed link is
+    interrupted and the in-place write then fails."""
+
+    NEW = Issue1065EveryStepTest.NEW
+    EARLIER = Issue1065EveryStepTest.EARLIER
+
+    def interrupted_then_denied(self, folder, at, when, faults):
+        """write_atomically with a Ctrl-C at step `at` (`when`), the report's open denied once it has come: returns the
+        exception raised and the steps."""
+        steps = OneInterruption(at, when, faults)
+
+        def deny_report_after_the_interruption(name, *args, **kwargs):
+            if steps.fired is not None and name == "report.json":
+                raise PermissionError(errno.EACCES, "Permission denied", "report.json")
+
+        steps.faults["open"] = deny_report_after_the_interruption
+        with steps, self.assertRaises(BaseException) as raised:
+            spike.write_atomically(folder / "report.json", self.NEW)
+        return raised.exception, steps
+
+    @staticmethod
+    def first(calls, name, after=None):
+        start = 0 if after is None else next(i for i, (n, _, _) in enumerate(calls) if n == after)
+        return next(i for i, (n, _, _) in enumerate(calls) if i > start and n == name)
+
+    def clean_calls(self, prepare, faults):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "artifacts"
+            prepare(folder)
+            steps = OneInterruption(faults=faults)
+            with steps:
+                self.assertIsNone(spike.write_atomically(folder / "report.json", self.NEW))
+            return steps.calls
+
+    def test_a_write_in_place_made_again_that_fails_keeps_the_interruption(self):
+        def prepare(folder):
+            folder.mkdir(parents=True)
+            (folder / "report.json").write_text(self.EARLIER)
+
+        at = self.first(self.clean_calls(prepare, {}), "write")  # the report's first write, in place
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "artifacts"
+            prepare(folder)
+            error, steps = self.interrupted_then_denied(folder, at, "halfway", {})
+            self.assertEqual(steps.fired, ("write", "halfway"))
+            self.assertIsInstance(error, KeyboardInterrupt)  # the PermissionError on 1bb146e3 without the branch
+            self.assertIsInstance(error.__cause__, PermissionError)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["report.json"])
+
+    def test_a_failed_link_whose_staged_file_removal_is_interrupted_keeps_the_interruption(self):
+        faults = {"link": no_hard_links}
+        at = self.first(self.clean_calls(Issue1065EveryStepTest.new_folder, faults), "unlink", after="link")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "artifacts"
+            folder.mkdir()
+            error, steps = self.interrupted_then_denied(folder, at, "before", faults)
+            self.assertEqual(steps.fired, ("unlink", "before"))
+            self.assertIsInstance(error, KeyboardInterrupt)  # the PermissionError on 1bb146e3 without the branch
+            self.assertIsInstance(error.__cause__, PermissionError)
+            self.assertEqual(list(folder.iterdir()), [])  # the staged file is removed (the unlink made again)
+
+    def test_main_still_raises_the_interruption_after_a_write_made_again_fails(self):
+        def prepare(artifacts):
+            artifacts.mkdir(parents=True)
+            (artifacts / "report.json").write_text(self.EARLIER)
+
+        failing = mock.patch.object(
+            spike,
+            "write_in_place",
+            side_effect=[KeyboardInterrupt(), PermissionError(errno.EACCES, "Permission denied", "report.json")],
+        )
+        error, _ = RoundOneReviewTest.run_main(self, raises=KeyboardInterrupt, prepare=prepare, extra=[lambda tmp: failing])
+        printed = json.loads(self.printed.getvalue())
+        self.assertIsInstance(error, KeyboardInterrupt)  # the step's RuntimeError on 1bb146e3 without the branch
+        self.assertIsInstance(error.__cause__, PermissionError)
+        self.assertIn("report_write_error", printed)  # the write did fail: the report is in the log
+        self.assertIn("boom", printed["error"])
 
 
 if __name__ == "__main__":
