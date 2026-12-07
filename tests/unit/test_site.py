@@ -3044,9 +3044,28 @@ class DownloadPagesTest(unittest.TestCase):
         self.assertNotEqual(listed.returncode, 0, listed.stderr)
         self.assertEqual([line.split(":")[0] for line in listed.stdout.splitlines() if line[:4] in ("pub:", "sec:")],
                          ["pub"], listed.stdout)  # fmt: skip
+        # #776: a gpg whose colon listing prints the key file's keys, the release key alone, and then exits 130, as
+        # one interrupted after its listing would. Every other gpg call goes to the real gpg, found on the PATH
+        # without the shim's folder.
+        gpg_shim = self.tmp / "gpg-shim" / "gpg"
+        gpg_shim.parent.mkdir(exist_ok=True)
+        gpg_shim.write_text(f"""#!/bin/sh
+PATH={shlex.quote(os.environ.get("PATH", os.defpath))}
+case " $* " in
+*" --with-colons "*) gpg "$@"; exit 130 ;;
+esac
+exec gpg "$@"
+""", encoding="utf-8")  # fmt: skip
+        gpg_shim.chmod(0o755)
+        shimmed = subprocess.run([str(gpg_shim), "--batch", "--show-keys", "--with-colons", "-"], input=self.armored,
+                                 capture_output=True, text=True, env={"PATH": os.environ.get("PATH", os.defpath),
+                                 "GNUPGHOME": str(self.tmp / "gnupg"), "LC_ALL": "C"})  # fmt: skip
+        self.assertEqual(shimmed.returncode, 130, shimmed.stderr)
+        self.assertIn(f"fpr:::::::::{self.fpr}:", shimmed.stdout.splitlines())
 
         def run(page: str, case: str, signer: Path, key: str, tamper: bool = False, keyring: str = "",
-                built: Path = out, extra_sig: bool = False, shell: str = "bash", prelude: str = "") -> str:  # fmt: skip
+                built: Path = out, extra_sig: bool = False, shell: str = "bash", prelude: str = "",
+                shim: bool = False) -> str:  # fmt: skip
             work = self.tmp / f"check-{case}-{page.split('/')[0]}-{shell}"
             home = work / "gnupg"
             home.mkdir(parents=True, mode=0o700)
@@ -3077,7 +3096,9 @@ class DownloadPagesTest(unittest.TestCase):
             block = re.search(r'<section id="verify".*?<code>(.*?)</code>', html, re.S).group(1)
             blocks.add(block)
             before = primary_keys(env)
-            ran = subprocess.run([shell], input=prelude + html_module.unescape(block) + "\n", cwd=work, env=env,
+            # #776: with the shim first on PATH, every gpg the block runs is the shim.
+            paste_env = {**env, "PATH": f"{gpg_shim.parent}{os.pathsep}{env['PATH']}"} if shim else env
+            ran = subprocess.run([shell], input=prelude + html_module.unescape(block) + "\n", cwd=work, env=paste_env,
                                  capture_output=True, text=True, timeout=60)  # fmt: skip
             keyrings[case, page, shell] = (before, primary_keys(env))
             # Review of #752: the block writes no file of its own, so a file the reader had keeps its content.
@@ -3127,6 +3148,10 @@ class DownloadPagesTest(unittest.TestCase):
                 # status stops the block too, as it did before #744; awk alone would have passed it.
                 self.assertNotIn("nulavio.rpm", run(page, "unreadable", ours, unreadable, shell=sh))
                 self.assertEqual(keyrings["unreadable", page, sh], ([], []))
+                # #776: the colon listing prints the release key alone and then fails. Its exit status stops the
+                # block before the import, though awk, at the end of its pipeline, saw the key it wanted.
+                self.assertNotIn("nulavio.rpm", run(page, "listing-failed", ours, self.armored, shim=True, shell=sh))
+                self.assertEqual(keyrings["listing-failed", page, sh], ([], []))
                 # The list changed after it was signed.
                 self.assertNotIn("nulavio.rpm", run(page, "tampered", ours, self.armored, tamper=True, shell=sh))
                 # gpg found our valid signature but failed on another one, and exited non-zero.
