@@ -53,6 +53,26 @@ class VaultError(RuntimeError):
         self.code = code
 
 
+def printable(name: str) -> str:
+    """A profile's name or a folder's, as a `nulavio vault` line says it, in one line and printable characters only
+    (#1070, #1140): with --path the name is the folder's, which can hold a line feed or a terminal's escape. Each
+    character on its own, as profiles._mount_type() says a mount type: one that is not printable (a line feed, an escape, a C1
+    control, a line separator, a bidi control) is written as repr writes it (\\n, \\x1b, \\u2028), a byte of the name
+    that is not UTF-8 (a lone surrogate, PEP 383) as \\xNN, as doctor does (#963), and a backslash doubled, so that
+    none of those is read into a name that holds it. A launcher profile's name has none of these: it is said as it is.
+    Here, below profiles and storage, for the refusals whose words are `code: detail` (no MESSAGES entry in vault.cli:
+    "unreadable", "exists", "missing"), where the detail names a folder (#1140 review)."""
+    out = []
+    for char in name:
+        if char == "\\":
+            out.append("\\\\")
+        elif 0xDC80 <= ord(char) <= 0xDCFF:
+            out.append(f"\\x{ord(char) - 0xDC00:02x}")
+        else:
+            out.append(char if char.isprintable() else repr(char)[1:-1])
+    return "".join(out)
+
+
 def b64e(data: bytes | bytearray) -> str:
     return base64.urlsafe_b64encode(bytes(data)).rstrip(b"=").decode()
 
@@ -247,7 +267,7 @@ class Vault:
     def create(cls, path: Path, profile_id: str | None = None) -> Vault:
         """A new vault, unlocked, with no envelope yet (add one before saving)."""
         if path.exists():
-            raise VaultError("exists", str(path))
+            raise VaultError("exists", printable(str(path)))
         dek = sodium.random_bytes(sodium.KEY_BYTES)
         meta = {
             "format": FORMAT,
@@ -285,7 +305,7 @@ class Vault:
                 # nothing in it says which profile, generation or format it was, so no copy is checked against it to
                 # stand in for it (#1024 review): it is unreadable. A copy like that is only one that does not parse.
                 if candidate == path:
-                    raise VaultError("unreadable", str(path)) from None
+                    raise VaultError("unreadable", printable(str(path))) from None
                 continue
             except (OSError, ValueError):
                 continue
@@ -311,7 +331,7 @@ class Vault:
             if not vault.from_backup:
                 _drop_stale_backup(path, meta)
             return vault
-        raise VaultError("unreadable", str(path))
+        raise VaultError("unreadable", printable(str(path)))
 
     def save(self, *, accept_changes: bool = False) -> None:
         """Atomic replace of vault.json and of its .bak copy. Requires the DEK (refreshes the MAC).
@@ -373,7 +393,8 @@ class Vault:
         if self.unchecked_copy:
             raise VaultError(
                 "unreadable",
-                f"{self.path} does not say which profile it belongs to, so its copy is not shown; an unlock still tries the copy",
+                f"{printable(str(self.path))} does not say which profile it belongs to, so its copy is not shown; an unlock "
+                "still tries the copy",
             )
 
     # -- state ---------------------------------------------------------------------
