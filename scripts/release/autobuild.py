@@ -444,7 +444,7 @@ class Autobuild:
 
     def build(self, version: str, digest: str, now: _dt.datetime, record: dict) -> None:
         """Worktree, verified bump, pre-check, its result. Fills `record`; raises Failure."""
-        if not watch_upstream.RELEASE_RE.match(version):
+        if not watch_upstream.RELEASE_RE.fullmatch(version):
             raise Failure(1, f"refusing to build {version!r}")
         tree = self.work / "worktrees" / f"firefox-{version}"
         out = self.work / "rehearsal" / version
@@ -591,7 +591,7 @@ class Autobuild:
         for kind in ("worktrees", "rehearsal"):
             for path in sorted((self.work / kind).glob("*")):
                 version = path.name.removeprefix("firefox-")
-                older = watch_upstream.RELEASE_RE.match(version) and key(version) < key(pinned)
+                older = watch_upstream.RELEASE_RE.fullmatch(version) and key(version) < key(pinned)
                 if not older:
                     continue
                 if not self.dry_run:

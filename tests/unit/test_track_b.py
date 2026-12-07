@@ -824,21 +824,27 @@ class PackagingTest(unittest.TestCase):
         probe = (ROOT / "scripts" / "release" / "updates_probe.sh").read_text(encoding="utf-8")
         self.assertIn("URIs: http://127.0.0.1:9/apt", probe)
         self.assertIn("fail \"update-nulavio succeeded when the refresh of Nulavio's index failed", probe)
-        self.assertIn('if ! grep -q "^E: Failed to fetch http://127.0.0.1:9/apt/" /tmp/update.out ||', probe)
+        self.assertIn('if ! grep -q "^E: Failed to fetch http://127.0.0.1:9/apt/" "$out" ||', probe)
         # The refused connection to 127.0.0.1:9 itself: a proxy set for that host in apt.conf.d wins over DIRECT, and its
         # 403 also gives "E: Failed to fetch" (OCR on #751).
         self.assertIn(
-            '! grep -qF "Could not connect to 127.0.0.1:9 (127.0.0.1). - connect (111: Connection refused)" /tmp/update.out;',
+            '! grep -qF "Could not connect to 127.0.0.1:9 (127.0.0.1). - connect (111: Connection refused)" "$out"; then',
             probe,
         )
         # An image that already has Nulavio's APT list fails the probe, instead of the list being taken for a missing
         # repository, then overwritten and removed (OCR on #751).
         guard = 'if [ -n "$deb" ] && { [ -e "$list" ] || [ -L "$list" ]; }; then'
         self.assertIn(guard, probe)
-        self.assertLess(probe.index(guard), probe.index("if /usr/libexec/nulavio/update-nulavio >/tmp/update.out"))
+        self.assertLess(probe.index(guard), probe.index('if /usr/libexec/nulavio/update-nulavio >"$out"'))
         # Straight to the refusing address, so a proxy's 403 cannot stand in for the failure, and in English for the grep.
         self.assertIn('printf \'Acquire::http::Proxy::127.0.0.1 "DIRECT";\\n\' >"$conf/direct.conf"', probe)
-        self.assertIn('if APT_CONFIG="$conf/direct.conf" LC_ALL=C /usr/libexec/nulavio/update-nulavio >/tmp/update.out', probe)
+        self.assertIn(
+            'if NULAVIO_PROBE_CALLS="$conf/calls" APT_CONFIG="$conf/direct.conf" LC_ALL=C /usr/libexec/nulavio/update-nulavio'
+            ' \\\n        >"$out" 2>&1; then\n',
+            probe,
+        )
+        # What it writes as root, after the browser ran as an unprivileged user, never at a fixed name in /tmp (#775).
+        self.assertNotIn("/tmp/", probe)
         self.assertNotRegex(update, r"(?m)^[^#]*\b(curl|wget)\b")
         for weaker in ("gpgcheck", "allowerasing", "AllowUnauthenticated", "allow-unauthenticated",
                        "allow-downgrades", "force-yes", "trusted=yes"):  # fmt: skip
@@ -846,21 +852,27 @@ class PackagingTest(unittest.TestCase):
         timer_fields = dict(line.split("=", 1) for line in timer.splitlines() if "=" in line and not line.startswith("#"))
         self.assertEqual((timer_fields["OnCalendar"], timer_fields["Persistent"]), ("*-*-* 00,12:00:00", "true"))
 
-    def _run_updates_probe(self, *, rpm: bool, plant=None):
+    def _run_updates_probe(self, *, rpm: bool, plant=None, updater=None):
         """Runs updates_probe.sh with /etc, /usr and /tmp moved under a temporary root and stub package tools, as the
-        package check containers would after a clean install; plant(root) adds what an image could already hold."""
+        package check containers would after a clean install; plant(root) adds what an image could already hold, and
+        updater(text) turns the shipped update-nulavio into another one (#775)."""
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         root = tmp / "root"
         text = (ROOT / "scripts" / "release" / "updates_probe.sh").read_text(encoding="utf-8")
         probe = tmp / "updates_probe.sh"
+
         # The probe's fixed paths point into `root` relative to its working folder `tmp`: the probe splits its list of
         # shipped files on spaces, as it may with the package's own paths, so they hold no byte from TMPDIR (#1004).
-        probe.write_text(re.sub(r"(?<![\w.:/])/(etc|usr|tmp)/", lambda m: f"root/{m.group(1)}/", text), encoding="utf-8")
+        def into_root(script: str) -> str:
+            return re.sub(r"(?<![\w.:/])/(etc|usr|tmp)/", lambda m: f"root/{m.group(1)}/", script)
+
+        probe.write_text(into_root(text), encoding="utf-8")
         units = root / "usr/lib/systemd/system"
         libexec = root / "usr/libexec/nulavio"
         for d in (units / "timers.target.wants", libexec, root / "usr/share/polkit-1/actions", root / "usr/share/nulavio",
-                  root / "etc/nulavio", root / "etc/apt/sources.list.d", root / "tmp", tmp / "bin"):  # fmt: skip
+                  root / "usr/sbin", root / "usr/bin", root / "etc/nulavio", root / "etc/apt/sources.list.d",
+                  root / "etc/apt/apt.conf.d", root / "tmp", tmp / "bin"):  # fmt: skip
             d.mkdir(parents=True)
         for f in (units / "nulavio-update.timer", units / "nulavio-update.service",
                   root / "usr/share/polkit-1/actions/net.nulavio.automatic-updates.policy",
@@ -872,19 +884,50 @@ class PackagingTest(unittest.TestCase):
         def q(path: Path) -> str:
             return shlex.quote(str(path))
 
-        listed = root / "etc/apt/sources.list.d/nulavio.sources"
+        # The shipped updater, with its paths in `root` and its PATH on the stand-ins below: /usr/sbin first, as its own.
+        update = (ROOT / "packaging" / "linux" / "updates" / "update-nulavio").read_text(encoding="utf-8")
+        if updater:
+            changed = updater(update)
+            self.assertNotEqual(changed, update)
+            update = changed
+        update, paths = re.subn(
+            r"(?m)^PATH=root/usr/sbin:/usr/bin:/sbin:/bin$",
+            f"PATH={q(root / 'usr/sbin')}:{q(root / 'usr/bin')}:{q(tmp / 'bin')}",
+            into_root(update),
+        )
+        self.assertEqual(paths, 1)
+        refused = ("Failed to fetch http://127.0.0.1:9/apt/dists/stable/InRelease  Could not connect to 127.0.0.1:9"
+                   " (127.0.0.1). - connect (111: Connection refused)")  # fmt: skip
+        some = "Some index files failed to download. They have been ignored, or old ones used instead."
         scripts = {
             libexec / "automatic-updates": f'case "$1" in on) : >{q(flag)}; echo on;; off) rm -f {q(flag)}; echo off;; esac\n',
-            # The fixed updater: no list, it refuses; a list, its refresh of 127.0.0.1:9 is refused and fails the run.
-            libexec / "update-nulavio": f'[ -f {q(listed)} ] || {{ echo "missing" >&2; exit 1; }}\n'
-            'echo "E: Failed to fetch http://127.0.0.1:9/apt/dists/stable/InRelease  Could not connect to 127.0.0.1:9'
-            ' (127.0.0.1). - connect (111: Connection refused)"; exit 100\n',
+            libexec / "update-nulavio": update,
+            # APT: a refused refresh of 127.0.0.1:9 only warns unless Error-Mode=any is on its command line or in
+            # apt.conf.d; an install fails while another APT process holds the lock, else finds nothing newer.
+            root / "usr/bin/apt-get": "PATH=/usr/bin:/bin\n"
+            'case " $* " in\n'
+            '*" update "*)\n'
+            f'    case " $* " in *" APT::Update::Error-Mode=any "*) mode=any;; *) mode=;; esac\n'
+            f"    if grep -qs 'Error-Mode \"any\"' {q(root / 'etc/apt/apt.conf.d')}/*; then mode=any; fi\n"
+            f'    if [ "$mode" = any ]; then echo "E: {refused}"; echo "E: {some}"; exit 100; fi\n'
+            f"    if [ -e {q(root / 'apt-quiet')} ]; then exit 0; fi\n"
+            f'    echo "W: {refused}"; echo "W: {some}"; exit 0;;\n'
+            '*" install "*)\n'
+            f"    if [ -e {q(root / 'apt-lock-held')} ]; then\n"
+            '        echo "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1 (apt-get)"; exit 100\n'
+            "    fi\n"
+            '    echo "nulavio is already the newest version (1.0)."; exit 0;;\n'
+            "esac\n"
+            "exit 1\n",
             tmp / "bin/rpm": "exit 0\n" if rpm else "exit 1\n",
-            tmp / "bin/dpkg-query": "echo 1.0\n",
+            tmp / "bin/dnf": "echo 'Error: Unknown repo: nulavio' >&2; exit 1\n",
+            tmp / "bin/dpkg-query": 'case "$2" in *Status*) printf "install ok installed";; *) echo 1.0;; esac\n',
             tmp / "bin/systemd-analyze": "exit 0\n",
         }
         for path, body in scripts.items():
-            path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            if not body.startswith("#!"):
+                body = "#!/bin/sh\n" + body
+            path.write_text(body, encoding="utf-8")
             path.chmod(0o755)
         if plant:
             plant(root)
@@ -901,7 +944,9 @@ class PackagingTest(unittest.TestCase):
             root, done = self._run_updates_probe(rpm=False)
             self.assertEqual(done.returncode, 0, done)
             self.assertIn("or when the refresh of its index fails;", done.stdout)
-            self.assertEqual([p.name for p in (root / "tmp").iterdir()], ["update.out"])
+            # What the probe wrote went with its private directory, and its wrapper of apt-get with it (#775).
+            self.assertEqual(list((root / "tmp").iterdir()), [])
+            self.assertEqual(sorted(p.name for p in (root / "usr/sbin").iterdir()), [])
         with self.subTest("an APT list in a Fedora image"):  # an RPM install never reads it
             listed = "etc/apt/sources.list.d/nulavio.sources"
             root, done = self._run_updates_probe(rpm=True, plant=lambda r: (r / listed).write_text("x", encoding="utf-8"))
@@ -923,6 +968,71 @@ class PackagingTest(unittest.TestCase):
             root, done = self._run_updates_probe(rpm=False, plant=direct)
             self.assertEqual(done.returncode, 0, done)
             self.assertEqual((root / "etc/sentinel").read_text(encoding="utf-8"), "kept\n")
+
+    def test_the_updates_probe_tells_an_updater_without_the_713_fix_apart(self):
+        """#775: the probe fails with an updater whose failed refresh only warns even where the image makes that refresh
+        fatal, with one that goes on to an install that fails too, and never writes its output through /tmp."""
+
+        def error_mode(r):
+            (r / "etc/apt/apt.conf.d/99error-mode").write_text('APT::Update::Error-Mode "any";\n', encoding="utf-8")
+
+        def without_713(text):  # the updater before #713: its refresh only warns
+            return text.replace(" -o APT::Update::Error-Mode=any\n", "\n")
+
+        def goes_on(text):  # the refresh fails the run no more: on to the install
+            return text.replace(" -o APT::Update::Error-Mode=any\n", " -o APT::Update::Error-Mode=any || :\n")
+
+        with self.subTest("the shipped updater, with nothing in apt.conf.d"):
+            root, done = self._run_updates_probe(rpm=False)
+            self.assertEqual(done.returncode, 0, done)
+        with self.subTest("an updater without the fix, in a plain image"):  # it installs, and succeeds
+            root, done = self._run_updates_probe(rpm=False, updater=without_713)
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("succeeded when the refresh of Nulavio's index failed", done.stdout)
+            self.assertFalse((root / "usr/sbin/apt-get").exists())  # the wrapper goes on the way out through fail
+        with self.subTest("an updater without the fix, in an image with Error-Mode any in apt.conf.d"):
+            root, done = self._run_updates_probe(rpm=False, plant=error_mode, updater=without_713)
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("did not only warn", done.stdout)
+        with self.subTest("the shipped updater, in an image with Error-Mode any in apt.conf.d"):  # nothing to compare
+            root, done = self._run_updates_probe(rpm=False, plant=error_mode)
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("did not only warn", done.stdout)
+        with self.subTest("an image whose refresh succeeds without a warning"):  # no failed fetch seen, nothing to compare
+            root, done = self._run_updates_probe(rpm=False, plant=lambda r: (r / "apt-quiet").write_text("", encoding="utf-8"))
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("did not only warn", done.stdout)
+        with self.subTest("an updater that goes on to install, which fails on another APT process's lock"):
+            root, done = self._run_updates_probe(
+                rpm=False, plant=lambda r: (r / "apt-lock-held").write_text("", encoding="utf-8"), updater=goes_on
+            )
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("did not stop after the failed refresh", done.stdout)
+            self.assertIn("install --only-upgrade nulavio", done.stdout)
+            self.assertFalse((root / "usr/sbin/apt-get").exists())
+        with self.subTest("an updater whose apt-get the wrapper does not see"):  # calls: none, so the probe fails
+            root, done = self._run_updates_probe(
+                rpm=False, updater=lambda text: text.replace("    apt-get -q update ", "    /usr/bin/apt-get -q update ")
+            )
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("its apt-get calls: none", done.stdout)
+        with self.subTest("an apt-get at /usr/sbin already"):  # refused, and left as the image has it
+            root, done = self._run_updates_probe(
+                rpm=False, plant=lambda r: (r / "usr/sbin/apt-get").write_text("kept\n", encoding="utf-8")
+            )
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("/usr/sbin/apt-get is there before the checks", done.stdout)
+            self.assertEqual((root / "usr/sbin/apt-get").read_text(encoding="utf-8"), "kept\n")
+        for rpm in (False, True):
+            with self.subTest("a link at the old fixed name /tmp/update.out", rpm=rpm):  # not written through
+
+                def output(r):
+                    (r / "etc/sentinel").write_text("kept\n", encoding="utf-8")
+                    (r / "tmp/update.out").symlink_to(r / "etc/sentinel")
+
+                root, done = self._run_updates_probe(rpm=rpm, plant=output)
+                self.assertEqual(done.returncode, 0, done)
+                self.assertEqual((root / "etc/sentinel").read_text(encoding="utf-8"), "kept\n")
 
     def test_automatic_updates_on_fedora_take_signing_keys_only_from_the_packaged_key(self):
         """The unattended dnf run imports signing keys from the key file the RPM installed, never from the repository
