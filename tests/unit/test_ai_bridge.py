@@ -2317,6 +2317,56 @@ class AuditTest(Home):
                 self.assertEqual(hosts.count("other.example"), 1, hosts)  # looked up once (a click: the tab's too)
                 self.assertNotIn("input.performActions", done)
 
+    def test_the_lookup_once_navigate_is_allowed_is_made_whatever_navigate_is_by_then(self):
+        # As above, and navigate blocked again (or the site removed again) between decide() allowing it and the lookup
+        # made then: that lookup is made all the same (require_url's always=True), so a name on this computer is still
+        # refused for local_resources rather than opened with nothing more checked (outside the sites, decide() refuses
+        # it for that).
+        address = tools.Bridge._address
+
+        def navigate(mode):
+            return lambda agent: registry.grant(agent, "navigate", mode)
+
+        def sites(*domains):
+            return lambda agent: registry.set_domains(agent, list(domains))
+
+        changes = {
+            "block": (navigate("allow"), navigate("block"), "preset:restricted"),
+            "sites": (sites("example.org", "other.example"), sites("example.org"), "out-of-scope"),
+        }
+        for change, (lifted, back, reason) in changes.items():
+
+            def lifted_then_back(self_, url, *, always=False, lifted=lifted, back=back, **kwargs):
+                if always:
+                    back(self_.agent_id)  # after decide() allowed navigate, before the lookup made then
+                target, resolved = address(self_, url, always=always, **kwargs)
+                if not resolved:
+                    lifted(self_.agent_id)
+                return target, resolved
+
+            for tool in ("navigate", "tab_new", "click"):
+                with self.subTest(change=change, tool=tool):
+                    hosts: list[str] = []
+                    grants = (("navigate", "block"),) if change == "block" else ()
+                    if tool == "click":
+                        bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                                grants=(("interact", "allow"), *grants))  # fmt: skip
+                        arguments = {"tab": "t1", "element": "e1"}
+                        went = contextlib.nullcontext()
+                    else:
+                        bridge, done = self.destination_bridge("restricted", grants), []
+                        arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                        went = contextlib.ExitStack()
+                        went.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART))
+                        went.enter_context(mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")))
+                    if change == "sites":
+                        registry.set_domains(bridge.agent_id, ["example.org"])
+                    with self.resolver(hosts), mock.patch.object(tools.Bridge, "_address", lifted_then_back), went:
+                        result = bridge.call(tool, arguments)
+                    self.assert_destination_refused(result, bridge, hosts, True, "local_resources", reason)
+                    self.assertEqual(hosts.count("other.example"), 1, hosts)
+                    self.assertNotIn("input.performActions", done)
+
     def test_an_address_agents_never_go_to_is_refused_as_before_whatever_navigate_is(self):
         # Classified before the lookup is decided: the same tool error with navigate blocked, outside the sites or
         # neither, and nothing looked up.
