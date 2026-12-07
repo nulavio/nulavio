@@ -3286,9 +3286,20 @@ class AuditTest(Home):
 
     CALLED_OFF = ("paused", "stopped", "revoked", "key-replaced", "cancelled")
 
-    def assert_called_off(self, result, how: str):
+    def assert_called_off(self, result, how: str, done: str | None = None, tab: str = "t1"):
+        """`done`: what a refusal after the action says was done, in `tab` (_hidden_after); None for one before it,
+        which says nothing was done. A cancel is not checked for either: the client no longer reads the result."""
         self.assertTrue(result["isError"], result)
         self.assertNotIn("other.example", json.dumps(result))
+        text = result["content"][0]["text"]
+        if how != "cancelled":
+            reason = tools._why(policy.Decision(False, "block", "x", how))
+            self.assertTrue(text.startswith("Denied by Nulavio: '"), text)  # the held refusal, in its own words
+            self.assertIn(f"' is {reason}. Only the user can change this", text)
+            if done is None:
+                self.assertNotIn(" was done", text)
+            else:
+                self.assertTrue(text.endswith(f" {done}; where it left the tab is not described. The tab is {tab}."), text)
         entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
         if how == "cancelled":
             self.assertEqual(entry["outcome"], "error:cancelled")
@@ -3333,6 +3344,8 @@ class AuditTest(Home):
         self.addCleanup(registry.set_stopped, False)
         typing = ("type", {"tab": "t1", "element": "e1", "text": "abc"})
         answer = ("dialog", {"tab": "t1", "accept": True})
+        # The refusal says the action was done (#761 review): an agent that took it for not done would do it again.
+        said = {"click": "The click was done", "type": "The typing was done", "dialog": "The answer was done"}
         for action in (self.CLICK, typing, answer):
             for how in self.CALLED_OFF:
                 with self.subTest(action=action[0], how=how):
@@ -3354,7 +3367,7 @@ class AuditTest(Home):
                     with self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts):
                         result = bridge.call(action[0], action[1], cancel)
                     self.assertIn("other.example", hosts)
-                    self.assert_called_off(result, how)
+                    self.assert_called_off(result, how, said[action[0]])
 
     def test_a_call_ended_before_where_an_action_left_the_tab_is_looked_up_looks_nothing_up(self):
         # Paused while the click was done: nothing is looked up to word the result.
@@ -3369,13 +3382,16 @@ class AuditTest(Home):
         with self.resolver(hosts):
             result = bridge.call(*self.CLICK)
         self.assertNotIn("other.example", hosts)
-        self.assert_called_off(result, "paused")
+        self.assert_called_off(result, "paused", "The click was done")
 
     def test_a_call_ended_while_where_a_navigation_ended_is_looked_up_does_not_say_it(self):
         # _landed, after navigate and tab_new: the page moved on to another of the agent's sites after the address was
         # checked, and that host is looked up to word the result. A call ended during that lookup gets its own refusal.
         self.addCleanup(registry.set_stopped, False)
         calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        # Said with the tab: tab_new's result was the only place its new tab's id was given.
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
         for (tool, arguments), how in itertools.product(calls, self.CALLED_OFF):
             with self.subTest(tool=tool, how=how):
                 registry.set_stopped(False)
@@ -3397,7 +3413,34 @@ class AuditTest(Home):
                 ):  # fmt: skip
                     result = bridge.call(tool, arguments, cancel)
                 self.assertIn("other.example", hosts)
-                self.assert_called_off(result, how)
+                self.assert_called_off(result, how, *said[tool])
+
+    def test_a_call_ended_while_where_a_sent_form_left_the_tab_is_looked_up_says_the_form_went(self):
+        # _where after a form went out (#761 review): one the click made the page send, or one held from an earlier
+        # action that this call let go before anything else. It landed on another of the agent's sites, and a pause
+        # during that host's lookup ends the call: the refusal says the form went, so that it is not sent twice.
+        cases = {
+            "click": "The click was done, and the form the page then tried to send was let go",
+            "earlier": "The form the page had tried to send after an earlier action was let go, and nothing else was done",
+        }
+        for case, done in cases.items():
+            with self.subTest(case=case):
+                approver = Approve("once")  # asked: a grant would let the page send its forms without holding them
+                bridge, page = self.page(approver)
+                if case == "click":
+                    page.click = lambda page=page: setattr(page, "held", 1)  # a handler sends the form
+                else:
+                    page.held = 1
+                    page.click = lambda: self.fail("clicked: the earlier form comes first")
+                page.landed = lambda page=page: page.goes(self.ANOTHER_SITE, held=0)
+                hosts: list[str] = []
+                change = self.called_off("paused", bridge, threading.Event())
+                with self.during_lookup_of("other.example", change, hosts):
+                    result = bridge.call(*self.CLICK)
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                self.assertEqual(page.sent, [("realm-1", self.CART)])
+                self.assertIn("other.example", hosts)
+                self.assert_called_off(result, "paused", done)
 
     def test_a_call_ended_while_tabs_list_looks_a_tab_up_lists_nothing(self):
         # Checked after each tab's lookup: ended during the last one, or during one before others (not looked up).

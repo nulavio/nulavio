@@ -1898,7 +1898,8 @@ class Bridge:
         data = {"tab": tab, "profile": owner or "AI Workspace"}
         if url:
             bidi.command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"}, timeout=60, cancel=cancel)
-            data.update(self._landed(tab, self._arrived(tab, checked, cancel), cancel))
+            done = "The tab was opened and the navigation was done"
+            data.update(self._landed(tab, self._arrived(tab, checked, cancel), cancel, done))
         else:
             data.update(url=self._url_of(tab, cancel), title=self._title(tab, cancel))
         return self._ok(data, LANDED), url
@@ -1987,7 +1988,7 @@ class Bridge:
         self.bidi(tab).command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"},
                             timeout=60, cancel=cancel)  # fmt: skip
         checked_at = self._arrived(tab, checked, cancel)
-        return self._ok({"tab": tab, **self._landed(tab, checked_at, cancel)}, LANDED), url
+        return self._ok({"tab": tab, **self._landed(tab, checked_at, cancel, "The navigation was done")}, LANDED), url
 
     def _arrived(self, tab: str, checked: list[str], cancel) -> str:
         """After a navigation: where a redirect took the tab is checked as if it had been asked for,
@@ -2079,24 +2080,38 @@ class Bridge:
             return {"needs_permission": missing}
         return None
 
-    def _landed(self, tab: str, checked_at: str, cancel) -> dict:
+    def _hidden_after(self, tab: str, url: str, done: str) -> dict | None:
+        """`_hidden`, for a result given once the action was done (_landed, _where). A call ended meanwhile is refused
+        there (_needs_not_allowed checks it around the lookup, #843), and the refusal says what was done and in which
+        tab, as the other refusals after an action do (_arrived, _forms_settle): an agent that reads only the refusal
+        would otherwise take the action for not done, and do it again. `done`: what was done, as a sentence without its
+        full stop."""
+        try:
+            return self._hidden(url)
+        except Denied as denied:
+            denied.detail = f"{done}; where it left the tab is not described. The tab is {tab}."
+            raise
+
+    def _landed(self, tab: str, checked_at: str, cancel, done: str) -> dict:
         """What navigate and tab_new say about where the tab ended: the address _arrived checked and the page's
         title. The checks can wait for the user's answer while the page is already running, so a tab that has moved on
-        to another origin since is described only where `_hidden` would let it, and its title only with its address."""
+        to another origin since is described only where `_hidden` would let it, and its title only with its address.
+        `done`: what a refusal then says was done (_hidden_after)."""
         url = self._url_of(tab, cancel)
         title = self._title(tab, cancel)
         after = self._url_of(tab, cancel)  # the title is of a page at one of these two addresses
         for now in (url, after):
-            if policy.origin(now) != policy.origin(checked_at) and (hidden := self._hidden(now)):
+            if policy.origin(now) != policy.origin(checked_at) and (hidden := self._hidden_after(tab, now, done)):
                 return {"url": None, "title": None, **hidden}
         return {"url": url, "title": title}
 
-    def _where(self, tab: str, began: str, cancel) -> dict:
+    def _where(self, tab: str, began: str, cancel, done: str) -> dict:
         """What a result says about where an action left the tab: its address and the dialog open
         in it. On the site the call began on, which it was allowed for, that is all of it; where
-        the page took the tab meanwhile is not described when `_hidden`, nor is its dialog's text."""
+        the page took the tab meanwhile is not described when `_hidden`, nor is its dialog's text.
+        `done`: what a refusal then says was done (_hidden_after, _done)."""
         url, dialog = self._url_of(tab, cancel), self._open_dialog(tab)
-        hidden = None if policy.origin(url) == policy.origin(began) else self._hidden(url)
+        hidden = None if policy.origin(url) == policy.origin(began) else self._hidden_after(tab, url, done)
         if not hidden:
             return {"url": url, "dialog": dialog}
         return {"url": None, **hidden, "dialog": dialog and {"type": dialog["type"], "message": None}}
@@ -2248,7 +2263,8 @@ class Bridge:
             # there (the forms guard, the element), and the move is said (#764).
             self.still_at(tab, url, cancel, during=READING)
             return None
-        data = {"tab": tab, **self._where(tab, url, cancel), "navigated": True, "form_sent": True}
+        done = "The form the page had tried to send after an earlier action was let go, and nothing else was done"
+        data = {"tab": tab, **self._where(tab, url, cancel, done), "navigated": True, "form_sent": True}
         if data["dialog"]:
             data["navigated"] = False
             note = (
@@ -2301,8 +2317,9 @@ class Bridge:
         navigated = self._settle(tab, mark, expected=bool(info.get("submits") or info.get("href")), cancel=cancel)
         # What the element is does not say what its click does: a form the page sent from its own
         # handler is held, and needs the same permission as a submit button (asked for now).
-        navigated = self._forms_settle(tab, url, "The click", checked, cancel) or navigated
-        data = {"tab": tab, **self._where(tab, url, cancel), "navigated": navigated}
+        sent = self._forms_settle(tab, url, "The click", checked, cancel)
+        navigated = sent or navigated
+        data = {"tab": tab, **self._where(tab, url, cancel, _done("The click", sent)), "navigated": navigated}
         data["navigated"] = navigated and not data["dialog"]  # a form waiting for the page's own dialog has not gone
         return self._ok(data, WHERE), url
 
@@ -2358,8 +2375,9 @@ class Bridge:
         navigated = self._settle(tab, mark, expected=bool(args.get("submit")), cancel=cancel)
         # Typing runs the page's handlers too (a field that sends its form when it is complete), and
         # so did the focus and the clearing: a form any of them sent is held.
-        navigated = self._forms_settle(tab, url, "The typing", checked, cancel) or navigated
-        where = self._where(tab, url, cancel)
+        sent = self._forms_settle(tab, url, "The typing", checked, cancel)
+        navigated = sent or navigated
+        where = self._where(tab, url, cancel, _done("The typing", sent))
         return self._ok({"tab": tab, "typed": len(args["text"]), "submitted": bool(args.get("submit")),
                          "navigated": navigated and not where["dialog"], **where}, WHERE), url  # fmt: skip
 
@@ -2380,7 +2398,8 @@ class Bridge:
         self._settle(tab, mark, expected=False, cancel=cancel)
         if self._open_dialog(tab) is None and self._forms_settle(tab, url, "The answer", checked, cancel):
             data["form_sent"] = True
-        if again := self._where(tab, url, cancel)["dialog"]:  # the page asked again (a submit handler of the form let go)
+        done = _done("The answer", data.get("form_sent", False))
+        if again := self._where(tab, url, cancel, done)["dialog"]:  # the page asked again (a submit handler of the form let go)
             data["dialog"] = again
         return self._ok(data, ("dialog.message",)), url
 
@@ -2449,8 +2468,9 @@ class Bridge:
         mark = self.bidi(tab).mark()
         self.bidi(tab).command("input.setFiles", {"context": tab, "element": element, "files": [str(path)]}, cancel=cancel)
         navigated = self._settle(tab, mark, expected=False, cancel=cancel)
-        navigated = self._forms_settle(tab, url, "The upload", checked, cancel) or navigated
-        dialog = self._where(tab, url, cancel)["dialog"]
+        sent = self._forms_settle(tab, url, "The upload", checked, cancel)
+        navigated = sent or navigated
+        dialog = self._where(tab, url, cancel, _done("The upload", sent))["dialog"]
         data = {"tab": tab, "file": path.name, "navigated": navigated and not dialog, "dialog": dialog}  # the file is the user's
         return self._ok(data, ("dialog.message",)), url
 
@@ -2481,6 +2501,12 @@ def _left(deadline: float) -> float:
     if left <= 0:
         raise BidiError("timeout", "the page took too long to answer")
     return left
+
+
+def _done(what: str, sent: bool) -> str:
+    """What a refusal after an action says was done (Bridge._hidden_after): the action, and the form it made the page
+    send when _forms_settle let one go (sent, or waiting on the page's own dialog)."""
+    return f"{what} was done" + (", and the form the page then tried to send was let go" if sent else "")
 
 
 def _uploads(bridge: Bridge) -> Path:
