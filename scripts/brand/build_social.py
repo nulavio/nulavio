@@ -28,8 +28,9 @@ writes the four formats into <dir>, or nothing: a text that does not fit one of 
 fails, a directory where a file is to go, or a file that cannot be moved in, leaves <dir> as it was (and
 absent, when it was). When a move fails and some of the files it replaced cannot be put back either,
 the others are, and those are kept beside the post in a hidden .build_social-* directory that the error
-names. Two runs into one directory at once are not mixed: the second is refused, and a run that fails
-removes only a directory it made and still holds. Only a run that is killed while it moves its files in
+names. Two runs into one directory at once are not mixed: the second is refused (and so is a run into
+another directory still to be created in the same place), and a run that fails removes only a directory
+it made and still holds. Only a run that is killed while it moves its files in
 can leave some of them.
 
 Text is set in Noto Sans (SIL OFL; installed on most Linux desktops and in the Fedora build image),
