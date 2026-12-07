@@ -61,6 +61,7 @@ const IDS = [
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
   "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
+  "staging-unproven-headline",
 ];
 let l10n = null;
 const words = new Map();
@@ -499,12 +500,13 @@ function noticeDialog(document, headline, text, { path = false, actions = [] } =
 
 /**
  * The notice for an entry at `P.plaintext-migrating` that is not a protection's (#1069): which entry, and that moving
- * it away lets the profile open, as `nulavio run` says it.
+ * it away lets the profile open, as `nulavio run` says it. Or, with `kind` "staging-unproven" (#1181), a folder whose
+ * records match this profile's protection beside a protected copy that cannot be shown to be complete: keep both.
  */
-async function stagingRefused(document, profile) {
+async function stagingRefused(document, profile, kind = "staging-refused") {
   const entry = PathUtils.join(PathUtils.parent(profile.path), `${PathUtils.filename(profile.path)}.plaintext-migrating`);
-  const text = await l10n.formatValue("nulavio-chooser-staging-refused", { entry });
-  return noticeDialog(document, t("staging-refused-headline"), text, {
+  const text = await l10n.formatValue(`nulavio-chooser-${kind}`, { entry });
+  return noticeDialog(document, t(`${kind}-headline`), text, {
     path: true,
     actions: recoveryGuide(document, t("copy-guide"), t("guide-copied"), t("guide-copy-failed")),
   });
@@ -567,6 +569,9 @@ export async function beforeLaunch(document, profile) {
         }
         if (e?.code === "staging-refused") {
           return await stagingRefused(document, profile); // a folder of another user's, a mount (#1069), or beside a P with files (#1131)
+        }
+        if (e?.code === "staging-unproven") {
+          return await stagingRefused(document, profile, e.code); // this profile's, beside an unproven protected copy (#1181)
         }
         // It could not be settled (another file system at P, say).
         return await noticeDialog(document, t("migrating-headline"), t("migrating"));

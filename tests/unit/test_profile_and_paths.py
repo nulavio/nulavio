@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / "launcher"))
 from nulavio_launcher import cli, confine, doctor, extensions, guard, log, paths, prefs, profile  # noqa: E402
 from nulavio_launcher import engine as engine_mod  # noqa: E402
 from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
-from nulavio_launcher.vault import sodium  # noqa: E402
+from nulavio_launcher.vault import sodium, storage  # noqa: E402
 
 LOCK_FIXTURE_NOW = 1_800_000_000
 
@@ -2214,7 +2214,7 @@ class MalformedInputTest(TempHome):
     def test_a_refused_name_whose_protection_was_interrupted_is_settled_by_path_first(self):
         # Round 2 of the #1056 review: an older launcher stopped while it protected "work\n" left the profile's files
         # in "work\n.plaintext-migrating", with no "work\n" beside it. That is said, with `vault status --path` first,
-        # and that command, typed as said, puts the files back.
+        # and that command preserves the legacy copy or puts a proven v1 copy back (#1181).
         folder = paths.profiles_root() / "work\n"
         staging = paths.profiles_root() / "work\n.plaintext-migrating"
         staging.mkdir(mode=0o700)
@@ -2230,7 +2230,19 @@ class MalformedInputTest(TempHome):
             said = [c for c in doctor.check_profiles() if c.name == "'work\\n'"]
             self.assertEqual([(c.status, step in c.detail) for c in said], [("fail", True)])
         argv = shlex.split(step.replace(profile.shell_quoted(folder), "PATH"))
-        code, _out, said = self.cli(*[str(folder) if a == "PATH" else a for a in argv[1:]])
+        command = [str(folder) if a == "PATH" else a for a in argv[1:]]
+        code, _out, said = self.cli(*command)
+        self.assertEqual(code, 1, said)
+        self.assertOneLineError(said, "nothing was deleted", "move nothing")
+        self.assertFalse(folder.exists())
+        self.assertEqual((staging / "prefs.js").read_text(), "// the person's own\n")
+        # The same path with genuine v1 records can be recovered without a cryptographic operation.
+        root = storage.Container(folder).root
+        root.mkdir(mode=0o700)
+        record = b"0123456789abcdef" * 2 + b":" + str(staging.stat().st_ino).encode()  # the ID, and the folder's inode
+        for stamped in (staging, root):
+            os.setxattr(stamped, storage.MIGRATION_ATTR, record)
+        code, _out, said = self.cli(*command)
         self.assertEqual(code, 0, said)
         self.assertEqual((folder / "prefs.js").read_text(), "// the person's own\n")
         self.assertFalse(staging.exists())
