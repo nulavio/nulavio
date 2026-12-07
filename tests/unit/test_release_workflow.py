@@ -918,13 +918,68 @@ class ReleaseWorkflowTest(unittest.TestCase):
         # step.
         self.assertIn("releases=$(gh api --paginate \"repos/$GITHUB_REPOSITORY/releases\" --jq '.[].tag_name')", step)
         # And what the bucket serves now: a newer upload whose run stopped before its draft has no tag and no draft.
-        self.assertIn("served=$(curl -fsSL --proto '=https'", step)
         self.assertIn("sed -n 's/^URIs: //p' site/apt/nulavio.sources", step)
         self.assertIn('also=(--also "v$served")', step)
-        # Without pipefail a failing curl leaves it empty: the form check stops the job then, and on anything that
-        # is not <version>-<release>, which not-older would otherwise drop without a word.
-        self.assertIn('if ! [[ "$served" =~ ^[0-9]+(\\.[0-9]+)+-[0-9]+(\\.[0-9]+)*$ ]]; then', step)
+        # Anything but <version>-<release> stops the job, which not-older would otherwise drop without a word.
+        form = 'if ! [[ "$served" =~ ^[0-9]+(\\.[0-9]+)+-[0-9]+(\\.[0-9]+)*$ ]]; then'
+        self.assertIn(form, step)
+        self.assertLess(step.index(form), step.index('also=(--also "v$served")'))
         self.assertNotIn("${{", step.split("run: |", 1)[1])
+
+    def test_the_publish_job_reads_the_served_apt_index_only_once_it_verifies(self):
+        # #738: the version not-older counts is read as the build job reads it (#729): InRelease, one object, only
+        # once the release key's signature verifies, then the Packages file its Release text names by SHA-256
+        # (by-hash/), through apt-served; every download bounded in size and time, to files, with no pipe.
+        check = self.publish.index("release_manifest.py not-older")
+        step = self.publish[self.publish.rindex("- name:", 0, check) : check]
+        script = step.split("run: |", 1)[1]
+        commands = [line.strip() for line in script.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(commands[0], "set -o pipefail")  # this step's shell is bash -e alone
+        get = "get=(curl -fsSL --proto '=https' --retry 3 --max-time 60 --retry-max-time 180)"
+        self.assertIn(get, step)
+        fetch_release = '"${get[@]}" --max-filesize 1M -o "$RUNNER_TEMP/InRelease" "$apt/dists/stable/InRelease"'
+        key = ' \\\n            --key site/keys/nulavio-packages.asc --fingerprint "$FINGERPRINT"'
+        verify = ('python3 -I scripts/release/release_manifest.py verify-clearsigned "$RUNNER_TEMP/InRelease" '
+                  '"$RUNNER_TEMP/Release"' + key)  # fmt: skip
+        packages = 'packages=$(python3 -I scripts/release/release_manifest.py apt-packages "$RUNNER_TEMP/Release")'
+        fetch_packages = '"${get[@]}" --max-filesize 8M -o "$RUNNER_TEMP/Packages" "$apt/dists/stable/$packages"'
+        served = (
+            'served=$(python3 -I scripts/release/release_manifest.py apt-served "$RUNNER_TEMP/Release" "$RUNNER_TEMP/Packages")'
+        )
+        form = 'if ! [[ "$served" =~ ^[0-9]+(\\.[0-9]+)+-[0-9]+(\\.[0-9]+)*$ ]]; then'
+        order = [get, fetch_release, verify, packages, fetch_packages, served, form]
+        for line in order:
+            self.assertEqual(step.count(line), 1, line)
+        self.assertEqual([step.index(line) for line in order], sorted(step.index(line) for line in order))
+        self.assertIn("FINGERPRINT: 298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1 # site/keys/nulavio-packages.asc", step)
+        self.assertIn("command -v gpg >/dev/null || scripts/ci/apt_install.sh gnupg", step)
+        self.assertLess(step.index("command -v gpg"), step.index(verify))
+        # Neither the plain Packages object nor Release and Release.gpg as a pair: the ones an upload replaces first,
+        # so a re-run of a publish stopped mid-upload would otherwise read a pair that does not verify.
+        self.assertNotIn("Release.gpg", script)
+        self.assertNotIn("binary-amd64/Packages", script)
+        self.assertNotIn("awk", script)
+        self.assertEqual(" ".join(commands).count("curl"), 1)  # the one bounded command line, in get
+        self.assertEqual(step.count('"${get[@]}"'), 2)
+        self.assertEqual(len(re.findall(r'"\$\{get\[@\]\}" --max-filesize [0-9]+M -o ', step)), 2)
+        reads = script[script.index("apt=$(") : script.index(form)]
+        self.assertNotIn("|", reads.replace("||", ""))
+
+    def test_the_security_changelog_records_the_verified_publish_read(self):
+        # Review of #738 (REVIEW.md I11): a change to a release check is recorded in the security changelog, as #729
+        # recorded the build job's reads, and states what a signature does not prove.
+        changelog = (ROOT / "docs" / "security" / "changelog.md").read_text(encoding="utf-8")
+        start = changelog.index("\n## Unreleased")
+        unreleased = changelog[start : changelog.index("\n## Nulavio ", start)]
+        entries = [line for line in unreleased.splitlines() if line.startswith("- **") and "(#738)" in line]
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertIn("`publish` job", entry)
+        self.assertIn("`InRelease` only once the release key's signature verifies", entry)
+        self.assertIn("bounded in size and time", entry)
+        self.assertIn("not freshness", entry)
+        risks = (ROOT / "docs" / "security" / "residual-risks.md").read_text(encoding="utf-8")
+        self.assertIn("#738", next(line for line in risks.splitlines() if line.startswith("| R60 |")))
 
     def test_the_build_takes_a_revision_above_the_served_one_and_builds_that_one(self):
         # #656: a run that uploaded and stopped before its draft left no tag and no draft, only the bucket's index.
@@ -1122,6 +1177,157 @@ class ReleaseWorkflowTest(unittest.TestCase):
     def test_the_flatpak_is_started_before_it_is_bundled(self):
         flatpak_job = self.text[self.text.index("\n  flatpak:\n") :]
         self.assertLess(flatpak_job.index("check_flatpak.sh"), flatpak_job.index("flatpak build-bundle"))
+
+
+PUBLISH_CURL = """#!/bin/sh
+# Stand-in for curl ... --max-filesize <n>M -o <file> <url>: the URL's path from FAKE_BUCKET, curl's 22 when it holds
+# none, its 63 past --max-filesize, and its 2 for any other form (a read to standard output).
+exec python3 -I -c '
+import json, os, shutil, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_CURL_LOG"], "a") as log:
+    print(json.dumps(args), file=log)
+if "-o" not in args or "--max-filesize" not in args:
+    sys.exit(2)
+src = os.path.join(os.environ["FAKE_BUCKET"], args[-1].removeprefix("https://packages.nulavio.net/"))
+if not os.path.isfile(src):
+    sys.exit(22)
+if os.path.getsize(src) > int(args[args.index("--max-filesize") + 1].removesuffix("M")) << 20:
+    sys.exit(63)
+shutil.copyfile(src, args[args.index("-o") + 1])
+' "$@"
+"""
+# Stand-in for release_manifest.py: InRelease verifies when its first line is "signed by the release key" and the
+# key and fingerprint are the committed ones; its text names the Packages file; a Packages file is its version.
+PUBLISH_MANIFEST = """import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_MANIFEST_LOG"], "a") as log:
+    print(json.dumps(args), file=log)
+key = ["--key", "site/keys/nulavio-packages.asc", "--fingerprint", "298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1"]
+def read(name):
+    with open(name, encoding="utf-8") as f:
+        return f.read()
+if args[0] == "verify-clearsigned" and len(args) == 7 and args[3:] == key:
+    signed, _, text = read(args[1]).partition("\\n")
+    if signed != "signed by the release key":
+        sys.exit(1)
+    with open(args[2], "w", encoding="utf-8") as f:
+        f.write(text)
+elif args[0] == "apt-packages" and len(args) == 2:
+    print(read(args[1]).strip())
+elif args[0] == "apt-served" and len(args) == 3:
+    print(read(args[2]).strip())
+elif args[0] == "not-older":
+    pass
+else:
+    sys.exit(9)
+"""
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash not available")
+class PublishServedVersionTest(unittest.TestCase):
+    """#738: the publish job's step before the upload, run with stand-ins for curl, gh and release_manifest.py: the
+    version the bucket's APT index serves reaches not-older only from an InRelease that verifies, and only within the
+    size limits."""
+
+    PACKAGES = "main/binary-amd64/by-hash/SHA256/" + "a" * 64
+
+    @classmethod
+    def setUpClass(cls):
+        publish = WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n", 1)[1]
+        check = publish.index("release_manifest.py not-older")
+        step = publish[publish.rindex("- name:", 0, check) :]
+        lines = step.split("run: |\n", 1)[1].split("\n      - name:", 1)[0].splitlines()
+        cls.script = "\n".join(line.removeprefix(" " * 10) for line in lines) + "\n"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="publish served "))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.repo, self.bin, self.temp = self.tmp / "repo", self.tmp / "bin", self.tmp / "runner temp"
+        self.bucket = self.tmp / "bucket" / "apt"
+        for folder in (self.repo / "site" / "apt", self.repo / "site" / "keys", self.repo / "scripts" / "release",
+                       self.bin, self.temp, self.bucket / "dists" / "stable" / "main"):  # fmt: skip
+            folder.mkdir(parents=True)
+        (self.repo / "site" / "apt" / "nulavio.sources").write_text("URIs: https://packages.nulavio.net/apt\n")
+        (self.repo / "site" / "keys" / "nulavio-packages.asc").write_text("key\n")
+        (self.repo / "scripts" / "release" / "release_manifest.py").write_text(PUBLISH_MANIFEST)
+        (self.temp / "release.json").write_text(json.dumps({"tag": "v161.0.1-0.3"}))
+        for name, body in (
+            ("curl", PUBLISH_CURL),
+            ("gh", "#!/bin/sh\nprintf 'v161.0.1-0.1\\nv161.0-0.1\\n'\n"),
+            ("gpg", "#!/bin/sh\nexit 0\n"),
+        ):
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o755)
+        self.serve("signed by the release key", "161.0.1-0.2")
+
+    def serve(self, signature: str, version: str) -> None:
+        stable = self.bucket / "dists" / "stable"
+        (stable / "InRelease").write_text(f"{signature}\n{self.PACKAGES}\n")
+        (stable / self.PACKAGES).parent.mkdir(parents=True, exist_ok=True)
+        (stable / self.PACKAGES).write_text(f"{version}\n")
+
+    def run_step(self) -> tuple[subprocess.CompletedProcess, list[list[str]], list[list[str]]]:
+        (self.tmp / "step.sh").write_text(self.script)
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "RUNNER_TEMP": str(self.temp),
+            "GITHUB_REPOSITORY": "nulavio/nulavio",
+            "GH_TOKEN": "token",
+            "FINGERPRINT": "298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1",
+            "FAKE_BUCKET": str(self.bucket.parent),
+            "FAKE_CURL_LOG": str(self.tmp / "curl.log"),
+            "FAKE_MANIFEST_LOG": str(self.tmp / "manifest.log"),
+        }
+        # GitHub's shell for a step that names none: bash -e, without pipefail.
+        out = subprocess.run(["bash", "-e", str(self.tmp / "step.sh")], cwd=self.repo, env=env, capture_output=True,
+                             text=True, check=False)  # fmt: skip
+        logs = []
+        for name in ("curl.log", "manifest.log"):
+            path = self.tmp / name
+            logs.append([json.loads(line) for line in path.read_text().splitlines()] if path.exists() else [])
+        return out, logs[0], logs[1]
+
+    def test_the_verified_served_version_reaches_not_older(self):
+        out, curl, manifest = self.run_step()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual([call[-1] for call in curl], [
+            "https://packages.nulavio.net/apt/dists/stable/InRelease",
+            f"https://packages.nulavio.net/apt/dists/stable/{self.PACKAGES}",
+        ])  # fmt: skip
+        self.assertEqual([call[0] for call in manifest], ["verify-clearsigned", "apt-packages", "apt-served", "not-older"])
+        self.assertEqual(manifest[-1], ["not-older", "v161.0.1-0.3", "--repo", ".", "--also", "v161.0.1-0.2",
+                                        "--also", "v161.0.1-0.1", "--also", "v161.0-0.1"])  # fmt: skip
+
+    def test_an_inrelease_that_does_not_verify_stops_it_before_the_packages_file(self):
+        self.serve("signed by another key", "999.0-0.1")
+        out, curl, manifest = self.run_step()
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(len(curl), 1)
+        self.assertEqual([call[0] for call in manifest], ["verify-clearsigned"])
+
+    def test_a_packages_file_past_its_size_limit_stops_it(self):
+        with open(self.bucket / "dists" / "stable" / self.PACKAGES, "r+b") as f:
+            f.truncate((8 << 20) + 1)
+        out, curl, manifest = self.run_step()
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(len(curl), 2)
+        self.assertNotIn("apt-served", [call[0] for call in manifest])
+        self.assertNotIn("not-older", [call[0] for call in manifest])
+
+    def test_a_missing_inrelease_stops_it(self):
+        (self.bucket / "dists" / "stable" / "InRelease").unlink()
+        out, _, manifest = self.run_step()
+        self.assertNotEqual(out.returncode, 0)
+        self.assertEqual(manifest, [])
+
+    def test_a_served_version_out_of_form_stops_it(self):
+        self.serve("signed by the release key", "not a version")
+        out, _, manifest = self.run_step()
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("lists no nulavio version in the <version>-<release> form", out.stdout)
+        self.assertNotIn("not-older", [call[0] for call in manifest])
 
 
 class AsanWorkflowTest(unittest.TestCase):
