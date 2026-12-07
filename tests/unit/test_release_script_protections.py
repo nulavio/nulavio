@@ -52,7 +52,8 @@ tests (#1090)
       one word in each of its contexts: the make_deb tests run in a folder whose name has a space
 tests (#1113)
   23. Stubs.env() no longer checking that PATH finds each stand-in first (a ':' in TMPDIR splits the stand-ins' entry,
-      and the host's podman, curl, sleep and aws would run), or no longer checking the apt stand-ins
+      and the host's podman, curl, sleep and aws would run), or no longer checking the apt stand-ins; or its message
+      blaming a ':' in TMPDIR for a stand-in that cannot run
   24. the stand-in podman splitting a mount at its first ':' instead of reading its target from the right
 tests (#1134)
   25. Stubs.env() passing on BASH_ENV, ENV or an exported function (BASH_FUNC_*) from the shell that runs the tests:
@@ -280,7 +281,7 @@ class StandInScriptTest(unittest.TestCase):
             stubs = Stubs("nulavio-colon-")
         self.addCleanup(stubs.close)
         script(stubs.bin / "curl", "#!/bin/sh\nexit 22\n")  # added after the others, as CheckPublishedTest does
-        with self.assertRaisesRegex(RuntimeError, r"PATH does not find the stand-in .*/bin/\w+ first .*TMPDIR"):
+        with self.assertRaisesRegex(RuntimeError, r"PATH does not find the stand-in .*/bin/\w+ first .*TMPDIR holds a ':'"):
             stubs.env()
         # A stand-in apt the stand-in podman's PATH would pass over (it cannot run): the host's would run instead.
         with mock.patch.object(tempfile, "tempdir", str(base)):
@@ -290,8 +291,9 @@ class StandInScriptTest(unittest.TestCase):
         for tool in ("podman", "sleep", "aws"):
             self.assertEqual(shutil.which(tool, path=env["PATH"]), str(stubs.bin / tool))
         (stubs.apt_bin / "apt-get").chmod(0o644)
-        with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/apt-bin/apt-get"):
+        with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/apt-bin/apt-get first .*: the stand-in cannot run") as caught:
             stubs.env()
+        self.assertNotIn("TMPDIR holds", str(caught.exception))  # no ':' in this TMPDIR to blame
 
     def test_the_host_shells_startup_file_and_functions_do_not_reach_the_scripts(self):  # mutation 25
         """#1134: `bash script.sh` reads BASH_ENV and imports the exported functions before the script runs, so either
@@ -352,9 +354,13 @@ class Stubs:
         for folder, search in ((self.bin, path), (self.apt_bin, f"{self.apt_bin}{os.pathsep}{path}")):
             for tool in sorted(p.name for p in folder.iterdir() if p.suffix != ".py"):
                 found = shutil.which(tool, path=search)
-                if found != str(folder / tool):
-                    raise RuntimeError(f"PATH does not find the stand-in {folder / tool} first (it finds {found}): "
-                                       f"does TMPDIR hold a {os.pathsep!r}? Set TMPDIR to a folder without one")  # fmt: skip
+                if found == str(folder / tool):
+                    continue
+                if os.pathsep in str(folder):
+                    why = f"TMPDIR holds a {os.pathsep!r}: set it to a folder without one"
+                else:  # shutil.which passes over a file it cannot run
+                    why = "the stand-in cannot run (no x bit, or TMPDIR on a noexec mount?)"
+                raise RuntimeError(f"PATH does not find the stand-in {folder / tool} first (it finds {found}): {why}")
 
     def close(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
