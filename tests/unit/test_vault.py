@@ -1832,8 +1832,12 @@ class KeyringTest(VaultTestCase):
 
     def test_clearing_an_item_that_is_not_there_is_not_an_error(self):
         keyring = self.keyring_that()
-        keyring.clear(keyring_attributes("profile", "envelope"))  # secret-tool clear exits 0 when nothing matches
+        # secret-tool clear exits 1 without a word when nothing matches, as for an item in a locked collection: the
+        # item is looked up again, and one not found is gone.
+        keyring.clear(keyring_attributes("profile", "envelope"))
         self.assertEqual(self.items(), [])
+        commands = [json.loads(line)[0] for line in self.keyring_argv.read_text().splitlines()]
+        self.assertEqual(commands, ["clear", "lookup"])
 
     def test_a_removal_secret_tool_refuses_is_raised_in_one_line_of_printable_characters(self):
         attributes = keyring_attributes("profile", "envelope")
