@@ -24,6 +24,7 @@ const state = {
   reads: 0,
   helper: [],
   dialogs: [],
+  described: [],
   logged: [],
   files: new Map(),
   targets: new Map(),
@@ -135,13 +136,21 @@ function makeDocument() {
   document.append(document.head, document.body);
   document.createElement = tag => new Node(tag);
   // A dialog shown: recorded, then its cancel button pressed (the person goes back), so beforeLaunch can answer.
+  // described: its first status line's text, and its accessible description as aria-describedby gives it, each id
+  // in it read from the document (#1146); ids that name no element, or more than one, are kept as they are.
   const append = document.body.append.bind(document.body);
   document.body.append = (...nodes) => {
     append(...nodes);
     for (const dialog of nodes) {
-      state.dialogs.push({
+      const password = Boolean(dialog.querySelector("#nulavio-unlock-password"));
+      state.dialogs.push({ headline: dialog.querySelector("h2")?.textContent ?? null, password });
+      const ids = (dialog.getAttribute("aria-describedby") ?? "").split(" ").filter(Boolean);
+      const found = ids.map(id => document.querySelectorAll(`#${id}`));
+      state.described.push({
         headline: dialog.querySelector("h2")?.textContent ?? null,
-        password: Boolean(dialog.querySelector("#nulavio-unlock-password")),
+        password,
+        status: [...dialog.all()].find(node => node.getAttribute("role") === "status")?.textContent ?? null,
+        description: ids.length ? found.map((nodes, i) => (nodes.length === 1 ? nodes[0].textContent : `<${ids[i]}: ${nodes.length}>`)).join(" ") : null,
       });
       setTimeout(() => dialog.querySelector("#nulavio-unlock-cancel")?.click(), 0);
     }
@@ -503,7 +512,7 @@ async function launch({
   twin = [],
   unreadable = false,
 } = {}) {
-  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
+  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -543,7 +552,15 @@ async function launch({
     }
   }
   const answer = await beforeLaunch(makeDocument(), profile);
-  return { answer, reads: state.reads, helper: state.helper, dialogs: state.dialogs, logged: state.logged, staged: state.files.has(staging()) };
+  return {
+    answer,
+    reads: state.reads,
+    helper: state.helper,
+    dialogs: state.dialogs,
+    described: state.described,
+    logged: state.logged,
+    staged: state.files.has(staging()),
+  };
 }
 
 // What the launcher's `status` does with a staged protection: undone (the files back at P, nothing mounted, no
@@ -591,6 +608,8 @@ const unproven = () => {
 const cases = {
   plain: () => launch(),
   locked: () => launch({ lock: "locked" }),
+  // The helper's `status` finds no profile there any more (deleted after the window opened): "gone" (#1146).
+  locked_gone: () => launch({ lock: "locked", settle: () => { throw Object.assign(new Error("gone"), { code: "not-found" }); } }),
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),
