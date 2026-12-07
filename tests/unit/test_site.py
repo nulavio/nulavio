@@ -34,6 +34,7 @@ from child_env import child_env  # noqa: E402
 from contrast import ratio  # noqa: E402
 from gpg_tool import requires_gpg  # noqa: E402
 from node_tool import requires_node  # noqa: E402
+from path_filter import path_filter_matches  # noqa: E402
 from pillow_tool import requires_pillow  # noqa: E402
 
 # The landing (what Nulavio is at launch, the comparison, the waitlist form), the waitlist pages, the
@@ -339,6 +340,14 @@ class SiteTest(unittest.TestCase):
                 with self.subTest(sheet=sheet, ref=ref):
                     self.assertTrue(ref.startswith("/"), "from this origin, by an absolute path")
                     self.assertIn(ref.lstrip("/"), self.files)
+
+    def test_agent_instructions_stay_out_of_the_build(self):
+        """site/AGENTS.md and site/CLAUDE.md are for agents working on the source, not pages to publish (#1261)."""
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertTrue((ROOT / "site" / name).is_file(), f"site/{name} is kept in the source")
+        names = {"agents.md", "claude.md"}
+        published = sorted(str(p.relative_to(self.out)) for p in self.out.rglob("*") if p.name.lower() in names)
+        self.assertEqual(published, [], "agent instruction files in the built site, in any directory")
 
     def test_every_page_uses_the_multisize_brand_favicon(self):
         expected = [{"rel": "icon", "href": "/favicon.ico"}]
@@ -2303,28 +2312,6 @@ def hooked_trace(test: unittest.TestCase, root: Path, code: str) -> set[str]:
     )  # fmt: skip
     test.assertEqual(result.returncode, 0, result.stderr[-2000:])
     return trace_inputs(test, log.read_text(encoding="utf-8").splitlines(), root)
-
-
-def path_filter_matches(patterns: list[str], path: str) -> bool:
-    """GitHub's paths filter: * stops at "/", ** crosses it, **/ also matches at the root; the last
-    matching pattern decides, "!" excludes (fnmatch would let * cross "/").
-
-    GitHub reads ?, + and [] its own way (? makes the character before it optional), so a pattern
-    with one is refused, not guessed at.
-    """
-    included = False
-    for pattern in patterns:
-        negative = pattern.startswith("!")
-        glob = pattern[1:] if negative else pattern
-        if re.search(r"[?+\[\]]", glob):
-            raise ValueError(f"{pattern!r}: teach path_filter_matches GitHub's ?, + and [] first")
-        regex = "".join(
-            "(?:.*/)?" if token == "**/" else ".*" if token == "**" else "[^/]*" if token == "*" else re.escape(token)
-            for token in re.findall(r"\*\*/|\*\*|\*|[^*]+", glob)
-        )
-        if re.fullmatch(regex, path, re.S):
-            included = not negative
-    return included
 
 
 def unwatched(inputs: set[str], patterns: list[str]) -> list[str]:
