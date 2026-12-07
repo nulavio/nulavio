@@ -1179,6 +1179,16 @@ class ExtensionLagTest(unittest.TestCase):
         self.assertEqual(row.state, "warn", row.text)
         self.assertIn("1.17 is not public on AMO", row.text)
 
+    def test_the_security_changelog_states_the_new_lag_rules(self):
+        # REVIEW.md I11: the watch's verdicts and advice changed (#830, #840), so the security changelog says how
+        changelog = (ROOT / "docs" / "security" / "changelog.md").read_text(encoding="utf-8")
+        entry = next(line for line in changelog.splitlines() if line.startswith("- **Dependency watch, extension lag** "))
+        self.assertIn("(#830, #840)", entry)
+        for rule in ("count of versions differs", "read also when AMO's summary names the pin", "update the lock by hand"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, entry)
+        self.assertTrue(entry.endswith("It is a maintainer-side alert: nothing changes in the browser."), entry)
+
     def test_a_slow_amo_still_reads_every_blocklist(self):
         # every AMO request answers after 10 s: AMO_BUDGET covers the 10 summary and blocklist requests main made, so
         # the last pin's blocklist entry is read before any pinned file or versions page
