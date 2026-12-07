@@ -556,7 +556,7 @@ class OutsideTheSuiteTest(unittest.TestCase):
         """The PATH that puts the stand-in first, and its log. The wrapper runs only when that PATH finds the stand-in:
         a TMPDIR with a colon splits the entry, and the host's podman would then build the release test image (#892)."""
         bin_dir = Path(tmp) / "bin"
-        bin_dir.mkdir()
+        bin_dir.mkdir(exist_ok=True)
         (bin_dir / "podman").write_text(self.PODMAN, encoding="utf-8")
         (bin_dir / "podman").chmod(0o755)
         path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
@@ -566,9 +566,11 @@ class OutsideTheSuiteTest(unittest.TestCase):
 
     def wrapper(self, tmp: str, *args: str, cwd: Path = ROOT, path: str | None = None):
         """Run for real. `cache` has a space in its name, and CDPATH is set, as a maintainer's shell may have them.
-        NULAVIO_ASAN_LOG_DIR is left out: the integration runner would make that directory on the host (#892)."""
+        Always with the podman stand-in first in PATH. NULAVIO_ASAN_LOG_DIR is left out: the integration runner would
+        make that directory on the host (#892)."""
         cache = Path(tmp) / "not there" / "yet"
-        env = {**os.environ, "XDG_CACHE_HOME": str(cache), "CDPATH": ".", "PATH": path or os.environ["PATH"]}
+        path = path or self.podman(tmp)[0]
+        env = {**os.environ, "XDG_CACHE_HOME": str(cache), "CDPATH": ".", "PATH": path}
         env["RECORD_SITE_TEST_PODMAN_LOG"] = str(Path(tmp) / "podman.args")
         env.pop("NULAVIO_ASAN_LOG_DIR", None)
         wrapper = self.WRAPPER if cwd == ROOT else str(ROOT / self.WRAPPER)
