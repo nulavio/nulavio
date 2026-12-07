@@ -71,18 +71,19 @@ def verified_digest(version: str, verify) -> tuple[str, str]:
         raise BumpError(
             7, f"Firefox {version}: signature could not be checked (network, or files not on the archive): {exc}"
         ) from exc
-    if not isinstance(digest, str) or not watch_upstream.SHA256_RE.match(digest):
+    if not isinstance(digest, str) or not watch_upstream.SHA256_RE.fullmatch(digest):
         raise BumpError(5, f"Firefox {version}: unexpected digest {digest!r}")
     return digest, subkey
 
 
 def bump(version: str, *, engine: Path, allow_staged: bool, published, verify) -> dict:
     """Pin `version` and its signed digest in engine.json. `published(version)` and `verify(version)` reach Mozilla."""
-    if not watch_upstream.RELEASE_RE.match(version):
+    if not watch_upstream.RELEASE_RE.fullmatch(version):
         raise BumpError(2, f"{version!r} is not a Release-channel version such as 159.0 or 159.0.1 (ESR is not built)")
     data = read_engine(engine)
     previous = data["firefox"]
-    if watch_upstream.RELEASE_RE.match(previous) and watch_upstream.version_key(version) <= watch_upstream.version_key(previous):
+    key = watch_upstream.version_key
+    if watch_upstream.RELEASE_RE.fullmatch(previous) and key(version) <= key(previous):
         raise BumpError(3, f"engine.json already pins Firefox {previous}; {version} is not newer (no downgrades)")
     if not allow_staged:
         try:
@@ -108,9 +109,9 @@ def check(*, engine: Path, verify) -> dict:
     """engine.json's digest must still be the one in Mozilla's signed SHA256SUMS."""
     data = read_engine(engine)
     version, pinned = data["firefox"], data.get("source_sha256")
-    if not watch_upstream.RELEASE_RE.match(version):
+    if not watch_upstream.RELEASE_RE.fullmatch(version):
         raise BumpError(2, f"engine.json pins {version!r}, not a Release-channel version")
-    if not isinstance(pinned, str) or not watch_upstream.SHA256_RE.match(pinned):
+    if not isinstance(pinned, str) or not watch_upstream.SHA256_RE.fullmatch(pinned):
         raise BumpError(6, "engine.json has no source_sha256 (64 lowercase hex digits): pin it with bump_engine.py")
     digest, subkey = verified_digest(version, verify)
     if digest != pinned:

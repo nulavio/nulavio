@@ -174,6 +174,14 @@ class AdvisoryReaderTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mfsa.sort_key(name)
 
+    def test_an_advisory_id_or_cve_id_with_a_trailing_line_feed_is_not_one(self):
+        # #1117, as #1058: "$" also matches before a final line feed. load() cannot make such a CVE key (KEY_RE takes
+        # one stripped line and only [A-Za-z0-9_.-]), so the CVE check is tested on its own.
+        self.assertTrue(mfsa.ID_RE.match("mfsa2026-118"))
+        self.assertTrue(mfsa.CVE_RE.match("CVE-2026-12345"))
+        self.assertIsNone(mfsa.ID_RE.match("mfsa2026-118\n"))
+        self.assertIsNone(mfsa.CVE_RE.match("CVE-2026-12345\n"))
+
     def test_major_matches_firefox_without_dot_zero(self):
         self.assertTrue(mfsa.applies_to(advisory("mfsa2026-106.yml"), "158.0"))
         self.assertTrue(mfsa.applies_to(advisory("mfsa2026-118.yml"), "159.0"))
@@ -273,6 +281,30 @@ class WatcherTest(TempDirTest):
             watch_upstream.next_candidates("159.0", "153.6.0esr"), ["159.0.1", "159.0.2", "159.0.3", "160.0", "160.0.1"]
         )
 
+    def test_product_details_versions_and_days_with_a_trailing_line_feed_are_dropped(self):
+        # #1117: "$" also matches before a final line feed, and version_key() would read "159.0\n" (int() strips it).
+        self.assertEqual(
+            watch_upstream.release_history({"159.0\n": "2026-10-27", "158.0.1": "2026-10-20\n", "158.0": "2026-09-22"}),
+            {"158.0": "2026-09-22"},
+        )
+        self.assertEqual(
+            watch_upstream.next_candidates("158.0.1", "159.0\n"), ["158.0.2", "158.0.3", "158.0.4", "159.0", "159.0.1"]
+        )
+
+    def test_a_latest_version_or_release_day_with_a_trailing_line_feed_is_not_used(self):
+        """#1117: firefox_versions.json's LATEST_FIREFOX_VERSION and LAST_RELEASE_DATE."""
+        report = report_for(self.tmp / "a", "2026-10-27T15:00:00", latest="160.0\n")
+        self.assertEqual(report["newer"], ["159.0"])
+        self.assertEqual([target["version"] for target in report["targets"]], ["159.0"])
+        self.assertFalse(report["errors"])
+        root = offline_tree(self.tmp / "b", drop=("159.0",), verified={"158.0.1": (D158, SUBKEY), "159.0": (D159, SUBKEY)})
+        versions = root / "product-details" / "firefox_versions.json"
+        versions.write_text(json.dumps(json.loads(versions.read_text()) | {"LAST_RELEASE_DATE": "2026-10-26\n"}))
+        report = watch_upstream.check(
+            pinned="158.0.1", pinned_sha256=D158, src=watch_upstream.Offline(root), now=at("2026-10-27T15:00:00"), verify=True
+        )
+        self.assertIn("159.0 is the latest release but missing from the history; dated 2026-10-27", report["errors"])
+
     def test_clock_uses_product_details_commit_time_else_midnight(self):
         commits = json.loads(fixture("github/commits/stability-2026-10-20.json"))
         self.assertEqual(
@@ -335,6 +367,24 @@ class WatcherTest(TempDirTest):
         unchecked = report_for(self.tmp / "b", "2026-10-27T15:00:00", staged=("159.0.1",))  # no answer: network
         self.assertEqual((unchecked["targets"][-1]["phase"], unchecked["exit_code"]), ("unconfirmed", 0))
         self.assertTrue(any("could not run" in error for error in unchecked["errors"]))
+
+    def test_a_signed_digest_with_a_trailing_line_feed_does_not_verify(self):
+        # #1117: the digest read from Mozilla's signed SHA256SUMS.
+        report = report_for(self.tmp, "2026-10-27T15:00:00", verified={"159.0": (D159 + "\n", SUBKEY)})
+        (target,) = report["targets"]
+        self.assertEqual((target["version"], target["verified"], report["exit_code"]), ("159.0", False, 3))
+        self.assertIn("unexpected digest", target["verification_error"])
+
+    def test_an_engine_pin_with_a_trailing_line_feed_is_refused(self):
+        # #1117: engine.json's version and digest.
+        engine = self.tmp / "engine.json"
+        engine.write_text(json.dumps({"firefox": "158.0.1", "source_sha256": D158}))
+        self.assertEqual(watch_upstream.load_engine(engine), ("158.0.1", D158))
+        engine.write_text(json.dumps({"firefox": "158.0.1", "source_sha256": D158 + "\n"}))
+        with self.assertRaisesRegex(ValueError, "source_sha256 must be 64 lowercase hex digits"):
+            watch_upstream.load_engine(engine)
+        with self.assertRaisesRegex(ValueError, "must be a Release version"):
+            report_for(self.tmp, "2026-10-27T15:00:00", pinned="158.0.1\n")
 
     def test_pinned_digest_must_match_mozillas_signature(self):
         report = report_for(self.tmp, "2026-10-27T15:00:00", digest="0" * 64)
@@ -407,6 +457,13 @@ class WatcherTest(TempDirTest):
         self.assertIn("\\|", text)
         self.assertIn("#\u200b12", text)
 
+    def test_job_summary_links_no_advisory_id_with_a_trailing_line_feed(self):
+        # #1117: markdown() takes the report as given.
+        report = report_for(self.tmp, "2026-10-27T15:00:00")
+        self.assertIn("[mfsa2026-118](", watch_upstream.markdown(report))
+        report["targets"][0]["advisories"][0]["id"] = "mfsa2026-118\n"
+        self.assertNotIn("mfsa2026-118", watch_upstream.markdown(report))
+
     def test_network_talks_to_fixed_hosts_and_sends_the_token_only_to_the_github_api(self):
         class Response(io.BytesIO):
             status = 200
@@ -430,6 +487,22 @@ class WatcherTest(TempDirTest):
                 network.request(url)
         with self.assertRaises(ValueError):
             network.staged("159.0; rm -rf /")
+
+    def test_network_refuses_a_version_or_day_with_a_trailing_line_feed_before_any_request(self):
+        # #1117: the versions and days the watcher takes from Mozilla's product details.
+        def refuse(request, timeout):
+            raise AssertionError(f"fetched {request.full_url!r}")
+
+        network = watch_upstream.Network(opener=mock.Mock(open=refuse), sleep=lambda seconds: None)
+        calls = {
+            "staged": lambda: network.staged("159.0\n"),
+            "verify": lambda: network.verify("159.0\n"),
+            "release_commits": lambda: network.release_commits("stability", "2026-10-27\n"),
+        }
+        with mock.patch.object(watch_upstream, "_verify_signed", side_effect=AssertionError("signature checked")):
+            for name, call in calls.items():
+                with self.subTest(call=name), self.assertRaises(ValueError):
+                    call()
 
     def test_advisory_listing_that_is_missing_or_not_a_list_fails_closed(self):
         class Response(io.BytesIO):
@@ -612,6 +685,24 @@ class WatcherTest(TempDirTest):
         )
         self.assertEqual((report["targets"][0]["verified"], report["exit_code"]), (False, 3))  # ...a failure never is
         self.assertNotIn("159.0:shipped", cache["verified"])
+
+    def test_a_cached_digest_with_a_trailing_line_feed_is_checked_again(self):
+        # #1117: upstream-cache.json is read back from disk on the next run.
+        checked = []
+
+        class Counting(watch_upstream.Offline):
+            def verify(self, version):
+                checked.append(version)
+                return super().verify(version)
+
+        src = Counting(offline_tree(self.tmp, verified={"158.0.1": (D158, SUBKEY), "159.0": (D159, SUBKEY)}))
+        now = at("2026-10-27T15:00:00")
+        hit = {"checked_at": now.isoformat(), "source_sha256": D159 + "\n", "signing_subkey": SUBKEY}
+        cache = {"verified": {"159.0:shipped": hit}}
+        record: dict = {}
+        self.assertTrue(watch_upstream._verify_into(src, "159.0", record, cache=cache, phase="shipped", now=now))
+        self.assertEqual((checked, record["source_sha256"]), (["159.0"], D159))
+        self.assertEqual(cache["verified"]["159.0:shipped"]["source_sha256"], D159)
 
     def test_advisory_cache_is_reused_within_6_hours(self):
         root = offline_tree(self.tmp)
@@ -871,6 +962,31 @@ class IssueTest(TempDirTest):
             with self.subTest(text=text), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(upstream_issue.main(["--status", str(status), "--repo", "nulavio/nulavio"], api=FakeGitHub()), 3)
 
+    def test_report_values_with_a_trailing_line_feed_are_refused_or_left_out(self):
+        # #1117: the watcher's report is a file this tool reads back.
+        report = self.published()
+        status = self.tmp / "status.json"
+        status.write_text(json.dumps(report))
+        self.assertEqual(upstream_issue.load_status(status)["targets"][0]["version"], "159.0")
+        for where in ("pinned", "target"):
+            bad = json.loads(json.dumps(report))
+            if where == "pinned":
+                bad["pinned"]["firefox"] = "158.0.1\n"
+            else:
+                bad["targets"][0]["version"] = "159.0\n"
+            status.write_text(json.dumps(bad))
+            with self.subTest(where=where), self.assertRaises(upstream_issue.StatusError):
+                upstream_issue.load_status(status)
+        target = json.loads(json.dumps(report["targets"][0]))
+        self.assertEqual(upstream_issue.fields(target)["advisories"], "mfsa2026-118")
+        target["advisories"][0]["id"] = "mfsa2026-118\n"
+        target["source_sha256"] = D159 + "\n"
+        self.assertEqual(upstream_issue.fields(target)["advisories"], "-")
+        text = upstream_issue.body(target, report, None)
+        self.assertNotIn("mfsa2026-118", text)
+        self.assertNotIn(D159, text)
+        self.assertIn("| Source tarball SHA-256 | not verified |", text)
+
     def test_advisories_out_of_reach_do_not_notify(self):
         old = upstream_issue.fields(self.published()["targets"][0]) | {"urgency": "standard", "status": "found"}
         new = old | {"urgency": "urgent", "status": "unavailable"}
@@ -963,6 +1079,19 @@ class BumpTest(TempDirTest):
                 self.assertEqual(self.code(version, **kwargs), code)
                 self.assertEqual(self.engine.read_text(encoding="utf-8"), self.original)
         self.assertEqual(self.bump("159.0", published=False, staged=True)["version"], "159.0")
+
+    def test_a_version_or_digest_with_a_trailing_line_feed_is_refused(self):
+        # #1117: the version asked for, Mozilla's signed digest and engine.json's pin.
+        self.assertEqual(self.code("159.0\n"), 2)
+        self.assertEqual(self.code("159.0", verify=(D159 + "\n", SUBKEY)), 5)
+        self.assertEqual(self.engine.read_text(encoding="utf-8"), self.original)
+        for pin, digest, message in (
+            ("158.0.1\n", D158, "not a Release-channel version"),
+            ("158.0.1", D158 + "\n", "has no source_sha256"),
+        ):
+            self.engine.write_text(json.dumps({"firefox": pin, "source_sha256": digest}))
+            with self.subTest(pin=pin, digest=digest), self.assertRaisesRegex(bump_engine.BumpError, message):
+                bump_engine.check(engine=self.engine, verify=lambda v: (D158, SUBKEY))
 
     def test_check_detects_a_missing_or_different_digest(self):
         self.assertEqual(bump_engine.check(engine=self.engine, verify=lambda v: (D158, SUBKEY))["version"], "158.0.1")
@@ -1456,6 +1585,18 @@ class AutobuildRunTest(TempDirTest):
         for git_call in re.findall(r"self\.git\(([^)]*)\)", source):
             self.assertNotRegex(git_call, r'"(commit|push|fetch|pull|reset|checkout)"')
         self.assertNotRegex(source, r'"git",\s*"(commit|push)')
+
+    def test_a_version_with_a_trailing_line_feed_is_never_built_or_pruned(self):
+        # #1117: the version comes from the watcher's report; prune() reads its own directory names.
+        machine = FakeMachine()
+        runner = self.runner(self.shipped, machine)
+        with self.assertRaisesRegex(autobuild.Failure, "refusing to build"):
+            runner.build("159.0\n", D159, NOW, {})
+        self.assertEqual(machine.calls, [])
+        odd = self.tmp / "work" / "rehearsal" / "158.0.1\n"
+        odd.mkdir(parents=True)
+        self.assertEqual(runner.prune("159.0"), [])
+        self.assertTrue(odd.exists())
 
     def test_prune_removes_only_older_releases_of_its_own(self):
         machine = FakeMachine()
