@@ -126,9 +126,13 @@ function heading(row) {
 }
 const FENCE = /^\s{0,3}(```+|~~~+)/;
 const QUOTE = /^\s{0,3}>\s?(.*)$/;
+// Quotes nest this deep at most: deeper, the rest of a quote's lines are shown flat inside the deepest one, with their
+// ">" as text. Each level is a call of blocks(), so a line of thousands of ">" would otherwise overflow the stack (#671).
+const QUOTE_DEPTH = 8;
 
-/** Block Markdown (paragraphs, lists, quotes, fenced code, headings) as nodes. */
-function blocks(source) {
+/** Block Markdown (paragraphs, lists, quotes, fenced code, headings) as nodes, inside `depth` quotes. */
+function blocks(source, depth = 0) {
+  const quotes = depth < QUOTE_DEPTH; // whether a ">" line still opens a quote here
   const rows = source.replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let i = 0;
@@ -155,12 +159,12 @@ function blocks(source) {
       i++;
       continue;
     }
-    if (QUOTE.test(row)) {
+    if (quotes && QUOTE.test(row)) {
       const body = [];
       while (i < rows.length && QUOTE.test(rows[i])) {
         body.push(rows[i++].match(QUOTE)[1]);
       }
-      out.push(h("blockquote", {}, ...blocks(body.join("\n"))));
+      out.push(h("blockquote", {}, ...blocks(body.join("\n"), depth + 1)));
       continue;
     }
     const item = row.match(LIST_ITEM);
@@ -183,7 +187,7 @@ function blocks(source) {
       continue;
     }
     const paragraph = [];
-    while (i < rows.length && rows[i].trim() && !FENCE.test(rows[i]) && heading(rows[i]) === null && !QUOTE.test(rows[i]) && !LIST_ITEM.test(rows[i])) {
+    while (i < rows.length && rows[i].trim() && !FENCE.test(rows[i]) && heading(rows[i]) === null && !(quotes && QUOTE.test(rows[i])) && !LIST_ITEM.test(rows[i])) {
       paragraph.push(rows[i++]);
     }
     out.push(h("p", {}, ...lines(paragraph)));
@@ -191,7 +195,13 @@ function blocks(source) {
   return out;
 }
 
-/** Replace `container`'s content with `text` rendered as safe Markdown. */
+/** Replace `container`'s content with `text` rendered as safe Markdown. An answer this renderer cannot take (one
+    that makes it throw) is shown as the text it is: never no answer, and never a panel that stops drawing (#671). */
 export function renderMarkdown(container, text) {
-  container.replaceChildren(...blocks(String(text ?? "")));
+  const source = String(text ?? "");
+  try {
+    container.replaceChildren(...blocks(source));
+  } catch {
+    container.textContent = source;
+  }
 }

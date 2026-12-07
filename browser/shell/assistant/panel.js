@@ -156,8 +156,9 @@ function renderThread() {
   const turns = thread?.turns ?? [];
   // The latest turn is the answer below while it is shown there; the list has the ones before it.
   const shown = !$("answer-section").hidden && turns.length ? turns.slice(0, -1) : turns;
-  $("thread").replaceChildren(...shown.map(turnItem));
+  // Shown before the turns are built: "Começar conversa nova" is in this section (#671).
   $("thread-section").hidden = !turns.length;
+  $("thread").replaceChildren(...shown.map(turnItem));
   $("thread-empty").hidden = Boolean(turns.length) || mode() === "task";
   const n = thread?.historyTurns ?? 0;
   const withPage = thread?.page && !thread.pageLeftOut;
@@ -217,11 +218,21 @@ function turnItem(turn) {
 function turnAnswer(markdown, plain) {
   const box = h("div", { class: "assistant__turn-answer" });
   if (markdown) {
-    renderMarkdown(box, markdown);
+    showMarkdown(box, markdown);
   } else {
     box.textContent = plain;
   }
   return box;
+}
+
+/** An answer in safe Markdown; should the renderer throw all the same, the answer as text. One answer never stops the
+    conversation from being drawn, the panel from opening again or a run from ending (#671). */
+function showMarkdown(box, text) {
+  try {
+    renderMarkdown(box, text);
+  } catch {
+    box.textContent = String(text ?? "");
+  }
 }
 
 async function refreshThread() {
@@ -710,7 +721,7 @@ function showResult(result, task) {
   const text = result.answer || (halted ? "" : t("assistantNoAnswer"));
   shownAnswer = result.answer || "";
   if (result.answer) {
-    renderMarkdown($("answer"), result.answer); // when it is whole: safe Markdown, nothing that loads (UX5-E)
+    showMarkdown($("answer"), result.answer); // when it is whole: safe Markdown, nothing that loads (UX5-E)
   } else {
     $("answer").textContent = text;
   }
@@ -890,7 +901,7 @@ function onRunEvent(event) {
       // What came before the error stays, said to be incomplete, without the "still arriving" cursor.
       $("answer-section").hidden = false;
       shownAnswer = text;
-      renderMarkdown($("answer"), text);
+      showMarkdown($("answer"), text);
       $("answer").hidden = false;
       $("interrupted-text").textContent = t("assistantIncomplete");
       $("interrupted").hidden = false;
@@ -948,7 +959,7 @@ async function finishRun(result) {
   // Stopped: say what may have left, never "nothing changed" once a request went (UX5-C2).
   $("answer-section").hidden = false;
   shownAnswer = text;
-  renderMarkdown($("answer"), text); // what came before the stop, in the same form
+  showMarkdown($("answer"), text); // what came before the stop, in the same form
   $("answer").hidden = !text;
   $("truncated").hidden = true;
   $("interrupted").hidden = task;
@@ -1059,9 +1070,11 @@ async function send(question, { retry = false } = {}) {
   $("answer").replaceChildren();
   $("copy-answer").hidden = true;
   delete document.body.dataset.answered;
+  // The turn that was below joins the list above. Drawn before the run is set: should drawing fail, Send is not left
+  // as "Parar" for a run that never started (#671).
+  renderThread();
   run = { runId: null, kind: task ? "task" : "ask", text: "", stopping: false, steps: [] };
   setRunning(true);
-  renderThread(); // the turn that was below joins the list above
   // One polite announcement now, one when it ends (AI-12); no check mark until then.
   const asking = t(task ? "assistantWorking" : "assistantAsking", [expected.recipient]); // where it goes, as at the press
   announce(dropNotice ? `${$("drift-text").textContent} ${asking}` : asking, "progress");
