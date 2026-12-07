@@ -5486,14 +5486,9 @@ class WorkspaceTest(Home):
                 self.assertIs(targets[0].bidi, connection)
         self.assertEqual(len(targets), 1)
 
-    def test_an_ai_workspace_engine_that_closes_is_started_again(self):
-        """#640: the agent's AI Workspace window closed (or its engine crashed). Its tabs and element ids are forgotten,
-        and the next call that needs the workspace starts a new engine in it, instead of failing as disconnected for the
-        rest of the session. The same when its connection ends while the tabs are listed."""
-        agent, _ = registry.add("ws", "other", "autonomous")
-        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
-        self.addCleanup(bridge.close)
-        started: list[tuple[Workspace, mock.Mock]] = []
+    @staticmethod
+    def fake_workspace_start(started: list[tuple[Workspace, mock.Mock]]):
+        """A Workspace.start that gives each new engine one tab, ws-1, ws-2...: (workspace, connection) go in `started`."""
 
         def start(target, timeout=60.0):
             if target.bidi is not None:
@@ -5516,7 +5511,18 @@ class WorkspaceTest(Home):
             started.append((target, connection))
             return connection
 
-        with mock.patch.object(Workspace, "start", start):
+        return start
+
+    def test_an_ai_workspace_engine_that_closes_is_started_again(self):
+        """#640: the agent's AI Workspace window closed (or its engine crashed). Its tabs and element ids are forgotten,
+        and the next call that needs the workspace starts a new engine in it, instead of failing as disconnected for the
+        rest of the session. The same when its connection ends while the tabs are listed."""
+        agent, _ = registry.add("ws", "other", "autonomous")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        started: list[tuple[Workspace, mock.Mock]] = []
+
+        with mock.patch.object(Workspace, "start", self.fake_workspace_start(started)):
             opened = bridge.call("tab_new", {})
             self.assertFalse(opened["isError"], opened)
             self.assertEqual(opened["structuredContent"]["tab"], "ws-1")
@@ -5554,6 +5560,112 @@ class WorkspaceTest(Home):
             self.assertFalse(opened["isError"], opened)
             self.assertEqual(opened["structuredContent"]["tab"], "ws-3")
         self.assertTrue(workspace.dir.exists())
+
+    def test_a_disposable_ai_workspace_keeps_its_folder_and_download_mode_across_a_new_engine(self):
+        """#640: the engine that starts again in a disposable AI Workspace finds the files the agent downloaded and the
+        ones the user put there for it, and is told again that downloads are refused."""
+        for mode in ("block", "ask"):
+            with self.subTest(files=mode):
+                agent, _ = registry.add(f"ws-{mode}", "other", "autonomous", disposable=True)
+                registry.grant(agent["id"], "files", mode)
+                bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+                self.addCleanup(bridge.close)
+                started: list[tuple[Workspace, mock.Mock]] = []
+                with mock.patch.object(Workspace, "start", self.fake_workspace_start(started)):
+                    denied = mock.call("browser.setDownloadBehavior", {"downloadBehavior": {"type": "denied"}})
+                    for name in ("tab_new", "tabs_list"):  # a call sets the downloads of the engines already running
+                        result = bridge.call(name, {})
+                        self.assertFalse(result["isError"], result)
+                    workspace, first = started[0]
+                    self.assertTrue(workspace.disposable)
+                    self.assertIn(denied, first.command.call_args_list)
+                    kept = [workspace.downloads_dir / "report.pdf", workspace.uploads_dir / "form.txt"]
+                    for path in kept:
+                        path.write_text("kept")
+                    workspace.process.poll.return_value = 0  # the window closed
+                    first.disconnected = True
+
+                    for _ in range(2):  # the first starts the new engine, the second sets its downloads
+                        listed = bridge.call("tabs_list", {})
+                        self.assertFalse(listed["isError"], listed)
+                    self.assertEqual(len(started), 2)
+                    self.assertIs(started[1][0], workspace)
+                    for path in kept:
+                        self.assertEqual(path.read_text(), "kept")
+                    self.assertIn(denied, started[1][1].command.call_args_list)
+                bridge.close()
+                self.assertFalse(workspace.dir.exists())  # the session's end removes it
+
+    def ai_workspace_start_that_times_out(self, started: list[tuple[Workspace, mock.Mock]], *, after: int):
+        """A Workspace.start that starts `after` engines (fake_workspace_start), then runs the real start() with an
+        engine whose automation endpoint never comes up."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        fake, real = self.fake_workspace_start(started), Workspace.start
+        timed_out: list[mock.Mock] = []
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None or len(started) < after:
+                return fake(target, timeout)
+            target.engine = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+            process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            timed_out.append(process)
+            with (
+                mock.patch.object(engine, "require_nulavio"),
+                mock.patch.object(workspace_mod.subprocess, "Popen", return_value=process),
+            ):
+                return real(target, timeout=0)
+
+        return start, timed_out
+
+    def test_an_ai_workspace_engine_that_does_not_start_again_keeps_the_folder_until_the_session_ends(self):
+        """#640: the new engine of a disposable AI Workspace did not start in time. That engine is stopped, the call
+        fails, and the workspace's folder, with its files, stays the agent's until the session ends."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        started: list[tuple[Workspace, mock.Mock]] = []
+        start, timed_out = self.ai_workspace_start_that_times_out(started, after=1)
+        with mock.patch.object(Workspace, "start", start):
+            opened = bridge.call("tab_new", {})
+            self.assertFalse(opened["isError"], opened)
+            workspace, first = started[0]
+            kept = [workspace.downloads_dir / "report.pdf", workspace.uploads_dir / "form.txt"]
+            for path in kept:
+                path.write_text("kept")
+            workspace.process.poll.return_value = 0  # the window closed
+            first.disconnected = True
+
+            failed = bridge.call("tab_new", {})
+            self.assertTrue(failed["isError"], failed)
+            self.assertIn("did not start", failed["content"][0]["text"])
+            self.assertEqual(len(timed_out), 1)
+            self.assertIs(bridge.workspace, workspace)
+            self.assertIsNone(workspace.bidi)
+            self.assertIsNone(workspace.process)  # the engine that did not start was stopped
+            for path in kept:
+                self.assertEqual(path.read_text(), "kept")
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+
+    def test_an_ai_workspace_whose_first_engine_does_not_start_leaves_no_folder_after_the_session(self):
+        """#640: the first engine of a disposable AI Workspace did not start in time. Its folder goes when the session
+        ends."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        start, timed_out = self.ai_workspace_start_that_times_out([], after=0)
+        with mock.patch.object(Workspace, "start", start):
+            failed = bridge.call("tab_new", {})
+        self.assertTrue(failed["isError"], failed)
+        self.assertIn("did not start", failed["content"][0]["text"])
+        self.assertEqual(len(timed_out), 1)
+        workspace = bridge.workspace
+        self.assertTrue(workspace.disposable)
+        self.assertIsNone(workspace.process)
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
 
     def test_a_second_stop_leaves_the_lines_of_a_later_session(self):
         """#640: a target stopped twice (a failed start, then the Bridge's close) cleans the profile once. The second

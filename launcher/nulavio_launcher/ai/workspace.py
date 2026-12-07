@@ -183,23 +183,28 @@ class Workspace:
             stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=lambda: os.umask(0o077),
         )  # fmt: skip
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise WorkspaceError(f"engine exited with {self.process.returncode}")
-            try:
-                port = int(json.loads(port_file.read_text())["ws_port"])
-            except (OSError, ValueError, KeyError):
-                time.sleep(0.2)
-                continue
-            if self.guarded() and not ready_file.exists():
-                time.sleep(0.2)  # the Shell's check of local addresses is not on yet: nothing is opened before it
-                continue
-            self.port = port
-            self.bidi = Bidi(port)
-            self.bidi.command("session.subscribe", {"events": EVENTS})
-            return self.bidi
-        self.stop()
-        raise WorkspaceError("the engine's automation endpoint, or its check of local addresses, did not start")
+        try:
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise WorkspaceError(f"engine exited with {self.process.returncode}")
+                try:
+                    port = int(json.loads(port_file.read_text())["ws_port"])
+                except (OSError, ValueError, KeyError):
+                    time.sleep(0.2)
+                    continue
+                if self.guarded() and not ready_file.exists():
+                    time.sleep(0.2)  # the Shell's check of local addresses is not on yet: nothing is opened before it
+                    continue
+                self.port = port
+                self.bidi = Bidi(port)
+                self.bidi.command("session.subscribe", {"events": EVENTS})
+                return self.bidi
+            raise WorkspaceError("the engine's automation endpoint, or its check of local addresses, did not start")
+        except Exception:
+            # Only the engine: the folders stay while the Bridge holds this workspace, and a later start() can use
+            # them; stop() at the end of the session removes a disposable one (#640).
+            self.stop_engine()
+            raise
 
     def guarded(self) -> bool:
         """The engine carries the Shell, which checks local addresses (GUARD_READY). start() drives only the Nulavio
@@ -375,7 +380,7 @@ class ProfileTarget(Workspace):
             try:
                 return super().start(timeout)
             except Exception as exc:
-                # Clean up before letting the Vault watcher take the state lock. A timeout already stopped here.
+                # Clean up before letting the Vault watcher take the state lock: the start stopped only the engine.
                 if self.wrote_prefs:
                     self.stop()
                 if isinstance(exc, (OSError, WebSocketError)):
