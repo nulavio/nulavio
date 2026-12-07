@@ -47,15 +47,17 @@ def without_libsodium(test):
 
 
 @contextlib.contextmanager
-def dead_at(folder: Path, err: int, python: str):
+def dead_at(folder: Path, err: int, python: str, *, through_link: bool = False):
     """`folder` cannot be looked at: os.lstat and os.stat on it raise `err`, as on a FUSE mount whose daemon is gone
     (ENOTCONN). With python "3.12", Path.is_symlink() and Path.is_dir() raise it as Python 3.11 to 3.13 do, where 3.14
-    returns False (#1056 review, rounds 4 and 5)."""
+    returns False (#1056 review, rounds 4 and 5). With `through_link`, `folder` is a link that can be read and only a
+    look that follows it raises, as one into a folder this user cannot enter does (EACCES, #1077), for root too."""
     lstat, stat_ = os.lstat, os.stat
 
     def dead(fn):
         def call(target, *args, **kwargs):
-            if not isinstance(target, int) and os.fspath(target) == str(folder):
+            follows = fn is stat_ and kwargs.get("follow_symlinks", True)
+            if not isinstance(target, int) and os.fspath(target) == str(folder) and (follows or not through_link):
                 raise OSError(err, os.strerror(err), str(folder))
             return fn(target, *args, **kwargs)
 
@@ -2450,21 +2452,78 @@ class MalformedInputTest(TempHome):
                             self.assertOneLineError(said, *steps)
                             for wrong in ("mkdir", "NEW.vault", "encrypted folder", "rename"):
                                 self.assertNotIn(wrong, said)
-        with dead_at(folder, errno.ENOTCONN, "3.14"):
-            # The listings too, on 3.14; on 3.11 to 3.13 they stop at that entry before its name is checked (#1077).
-            for argv in (("profile", "list"), ("vault", "status")):
-                with self.subTest(argv=argv):
-                    code, _out, said = self.cli(*argv)
-                    self.assertEqual(code, 1, said)
-                    self.assertOneLineError(said, *steps)
-            failed = [c for c in doctor.check_profiles() if c.status == "fail"]
-            self.assertEqual([(c.name, steps[0] in c.detail) for c in failed], [("'work\\n'", True)])
+        # The listings too, with the volume's folder there to be listed: on 3.11 to 3.13 they stopped at that entry
+        # before its name was checked (#1077).
+        folder.mkdir(mode=0o700)
+        for python in ("3.14", "3.12"):
+            with dead_at(folder, errno.ENOTCONN, python):
+                for argv in (("profile", "list"), ("vault", "status")):
+                    with self.subTest(python=python, argv=argv):
+                        code, out, said = self.cli(*argv)
+                        self.assertEqual(code, 1, said)
+                        self.assertOneLineError(said, *steps)
+                        self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
+                failed = [c for c in doctor.check_profiles() if c.status == "fail"]
+                self.assertEqual([(c.name, steps[0] in c.detail) for c in failed], [("'work\\n'", True)])
+        folder.rmdir()
         # With no P.vault either, it is still said, not refused as a bad name.
         (paths.profiles_root() / "work\n.vault").rmdir()
         with dead_at(folder, errno.ENOTCONN, "3.14"):
             code, _out, said = self.cli("profile", "path", "work\n")
             self.assertEqual(code, 1, said)
             self.assertOneLineError(said, *steps)
+
+    @without_libsodium
+    def test_the_listings_say_an_entry_they_cannot_look_at_and_list_the_others(self):
+        # #1077: on Python 3.11 to 3.13, Path.is_dir() raises any errno but ENOENT, ENOTDIR, EBADF and ELOOP, and the
+        # listings looked at every entry with it before checking its name: a protected profile's volume whose daemon
+        # is gone (ENOTCONN) or a link into a folder this user cannot enter (EACCES) ended `profile list`, doctor and
+        # `vault status` with a traceback, and on 3.14 the entry was left out unseen. It is said, as one line, and the
+        # other profiles are still listed. Both versions are reproduced here, whichever one runs the test.
+        profile.create("other")
+        entry = paths.profiles_root() / "mid"  # between "other" and "work"
+        entry.mkdir(mode=0o700)
+        cases = [(errno.ENOTCONN, False, "fusermount -u"), (errno.EIO, False, "cannot be looked at")]
+        cases.append((errno.EACCES, True, "is a link"))
+        for python in ("3.14", "3.12"):
+            for err, through_link, words in cases:
+                if through_link:
+                    entry.rmdir()
+                    entry.symlink_to(self.home / "closed" / "inside")
+                looked_at = dead_at(entry, err, python, through_link=through_link)
+                with self.subTest(python=python, errno=errno.errorcode[err]), looked_at:
+                    code, out, said = self.cli("profile", "list")
+                    self.assertEqual(code, 1, said)
+                    self.assertOneLineError(said, profile.shell_quoted(entry), os.strerror(err), words, "not listed")
+                    self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
+                    if err != errno.ENOTCONN:
+                        self.assertNotIn("fusermount", said)
+
+                    failed = [c for c in doctor.check_profiles() if c.status == "fail"]
+                    self.assertEqual([c.name for c in failed], ["mid"])
+                    self.assertIn(words, failed[0].detail)
+                    self.assertNotIn("\n", failed[0].detail)
+                    named = {c.name for c in doctor.check_profiles()}
+                    self.assertTrue({"other permissions", "work permissions"} <= named, named)
+
+                    code, out, said = self.cli("vault", "status", "--json")
+                    self.assertEqual((code, said), (1, ""))
+                    listing = json.loads(out)
+                    self.assertEqual([item["profile"] for item in listing], ["mid", "other", "work"])
+                    self.assertEqual(listing[0], {"profile": "mid", "error": "entry-unreadable", "errno": errno.errorcode[err]})
+                    self.assertEqual(listing[1:], [{"profile": n, "encrypted": False} for n in ("other", "work")])
+                    code, out, said = self.cli("vault", "status")
+                    self.assertEqual((code, said), (1, ""))
+                    lines = out.splitlines()
+                    self.assertEqual([line.split()[0] for line in lines], ["mid", "other", "work"])
+                    self.assertIn(profile.shell_quoted(entry), lines[0])
+                    self.assertIn(words, lines[0])
+                if through_link:
+                    entry.unlink()
+                    entry.mkdir(mode=0o700)
+        # Looked at again once it can be: a folder, listed as a profile.
+        code, out, said = self.cli("profile", "list")
+        self.assertEqual([line.split()[0] for line in out.splitlines()], ["mid", "other", "work"])
 
     def test_a_refused_name_that_is_a_link_is_never_followed(self):
         # Round 2 of the #1056 review: a lock through it would lock what it leads to, and a rename would move only

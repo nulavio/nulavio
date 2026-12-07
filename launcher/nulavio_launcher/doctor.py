@@ -615,6 +615,8 @@ def check_profiles() -> list[Check]:
             checks.append(
                 Check("extensions", f"{prof.name}: {ext['name']}", "info", f"{ext['version'] or '?'} - {state} - {origin}")
             )
+    for entry, error in profile.unreadable_profiles():  # a fail: nothing in it is checked (#1077)
+        checks.append(Check("profile", entry.name, "fail", profile.unreadable_profile_message(entry, error)))
     for folder in profile.refused_folders():  # made by an older launcher, which took a name ending in a line feed
         # A fail, not a warning: what the checks above would find in it (its settings, the Guard's audit of an engine
         # an older launcher still has open on it) is not looked at, and doctor must not pass it unseen (round 3).
