@@ -89,7 +89,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import networking_fixture  # noqa: E402
 from child_env import child_env  # noqa: E402
-from gpg_tool import require, requires_gpg  # noqa: E402
+from gpg_tool import gnupg_base, require, requires_gpg  # noqa: E402
 from verify_firefox_release import SIGNING_SUBKEYS  # noqa: E402
 
 PYTHON = sys.executable
@@ -320,8 +320,8 @@ class StandInScriptTest(unittest.TestCase):
 class Stubs:
     """A temporary directory with stand-ins first on PATH and a log of the podman calls."""
 
-    def __init__(self, prefix: str):
-        self.tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    def __init__(self, prefix: str, base: str | None = None):
+        self.tmp = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         script(self.bin / "podman", PODMAN)
@@ -387,7 +387,7 @@ class AptCalls:
 class SignAptRepoTest(AptCalls, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.stubs = Stubs("nulavio-apt-protections-")
+        cls.stubs = Stubs("nulavio-apt-protections-", gnupg_base("nulavio-apt-protections-", "gnupg"))  # #1134
         tmp = cls.stubs.tmp
         home = tmp / "gnupg"
         home.mkdir(mode=0o700)
@@ -605,7 +605,10 @@ class RehearsalRepo:
     """A copy of the release scripts in a git repository of their own, with an origin, and rehearsals of it."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="nulavio-publish-protections-"))
+        # The GnuPG homes below it: gnupg, gpg_home_with()'s nulavio-gpgmode-XXXXXXXX (the deepest), and the folder itself as
+        # PublishReleaseTest's GNUPGHOME. Room for the agent's socket in each (#1134).
+        prefix = "nulavio-publish-protections-"
+        self.tmp = Path(tempfile.mkdtemp(prefix=prefix, dir=gnupg_base(prefix, "nulavio-gpgmode-12345678")))
         self.repo = self.tmp / "repo"
         for part in ("scripts/release", "scripts/upstream", "scripts/build", "ci/containers"):
             shutil.copytree(ROOT / part, self.repo / part, ignore=shutil.ignore_patterns("__pycache__"))

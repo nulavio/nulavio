@@ -78,7 +78,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import gpg_tool  # noqa: E402
-from gpg_tool import require, requires_gpg  # noqa: E402
+from gpg_tool import AGENT_SOCKET, SOCKET_PATH_MAX, require, requires_gpg, short_bases  # noqa: E402
 
 RELEASE = ROOT / "scripts" / "release"
 PYTHON = sys.executable
@@ -260,21 +260,11 @@ RPM = textwrap.dedent(
 
 
 PREFIX = "nv-pm-"
-# The longest of the sockets gpg-agent makes in its GNUPGHOME when there is no /run/user/<uid> (a container, a CI
-# runner), and the longest such path it starts with: 107 bytes fails ("no agent running"; GnuPG 2.4.9, measured in a
-# user namespace with /run/user hidden), one less than a Unix socket's 108 with the final NUL (#1134).
-AGENT_SOCKET = "S.gpg-agent.browser"
-SOCKET_PATH_MAX = 106
 # Below a GnuPG fixture's Stubs folder: test_kms_signing.sh's work folder and its GNUPGHOME, the deepest of the homes
 # (SignRepoTest's is the Stubs folder's gnupg).
 GNUPG_TAIL = len(f"/{PREFIX}12345678/nulavio-kmstest-123456/gnupg/{AGENT_SOCKET}")
 # Below the spaced rerun's folder: its "t mp", then a GnuPG fixture's.
 SOCKET_TAIL = len(f"/{PREFIX}12345678/t mp") + GNUPG_TAIL
-
-
-def short_bases(tail: int) -> list[str]:
-    """TMPDIR, then /tmp: those that leave room below them for `tail` bytes of an agent socket's path."""
-    return [base for base in (tempfile.gettempdir(), "/tmp") if len(os.fsencode(base)) + tail <= SOCKET_PATH_MAX]
 
 
 def short_temporary_folder() -> Path | None:
