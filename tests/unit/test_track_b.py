@@ -910,6 +910,7 @@ class PackagingTest(unittest.TestCase):
             f'    case " $* " in *" APT::Update::Error-Mode=any "*) mode=any;; *) mode=;; esac\n'
             f"    if grep -qs 'Error-Mode \"any\"' {q(root / 'etc/apt/apt.conf.d')}/*; then mode=any; fi\n"
             f'    if [ "$mode" = any ]; then echo "E: {refused}"; echo "E: {some}"; exit 100; fi\n'
+            f"    if [ -e {q(root / 'apt-quiet')} ]; then exit 0; fi\n"
             f'    echo "W: {refused}"; echo "W: {some}"; exit 0;;\n'
             '*" install "*)\n'
             f"    if [ -e {q(root / 'apt-lock-held')} ]; then\n"
@@ -995,6 +996,10 @@ class PackagingTest(unittest.TestCase):
             self.assertIn("did not only warn", done.stdout)
         with self.subTest("the shipped updater, in an image with Error-Mode any in apt.conf.d"):  # nothing to compare
             root, done = self._run_updates_probe(rpm=False, plant=error_mode)
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("did not only warn", done.stdout)
+        with self.subTest("an image whose refresh succeeds without a warning"):  # no failed fetch seen, nothing to compare
+            root, done = self._run_updates_probe(rpm=False, plant=lambda r: (r / "apt-quiet").write_text("", encoding="utf-8"))
             self.assertEqual(done.returncode, 1, done)
             self.assertIn("did not only warn", done.stdout)
         with self.subTest("an updater that goes on to install, which fails on another APT process's lock"):

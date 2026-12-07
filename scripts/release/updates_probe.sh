@@ -68,7 +68,7 @@ if [ -n "$deb" ]; then
         -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 >"$out" 2>&1 ||
         ! grep -q "^W: Failed to fetch http://127.0.0.1:9/apt/" "$out"; then
         fail "a failed refresh of Nulavio's index did not only warn without update-nulavio's Error-Mode=any, so this image \
-cannot tell an updater without the #713 fix: $(cat "$out")"
+cannot tell an updater without the #713 fix apart from the fixed one: $(cat "$out")"
     fi
     # Every apt-get the updater runs, through a wrapper where its own PATH looks first: after the failed refresh it
     # stops, and does not go on to an install that could fail too (another APT process holding the lock) and give the
