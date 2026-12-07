@@ -12,6 +12,7 @@
    device-unavailable, recovery-required, storage-unavailable, not-locked. */
 
 import { localize, t } from "../lib/i18n.js";
+import { recoveryGuide } from "../lib/recovery-guide.mjs";
 import { qrSvg } from "../lib/qr.js";
 import { closeOwnTabSoon } from "../lib/tabs.js";
 import { announce, chip, errorText, h } from "../lib/ui.js";
@@ -34,7 +35,9 @@ function webUrl(raw) {
   }
 }
 
-function setState(state, message = "", level = "info") {
+function setState(state, message = "", level = "info", error = null) {
+  guide.hidden = (error?.message ?? error) !== "staging-refused";
+  guideFeedback.textContent = "";
   document.body.dataset.state = state;
   announce(message, level);
 }
@@ -110,7 +113,7 @@ async function attempt(method, secret = null) {
       byId("recovery").setAttribute("aria-invalid", "true");
       byId("recovery").focus();
     } else {
-      setState("error", await failureText(e), "error");
+      await showFailure(e);
     }
   }
 }
@@ -153,10 +156,13 @@ async function phonePoll() {
     await unlocked(status.settled, status.warning);
   } else if (PHONE_ENDINGS[status.state] || status.state === "failed") {
     showPhone(false);
-    const message = status.state === "failed" ? await failureText(new Error(status.error)) : t(PHONE_ENDINGS[status.state]);
+    if (status.state === "failed") {
+      await showFailure(new Error(status.error), status.error === "not-found" ? "error" : "device-unavailable");
+      return;
+    }
     // Declined or expired on the phone is not a failure of this page; cancelled is just information.
     const level = PHONE_LEVELS[status.state] ?? "error";
-    setState(status.error === "not-found" ? "error" : "device-unavailable", message, level);
+    setState("device-unavailable", t(PHONE_ENDINGS[status.state]), level);
   }
 }
 
@@ -170,9 +176,9 @@ async function startPhone() {
     byId("phone-hint").textContent = t("vaultPhoneScan");
     showPhone(true);
     setState("waiting", t("phoneScanStatus"), "progress"); // the hint above already says what to do
-    phoneTimer = setInterval(() => phonePoll().catch(async e => setState("error", await failureText(e), "error")), 1000);
+    phoneTimer = setInterval(() => phonePoll().catch(e => showFailure(e)), 1000);
   } catch (e) {
-    setState("error", await failureText(e), "error");
+    await showFailure(e);
   }
 }
 
@@ -207,7 +213,7 @@ async function render() {
     const open = () =>
       (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId)).then(
         closeSoon,
-        async e => setState("error", await failureText(e), "error")
+        e => showFailure(e)
       );
     byId("alternatives").replaceChildren(
       h("button", { class: "button button--primary", type: "button", text: t("vaultOpenProfile", [profile.name]), onclick: open })
@@ -271,20 +277,22 @@ const isRefused = e => String(e?.message ?? e) === "invalid-profile";
     code does not say which: the page is read again, and what it finds says. The profile is gone: the page says what
     it says on load and leaves nothing to type into. A way is gone: the page now shows what is left (#547). A send
     the profile was refused for is read again the same way, so a profile that is gone leaves no "Open" to retry. */
-async function failureText(e) {
+async function showFailure(e, state = "error") {
   if (!isGone(e) && !isRefused(e)) {
-    return errorText(e);
+    setState(state, errorText(e), "error", e);
+    return;
   }
   try {
     await render();
   } catch (again) {
     if (isGone(again)) {
       unreadable(again);
-      return t("vaultGone");
+      return;
     }
-    return errorText(again);
+    setState(state, errorText(again), "error", again);
+    return;
   }
-  return isRefused(e) ? errorText(e) : t("vaultMethodGone");
+  setState(state, isRefused(e) ? errorText(e) : t("vaultMethodGone"), "error");
 }
 
 /* The profile could not be read (it was deleted, or the read failed): the page says that, not
@@ -300,10 +308,14 @@ function unreadable(e) {
   }
   document.querySelector("details.why").hidden = true;
   document.body.dataset.secret = "none"; // no field left: pages.css takes the "look at the band first" line away
-  setState("error", gone ? t("vaultGone") : errorText(e), "error");
+  setState("error", gone ? t("vaultGone") : errorText(e), "error", e);
 }
 
 localize();
+const guide = byId("recovery-guide");
+const [guideButton, guideFeedback] = recoveryGuide(document, t("vaultCopyGuide"), t("vaultGuideCopied"), t("vaultGuideCopyFailed"));
+guideButton.className = "button button--secondary";
+guide.append(guideButton, guideFeedback);
 heldLink()
   .then(render)
   .catch(e => {

@@ -29,6 +29,8 @@ Urgency: <urgent | standard> (<reasons>). Source SHA-256 <digest> (Mozilla's sig
 
 ## Unreleased (on `main`, after 161.0-0.1)
 
+**Firefox 161.0.1 in preparation for the alpha.** Mozilla published the update on 2026-12-02 at 13:46:25 UTC. The upstream tracker classified it as standard after six hours without a security advisory. The 72-hour publication deadline was 2026-12-05 at 13:46:25 UTC and passed before publication, for two reasons: work on the update began only at 2026-12-05 03:14 UTC (about 61.5 hours after Mozilla's release, with the tracker's alert on #1173 at 2026-12-03 04:23 UTC), and the candidate's build then waited about 4.5 hours for a host with enough memory. Its pre-check (build, networking check, unit and integration suites) finished at 13:01 UTC that day, too late for a release run within the deadline. The source tarball matches SHA-256 `6b87d451c34a5d9887ba8943fd422b41178c0ec8e7fe5e06e96a9d7689947967` from Mozilla's signed checksums. The update fixes HTTPS upgrades on sites that send the upgrade directive in a separate Content Security Policy. [Mozilla release notes](https://www.firefox.com/en-US/firefox/161.0.1/releasenotes/), [upstream tracking and timing](https://github.com/nulavio/nulavio/issues/1173).
+
 **Nulavio fixes**:
 
 - **Companion key protection indicator** (#681): the app shows the protection level Android reports. A software-backed key remains usable. If Android reports secure hardware without a subtype, the app says so. If the level cannot be determined, it says that too. An update can change the displayed description for the same key. Previously paired phones and computers need no new pairing.
