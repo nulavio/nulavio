@@ -2720,6 +2720,17 @@ class DownloadPagesTest(unittest.TestCase):
                 self.assertIsNotNone(shell, readme)
                 self.assertIn("fish", shell.group(0))
                 self.assertIn(shell.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
+                # Where the folder is made and why, in the README's words: the TMPDIR it avoids is one others can write
+                # without the sticky bit, since /tmp, which has it, is where the folder goes (#921 review).
+                folder = re.search(
+                    r"(?:The steps run in a subshell|Os passos rodam num subshell)[^\n]*? (?:elsewhere|outro lugar)\.",
+                    (ROOT / readme).read_text(encoding="utf-8"),
+                )
+                self.assertIsNotNone(folder, readme)
+                sticky = {"README.md": "other accounts can write without the sticky bit,",
+                          "README.pt-BR.md": "em que outras contas escrevem sem o sticky bit,"}  # fmt: skip
+                self.assertIn(f"`TMPDIR` {sticky[readme]}", folder.group(0))
+                self.assertIn(folder.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
                 self.assertIn("sudo apt remove nulavio\nsudo rm /etc/apt/sources.list.d/nulavio.sources", on_page)
                 self.assertNotIn("apt remove", pages["off"][page])
                 self.assertIn("Ubuntu 24.04", on_page)
