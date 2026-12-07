@@ -539,6 +539,24 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         create = self.assert_errortext_only_in("create.js", ["failureText"])
         self.assertIn('t("vaultCreateGone")', create)
 
+    def test_both_refusals_of_a_staged_folder_have_words_and_the_recovery_guide(self):
+        """#1206 review, round 3: a staged folder whose records match this profile's protection is refused with a code
+        of its own ("staging-unproven"), whose words say to keep both folders. The pages word it in both languages, the
+        unlock page offers the recovery guide for it as for "staging-refused", and a new key refused with it is said
+        as refused before anything was made."""
+        for name in ("en", "pt_BR"):
+            with self.subTest(locale=name):
+                messages = locale(name)
+                for key in ("err_staging_refused", "err_staging_unproven"):
+                    self.assertIn(key, messages)
+        unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
+        self.assertIn('guide.hidden = !["staging-refused", "staging-unproven"].includes(error?.message ?? error);', unlock)
+        methods = (SHELL / "vault" / "methods.js").read_text(encoding="utf-8")
+        start = methods.index("const REFUSED_BEFORE")
+        refused = methods[start : methods.index("]);", start)]
+        for code in ("staging-refused", "staging-unproven"):
+            self.assertIn(f'"{code}"', refused)
+
     def test_the_unlock_page_says_why_its_open_button_was_refused(self):
         """#1043 review, round 3: the "Open" button of a profile that is not locked only followed a success, so a
         refusal (switchTo's "migrating", for a protection it cannot settle) left the page with no word of it."""

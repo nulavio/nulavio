@@ -105,9 +105,12 @@ class ReleaseManifestTest(unittest.TestCase):
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "unreviewed"], check=True)
         self.side = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
         self.out = self.tmp / "rehearsal"
-        for name, body in ((RPM, b"rpm"), (DEB, b"deb"), (RPM + ".cdx.json", b"{}"), (DEB + ".cdx.json", b"{}")):
-            (self.out / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.out / name).write_bytes(body)
+        for name, body in ((RPM, b"rpm"), (DEB, b"deb")):
+            package = self.out / name
+            package.parent.mkdir(parents=True, exist_ok=True)
+            package.write_bytes(body)
+            hashes = [{"alg": "SHA-256", "content": digest(package)}]
+            Path(f"{package}.cdx.json").write_text(json.dumps({"metadata": {"component": {"hashes": hashes}}}))
         self.manifest = {
             "firefox": "159.0.1",
             "source_sha256": SOURCE,
@@ -149,6 +152,68 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(info["tag"], "v159.0.1-0.1")
         self.assertEqual(info["rpms"], [RPM])
         self.assertEqual(info["commit"], self.base)
+
+    def test_verify_requires_exactly_one_sidecar_per_rpm_and_deb(self):
+        rpm, deb = self.manifest["sboms"]
+        orphan = {**rpm, "file": rpm["file"].replace("fc44", "fc43")}
+        (self.out / orphan["file"]).write_bytes((self.out / rpm["file"]).read_bytes())
+        cli = [sys.executable, "-I", str(ROOT / "scripts/release/release_manifest.py"), "verify",
+               str(self.out), "--repo", str(self.repo), "--on", "main"]  # fmt: skip
+        for sidecars, refused in (
+            ([deb, rpm], None),
+            ([deb], rpm["file"]),
+            ([rpm], deb["file"]),
+            ([deb, orphan], orphan["file"]),
+            ([deb, rpm, orphan], orphan["file"]),
+            ([deb, rpm, rpm], rpm["file"]),
+            ([deb, rpm], None),
+        ):
+            with self.subTest(sidecars=sidecars):
+                self.manifest["sboms"] = sidecars
+                self.write()
+                run = subprocess.run(cli, capture_output=True, text=True)
+                if refused:
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertIn(refused, run.stderr)
+                    self.assertEqual(run.stdout, "")
+                else:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(json.loads(run.stdout)["sboms"], [e["file"] for e in sidecars])
+
+    def test_a_manifest_with_only_an_rpm_still_verifies_with_its_sidecar(self):
+        self.manifest["packages"] = self.manifest["packages"][:1]
+        self.manifest["sboms"] = self.manifest["sboms"][:1]
+        self.write()
+        info = self.verify()
+        self.assertEqual(info["sboms"], [RPM + ".cdx.json"])
+        self.assertEqual(info["debs"], [])
+
+    def test_a_sidecar_must_name_its_packages_digest_even_when_its_own_digest_matches(self):
+        package_digests = {e["file"]: e["sha256"] for e in self.manifest["packages"]}
+        for entry in self.manifest["sboms"]:
+            sidecar = self.out / entry["file"]
+            original = sidecar.read_bytes()
+            right = {"alg": "SHA-256", "content": package_digests[entry["file"].removesuffix(".cdx.json")]}
+            for hashes in (
+                [{"alg": "SHA-256", "content": "a" * 64}],
+                [],
+                [right, {"alg": "SHA-256", "content": "a" * 64}],  # the right digest beside a wrong one
+                [right, {"alg": "SHA-512", "content": "b" * 128}],  # another algorithm is not left unchecked
+                [right, right],
+            ):
+                with self.subTest(sidecar=sidecar.name, hashes=hashes):
+                    sidecar.write_bytes(json.dumps({"metadata": {"component": {"hashes": hashes}}}).encode())
+                    entry["sha256"] = digest(sidecar)
+                    self.write()
+                    self.refused(sidecar.name)
+            for invalid in (b"not JSON", b'{"metadata":{"component":{"hashes":{}}}}'):
+                with self.subTest(sidecar=sidecar.name, invalid=invalid):
+                    sidecar.write_bytes(invalid)
+                    entry["sha256"] = digest(sidecar)
+                    self.write()
+                    self.refused(sidecar.name)
+            sidecar.write_bytes(original)
+            entry["sha256"] = digest(sidecar)
 
     def test_packages_without_their_own_versions_notes_are_refused(self):
         # A security pre-build made before packaging/whats-new/<version>.json existed packs no notes (#198).

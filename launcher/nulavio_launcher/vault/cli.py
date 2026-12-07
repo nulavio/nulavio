@@ -41,6 +41,10 @@ MESSAGES = {
     "open, and nothing was changed. Close the profile's windows, then use it again",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
+    # A file system without user extended attributes, where a protection cannot record its progress (storage, #1181):
+    # said as that, never as a failed volume (#1206 review).
+    "attributes-unsupported": "the profile's folder is on a file system that cannot store extended attributes, which "
+    "protecting a profile in place needs to record its progress; nothing was changed",
     # What is at P.plaintext-migrating is not taken for a protection's set-aside files (storage.UnsafeStaging, #1032): said with
     # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
     # Minimal and safe (#1131 review, round 2): every recipe for the interrupted case (try again after unmounting it,
@@ -54,6 +58,13 @@ MESSAGES = {
     "aside by a protection, and Nulavio left both as they are. If no protection of this profile was interrupted, move "
     "{entry} away, keep it, and try again (if something is mounted there, unmount it first). If one was, or you do not "
     'know, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
+    # A folder there whose records match this profile's protection, beside a protected copy that cannot be shown to be
+    # complete (storage.UnsafeStaging `recognized`, #1181): it may hold the only copy that opens, so these words never
+    # say it was not recognized, nor to move it away.
+    "staging-unproven": "nothing was deleted: the records on {entry} match this profile's interrupted protection, but "
+    "the protected copy beside it (the folder whose name ends in .vault) could not be shown to be complete, so Nulavio "
+    "left both as they are. Keep both folders and move neither: {entry} may hold the only copy of the profile's files "
+    'that opens. See "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",
@@ -126,9 +137,13 @@ def _err(message: str) -> None:
     print(f"nulavio: {message}", file=sys.stderr)
 
 
-def staging_refused(entry: str | Path, what: str) -> str:
-    """MESSAGES["staging-refused"] for that entry, as bash reads it back, in one line (#1069)."""
-    return MESSAGES["staging-refused"].format(entry=profile.shell_quoted(Path(entry)), what=what)
+# The codes of an entry refused at P.plaintext-migrating, said with that entry (storage.UnsafeStaging).
+STAGING_CODES = frozenset({"staging-refused", "staging-unproven"})
+
+
+def staging_refused(entry: str | Path, what: str, code: str = "staging-refused") -> str:
+    """MESSAGES[code] for that entry, as bash reads it back, in one line (#1069)."""
+    return MESSAGES[code].format(entry=profile.shell_quoted(Path(entry)), what=what)
 
 
 def _as_text(path: str) -> str:
@@ -140,8 +155,8 @@ def _as_text(path: str) -> str:
 def refusal(exc: VaultError | StorageError, fallback: str) -> str:
     """The words for a refused command: its MESSAGES entry, or `fallback` for a code with none; an entry refused at
     P.plaintext-migrating names that entry and what it is, so that the person knows what to move away (#1069)."""
-    if isinstance(exc, UnsafeStaging) and exc.code == "staging-refused":
-        return staging_refused(exc.entry, exc.what)
+    if isinstance(exc, UnsafeStaging) and exc.code in STAGING_CODES:
+        return staging_refused(exc.entry, exc.what, exc.code)
     return MESSAGES.get(exc.code, fallback)
 
 
@@ -187,7 +202,7 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
             return profiles.unlock(prof, keyring=keyring())
         except VaultError as exc:
             # An entry refused beside the profile refuses the password the same way: said once (#1121 review).
-            if "password" not in methods or exc.code == "staging-refused":
+            if "password" not in methods or exc.code in STAGING_CODES:
                 raise
             _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:
@@ -370,7 +385,7 @@ def _status(args) -> int:
                 # One whose P.vault is refused or whose key file cannot be read is said, and the others are still
                 # listed (#954, #964 review). An entry refused beside it is named, with what it is (#1069).
                 items.append({"profile": prof.name, "error": exc.code})
-                if isinstance(exc, UnsafeStaging) and exc.code == "staging-refused":
+                if isinstance(exc, UnsafeStaging) and exc.code in STAGING_CODES:
                     items[-1].update(entry=str(exc.entry), what=exc.what)
             except OSError:  # settling an interrupted protection or new key met the file system (#964 review, round 2)
                 items.append({"profile": prof.name, "error": "storage-failed"})
@@ -390,7 +405,7 @@ def _status(args) -> int:
     for item in items:
         if "error" in item:
             if "entry" in item:
-                print(f"{item['profile']:16} {staging_refused(item['entry'], item['what'])}")
+                print(f"{item['profile']:16} {staging_refused(item['entry'], item['what'], item['error'])}")
             else:
                 print(f"{item['profile']:16} {MESSAGES.get(item['error'], item['error'])}")
             continue
