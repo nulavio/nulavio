@@ -80,6 +80,9 @@ return true;
 
 OFF = "Desligado: nada é enviado até você pesquisar. Ligado, o que você digita vai para {host} enquanto você digita."
 NORMAL_ONLY = "Ligado apenas nas janelas normais: o que você digita é enviado a {host} enquanto você digita."
+# A chooser row with the suggestions box ticked, before a choice (#1256).
+TICKED = "Sugestões marcadas: o que você digita vai para {host} enquanto você digita."
+TICKED_NORMAL_ONLY = "Sugestões marcadas: apenas nas janelas normais, o que você digita vai para {host} enquanto você digita."
 TAKEN = (
     "Outro mecanismo deste perfil tem este nome, então este provedor não pode ser adicionado."
     " Remova aquele mecanismo da lista para adicioná-lo."
@@ -300,8 +303,9 @@ class SettingsSearchTest(unittest.TestCase):
         # With the suggestions box ticked: the message names the host that now receives what is typed, and the box is
         # clear again for the next choice (consent is for one provider at a time).
         self.m.chrome(CLICK, ["#nulavio-search-choose-suggest"])
-        # Ticked, each row that can receive typed text names its suggestion host before anything is chosen.
-        named = "Sugestões marcadas: o que você digita vai para search.brave.com enquanto você digita."
+        # Ticked, each row that can receive typed text names its suggestion host before anything is chosen: in normal
+        # windows only, as the private setting is off in a new profile (#1256).
+        named = TICKED_NORMAL_ONLY.format(host="search.brave.com")
         ticked = self.seen(
             lambda n: n["suggest"] is True and any(row["name"] == "Brave Search" and named in row["says"] for row in n["choices"])
         )
@@ -658,6 +662,32 @@ class SettingsSearchTest(unittest.TestCase):
 
     def test_15_suggestions_on_in_private_windows_keep_the_sending_sentence(self):
         self.check_suggestion_words(True, "Ligado: o que você digita é enviado a ac.ecosia.org enquanto você digita.")
+
+    def check_ticked_words(self, private: bool, expected: str, other: str) -> None:
+        """#1256: before a choice, with both boxes ticked, a row says what the sentence after the choice says of private
+        windows (tests 14 and 15): normal windows only while the private setting is off."""
+        self.m.chrome(S + "return S.setSuggestPrivate(arguments[0]);", [private])
+        self.open()
+        self.seen(lambda n: n["privateToo"] is True and any(r["key"] == "provider-ecosia" for r in n["choices"]))
+        self.assertTrue(self.m.chrome(CLICK, ["#nulavio-search-choose-suggest"]))
+        now = self.seen(
+            lambda n: (
+                n["suggest"] is True
+                and n["privateToo"] is True
+                and expected in next(r for r in n["choices"] if r["key"] == "provider-ecosia")["says"]
+            )
+        )
+        self.assertNotIn(other, next(r for r in now["choices"] if r["key"] == "provider-ecosia")["says"])
+        self.assertIsNone(now["chose"], "nothing was chosen")
+        self.assertIs(self.m.chrome(S + "return S.state().then(s => s.suggestionsPrivate);"), private)
+
+    def test_16_ticked_suggestions_are_said_to_go_only_from_normal_windows_while_private_ones_send_nothing(self):
+        host = "ac.ecosia.org"
+        self.check_ticked_words(False, TICKED_NORMAL_ONLY.format(host=host), TICKED.format(host=host))
+
+    def test_17_ticked_suggestions_keep_the_sentence_when_private_windows_send_them_too(self):
+        host = "ac.ecosia.org"
+        self.check_ticked_words(True, TICKED.format(host=host), TICKED_NORMAL_ONLY.format(host=host))
 
 
 if __name__ == "__main__":

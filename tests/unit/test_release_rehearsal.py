@@ -186,12 +186,13 @@ class RehearsalSbomTest(unittest.TestCase):
     def setUpClass(cls):
         script = (ROOT / "scripts" / "release" / "rehearse_release.sh").read_text(encoding="utf-8")
         functions = []
-        for name in ("of_this_release", "sbom"):
+        for name in ("of_this_release", "with_release_files", "sbom"):
             match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", script, re.S | re.M)
             if match is None:
                 raise AssertionError(f"rehearse_release.sh must define {name} as a function")
             functions.append(match.group(0))
-        cls.helper, cls.function = functions
+        cls.functions = "".join(functions)
+        cls.command = next(line for line in script.splitlines() if line.startswith("step sbom ")).removeprefix("step sbom ")
 
     def scaffold(self, tmp: Path, files: list[str]) -> Path:
         repo, out = tmp / "repo", tmp / "out"
@@ -206,7 +207,7 @@ class RehearsalSbomTest(unittest.TestCase):
     def run_step(self, tmp: Path) -> subprocess.CompletedProcess:
         # As the step runs it: errexit on, the script's variables set. Not what a surrounding rehearsal exported.
         env = {k: v for k, v in os.environ.items() if not k.startswith("NULAVIO_")}
-        code = f"set -euo pipefail\nrepo=$1 out=$2 version=160.0.1\n{self.helper}{self.function}sbom\n"
+        code = f"set -euo pipefail\nrepo=$1 out=$2 version=160.0.1\n{self.functions}{self.command}\n"
         return subprocess.run(
             ["bash", "-c", code, "sbom", str(tmp / "repo"), str(tmp / "out")],
             env={**env, "NULAVIO_RELEASE": "0.2"},
@@ -231,10 +232,9 @@ class RehearsalSbomTest(unittest.TestCase):
                 self.assertIn("--release-version 160.0.1-0.2", written)
 
     def test_the_packages_checked_are_the_ones_described(self):
-        """The step lists the packages once and checks and describes that list: a second expansion of the globs could
-        take a package copied in after the check. No command runs between the two, so this reads the step's text."""
+        """The callback receives the checked paths. A second glob could pick up a file added after the check."""
         for pattern in ('"$out"/packages/x86_64/nulavio-*.rpm', '"$out"/packages/nulavio_*.deb'):
-            self.assertEqual(self.function.count(pattern), 1, pattern)
+            self.assertEqual(self.functions.count(pattern), 1, pattern)
 
     def test_a_missing_package_is_refused(self):
         with tempfile.TemporaryDirectory(prefix="nulavio-rehearsal-sbom-") as directory:

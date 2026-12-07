@@ -56,9 +56,24 @@ class Bidi:
         # Page dialogs (alert, confirm, prompt) stay open for the agent to read and answer
         # with the `dialog` tool; leaving a page is never held up by "are you sure?".
         prompts = {"default": "ignore", "beforeUnload": "accept"}
-        self.session = self.command(
-            "session.new", {"capabilities": {"alwaysMatch": {"acceptInsecureCerts": False, "unhandledPromptBehavior": prompts}}}
-        )
+        try:
+            self.session = self.command(
+                "session.new",
+                {"capabilities": {"alwaysMatch": {"acceptInsecureCerts": False, "unhandledPromptBehavior": prompts}}},
+            )
+        except Exception:
+            self.ws.close()
+            raise
+
+    @property
+    def disconnected(self) -> bool:
+        with self._lock:
+            return self._closed is not None
+
+    def _disconnect(self, exc: Exception) -> None:
+        with self._lock:
+            self._closed = str(exc) or "closed"
+            self._lock.notify_all()
 
     def _read_loop(self) -> None:
         try:
@@ -77,9 +92,7 @@ class Bidi:
                             del self.events[:-500]
                     self._lock.notify_all()
         except (ConnectionClosed, WebSocketError, OSError, ValueError) as exc:
-            with self._lock:
-                self._closed = str(exc) or "closed"
-                self._lock.notify_all()
+            self._disconnect(exc)
         self._handled.put(None)
 
     def _handle_loop(self) -> None:
@@ -101,7 +114,11 @@ class Bidi:
         with self._lock:
             if self._closed:
                 raise BidiError("disconnected", self._closed)
-        self.ws.send_text(json.dumps({"id": command_id, "method": method, "params": params}))
+        try:
+            self.ws.send_text(json.dumps({"id": command_id, "method": method, "params": params}))
+        except OSError as exc:
+            self._disconnect(exc)
+            raise BidiError("disconnected", str(exc)) from exc
         deadline = time.monotonic() + timeout
         with self._lock:
             while command_id not in self._results:

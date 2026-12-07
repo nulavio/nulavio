@@ -587,8 +587,8 @@ def refused_folder_message(path: Path) -> str:
         # Settled first, by path: until then the profile's files may be only in the staging folder beside it.
         return (
             f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
-            f"and a protection of it was interrupted: with Nulavio closed, run `nulavio vault status --path {quoted}` "
-            "first, which settles it, then `nulavio profile list` again"
+            f"and a protection may have been interrupted. With Nulavio closed, run `nulavio vault status --path {quoted}` "
+            "first. If it recovers the profile, run `nulavio profile list` again. If it refuses, keep the files in place"
         )
     if state == "unreachable":
         # Something at P cannot be looked at (a protection's volume left mounted with no daemon, ENOTCONN): unmounted

@@ -29,8 +29,8 @@ from pathlib import Path
 IMPACTS = ("low", "moderate", "high", "critical")
 IMPACT_ALIASES = {"medium": "moderate"}  # used in a few 2026 advisories (mfsa2026-63, -86, -94)
 NAME_RE = re.compile(r"^mfsa(\d{4})-(\d{1,4})\.yml\Z")  # "\Z", not "$": "$" also matches before a final line feed
-ID_RE = re.compile(r"^mfsa\d{4}-\d{1,4}$")
-CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
+ID_RE = re.compile(r"^mfsa\d{4}-\d{1,4}\Z")
+CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}\Z")
 KEY_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?: +(.*))?$")
 MONTHS = (
     "january",
@@ -393,7 +393,7 @@ def parse(text: str, name: str) -> Advisory:
         raise MfsaFormatError(f"{name}: 'advisories' must map CVE ids to entries")
     cves = []
     for cve_id, entry in entries.items():
-        if not CVE_RE.match(cve_id) or not isinstance(entry, dict):
+        if not CVE_RE.fullmatch(cve_id) or not isinstance(entry, dict):
             raise MfsaFormatError(f"{name}: unexpected entry {cve_id!r}")
         title = _text(entry.get("title"), f"{cve_id}.title", name)
         description = _text(entry.get("description"), f"{cve_id}.description", name, required=False)

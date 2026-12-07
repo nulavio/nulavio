@@ -582,6 +582,11 @@ const missing = () => {
 const notAProtections = () => {
   throw Object.assign(new Error("a mounted file system is where its files were set aside"), { code: "staging-refused" });
 };
+// Refused although the staged folder's records match this profile's protection: the protected copy cannot be shown to
+// be complete (#1181), so the staged folder may be the only copy that opens.
+const unproven = () => {
+  throw Object.assign(new Error("a folder without a matching completion record"), { code: "staging-unproven" });
+};
 
 const cases = {
   plain: () => launch(),
@@ -639,6 +644,7 @@ const cases = {
   staged_unreadable: () => launch({ staged: "unreadable" }),
   // A folder there that the helper refuses as no protection's (another user's, a mount): said as the others (#1069).
   staged_folder_not_a_protections: () => launch({ staged: true, settle: notAProtections }),
+  staged_folder_unproven: () => launch({ staged: true, settle: unproven }),
   // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
   // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
