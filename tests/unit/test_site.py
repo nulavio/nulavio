@@ -2774,7 +2774,7 @@ class DownloadPagesTest(unittest.TestCase):
         with self.assertRaises(build_site.BuildError):
             build_site.release_values(src)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        readme_block = re.search(r"(?m)^\(d=\$\(mktemp -d\) .*?nulavio\)$", readme, re.S).group(0)
+        readme_block = re.search(r"(?m)^\(d=\$\(mktemp .*?nulavio\)$", readme, re.S).group(0)
         readme_digest = hashlib.sha256((ROOT / build_site.SOURCES_FILE).read_bytes()).hexdigest()
         self.assertIn(f"echo '{readme_digest}  nulavio.sources' | sha256sum --check &&", readme_block)
         readme_block = readme_block.replace("https://nulavio.net/apt/nulavio.sources", on["sources_file"])
@@ -2799,8 +2799,9 @@ class DownloadPagesTest(unittest.TestCase):
                 self.assertNotIn("nulavio.sources", pages["off"][page])
                 self.assertIn("APT", pages["off"][page])  # "not yet: there is no APT repository"
                 on_page = pages["on"][page]
-                # Downloaded as the user, checked as a whole, and only then put where apt reads it.
-                self.assertIn("curl -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources", on_page)
+                # Downloaded as the user, checked as a whole, and only then put where apt reads it; `-q` first, so the
+                # reader's curlrc is not read (#921).
+                self.assertIn("curl -q -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources", on_page)
                 self.assertNotIn("sudo curl", on_page)
                 self.assertIn(on["sources_sha256"], on_page)
                 # #897: the README's steps (#878), with this release's file and digest. The checksum gates the install
@@ -2816,6 +2817,26 @@ class DownloadPagesTest(unittest.TestCase):
                 )
                 self.assertIsNotNone(refresh, readme)
                 self.assertIn(refresh.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
+                # The block is bash (fish refuses its subshell's assignment): the README names the shell next to it, in
+                # the page's words (#921).
+                shell = re.search(
+                    r"(?:Paste the whole block into bash|Cole o bloco inteiro no bash)[^:\n]*? (?:first|antes):",
+                    (ROOT / readme).read_text(encoding="utf-8"),
+                )
+                self.assertIsNotNone(shell, readme)
+                self.assertIn("fish", shell.group(0))
+                self.assertIn(shell.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
+                # Where the folder is made and why, in the README's words: the TMPDIR it avoids is one others can write
+                # without the sticky bit, since /tmp, which has it, is where the folder goes (#921 review).
+                folder = re.search(
+                    r"(?:The steps run in a subshell|Os passos rodam num subshell)[^\n]*? (?:elsewhere|outro lugar)\.",
+                    (ROOT / readme).read_text(encoding="utf-8"),
+                )
+                self.assertIsNotNone(folder, readme)
+                sticky = {"README.md": "other accounts can write without the sticky bit,",
+                          "README.pt-BR.md": "em que outras contas escrevem sem o sticky bit,"}  # fmt: skip
+                self.assertIn(f"`TMPDIR` {sticky[readme]}", folder.group(0))
+                self.assertIn(folder.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
                 self.assertIn("sudo apt remove nulavio\nsudo rm /etc/apt/sources.list.d/nulavio.sources", on_page)
                 self.assertNotIn("apt remove", pages["off"][page])
                 self.assertIn("Ubuntu 24.04", on_page)
@@ -2842,48 +2863,88 @@ class DownloadPagesTest(unittest.TestCase):
         # Only the README's block runs (#878), with this release's file and digest: a changed block fails here before
         # bash sees it (OCR on #914).
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        expected = re.search(r"(?m)^\(d=\$\(mktemp -d\) .*?nulavio\)$", readme, re.S).group(0)
+        expected = re.search(r"(?m)^\(d=\$\(mktemp .*?nulavio\)$", readme, re.S).group(0)
         expected = re.sub(r"[0-9a-f]{64}", on["sources_sha256"], expected)
         expected = expected.replace("https://nulavio.net/apt/nulavio.sources", on["sources_file"])
         # curl and sudo are shell functions, and so are the tools the block needs, which call them by their full
         # path; PATH finds nothing, so not even `command curl` or `command sudo` reaches the real ones, and nothing is
         # run from the temporary folder, which may be mounted noexec (OCR on #914).
         # Made absolute: bash runs in another folder, where a relative PATH entry's tool is not found (OCR on #914).
-        tools = {name: shutil.which(name) for name in ("mktemp", "sha256sum", "cat", "cmp")}
+        tools = {name: shutil.which(name) for name in ("mktemp", "sha256sum", "cat", "cmp", "rm", "mkdir")}
         bash = shutil.which("bash")
         if bash is None or None in tools.values():
             self.skipTest(f"needs bash and {', '.join(tools)}")
         bash = os.path.abspath(bash)
         tools = {name: os.path.abspath(target) for name, target in tools.items()}
 
-        def run(page: str, case: str, body: bytes, curl_ok: bool = True, fail: str = "") -> list[str]:
+        def run(page: str, case: str, body: bytes, curl_ok: bool = True, fail: str = "", tmpdir: str = "tmp",
+                relative: bool = False, curlrc: bool = False, cdpath: bool = False) -> tuple[list[str], int]:  # fmt: skip
             work = self.tmp / f"apt-run-{case}-{page.split('/')[0]}"
-            tmpdir = work / "tmp"
-            tmpdir.mkdir(parents=True)
+            work.mkdir(parents=True)
+            # TMPDIR as the reader set it: a folder of the test's, given as an absolute path unless `relative`. A
+            # relative one is under the reader's folder, where the steps start.
+            (work / tmpdir).mkdir()
             (work / "nulavio.sources").write_text("the reader's own file\n", encoding="ascii")
             served_copy = work / "body"
             served_copy.write_bytes(body)
-            log = work / "sudo.log"
+            log, made, where = work / "sudo.log", work / "made.log", work / "curl.log"
             # The paths reach the fakes through the environment: a TMPDIR with a colon, quotes or non-ASCII letters
             # cannot break them. curl writes the file it would download; sudo records what it was asked to do and
             # checks that the file installed is the one checked.
-            curl = 'cat "$FAKE_BODY" > nulavio.sources' if curl_ok else "return 22"
+            # curl also does what a curlrc's `output-dir` makes it do (curl 8: `-O` writes there), unless `-q` comes
+            # first, which skips the curlrc (#921). It records the folder it ran in.
+            curl = (
+                'local out=.; if [ "$1" != -q ] && [ -n "$FAKE_RC_DIR" ]; then out=$FAKE_RC_DIR; fi; '
+                'pwd -P >> "$FAKE_WHERE"; cat "$FAKE_BODY" > "$out/nulavio.sources"'
+                if curl_ok
+                else "return 22"
+            )
             # sudo fails the command whose arguments start with `fail`: a source apt cannot refresh, or a file it
             # cannot install.
             failing = f'case "$*" in {shlex.quote(fail)}*) return 100;; esac; ' if fail else ""
             sudo = f'echo "$*" >> "$FAKE_LOG"; {failing}if [ "$1" = install ]; then cmp -s "$4" "$FAKE_BODY"; fi'
             fakes = f"curl() {{ {curl}; }}\nsudo() {{ {sudo}; }}\n"
-            fakes += "".join(f'{name}() {{ "$TOOL_{name.upper()}" "$@"; }}\n' for name in tools)
+            fakes += "".join(f'{name}() {{ "$TOOL_{name.upper()}" "$@"; }}\n' for name in tools if name != "mktemp")
+            # mktemp records the folder it made; with `cdpath`, another account that learnt its name makes a folder
+            # of the same name in a CDPATH entry it can write, before the block's `cd` (#921).
+            fakes += (
+                'mktemp() { local d; d=$("$TOOL_MKTEMP" "$@") || return; echo "$d" >> "$FAKE_MADE"; '
+                'if [ -n "$FAKE_CDPATH" ]; then mkdir -p -- "$FAKE_CDPATH/$d"; fi; echo "$d"; }\n'
+            )
             block = re.search(r'id="install-ubuntu-h".*?<code>(.*?)</code>', (out / page).read_text(encoding="utf-8"), re.S)
             self.assertEqual(html_module.unescape(block.group(1)), expected)
-            env = {"PATH": os.devnull, "HOME": str(work), "TMPDIR": str(tmpdir), "LC_ALL": "C",
-                   "FAKE_BODY": str(served_copy), "FAKE_LOG": str(log)}  # fmt: skip
+            env = {"PATH": os.devnull, "HOME": str(work), "TMPDIR": tmpdir if relative else str(work / tmpdir),
+                   "LC_ALL": "C", "FAKE_BODY": str(served_copy), "FAKE_LOG": str(log), "FAKE_MADE": str(made),
+                   "FAKE_WHERE": str(where)}  # fmt: skip
+            if curlrc:
+                (work / "rc").mkdir()
+                (work / "rc" / "nulavio.sources").write_text("the reader's other file\n", encoding="ascii")
+                (work / ".curlrc").write_text(f'output-dir = "{work / "rc"}"\n', encoding="utf-8")
+                env["FAKE_RC_DIR"] = str(work / "rc")
+            if cdpath:
+                (work / "cdpath").mkdir()
+                env["CDPATH"] = env["FAKE_CDPATH"] = str(work / "cdpath")
             env.update({f"TOOL_{name.upper()}": target for name, target in tools.items()})
-            subprocess.run([bash, "--noprofile", "--norc"], input=fakes + expected + "\n", cwd=work, env=env,
-                           capture_output=True, text=True, timeout=60)  # fmt: skip
+            done = subprocess.run([bash, "--noprofile", "--norc"], input=fakes + expected + "\n", cwd=work, env=env,
+                                  capture_output=True, text=True, timeout=60)  # fmt: skip
             # The reader's folder is left alone: the file is fetched into a new one.
             self.assertEqual((work / "nulavio.sources").read_text(encoding="ascii"), "the reader's own file\n")
-            return log.read_text(encoding="ascii").splitlines() if log.exists() else []
+            # One new folder, in /tmp whatever TMPDIR says (a TMPDIR others can write, a relative one that `cd` looks
+            # up in CDPATH or one that reads as an option, #921), the one curl ran in, and gone once the steps end,
+            # whether they succeeded or stopped (#921).
+            folders = [work / line for line in made.read_text(encoding="utf-8").splitlines()]
+            for folder in folders:
+                self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+            self.assertEqual(len(folders), 1, done.stderr)
+            self.assertEqual(folders[0].parent, Path("/tmp"))
+            self.assertFalse(os.path.lexists(folders[0]), "the temporary folder is left behind")
+            if curl_ok:
+                self.assertEqual(where.read_text(encoding="utf-8"), f"{os.path.realpath(folders[0])}\n")
+            if curlrc:
+                self.assertEqual((work / "rc" / "nulavio.sources").read_text(encoding="ascii"), "the reader's other file\n")
+            if cdpath:
+                self.assertEqual([p for p in (work / "cdpath").rglob("*") if p.is_file()], [])
+            return (log.read_text(encoding="ascii").splitlines() if log.exists() else [], done.returncode)
 
         install = "install -m 0644 nulavio.sources /etc/apt/sources.list.d/"
         update = (
@@ -2893,16 +2954,23 @@ class DownloadPagesTest(unittest.TestCase):
         for page in build_site.DOWNLOAD_PAGES:
             with self.subTest(page=page):
                 steps = [install, "apt-get update", update, "apt install nulavio"]
-                self.assertEqual(run(page, "good", served), steps)
+                # The exit status is the chain's: removing the folder on exit changes none of them (#921).
+                self.assertEqual(run(page, "good", served), (steps, 0))
                 # Nothing runs as root, not even the tolerant refresh, unless the file checks out: `|| true` is grouped,
                 # so it forgives that refresh alone.
-                self.assertEqual(run(page, "tampered", served + b"Types: deb\n"), [])
-                self.assertEqual(run(page, "no-download", served, curl_ok=False), [])
-                self.assertEqual(run(page, "no-install", served, fail="install "), [install])
+                self.assertEqual(run(page, "tampered", served + b"Types: deb\n"), ([], 1))
+                self.assertEqual(run(page, "no-download", served, curl_ok=False), ([], 22))
+                self.assertEqual(run(page, "no-install", served, fail="install "), ([install], 100))
                 # A source that fails the full refresh, such as a third party's expired key, does not stop the steps
                 # (#1084); Nulavio's own does (#1084, OCR on #1085).
-                self.assertEqual(run(page, "full-refresh-fails", served, fail="apt-get update"), steps)
-                self.assertEqual(run(page, "nulavio-refresh-fails", served, fail="apt-get -o"), steps[:3])
+                self.assertEqual(run(page, "full-refresh-fails", served, fail="apt-get update"), (steps, 0))
+                self.assertEqual(run(page, "nulavio-refresh-fails", served, fail="apt-get -o"), (steps[:3], 100))
+                # The reader's settings move nothing (#921): a curlrc's `output-dir`, a TMPDIR other accounts can write,
+                # a relative one that reads as an option, and a relative one with a CDPATH entry holding the same name.
+                self.assertEqual(run(page, "curlrc", served, curlrc=True), (steps, 0))
+                self.assertEqual(run(page, "tmpdir-shared", served, tmpdir="shared"), (steps, 0))
+                self.assertEqual(run(page, "tmpdir-option", served, tmpdir="-scratch", relative=True), (steps, 0))
+                self.assertEqual(run(page, "cdpath", served, tmpdir="rel", relative=True, cdpath=True), (steps, 0))
 
     def test_no_flatpak_bundle_is_offered_until_flathub(self):
         # #467: the bundle never updated itself (R75), so the pages offer none until Flathub (#88-#91), tell people who
