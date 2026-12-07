@@ -127,6 +127,11 @@
   gap: var(--space-small);
   margin-block-start: var(--space-large);
 
+  &:has([role="status"]) {
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
   & button {
     margin: 0;
   }
