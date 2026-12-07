@@ -373,7 +373,8 @@ def route_for(agent: dict, host: str | None) -> str | None:
 
 
 def rotate_token(agent_id: str) -> str:
-    """A new token for the agent's configuration; the old one stops working at once."""
+    """A new token for the agent's configuration; the old one stops working at once. A request still open for a
+    session that connected with the old one is closed as expired by its approver at its next look (#817)."""
     token = secrets.token_urlsafe(32)
     _change(agent_id, lambda a: a.__setitem__("token_sha256", _hash(token)))
     paths.write_private_file(token_file(agent_id), token)
@@ -418,11 +419,12 @@ class Approver:
     """Asks the person at the computer. `None` means there is no way to ask (fail closed).
 
     `place`: where the call acts, "" for the agent's AI Workspace or the label of one of the
-    user's own profiles the agent was given.
+    user's own profiles the agent was given. `key_sha256`: the key the calling session connected with, if
+    it has one; a question for it is called off once the agent's key is another (#817).
     """
 
     def ask(self, agent: dict, capability: str, target: str | None, place: str = "",
-            cancel: threading.Event | None = None) -> str | None:  # fmt: skip
+            cancel: threading.Event | None = None, key_sha256: str | None = None) -> str | None:  # fmt: skip
         return None
 
 
@@ -437,12 +439,13 @@ class KDialogApprover(Approver):
         return bool(self.executable) and bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
 
     def ask(self, agent: dict, capability: str, target: str | None, place: str = "",
-            cancel: threading.Event | None = None) -> str | None:  # fmt: skip
+            cancel: threading.Event | None = None, key_sha256: str | None = None) -> str | None:  # fmt: skip
         # Closed as a denial as soon as the call is cancelled (the agent's client went away, #646), the stop is
-        # on, or the agent is paused or revoked, as BrowserApprover does; decide() checks them again after it.
+        # on, the agent is paused or revoked, or the session's key was replaced (#817), as BrowserApprover does;
+        # decide() checks them again after it.
         if not self.available():
             return None
-        if _called_off(agent["id"], cancel):
+        if _called_off(agent["id"], cancel, key_sha256):
             return "deny"
         where = f"in your profile {place}" if place else "in its AI Workspace"
         text = (f"{agent['name']} ({agent['autonomy'].replace('_', ' ')}) wants to: {CAPABILITIES[capability]}"
@@ -459,7 +462,7 @@ class KDialogApprover(Approver):
         deadline = time.monotonic() + self.timeout
         try:
             while True:
-                if _called_off(agent["id"], cancel):
+                if _called_off(agent["id"], cancel, key_sha256):
                     return "deny"
                 left = deadline - time.monotonic()  # after the registry read, which may have taken a while
                 if left <= 0:
@@ -494,11 +497,11 @@ class BrowserApprover(Approver):
         self.on_request = on_request  # told about each request written (the assistant's stream, UX5-C1)
 
     def ask(self, agent: dict, capability: str, target: str | None, place: str = "",
-            cancel: threading.Event | None = None) -> str | None:  # fmt: skip
-        """Denies as soon as the emergency stop is on, the agent is paused or revoked, or the call was
-        cancelled: the request page then closes as expired, and nothing waits for an answer. One called off already
-        is never written, so the person never sees a request that is moot (#764)."""
-        if _called_off(agent["id"], cancel):
+            cancel: threading.Event | None = None, key_sha256: str | None = None) -> str | None:  # fmt: skip
+        """Denies as soon as the emergency stop is on, the agent is paused or revoked, the calling session's key was
+        replaced (#817), or the call was cancelled: the request page then closes as expired, and nothing waits for an
+        answer. One called off already is never written, so the person never sees a request that is moot (#764)."""
+        if _called_off(agent["id"], cancel, key_sha256):
             return "deny"
         folder = requests_dir()
         request_id = secrets.token_hex(8)
@@ -519,11 +522,11 @@ class BrowserApprover(Approver):
                 self.on_request(body)
             deadline = time.monotonic() + self.notice
             while not base.with_suffix(".seen").exists():
-                if _called_off(agent["id"], cancel):
+                if _called_off(agent["id"], cancel, key_sha256):
                     return "deny"
                 if time.monotonic() > deadline:
                     base.with_suffix(".json").unlink(missing_ok=True)
-                    return self.fallback.ask(agent, capability, target, place, cancel)
+                    return self.fallback.ask(agent, capability, target, place, cancel, key_sha256)
                 time.sleep(self.poll)
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
@@ -533,7 +536,7 @@ class BrowserApprover(Approver):
                     if _off(cancel):
                         return "deny"  # cancelled as the person answered (the agent's client went away, #646)
                     return value if value in ("once", "session", "deny") else "deny"
-                if _called_off(agent["id"], cancel):
+                if _called_off(agent["id"], cancel, key_sha256):
                     return "deny"
                 time.sleep(self.poll)
             return "deny"
@@ -549,15 +552,21 @@ def _off(cancel: threading.Event | None) -> bool:
     return (cancel is not None and cancel.is_set()) or stopped()
 
 
-def _called_off(agent_id: str, cancel: threading.Event | None) -> bool:
-    """While a request waits: the call was cancelled, the stop is on, or the agent was paused or revoked."""
+def _called_off(agent_id: str, cancel: threading.Event | None, key_sha256: str | None = None) -> bool:
+    """While a request waits: the call was cancelled, the stop is on, the agent was paused or revoked, or the key the
+    calling session connected with (`key_sha256`, when it has one) was replaced (#817)."""
     if _off(cancel):
         return True
     try:
         agent = load()["agents"].get(agent_id)
     except (OSError, ValueError, RegistryError):
         return True  # the registry cannot be read: fail closed
-    return agent is None or bool(agent.get("revoked") or agent.get("paused"))
+    return agent is None or bool(agent.get("revoked") or agent.get("paused")) or _rekeyed(agent, key_sha256)
+
+
+def _rekeyed(agent: dict, key_sha256: str | None) -> bool:
+    """The session that connected with `key_sha256` holds a key the agent no longer has (audit A11, #817)."""
+    return bool(key_sha256) and not hmac.compare_digest(str(agent.get("token_sha256") or ""), key_sha256)
 
 
 def requests_dir() -> Path:
@@ -610,12 +619,14 @@ def default_approver() -> Approver:
     return BrowserApprover(fallback=kdialog if kdialog.available() else Approver())
 
 
-def _held(agent: dict | None, host: str | None) -> str | None:
-    """Why nothing this agent asks for may happen now, or None."""
+def _held(agent: dict | None, host: str | None, key_sha256: str | None = None) -> str | None:
+    """Why nothing this agent asks for may happen now, or None. `key_sha256`: the calling session's key, if any."""
     if stopped():
         return "stopped"
     if agent is None or agent.get("revoked"):
         return "revoked"
+    if _rekeyed(agent, key_sha256):
+        return "key-replaced"
     if agent.get("paused"):
         return "paused"
     if not in_scope(agent, host):
@@ -624,13 +635,16 @@ def _held(agent: dict | None, host: str | None) -> str | None:
 
 
 def decide(agent_id: str, capability: str, *, host: str | None, target: str | None, session_id: str,
-           approver: Approver, place: str = "", cancel: threading.Event | None = None) -> Decision:  # fmt: skip
-    """The single decision point: stop switch, revocation, site scope, grant/preset, then a prompt if needed.
+           approver: Approver, place: str = "", cancel: threading.Event | None = None,
+           key_sha256: str | None = None) -> Decision:  # fmt: skip
+    """The single decision point: stop switch, revocation, the session's key, site scope, grant/preset, then a
+    prompt if needed. `key_sha256`: the key the calling session connected with, when it has one; another key in the
+    registry refuses the call as "key-replaced" (audit A11), and the approver is given it to call its question off.
 
     A prompt can stay open for minutes, so everything is checked again after the answer: a stop, a pause,
-    a revocation, a smaller site list or a block set meanwhile wins over "allow" (UX5-0)."""
+    a revocation, a key replaced, a smaller site list or a block set meanwhile wins over "allow" (UX5-0, #817)."""
     agent = load()["agents"].get(agent_id)
-    held = _held(agent, host)
+    held = _held(agent, host, key_sha256)
     if held:
         return Decision(False, "block", capability, held)
     scope = (target, place)  # what a request shows: a session answer is for that, not the capability everywhere
@@ -639,13 +653,14 @@ def decide(agent_id: str, capability: str, *, host: str | None, target: str | No
         return Decision(True, mode, capability, source)
     if mode == "block":
         return Decision(False, mode, capability, source)
-    answer = approver.ask(agent, capability, target, place, cancel)
+    answer = approver.ask(agent, capability, target, place, cancel, key_sha256)
     if answer is None:
         return Decision(False, mode, capability, "no-approver")
-    # Whatever the answer: an approver closes its question as a denial when the stop comes on or the agent is paused
-    # or revoked, and the call is told that reason, so the Bridge closes the session on a stop or a revocation.
+    # Whatever the answer: an approver closes its question as a denial when the stop comes on, the agent is paused
+    # or revoked, or the session's key is replaced, and the call is told that reason, so the Bridge closes the session
+    # on a stop, a revocation or a new key; an answer "session" is then never kept for it (#817).
     agent = load()["agents"].get(agent_id)
-    held = _held(agent, host)
+    held = _held(agent, host, key_sha256)
     if held:
         return Decision(False, "block", capability, held)
     if answer in ("once", "session"):

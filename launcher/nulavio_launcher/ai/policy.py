@@ -13,6 +13,7 @@ import ipaddress
 import re
 import socket
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 
 # Capability id -> what the user sees. Each one is checked by a tool (tools.py) before it acts: a capability no
@@ -329,8 +330,11 @@ def local_host(host: str, resolve: bool = True) -> bool:
     return resolve and _resolves_locally(host)
 
 
-def classify_url(url: str, resolve: bool = True) -> Target:
-    """Which capabilities a navigation needs. Refuses what no capability can allow."""
+def classify_url(url: str, resolve: bool | Callable[[str], bool] = True) -> Target:
+    """Which capabilities a navigation needs. Refuses what no capability can allow.
+
+    `resolve`: whether a name that is not local by its text is looked up on this computer, or the lookup to use instead
+    of this process's own (the AI Bridge's, which has a deadline): called with the host, true when it is local."""
     if len(url) > 8192 or any(ch < " " or ch == "\x7f" for ch in url) or url != url.strip():
         # The engine drops some of these and trims others: what is checked must be what is opened.
         raise UrlRefused("the address is too long, or has control characters or spaces around it")
@@ -373,7 +377,7 @@ def classify_url(url: str, resolve: bool = True) -> Target:
             host = ipv4
         local = host == "localhost" or host.endswith(LOCAL_SUFFIXES) or _local_address(host)
         if not local and resolve:
-            local = _resolves_locally(host)
+            local = resolve(host) if callable(resolve) else _resolves_locally(host)
         return Target(url, host, ("local_resources",) if local else ())
     if scheme in INTERNAL_SCHEMES:
         inner = wrapped(url)
