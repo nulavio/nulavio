@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -9,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -596,6 +599,80 @@ class SocialArtTest(unittest.TestCase):
                 self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, before)
                 self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["out"])
 
+    def test_a_rollback_that_fails_keeps_every_old_file(self):
+        # #885: the first file that could not be put back stopped the rollback, and the staging directory,
+        # with the old files still in it, was then deleted. Here the moves fail from a given call on (write
+        # access lost midway), or only the given moves back fail: every old file is either in place or kept
+        # in the directory the error names.
+        names = [f"{fmt}-en.svg" for fmt in build_social.FORMATS]
+        replace = os.replace
+        # Each old file takes two moves (aside, then the new one in), and the moves back come after the
+        # failure: with four old files, the 4th call moves the second new file in, the 5th puts the second old
+        # file back and the 6th the first. Failing from the 4th call on is the issue's probe.
+        cases = {
+            "from the 4th": range(4, 99),
+            "from the 6th": range(6, 99),
+            "from the 8th": range(8, 99),
+            "the 4th and the 5th": {4, 5},
+            "the 4th and the 6th": {4, 6},
+        }
+        for case, failing in cases.items():
+            calls = []
+
+            def fails(source, destination, failing=failing, calls=calls):
+                calls.append(destination)
+                if len(calls) in failing:
+                    raise OSError("write access lost")
+                replace(source, destination)
+
+            with self.subTest(failing=case), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                before = self.old_post(out, names)
+                with (
+                    mock.patch.object(build_social.os, "replace", fails),
+                    self.assertRaisesRegex(OSError, "write access lost") as raised,
+                ):
+                    build_social.write_post({"lang": "en", "title": "New"}, out, svg_only=True)
+                error = raised.exception
+                kept = getattr(error, "kept", None)
+                lost = [name for name in names if not (out / name).exists() or (out / name).read_bytes() != before[name]]
+                self.assertTrue(lost, "the probe must leave some old file out of place")
+                self.assertIsNotNone(kept, error)
+                self.assertIn(str(kept), str(error))
+                for name in lost:
+                    self.assertIn(name, str(error))
+                    self.assertEqual((kept / name).read_bytes(), before[name], name)
+
+    def test_a_failed_rollback_keeps_the_old_files_hidden_beside_the_post(self):
+        names = [f"{fmt}-en.svg" for fmt in build_social.FORMATS]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            before = self.old_post(out, names)
+            replace = os.replace
+            calls = []
+
+            def fails_from_the_fourth(source, destination):
+                calls.append(destination)
+                if len(calls) >= 4:
+                    raise OSError("write access lost")
+                replace(source, destination)
+
+            with (
+                mock.patch.object(build_social.os, "replace", fails_from_the_fourth),
+                self.assertRaises(build_social.NotPutBack) as raised,
+            ):
+                build_social.write_post({"lang": "en", "title": "New"}, out, svg_only=True)
+            kept = raised.exception.kept
+            self.assertEqual(kept.parent.parent, out.resolve())  # in the directory, hidden, beside the post
+            self.assertTrue(kept.parent.name.startswith(".build_social-"))
+            self.assertEqual(sorted(p.name for p in kept.parent.iterdir()), ["old"])  # only what is worth keeping
+            for name in names:
+                there = (kept / name) if (kept / name).exists() else (out / name)
+                self.assertEqual(there.read_bytes(), before[name], name)
+            # A later run is not hindered by what was kept.
+            build_social.write_post({"lang": "en", "title": "Newer"}, out, svg_only=True)
+            self.assertIn("Newer", (out / "16x9-en.svg").read_text(encoding="utf-8"))
+
     def test_two_runs_into_one_directory_are_not_mixed(self):
         names = [f"{fmt}-en.svg" for fmt in build_social.FORMATS]
         with tempfile.TemporaryDirectory() as tmp:
@@ -612,6 +689,185 @@ class SocialArtTest(unittest.TestCase):
             build_social.write_post({"lang": "en", "title": "New"}, out, svg_only=True)
             self.assertIn("New", (out / "16x9-en.svg").read_text(encoding="utf-8"))
             self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(names))  # no lock file, nothing left behind
+
+    def two_runs(self, out: Path, hooks) -> tuple[BaseException | None, object]:
+        """Run A in this thread and B in another, both into `out`, with `hooks(b, events)` patching what
+        each does and when. A cannot move its files in. Returns what A raised and what B returned or raised."""
+        events = {name: threading.Event() for name in ("b_waiting", "go_b", "b_locked", "a_removed")}
+        b_thread_result: dict[str, object] = {}
+
+        def run_b() -> None:
+            try:
+                b_thread_result["value"] = build_social.write_post({"lang": "en", "title": "Run B"}, out)
+            except BaseException as error:  # handed to the test
+                b_thread_result["value"] = error
+
+        b = threading.Thread(target=run_b)
+        replace = os.replace
+
+        def a_cannot_move_in(source, destination):
+            if threading.current_thread() is threading.main_thread():
+                raise OSError("run A cannot move in")
+            replace(source, destination)
+
+        a_error = None
+        with mock.patch.object(build_social.os, "replace", a_cannot_move_in), contextlib.ExitStack() as stack:
+            for patch in hooks(b, events):
+                stack.enter_context(patch)
+            b.start()
+            try:
+                self.assertTrue(events["b_waiting"].wait(10))
+                try:
+                    build_social.write_post({"lang": "en", "title": "Run A"}, out, svg_only=True)
+                except (OSError, ValueError) as error:
+                    a_error = error
+            finally:
+                for event in events.values():  # A is done: nothing is to wait for it any more
+                    event.set()
+                b.join(10)
+        self.assertFalse(b.is_alive())
+        return a_error, b_thread_result["value"]
+
+    def assert_b_published_or_was_refused(self, out: Path, a_error, b_result) -> None:
+        self.assertIsNotNone(a_error)  # A never publishes
+        if isinstance(b_result, BaseException):
+            self.assertIsInstance(b_result, build_social.Busy, repr(b_result))
+            self.assertIn("another run", str(b_result))
+            # Refused, and so nothing of either run is left; a run after both publishes.
+            self.assertFalse(out.exists() and any(out.iterdir()))
+            with mock.patch.object(build_social, "rasterise", lambda source, png: png.write_bytes(b"png")):
+                build_social.write_post({"lang": "en", "title": "Run C"}, out)
+            self.assertIn("Run C", (out / "16x9-en.svg").read_text(encoding="utf-8"))
+        else:
+            self.assertIn("Run B", (out / "16x9-en.svg").read_text(encoding="utf-8"))
+            self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(p.name for p in b_result))
+        self.assertEqual([p.name for p in out.parent.rglob(".build_social-*")], [])
+
+    def test_a_failing_run_removes_no_directory_another_run_holds(self):
+        # #885: B plans while out is absent; A creates out, cannot move its files in, and removes out again,
+        # releasing its lock before that rmdir; B takes the lock in between and then found no out to move into.
+        flock, rmdir = fcntl.flock, os.rmdir
+
+        def hooks(b, events):
+            def b_renders(source: Path, png: Path) -> None:  # B has planned, out was absent
+                if threading.current_thread() is b:
+                    events["b_waiting"].set()
+                    events["go_b"].wait(10)
+                png.write_bytes(b"png")
+
+            def b_locks(fd, operation):
+                if threading.current_thread() is not b or not events["go_b"].is_set():  # a lock taken before B waits
+                    return flock(fd, operation)
+                try:
+                    return flock(fd, operation)
+                finally:  # B tried: A may remove its directory now, then B goes on
+                    events["b_locked"].set()
+                    events["a_removed"].wait(10)
+
+            def a_removes(path, *args, **kwargs):
+                if threading.current_thread() is threading.main_thread() and os.fspath(path) == os.fspath(out):
+                    events["go_b"].set()
+                    events["b_locked"].wait(10)
+                    try:
+                        return rmdir(path, *args, **kwargs)
+                    finally:
+                        events["a_removed"].set()
+                return rmdir(path, *args, **kwargs)
+
+            return (
+                mock.patch.object(build_social, "rasterise", b_renders),
+                mock.patch.object(build_social.fcntl, "flock", b_locks),
+                mock.patch.object(build_social.os, "rmdir", a_removes),
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp).resolve() / "out"
+            a_error, b_result = self.two_runs(out, hooks)
+            self.assert_b_published_or_was_refused(out, a_error, b_result)
+
+    def test_a_failing_run_holds_the_directory_it_made_until_it_has_removed_it(self):
+        # #885: A creates out, cannot move its files in, and removes out again. A run B that starts just before
+        # that rmdir finds out there and locks it: it has to be refused, since A still holds out, rather than
+        # take the lock and lose out to A's rmdir (reviewer's mutation: closing A's locks before the rmdir).
+        replace, rmdir = os.replace, os.rmdir
+        b_result: dict[str, object] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp).resolve() / "out"
+
+            def run_b() -> None:
+                try:
+                    b_result["value"] = build_social.write_post({"lang": "en", "title": "Run B"}, out, svg_only=True)
+                except BaseException as error:  # handed to the test
+                    b_result["value"] = error
+
+            def a_cannot_move(source, destination, *args, **kwargs):
+                if threading.current_thread() is threading.main_thread():
+                    raise OSError(errno.EXDEV, "cannot move", os.fspath(source))
+                return replace(source, destination, *args, **kwargs)
+
+            def b_runs_before_a_removes(path, *args, **kwargs):
+                if threading.current_thread() is threading.main_thread() and os.fspath(path) == os.fspath(out):
+                    b = threading.Thread(target=run_b)
+                    b.start()
+                    b.join(10)
+                return rmdir(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(build_social.os, "replace", a_cannot_move),
+                mock.patch.object(build_social.os, "rmdir", b_runs_before_a_removes),
+                self.assertRaises(OSError),
+            ):
+                build_social.write_post({"lang": "en", "title": "Run A"}, out, svg_only=True)
+            self.assertIsInstance(b_result.get("value"), build_social.Busy)
+            self.assertIn("another run is writing into", str(b_result["value"]))
+            self.assertFalse(out.exists())  # A removed what it made, and B wrote nothing
+
+    def test_a_run_that_finds_its_directory_removed_is_refused(self):
+        # B plans once A has made out and opens it; A then fails and removes out before B's lock is taken. B's
+        # lock is then on a directory that has no name any more: B is refused, not left writing into nothing.
+        flock, replace = fcntl.flock, os.replace
+        events = {name: threading.Event() for name in ("b_waiting", "go_b")}
+        b_result: dict[str, object] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp).resolve() / "out"
+
+            def run_b() -> None:
+                try:
+                    b_result["value"] = build_social.write_post({"lang": "en", "title": "Run B"}, out, svg_only=True)
+                except BaseException as error:  # handed to the test
+                    b_result["value"] = error
+
+            b = threading.Thread(target=run_b)
+
+            def b_locks_late(fd, operation):
+                if threading.current_thread() is b:
+                    events["b_waiting"].set()
+                    events["go_b"].wait(10)
+                return flock(fd, operation)
+
+            def a_starts_b_then_fails(source, destination):
+                if threading.current_thread() is not threading.main_thread():
+                    return replace(source, destination)
+                if not b.is_alive() and "value" not in b_result:  # out exists now: B plans with it there
+                    b.start()
+                    self.assertTrue(events["b_waiting"].wait(10))
+                raise OSError("run A cannot move in")
+
+            a_error = None
+            with (
+                mock.patch.object(build_social.os, "replace", a_starts_b_then_fails),
+                mock.patch.object(build_social.fcntl, "flock", b_locks_late),
+            ):
+                try:
+                    build_social.write_post({"lang": "en", "title": "Run A"}, out, svg_only=True)
+                except (OSError, ValueError) as error:
+                    a_error = error
+                finally:
+                    events["go_b"].set()
+                    b.join(10)
+            self.assertFalse(b.is_alive())
+            self.assertIn("value", b_result)  # B ran
+            self.assert_b_published_or_was_refused(out, a_error, b_result["value"])
 
     def test_a_token_that_is_not_written_as_hex_is_refused(self):
         self.assertEqual(build_social.colour("color.primitive.navy.875"), build_social.CANVAS)
