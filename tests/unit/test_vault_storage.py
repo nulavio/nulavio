@@ -81,6 +81,24 @@ open(store, "w").write(json.dumps(items))
 """
 
 
+def refusing_secret_tool(folder: Path) -> tuple[Path, Path]:
+    """FAKE_SECRET_TOOL, and a secret-tool in front of it that refuses every removal as a locked collection does (#968)."""
+    tool = folder / "secret-tool"
+    tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
+    tool.chmod(0o700)
+    refusing = folder / "secret-tool-refusing"
+    refusing.write_text(
+        f"#!{sys.executable} -I\n"
+        "import os, sys\n"
+        "if sys.argv[1] == 'clear':\n"
+        "    sys.stderr.write('secret-tool: Cannot delete an item in a locked collection\\n')\n"
+        "    sys.exit(1)\n"
+        f"os.execv({str(tool)!r}, [{str(tool)!r}, *sys.argv[1:]])\n"
+    )
+    refusing.chmod(0o700)
+    return tool, refusing
+
+
 def wait_for(predicate, timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1065,6 +1083,24 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(ctx.exception.code, "exists")
         self.assertEqual(keyring.items, {})
         self.assertTrue(box.vault_path.exists())
+
+    def test_a_protection_that_fails_logs_a_computer_login_entry_the_keyring_refuses_to_take_back(self):
+        # #968: secret-tool clear's exit status was not read, so a refused removal went unseen and the #964 clean-up
+        # logged nothing. It is now vault.keyring-left, and the protection's own error is the one raised.
+        prof = profile.create("work")
+        _tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        events: list = []
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(refusing))),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=OSError(errno.ENOSPC, "no space")),
+            mock.patch.object(vault_cli, "log_event", lambda name, **fields: events.append((name, fields))),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed"})])
+        self.assertEqual(len(json.loads(store.read_text())), 1)
 
     def test_nulavio_run_says_a_vault_folder_refused_at_its_second_look_as_at_its_first(self):
         # P.vault put back between is_encrypted() and the look at whether the profile is open.
@@ -6058,6 +6094,26 @@ class EncryptedProfileTest(StorageCase):
             self.assertIn("os_user_protected", profiles.status(prof)["protection"])
             profiles.unlock(prof, keyring=Keyring(str(tool))).lock()
             profiles.lock(prof)
+
+    def test_the_computer_login_is_not_removed_while_the_keyring_refuses_to_remove_its_key(self):
+        # #968: remove-method saved the key file without the method although secret-tool refused to clear its item.
+        # Now nothing changes and the error says why; once the item is gone from the keyring, the removal goes through.
+        tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            prof, _ = self.encrypted_profile(keyring=Keyring(str(tool)))
+            method = next(m for m in profiles.status(prof)["methods"] if m["method"] == "os-keyring")
+            request = {"op": "remove-method", "path": str(prof.path), "current": PASSWORD, "envelope": method["id"]}
+            with mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(refusing))):
+                with self.assertRaises(VaultError) as ctx:
+                    vault_cli.api_request(request)
+                self.assertEqual(ctx.exception.code, "keyring-clear-failed")
+                self.assertIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
+                self.assertEqual(len(json.loads(store.read_text())), 1)
+            store.write_text("[]")  # the item removed by hand: its removal finds nothing, which is no error
+            with mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(tool))):
+                self.assertEqual(vault_cli.api_request(request), {"done": True})
+            self.assertNotIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
 
     def test_status_never_shows_a_copy_that_stood_in_for_a_key_file_cut_short(self):
         # #1048: a vault.json cut short fell back to any vault.json.bak, and `vault status` (the CLI and the helper's,

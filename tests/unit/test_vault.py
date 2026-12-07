@@ -50,7 +50,9 @@ from nulavio_launcher.vault.phone import (
     seal_json,
     unseal,
 )
-from nulavio_launcher.vault.providers import Keyring, add_os_keyring, remove_os_keyring
+from nulavio_launcher import log
+from nulavio_launcher.vault import providers
+from nulavio_launcher.vault.providers import Keyring, add_os_keyring, keyring_attributes, remove_os_keyring
 from phone_reference import PhoneRejected, ReferencePhone, pair
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -86,6 +88,17 @@ with open(os.environ["NV_FAKE_KEYRING_ARGV"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 items = json.load(open(store)) if os.path.exists(store) else []
 cmd, rest = sys.argv[1], sys.argv[2:]
+# NV_FAKE_KEYRING_<COMMAND>: how that command fails ("hang", "refuse") or, for lookup, "other" (another secret).
+mode = os.environ.get("NV_FAKE_KEYRING_" + cmd.upper())
+if mode == "hang":
+    import time
+    time.sleep(60)
+if mode == "refuse":
+    sys.stderr.write("secret-tool: Cannot delete an item in a locked collection\\n\\x1b[2J\\n")
+    sys.exit(1)
+if mode == "other":
+    sys.stdout.write("b3RoZXI=")
+    sys.exit(0)
 if cmd == "store":
     rest = rest[1:]
 attrs = dict(zip(rest[::2], rest[1::2]))
@@ -1792,6 +1805,84 @@ class KeyringTest(VaultTestCase):
         with self.assertRaises(VaultError) as ctx:
             add_os_keyring(vault, Keyring(str(self.dir / "absent")))
         self.assertEqual(ctx.exception.code, "keyring-unavailable")
+
+    # #968: an item stored by add_os_keyring() that ends up in no envelope is taken back; a removal secret-tool
+    # refuses is an error, an item already gone is not.
+
+    def keyring_that(self, **modes: str) -> Keyring:
+        """The fake secret-tool, where each command named in `modes` fails that way ("hang", "refuse", "other")."""
+        if not hasattr(self, "plain_keyring"):
+            self.plain_keyring = self.fake_keyring()
+        env = dict(self.plain_keyring.env, **{f"NV_FAKE_KEYRING_{cmd.upper()}": how for cmd, how in modes.items()})
+        return Keyring(self.plain_keyring.executable, env)
+
+    def items(self) -> list:
+        return json.loads(self.keyring_store.read_text()) if self.keyring_store.exists() else []
+
+    def events(self) -> tuple[list, contextlib.AbstractContextManager]:
+        events: list = []
+        return events, mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields)))
+
+    def test_clearing_an_item_that_is_not_there_is_not_an_error(self):
+        keyring = self.keyring_that()
+        keyring.clear(keyring_attributes("profile", "envelope"))  # secret-tool clear exits 0 when nothing matches
+        self.assertEqual(self.items(), [])
+
+    def test_a_removal_secret_tool_refuses_is_raised_in_one_line_of_printable_characters(self):
+        attributes = keyring_attributes("profile", "envelope")
+        self.keyring_that().store("Nulavio profile key", attributes, b"artificial")
+        with self.assertRaises(VaultError) as ctx:
+            self.keyring_that(clear="refuse").clear(attributes)
+        self.assertEqual(ctx.exception.code, "keyring-clear-failed")
+        self.assertEqual(str(ctx.exception), "secret-tool: Cannot delete an item in a locked collection\\n\\x1b[2J")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_a_read_back_that_fails_takes_back_the_item_it_stored(self):
+        vault, _, _ = self.new_vault()
+        events, logged = self.events()
+        with mock.patch.object(providers, "TIMEOUT", 1), logged, self.assertRaises(VaultError) as ctx:
+            add_os_keyring(vault, self.keyring_that(lookup="hang"))
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-unavailable", "TimeoutExpired"))
+        self.assertEqual(self.items(), [])
+        self.assertEqual(events, [])
+        self.assertEqual(vault.envelopes("os-keyring"), [])
+
+    def test_a_failure_after_the_read_back_takes_back_the_item_too(self):
+        vault, _, _ = self.new_vault()
+        with mock.patch.object(vault, "add_kek", side_effect=VaultError("locked")), self.assertRaises(VaultError) as ctx:
+            add_os_keyring(vault, self.keyring_that())
+        self.assertEqual(ctx.exception.code, "locked")
+        self.assertEqual(self.items(), [])
+
+    def test_a_take_back_the_keyring_refuses_is_logged_and_the_first_error_is_the_one_raised(self):
+        vault, _, _ = self.new_vault()
+        for lookup, raised in (("hang", ("keyring-unavailable", "TimeoutExpired")),
+                               ("other", ("keyring-store-failed", "read-back mismatch"))):  # fmt: skip
+            with self.subTest(lookup=lookup):
+                keyring = self.keyring_that(lookup=lookup, clear="refuse")
+                self.keyring_store.unlink(missing_ok=True)
+                events, logged = self.events()
+                with mock.patch.object(providers, "TIMEOUT", 1), logged, self.assertRaises(VaultError) as ctx:
+                    add_os_keyring(vault, keyring)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), raised)
+                self.assertEqual(len(self.items()), 1)  # left, and said so
+                self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed"})])
+                self.assertEqual(vault.envelopes("os-keyring"), [])
+
+    def test_removing_the_method_is_refused_while_the_keyring_refuses_to_remove_its_item(self):
+        vault, _, _ = self.new_vault()
+        env = add_os_keyring(vault, self.keyring_that())
+        with self.assertRaises(VaultError) as ctx:
+            remove_os_keyring(vault, self.keyring_that(clear="refuse"), env.id)
+        self.assertEqual(ctx.exception.code, "keyring-clear-failed")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_removing_the_method_whose_item_is_already_gone_goes_through(self):
+        vault, _, _ = self.new_vault()
+        env = add_os_keyring(vault, self.keyring_that())
+        self.keyring_store.unlink()  # removed from the keyring by hand
+        remove_os_keyring(vault, self.keyring_that(), env.id)
+        self.assertEqual(vault.envelopes("os-keyring"), [])
 
 
 # #1303: `nulavio vault` prints `code: detail` for a code with no MESSAGES entry; a detail read from the key file or
