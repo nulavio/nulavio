@@ -700,6 +700,34 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertNotIn("useIsolating", chooser)
         self.assertIn("{ entry: visiblePath(entry) }", chooser)
 
+    def test_every_character_that_is_not_printable_in_the_entry_s_path_is_written_out_and_a_backslash_doubled(self):
+        """#1310: past the bidi controls (#1164), a line feed, U+0085 and U+2029 (paragraph separators, which also end
+        Fluent's isolate early), U+2028, C1 controls, non-ASCII spaces and zero-width and other format characters were
+        shown as they are. Both notices now get each character the launcher's printable() writes out
+        (str.isprintable() is false) as `\\uXXXX`, one beyond U+FFFF as `\\u{XXXXX}`, and a backslash doubled, so that
+        the text `\\u202e` in a folder's name is never read as the control. A space, an accented letter, an emoji or
+        another script stays as it is."""
+        shown = (
+            r"/home/me/a\u2028b\u200bc\\d\\u202ee/f\u000ag\u0085h\u009bi\u00adj\u00a0k\ufeffl\u{e0001}m"
+            "/other.plaintext-migrating"
+        )
+        notices = (("staged_file_invisible", "staging-refused"), ("staged_folder_unproven_invisible", "staging-unproven"))
+        for name, kind in notices:
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["dialogs"], [{"headline": f"nulavio-chooser-{kind}-headline", "password": False}], case)
+                entries = [f["args"]["entry"] for f in case["formatted"] if f["id"] == f"nulavio-chooser-{kind}"]
+                self.assertEqual(entries, [shown], case)
+                self.assertEqual([c for c in entries[0] if not c.isprintable()], [], entries)
+        # The text `\u202e` in a name and the control are shown apart (#1164's case writes the control as `\u202e`).
+        self.assertIn(r"\\u202ee/", shown)
+        formatted = self.cases["staged_file_bidi"]["formatted"]
+        bidi = [f["args"]["entry"] for f in formatted if f["id"] == "nulavio-chooser-staging-refused"]
+        self.assertEqual(bidi, [r"/home/me/data\u202eatad/other.plaintext-migrating"])
+        case = self.cases["staged_file_printable"]
+        entries = [f["args"]["entry"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-refused"]
+        self.assertEqual(entries, ["/home/me/caf\u00e9 \U0001f600 \u05d0/other.plaintext-migrating"], case)
+
     def test_every_notice_dialog_is_described_by_its_text_in_both_locales(self):
         """#1146: a notice's text is in the dialog before it opens, so its live region announces nothing, and focus goes
         to "Back": a screen reader that reads the dialog's name and the focused control would not read it. Every notice

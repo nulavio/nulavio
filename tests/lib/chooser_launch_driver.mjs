@@ -395,6 +395,12 @@ const TITLE = `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27103 -parent
 const PERSONAL_LOSSY = "/profiles/personal\uFFFD";
 const RENAMED = "/opt/custom/mybrowser"; // an engine built or installed under another executable name
 const BIDI_PATH = "/home/me/data\u202eatad/other"; // a right-to-left override in the parent folder (#1164)
+// #1310: a line separator, a zero-width space and a backslash in the parent folder, with the text `\u202e` written
+// literally, and other characters that are not printable: a line feed, U+0085, a C1 control, a soft hyphen, a
+// no-break space, a byte order mark and an astral format character (U+E0001 LANGUAGE TAG).
+const INVISIBLE_PATH = "/home/me/a\u2028b\u200bc\\d\\u202ee/f\ng\u0085h\u009bi\u00adj\u00a0k\ufeffl\u{e0001}m/other";
+// What stays as it is: a space, an accented letter, an emoji, a character from another script.
+const PRINTABLE_PATH = "/home/me/caf\u00e9 \u{1f600} \u05d0/other";
 const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
 const PROCESSES_OTHER = () => ({
   comm: "nulavio-bin",
@@ -674,6 +680,10 @@ const cases = {
   // #1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), for both notices.
   staged_file_bidi: () => launch({ staged: "file", path: BIDI_PATH }),
   staged_folder_unproven_bidi: () => launch({ staged: true, settle: unproven, path: BIDI_PATH }),
+  // #1310: every other character that is not printable, and a backslash doubled, for both notices.
+  staged_file_invisible: () => launch({ staged: "file", path: INVISIBLE_PATH }),
+  staged_folder_unproven_invisible: () => launch({ staged: true, settle: unproven, path: INVISIBLE_PATH }),
+  staged_file_printable: () => launch({ staged: "file", path: PRINTABLE_PATH }),
   // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
   // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
