@@ -40,8 +40,9 @@ WHERE = ("url", "dialog.message")  # where an action left the tab, and the dialo
 DOWNLOADS = ("downloads[].file", "downloads[].from", "downloads[].path")
 READ_MAX_CHARS = 100_000  # the most page_read returns of a page's text (its max_chars)
 # The last line of page_read's text when it cut the page at max_chars (#1295): `truncated` was only in its
-# structuredContent, and the text (all the built-in assistant gives the model) read as the whole page. Shorter than the
-# assistant's own TOOL_CUT (#860), so that a result the assistant cuts loses this line whole, never a part of it.
+# structuredContent, and the text (all the built-in assistant gives the model) read as the whole page. Kept shorter than
+# the assistant's own TOOL_CUT (#860): once the assistant ends a result it cuts with that line, which takes its place in
+# the 20,000 characters, a result it cuts loses this line whole, never a part of it.
 READ_CUT = "\n\n[Nulavio: page_read cut the page's text here, at max_chars ({limit:,} characters); the page goes on. {more}]"
 READ_MORE = "page_read returns more of it with a larger max_chars, up to {most:,}."
 READ_MOST = "{most:,} is the most page_read returns."
