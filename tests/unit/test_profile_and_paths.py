@@ -1982,7 +1982,7 @@ class DoctorProfileAccessTest(TempHome):
             for name in subfolders + files:
                 try:
                     st = os.lstat(Path(folder) / name)
-                except PermissionError:  # in a folder of mode 0600, which can be listed but not entered
+                except PermissionError:  # in a folder of mode 0600 or 0400, which can be listed but not entered
                     found[os.path.relpath(Path(folder) / name, self.home)] = None
                     continue
                 found[os.path.relpath(Path(folder) / name, self.home)] = (st.st_mode, st.st_size, st.st_mtime_ns)
@@ -1994,11 +1994,14 @@ class DoctorProfileAccessTest(TempHome):
         return found[0]
 
     def test_a_profile_folder_the_owner_cannot_write_to_or_enter_is_a_fail(self):
-        for folder, value in (
-            (self.prof.path, 0o500),
-            (self.prof.path, 0o600),
-            (self.prof.meta_dir, 0o500),
-            (self.prof.meta_dir, 0o600),
+        # Only what the mode takes away is named: 0500 can still be entered, 0600 cannot (#969 review).
+        for folder, value, missing in (
+            (self.prof.path, 0o500, "write to it"),
+            (self.prof.path, 0o600, "enter it"),
+            (self.prof.path, 0o400, "write to it or enter it"),
+            (self.prof.meta_dir, 0o500, "write to it"),
+            (self.prof.meta_dir, 0o600, "enter it"),
+            (self.prof.meta_dir, 0o400, "write to it or enter it"),
         ):
             with self.subTest(folder=folder.name, mode=oct(value)):
                 self.set_mode(folder, value)
@@ -2011,8 +2014,8 @@ class DoctorProfileAccessTest(TempHome):
                 self.assertEqual(check.status, "fail")
                 self.assertEqual(
                     check.detail,
-                    f"{folder}: mode {value:04o} does not let you write to it or enter it, so `nulavio run` cannot"
-                    f" start this profile; run `chmod 0700 {profile.shell_quoted(folder)}`",
+                    f"{folder}: mode {value:04o} does not let you {missing}, so `nulavio run` cannot start this"
+                    f" profile; run `chmod 0700 {profile.shell_quoted(folder)}`",
                 )
 
     def test_the_chmod_given_is_the_one_that_puts_it_right(self):

@@ -538,11 +538,13 @@ def _owner_access_problem(path: Path, mode: int) -> str | None:
     """A folder of the person's own that they cannot write to or enter: `nulavio run` creates its files there
     (prefs.js, user.js, settings.json and the start page, through a temporary file beside each) and stops with a
     PermissionError (#969). Read from the mode alone: nothing is written to find out. The way back is the mode the
-    launcher gives its folders (I9)."""
-    if mode & 0o300 == 0o300:
+    launcher gives its folders (I9). The detail names only what the mode takes away: at 0500 the folder can still
+    be entered, at 0600 it can still be listed."""
+    missing = [what for bit, what in ((0o200, "write to it"), (0o100, "enter it")) if not mode & bit]
+    if not missing:
         return None
     return (
-        f"{path}: mode {mode:04o} does not let you write to it or enter it, so `nulavio run` cannot start this"
+        f"{path}: mode {mode:04o} does not let you {' or '.join(missing)}, so `nulavio run` cannot start this"
         f" profile; run `chmod 0700 {profile.shell_quoted(path)}`"
     )
 
