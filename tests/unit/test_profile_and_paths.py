@@ -2275,6 +2275,9 @@ class MalformedInputTest(TempHome):
             self.assertOneLineError(said, shown, "rename", f"nulavio vault lock --path {shown}", "'.vault'")
             # A name to rename to is one with nothing of a profile there yet, its protection's staging folder too.
             self.assertIn("no NEW, NEW.vault or NEW.plaintext-migrating exists yet", said)
+            # And what a name NEW may be, with one that is: `Work` would be refused too, and then shown nowhere (#1078).
+            self.assertIn(profile.NAME_RULES, said)
+            self.assertIn("such as work-2", said)
             self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
         for argv in (("profile", "path", "work\n"), ("run", "--dry-run", "--profile", "work\n")):
             with self.subTest(argv=argv):
@@ -2303,12 +2306,49 @@ class MalformedInputTest(TempHome):
     def test_a_refused_folder_is_quoted_as_bash_reads_it_back(self):
         # Round 2 of the #1056 review: a repr pasted into a shell is another path, with a backslash and an "n".
         for name in ("work\n", "it's\n", "a\\b\n", "tab\there\n", "caf\u00e9\n", "raw\udcff\n"):
-            with self.subTest(name=name):
-                path = self.home / name
-                quoted = profile.shell_quoted(path)
-                self.assertNotIn("\n", quoted)
-                said = subprocess.run(["bash", "-c", f"printf %s {quoted}"], capture_output=True, check=True).stdout
-                self.assertEqual(said, os.fsencode(path))
+            # #1078: a Unicode line separator in the parent path (NULAVIO_HOME, XDG_DATA_HOME) is written as its bytes,
+            # so that a reader splitting with str.splitlines() sees one line too.
+            for parent in (self.home, self.home / "a\u2028b\x85c\u2029d"):
+                with self.subTest(name=name, parent=str(parent)):
+                    path = parent / name
+                    quoted = profile.shell_quoted(path)
+                    self.assertNotIn("\n", quoted)
+                    self.assertEqual(len(quoted.splitlines()), 1, quoted)
+                    said = subprocess.run(["bash", "-c", f"printf %s {quoted}"], capture_output=True, check=True).stdout
+                    self.assertEqual(said, os.fsencode(path))
+        self.assertEqual(
+            profile.shell_quoted(Path("/h/a\u2028b\x85c\u2029d")), "$'/h/a\\xe2\\x80\\xa8b\\xc2\\x85c\\xe2\\x80\\xa9d'"
+        )
+
+    def test_a_refused_folder_under_a_unicode_line_separator_is_said_in_one_line(self):
+        # #1078: with U+2028, U+0085 or U+2029 in NULAVIO_HOME or XDG_DATA_HOME, the way back and an entry refused at
+        # P.plaintext-migrating stay one line for str.splitlines(), not only for a split on "\n".
+        for separator in ("\u2028", "\x85", "\u2029"):
+            root = self.home / f"data{separator}home"
+            folder = root / "work\n"
+            vault_folder = root / "work\n.vault"
+            vault_folder.mkdir(mode=0o700, parents=True)
+            with self.subTest(separator=separator, state="vault"):
+                said = "nulavio: " + profile.refused_folder_message(folder)
+                self.assertEqual(len(said.splitlines()), 1, said)
+                self.assertIn("NEW.vault", said)
+            folder.mkdir(mode=0o700)
+            with self.subTest(separator=separator, state="folder"):
+                said = "nulavio: " + profile.refused_folder_message(folder)
+                self.assertEqual(len(said.splitlines()), 1, said)
+                self.assertIn("rename that folder", said)
+            with self.subTest(separator=separator, state="staging"):
+                # What tests/integration/test_vault_profiles.py counts with splitlines() when TMPDIR carries one.
+                said = "nulavio: " + vault_cli.staging_refused(root / "work.plaintext-migrating", "a link")
+                self.assertEqual(len(said.splitlines()), 1, said)
+
+    def test_the_name_a_refused_folder_is_renamed_to_is_said_with_the_rules_and_a_valid_example(self):
+        # #1078: the rules said are the ones the launcher applies, and the example is a name it opens.
+        self.assertEqual(profile.validate_name("work-2"), "work-2")
+        for name in ("Work", "-work", "a" * 33, "", "work_2"):
+            with self.subTest(name=name), self.assertRaises(profile.ProfileError) as refused:
+                profile.validate_name(name)
+            self.assertEqual(str(refused.exception), f"profile names: {profile.NAME_RULES}")
 
     @without_libsodium
     def test_a_refused_name_whose_protection_was_interrupted_is_settled_by_path_first(self):
@@ -2466,6 +2506,9 @@ class MalformedInputTest(TempHome):
                 self.assertOneLineError(
                     said, profile.shell_quoted(folder), profile.shell_quoted(vault_folder), "NEW.vault", "mkdir -m 700 NEW"
                 )
+                self.assertIn("no NEW, NEW.vault or NEW.plaintext-migrating exists yet", said)
+                self.assertIn(profile.NAME_RULES, said)  # #1078
+                self.assertIn("such as work-2", said)
                 self.assertNotIn("vault lock", said)
         failed = [c for c in doctor.check_profiles() if c.status == "fail"]
         self.assertEqual([c.name for c in failed], ["'work\\n'"])
@@ -2873,6 +2916,25 @@ class MalformedInputTest(TempHome):
             code, out, said = self.cli("extensions", "list", "--profile", "work")
         self.assertEqual((code, said), (0, ""))
         self.assertIn("active", out.split())
+
+    def test_run_refuses_a_profile_folder_that_cannot_be_entered_and_gives_the_chmod(self):
+        # #1294: not a bare PermissionError (Python 3.12), nor "does not exist yet; run `nulavio setup`" (newer ones).
+        quoted = profile.shell_quoted(self.prof.path)
+        for value in (0o600, 0o400):
+            with self.subTest(mode=oct(value)):
+                with self.unenterable(value):
+                    code, out, said = self.cli("run", "--dry-run", "--profile", "work")
+                self.assertEqual((code, out), (1, ""), said)
+                self.assertOneLineError(said, f"{quoted}: ", "cannot be entered", f"run `chmod 0700 {quoted}`")
+        code, out, said = self.cli("run", "--dry-run", "--profile", "work")  # after that chmod
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn(str(self.prof.path), shlex.split(out))
+        # As a locked protected profile's folder: it can be entered, so it is not refused here. Preparing writes to
+        # it, which this mode does not allow but root does: that is left out, so the start goes on to the end.
+        with self.unenterable(0o500), mock.patch.object(profile, "prepare_for_launch", return_value=[]):
+            code, out, said = self.cli("run", "--dry-run", "--profile", "work")
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn(str(self.prof.path), shlex.split(out))
 
 
 class OnePasswordDoctorTest(unittest.TestCase):

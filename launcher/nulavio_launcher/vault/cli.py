@@ -18,7 +18,7 @@ from pathlib import Path
 from .. import profile
 from ..log import event as log_event
 from . import profiles, sodium
-from .core import Vault, VaultError, normalize_recovery_code
+from .core import Vault, VaultError, normalize_recovery_code, printable
 from .providers import Keyring, add_os_keyring, remove_os_keyring
 from .storage import REKEY, Container, StorageError, UnsafeStaging, encrypt_existing, rekey_space, tools_available
 
@@ -142,8 +142,8 @@ STAGING_CODES = frozenset({"staging-refused", "staging-unproven"})
 
 
 def staging_refused(entry: str | Path, what: str, code: str = "staging-refused") -> str:
-    """MESSAGES[code] for that entry, as bash reads it back, in one line (#1069)."""
-    return MESSAGES[code].format(entry=profile.shell_quoted(Path(entry)), what=what)
+    """MESSAGES[code] for that entry, as bash reads it back, in one line (#1069, #1140)."""
+    return MESSAGES[code].format(entry=_pasted(entry), what=what)
 
 
 def _as_text(path: str) -> str:
@@ -183,6 +183,19 @@ def read_secret(prompt: str, *, from_stdin: bool, confirm: bool = False) -> str 
     return None
 
 
+def _pasted(path: str | Path) -> str:
+    """A path as bash reads it back (profile.shell_quoted), with what that still leaves unprintable (a C1 control, a
+    line separator, a bidi control) written as its UTF-8 bytes, \\xNN, which `$'...'` reads back the same: one line,
+    no control or escape character (#1140)."""
+    return "".join(c if c.isprintable() else "".join(f"\\x{b:02x}" for b in c.encode()) for c in profile.shell_quoted(Path(path)))
+
+
+def _again(args, prof: profile.Profile) -> str:
+    """The profile as a `nulavio vault` command to paste takes it: --path and its folder when it was chosen so, as
+    target() chooses it (a name given beside --path is not looked at), else its name (#1140)."""
+    return f"--path {_pasted(prof.path)}" if getattr(args, "path", None) else args.name
+
+
 def target(args) -> profile.Profile:
     """A launcher profile by name, or any engine profile directory by --path (e.g. one the browser created)."""
     if getattr(args, "path", None):
@@ -207,9 +220,10 @@ def unlock_for_run(prof: profile.Profile, *, password_stdin: bool = False):
             _err(f"{refusal(exc, exc.code)}; asking for the password instead")
     if "password" not in methods:
         raise VaultError("no-such-method", "unlock with `nulavio vault unlock --recovery`")
-    secret = read_secret(f"Password for profile '{prof.name}'", from_stdin=password_stdin)
+    name = printable(prof.name)
+    secret = read_secret(f"Password for profile '{name}'", from_stdin=password_stdin)
     if secret is None:
-        raise VaultError("cannot-ask", f"profile '{prof.name}' is locked; run `nulavio vault unlock {prof.name}` in a terminal")
+        raise VaultError("cannot-ask", f"profile '{name}' is locked; run `nulavio vault unlock {name}` in a terminal")
     return profiles.unlock(prof, password=secret)
 
 
@@ -257,7 +271,7 @@ def _create(args) -> int:
     prof, code = profiles.create(
         args.name, password=password, keyring=keyring() if args.keyring else None, provider=args.provider
     )
-    print(f"Encrypted profile '{prof.name}' created: {prof.path}")
+    print(f"Encrypted profile '{printable(prof.name)}' created: {printable(str(prof.path))}")
     print("\nRecovery code (shown once; write it down and keep it away from this computer):\n")
     print(f"    {code}\n")
     print("Without your password, keyring or this code the profile cannot be opened. Nulavio has no master key.")
@@ -268,19 +282,19 @@ def _encrypt(args) -> int:
     """Encrypt an existing profile in place (it must be closed)."""
     prof = target(args)
     if profiles.is_encrypted(prof):
-        _err(f"profile '{prof.name}' is already encrypted")
+        _err(f"profile '{printable(prof.name)}' is already encrypted")
         return 1
     if not prof.path.is_dir():
-        _err(f"no profile directory at {prof.path}")
+        _err(f"no profile directory at {printable(str(prof.path))}")
         return 1
     if prof.running_pid():
-        raise profile.ProfileInUse(f"profile '{prof.name}' is open; close it first")
+        raise profile.ProfileInUse(f"profile '{printable(prof.name)}' is open; close it first")
     password = None if args.no_password else read_secret("New profile password", from_stdin=args.password_stdin, confirm=True)
     if not args.no_password and password is None:
         _err("no terminal to ask for a password; use --password-stdin")
         return 1
     code = _protect(prof, password, with_keyring=args.keyring)
-    print(f"Profile '{prof.name}' is now encrypted and locked.")
+    print(f"Profile '{printable(prof.name)}' is now encrypted and locked.")
     print("The old unencrypted files were deleted; on SSDs and in backups, fragments may remain.")
     print(f"\nRecovery code (shown once):\n\n    {code}\n")
     return 0
@@ -343,7 +357,7 @@ def _entry_unused(box: Container, vault: Vault) -> bool:
 def _unlock(args) -> int:
     prof = target(args)
     if not profiles.is_encrypted(prof):
-        _err(f"profile '{prof.name}' is not encrypted")
+        _err(f"profile '{printable(prof.name)}' is not encrypted")
         return 1
     if args.recovery:
         code = read_secret("Recovery code", from_stdin=args.password_stdin)
@@ -351,10 +365,10 @@ def _unlock(args) -> int:
     elif args.keyring:
         vault = profiles.unlock(prof, keyring=keyring())
     else:
-        password = read_secret(f"Password for profile '{prof.name}'", from_stdin=args.password_stdin)
+        password = read_secret(f"Password for profile '{printable(prof.name)}'", from_stdin=args.password_stdin)
         vault = profiles.unlock(prof, password=password or "")
     vault.lock()  # the volume stays mounted; the DEK is not kept by the CLI
-    print(f"Profile '{prof.name}' is unlocked until `nulavio vault lock {prof.name}`.")
+    print(f"Profile '{printable(prof.name)}' is unlocked until `nulavio vault lock {_again(args, prof)}`.")
     if vault.settled:
         print(f"Note: {SETTLED[vault.settled]}.")
     if vault.settle_warning:
@@ -369,7 +383,7 @@ def _lock(args) -> int:
     except profiles.OtherFileSystem as exc:
         _err(str(exc))  # it names what is mounted at the folder, which the code's usual line does not (#1111)
         return 1
-    print(f"Profile '{prof.name}' is locked.")
+    print(f"Profile '{printable(prof.name)}' is locked.")
     return 0
 
 
@@ -405,18 +419,18 @@ def _status(args) -> int:
     for item in items:
         if "error" in item:
             if "entry" in item:
-                print(f"{item['profile']:16} {staging_refused(item['entry'], item['what'], item['error'])}")
+                print(f"{printable(item['profile']):16} {staging_refused(item['entry'], item['what'], item['error'])}")
             else:
-                print(f"{item['profile']:16} {MESSAGES.get(item['error'], item['error'])}")
+                print(f"{printable(item['profile']):16} {MESSAGES.get(item['error'], item['error'])}")
             continue
         if not item["encrypted"]:
-            print(f"{item['profile']:16} not encrypted")
+            print(f"{printable(item['profile']):16} not encrypted")
             continue
         state = "locked" if item["locked"] else "OPEN (no engine running)" if item["open_without_engine"] else "unlocked"
         if item.get("other_mount"):  # #984: another file system at the profile's folder, never read as its volume
             state += ", other mount"
         methods = ", ".join(m["method"] + (" (new, not confirmed)" if m.get("unconfirmed") else "") for m in item["methods"])
-        print(f"{item['profile']:16} {state:26} methods: {methods}   protection: {', '.join(item['protection'])}")
+        print(f"{printable(item['profile']):16} {state:26} methods: {methods}   protection: {', '.join(item['protection'])}")
         key = item.get("key") or {}
         if key.get("last_removal"):  # what a removal left behind, and what ends it (ADR 0015)
             print(f"{'':16} a method was removed or replaced on {key['last_removal'][:10]}; a copy of the key file from before")
@@ -429,7 +443,7 @@ def _change(args) -> int:
     prof = target(args)
     box = profiles.container(prof)
     vault = box.load_vault()
-    current = read_secret(f"Current password or recovery code for '{prof.name}'", from_stdin=args.password_stdin)
+    current = read_secret(f"Current password or recovery code for '{printable(prof.name)}'", from_stdin=args.password_stdin)
     if current is None:
         _err("no way to ask for the current password; use --password-stdin")
         return 1
@@ -484,7 +498,7 @@ def _change(args) -> int:
         if replaced:
             print("The previous recovery code no longer opens this profile through Nulavio; a copy of the")
             print("profile's files made before now can still be opened with it.")
-    print(f"Profile '{prof.name}': {args.vault_cmd.replace('-', ' ')} done.")
+    print(f"Profile '{printable(prof.name)}': {args.vault_cmd.replace('-', ' ')} done.")
     if args.vault_cmd == "remove-method" or replaced:
         print(REMOVAL_NOTE)
     return 0
@@ -503,26 +517,24 @@ def _rekey(args) -> int:
     prof = target(args)
     box = profiles.container(prof)
     if not box.vault_path.exists():
-        _err(f"profile '{prof.name}' is not encrypted")
+        _err(f"profile '{printable(prof.name)}' is not encrypted")
         return 1
     space = rekey_space(box)
-    print(f"A new key for '{prof.name}': the profile's files ({space['size'] / 2**20:.0f} MiB) are copied into a new")
+    print(f"A new key for '{printable(prof.name)}': the profile's files ({space['size'] / 2**20:.0f} MiB) are copied into a new")
     print("encrypted volume, and the old one is deleted. After it, no copy of the key file made before opens")
     print("anything. What stays: the password or recovery code you type now, your computer login and connected")
     print("phones. What goes: every other password, and the recovery code unless it is what you type (make a")
     print("new one right after: `nulavio vault new-recovery-code`).")
-    current = read_secret(f"Current password or recovery code for '{prof.name}'", from_stdin=args.password_stdin)
+    current = read_secret(f"Current password or recovery code for '{printable(prof.name)}'", from_stdin=args.password_stdin)
     if current is None:
         _err("no way to ask for the current password; use --password-stdin")
         return 1
     result = profiles.rekey(prof, current=current, keyring=keyring())
-    print(f"Profile '{prof.name}' has a new key. Still opens it: {_named(result['carried'])}.")
+    print(f"Profile '{printable(prof.name)}' has a new key. Still opens it: {_named(result['carried'])}.")
     if result["dropped"]:
         print(f"No longer opens it: {_named(result['dropped'])}.")
     if not any(m["method"] == "recovery-code" for m in result["carried"]):
-        print(
-            f"It has no recovery code now. Make one: `nulavio vault new-recovery-code {args.name or '--path ' + str(prof.path)}`."
-        )
+        print(f"It has no recovery code now. Make one: `nulavio vault new-recovery-code {_again(args, prof)}`.")
     print("Copies of the profile's encrypted files made before now are still opened by the secrets of then.")
     return 0
 
