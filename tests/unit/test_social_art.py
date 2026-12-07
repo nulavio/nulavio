@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -783,6 +784,43 @@ class SocialArtTest(unittest.TestCase):
             out = Path(tmp).resolve() / "out"
             a_error, b_result = self.two_runs(out, hooks)
             self.assert_b_published_or_was_refused(out, a_error, b_result)
+
+    def test_a_failing_run_holds_the_directory_it_made_until_it_has_removed_it(self):
+        # #885: A creates out, cannot move its files in, and removes out again. A run B that starts just before
+        # that rmdir finds out there and locks it: it has to be refused, since A still holds out, rather than
+        # take the lock and lose out to A's rmdir (reviewer's mutation: closing A's locks before the rmdir).
+        replace, rmdir = os.replace, os.rmdir
+        b_result: dict[str, object] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp).resolve() / "out"
+
+            def run_b() -> None:
+                try:
+                    b_result["value"] = build_social.write_post({"lang": "en", "title": "Run B"}, out, svg_only=True)
+                except BaseException as error:  # handed to the test
+                    b_result["value"] = error
+
+            def a_cannot_move(source, destination, *args, **kwargs):
+                if threading.current_thread() is threading.main_thread():
+                    raise OSError(errno.EXDEV, "cannot move", os.fspath(source))
+                return replace(source, destination, *args, **kwargs)
+
+            def b_runs_before_a_removes(path, *args, **kwargs):
+                if threading.current_thread() is threading.main_thread() and os.fspath(path) == os.fspath(out):
+                    b = threading.Thread(target=run_b)
+                    b.start()
+                    b.join(10)
+                return rmdir(path, *args, **kwargs)
+
+            with (
+                mock.patch.object(build_social.os, "replace", a_cannot_move),
+                mock.patch.object(build_social.os, "rmdir", b_runs_before_a_removes),
+                self.assertRaises(OSError),
+            ):
+                build_social.write_post({"lang": "en", "title": "Run A"}, out, svg_only=True)
+            self.assertIsInstance(b_result.get("value"), build_social.Busy)
+            self.assertIn("another run is writing into", str(b_result["value"]))
+            self.assertFalse(out.exists())  # A removed what it made, and B wrote nothing
 
     def test_a_run_that_finds_its_directory_removed_is_refused(self):
         # B plans once A has made out and opens it; A then fails and removes out before B's lock is taken. B's
