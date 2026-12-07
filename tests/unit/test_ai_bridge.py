@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import queue
 import re
 import select
 import shlex
@@ -1397,7 +1398,7 @@ class AuditTest(Home):
             return connection, commands
 
         first, commands = engine()
-        bridge.workspace = mock.Mock(bidi=first)
+        bridge.workspace = mock.Mock(bidi=first, process=None)
         self.assertFalse(bridge._forms_ever)
         bridge._sync_forms()
         bridge._sync_forms()  # once for the engine, not once a call
@@ -1422,7 +1423,7 @@ class AuditTest(Home):
         # The engine ended behind the Bridge's back (raw automation ended by a pause) and a new one
         # started: it is another connection, and gets its own guard before its first navigation.
         second, commands = engine()
-        bridge.workspace = mock.Mock(bidi=second)
+        bridge.workspace = mock.Mock(bidi=second, process=None)
         bridge.workspace.start.return_value = second
         self.assertIs(bridge.bidi(), second)
         self.assertEqual([m for m, _ in commands if m.startswith("script.")], ["script.addPreloadScript"])
@@ -3103,7 +3104,7 @@ class PageTextMarkedTest(Home):
             (2, {"method": "browsingContext.downloadEnd", "params": {
                 "navigation": "n1", "status": "complete", "filepath": str(self.home / f"{s}.bin")}}),
         ]  # fmt: skip
-        target = mock.Mock(bidi=engine, downloads_dir=self.home / "downloads", uploads=True, uploads_dir=uploads)
+        target = mock.Mock(bidi=engine, process=None, downloads_dir=self.home / "downloads", uploads=True, uploads_dir=uploads)
         target.start.return_value = engine
         bridge.workspace = target
         node = bidi_mod.Node(sharedId="n1", localName="button")
@@ -3231,7 +3232,7 @@ class OpenProfileTest(Home):
 
         engine = mock.Mock(events=[])
         engine.command.side_effect = command
-        target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH))
+        target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH), process=None)
         target.start.return_value = engine
         bridge.profiles["Trabalho"] = target
         bridge.owner["w1"] = "Trabalho"
@@ -3310,7 +3311,7 @@ class OpenProfileTest(Home):
         registry.set_profiles(agent["id"], [])
         workspace = mock.Mock(events=[])
         workspace.command.side_effect = lambda method, *_a, **_k: {"script": "p-2", "intercept": "i-2", "contexts": []}
-        bridge.workspace = mock.Mock(bidi=workspace)
+        bridge.workspace = mock.Mock(bidi=workspace, process=None)
         bridge.workspace.start.return_value = workspace
         listed = bridge.call("tabs_list", {})
         self.assertFalse(listed["isError"], listed)
@@ -3356,7 +3357,7 @@ class OpenProfileTest(Home):
         agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="session")
         workspace = mock.Mock(events=[])
         workspace.command.side_effect = lambda method, *_a, **_k: {"script": "p-2", "intercept": "i-2", "contexts": []}
-        bridge.workspace = mock.Mock(bidi=workspace)
+        bridge.workspace = mock.Mock(bidi=workspace, process=None)
         bridge.workspace.start.return_value = workspace
         self.assertFalse(bridge.call("page_read", {"tab": "w1"})["isError"])
         self.assertEqual(approver.asked, [("multiple_profiles", None)])
@@ -3502,7 +3503,7 @@ class OpenProfileTest(Home):
         agent, bridge, approver, target, _commands = self.opened(level="autonomous", answer="session")
         workspace = mock.Mock(events=[])
         workspace.command.side_effect = lambda method, *_a, **_k: {"script": "p-2", "intercept": "i-2", "contexts": []}
-        bridge.workspace = mock.Mock(bidi=workspace)
+        bridge.workspace = mock.Mock(bidi=workspace, process=None)
         bridge.workspace.start.return_value = workspace
         self.assertFalse(bridge.call("page_read", {"tab": "w1"})["isError"])
         registry.grant(agent["id"], "multiple_profiles", "block")
@@ -3522,7 +3523,7 @@ class OpenProfileTest(Home):
         """The AI Workspace open beside the profile: a second place, which Autonomous asks about (multiple_profiles)."""
         workspace = mock.Mock(events=[])
         workspace.command.side_effect = lambda method, *_a, **_k: {"script": "p-2", "intercept": "i-2", "contexts": []}
-        bridge.workspace = mock.Mock(bidi=workspace)
+        bridge.workspace = mock.Mock(bidi=workspace, process=None)
         bridge.workspace.start.return_value = workspace
 
     def test_a_profiles_tab_asks_nothing_before_a_refusal_no_answer_changes(self):
@@ -4099,7 +4100,7 @@ class LocalRequestsTest(Home):
     def test_the_intercept_follows_the_permission(self):
         agent, bridge = self.bridge("ask")
         connection, commands, handlers = self.engine()
-        bridge.workspace = mock.Mock(bidi=connection)
+        bridge.workspace = mock.Mock(bidi=connection, process=None)
         bridge._sync_network()
         bridge._sync_network()  # once for the engine, not once a call
         self.assertEqual(
@@ -4120,7 +4121,7 @@ class LocalRequestsTest(Home):
         self.assertEqual([m for m, _ in commands].count("network.addIntercept"), 2)
         # A new connection (the engine ended and another started) gets its own, before its first navigation.
         second, commands, _ = self.engine()
-        bridge.workspace = mock.Mock(bidi=second)
+        bridge.workspace = mock.Mock(bidi=second, process=None)
         bridge.workspace.start.return_value = second
         self.assertIs(bridge.bidi(), second)
         self.assertEqual([m for m, _ in commands if m.startswith(("network.", "session."))],
@@ -4271,7 +4272,7 @@ class LocalRequestsTest(Home):
         bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("session"))
         self.addCleanup(bridge.close)
         connection, commands, _ = self.engine()
-        bridge.workspace = mock.Mock(bidi=connection)
+        bridge.workspace = mock.Mock(bidi=connection, process=None)
         shell = bridge._local_path()
         bridge._sync_network()
         self.assertFalse(bridge._request_allowed("http://127.0.0.1:8080/other", label=""))
@@ -4365,7 +4366,7 @@ class LocalRequestsTest(Home):
         self.assertTrue(read()["all"])
         # One that can be neither written nor removed still says "all": the engines that read it are closed, and the
         # next engine is given a new file that says what is allowed now.
-        workspace = mock.Mock(bidi=mock.Mock())
+        workspace = mock.Mock(bidi=mock.Mock(), process=None)
         bridge.workspace = workspace
         registry.grant(agent["id"], "local_resources", "block")
         real_unlink = Path.unlink
@@ -4408,12 +4409,6 @@ class WorkspaceTest(Home):
         class Started(Exception):
             pass
 
-        seen = {}
-
-        def popen(_command, env, **_kwargs):
-            seen.update(env)
-            raise Started
-
         engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")  # the Bridge drives only Nulavio's
         targets = (
             (Workspace("ag-1", engine=engine, headless=True), "ag-1"),
@@ -4424,12 +4419,15 @@ class WorkspaceTest(Home):
         )
         (self.home / "p").mkdir(parents=True)
         for target, marker in targets:
-            seen.clear()
+
+            def popen(_command, env, *, expected=marker, profile_dir=target.profile_dir, **_kwargs):
+                self.assertEqual(env[workspace.WORKSPACE_ENV], expected)
+                user_js = (profile_dir / "user.js").read_text()
+                self.assertIn(f'user_pref("nulavio.ai.workspace", "{expected}");', user_js)
+                raise Started
+
             with mock.patch.object(workspace.subprocess, "Popen", side_effect=popen), self.assertRaises(Started):
                 target.start()
-            self.assertEqual(seen[workspace.WORKSPACE_ENV], marker)
-            user_js = (target.profile_dir / "user.js").read_text()
-            self.assertIn(f'user_pref("nulavio.ai.workspace", "{marker}");', user_js)
         root = Path(__file__).resolve().parents[2]
         shell = (root / "browser" / "shell" / "modules" / "NulavioAI.sys.mjs").read_text(encoding="utf-8")
         self.assertIn(f'const WORKSPACE_ENV = "{workspace.WORKSPACE_ENV}";', shell)
@@ -5049,6 +5047,692 @@ class WorkspaceTest(Home):
         ):
             Workspace("ag-4", engine=firefox, headless=True).start()
 
+    def test_closed_profile_leaves_live_tabs_and_can_be_reopened(self):
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "ask")
+        approver = Approve("once")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+        live = mock.Mock()
+        live.command.return_value = {
+            "contexts": [{"context": "live", "url": "about:blank"}],
+            "script": "guard",
+            "intercept": "network",
+        }
+        bridge.workspace = mock.Mock(bidi=live, process=None, downloads_dir=self.home / "downloads")
+        bridge.workspace.start.return_value = live
+        self.addCleanup(bridge.close)
+        targets = []
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None:
+                return target.bidi
+            targets.append(target)
+            tab = f"work-{len(targets)}"
+            target._write_prefs()
+            (folder / GUARD_READY).touch()
+            target.process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            target.bidi = mock.Mock(disconnected=False)
+
+            def command(method, params, **kwargs):
+                if target.process.poll() is not None or target.bidi.disconnected:
+                    raise bidi_mod.BidiError("disconnected")
+                if method == "browsingContext.create":
+                    return {"context": tab}
+                if method == "browsingContext.getTree":
+                    return {"contexts": [{"context": tab, "url": "about:blank"}]}
+                return {"script": "guard", "intercept": "network"}
+
+            target.bidi.command.side_effect = command
+            return target.bidi
+
+        open_args = {"profile": "Trabalho"}
+        with mock.patch.object(workspace.Workspace, "start", start):
+            before = bridge.call("tab_new", open_args)
+            self.assertFalse(before["isError"], before)
+            old = targets[0]
+            old_bidi = old.bidi
+            bridge.elements["work-1"] = {"e1": "old"}
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+            old.process.poll.return_value = 0  # the last window closed normally
+
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["live"])
+            self.assertNotIn("work-1", bridge.owner)
+            self.assertNotIn("work-1", bridge.elements)
+            self.assertNotIn("Trabalho", bridge._downloads_mode)
+            old_bidi.ws.close.assert_called_once()
+            self.assertEqual((folder / "user.js").read_text(), user_pref)
+            self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+            self.assertFalse((folder / GUARD_READY).exists())
+            profiles = bridge.call("profiles_list", {})["structuredContent"]["profiles"]
+            self.assertIn({"profile": "Trabalho", "open": False}, profiles)
+
+            with mock.patch.object(ProfileTarget, "check", autospec=True, side_effect=ProfileTarget.check) as check:
+                reopened = bridge.call("tab_new", open_args)
+                self.assertFalse(reopened["isError"], reopened)
+                self.assertEqual(reopened["structuredContent"]["tab"], "work-2")
+                check.assert_called_once_with(targets[1])
+
+            # The reader can report the end of the connection before poll reports that the process exited.
+            targets[1].bidi.disconnected = True
+            reopened = bridge.call("tab_new", open_args)
+            self.assertFalse(reopened["isError"], reopened)
+            self.assertEqual(reopened["structuredContent"]["tab"], "work-3")
+            self.assertEqual(approver.asked, [("authenticated_sessions", None)] * 3)
+
+            # If the connection ends during getTree, the list still returns the other engine's tabs.
+            connection = targets[2].bidi
+            command = connection.command.side_effect
+
+            def disconnect_during_tree(method, params, **kwargs):
+                if method == "browsingContext.getTree":
+                    connection.disconnected = True
+                return command(method, params, **kwargs)
+
+            connection.command.side_effect = disconnect_during_tree
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["live"])
+            self.assertNotIn("Trabalho", bridge.profiles)
+
+        local_file = bridge._local_file
+        bridge.close()
+        self.assertFalse(local_file.exists())
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertFalse((folder / GUARD_READY).exists())
+
+    def test_profile_engine_that_exits_during_start_cleans_up(self):
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
+                               engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+        self.addCleanup(target.stop)
+        exited = mock.Mock(returncode=1, **{"poll.return_value": 1, "wait.return_value": 1})
+
+        def popen(*args, **kwargs):
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+            (folder / GUARD_READY).touch()
+            return exited
+
+        with (
+            mock.patch.object(engine, "require_nulavio"),
+            mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+            self.assertRaisesRegex(workspace.WorkspaceError, "engine exited with 1"),
+        ):
+            target.start()
+        self.assertIsNone(target.process)
+        self.assertFalse((folder / "user.js").exists())
+        self.assertFalse((folder / GUARD_READY).exists())
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_a_failed_start_in_a_protected_profile_cleans_up_before_the_lock_goes(self):
+        """#640: a profile engine that exits during its start leaves no temporary prefs, and in a protected profile
+        they go while start() still holds the state lock, so the Vault's auto-lock cannot lock the volume first."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+        from nulavio_launcher.vault.storage import Container, StorageError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
+                               engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+        self.addCleanup(target.stop)
+        exited = mock.Mock(returncode=1, **{"poll.return_value": 1, "wait.return_value": 1})
+
+        def popen(*args, **kwargs):
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+            return exited
+
+        watcher: list[str] = []
+        remove_saved = ProfileTarget._remove_saved
+        state_lock = Container._state_lock
+        taken: list[float | None] = []
+
+        def watched(this):
+            try:
+                with state_lock(box, wait=0):  # the watcher, at any moment the profile is cleaned
+                    watcher.append("could lock")
+            except StorageError as exc:
+                watcher.append(exc.code)
+            remove_saved(this)
+
+        def counted(this, *args, **kwargs):
+            taken.append(kwargs.get("wait"))
+            return state_lock(this, *args, **kwargs)
+
+        with (
+            mock.patch.object(engine, "require_nulavio"),
+            mock.patch.object(Container, "mounted", return_value=True),
+            mock.patch.object(Container, "_state_lock", counted),
+            mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(ProfileTarget, "_remove_saved", watched),
+            self.assertRaisesRegex(workspace.WorkspaceError, "engine exited with 1"),
+        ):
+            target.start()
+        self.assertEqual(watcher, ["busy", "busy"])  # the clean-up before the engine starts, and the one after it failed
+        self.assertEqual(len(taken), 1)  # taken once: never let go between the failed start and its clean-up
+        self.assertFalse((folder / "user.js").exists())
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+        with box._state_lock(wait=0):
+            pass  # released once the start has failed
+
+    def test_a_profile_engine_whose_endpoint_refuses_the_connection_is_not_left_open(self):
+        """#640: the engine wrote its endpoint but the connection to it failed (refused, or a broken handshake). The call
+        says the profile could not be opened, as an error of the call, the profile is not counted as open, and its
+        temporary prefs are gone."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "allow")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        running = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+
+        def popen(*args, **kwargs):
+            (folder / "WebDriverBiDiServer.json").write_text('{"ws_port": 9}')
+            (folder / GUARD_READY).touch()
+            return running
+
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        for failure in (ConnectionRefusedError(111, "Connection refused"), WebSocketError("bad handshake")):
+            with self.subTest(failure=failure):
+                with (
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+                    mock.patch.object(workspace, "Bidi", side_effect=failure),
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("could not start the engine for Trabalho", result["content"][0]["text"])
+                self.assertNotIn("Trabalho", bridge.profiles)
+                profiles = bridge.call("profiles_list", {})["structuredContent"]["profiles"]
+                self.assertIn({"profile": "Trabalho", "open": False}, profiles)
+                self.assertFalse((folder / "user.js").exists())
+                self.assertFalse((folder / GUARD_READY).exists())
+
+    def profile_bridge(self, approver):
+        """A Bridge with a live AI Workspace and the profile "Trabalho", whose engines Workspace.start fakes: each start
+        appends its target to the list returned, its tab is work-<n>, and a command fails as disconnected once that
+        engine's process has exited."""
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "ask")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+        live = mock.Mock()
+        live.command.return_value = {"contexts": [{"context": "live", "url": "about:blank"}], "script": "guard",
+                                     "intercept": "network"}  # fmt: skip
+        bridge.workspace = mock.Mock(bidi=live, process=None, downloads_dir=self.home / "downloads")
+        bridge.workspace.start.return_value = live
+        self.addCleanup(bridge.close)
+        targets: list[ProfileTarget] = []
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None:
+                return target.bidi
+            targets.append(target)
+            tab = f"work-{len(targets)}"
+            target._write_prefs()
+            target.process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            target.bidi = mock.Mock(disconnected=False)
+
+            def command(method, params, **kwargs):
+                if target.process.poll() is not None or target.bidi.disconnected:
+                    raise bidi_mod.BidiError("disconnected")
+                if method == "browsingContext.create":
+                    return {"context": tab}
+                if method == "browsingContext.getTree":
+                    return {"contexts": [{"context": tab, "url": "about:blank"}]}
+                return {"script": "guard", "intercept": "network"}
+
+            target.bidi.command.side_effect = command
+            return target.bidi
+
+        starts = mock.patch.object(Workspace, "start", start)
+        starts.start()
+        self.addCleanup(starts.stop)
+        return bridge, folder, targets
+
+    def test_a_profile_engine_that_closes_while_the_user_answers_is_started_again(self):
+        """#640: the profile's last window closed while the user answered the call's question. The call starts a new
+        engine there, after the profile's checks, instead of using the connection to the one that ended."""
+        approver = Approve("once")
+        bridge, _, targets = self.profile_bridge(approver)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        bridge.elements["work-1"] = {"e1": "old"}
+        approver.meanwhile = lambda: setattr(targets[0].process.poll, "return_value", 0)
+
+        with mock.patch.object(ProfileTarget, "check", autospec=True, side_effect=ProfileTarget.check) as check:
+            reopened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(reopened["isError"], reopened)
+        self.assertEqual(reopened["structuredContent"]["tab"], "work-2")
+        check.assert_called_once_with(targets[1])
+        self.assertEqual(approver.asked, [("authenticated_sessions", None)] * 2)
+        self.assertNotIn("work-1", bridge.owner)
+        self.assertNotIn("work-1", bridge.elements)
+
+    def test_a_profile_engine_that_ends_during_a_call_is_cleaned_up_when_the_call_ends(self):
+        """#640: the engine exited while a call used it, and the call itself went through. Its temporary prefs go when the
+        call ends, not at the agent's next call, and the profile no longer counts as open."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        connection = targets[0].bidi
+        command = connection.command.side_effect
+
+        def ends_after_tree(method, params, **kwargs):
+            result = command(method, params, **kwargs)
+            if method == "browsingContext.getTree":
+                (folder / "prefs.js").write_text(self.ENGINE_PREFS)  # the engine, on its way out
+                targets[0].process.poll.return_value = 0
+            return result
+
+        connection.command.side_effect = ends_after_tree
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertNotIn("work-1", bridge.owner)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_a_profile_another_engine_took_over_is_left_to_it(self):
+        """#640: the agent's engine ended and another one started in the profile before the Bridge saw it (`nulavio run
+        --allow-weakened`, another Firefox). stop() leaves that engine's files as they are, user.js too: the next agent
+        session in the profile clears them (R36)."""
+        from nulavio_launcher import profile
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        written = (folder / "user.js").read_text()
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        with mock.patch.object(Workspace, "stop"), mock.patch.object(profile.Profile, "running_pid", return_value=4242):
+            target.stop()
+        self.assertEqual((folder / "user.js").read_text(), written)
+        self.assertEqual((folder / "prefs.js").read_text(), self.ENGINE_PREFS)
+        self.assertFalse(target.wrote_prefs)
+
+    def test_a_profile_whose_stop_fails_still_loses_its_tabs_and_elements(self):
+        """#640: the Bridge forgets a closed profile's tabs, element handles and download mode before it stops the
+        engine, so a stop that fails leaves no handle of that engine for a later call to use."""
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        target = mock.Mock()
+        target.stop.side_effect = ProcessLookupError(3, "No such process")
+        bridge.profiles["Trabalho"] = target
+        bridge.owner.update({"w1": "Trabalho", "live": ""})
+        bridge.elements["w1"] = {"e1": "old"}
+        bridge._downloads_mode["Trabalho"] = False
+        with self.assertRaises(ProcessLookupError):
+            bridge._close_profile("Trabalho")
+        self.assertEqual(bridge.owner, {"live": ""})
+        self.assertNotIn("w1", bridge.elements)
+        self.assertNotIn("Trabalho", bridge._downloads_mode)
+        self.assertNotIn("Trabalho", bridge.profiles)
+
+    def test_a_paused_agents_profile_whose_engine_closed_is_cleaned_up_at_its_next_call(self):
+        """#640: the user paused the agent and then closed the profile's window. The agent's next call is refused, and
+        the engine that ended is still stopped and its temporary prefs removed, without waiting for a resume."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        bridge.elements["work-1"] = {"e1": "old"}
+        registry.pause(bridge.agent_id, True)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        targets[0].process.poll.return_value = 0
+
+        refused = bridge.call("tabs_list", {})
+        self.assertTrue(refused["isError"], refused)
+        self.assertIn("paused", refused["content"][0]["text"])
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertNotIn("work-1", bridge.owner)
+        self.assertNotIn("work-1", bridge.elements)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_a_profile_engine_that_ends_while_the_call_syncs_it_is_cleaned_up_when_the_call_ends(self):
+        """#640: the engine ended as the call set its downloads up, before the tool ran. The call fails, and the profile
+        is closed when it ends, like an engine that ends during the tool itself."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        connection = targets[0].bidi
+        command = connection.command.side_effect
+
+        def ends_on_downloads(method, params, **kwargs):
+            if method == "browser.setDownloadBehavior":
+                (folder / "prefs.js").write_text(self.ENGINE_PREFS)  # the engine, on its way out
+                targets[0].process.poll.return_value = 0
+            return command(method, params, **kwargs)
+
+        connection.command.side_effect = ends_on_downloads
+        bridge._downloads_mode.clear()  # the next call sets every engine's downloads again
+        failed = bridge.call("tabs_list", {})
+        self.assertTrue(failed["isError"], failed)
+        self.assertIn("disconnected", failed["content"][0]["text"])
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_a_profile_closed_by_the_end_while_the_tabs_are_listed_is_skipped(self):
+        """#640: end() closed the session's engines on the server's thread while tabs_list went through them. The profile
+        it closed has no connection left, and the list goes on without it."""
+        bridge, _, _ = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        live = bridge.workspace.bidi
+
+        def end_during_tree(method, params, **kwargs):
+            if method == "browsingContext.getTree":
+                bridge.end()
+            return {"contexts": [{"context": "live", "url": "about:blank"}], "script": "guard", "intercept": "network"}
+
+        live.command.side_effect = end_during_tree
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["live"])
+
+    def test_a_profile_engine_error_that_is_not_its_end_leaves_the_profile_open(self):
+        """#640: only a connection that has ended closes the profile. Another error of the engine (a timeout), or one
+        said to be a disconnection while the connection is still open, fails the call and leaves the profile open."""
+        bridge, _, targets = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        connection = targets[0].bidi
+        command = connection.command.side_effect
+        for error in ("timeout", "disconnected"):
+            with self.subTest(error=error):
+
+                def fails_on_tree(method, params, *, error=error, **kwargs):
+                    if method == "browsingContext.getTree":
+                        raise bidi_mod.BidiError(error)
+                    return command(method, params, **kwargs)
+
+                connection.command.side_effect = fails_on_tree
+                listed = bridge.call("tabs_list", {})
+                self.assertTrue(listed["isError"], listed)
+                self.assertIn(f"Browser error: {error}", listed["content"][0]["text"])
+                self.assertIs(bridge.profiles.get("Trabalho"), targets[0])
+                self.assertIs(targets[0].bidi, connection)
+        self.assertEqual(len(targets), 1)
+
+    @staticmethod
+    def fake_workspace_start(started: list[tuple[Workspace, mock.Mock]]):
+        """A Workspace.start that gives each new engine one tab, ws-1, ws-2...: (workspace, connection) go in `started`."""
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None:
+                return target.bidi
+            tab = f"ws-{len(started) + 1}"
+            connection = mock.Mock(disconnected=False, events=[])
+
+            def command(method, params, **kwargs):
+                if connection.disconnected:
+                    raise bidi_mod.BidiError("disconnected")
+                if method == "browsingContext.create":
+                    return {"context": tab}
+                if method == "browsingContext.getTree":
+                    return {"contexts": [{"context": tab, "url": "about:blank"}]}
+                return {"script": "guard", "intercept": "network"}
+
+            connection.command.side_effect = command
+            target.process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            target.bidi = connection
+            started.append((target, connection))
+            return connection
+
+        return start
+
+    def test_an_ai_workspace_engine_that_closes_is_started_again(self):
+        """#640: the agent's AI Workspace window closed (or its engine crashed). Its tabs and element ids are forgotten,
+        and the next call that needs the workspace starts a new engine in it, instead of failing as disconnected for the
+        rest of the session. The same when its connection ends while the tabs are listed."""
+        agent, _ = registry.add("ws", "other", "autonomous")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        started: list[tuple[Workspace, mock.Mock]] = []
+
+        with mock.patch.object(Workspace, "start", self.fake_workspace_start(started)):
+            opened = bridge.call("tab_new", {})
+            self.assertFalse(opened["isError"], opened)
+            self.assertEqual(opened["structuredContent"]["tab"], "ws-1")
+            bridge.elements["ws-1"] = {"e1": "old"}
+            workspace, first = started[0]
+            workspace.process.poll.return_value = 0  # the window closed
+            first.disconnected = True
+
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual([t["tab"] for t in listed["structuredContent"]["tabs"]], ["ws-2"])
+            self.assertIs(started[1][0], workspace)  # the same workspace, folders and all, with a new engine
+            self.assertNotIn("ws-1", bridge.owner)
+            self.assertNotIn("ws-1", bridge.elements)
+            first.ws.close.assert_called_once()
+            stale = bridge.call("page_read", {"tab": "ws-1"})
+            self.assertTrue(stale["isError"], stale)
+            self.assertIn("no tab ws-1", stale["content"][0]["text"])
+
+            # Its connection ends during getTree: the list is empty, not an error, and the next call starts it again.
+            second = started[1][1]
+            command = second.command.side_effect
+
+            def disconnect_during_tree(method, params, **kwargs):
+                if method == "browsingContext.getTree":
+                    second.disconnected = True
+                return command(method, params, **kwargs)
+
+            second.command.side_effect = disconnect_during_tree
+            listed = bridge.call("tabs_list", {})
+            self.assertFalse(listed["isError"], listed)
+            self.assertEqual(listed["structuredContent"]["tabs"], [])
+            self.assertIsNone(workspace.bidi)
+            opened = bridge.call("tab_new", {})
+            self.assertFalse(opened["isError"], opened)
+            self.assertEqual(opened["structuredContent"]["tab"], "ws-3")
+        self.assertTrue(workspace.dir.exists())
+
+    def test_a_disposable_ai_workspace_keeps_its_folder_and_download_mode_across_a_new_engine(self):
+        """#640: the engine that starts again in a disposable AI Workspace finds the files the agent downloaded and the
+        ones the user put there for it, and is told again that downloads are refused."""
+        for mode in ("block", "ask"):
+            with self.subTest(files=mode):
+                agent, _ = registry.add(f"ws-{mode}", "other", "autonomous", disposable=True)
+                registry.grant(agent["id"], "files", mode)
+                bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+                self.addCleanup(bridge.close)
+                started: list[tuple[Workspace, mock.Mock]] = []
+                with mock.patch.object(Workspace, "start", self.fake_workspace_start(started)):
+                    denied = mock.call("browser.setDownloadBehavior", {"downloadBehavior": {"type": "denied"}})
+                    for name in ("tab_new", "tabs_list"):  # a call sets the downloads of the engines already running
+                        result = bridge.call(name, {})
+                        self.assertFalse(result["isError"], result)
+                    workspace, first = started[0]
+                    self.assertTrue(workspace.disposable)
+                    self.assertIn(denied, first.command.call_args_list)
+                    kept = [workspace.downloads_dir / "report.pdf", workspace.uploads_dir / "form.txt"]
+                    for path in kept:
+                        path.write_text("kept")
+                    workspace.process.poll.return_value = 0  # the window closed
+                    first.disconnected = True
+
+                    for _ in range(2):  # the first starts the new engine, the second sets its downloads
+                        listed = bridge.call("tabs_list", {})
+                        self.assertFalse(listed["isError"], listed)
+                    self.assertEqual(len(started), 2)
+                    self.assertIs(started[1][0], workspace)
+                    for path in kept:
+                        self.assertEqual(path.read_text(), "kept")
+                    self.assertIn(denied, started[1][1].command.call_args_list)
+                bridge.close()
+                self.assertFalse(workspace.dir.exists())  # the session's end removes it
+
+    def ai_workspace_start_that_times_out(self, started: list[tuple[Workspace, mock.Mock]], *, after: int):
+        """A Workspace.start that starts `after` engines (fake_workspace_start), then runs the real start() with an
+        engine whose automation endpoint never comes up."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        fake, real = self.fake_workspace_start(started), Workspace.start
+        timed_out: list[mock.Mock] = []
+
+        def start(target, timeout=60.0):
+            if target.bidi is not None or len(started) < after:
+                return fake(target, timeout)
+            target.engine = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+            process = mock.Mock(**{"poll.return_value": None, "wait.return_value": 0})
+            timed_out.append(process)
+            with (
+                mock.patch.object(engine, "require_nulavio"),
+                mock.patch.object(workspace_mod.subprocess, "Popen", return_value=process),
+            ):
+                return real(target, timeout=0)
+
+        return start, timed_out
+
+    def test_an_ai_workspace_engine_that_does_not_start_again_keeps_the_folder_until_the_session_ends(self):
+        """#640: the new engine of a disposable AI Workspace did not start in time. That engine is stopped, the call
+        fails, and the workspace's folder, with its files, stays the agent's until the session ends."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        started: list[tuple[Workspace, mock.Mock]] = []
+        start, timed_out = self.ai_workspace_start_that_times_out(started, after=1)
+        with mock.patch.object(Workspace, "start", start):
+            opened = bridge.call("tab_new", {})
+            self.assertFalse(opened["isError"], opened)
+            workspace, first = started[0]
+            kept = [workspace.downloads_dir / "report.pdf", workspace.uploads_dir / "form.txt"]
+            for path in kept:
+                path.write_text("kept")
+            workspace.process.poll.return_value = 0  # the window closed
+            first.disconnected = True
+
+            failed = bridge.call("tab_new", {})
+            self.assertTrue(failed["isError"], failed)
+            self.assertIn("did not start", failed["content"][0]["text"])
+            self.assertEqual(len(timed_out), 1)
+            self.assertIs(bridge.workspace, workspace)
+            self.assertIsNone(workspace.bidi)
+            self.assertIsNone(workspace.process)  # the engine that did not start was stopped
+            for path in kept:
+                self.assertEqual(path.read_text(), "kept")
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+
+    def test_an_ai_workspace_whose_first_engine_does_not_start_leaves_no_folder_after_the_session(self):
+        """#640: the first engine of a disposable AI Workspace did not start in time. Its folder goes when the session
+        ends."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        start, timed_out = self.ai_workspace_start_that_times_out([], after=0)
+        with mock.patch.object(Workspace, "start", start):
+            failed = bridge.call("tab_new", {})
+        self.assertTrue(failed["isError"], failed)
+        self.assertIn("did not start", failed["content"][0]["text"])
+        self.assertEqual(len(timed_out), 1)
+        workspace = bridge.workspace
+        self.assertTrue(workspace.disposable)
+        self.assertIsNone(workspace.process)
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+
+    def test_a_second_stop_leaves_the_lines_of_a_later_session(self):
+        """#640: a target stopped twice (a failed start, then the Bridge's close) cleans the profile once. The second
+        stop leaves the lines another session wrote there since (#887)."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        with mock.patch.object(Workspace, "stop"):
+            target.stop()
+            self.assertFalse((folder / "user.js").exists())
+            ProfileTarget("ag-2", "Trabalho", folder, downloads_dir=self.home / "dl")._write_prefs()
+            written = (folder / "user.js").read_text()
+            target.stop()
+        self.assertEqual((folder / "user.js").read_text(), written)
+
+    def test_a_profile_whose_engine_lock_cannot_be_read_is_left_as_it_is(self):
+        """#640: stop() cannot tell whether another engine took the profile over (its lock cannot be read), so it leaves
+        the files as they are, as for one that did; the next agent session clears them (R36)."""
+        from nulavio_launcher import profile
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        written = (folder / "user.js").read_text()
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+
+        def running_pid(_profile, *, strict=False):
+            if strict:
+                raise PermissionError(13, "Permission denied")
+            return None  # what a lenient look says of a lock it cannot read
+
+        with mock.patch.object(Workspace, "stop"), mock.patch.object(profile.Profile, "running_pid", running_pid):
+            target.stop()
+        self.assertEqual((folder / "user.js").read_text(), written)
+        self.assertEqual((folder / "prefs.js").read_text(), self.ENGINE_PREFS)
+
+    def test_two_stops_of_one_target_run_one_after_the_other(self):
+        """#640: a failed start and the Bridge's shutdown can stop the same target at once. The second waits for the
+        first, then finds nothing left to clean."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        inside, release = threading.Event(), threading.Event()
+        entered: list[str] = []
+
+        def engine_stop(_target):
+            entered.append(threading.current_thread().name)
+            inside.set()
+            release.wait(10)
+
+        with mock.patch.object(Workspace, "stop", engine_stop):
+            first = threading.Thread(target=target.stop, name="first")
+            first.start()
+            self.assertTrue(inside.wait(10))
+            second = threading.Thread(target=target.stop, name="second")
+            second.start()
+            second.join(0.5)
+            self.assertEqual(entered, ["first"])  # the second stop waits while the first one runs
+            release.set()
+            first.join(10)
+            second.join(10)
+        self.assertEqual(entered, ["first", "second"])
+        self.assertFalse((folder / "user.js").exists())
+
     def test_disposable_workspace_is_deleted(self):
         ws = Workspace("ag-2", disposable=True, engine=mock.Mock(path=Path("/x")))
         self.assertTrue(ws.dir.exists())
@@ -5094,6 +5778,57 @@ class BidiEventsTest(unittest.TestCase):
         self.assertTrue(done.wait(5))
         self.assertEqual(seen, [0, 1, 2])
         self.assertEqual([e["method"] for _, e in connection.events], ["browsingContext.userPromptOpened"])
+
+    class Socket:
+        """A connection that answers session.new with `session`, and whose other sends fail with `send_error`."""
+
+        made: ClassVar[list] = []
+        session: ClassVar[dict] = {"type": "success", "result": {}}
+        send_error: ClassVar[OSError | None] = None
+
+        def __init__(self, *_a, **_k):
+            self.queue: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+            self.closed = False
+            self.made.append(self)
+
+        def send_text(self, text):
+            sent = json.loads(text)
+            if sent["method"] == "session.new":
+                self.queue.put(json.dumps({**self.session, "id": sent["id"]}))
+            elif self.send_error is not None:
+                raise self.send_error
+
+        def recv_text(self):
+            text = self.queue.get()
+            if text is None:
+                raise bidi_mod.ConnectionClosed("closed")
+            return text
+
+        def close(self):
+            self.closed = True
+            self.queue.put(None)
+
+    def test_a_command_that_cannot_be_sent_ends_the_connection(self):
+        """#640: a send that fails (the engine closed its end) is a disconnection, which the Bridge reaps, not an error
+        that leaves the connection looking open."""
+        socket_class = type("Socket", (self.Socket,), {"made": [], "send_error": BrokenPipeError(32, "Broken pipe")})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        self.assertFalse(connection.disconnected)
+        with self.assertRaises(bidi_mod.BidiError) as caught:
+            connection.command("browsingContext.getTree", {"maxDepth": 0})
+        self.assertEqual(caught.exception.error, "disconnected")
+        self.assertTrue(connection.disconnected)
+
+    def test_a_session_the_engine_refuses_closes_its_connection(self):
+        """#640: session.new refused (an engine still shutting down): the connection made for it is closed."""
+        refused = {"type": "error", "error": "session not created", "message": "Maximum number of active sessions"}
+        socket_class = type("Socket", (self.Socket,), {"made": [], "session": refused})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class), self.assertRaises(bidi_mod.BidiError) as caught:
+            bidi_mod.Bidi(9)
+        self.assertEqual(caught.exception.error, "session not created")
+        self.assertEqual([s.closed for s in socket_class.made], [True])
 
 
 class WebSocketTest(unittest.TestCase):
@@ -5773,7 +6508,7 @@ class DisconnectTest(Home):
         agent, _ = registry.add("o", "other", "autonomous")
         registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": "/home/u/.nulavio/p1"}])
         bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
-        bridge.workspace = mock.Mock(bidi=mock.Mock(), downloads_dir=self.home / "downloads")
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
         bridge._cancel = threading.Event()
         bridge._cancel.set()  # cancelled once its permissions were checked, before the profile's engine started
         target = mock.Mock(bidi=None)
@@ -6471,7 +7206,7 @@ class DisconnectTest(Home):
         agent, _ = registry.add("t", "other", "autonomous")
         registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": "/home/u/.nulavio/p1"}])
         bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
-        bridge.workspace = mock.Mock(bidi=mock.Mock(), downloads_dir=self.home / "downloads")
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
         target = mock.Mock(bidi=None)
 
         def start(*_a, **_k):
@@ -6498,7 +7233,7 @@ class DisconnectTest(Home):
         before the launch. Then another bridge opens the same profile if this engine was stopped (its lines and
         GUARD_READY), and the start returns an engine."""
         bridge = tools.Bridge(agent_id, "s-1", approver=registry.Approver())
-        bridge.workspace = mock.Mock(bidi=mock.Mock(), downloads_dir=self.home / "downloads")
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
         stops: list[int] = []
 
         class Counted(ProfileTarget):
