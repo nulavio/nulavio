@@ -122,11 +122,18 @@ globalThis.ChromeUtils = {
 };
 
 // What the receiving engine shows of its windows: one open window whose tab strip the arrival tracking listens to.
+// tabOpen: the TabOpen listeners it holds, so that a case can open the routed tab (arrivedBy, the band's notice).
+const tabOpen = new Set();
 const tabStrip = {
-  addEventListener(type) {
+  addEventListener(type, listener) {
     state.listened.push(type);
+    if (type === "TabOpen") {
+      tabOpen.add(listener);
+    }
   },
-  removeEventListener() {},
+  removeEventListener(type, listener) {
+    tabOpen.delete(listener);
+  },
 };
 const windows = [{ closed: false, gBrowser: { tabContainer: tabStrip } }];
 
@@ -253,6 +260,8 @@ globalThis.WebExtensionPolicy = { getByID: () => ({ getURL: page => `moz-extensi
 
 globalThis.Services = {
   io: { newURI: uri },
+  // This instance's profile folder, as the new tab's "Você está em" line reads its protection (NulavioProfiles.here).
+  dirsvc: { get: () => ({ path: service.currentProfile.path }) },
   eTLD: { getBaseDomainFromHost: host => host.split(".").slice(-2).join(".") },
   uriFixup: { FIXUP_FLAG_FIX_SCHEME_TYPOS: 0, getFixupURIInfo: value => ({ preferredURI: uri(value) }) },
   prefs: {
@@ -326,7 +335,14 @@ if (source.split(routerImport).length !== 2) {
 }
 const routerUrl = pathToFileURL(process.argv[3]).href;
 const loaded = source.replace(routerImport, `from ${JSON.stringify(routerUrl)}`);
-const { ROUTED_FLAG, ROUTE_BY_FLAG } = await import(routerUrl);
+const router = await import(routerUrl);
+const { ROUTED_FLAG, ROUTE_BY_FLAG } = router;
+// What NulavioProfiles reads of the router for the new tab's "Você está em" line (here()): the real module's.
+for (const name of ["ENABLED_PREF", "RULES_PREF", "parseRules", "normalizeHost", "namesProfile"]) {
+  if (name in router) {
+    stand[name] = router[name];
+  }
+}
 console.error = (...args) => {
   state.logged.push(args.map(a => a?.code ?? String(a)).join(" "));
 };
@@ -422,9 +438,9 @@ async function openIn(profileId, url, conditions = {}, path = undefined) {
 }
 
 /** A navigation typed in the address bar that the rule sends to the other profile, in the given conditions. */
-async function routed(conditions = {}) {
+async function routed(conditions = {}, url = "https://bank.example/page") {
   reset(conditions);
-  const taken = NulavioRouting.routeNavigation({ url: "https://bank.example/page" });
+  const taken = NulavioRouting.routeNavigation({ url });
   for (let i = 0; i < 20; i++) {
     await flush();
   }
@@ -742,6 +758,50 @@ results.listed = {
   // Replaced between the Vault's own read of the profile and the list's.
   status_replaced_meanwhile: await vault({}, V => withList([NEW], () => V.status(2, PROFILE))),
   status_listed: await vault({}, V => withList([OTHER], () => V.status(2, PROFILE))),
+};
+// #1128: this profile (1, /profiles/current) got the id of a deleted profile that a rule still names. bank.example's rule
+// was made for that deleted profile (its directory); mail.example's for this one; news.example's was stored before
+// #1105, with no directory, and names whichever profile has the id, as before. ask.example's is an "ask" rule made for
+// the deleted profile.
+const HEIR_RULES = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "open-in", profileId: 1, profilePath: "/profiles/deleted" },
+  { id: "mail", match: "host", value: "mail.example", action: "open-in", profileId: 1, profilePath: "/profiles/current" },
+  { id: "news", match: "host", value: "news.example", action: "open-in", profileId: 1 },
+  { id: "ask", match: "host", value: "ask.example", action: "ask", profileId: 1, profilePath: "/profiles/deleted" },
+]);
+/** The rule the band credits (NulavioRouting.arrivedBy) for a tab that a routed command line opened here with this link. */
+function arrivedBy(url) {
+  reset({ rules: HEIR_RULES });
+  tabOpen.clear();
+  NulavioRouting.handleCommandLine(commandLine([`--${ROUTED_FLAG}`, "-new-tab", url]));
+  const browser = { currentURI: { spec: url } };
+  for (const listener of [...tabOpen]) {
+    listener({ target: { linkedBrowser: browser } });
+  }
+  return NulavioRouting.arrivedBy(browser);
+}
+/** The new tab's "Você está em" line (NulavioProfiles.here): the rules it counts as opening sites in this profile. */
+async function hereLine() {
+  reset({ rules: HEIR_RULES });
+  const P = stand.NulavioProfiles;
+  P.currentForBand = async () => ({ id: 1, name: "Atual", avatar: null, color: "lima", isCurrent: true });
+  try {
+    const { routeCount, routes } = await P.here();
+    return { routeCount, routes };
+  } finally {
+    delete P.currentForBand;
+  }
+}
+results.heir = {
+  typed_dead: await routed({ running: false, rules: HEIR_RULES }, "https://bank.example/page"),
+  typed_own: await routed({ running: false, rules: HEIR_RULES }, "https://mail.example/inbox"),
+  typed_legacy: await routed({ running: false, rules: HEIR_RULES }, "https://news.example/today"),
+  typed_ask_dead: await routed({ running: false, rules: HEIR_RULES }, "https://ask.example/page"),
+  app_dead: await startedWith(["https://bank.example/page", "https://mail.example/inbox"], { rules: HEIR_RULES }),
+  band_dead: arrivedBy("https://bank.example/page"),
+  band_own: arrivedBy("https://mail.example/inbox"),
+  band_legacy: arrivedBy("https://news.example/today"),
+  here: await hereLine(),
 };
 const link = ["-new-tab", "https://bank.example/page"];
 results.received = {
