@@ -104,7 +104,7 @@ MONTHS = {
 # browser on its own: docs/security/new-profile-connections.md tests a new profile left alone.
 # "No server is needed" says what a feature needs, not that the project runs none (#904).
 _NOT_NEEDED = r"(?!\s+(is |are )?(needed|required))"
-_NAO_PRECISA = r"(?!\s+(é |são )?(necessári|exigid|precis))"
+_NAO_PRECISA = r"(?!\s+(é (necessári|exigid)|precis))"
 _SERVER = rf"servers?(?![\w-]){_NOT_NEEDED}"
 _SERVIDOR = rf"servidor(es)?(?![\w-]){_NAO_PRECISA}"
 NO_NULAVIO_SERVER = re.compile(
@@ -519,6 +519,9 @@ class SiteTest(unittest.TestCase):
             "Nothing is sent to Nulavio.",
             "Nada é enviado ao Nulavio.",
             "Read just now from the browser settings. Nothing is sent to Nulavio.",
+            "It encrypts your profiles on disk, and nothing is sent to us.",
+            "Cifra seus perfis no disco, e nada é enviado para nós.",
+            "Cifra seus perfis no disco, e nada é enviado a nós.",
             # A feature that needs no server does not excuse a denial next to it (#904).
             "No server is needed because there is no Nulavio server.",
         ]
@@ -538,7 +541,11 @@ class SiteTest(unittest.TestCase):
             # A local feature that needs no server denies none (#904).
             "No server is needed to unlock a protected profile.",
             "No server is required to unlock a protected profile.",
+            "No server needed to unlock a protected profile.",
+            "No servers are required to unlock a protected profile.",
             "Nenhum servidor é necessário para destravar um perfil protegido.",
+            "Nenhum servidor é exigido para destravar um perfil protegido.",
+            "Nenhum servidor precisa estar no ar para destravar um perfil protegido.",
             "Destrava um perfil protegido sem precisar de servidor.",
         ]
         self.assertEqual([s for s in refused if not unqualified_server_claim(s)], [])
