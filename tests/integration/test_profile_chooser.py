@@ -174,7 +174,9 @@ class ProfileChooserTest(unittest.TestCase):
             "const shown = id => { const el = d.querySelector(id);"
             " return Boolean(el && !el.closest('[hidden]') && el.getBoundingClientRect().height > 0); };"
             "const status = d.querySelector('[role=status]');"
+            "const describedBy = (d.getAttribute('aria-describedby') || '').split(' ').filter(Boolean);"
             "return {open: d.open, headline: d.querySelector('h2').textContent, status: status.textContent,"
+            " described: describedBy.length ? describedBy.map(id => D().getElementById(id)?.textContent).join(' ') : null,"
             " level: status.dataset.level ?? null,"
             " password: shown('#nulavio-unlock-password'), recovery: shown('#nulavio-unlock-recovery'),"
             " keyring: shown('#nulavio-unlock-keyring'), invalid: d.querySelector('[aria-invalid=true]')?.id ?? null,"
@@ -366,6 +368,7 @@ class ProfileChooserTest(unittest.TestCase):
             notice = self.dialog()
             self.assertEqual(notice["headline"], self.word("unavailable-headline"))
             self.assertEqual(notice["status"], self.word("storage-missing"))
+            self.assertEqual(notice["described"], notice["status"])  # #1146: the dialog's accessible description
             self.assertFalse(notice["password"] or notice["recovery"], "a field for a secret that nothing can check")
             self.shoot("05-tools-missing")
             self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
@@ -532,6 +535,7 @@ class ProfileChooserTest(unittest.TestCase):
             self.assertTrue(harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=20), "nothing was said")
             step = self.dialog()
             self.assertEqual((step["headline"], step["status"]), (self.word("agent-headline"), self.word("agent-window")))
+            self.assertEqual(step["described"], step["status"])  # #1146
             self.assertFalse(step["password"])
             self.assertFalse(step["recovery"])
             self.shoot("08-agent")
@@ -624,6 +628,7 @@ class ProfileChooserTest(unittest.TestCase):
             self.assertTrue(harness.wait_until(lambda: (self.dialog() or {}).get("open"), timeout=30), "nothing was said")
             notice = self.dialog()
             self.assertEqual((notice["headline"], notice["status"]), (self.word("migrating-headline"), self.word("migrating")))
+            self.assertEqual(notice["described"], notice["status"])  # #1146
             self.assertFalse(notice["password"] or notice["recovery"])
             self.shoot("09-protection-unfinished")
             self.call("D().getElementById('nulavio-unlock-cancel').click(); return true;")
@@ -682,6 +687,7 @@ class ProfileChooserTest(unittest.TestCase):
                         self.assertIn(str(staging), said)
                         expected = (self.word("staging-refused-headline"), said)
                         self.assertEqual((notice["headline"], notice["status"]), expected)
+                        self.assertEqual(notice["described"], said)  # #1146: the entry to move away is read on entry
                         # #1121 review, round 2: the path is drawn with every space it has (two in a folder's name are
                         # not one), and a long name breaks inside the dialog instead of running out of it.
                         drawn = self.call(
