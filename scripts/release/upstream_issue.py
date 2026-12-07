@@ -83,12 +83,12 @@ def load_status(path: Path) -> dict:
     if report.get("state") == "unavailable":
         return report
     pinned = (report.get("pinned") or {}).get("firefox")
-    if not isinstance(pinned, str) or not watch_upstream.RELEASE_RE.match(pinned):
+    if not isinstance(pinned, str) or not watch_upstream.RELEASE_RE.fullmatch(pinned):
         raise StatusError("the report has no pinned Firefox version")
     for target in report["targets"]:
         if (
             not isinstance(target, dict)
-            or not watch_upstream.RELEASE_RE.match(str(target.get("version")))
+            or not watch_upstream.RELEASE_RE.fullmatch(str(target.get("version")))
             or target.get("phase") not in PHASES
             or target.get("urgency") not in URGENCIES
             or not isinstance(target.get("target_hours"), int)
@@ -102,7 +102,9 @@ def load_status(path: Path) -> dict:
 def fields(target: dict) -> dict[str, str]:
     """What the issue shows, in the marker: a change rewrites the body; some changes notify."""
     verified = {True: "1", False: "0"}.get(target.get("verified"), "-")
-    ids = ",".join(sorted(a["id"] for a in target.get("advisories") or [] if watch_upstream.mfsa.ID_RE.match(str(a.get("id")))))
+    ids = ",".join(
+        sorted(a["id"] for a in target.get("advisories") or [] if watch_upstream.mfsa.ID_RE.fullmatch(str(a.get("id"))))
+    )
     return {
         "phase": target["phase"],
         "urgency": target["urgency"],
@@ -133,7 +135,7 @@ def parse_marker(body: str | None) -> dict[str, str] | None:
     if not match:
         return None
     values = dict(part.split("=", 1) for part in match.group(1).split())
-    return values if watch_upstream.RELEASE_RE.match(values.get("firefox", "")) else None
+    return values if watch_upstream.RELEASE_RE.fullmatch(values.get("firefox", "")) else None
 
 
 def escalations(old: dict[str, str], new: dict[str, str]) -> list[str]:
@@ -216,7 +218,7 @@ def body(target: dict, report: dict, mention: str | None) -> str:
         f"[{a['id']}]({watch_upstream.mfsa.ADVISORY_URL.format(id=a['id'])}) ({plain(a.get('impact'), 20)}): "
         f"{plain(a.get('title'), 120)}"
         for a in target.get("advisories") or []
-        if watch_upstream.mfsa.ID_RE.match(str(a.get("id")))
+        if watch_upstream.mfsa.ID_RE.fullmatch(str(a.get("id")))
     ) or plain(target.get("advisory_status") or "none")
     digest = target.get("source_sha256")
     rows = [
@@ -227,7 +229,7 @@ def body(target: dict, report: dict, mention: str | None) -> str:
         ("Public exploit code", "yes" if target.get("public_exploit") else "no"),
         ("Platform notes", plain("; ".join(target.get("platform_notes") or []) or "none")),
         ("Signature", signature),
-        ("Source tarball SHA-256", f"`{digest}`" if digest and watch_upstream.SHA256_RE.match(digest) else "not verified"),
+        ("Source tarball SHA-256", f"`{digest}`" if digest and watch_upstream.SHA256_RE.fullmatch(digest) else "not verified"),
         ("Advisories", advisories),
     ]
     lines = [marker(version, values), head, "", "| | |", "|---|---|"] + [f"| {name} | {value} |" for name, value in rows]

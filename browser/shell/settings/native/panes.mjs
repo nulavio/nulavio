@@ -1484,6 +1484,8 @@
     const searchBench = workbench({ fresh: { searxng: "", opensearch: "" } }, search);
     const enginesNow = () => (search.state.ready ? (search.state.value?.engines ?? []) : []);
     const suggestionsOn = host => msg(search.state.value?.suggestionsPrivate ? "engineSuggestOn" : "engineSuggestOnNormalOnly", host);
+    // #1256: the chooser's rows, before a choice, say the same of private windows as the sentence after it.
+    const suggestionsTicked = host => msg(search.state.value?.suggestionsPrivate ? "chooseSuggestTo" : "chooseSuggestToNormalOnly", host);
     // #828: an engine in a sentence, isolated (#796) and, when it is not one of Nulavio's curated providers, with the
     // host its searches go to: an engine names itself, and two of them may have names that read the same.
     const curatedKeys = () => new Set((search.state.value?.providers ?? []).map(provider => provider.key));
@@ -1700,7 +1702,7 @@
       }
       // With the box ticked, the host that would receive what is typed, before anything is chosen.
       if (chooseBench.state.suggest && row.suggests && row.suggestHost) {
-        words.push(msg("chooseSuggestTo", row.suggestHost));
+        words.push(suggestionsTicked(row.suggestHost));
       }
       if (row.needsAccount) {
         // #152: said before the provider is chosen, with the providers that need no account, by name.
