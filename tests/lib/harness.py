@@ -1241,16 +1241,14 @@ class GeckoProfileSession:
         try:
             environ = Path(f"/proc/{pid}/environ").read_bytes()
         except PermissionError:
-            verdict = self._unreadable_attribution(pid, stat)
+            environ = b""
         except OSError:
             return None  # gone
-        else:
-            # An empty environment is what a look gets while the process is inside execve(): the new image is dumpable
-            # before its environment is in place. It reads as unreadable then, so the look never counts it as neither.
-            if not environ:
-                verdict = self._unreadable_attribution(pid, stat)
-            else:
-                verdict = self.OURS if self._has_home(environ) else None
+        # An empty environment is also what a look gets while the process is inside execve(): the new image is dumpable
+        # before its environment is in place. It goes the unreadable way, so the look never counts it as neither.
+        verdict = self.OURS if self._has_home(environ) else None
+        if not environ:
+            verdict = self._unreadable_attribution(pid, stat)
         if verdict == self.OURS:
             self.known = self.known | {(pid, stat[2])}
         return verdict
