@@ -11,6 +11,234 @@ Update an installed Nulavio with `sudo dnf upgrade nulavio`. Only the latest rel
 
 <!-- releases -->
 
+<!-- release:v161.0.1-0.1 -->
+## [161.0.1-0.1](https://github.com/nulavio/nulavio/releases/tag/v161.0.1-0.1) — 2026-12-07
+
+Nulavio 161.0.1-0.1, built from Firefox 161.0.1 (commit 8e95c055e83f).
+
+### What's new
+
+The alpha moves to Firefox 161.0.1, with fixes for HTTPS upgrades, printing and KDE Plasma menus. It also updates the assistant and search provider settings.
+
+#### Fixes
+
+- When a site asks the browser to upgrade HTTP requests to HTTPS, the engine now honors the request even when it arrives in a separate Content Security Policy.
+- Images with CSS filters appear in print again. On some systems running KDE Plasma on Wayland, the engine fixes distorted menus and excessive memory use.
+- You can type while the assistant loads the conversation. Send becomes available once the assistant has checked the conversation and the included items.
+- Search settings offer Kagi sign-in after you choose the service for regular or private windows.
+
+In Portuguese and English: https://nulavio.net/novidades/161.0.1-0.1/ and https://nulavio.net/en/whats-new/161.0.1-0.1/
+
+### Features
+
+- site: the landing in the «Adiante» direction: short, the real window, no technical data (#890) ([8184427a6e95](https://github.com/nulavio/nulavio/commit/8184427a6e951fe615c473f201e73faeabfa89dc))
+- vault: name the entry refused at P.plaintext-migrating, with a code of its own (#1121) ([d07432826348](https://github.com/nulavio/nulavio/commit/d07432826348b06ea779baa73ffd3d64b3fcd0b3))
+- brand: GitHub's social preview, and a link preview on every page of the site (#889) ([acd1184e2ac1](https://github.com/nulavio/nulavio/commit/acd1184e2ac1320b21928daec705f172e8bcf7d5))
+
+### Fixes
+
+- assistant: the browser refuses an item whose tab is not the selected one (#881) ([7056da27592d](https://github.com/nulavio/nulavio/commit/7056da27592d3b92ab3372849c52d81b2f110d50))
+- site: check the APT sources file's SHA-256 before installing it (#914) ([3d41c6348f5a](https://github.com/nulavio/nulavio/commit/3d41c6348f5ac4e6e0136b8b666ea52fe01ca148))
+- release: the dependency watch treats a cut-short, null or redirected reply as unavailable data (#916) ([15da61e00aae](https://github.com/nulavio/nulavio/commit/15da61e00aaee96fba55d8fcc347de0134d1e7a6))
+- branding: no feature tips from Mozilla with the first tab group on Firefox 161 (#931) ([70e36323f422](https://github.com/nulavio/nulavio/commit/70e36323f42291d49bcbcaafacc43e1ad3062a12))
+- branding: no drag-to-pin card with Mozilla artwork in the tab list (#930) ([5079952eb4d4](https://github.com/nulavio/nulavio/commit/5079952eb4d4d7f63709796944e2111dcfcb462c))
+- vault: a launcher call on a locked profile leaves an unlock that is mounting it alone (#926) ([5e6e05c9a87d](https://github.com/nulavio/nulavio/commit/5e6e05c9a87d88d119e4e714209b0eadc1c3682b))
+- search: name an engine that is not curated with its host in every sentence (#927) ([c46c153ebaa3](https://github.com/nulavio/nulavio/commit/c46c153ebaa30d23a11cd7013766c0c3c6cc05ce))
+- release: dnf recovery block requires curl 8.4 and skips a write R2 already holds (#923) ([5f6a42503c55](https://github.com/nulavio/nulavio/commit/5f6a42503c559e115813c067277da1d1706c030b))
+- site: the unlock caption and the engineering pages say what R89 leaves readable (#928) ([36f5982901b9](https://github.com/nulavio/nulavio/commit/36f5982901b9470419443515853f595678a9e88e))
+- shell: Immersive keeps the toolbar while the engine draws a camera or microphone grace-period icon (#938) ([0a726c9a441d](https://github.com/nulavio/nulavio/commit/0a726c9a441dee3184fcbf7ab6421d97e9dbe60f))
+- sbom: the committed preview SBOM names no branch commit and takes its serial from its content (#937) ([d99e2beb7612](https://github.com/nulavio/nulavio/commit/d99e2beb761291bd25ed01322f976a0aee8a7857))
+- shell: the new tab says uBlock Origin is loading its lists until it filters (#939) ([fd2b5e93d088](https://github.com/nulavio/nulavio/commit/fd2b5e93d088c85cc0ca2075cbad0049a66e5d8d))
+- launcher: a malformed URL, settings field or manifest gives a message, not a traceback (#936) ([3d9afd343091](https://github.com/nulavio/nulavio/commit/3d9afd3430919874dfd71ac59575b2349e7f4f98))
+- release: companion\_version.py says in one line when the Gradle file is missing (#948) ([a6323aa1542d](https://github.com/nulavio/nulavio/commit/a6323aa1542d405ffcdd141905d9264af0f7717b))
+- launcher: a temporary profile starts whatever other mounts are named (#951) ([654f75e1691e](https://github.com/nulavio/nulavio/commit/654f75e1691e0370dadcc6c3f17e257fa17d93ec))
+- launcher: confined mode puts Downloads and the settings back at a linked $HOME (#950) ([8bbee0f37748](https://github.com/nulavio/nulavio/commit/8bbee0f377486dc11be7f5f5d959bf1a350a9dd8))
+- vault: refuse a P.vault that is a link, not a folder or another user's (#952) ([0a21c60fba59](https://github.com/nulavio/nulavio/commit/0a21c60fba597bd93ca3ca045e701962cbc468ff))
+- launcher: report the malformed inputs #936 left in doctor, extensions list and profile list (#963) ([76f6e27303e0](https://github.com/nulavio/nulavio/commit/76f6e27303e0a624c082af902d1041d0c0d4fb59))
+- launcher: doctor rates a stopped profile's prefs as its next launch loads them (#962) ([7262f2fe4b97](https://github.com/nulavio/nulavio/commit/7262f2fe4b976ba3769e18a5dd797ea4b8c3d048))
+- vault: refuse a P.vault that is a link or not a folder, never a plain profile (#964) ([bedc95b5abad](https://github.com/nulavio/nulavio/commit/bedc95b5abad7f6dc82c1a4162bf7fe8cfe1c582))
+- launcher: a confined $HOME must lead to the resolved home itself (#961) ([2834c6241cf4](https://github.com/nulavio/nulavio/commit/2834c6241cf496e317a88e6d725b840ac781783c))
+- settings: say a search choice only from the list read after it (#978) ([c88db87b97a5](https://github.com/nulavio/nulavio/commit/c88db87b97a5d17fd0d57b5aaabf0e1c214fb9e6))
+- launcher: every doctor check's name and detail stays printable UTF-8 (#975) ([4fb9db7b3da5](https://github.com/nulavio/nulavio/commit/4fb9db7b3da5a4001b9c1db819ca63aafd5ee546))
+- launcher: confined mode refuses links that loop or change while followed, without a traceback (#976) ([35167102c751](https://github.com/nulavio/nulavio/commit/35167102c7510fe8d3a18258c022cc777156849d))
+- shell: the new tab's content-filter line and welcome row follow a uBlock Origin disable (#977) ([fc57b1ba85fa](https://github.com/nulavio/nulavio/commit/fc57b1ba85fa37ec7eabf625bc1e87065cb02e99))
+- passwords: the look-alike reason says you can continue only when Continue is offered (#994) ([4d6432a990a6](https://github.com/nulavio/nulavio/commit/4d6432a990a6cf1626ded840a2388d27f88a54a5))
+- passwords: a confirmed look-alike entry with a tab or other whitespace confirms nothing (#995) ([4450f4520594](https://github.com/nulavio/nulavio/commit/4450f4520594b5899f5ce5f262cf4fba5daded2c))
+- release: refuse a redirect whose Location cannot be read and close its reply (#987) ([1129056d1368](https://github.com/nulavio/nulavio/commit/1129056d1368b8fab9365158b3fc4ec00794140e))
+- release: companion\_version.py refuses in one line when git's message is not in Python's encoding (#988) ([6a0c1f784276](https://github.com/nulavio/nulavio/commit/6a0c1f784276b307935c0741fd30ecaaec19f6ee))
+- launcher: a zram swap row with a backing device or a disk node counts as swap on disk (#999) ([daaaa227ddd3](https://github.com/nulavio/nulavio/commit/daaaa227ddd323ef5c87c58d532dc7320c0664ba))
+- vault: a lock request on a plain profile unmounts nothing (#996) ([11fa7988f417](https://github.com/nulavio/nulavio/commit/11fa7988f41753e58e9ffe3e663ca6706e271c64))
+- release: autobuild.py reports git's message in one line when Python cannot decode it (#998) ([4914c06dfc9b](https://github.com/nulavio/nulavio/commit/4914c06dfc9b5682a9d243dfa7eed935fecd60f5))
+- vault: status, run and an already-open unlock go by the mount's type (#1011) ([ecc25815b305](https://github.com/nulavio/nulavio/commit/ecc25815b305db92ae566a6ab8a78093f665c5df))
+- ci: the KeePassXC step waits for the stored key and recovers the popup's lost connection (#1012) ([37694239919c](https://github.com/nulavio/nulavio/commit/37694239919cde16fb05960b5176046d4486b829))
+- vault: refuse a non-regular file at the record's temporary name at once (#1019) ([95404a823f80](https://github.com/nulavio/nulavio/commit/95404a823f804b4de6f5d3278b700cf8a68cd332))
+- vault: refuse a key file whose envelope has an unknown method or a non-string id (#1020) ([c59cee19426d](https://github.com/nulavio/nulavio/commit/c59cee19426d43b72973b41849ff35d0e0c4381d))
+- vault: undo an interrupted protection only through its own volume (#1017) ([11331a8e74a3](https://github.com/nulavio/nulavio/commit/11331a8e74a33684a6cac5d12fccb5a490de5cc4))
+- ai: stop a profile that the end stopped as it started only once (#1025) ([de90cef55579](https://github.com/nulavio/nulavio/commit/de90cef55579c7c3773abe172ca3809a57287d16))
+- vault: refuse a key file with duplicate envelope ids or a generation that is not a whole number (#1027) ([453aa07d4745](https://github.com/nulavio/nulavio/commit/453aa07d4745a97f1ee84f40fe1f4baa81aa818e))
+- vault: settle an interrupted protection before the chooser starts a profile (#1028) ([e83a1cb0d8e6](https://github.com/nulavio/nulavio/commit/e83a1cb0d8e6ee4819feaed619ce86d96bc7fcb7))
+- ci: the KeePassXC step acts on no popup once a dialog is taken, and every way out leaves a report (#1030) ([361a2d5a8d2a](https://github.com/nulavio/nulavio/commit/361a2d5a8d2a3aca1ac9cc38a18a74f19a64c575))
+- ai: read the end of stdin even when the client stops reading stdout (#1026) ([7fe35934f899](https://github.com/nulavio/nulavio/commit/7fe35934f8994be480433b3e96e37bc66f968e2d))
+- vault: Vault.load() reads a key file that overflows or nests too deep as damaged (#1039) ([a81896cb3053](https://github.com/nulavio/nulavio/commit/a81896cb30537ef6028ae7b66ac208d3c50ce070))
+- vault: nulavio run looks at the mount table again right before the engine starts (#1042) ([e226aa2acd42](https://github.com/nulavio/nulavio/commit/e226aa2acd4261b3682db1e01275f848cd2a6895))
+- ai: logs of nulavio ai serve never wait for a stderr nobody reads (#1047) ([fdef24fa11c5](https://github.com/nulavio/nulavio/commit/fdef24fa11c50d99d1f4e1d3a676c08e446e3afb))
+- vault: the Shell's profile menus settle an interrupted protection first, and the undo waits for an engine it can see (#1043) ([63b3626895f0](https://github.com/nulavio/nulavio/commit/63b3626895f0c300cca11a15ad855e3d4ff2de3d))
+- ci: the KeePassXC step keeps the Connect tab once a dialog is taken, and a Ctrl-C at teardown keeps the report (#1044) ([3dc0be366097](https://github.com/nulavio/nulavio/commit/3dc0be3660973f05c534f81bbeceec950eb3223b))
+- tests: stop a session's engines before unmounting its volumes (#1046) ([bce539ed3375](https://github.com/nulavio/nulavio/commit/bce539ed33751e18de09a60c3bed8adc6f473233))
+- vault: a lock and nulavio run's first look read the mount table strictly (#1060) ([dd522aa7f379](https://github.com/nulavio/nulavio/commit/dd522aa7f379b9815f89c27df384de7e364a0a20))
+- ai: bound the tool calls queued behind the one in progress (#1063) ([1f12398ba7b5](https://github.com/nulavio/nulavio/commit/1f12398ba7b5ba10bee95f0c1e4c86be70f1b966))
+- vault: status never shows an unchecked copy that stood in for a key file that names no profile (#1061) ([3491624a5aa1](https://github.com/nulavio/nulavio/commit/3491624a5aa1d5ed0ace05a08f6856592ed67cdf))
+- launcher: refuse a profile, agent or pref name ending in a line feed (#1056) ([1c34163ab64b](https://github.com/nulavio/nulavio/commit/1c34163ab64b23bb604b3d1be28d352060d427d1))
+- release: keep an at sign in release notes from mentioning anyone (#1082) ([c30ed31c245d](https://github.com/nulavio/nulavio/commit/c30ed31c245defbfbfafe9e0b528c1cf4baa96a0))
+- install: refresh only Nulavio's APT source before installing (#1085) ([9fbeaf2404db](https://github.com/nulavio/nulavio/commit/9fbeaf2404db99f8fc00f7fc82f74ffb19e46cea))
+- vault: settle only a real folder at P.plaintext-migrating (#1068) ([a1a0611cab59](https://github.com/nulavio/nulavio/commit/a1a0611cab5931a5cae107049502caed33dd1996))
+- vault: wait one more grace period for an engine lock that cannot be read (#1076) ([dffa948d799d](https://github.com/nulavio/nulavio/commit/dffa948d799d664da0fd48819353b6d6012e79e7))
+- release: show why apt failed and retry a passing network error (#1095) ([49aca31275c2](https://github.com/nulavio/nulavio/commit/49aca31275c2dd7d389bdbd49777f3c39457da4a))
+- chooser: read the mount table with a bound, so an open protected profile reads as unlocked (#1096) ([055cfd4fa03a](https://github.com/nulavio/nulavio/commit/055cfd4fa03a6c8ca03782495f94fc52b88fd3e2))
+- vault: routing and "Open link in profile" settle an interrupted protection first (#1066) ([7ffe9ce6fca1](https://github.com/nulavio/nulavio/commit/7ffe9ce6fca142f726f24ae3773e3667cf52061d))
+- release: skip an advisory file name that ends in a line feed (#1116) ([5f4aecbc7bac](https://github.com/nulavio/nulavio/commit/5f4aecbc7bac9eb89f7302f5ac0bcc30c377a1c0))
+- release: show why dnf or check\_deb's apt failed and retry a passing network error (#1103) ([9885c2d2e011](https://github.com/nulavio/nulavio/commit/9885c2d2e011ab0cf629c5d80cddd009cdb99cea))
+- vault: a process that got a crashed engine's PID is no engine for the launcher or the Shell (#1074) ([54e313bdbb9d](https://github.com/nulavio/nulavio/commit/54e313bdbb9d3499e0555338c59de357ddca85ea))
+- release: keep a bare URL's destination in the release notes (#1119) ([7f4c365f9cf1](https://github.com/nulavio/nulavio/commit/7f4c365f9cf190a01a9288ae4e2decc5a699cc39))
+- routing: say why "Open link in profile" opened nothing (#1133) ([f983d2d74962](https://github.com/nulavio/nulavio/commit/f983d2d74962f1f59595134346254b74a53d6fc4))
+- vault: a lock with P.vault refused unmounts only a gocryptfs volume visible at P (#1127) ([b4e97569e134](https://github.com/nulavio/nulavio/commit/b4e97569e1340b476c5d69d0fdb2bf99d472e66b))
+- research: write the KeePassXC step's report.json atomically (#1118) ([b6bab5e09707](https://github.com/nulavio/nulavio/commit/b6bab5e097070d93c12d038dfc952ff26cff121a))
+- routing: rules and held links name their profile by id and directory (#1130) ([7d28cceac86b](https://github.com/nulavio/nulavio/commit/7d28cceac86bde04b8aee083282bd0f4ec92d28f))
+- vault: the launcher asks the engine's own fcntl lock before /proc (#1142) ([5408526d4393](https://github.com/nulavio/nulavio/commit/5408526d43933c12625657188119dce4d6279406))
+- release: show why dnf failed in make\_rpm, check\_rpm, test\_update\_key and check\_published (#1139) ([b25f8d3ada00](https://github.com/nulavio/nulavio/commit/b25f8d3ada000c6eb911ecf3e69c6eb5811c61fe))
+- shell: a web-services menu item names its service, across the event page's lives (#1153) ([f21afd4ea2e2](https://github.com/nulavio/nulavio/commit/f21afd4ea2e24fab66dbeaf0d7f55dc69b5e5d70))
+- vault: the watcher on a refused P.vault unmounts only a gocryptfs volume visible at P (#1183) ([85dabc98a7ea](https://github.com/nulavio/nulavio/commit/85dabc98a7ea8c0f8d75100d1f09ebbf6d02eacc))
+- site: honest claims on encrypted profiles, Mullvad and Tor, and the Companion APK (#1182) ([0125ea8cec13](https://github.com/nulavio/nulavio/commit/0125ea8cec133f95c1cf6844298f594d3a2dc065))
+- vault: never undo an interrupted protection over a P that no protection leaves (#1184) ([1878090e23c1](https://github.com/nulavio/nulavio/commit/1878090e23c131d10a8c87f09cfe0ccbe88fbe2d))
+- release: the signing tests print dnf's reason when it refuses a repository (#1196) ([f69988affbaa](https://github.com/nulavio/nulavio/commit/f69988affbaa49de3c7fdd91c1c773fa8e8dd7ca))
+- site: qualify card 03's opening and scope the fingerprinting ranking to PrivacyTests.org (#1195) ([006fa464edc3](https://github.com/nulavio/nulavio/commit/006fa464edc3e9c2ce9fddf0cf81457a185ae8dc))
+- site: reflow the landing at larger reader font sizes (#1202) ([bb064483f1be](https://github.com/nulavio/nulavio/commit/bb064483f1be0091fd646635fbf782617c2b8221))
+- search: show account sign-in after choosing the provider (#1204) ([d7b87de2bc55](https://github.com/nulavio/nulavio/commit/d7b87de2bc55c103b7acb1ff877acbbcf95d4090))
+- vault: show Fedora and Ubuntu dependency commands (#1207) ([dd61e1ab9d29](https://github.com/nulavio/nulavio/commit/dd61e1ab9d2929d1ff918343d2c55d941eab6fb2))
+- companion: report failed computer removal saves (#1208) ([a71e137ec5f1](https://github.com/nulavio/nulavio/commit/a71e137ec5f17209dbdb6e18f7ea844c144fa94f))
+- assistant: preserve newer drafts after a stop or error (#1210) ([8d9647a01d30](https://github.com/nulavio/nulavio/commit/8d9647a01d3065fcb47b7835c3c7da7d0ff16ea9))
+- site: keep engineering scene controls reachable (#1220) ([6c5172e008c4](https://github.com/nulavio/nulavio/commit/6c5172e008c4b7d6b15fc9214b7596b65db5d248))
+- companion: report Android key protection accurately (#1218) ([bc776089bc3e](https://github.com/nulavio/nulavio/commit/bc776089bc3e74cfeb5158fb231a9a5474fa6753))
+- shell: keep immersive controls reachable on diagonal moves (#1222) ([ebbc926e3dfd](https://github.com/nulavio/nulavio/commit/ebbc926e3dfd9db4a2c1da27ad6e37b263334435))
+- site: fit the full comparison on portrait printouts (#1228) ([cf10adecb609](https://github.com/nulavio/nulavio/commit/cf10adecb609369c3b45fd717512daa25f6f15ae))
+- site: select the size-specific tab favicon (#1216) ([187413cd24db](https://github.com/nulavio/nulavio/commit/187413cd24db28e101cdcf4d0867e01c6d1b91f8))
+- tests: reject invalid frame addresses in fixture pages (#1225) ([95f8b322e3f0](https://github.com/nulavio/nulavio/commit/95f8b322e3f0a7b541a4501016046a16fc4660f4))
+- release: reject autolinks in what is new records (#1233) ([2f02c781fdcb](https://github.com/nulavio/nulavio/commit/2f02c781fdcbc5fa6bf440fdbd77d57f000c139a))
+- shell: accept long LibreTranslate menu item IDs (#1230) ([2badf6dfd18c](https://github.com/nulavio/nulavio/commit/2badf6dfd18c1d49cc361d2235a9dfc8f6367153))
+- site: cover fractional hero widths and strengthen link underlines (#1231) ([74ff4c2a9091](https://github.com/nulavio/nulavio/commit/74ff4c2a909195ee3515868b2cc536898ef97181))
+- launcher: preserve saved values when introducing ordinary seeds (#1237) ([3777202fd42f](https://github.com/nulavio/nulavio/commit/3777202fd42f64455abdd042a722f6b8eee8c347))
+- assistant: wait for the conversation before enabling Send (#1232) ([a7fc10496c4b](https://github.com/nulavio/nulavio/commit/a7fc10496c4bc153a46bbd0952034a6bc63553dd))
+- shell: keep the page behind the immersive toolbar (#1244) ([eb241492ee40](https://github.com/nulavio/nulavio/commit/eb241492ee4030227c86deb41a7a3906eb458b2f))
+- release: clarify checksum coverage and the 0.3 local HTTPS notes (#1246) ([10c9cec783de](https://github.com/nulavio/nulavio/commit/10c9cec783dee49e6fa1da1a89bfc56b4ac664cf))
+- release: reject portable archives from another release (#1248) ([bca4f5470619](https://github.com/nulavio/nulavio/commit/bca4f5470619d18fe6ee894fb3ab79ef85c69adb))
+- site: check captured words in media manifests (#1245) ([cbbcca120c27](https://github.com/nulavio/nulavio/commit/cbbcca120c278d86efa3f9c303b43a2b9c892957))
+- shell: keep the profile selector readable on first open (#1243) ([284754902023](https://github.com/nulavio/nulavio/commit/284754902023487dc0514d42d40110cdf1da8b0c))
+- launcher: keep profile paths with a line feed on one line (#1250) ([f1cfdd418c66](https://github.com/nulavio/nulavio/commit/f1cfdd418c66c78a3dfbe385b19a037998f36ea8))
+- site: bind scene stills to their source recordings (#1251) ([cd4f61c60f10](https://github.com/nulavio/nulavio/commit/cd4f61c60f10b0e2295ca54f3e36386b89100dbe))
+- deps: install development tools from pinned wheels only (#1249) ([01d529af97c8](https://github.com/nulavio/nulavio/commit/01d529af97c8a3b4ccd6f6ddbdfc4a7dae0935a9))
+- shell: copy the recovery guide address from either refusal (#1247) ([25e0746e90fd](https://github.com/nulavio/nulavio/commit/25e0746e90fd24844d73cfd84270dcd890d2b7c8))
+- settings: say when suggestions are sent from normal windows only (#1253) ([71ffb5f32081](https://github.com/nulavio/nulavio/commit/71ffb5f3208170aeb71607c3e59f96b6b36ea40f))
+- site: read rel, the head's end and a title's text as HTML does (#1259) ([f66c836b7ef3](https://github.com/nulavio/nulavio/commit/f66c836b7ef33b2e4e6ebf63f4068c774bb5cf78))
+- site: the manual download check stops when its key listing fails (#1260) ([f9b16e30d554](https://github.com/nulavio/nulavio/commit/f9b16e30d5546c13accb87020efd7c7724f5ef90))
+- site: leave the agent instruction files out of the build (#1262) ([171325e21b35](https://github.com/nulavio/nulavio/commit/171325e21b353557789aa6fa16b00e018aa291c1))
+- release: the extension watch reads a shrinking versions list as unavailable and advises the refresh only for a checked target (#1268) ([c6f6c10facc1](https://github.com/nulavio/nulavio/commit/c6f6c10facc164a2ff4f223c4a512ca94c2e994f))
+- brand: a failed social rollback keeps the old files, and a failing run removes only a directory it holds (#1269) ([23eb7ec47b39](https://github.com/nulavio/nulavio/commit/23eb7ec47b3977557c8531a67d0c9c183963f602))
+- install: the Ubuntu steps ignore the reader's curlrc and TMPDIR, and remove their folder (#1278) ([dfa4b76fe297](https://github.com/nulavio/nulavio/commit/dfa4b76fe29735d9d4aa9d418954d5b987a8be24))
+
+### Documentation
+
+- readme: status names the published release, Ubuntu and no test count (#878) ([44efd6095d49](https://github.com/nulavio/nulavio/commit/44efd6095d4916cae114b80abe5c5168d27d1d6e))
+- guard: say which findings the review can undo and what the others offer (#876) ([b834947cf65e](https://github.com/nulavio/nulavio/commit/b834947cf65ed24cee688a2c4346eff01bc5af79))
+- security: 161.0-0.1 published 83.4 h after Firefox 161.0, deadline missed (#911) ([86d197641d41](https://github.com/nulavio/nulavio/commit/86d197641d414aa0ea532913fd4440e6e666c374))
+- say the browser on its own contacts no Nulavio server (launcher, RPM, overview) (#965) ([22a574511272](https://github.com/nulavio/nulavio/commit/22a574511272aba7d9675bf3b05e6a736b68c553))
+- say the browser on its own contacts no Nulavio server (DEB, Flatpak, README, prefs, mock-ups) (#966) ([aeed4a28993b](https://github.com/nulavio/nulavio/commit/aeed4a28993b792ef1c6ca88be220b4b561dae7d))
+- vault: the #1032 refusal is 'staging-refused' since #1069 (#1180) ([086a2f660358](https://github.com/nulavio/nulavio/commit/086a2f6603581b9b6c7d74ecc4236ec827e13a8d))
+- launcher: record confined downloads on linked home folders (#1200) ([ea6b0987cc1f](https://github.com/nulavio/nulavio/commit/ea6b0987cc1fe98ff0584e71e71bd7afa0719eb5))
+- compatibility: record password manager CI results (#1201) ([24d1b4226b75](https://github.com/nulavio/nulavio/commit/24d1b4226b75a6778a0afe4edaf748c249900951))
+- clarify the default AI agent profile in both READMEs (#1205) ([5bf5dc13e51f](https://github.com/nulavio/nulavio/commit/5bf5dc13e51f3ba6d5f19b1b36159a465ba03229))
+- site: clarify waitlist link privacy (#1209) ([8ae960cb2b6f](https://github.com/nulavio/nulavio/commit/8ae960cb2b6f54937121e6eecdda049e5ac93aa4))
+- site: clarify protection from the first launch (#1217) ([01fb59eb4723](https://github.com/nulavio/nulavio/commit/01fb59eb47237d6660b4f69a8ef4c2e5d3611229))
+- security: update the Companion tooling risk record (#1226) ([0043441fb5ab](https://github.com/nulavio/nulavio/commit/0043441fb5ab3987d6ba9c4112e3b41d113c84af))
+- review: clarify launcher downgrade filtering (#1227) ([44b31ede9616](https://github.com/nulavio/nulavio/commit/44b31ede96160099cab937277eca0dfdb99ea4e5))
+- guard: define the scope of launcher checks (#1224) ([1036df9f2fb1](https://github.com/nulavio/nulavio/commit/1036df9f2fb12e72f8d94e16b8cca31ec05b1cbf))
+- security: correct Companion discovery risk in R49 (#1234) ([be74444937a1](https://github.com/nulavio/nulavio/commit/be74444937a1a6a36f6eaaafe3def1c2fb417ac4))
+- passwords: explain private look-alike exception lifetimes (#1235) ([6d88448035b8](https://github.com/nulavio/nulavio/commit/6d88448035b8e151056b1f6b9056d7f7dd10ac21))
+- security: scope startup controls by package format (#1236) ([08046b375ef9](https://github.com/nulavio/nulavio/commit/08046b375ef9c54d2d717d95a77940298efdeb70))
+- release: summarize the full security review in the 0.3 notes (#1254) ([886692a3d766](https://github.com/nulavio/nulavio/commit/886692a3d766d84df2e3da7fd9b8ea43fcd32197))
+- settings: explain what Google sees when you sign in to its services (#1255) ([72d641909066](https://github.com/nulavio/nulavio/commit/72d6419090661fe856259c5170c543037f2c8a87))
+- security: private windows, speculative connections and R81 say what the build does (#1279) ([e68a0fca2ed7](https://github.com/nulavio/nulavio/commit/e68a0fca2ed7430df32f16dfb0ec0cc9e66ca175))
+
+### Tests
+
+- content-filter: measure the first-start window before uBlock Origin filters (R91) (#884) ([ca3f160acb0a](https://github.com/nulavio/nulavio/commit/ca3f160acb0a207bbf36fac861c0244bb29bee88))
+- shell: test\_shortcuts 12 waits until no profile menu is left loading (#940) ([75e15df9e5a8](https://github.com/nulavio/nulavio/commit/75e15df9e5a83ebc430f719fc9f4fdd4aa7bfbc5))
+- confine: the real-bubblewrap probes take their paths as arguments of a fixed script (#990) ([2ed1dddaa437](https://github.com/nulavio/nulavio/commit/2ed1dddaa43769226e0bdfa3d3d8894b7ecd84d4))
+- confine: resolve the real-bubblewrap fixture roots, as WrapTest's (#997) ([aea7b29ccf04](https://github.com/nulavio/nulavio/commit/aea7b29ccf049c9ebe944e216e0f99a2957dbc2e))
+- first-start-filter: tell a missing browserAction API apart and place the browser traces by span (#1000) ([d40d453ffb66](https://github.com/nulavio/nulavio/commit/d40d453ffb66c31f17c71300928afcc8c15d4483))
+- harness: keep each engine argument whole under a TMPDIR with a space (#1002) ([c16d7f9b0091](https://github.com/nulavio/nulavio/commit/c16d7f9b00918eae11d8f1ec6fdd0bbff586122e))
+- launcher: unit tests hold under any file system encoding and TMPDIR (#1010) ([2c469c09ef04](https://github.com/nulavio/nulavio/commit/2c469c09ef04e1ba9b0af72d55af39f2d69c068d))
+- harness: keep a CR or LF in a dry-run path whole (#1009) ([e19972f2436d](https://github.com/nulavio/nulavio/commit/e19972f2436d073e59128513b98cac238f2b9c76))
+- filter: set the line's 'active' against the start running then (#1008) ([a143f8518e94](https://github.com/nulavio/nulavio/commit/a143f8518e9487db35abab7698e015305e27aeba))
+- vault: escape every mount-table fixture row as the kernel does (#1018) ([d01d6e5c3090](https://github.com/nulavio/nulavio/commit/d01d6e5c30906bca8d86a4a1ce17f6598fe9daa6))
+- unit: stand-ins and fixtures take TMPDIR quoted, so a space or a quote breaks none (#1021) ([af1b4fcdf529](https://github.com/nulavio/nulavio/commit/af1b4fcdf529b4cc4e38c30cd2f7b3812f695712))
+- layout: wait for the applied preset after the settings picker settles (#1110) ([bdfa42b23ce8](https://github.com/nulavio/nulavio/commit/bdfa42b23ce80be0d55deef53b623b439fe36612))
+- unit: GnuPG tests fail, not skip, in CI without gpg (requires\_gpg) (#1138) ([55c6cd087f9f](https://github.com/nulavio/nulavio/commit/55c6cd087f9f468913db3ff94093cfe00146bd14))
+- deps: read requirements as bytes, refuse a BOM or coding line, end-anchor pins (#1194) ([f15b2312b5fe](https://github.com/nulavio/nulavio/commit/f15b2312b5fefd4b6f5fb79f1002b4b9d1170c67))
+- routing: wait for held-link pages before reading them (#1199) ([8cd95d3f69dd](https://github.com/nulavio/nulavio/commit/8cd95d3f69dd9aade778cfa44083ac42434a2bfe))
+- unit: report each GnuPG lookup with its location (#1203) ([7d43f0d7851c](https://github.com/nulavio/nulavio/commit/7d43f0d7851c8797e3bd4a391cafd1f291f88fc8))
+- harness: preserve UTF-8 download paths under ASCII (#1221) ([c06cb0ef125a](https://github.com/nulavio/nulavio/commit/c06cb0ef125a4e0ecafa6ab99caa6f097989eb0b))
+- confine: keep TMPDIR characters out of absolute settings (#1211) ([2ee1f5483106](https://github.com/nulavio/nulavio/commit/2ee1f5483106183680f9ae41cf110d0766c0441d))
+- integration: clean up fixtures after session errors (#1213) ([b09fa39c49f5](https://github.com/nulavio/nulavio/commit/b09fa39c49f5332ee426ae433f04e7c2ef27f69f))
+- vault: stabilize engine lock fixtures (#1214) ([b26508414019](https://github.com/nulavio/nulavio/commit/b26508414019b13163ad850004f10cb3904356e7))
+- release: handle spaces in fixture Python paths (#1215) ([7f8349d0ba37](https://github.com/nulavio/nulavio/commit/7f8349d0ba37cac9723a787b7461b16d73304925))
+- assistant: check temporary navigation grants and cleanup (#1223) ([2d6e354fcf3d](https://github.com/nulavio/nulavio/commit/2d6e354fcf3db6e2acfb6b2323c12f407c2fd6b4))
+- routing: check the bound profile path for a held link (#1242) ([8fe2d0eb44e0](https://github.com/nulavio/nulavio/commit/8fe2d0eb44e099dbc5c1d9dad7df0c370b5bf10e))
+- ai-review: share the site's paths filter matcher, which refuses ?, + and \[\] (#1263) ([8d60ddf6a167](https://github.com/nulavio/nulavio/commit/8d60ddf6a167fbbf0ee9f90db98cd1408b5bf6e3))
+- child-env: the #833 guard reads unpacking, class-body names, same-name scopes and nested classes (#1266) ([3521b77ea8d8](https://github.com/nulavio/nulavio/commit/3521b77ea8d8f06851aac83d920bfc51e59f1a31))
+- site: record\_site's wrapper tests run only on their podman stand-in (#1267) ([9979d24ace20](https://github.com/nulavio/nulavio/commit/9979d24ace20ff087c8020e9d79037cdca75dffd))
+- site: the paths check follows symlink/.. reads and YAML quoting (#1265) ([f78df3b2c3c3](https://github.com/nulavio/nulavio/commit/f78df3b2c3c33bf957213288e4ae50378d4a1647))
+- the release-script stand-ins refuse a PATH that passes them over, and every GnuPG fixture leaves room for the agent socket (#1272) ([0bb816a23980](https://github.com/nulavio/nulavio/commit/0bb816a2398085724b30918fbfe5af1cd68d1114))
+- site: the server-claim check reads each clause, passive data claims, captions and accessible text (#1277) ([66768a8929b0](https://github.com/nulavio/nulavio/commit/66768a8929b081a68f99a025a75dc6922cae3b0f))
+- release: the package-manager log stand-ins refuse a PATH that passes them over, and read a mount from the right (#1280) ([8e95c055e83f](https://github.com/nulavio/nulavio/commit/8e95c055e83f2a7998d00208224f8c525d8ca840))
+
+### Maintenance
+
+- release: record v161.0-0.1 (#910) ([25fd51bb9a8a](https://github.com/nulavio/nulavio/commit/25fd51bb9a8ab16e70f1cf5b69b77fa31dd01582))
+- extensions: pin Proton Pass 1.44.0 before the watch fails on 1.41.1 (#917) ([fc4a85b5d96a](https://github.com/nulavio/nulavio/commit/fc4a85b5d96a5544ebd84d9459376c61b52d6386))
+- extensions: pin uBlock Origin 1.77.4, Bitwarden 2026.11.0 and 1Password 8.12.46.29 (#924) ([584809ce3232](https://github.com/nulavio/nulavio/commit/584809ce32321c65d8e419eb3d2ea844cec44670))
+- deps: Gradle 9.9.2, AGP 9.5.3 and bcprov 1.87 for the Companion, with verification metadata (#1175) ([e24bebaa8589](https://github.com/nulavio/nulavio/commit/e24bebaa858949af6636418d9dc1f0b2d617b416))
+- deps: ruff 0.17.6 and hypothesis 6.170.17, with ruff's new SIM102 fixed (#1166) ([3d0a7cdb1b05](https://github.com/nulavio/nulavio/commit/3d0a7cdb1b05e929c11eeae95a18bb1434346b4e))
+- deps: scorecard-action 2.6.0 and upload-sarif 4.39.5, with the GHSA-vqf5 exception moved (#1179) ([ced01d170937](https://github.com/nulavio/nulavio/commit/ced01d170937acee0b7f4dfa8e4707353a1791a2))
+
+### Build and CI
+
+- companion: check the Companion's version on pull requests that change the app (#915) ([f59ca65fe8c3](https://github.com/nulavio/nulavio/commit/f59ca65fe8c3182c660bd4853a336f5a63dbece0))
+- deps: Bump library/ubuntu from \`262df65\` to \`29ac5e6\` in /ci/containers in the base-images group (#1157) ([129c05dcac14](https://github.com/nulavio/nulavio/commit/129c05dcac14b9c2202c46988abbdc0cd54d070b))
+- deps: Bump wrangler from 4.158.0 to 4.167.0 in /ci/site in the site-deploy group (#1158) ([6bb9d3fbaf2b](https://github.com/nulavio/nulavio/commit/6bb9d3fbaf2bbb357088666cf29d4bb8a1293eb2))
+- engine: prepare the alpha for Firefox 161.0.1 (#1241) ([db472500375c](https://github.com/nulavio/nulavio/commit/db472500375cbadf645a1401b7bdc23f17e2cb8d))
+
+[Full changelog](https://github.com/nulavio/nulavio/compare/v161.0-0.1...8e95c055e83f2a7998d00208224f8c525d8ca840)
+
+### Install and verify
+
+Install or upgrade on Fedora or Ubuntu: https://nulavio.net/en/download/
+
+On Ubuntu, `nulavio.sources` from the download page has the SHA-256 `f77857a1515bcf9cb07a5e213f0525e36784e1d47bafb700f9d3e158fc537745`.
+
+Nulavio Companion, the Android app for phone unlock: `nulavio-companion-0.2.2.apk`. Its signing certificate's SHA-256 is `d78d255ac7d83cc3e70d946921a5921c76dd92d9b865fcd12893b36d2ae9d3be` (`apksigner verify --print-certs nulavio-companion-0.2.2.apk` prints it).
+
+`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`. First verify the signature with key `298A9093BAABB26F79BB29F4BF47E5FA9EDB8DB1` as shown on the download page. Every release asset also has a GitHub build-provenance attestation from the release workflow on `main`. Verify it with both options below.
+
+```sh
+gh attestation verify <file> --repo nulavio/nulavio \
+  --signer-workflow nulavio/nulavio/.github/workflows/release.yml --source-ref refs/heads/main
+```
+
+[Build and test run](https://github.com/nulavio/nulavio/actions/runs/47806756262).
+
+[Security changelog](https://github.com/nulavio/nulavio/blob/main/docs/security/changelog.md) and [published advisories](https://github.com/nulavio/nulavio/security/advisories). Commit categories are not a vulnerability assessment.
+
+
 <!-- release:v161.0-0.1 -->
 ## [161.0-0.1](https://github.com/nulavio/nulavio/releases/tag/v161.0-0.1) — 2026-11-28
 
