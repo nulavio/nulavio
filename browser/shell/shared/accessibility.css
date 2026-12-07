@@ -55,6 +55,7 @@ input:is([type="radio"], [type="checkbox"]):focus-visible { outline-width: max(3
   :is(.why, .more) > summary::before { background-color: CanvasText; forced-color-adjust: none; }
   .status[data-level="error"]::before, .result[data-level="error"]::before,
   .form-error::before { background-color: CanvasText; forced-color-adjust: none; }
+  [data-kind="breaking"] .whatsnew__kind::before { background-color: CanvasText; forced-color-adjust: none; }
   .check--switch input[role="switch"] { appearance: auto; width: auto; height: auto; }
   .check--switch input[role="switch"]::before { display: none; }
   .swatch input { position: static; opacity: 1; }

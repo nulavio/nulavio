@@ -706,12 +706,91 @@ html[data-page="newtab"][data-stage] #layout-choice-settings { display: none; }
   html[data-page="newtab"][data-stage] .firstrun__do .actions .button { justify-content: center; margin-inline-start: 0; }
 }
 
-/* What's new in this version (whatsnew/whatsnew.html, #198): a document, read top to bottom. */
-.whatsnew { display: grid; gap: var(--nv-space-4); }
-.whatsnew__heading { font-size: clamp(1.375rem, 1.1rem + 1vw, 1.75rem); }
-.whatsnew__summary { margin: 0; line-height: 1.55; }
-.whatsnew__part h2 { margin: 0 0 var(--nv-space-2); font-size: var(--nv-type-body-size, 1rem); font-weight: var(--nv-font-weight-semibold); }
-.whatsnew__part ul { margin: 0; padding-inline-start: 1.25rem; display: grid; gap: var(--nv-space-2); line-height: 1.5; }
-.whatsnew__footer { display: grid; gap: var(--nv-space-3); padding-top: var(--nv-space-4); border-top: 1px solid var(--nv-color-border-subtle); }
+/* What's new in this version (whatsnew/whatsnew.html, #198): a page of its own, read top to bottom,
+   not a card. A header across the window carries the version as the headline, with the engine, the
+   channel and the date beside it and the summary under it. Then each item is a line with its kind
+   in a column of its own, so the list is scanned by kind; in a narrow window the kind sits above
+   its item. Rules separate the parts, and the setting and the link are a quiet footer. */
+.whatsnew { --whatsnew-rule: var(--nv-color-border-subtle); --whatsnew-kind: 11.5rem; }
+.whatsnew__column { max-width: 56rem; margin-inline: auto; padding-inline: var(--nv-space-6); }
+.whatsnew__head { background: var(--nv-color-bg-surface); border-bottom: 1px solid var(--whatsnew-rule); }
+.whatsnew__head > .whatsnew__column { display: grid; gap: var(--nv-space-7); padding-block: clamp(2.5rem, 9vh, 5.5rem) var(--nv-space-8); }
+.whatsnew__top { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--nv-space-6) var(--nv-space-8); }
+.whatsnew__heading { margin: 0; display: grid; gap: var(--nv-space-4); font-size: inherit; font-weight: inherit; }
+.whatsnew__eyebrow {
+  display: flex;
+  align-items: center;
+  gap: var(--nv-space-3);
+  font-size: var(--nv-type-label-size);
+  font-weight: var(--nv-font-weight-medium);
+  color: var(--nv-color-text-secondary);
+}
+.whatsnew__symbol { inline-size: 1.5rem; block-size: 1.5rem; flex: none; }
+.whatsnew__version {
+  font-size: clamp(2rem, 1.4rem + 2.6vw, var(--nv-font-size-4xl));
+  font-weight: var(--nv-font-weight-semibold);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: var(--nv-font-lineHeight-tight);
+}
+/* No notes to show (a development build, or a record that could not be read): the page's name is the headline. */
+.whatsnew[data-state="missing"] .whatsnew__eyebrow {
+  font-size: clamp(1.5rem, 1.2rem + 1.4vw, var(--nv-font-size-3xl));
+  font-weight: var(--nv-font-weight-semibold);
+  letter-spacing: -0.02em;
+  line-height: var(--nv-font-lineHeight-tight);
+  color: var(--nv-color-text-primary);
+}
+.whatsnew[data-state="missing"] .whatsnew__symbol { inline-size: 2rem; block-size: 2rem; }
+.whatsnew__meta { margin: 0; display: flex; flex-wrap: wrap; gap: var(--nv-space-4) var(--nv-space-8); }
+.whatsnew__meta div { display: grid; gap: var(--nv-space-1); }
+.whatsnew__meta dt { font-size: var(--nv-type-caption-size); color: var(--nv-color-text-muted); }
+.whatsnew__meta dd { margin: 0; font-weight: var(--nv-font-weight-medium); font-variant-numeric: tabular-nums; }
+.whatsnew__summary {
+  margin: 0;
+  max-width: 42rem;
+  font-size: clamp(1.0625rem, 0.95rem + 0.5vw, var(--nv-type-section-size));
+  line-height: var(--nv-font-lineHeight-normal);
+  text-wrap: pretty;
+}
+.whatsnew__body { display: grid; gap: var(--nv-space-7); padding-block: var(--nv-space-8) var(--nv-space-9); }
+/* A rule above every part but the first one shown: the header's own edge is that one's. */
+.whatsnew__part:not([hidden]) ~ .whatsnew__part { padding-top: var(--nv-space-7); border-top: 1px solid var(--whatsnew-rule); }
+.whatsnew__part ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--nv-space-5); }
+.whatsnew__part li { display: grid; grid-template-columns: var(--whatsnew-kind) minmax(0, 1fr); column-gap: var(--nv-space-6); align-items: baseline; }
+/* The kind is always words; its colour only helps the eye follow the column. */
+.whatsnew__kind { font-size: var(--nv-type-label-size); font-weight: var(--nv-font-weight-semibold); color: var(--nv-color-text-secondary); }
+.whatsnew__text { max-width: 40rem; line-height: 1.6; overflow-wrap: anywhere; text-wrap: pretty; }
+[data-kind="new"] .whatsnew__kind { color: var(--nv-color-accent-default); }
+[data-kind="action"] .whatsnew__kind { color: var(--nv-color-text-primary); }
+[data-kind="breaking"] .whatsnew__kind { color: var(--nv-color-status-warning); }
+[data-kind="breaking"] .whatsnew__kind::before {
+  content: "";
+  display: inline-block;
+  inline-size: 1em;
+  block-size: 1em;
+  margin-inline-end: 0.4em;
+  vertical-align: -0.15em;
+  background-color: currentColor;
+  mask: url("icon-warning.svg") center / contain no-repeat;
+}
+[data-kind="security"] .whatsnew__text { font-family: var(--nv-font-family-mono); font-size: var(--nv-type-code-size); }
+.whatsnew__footer {
+  display: grid;
+  gap: var(--nv-space-5);
+  padding-top: var(--nv-space-7);
+  border-top: 1px solid var(--whatsnew-rule);
+  font-size: var(--nv-type-label-size);
+}
+.whatsnew__more { display: grid; gap: var(--nv-space-2); }
 .whatsnew__footer p { margin: 0; }
+@media (max-width: 48rem) {
+  .whatsnew__part ul { gap: var(--nv-space-6); }
+  .whatsnew__part li { grid-template-columns: minmax(0, 1fr); row-gap: var(--nv-space-2); }
+}
+/* More contrast, asked of the system or in Settings (lib/appearance.js): the rules take the text's colour. */
+@media (prefers-contrast: more) {
+  .whatsnew { --whatsnew-rule: var(--nv-color-text-primary); }
+}
+:root[data-contrast="more"] .whatsnew { --whatsnew-rule: var(--nv-color-text-primary); }
 }
