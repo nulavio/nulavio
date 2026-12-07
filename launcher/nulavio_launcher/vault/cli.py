@@ -18,8 +18,7 @@ from pathlib import Path
 from .. import profile
 from ..log import event as log_event
 from . import profiles, sodium
-from .core import Vault, VaultError, normalize_recovery_code
-from .profiles import printable
+from .core import Vault, VaultError, normalize_recovery_code, printable
 from .providers import Keyring, add_os_keyring, remove_os_keyring
 from .storage import REKEY, Container, StorageError, UnsafeStaging, encrypt_existing, rekey_space, tools_available
 

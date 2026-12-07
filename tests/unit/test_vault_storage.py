@@ -6340,6 +6340,42 @@ class PathNameTest(StorageCase):
         again = f"nulavio vault new-recovery-code --path {profile.shell_quoted(path.resolve())}"
         self.assertIn(f"It has no recovery code now. Make one: `{again}`.", lines)
 
+    def test_a_refusal_that_names_the_folder_says_it_in_one_line(self):
+        # Codes with no MESSAGES entry ("unreadable", "exists", "missing") are said as `code: detail`, and the detail
+        # names the folder: in one line, printable, as printable() says it, whatever the folder's name holds.
+        path = self.tmp / "x\x1b[31m\n"
+        path.mkdir()
+        (path / "prefs.js").write_text(MARKER)
+        vault_json = storage.Container(path.resolve()).vault_path  # P.vault/vault.json, beside the folder
+        key_file = profiles.printable(str(vault_json))
+        for command in ("new-recovery-code", "add-keyring"):
+            refused = self.run_vault(command, "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+            self.assertEqual(refused.stderr.splitlines(), [f"nulavio: unreadable: {key_file}"], command)
+        done = self.run_vault("encrypt", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        os.chmod(vault_json, 0o600)
+        vault_json.write_text("{")  # damaged; the copy beside it does not say which profile it was
+        status = self.run_vault("status", "--path", str(path))
+        self.assertEqual(
+            status.stderr.splitlines(),
+            [
+                f"nulavio: unreadable: {key_file} does not say which profile it belongs to, so its copy is not shown; an "
+                "unlock still tries the copy"
+            ],
+        )
+        vault_json.with_name("vault.json.bak").unlink()
+        opened = self.run_vault("unlock", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.stderr.splitlines(), [f"nulavio: unreadable: {key_file}"])
+        # And as raised: a key file that is there already, a profile's folder that is not.
+        with self.assertRaises(VaultError) as ctx:
+            Vault.create(vault_json)
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("exists", key_file))
+        gone = self.tmp / "z\x1b[31m\n"
+        vault = Vault.create(self.tmp / "unused.json")
+        with self.assertRaises(storage.StorageError) as ctx:
+            storage.encrypt_existing(gone, vault)
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("missing", profiles.printable(str(gone))))
+
     def test_an_interrupted_protection_is_said_in_one_line(self):
         # #1070's case: a folder whose name ends in a line feed, its protection stopped between the key file and the
         # volume; `vault status --path` settles it and says so.

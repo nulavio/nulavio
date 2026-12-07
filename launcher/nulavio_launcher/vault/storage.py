@@ -40,7 +40,7 @@ from pathlib import Path
 from .. import log, paths, profile
 from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
-from .core import Vault, VaultError, _generation, kdf
+from .core import Vault, VaultError, _generation, kdf, printable
 
 LOCKED_MODE = 0o500
 # What reading or writing the record inside the volume can raise besides a StorageError: the
@@ -504,7 +504,7 @@ class Container:
         """Create the encrypted volume for a vault (new, empty profile)."""
         self.check_root()
         if self.cipher.exists() or (self.mountpoint.exists() and any(self.mountpoint.iterdir())):
-            raise StorageError("exists", str(self.mountpoint))
+            raise StorageError("exists", printable(str(self.mountpoint)))
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.cipher.mkdir(mode=0o700)
         self.mountpoint.mkdir(mode=0o700, exist_ok=True)
@@ -1170,7 +1170,7 @@ def _start_migration(path: Path, root: Path) -> bytes:
         raise StorageError("storage-failed", "a mounted directory cannot be used to stage a protection")
     root.mkdir(mode=0o700, exist_ok=True)
     if any(root.iterdir()):
-        raise StorageError("exists", str(root))
+        raise StorageError("exists", printable(str(root)))
     try:
         # The ID and the inode of P, which the rename and a power cut keep: the records are copied with the folders (a
         # backup restored with its attributes), so they alone would also vouch for a copy of the staged folder put back
@@ -1502,19 +1502,20 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
         # A link that leads nowhere too (#1032): the rename below would fail on it. A look-up that fails (EIO) is not
         # taken for nothing there: the rename would replace an empty folder there (#1068 review, round 1).
         if _present(staging):
-            raise StorageError("exists", str(staging))
+            raise StorageError("exists", printable(str(staging)))
         # Before the key file is looked for or written there (#841): one put back 0644 is made 0700 first, or the
         # look for the key file fails (#952 review, round 2).
         Container(path).check_root()
         if Container(path).vault_path.exists():
-            raise StorageError("exists", str(Container(path).vault_path))  # a key file here is not this vault's to replace
+            # A key file here is not this vault's to replace.
+            raise StorageError("exists", printable(str(Container(path).vault_path)))
         # The profile's folder itself, read with lstat (#1068 review, round 1): the rename moves a link, not the folder
         # it leads to, and keeps another user's folder that user's, and recover_interrupted() refuses either at the
         # staging path (#1032), where an interruption would leave it. Refused here, before anything is moved.
         try:
             source = os.lstat(path)
         except FileNotFoundError:
-            raise StorageError("missing", str(path)) from None  # the caller checks that no engine is using it
+            raise StorageError("missing", printable(str(path))) from None  # the caller checks that no engine is using it
         except OSError as exc:
             raise StorageError("storage-failed", f"{path} cannot be looked up ({type(exc).__name__})") from None
         if stat.S_ISLNK(source.st_mode) or (stat.S_ISDIR(source.st_mode) and source.st_uid != os.getuid()):
@@ -1523,7 +1524,7 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
                 "the profile's folder is a link or another user's: it is not protected in place, and nothing was changed",
             )
         if not stat.S_ISDIR(source.st_mode):
-            raise StorageError("missing", str(path))
+            raise StorageError("missing", printable(str(path)))
         with _signals_as_exceptions():
             container = Container(path)
             operation = _start_migration(path, container.root)

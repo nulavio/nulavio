@@ -20,7 +20,7 @@ import time
 
 from .. import log, profile
 from . import storage
-from .core import RECOVERY_KDF, Vault, VaultError
+from .core import RECOVERY_KDF, Vault, VaultError, printable
 from .providers import Keyring, add_os_keyring, unlock_os_keyring
 from .storage import Container, recover_interrupted, recover_rekey
 
@@ -307,24 +307,6 @@ def _other_file_system_guard(box: Container, prof: profile.Profile):
         return False
 
     return other_file_system
-
-
-def printable(name: str) -> str:
-    """A profile's name or a folder's, as a `nulavio vault` line says it, in one line and printable characters only
-    (#1070, #1140): with --path the name is the folder's, which can hold a line feed or a terminal's escape. Each
-    character on its own, as _mount_type() says a mount type: one that is not printable (a line feed, an escape, a C1
-    control, a line separator, a bidi control) is written as repr writes it (\\n, \\x1b, \\u2028), a byte of the name
-    that is not UTF-8 (a lone surrogate, PEP 383) as \\xNN, as doctor does (#963), and a backslash doubled, so that
-    none of those is read into a name that holds it. A launcher profile's name has none of these: it is said as it is."""
-    out = []
-    for char in name:
-        if char == "\\":
-            out.append("\\\\")
-        elif 0xDC80 <= ord(char) <= 0xDCFF:
-            out.append(f"\\x{ord(char) - 0xDC00:02x}")
-        else:
-            out.append(char if char.isprintable() else repr(char)[1:-1])
-    return "".join(out)
 
 
 def _mount_type(kind: bytes) -> str:
