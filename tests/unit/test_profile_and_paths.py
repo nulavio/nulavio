@@ -2917,6 +2917,25 @@ class MalformedInputTest(TempHome):
         self.assertEqual((code, said), (0, ""))
         self.assertIn("active", out.split())
 
+    def test_run_refuses_a_profile_folder_that_cannot_be_entered_and_gives_the_chmod(self):
+        # #1294: not a bare PermissionError (Python 3.12), nor "does not exist yet; run `nulavio setup`" (newer ones).
+        quoted = profile.shell_quoted(self.prof.path)
+        for value in (0o600, 0o400):
+            with self.subTest(mode=oct(value)):
+                with self.unenterable(value):
+                    code, out, said = self.cli("run", "--dry-run", "--profile", "work")
+                self.assertEqual((code, out), (1, ""), said)
+                self.assertOneLineError(said, f"{quoted}: ", "cannot be entered", f"run `chmod 0700 {quoted}`")
+        code, out, said = self.cli("run", "--dry-run", "--profile", "work")  # after that chmod
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn(str(self.prof.path), shlex.split(out))
+        # As a locked protected profile's folder: it can be entered, so it is not refused here. Preparing writes to
+        # it, which this mode does not allow but root does: that is left out, so the start goes on to the end.
+        with self.unenterable(0o500), mock.patch.object(profile, "prepare_for_launch", return_value=[]):
+            code, out, said = self.cli("run", "--dry-run", "--profile", "work")
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn(str(self.prof.path), shlex.split(out))
+
 
 class OnePasswordDoctorTest(unittest.TestCase):
     """#81: doctor says how the 1Password desktop app learns the Nulavio build, and never writes its file."""
