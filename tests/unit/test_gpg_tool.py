@@ -267,22 +267,30 @@ class GnupgFolderTest(unittest.TestCase):
     paths, and the GnuPG tests failed before reaching what they check."""
 
     def setUp(self) -> None:
-        # These cases model where a folder goes, not the host's mounts: /tmp (and a folder made in it) reads as a place
-        # that can run programs, also on a host that mounts /tmp noexec. The noexec case below sets the flag itself.
-        real = os.statvfs
+        # These cases model where a folder goes, not the host's /tmp: /tmp (and any path in it) reads as a folder the
+        # tests can write in and run programs from, also on a host where it is read-only or noexec, and nothing is made
+        # there. Real folders go under the TMPDIR this runs in; the cases that need /tmp refused say so themselves.
+        template = os.statvfs(tempfile.gettempdir())
+        real_statvfs, real_access = os.statvfs, os.access
+
+        def in_tmp(path) -> bool:
+            return os.fspath(path) == "/tmp" or os.fspath(path).startswith("/tmp/")
 
         def statvfs(path):
-            found = real(path)
-            if os.fspath(path) != "/tmp" and not os.fspath(path).startswith("/tmp/"):
-                return found
-            return os.statvfs_result((*found[:8], found.f_flag & ~getattr(os, "ST_NOEXEC", 0), *found[9:]))
+            if not in_tmp(path):
+                return real_statvfs(path)
+            return os.statvfs_result((*template[:8], template.f_flag & ~getattr(os, "ST_NOEXEC", 0), *template[9:]))
 
-        patcher = mock.patch.object(os, "statvfs", statvfs)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        def access(path, mode, *args, **kwargs):
+            return True if in_tmp(path) else real_access(path, mode, *args, **kwargs)
 
-    def long_tmpdir(self, extra: int, root: str | None = None) -> str:
-        base = Path(tempfile.mkdtemp(prefix="nv-gpgdir-", dir=root))
+        for name, fake in (("statvfs", statvfs), ("access", access)):
+            patcher = mock.patch.object(os, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def long_tmpdir(self, extra: int) -> str:
+        base = Path(tempfile.mkdtemp(prefix="nv-gpgdir-"))
         self.addCleanup(base.rmdir)
         long = base / ("x" * extra)
         long.mkdir()
@@ -299,16 +307,14 @@ class GnupgFolderTest(unittest.TestCase):
         with mock.patch.object(tempfile, "tempdir", long):
             base = gpg_tool.gnupg_base(prefix, home)
             self.assertEqual(base, "/tmp")
-            folder = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
-            self.addCleanup(folder.rmdir)
-            socket = f"{folder}/{home}/{gpg_tool.AGENT_SOCKET}"
+            socket = f"{base}/{prefix}12345678/{home}/{gpg_tool.AGENT_SOCKET}"  # where mkdtemp would put it
             self.assertLessEqual(len(os.fsencode(socket)), gpg_tool.SOCKET_PATH_MAX, socket)
             with gpg_tool.short_tempdir(prefix, home):  # code under test that calls tempfile by itself
                 self.assertEqual(tempfile.gettempdir(), "/tmp")
             self.assertEqual(tempfile.gettempdir(), long)
 
     def test_a_tmpdir_with_room_is_kept_and_none_is_as_before(self):
-        short = self.long_tmpdir(1, "/tmp")  # short whatever TMPDIR this runs under
+        short = "/tmp/nv-short"  # short whatever TMPDIR this runs under (modelled, not made)
         with mock.patch.object(tempfile, "tempdir", short):
             self.assertEqual(gpg_tool.gnupg_base("nv-", "gnupg"), short)
             with gpg_tool.short_tempdir("nv-", "gnupg"):
@@ -319,7 +325,7 @@ class GnupgFolderTest(unittest.TestCase):
                 self.assertEqual(tempfile.gettempdir(), short)
 
     def test_a_tmpdir_that_cannot_be_written_is_passed_over(self):
-        short = self.long_tmpdir(1, "/tmp")
+        short = "/tmp/nv-short"
         with mock.patch.object(tempfile, "tempdir", short), mock.patch.object(os, "access", lambda path, mode: path != short):
             self.assertEqual(gpg_tool.gnupg_base("nv-", "gnupg"), "/tmp")
 
