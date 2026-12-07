@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -287,19 +288,35 @@ class CleanupOrderTest(unittest.TestCase):
         self.assertTrue((self.volume / "prefs.js").exists(), "nothing removed through a mounted volume")
 
     def test_a_process_that_might_be_the_session_s_is_waited_for_before_the_unmount(self):
-        """#1055: one that ends by itself within the wait lets the volume go and the folder with it."""
+        """#1055: one that ends by itself within the wait lets the volume go and the folder with it: the stop waits for
+        it, so the stop does not return it and no warning reports it."""
         self.maybe = [4300]
+        self.session.STOP_WAIT = 5.0  # time for the looks below
         real = self.session.scan
         looks = []
 
         def scan():
-            looks.append("look")
-            if len(looks) > 3:
-                self.maybe.clear()  # the helper ended by itself
+            if not self.live:  # the looks of the wait, after the SIGKILL
+                looks.append("look")
+                if len(looks) > 2:
+                    self.maybe.clear()  # the helper ended by itself, at the wait's third look
             return real()
 
+        stop_processes = self.session.stop_processes
+        returned = []
+
+        def stopped():
+            returned.extend(stop_processes())
+            return list(returned)
+
         self.session.scan = scan
-        self.cleanup()
+        self.session.stop_processes = stopped
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            self.cleanup()
+        self.assertEqual(returned, [], "the stop returned before the helper ended: it was not waited for")
+        self.assertEqual([str(w.message) for w in warned if issubclass(w.category, RuntimeWarning)], [])
+        self.assertNotIn(("unmount", str(self.volume.resolve()), True, True), self.events)
         self.assertNotIn(4300, [pid for e in self.events if e[0] == "signal" for pid in e[2]], "never signalled")
         self.assertEqual(self.kinds()[-2:], ["unmount", "rmtree"])
         self.assertFalse(self.session.tmp.exists())
