@@ -189,14 +189,24 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(info["debs"], [])
 
     def test_a_sidecar_must_name_its_packages_digest_even_when_its_own_digest_matches(self):
+        package_digests = {e["file"]: e["sha256"] for e in self.manifest["packages"]}
         for entry in self.manifest["sboms"]:
             sidecar = self.out / entry["file"]
             original = sidecar.read_bytes()
-            for invalid in (
-                json.dumps({"metadata": {"component": {"hashes": [{"alg": "SHA-256", "content": "a" * 64}]}}}).encode(),
-                b'{"metadata":{"component":{"hashes":[]}}}',
-                b"not JSON",
+            right = {"alg": "SHA-256", "content": package_digests[entry["file"].removesuffix(".cdx.json")]}
+            for hashes in (
+                [{"alg": "SHA-256", "content": "a" * 64}],
+                [],
+                [right, {"alg": "SHA-256", "content": "a" * 64}],  # the right digest beside a wrong one
+                [right, {"alg": "SHA-512", "content": "b" * 128}],  # another algorithm is not left unchecked
+                [right, right],
             ):
+                with self.subTest(sidecar=sidecar.name, hashes=hashes):
+                    sidecar.write_bytes(json.dumps({"metadata": {"component": {"hashes": hashes}}}).encode())
+                    entry["sha256"] = digest(sidecar)
+                    self.write()
+                    self.refused(sidecar.name)
+            for invalid in (b"not JSON", b'{"metadata":{"component":{"hashes":{}}}}'):
                 with self.subTest(sidecar=sidecar.name, invalid=invalid):
                     sidecar.write_bytes(invalid)
                     entry["sha256"] = digest(sidecar)

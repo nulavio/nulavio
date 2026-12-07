@@ -18,7 +18,8 @@ from a tree with uncommitted or untracked changes, an engine pin that differs
 from the source it built, a listed file missing or with another SHA-256, a base
 commit that is not on ``--on`` (default origin/main), a .deb or portable archive
 whose release does not match the RPM's, an SBOM list that does not name exactly
-one sidecar per RPM and .deb, or a release the networking check's
+one sidecar per RPM and .deb, a sidecar whose CycloneDX root component is not
+identified by exactly its package's SHA-256, or a release the networking check's
 record does not cover: at the base commit, browser/build/networking-check.json
 is missing, names another Firefox release or source digest, was read with
 another mozconfig, variant or patch stack,
@@ -158,16 +159,18 @@ def check_tree(manifest: dict) -> None:
 
 
 def checked_sbom_sha256(path: Path, package_digest: str) -> str:
-    """Read the sidecar once, so its own digest covers the component hash that was checked."""
+    """Read the sidecar once, so its own digest covers the component hash that was checked.
+
+    The root component's hashes must be exactly the package's SHA-256, as sbom.py writes them:
+    another hash beside it, of any algorithm, is refused rather than left unchecked."""
+    if not path.is_file():
+        raise ManifestError(f"{path.name} is listed but missing")
     try:
         raw = path.read_bytes()
         hashes = json.loads(raw)["metadata"]["component"]["hashes"]
-        if not isinstance(hashes, list):
-            raise ValueError
-        package_hashes = [item["content"] for item in hashes if item["alg"] == "SHA-256"]
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise ManifestError(f"{path.name}: cannot read the CycloneDX root component hashes") from exc
-    if package_hashes != [package_digest]:
+    if hashes != [{"alg": "SHA-256", "content": package_digest}]:
         raise ManifestError(f"{path.name}: the CycloneDX root component must identify the package by SHA-256 {package_digest}")
     return hashlib.sha256(raw).hexdigest()
 
