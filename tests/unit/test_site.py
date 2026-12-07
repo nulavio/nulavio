@@ -123,9 +123,11 @@ ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
 # Where a sentence's clauses part: the qualifier must stand in the clause that makes the denial (#904).
 # A colon or semicolon parts clauses only before a space, so an address or a time stays whole. A dash or a
 # parenthesis parts them too, so an aside is its own clause: "There is no Nulavio server (on its own, the
-# browser contacts Mozilla)." is refused, and so is "The browser (on its own) contacts no Nulavio server.",
-# which the site writes with commas. "So" and "então" part clauses after a comma only, and "as" not at all:
-# "The browser, as shipped and on its own, contacts no Nulavio server." would be refused.
+# browser contacts Mozilla)." is refused. So is any sentence with an aside, a dash or "since" between the
+# qualifier and the denial, such as "The browser (on its own) contacts no Nulavio server." or "On its own,
+# the browser (a new profile left alone) contacts no Nulavio server.": the site keeps them in one clause.
+# "So" and "então" part clauses after a comma only, and "as" not at all: "The browser, as shipped and on
+# its own, contacts no Nulavio server." would be refused.
 CLAUSE = re.compile(r"(?i)[;:](?=\s)|[()—–]|\s-\s|\b(?:because|since|porque|pois|já que)\b|,\s*(?:so|então)\b")
 
 
@@ -537,6 +539,8 @@ class SiteTest(unittest.TestCase):
             # An aside is a clause of its own, also when it holds the qualifier: the site writes it with commas.
             "The browser (on its own) contacts no Nulavio server.",
             "The browser — on its own — contacts no Nulavio server.",
+            "On its own, the browser (a new profile left alone) contacts no Nulavio server.",
+            "The browser, on its own since 161.0, contacts no Nulavio server.",
             # Passive data claims (#904).
             "Nothing is sent to Nulavio.",
             "Nada é enviado ao Nulavio.",
@@ -574,7 +578,12 @@ class SiteTest(unittest.TestCase):
             "Pelo navegador sozinho, nada é enviado ao Nulavio.",
             "Nothing is ever sent to Nulavio by the browser on its own.",
             "Pelo navegador sozinho, nada jamais é enviado aos servidores do Nulavio.",
+            "Nothing gets sent to Nulavio by the browser on its own.",
+            "No data is sent to the Nulavio servers by the browser on its own.",
+            "Pelo navegador sozinho, nada é enviado para o Nulavio.",
+            "Pelo navegador sozinho, nenhum dado é enviado ao Nulavio.",
             "Nothing is sent to users who did not ask for it.",
+            "It sends nothing to users who did not ask.",
             "Nothing is sent to user accounts.",
             # A local feature that needs no server denies none (#904).
             "No server is needed to unlock a protected profile.",
