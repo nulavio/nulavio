@@ -671,6 +671,58 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-staging-refused-headline", "password": False}], case)
 
+    def test_a_folder_whose_records_match_gets_the_notice_that_says_to_keep_both(self):
+        """#1206 review, round 3: a staged folder whose records match this profile's protection, beside a protected copy
+        that cannot be shown to be complete ("staging-unproven"), may be the only copy that opens: not the notice that
+        says it was not recognized and to move it away, nor the one that says to try again in a moment."""
+        case = self.cases["staged_folder_unproven"]
+        self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-staging-unproven-headline", "password": False}], case)
+
+    def test_the_words_for_a_folder_whose_records_match_say_to_keep_both_folders(self):
+        """#1206 review, round 3: the chooser's notice and the pages' error, in both locales. They say that the records
+        match this profile's protection, that the protected copy could not be shown to be complete, that nothing was
+        deleted, and to keep both folders and move neither, then point to the docs. Never "not recognized", nor a step
+        to move the entry away."""
+        said = {
+            "en-US": ("Nothing was deleted.", "match this profile's interrupted protection", "could not be shown to be "
+                      "complete, so Nulavio left both as they are.", "Keep both folders and move neither:",
+                      "may hold the only copy of the profile's files that opens."),
+            "pt-BR": ("Nada foi apagado.", "batem com a proteção interrompida deste perfil", "não foi possível confirmar "
+                      "que a cópia protegida", "então o Nulavio deixou as duas como estão.",
+                      "Mantenha as duas pastas onde estão e não mova nenhuma delas:",
+                      "pode ter a única cópia dos arquivos do perfil que ainda abre."),
+        }  # fmt: skip
+        docs = {
+            "en-US": "See “An interrupted protection” in Nulavio's Vault documentation "
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+            "pt-BR": "Veja “An interrupted protection” na documentação do Vault do Nulavio "
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+        }
+        unsaid = {
+            "en-US": ("not recognized", "away", "If no protection", "try again", "Try again", "nulavio vault"),
+            "pt-BR": ("reconhecido", "para outro lugar", "Se nenhuma proteção", "tente de novo", "Tente de novo",
+                      "nulavio vault"),
+        }  # fmt: skip
+        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            lines = text.splitlines()
+            notice = next(line for line in lines if line.startswith("nulavio-chooser-staging-unproven ="))
+            headline = next(line for line in lines if line.startswith("nulavio-chooser-staging-unproven-headline ="))
+            refused = next(line for line in lines if line.startswith("nulavio-chooser-staging-refused-headline ="))
+            self.assertEqual(headline.split(" = ", 1)[1], refused.split(" = ", 1)[1])  # "This profile was not opened"
+            self.assertIn("{ $entry }", notice)
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8")
+            )
+            for name, line in (("chooser", notice), ("pages", messages["err_staging_unproven"]["message"])):
+                with self.subTest(locale, words=name):
+                    for words in said[locale]:
+                        self.assertIn(words, line)
+                    self.assertTrue(line.endswith(docs[locale]), line)
+                    for words in unsaid[locale]:
+                        self.assertNotIn(words, line)
+
     def test_the_staging_refused_notice_names_the_entry_and_no_command(self):
         """#1069: the notice says which entry to move away (`$entry`, the path), in both locales, and names no
         `nulavio vault` command, as the notice of an unfinished protection does not (#1028 review)."""

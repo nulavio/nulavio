@@ -62,6 +62,17 @@ of_this_release() {
     done
 }
 
+# Check the very paths passed to each step. A missing RPM or .deb leaves an unmatched glob
+# that of_this_release refuses. The portable archive is optional.
+with_release_files() {
+    local action=$1 packages=("$out"/packages/x86_64/nulavio-*.rpm "$out"/packages/nulavio_*.deb)
+    shopt -s nullglob
+    packages+=("$out"/packages/nulavio-*.linux-x86_64.tar.xz)
+    shopt -u nullglob
+    of_this_release "${packages[@]}" || return 1
+    "$action" "${packages[@]}"
+}
+
 if (( precheck )); then
     # Nothing a release run could take for its own: no manifest, no packages, and a report that says so.
     rm -f "$out/manifest.json" "$out/precheck.json"
@@ -113,15 +124,9 @@ install_tree() {
 }
 
 sbom() {
-    # One list for the check and the SBOMs: each SBOM names its package by this release (#637), and is written only
-    # once every package is of it. Without nullglob: a package that is missing is refused too.
-    local file packages=("$out"/packages/x86_64/nulavio-*.rpm "$out"/packages/nulavio_*.deb)
-    # Check any portable archives too, before writing sidecars. Only RPMs and .debs get SBOMs.
-    shopt -s nullglob
-    local archives=("$out"/packages/nulavio-*.linux-x86_64.tar.xz)
-    shopt -u nullglob
-    of_this_release "${packages[@]}" "${archives[@]}" || return 1
-    for file in "${packages[@]}"; do
+    local file
+    for file in "$@"; do
+        [[ $file == *.rpm || $file == *.deb ]] || continue
         python3 -I "$repo/scripts/release/sbom.py" --package "$file" --engine-version "$version" \
             --release-version "$version-$NULAVIO_RELEASE" > "$file.cdx.json"
     done
@@ -184,14 +189,14 @@ step signed-repository "$repo/scripts/release/test_signed_repo.sh" "$out/package
 step kms-signing "$repo/scripts/release/test_kms_signing.sh"
 step apt-repository "$repo/scripts/release/test_apt_repo.sh"
 step archive "$repo/scripts/release/make_archive.sh" "$install" "$out/packages/nulavio-$version-$NULAVIO_RELEASE.linux-x86_64.tar.xz"
-step sbom sbom
+step sbom with_release_files sbom
 
 # <out>/manifest.json: what this rehearsal verified, built and checked. Signing
 # takes only the files listed there, with these digests (autobuild.py checks it).
 # source_sha256 is the digest the built source tree was extracted from
 # (fetch_firefox_source.py's marker); it must be the one Mozilla signed above.
 manifest() {
-    python3 -I - "$out" "$version" "$repo" "$work/firefox-$version" "$install" <<'EOF'
+    python3 -I - "$out" "$version" "$repo" "$work/firefox-$version" "$install" "$@" <<'EOF'
 import datetime
 import hashlib
 import json
@@ -227,24 +232,26 @@ except networking_check.CannotCheck as error:
     sys.exit(f"manifest: which Rust compiler built this release cannot be said ({error}): refusing")
 
 
-def sha256(path):
-    hashed = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            hashed.update(chunk)
-    return hashed.hexdigest()
+sys.path.insert(0, str(Path(repo) / "scripts" / "release"))
+from release_manifest import ManifestError, checked_sbom_sha256, sha256
 
 
 def git(*args):
     return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True).stdout
 
 
-packages = sorted(
-    [*out.glob("packages/x86_64/nulavio-*.rpm"), *out.glob("packages/nulavio_*.deb"), *out.glob("packages/nulavio-*.linux-x86_64.tar.xz")]
-)
-sboms = sorted(out.glob("packages/**/*.cdx.json"))
-if not packages:
-    sys.exit("manifest: no packages to list")
+packages = []
+sboms = []
+for path in sorted(Path(name) for name in sys.argv[6:]):
+    package_digest = sha256(path)
+    packages.append({"file": str(path.relative_to(out)), "sha256": package_digest})
+    if path.suffix in (".rpm", ".deb"):
+        sidecar = Path(f"{path}.cdx.json")
+        try:
+            sidecar_digest = checked_sbom_sha256(sidecar, package_digest)
+        except ManifestError as error:
+            sys.exit(f"manifest: {error}")
+        sboms.append({"file": str(sidecar.relative_to(out)), "sha256": sidecar_digest})
 engine = json.loads((Path(repo) / "browser" / "build" / "engine.json").read_text(encoding="utf-8"))
 try:
     notes = json.loads((install / "distribution" / "whats-new.json").read_text(encoding="utf-8"))
@@ -259,8 +266,8 @@ manifest = {
     "nulavio_base_commit": git("rev-parse", "HEAD").decode().strip(),
     "worktree_diff_sha256": hashlib.sha256(git("diff", "HEAD", "--binary")).hexdigest(),
     "untracked": sorted(git("ls-files", "--others", "--exclude-standard").decode().splitlines()),
-    "packages": [{"file": str(path.relative_to(out)), "sha256": sha256(path)} for path in packages],
-    "sboms": [{"file": str(path.relative_to(out)), "sha256": sha256(path)} for path in sboms],
+    "packages": packages,
+    "sboms": sboms,
     # The version whose notes the packages carry (make_distribution.py, #198), or null: publishing
     # refuses packages without their own version's notes (release_manifest.py).
     "whats_new": notes.get("version") if isinstance(notes, dict) else None,
@@ -271,7 +278,7 @@ manifest = {
 print(f"manifest: {len(packages)} packages, {len(sboms)} SBOMs")
 EOF
 }
-step manifest manifest
+step manifest with_release_files manifest
 
 total=$(( $(date +%s) - start ))
 printf '\nTotal: %d h %02d min, against the 72-hour target from Mozilla'"'"'s release (stretch: 24 h).\nNot rehearsed: signing with the release key and publishing (they need the key and the host).\n' \

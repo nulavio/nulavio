@@ -3,7 +3,7 @@ use of the profile does with it: tests/unit/test_vault_storage.py (the launcher)
 tests/integration/test_profile_chooser.py (the engine's chooser, #1023).
 
 Written to a file and run as `python3 <file> <launcher dir> <profile folder> <how> <password> [<go file>]`; <how> is
-one of kill-before-rename, kill-after-rename (the files in staging, no P.vault yet), kill-before-volume,
+one of kill-before-rename, kill-after-rename (the files in staging, no key yet), kill-before-volume,
 kill-mid-copy (SIGKILL with the volume mounted at P), term-mid-copy, kill-after-copy, or none.
 """
 
@@ -18,17 +18,27 @@ vault = Vault.create(storage.Container(path).vault_path)
 vault.add_password(password, {"ops": 1, "mem": 8 * 1024 * 1024})
 copied = []
 real_copy, real_rmtree, real_rename, real_init = shutil.copy2, shutil.rmtree, os.rename, storage.Container.init
+real_setxattr = os.setxattr
+def stamp(folder, key, value, *args, **kwargs):
+    if how == "kill-before-records":
+        os.kill(os.getpid(), signal.SIGKILL)
+    real_setxattr(folder, key, value, *args, **kwargs)
+    if how == "kill-after-root-record" and folder == storage.Container(path).root:
+        os.kill(os.getpid(), signal.SIGKILL)
+os.setxattr = stamp
 def rename(source, target, *args, **kwargs):
     if how == "kill-before-rename" and str(target).endswith(".plaintext-migrating"):
         os.kill(os.getpid(), signal.SIGKILL)
     done = real_rename(source, target, *args, **kwargs)
-    if how == "kill-after-rename" and str(target).endswith(".plaintext-migrating"):  # no P.vault yet (#1023)
+    if how == "kill-after-rename" and str(target).endswith(".plaintext-migrating"):  # no key file yet (#1023)
         os.kill(os.getpid(), signal.SIGKILL)
     return done
 def init(self, vault):
     if how == "kill-before-volume":  # the key file is saved, the volume is not made yet (#411)
         os.kill(os.getpid(), signal.SIGKILL)
-    return real_init(self, vault)
+    real_init(self, vault)
+    if how == "kill-after-volume":
+        os.kill(os.getpid(), signal.SIGKILL)
 os.rename, storage.Container.init = rename, init
 if len(sys.argv) > 5:  # two runs at once: say "ready", then wait for the parent's word
     import time

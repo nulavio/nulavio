@@ -524,13 +524,20 @@ class DocsTest(unittest.TestCase):
                 self.assertIn(link, text)
                 self.assertIsNotNone(release.get("apt_sources"))
                 self.assertIn(ubuntu, text)
+                # The block is bash (fish refuses its subshell's assignment before anything runs): the README says so right
+                # above it, as the download pages do (#921).
+                shell = r"(?:Paste the whole block into bash|Cole o bloco inteiro no bash)[^\n]*fish[^\n]*:"
+                self.assertRegex(text, rf"{ubuntu}, x86_64\. {shell}\n\n```sh\n\(d=")
                 # The checksum gates the install when the block is pasted whole (OCR on #878).
                 # In a private folder, so the checked file is the installed one, and a failed refresh stops too (OCR
                 # round 2 on #878). In a subshell, and a folder that cannot be made stops it: an empty `cd` succeeds in
-                # the current folder (OCR round 3 on #878).
+                # the current folder (OCR round 3 on #878). The folder is made in /tmp, whatever TMPDIR says (one others
+                # can write, a relative one that `cd` looks up in CDPATH or that reads as an option), and removed on exit
+                # without changing the exit status; `--` wherever $d reaches a command; `curl -q` first, so the reader's
+                # curlrc cannot send the download elsewhere (#921).
                 self.assertIn(
-                    '(d=$(mktemp -d) && cd "$d" &&\n'
-                    f"  curl -fsSLO --proto '=https' {release['apt_sources']} &&\n"
+                    '(d=$(mktemp -d -p /tmp) && trap \'rm -rf -- "$d"\' EXIT && cd -- "$d" &&\n'
+                    f"  curl -q -fsSLO --proto '=https' {release['apt_sources']} &&\n"
                     f"  echo '{digest}  nulavio.sources' | sha256sum --check &&\n"
                     "  sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&\n"
                     "  { sudo apt-get update || true; } &&\n"
