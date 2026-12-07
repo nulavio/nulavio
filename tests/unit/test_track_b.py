@@ -838,7 +838,11 @@ class PackagingTest(unittest.TestCase):
         self.assertLess(probe.index(guard), probe.index('if /usr/libexec/nulavio/update-nulavio >"$out"'))
         # Straight to the refusing address, so a proxy's 403 cannot stand in for the failure, and in English for the grep.
         self.assertIn('printf \'Acquire::http::Proxy::127.0.0.1 "DIRECT";\\n\' >"$conf/direct.conf"', probe)
-        self.assertIn('APT_CONFIG="$conf/direct.conf" LC_ALL=C /usr/libexec/nulavio/update-nulavio', probe)
+        self.assertIn(
+            'if NULAVIO_PROBE_CALLS="$conf/calls" APT_CONFIG="$conf/direct.conf" LC_ALL=C /usr/libexec/nulavio/update-nulavio'
+            ' \\\n        >"$out" 2>&1; then\n',
+            probe,
+        )
         # What it writes as root, after the browser ran as an unprivileged user, never at a fixed name in /tmp (#775).
         self.assertNotIn("/tmp/", probe)
         self.assertNotRegex(update, r"(?m)^[^#]*\b(curl|wget)\b")
@@ -984,6 +988,7 @@ class PackagingTest(unittest.TestCase):
             root, done = self._run_updates_probe(rpm=False, updater=without_713)
             self.assertEqual(done.returncode, 1, done)
             self.assertIn("succeeded when the refresh of Nulavio's index failed", done.stdout)
+            self.assertFalse((root / "usr/sbin/apt-get").exists())  # the wrapper goes on the way out through fail
         with self.subTest("an updater without the fix, in an image with Error-Mode any in apt.conf.d"):
             root, done = self._run_updates_probe(rpm=False, plant=error_mode, updater=without_713)
             self.assertEqual(done.returncode, 1, done)
@@ -1000,6 +1005,12 @@ class PackagingTest(unittest.TestCase):
             self.assertIn("did not stop after the failed refresh", done.stdout)
             self.assertIn("install --only-upgrade nulavio", done.stdout)
             self.assertFalse((root / "usr/sbin/apt-get").exists())
+        with self.subTest("an updater whose apt-get the wrapper does not see"):  # calls: none, so the probe fails
+            root, done = self._run_updates_probe(
+                rpm=False, updater=lambda text: text.replace("    apt-get -q update ", "    /usr/bin/apt-get -q update ")
+            )
+            self.assertEqual(done.returncode, 1, done)
+            self.assertIn("its apt-get calls: none", done.stdout)
         with self.subTest("an apt-get at /usr/sbin already"):  # refused, and left as the image has it
             root, done = self._run_updates_probe(
                 rpm=False, plant=lambda r: (r / "usr/sbin/apt-get").write_text("kept\n", encoding="utf-8")
