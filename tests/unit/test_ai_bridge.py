@@ -2207,6 +2207,46 @@ class AuditTest(Home):
         self.assertEqual((done.count("drop"), page["held"]), (0, 1))
         self.assertEqual(approver.asked, [])
 
+    def test_a_held_forms_drop_after_a_cancel_depends_on_which_question_it_closed(self):
+        # #831, independent review of the changelog's line: a form held from an earlier action is dropped when the
+        # cancel closes the question about that form itself (_forms_settle sends the drop without the call's cancel),
+        # and stays held when the cancel closes an earlier question of the call (interact) or Enter's own submit_forms,
+        # which a refusal leaves held anyway (test_enter_refused_while_the_page_is_read_leaves_a_held_form_held).
+        for tool, extra, at, dropped in (
+            ("click", {}, "submit_forms", True),
+            ("type", {"text": "x"}, "submit_forms", True),
+            ("click", {}, "interact", False),
+            ("type", {"text": "x", "submit": True}, "interact", False),
+            ("type", {"text": "x", "submit": True}, "submit_forms", False),  # Enter's own question
+        ):
+            with self.subTest(tool=tool, extra=extra, at=at):
+                cancel = threading.Event()
+                approver = Approve("once")
+                approver.meanwhile = lambda at=at, c=cancel, a=approver: c.set() if a.asked[-1][0] == at else None
+                bridge, done, page = self.element_page("restricted", approver, self.FIELD, held=1)
+                drops = []
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def recording(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, drops=drops):
+                    if fn == tools.FORMS_DROP_FN:
+                        drops.append(cancel_)
+                    return real(bridge_, tab, realms, fn, cancel_, until=until)
+
+                with mock.patch.object(tools.Bridge, "_in_realms", recording):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra}, cancel)
+                self.assertTrue(cancel.is_set())
+                self.assertEqual(approver.asked[-1], (at, "https://example.org"))
+                self.assertTrue(result["isError"], result)
+                self.assertIn("the call was cancelled while the user answered", result["content"][0]["text"])
+                self.assertNotIn("input.performActions", done)
+                self.assertFalse({"send", "open"} & set(done), done)
+                if dropped:
+                    self.assertEqual((drops, page["held"]), ([None], 0))  # sent without the call's cancel
+                    self.assertIn("An earlier action was done; the form the page then tried to send was not sent.",
+                                  result["content"][0]["text"])  # fmt: skip
+                else:
+                    self.assertEqual((drops, page["held"]), ([], 1))
+
     def test_a_links_host_is_not_looked_up_when_a_block_before_it_refuses_the_call(self):
         # navigate blocked, or submit_forms for a submit button with that link: refused before its host is looked up.
         for grants, info, looked in (
