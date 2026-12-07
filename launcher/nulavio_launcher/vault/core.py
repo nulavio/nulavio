@@ -61,7 +61,8 @@ def printable(name: str) -> str:
     that is not UTF-8 (a lone surrogate, PEP 383) as \\xNN, as doctor does (#963), and a backslash doubled, so that
     none of those is read into a name that holds it. A launcher profile's name has none of these: it is said as it is.
     Here, below profiles and storage, for the refusals whose words are `code: detail` (no MESSAGES entry in vault.cli:
-    "unreadable", "exists", "missing"), where the detail names a folder (#1140 review)."""
+    "unreadable", "exists", "missing"), where the detail names a folder (#1140 review), and for the other details
+    there that are read from outside: a key file's version and suite (_shown) and secret-tool's error (#1303)."""
     out = []
     for char in name:
         if char == "\\":
