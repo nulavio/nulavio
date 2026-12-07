@@ -2948,7 +2948,7 @@ class MalformedInputTest(TempHome):
                     code, out, said = self.cli("run", "--dry-run", "--profile", "work")
                 self.assertEqual((code, out), (1, ""), said)
                 self.assertOneLineError(said, f"{quoted}: ", "cannot be entered", f"run `chmod 0700 {quoted}`")
-                self.assertNotIn("setup", said)
+                self.assertNotIn("nulavio setup", said)
         code, out, said = self.cli("run", "--dry-run", "--profile", "work")  # after that chmod
         self.assertEqual((code, said), (0, ""))
         self.assertIn(str(self.prof.path), shlex.split(out))

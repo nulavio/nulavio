@@ -245,7 +245,8 @@ def _unenterable(prof) -> str | None:
 def _unenterable_meta(prof) -> str | None:
     """The profile's nulavio/ folder, quoted as bash reads it back, when it is a folder whose mode does not let its
     owner enter it (0600, 0400), else None (#1302). Asked once the profile's folder can be entered. Its own entry, as
-    doctor looks at it: a link or a file there is left to the settings' own checks, never told to be chmod-ed."""
+    doctor looks at it: a link or a file there is not told to be chmod-ed, which through a link would change the
+    folder it leads to; it goes on to what `_run` says of it today."""
     try:
         st = prof.meta_dir.lstat()
     except OSError:
