@@ -472,13 +472,27 @@ function unlockDialog(document, profile, state, texts) {
 /**
  * A step that only says something (the Vault is missing, the profile is gone) and goes back. `path`: the text names a
  * path, drawn with every space it has and broken anywhere when it is longer than a line (#1121 review, round 2).
+ * The text is the dialog's accessible description (#1146): it is there before the dialog opens, so its live region
+ * announces nothing, and focus goes to "Back". Its id is not the unlock step's status line's, though only one of the
+ * two dialogs is ever open.
  */
 function noticeDialog(document, headline, text, { path = false, actions = [] } = {}) {
   stylesheet(document);
   const close = el(document, "button", { type: "button", class: "primary", id: "nulavio-unlock-cancel", text: t("back") });
-  const dialog = el(document, "dialog", { class: "nulavio-unlock", id: "nulavio-unlock", "aria-labelledby": "nulavio-unlock-headline" }, [
+  const dialog = el(document, "dialog", {
+    class: "nulavio-unlock",
+    id: "nulavio-unlock",
+    "aria-labelledby": "nulavio-unlock-headline",
+    "aria-describedby": "nulavio-unlock-notice",
+  }, [
     el(document, "h2", { id: "nulavio-unlock-headline", text: headline }),
-    el(document, "p", { class: path ? "nulavio-unlock__status nulavio-unlock__path" : "nulavio-unlock__status", role: "status", "data-level": "error", text }),
+    el(document, "p", {
+      class: path ? "nulavio-unlock__status nulavio-unlock__path" : "nulavio-unlock__status",
+      id: "nulavio-unlock-notice",
+      role: "status",
+      "data-level": "error",
+      text,
+    }),
     el(document, "div", { class: "nulavio-unlock__actions" }, [close, ...actions]),
   ]);
   return new Promise(resolve => {

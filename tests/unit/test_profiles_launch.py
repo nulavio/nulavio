@@ -679,6 +679,43 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-staging-unproven-headline", "password": False}], case)
 
+    def test_every_notice_dialog_is_described_by_its_text_in_both_locales(self):
+        """#1146: a notice's text is in the dialog before it opens, so its live region announces nothing, and focus goes
+        to "Back": a screen reader that reads the dialog's name and the focused control would not read it. Every notice
+        dialog the chooser shows has that text as its accessible description (aria-describedby, one element with that
+        id in the document), and each notice's words are there in both locales."""
+        notices = {
+            "agent-headline": "agent-window",
+            "unread-headline": "unexpected",
+            "migrating-headline": "migrating",
+            "unavailable-headline": "storage-missing",
+            "gone-headline": "gone",
+            "staging-refused-headline": "staging-refused",
+            "staging-unproven-headline": "staging-unproven",
+        }
+        shown = set()
+        for name, case in self.cases.items():
+            for dialog in case.get("described", []):
+                if dialog["password"]:
+                    continue
+                with self.subTest(name, headline=dialog["headline"]):
+                    headline = dialog["headline"].removeprefix("nulavio-chooser-")
+                    self.assertIn(headline, notices)
+                    expected = f"nulavio-chooser-{notices[headline]}"
+                    self.assertEqual((dialog["status"], dialog["description"]), (expected, expected))
+                    shown.add(headline)
+        self.assertEqual(shown, set(notices))  # every notice, so none is left out of the check
+        gone = self.cases["locked_gone"]
+        self.assertEqual((gone["answer"], gone["helper"]), (False, ["status"]), gone)
+        self.assertEqual(gone["dialogs"], [{"headline": "nulavio-chooser-gone-headline", "password": False}], gone)
+        for locale in ("en-US", "pt-BR"):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            values = dict(line.split(" = ", 1) for line in text.splitlines() if line.startswith("nulavio-chooser-"))
+            for headline, body in notices.items():
+                with self.subTest(locale, notice=body):
+                    self.assertTrue(values.get(f"nulavio-chooser-{headline}", "").strip())
+                    self.assertTrue(values.get(f"nulavio-chooser-{body}", "").strip())
+
     def test_the_words_for_a_folder_whose_records_match_say_to_keep_both_folders(self):
         """#1206 review, round 3: the chooser's notice and the pages' error, in both locales. They say that the records
         match this profile's protection, that the protected copy could not be shown to be complete, that nothing was
