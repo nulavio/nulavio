@@ -50,6 +50,10 @@ make_deb.sh (#1090)
 tests (#1090)
   22. the stand-in podman putting a host path into the container's script as text, or as a variable that is not
       one word in each of its contexts: the make_deb tests run in a folder whose name has a space
+tests (#1113)
+  23. Stubs.env() no longer checking that PATH finds each stand-in first (a ':' in TMPDIR splits the stand-ins' entry,
+      and the host's podman, curl, sleep and aws would run), or no longer checking the apt stand-ins
+  24. the stand-in podman splitting a mount at its first ':' instead of reading its target from the right
 """
 
 from __future__ import annotations
@@ -115,7 +119,7 @@ PODMAN = textwrap.dedent(
         paths = {"STUB_PATH_TMP": tmp}
         body = re.sub(r"(?<![\\w./-])/tmp/", lambda _: '${STUB_PATH_TMP+"$STUB_PATH_TMP"}/', body)
         for n, mount in enumerate(mounts):
-            source, target = mount.split(":")[:2]
+            source, target = mount.removesuffix(":ro").rsplit(":", 1)  # the host path may hold a ':' (#1113)
             paths[f"STUB_PATH_{n}"] = source
             body = re.sub(rf"(?<![\\w./-]){re.escape(target)}(?![\\w.-])",
                           lambda _, v=f"STUB_PATH_{n}": f'${{{v}+"${v}"}}', body)
@@ -262,6 +266,30 @@ class StandInScriptTest(unittest.TestCase):
             self.assertIn("Failed to fetch", run.stderr)
             self.assertEqual(json.loads(log.read_text()), ["apt-get", *args])
 
+    def test_a_stand_in_path_does_not_find_stops_the_case_before_any_script(self):  # mutation 23
+        """#1113: a TMPDIR holding ':' splits the stand-ins' PATH entry, and the scripts would run the host's podman,
+        curl, sleep and aws (the network, a real minute's wait, a real KMS). No script runs here: env() refuses."""
+        base = Path(tempfile.mkdtemp(prefix="nulavio-stubs-path-"))
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        colon = base / "tmp:colon"
+        colon.mkdir()
+        with mock.patch.object(tempfile, "tempdir", str(colon)):
+            stubs = Stubs("nulavio-colon-")
+        self.addCleanup(stubs.close)
+        script(stubs.bin / "curl", "#!/bin/sh\nexit 22\n")  # added after the others, as CheckPublishedTest does
+        with self.assertRaisesRegex(RuntimeError, r"PATH does not find the stand-in .*/bin/\w+ first .*TMPDIR"):
+            stubs.env()
+        # A stand-in apt the stand-in podman's PATH would pass over (it cannot run): the host's would run instead.
+        with mock.patch.object(tempfile, "tempdir", str(base)):
+            stubs = Stubs("nulavio-plain-")
+        self.addCleanup(stubs.close)
+        env = stubs.env()
+        for tool in ("podman", "sleep", "aws"):
+            self.assertEqual(shutil.which(tool, path=env["PATH"]), str(stubs.bin / tool))
+        (stubs.apt_bin / "apt-get").chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/apt-bin/apt-get"):
+            stubs.env()
+
 
 class Stubs:
     """A temporary directory with stand-ins first on PATH and a log of the podman calls."""
@@ -284,8 +312,21 @@ class Stubs:
         self.log.touch()
 
     def env(self, **extra: str) -> dict[str, str]:
-        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
-                "STUB_APT_BIN": str(self.apt_bin), **extra}  # fmt: skip
+        env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(self.log),
+               "STUB_APT_BIN": str(self.apt_bin), **extra}  # fmt: skip
+        self.check_found_first(env["PATH"])
+        return env
+
+    def check_found_first(self, path: str) -> None:
+        """Each stand-in is what its PATH finds, before any script runs with it (#1113): a TMPDIR holding ':' splits
+        the folder's entry, and the scripts would reach the host's podman, curl, sleep and aws instead. A failure, not
+        a skip (I12). The apt stand-ins are checked on the PATH the stand-in podman gives the container's script."""
+        for folder, search in ((self.bin, path), (self.apt_bin, f"{self.apt_bin}{os.pathsep}{path}")):
+            for tool in sorted(p.name for p in folder.iterdir() if p.suffix != ".py"):
+                found = shutil.which(tool, path=search)
+                if found != str(folder / tool):
+                    raise RuntimeError(f"PATH does not find the stand-in {folder / tool} first (it finds {found}): "
+                                       f"does TMPDIR hold a {os.pathsep!r}? Set TMPDIR to a folder without one")  # fmt: skip
 
     def close(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -475,6 +516,20 @@ class MakeDebAptTest(AptCalls, unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         said = (self.stubs.tmp / "said").read_text(encoding="utf-8").splitlines()
         self.assertEqual(said, [f"[{work}]", f"[{work}/x]", f"[{work}]"])
+
+    def test_the_stand_in_podman_reads_a_mount_from_the_right(self):  # mutation 24
+        # A host path may hold a ':' (#1113): the target is after the last one, once an optional :ro is dropped. Split at
+        # the first, `cd /work` would stay the host's /work.
+        work, sources = self.stubs.tmp / "a:work", self.stubs.tmp / "b:c.sources"
+        work.mkdir()
+        sources.write_text("Types: deb\n")
+        body = 'cd /work; printf "[%s]\\n" "$PWD" "$(cat /nulavio.sources)" >"/tmp/said"'
+        args = ["run", "--rm", "-v", f"{work}:/work", "-v", f"{sources}:/nulavio.sources:ro", IMAGE, "bash", "-euc", body]
+        run = subprocess.run([str(self.stubs.bin / "podman"), *args], env=self.stubs.env(STUB_PODMAN="run-apt"),
+                             capture_output=True, text=True, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr)
+        said = (self.stubs.tmp / "said").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(said, [f"[{work}]", "[Types: deb]"])
 
     def test_a_contents_index_apt_file_could_not_fetch_is_named_when_no_package_is_found(self):  # mutation 21
         # apt-file update warns and exits 0 when a Contents index times out (seen in the pinned image, #1090). The
