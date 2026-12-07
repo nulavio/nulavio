@@ -5970,7 +5970,8 @@ class BidiRepliesTest(unittest.TestCase):
             connection.command("script.evaluate", {}, timeout=0.05)
         self.assertEqual(caught.exception.error, "timeout")
         self.answer_late(connection, connection.ws.sent[-1]["id"])
-        self.assertEqual((connection._results, connection._waiting), ({}, set()))
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
 
     def test_a_reply_after_the_cancel_is_not_kept(self):
         cancel = threading.Event()
@@ -5979,7 +5980,8 @@ class BidiRepliesTest(unittest.TestCase):
             connection.command("script.evaluate", {}, cancel=cancel)
         self.assertEqual(len(connection.ws.sent), 1)  # not cancelled yet when it was sent
         self.answer_late(connection, connection.ws.sent[-1]["id"])
-        self.assertEqual((connection._results, connection._waiting), ({}, set()))
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
 
     def test_a_reply_after_until_is_not_kept(self):
         prompt = {"type": "event", "method": "browsingContext.userPromptOpened", "params": {"context": "t1"}}
@@ -5987,12 +5989,14 @@ class BidiRepliesTest(unittest.TestCase):
         mark = connection.mark()
         self.assertIsNone(connection.command("input.performActions", {}, until=(prompt["method"], "t1", mark)))
         self.answer_late(connection, connection.ws.sent[-1]["id"])
-        self.assertEqual((connection._results, connection._waiting), ({}, set()))
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
 
     def test_a_reply_in_time_is_returned_and_not_kept(self):
         connection = self.connect(answers={"script.evaluate": {"ok": 1}})
         self.assertEqual(connection.command("script.evaluate", {}), {"ok": 1})
-        self.assertEqual((connection._results, connection._waiting), ({}, set()))
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
         # A reply to no command it sent (an id it never used, or one answered already) is not kept either.
         self.answer_late(connection, connection.ws.sent[-1]["id"])
         self.answer_late(connection, 10_000)
@@ -6004,7 +6008,8 @@ class BidiRepliesTest(unittest.TestCase):
         connection = self.connect(answers={"input.setFiles": {}})
         with self.assertRaises(bidi_mod.Cancelled):
             connection.command("input.setFiles", {"context": "t1"}, cancel=cancel)
-        self.assertEqual((connection.ws.sent, connection._waiting), ([], set()))
+        self.assertEqual(connection.ws.sent, [])
+        self.assertEqual(connection._waiting, set())
         # Without the cancel the same connection still sends and answers.
         self.assertEqual(connection.command("input.setFiles", {"context": "t1"}), {})
         self.assertEqual([s["method"] for s in connection.ws.sent], ["input.setFiles"])
