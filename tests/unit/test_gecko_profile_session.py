@@ -306,7 +306,7 @@ class CleanupOrderTest(unittest.TestCase):
         self.assertFalse(self.session.tmp.exists())
 
     def test_a_process_that_outlived_the_wait_and_went_before_the_unmount_does_not_keep_the_folder(self):
-        """#1064: the decision reads the processes after the unmount; the one that outlived SIGKILL is reported."""
+        """#1064: the decision reads the processes after the unmount; the one still there after the wait is reported."""
         self.stubborn = True
         stop_processes = self.session.stop_processes
 
@@ -316,9 +316,29 @@ class CleanupOrderTest(unittest.TestCase):
             return left
 
         self.session.stop_processes = stopped_late
-        with self.assertWarnsRegex(RuntimeWarning, r"\[4101, 4102\] outlived SIGKILL"):
+        with self.assertWarnsRegex(RuntimeWarning, r"\[4101, 4102\], .* still there after the stop's 0.5 s wait"):
             self.cleanup()
         self.assertIn(("unmount", str(self.volume.resolve()), True, False), self.events)
+        self.assertEqual(self.kinds()[-1], "rmtree")
+        self.assertFalse(self.session.tmp.exists())
+
+    def test_one_that_might_be_the_session_s_and_went_before_the_unmount_is_not_said_to_have_outlived_sigkill(self):
+        """#1055, #1064: it was waited for, never signalled, and the warning that reports it says nothing of SIGKILL."""
+        self.maybe = [4300]
+        stop_processes = self.session.stop_processes
+
+        def stopped_late():
+            left = stop_processes()
+            self.maybe.clear()  # the helper ended by itself after the wait, before the unmount's guard is asked
+            return left
+
+        self.session.stop_processes = stopped_late
+        with self.assertWarns(RuntimeWarning) as warned:
+            self.cleanup()
+        self.assertNotIn(4300, [pid for e in self.events if e[0] == "signal" for pid in e[2]], "never signalled")
+        message = str(warned.warning)
+        self.assertIn("[4300]", message)
+        self.assertNotIn("SIGKILL", message, "a process that was never signalled is not said to have outlived SIGKILL")
         self.assertEqual(self.kinds()[-1], "rmtree")
         self.assertFalse(self.session.tmp.exists())
 

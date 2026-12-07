@@ -1186,7 +1186,8 @@ class GeckoProfileSession:
 
         The decision reads the processes again after the unmount, and then, when none is left, the mount table once
         more (#1064): a process that outlived the stop's wait and went before the unmount no longer keeps the folder
-        (it is reported, as a warning), while one that turned up meanwhile, or a volume mounted after the unmount's last
+        (it is reported, as a warning, which says no more than that: one that might be the session's was never sent
+        SIGKILL), while one that turned up meanwhile, or a volume mounted after the unmount's last
         look by a process gone since, still does. The list the stop returned is never what removes the folder."""
         try:
             self.stop()
@@ -1206,8 +1207,8 @@ class GeckoProfileSession:
             shutil.rmtree(self.tmp, ignore_errors=True)
             if outlived:
                 warnings.warn(
-                    f"the session's processes {outlived} outlived SIGKILL for {self.STOP_WAIT} s and were gone by the"
-                    " unmount; its folder was removed",
+                    f"the processes {outlived}, the session's or maybe its, were still there after the stop's"
+                    f" {self.STOP_WAIT} s wait and were gone by the unmount; its folder was removed",
                     RuntimeWarning,
                     stacklevel=2,
                 )
