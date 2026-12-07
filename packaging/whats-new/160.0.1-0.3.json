@@ -21,7 +21,7 @@
     "fixed": [
       "A faixa de uma janela nova diz o perfil e o tipo da janela já no primeiro quadro e, numa janela comum larga com as abas na lateral, já está na linha de navegação nesse quadro.",
       "Com o painel lateral aberto ao lado da página numa janela sem a barra de abas e a lateral, o painel tem a margem da moldura na borda da janela e um só espaço até a página.",
-      "Esta versão corrige nove grupos de vulnerabilidades (6 de gravidade média e 3 de baixa). Envolvem permissões do AI Bridge, páginas do Shell, pareamento do celular, chaves do assistente, lista de espera, modo confinado, Cofre, alerta de login em sites parecidos e chaves de atualização do Fedora.",
+      "Esta versão corrige nove grupos de vulnerabilidades (seis de gravidade média e três de baixa). Envolvem permissões do AI Bridge, páginas do Shell, pareamento do celular, chaves do assistente, lista de espera, modo confinado, Cofre, aviso de login parecido e chaves de atualização do Fedora.",
       "No commit 74edfea4, modelos de IA das famílias GPT e Claude revisaram 12 áreas, incluindo mudanças no motor, interface, inicializador, Companion, site, dependências e publicação. Cada área passou por um modelo diferente do que escreveu a maior parte dela. Um segundo modelo verificou cada achado.",
       "A revisão gerou 90 registros públicos para acompanhar bugs, erros de documentação e melhorias de segurança. O relatório em docs/security/full-review-2026-11.md também identifica cinco riscos residuais relacionados às correções."
     ]
