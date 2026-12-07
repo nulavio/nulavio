@@ -32,7 +32,7 @@ import verify_live  # noqa: E402
 import waitlist_remove  # noqa: E402
 from child_env import child_env  # noqa: E402
 from contrast import ratio  # noqa: E402
-from gpg_tool import requires_gpg  # noqa: E402
+from gpg_tool import gnupg_base, requires_gpg  # noqa: E402
 from node_tool import requires_node  # noqa: E402
 from path_filter import path_filter_matches  # noqa: E402
 from pillow_tool import requires_pillow  # noqa: E402
@@ -102,24 +102,44 @@ MONTHS = {
 # A sentence that denies a Nulavio server, or data sent to one (#872). The project runs servers (the
 # waitlist's worker, the package repository), so such a sentence says it of the browser, and of the
 # browser on its own: docs/security/new-profile-connections.md tests a new profile left alone.
-_SERVER = r"servers?(?![\w-])"
-_SERVIDOR = r"servidor(es)?(?![\w-])"
+# "No server is needed" says what a feature needs, not that the project runs none (#904).
+_NOT_NEEDED = r"(?!\s+(is |are )?(needed|required))"
+_NAO_PRECISA = r"(?!\s+(é (necessári|exigid)|precis))"
+_SERVER = rf"servers?(?![\w-]){_NOT_NEEDED}"
+_SERVIDOR = rf"servidor(es)?(?![\w-]){_NAO_PRECISA}"
 NO_NULAVIO_SERVER = re.compile(
     rf"(?i)\b(no (nulavio )?{_SERVER}|there (is|are) no (nulavio )?{_SERVER}|has no {_SERVER}"
     rf"|sem {_SERVIDOR}|não (existe|há|tem) (nenhum )?{_SERVIDOR}|nenhum {_SERVIDOR})"
 )
+# The passive forms take "ever"/"nunca", "gets", "no data"/"nenhum dado" and "para o"/"aos servidores do"; the
+# closing \b keeps "nothing to users" or "sent to user accounts" out.
 NO_DATA_TO_NULAVIO = re.compile(
-    r"(?i)\b(no data to nulavio|não \w+ dados a servidores do nulavio|no service that receives data|nothing to us|nada para nós)"
+    r"(?i)\b(no data to nulavio|não \w+ dados a servidores do nulavio|no service that receives data|nothing to us|nada para nós"
+    r"|(nothing|no data) (ever )?(is|gets) (ever )?sent to (the )?(nulavio|us)"
+    r"|(nada|nenhum dado) (jamais |nunca )?é enviado (a|ao|aos|para|para o|para os) (servidores do )?(nulavio|nós))\b"
 )
 THE_BROWSER = re.compile(r"(?i)\b(browser|navegador)")
 ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
+# Where a sentence's clauses part: the qualifier must stand in the clause that makes the denial (#904).
+# A colon or semicolon parts clauses only before a space, so an address or a time stays whole. A dash or a
+# parenthesis parts them too, so an aside is its own clause: "There is no Nulavio server (on its own, the
+# browser contacts Mozilla)." is refused. So is any sentence with an aside, a dash or "since" between the
+# qualifier and the denial, such as "The browser (on its own) contacts no Nulavio server." or "On its own,
+# the browser (a new profile left alone) contacts no Nulavio server.": the site keeps them in one clause.
+# "So" and "então" part clauses after a comma only, and "as" not at all: "The browser, as shipped and on
+# its own, contacts no Nulavio server." would be refused.
+CLAUSE = re.compile(r"(?i)[;:](?=\s)|[()—–]|\s-\s|\b(?:because|since|porque|pois|já que)\b|,\s*(?:so|então)\b")
 
 
 def unqualified_server_claim(sentence: str) -> bool:
-    """True when the sentence denies a Nulavio server or data sent to one without saying "the browser, on its own"."""
-    if NO_NULAVIO_SERVER.search(sentence) and not THE_BROWSER.search(sentence):
-        return True
-    return bool(NO_NULAVIO_SERVER.search(sentence) or NO_DATA_TO_NULAVIO.search(sentence)) and not ON_ITS_OWN.search(sentence)
+    """True when a clause of the sentence denies a Nulavio server or data sent to one without saying, in that same
+    clause, "the browser, on its own"."""
+    for clause in CLAUSE.split(sentence):
+        if NO_NULAVIO_SERVER.search(clause) and not THE_BROWSER.search(clause):
+            return True
+        if (NO_NULAVIO_SERVER.search(clause) or NO_DATA_TO_NULAVIO.search(clause)) and not ON_ITS_OWN.search(clause):
+            return True
+    return False
 
 
 # A figure whose label counts Nulavio servers and whose value is none: the label, read with its value,
@@ -256,12 +276,18 @@ def css_px_bound(value: str) -> float | None:
 
 # The blocks of prose the server-claim check reads, one by one: text() joins neighbouring cells with no
 # space between them, so a page's text is not read as one string.
-PROSE = {"p", "li", "td", "th", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "figcaption", "blockquote", "title"}
+PROSE = {"p", "li", "td", "th", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "figcaption", "blockquote", "title", "caption"}
+# The attributes a screen reader says in place of, or besides, what is drawn (#904).
+ACCESSIBLE_TEXT = ("aria-label", "alt")
 
 
 def prose_blocks(tree: Tree) -> list[str]:
-    """The text of each block of prose on the page, and each meta element's content."""
-    return [n.text() for n in tree.all() if n.tag in PROSE] + [n.attrs.get("content") or "" for n in tree.all("meta")]
+    """The text of each block of prose on the page, each meta element's content and each accessible label or alt text."""
+    return (
+        [n.text() for n in tree.all() if n.tag in PROSE]
+        + [n.attrs.get("content") or "" for n in tree.all("meta")]
+        + [n.attrs[name] or "" for n in tree.all() for name in ACCESSIBLE_TEXT if name in n.attrs]
+    )
 
 
 def figures(tree: Tree) -> list[tuple[str, str]]:
@@ -492,6 +518,44 @@ class SiteTest(unittest.TestCase):
             "The browser contacts no Nulavio server.",
             "It encrypts your profiles on disk and sends nothing to us.",
             "Cifra seus perfis no disco e não manda nada para nós.",
+            # A qualifier in one clause does not cover a denial in another (#904).
+            "On its own, the browser contacts Mozilla because there is no Nulavio server.",
+            "Sozinho, o navegador acessa a Mozilla porque não existe servidor do Nulavio.",
+            "The browser on its own contacts Mozilla; there is no Nulavio server.",
+            "Sozinho, o navegador acessa a Mozilla, pois não há servidor do Nulavio.",
+            "The browser, on its own: no Nulavio server.",
+            "On its own, the browser contacts Mozilla since there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla, so there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla — there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla—there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla – there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla - there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla (there is no Nulavio server).",
+            "There is no Nulavio server (on its own, the browser contacts Mozilla).",
+            "There is no Nulavio server — on its own, the browser contacts Mozilla.",
+            "Sozinho, o navegador acessa a Mozilla já que não há servidor do Nulavio.",
+            "Sozinho, o navegador acessa a Mozilla, então não há servidor do Nulavio.",
+            "Sozinho, o navegador acessa a Mozilla (não há servidor do Nulavio).",
+            # An aside is a clause of its own, also when it holds the qualifier: the site writes it with commas.
+            "The browser (on its own) contacts no Nulavio server.",
+            "The browser — on its own — contacts no Nulavio server.",
+            "On its own, the browser (a new profile left alone) contacts no Nulavio server.",
+            "The browser, on its own since 161.0, contacts no Nulavio server.",
+            # Passive data claims (#904).
+            "Nothing is sent to Nulavio.",
+            "Nada é enviado ao Nulavio.",
+            "Read just now from the browser settings. Nothing is sent to Nulavio.",
+            "It encrypts your profiles on disk, and nothing is sent to us.",
+            "Cifra seus perfis no disco, e nada é enviado para nós.",
+            "Cifra seus perfis no disco, e nada é enviado a nós.",
+            "Nada é enviado para o Nulavio.",
+            "Nada jamais é enviado aos servidores do Nulavio.",
+            "Nenhum dado é enviado ao Nulavio.",
+            "Nothing is ever sent to Nulavio.",
+            "Nothing gets sent to Nulavio.",
+            "No data is sent to the Nulavio servers.",
+            # A feature that needs no server does not excuse a denial next to it (#904).
+            "No server is needed because there is no Nulavio server.",
         ]
         accepted = [
             "No telemetry, no account, and on its own the browser contacts no Nulavio server.",
@@ -503,6 +567,33 @@ class SiteTest(unittest.TestCase):
             "Agents use the browser through a Nulavio MCP server.",
             "No telemetry, no account.",
             "Ao enviar o formulário, o navegador envia dados a servidores do Nulavio.",
+            "On its own, the browser contacts Mozilla because it updates its blocklists.",
+            "Since 161.0, the browser on its own contacts no Nulavio server.",
+            "The browser, as shipped and on its own, contacts no Nulavio server.",
+            "On its own, the browser contacts no Nulavio server, so it sends you nothing.",
+            "The built-in blocker loads its lists; on its own, the browser contacts no Nulavio server.",
+            "Sozinho, o navegador não acessa nenhum servidor do Nulavio (só a Mozilla, para atualizar listas).",
+            "On its own, the browser contacts no Nulavio server — only Mozilla, for its blocklists.",
+            "Nothing is sent to Nulavio by the browser on its own.",
+            "Pelo navegador sozinho, nada é enviado ao Nulavio.",
+            "Nothing is ever sent to Nulavio by the browser on its own.",
+            "Pelo navegador sozinho, nada jamais é enviado aos servidores do Nulavio.",
+            "Nothing gets sent to Nulavio by the browser on its own.",
+            "No data is sent to the Nulavio servers by the browser on its own.",
+            "Pelo navegador sozinho, nada é enviado para o Nulavio.",
+            "Pelo navegador sozinho, nenhum dado é enviado ao Nulavio.",
+            "Nothing is sent to users who did not ask for it.",
+            "It sends nothing to users who did not ask.",
+            "Nothing is sent to user accounts.",
+            # A local feature that needs no server denies none (#904).
+            "No server is needed to unlock a protected profile.",
+            "No server is required to unlock a protected profile.",
+            "No server needed to unlock a protected profile.",
+            "No servers are required to unlock a protected profile.",
+            "Nenhum servidor é necessário para destravar um perfil protegido.",
+            "Nenhum servidor é exigido para destravar um perfil protegido.",
+            "Nenhum servidor precisa estar no ar para destravar um perfil protegido.",
+            "Destrava um perfil protegido sem precisar de servidor.",
         ]
         self.assertEqual([s for s in refused if not unqualified_server_claim(s)], [])
         self.assertEqual([s for s in accepted if unqualified_server_claim(s)], [])
@@ -542,6 +633,18 @@ class SiteTest(unittest.TestCase):
         self.assertEqual([f for f in figures(tree) if unqualified_server_figure(*f)], [])
         headings = Tree("".join(f"<h{level}>Heading {level}</h{level}>" for level in range(1, 7)))
         self.assertEqual(prose_blocks(headings), [f"Heading {level}" for level in range(1, 7)])
+        # A table's caption and the accessible text of a picture are read too (#904): a screen reader
+        # says them, and an element without that attribute adds nothing.
+        accessible = Tree(
+            "<table><caption>Caption, no Nulavio server</caption><tr><td>Cell</td></tr></table>"
+            '<div role="img" aria-label="Label, no Nulavio server"><span>Inside</span></div>'
+            '<img src="/a.webp" alt="Alt, no Nulavio server"><img src="/b.webp" alt="">'
+        )
+        self.assertEqual(
+            sorted(prose_blocks(accessible)),
+            sorted(["Caption, no Nulavio server", "Cell", "Label, no Nulavio server", "Alt, no Nulavio server", ""]),
+        )
+        self.assertEqual(len([t for t in prose_blocks(accessible) if unqualified_server_claim(t)]), 3)
 
     # -- landing page structure (spec §7, §9) ---------------------------------------------
 
@@ -2199,14 +2302,19 @@ class WaitlistRemovalTest(unittest.TestCase):
 # What scripts/site/build_site.py reads, traced while it builds (#661). The hook logs every file a
 # process opens (Python's "open" audit event, imports included) and every process it starts. The
 # build runs in a child of the test with the hook installed first; the python3 -c child the build
-# starts for `prefs explain` gets the same hook put ahead of its own code.
+# starts for `prefs explain` gets the same hook put ahead of its own code. Names are logged joined to
+# the cwd but not normalized: in link/../x the kernel resolves link before "..", so abspath, which
+# drops "link/.." as text, would name another file (#803).
 TRACE_HOOK = """import json as _json, os as _os, sys as _sys
+def _nulavio_full(name):  # getcwd() only when needed: it fails once the cwd is removed
+    name = _os.fsdecode(name)
+    return name if _os.path.isabs(name) else _os.path.join(_os.getcwd(), name)
 def _nulavio_trace(event, args, _log=open({log!r}, "a", encoding="utf-8", buffering=1)):
     try:
         if event == "open" and isinstance(args[0], (str, bytes)):
-            _log.write("open\\t" + _json.dumps(_os.path.abspath(_os.fsdecode(args[0]))) + "\\n")
+            _log.write("open\\t" + _json.dumps(_nulavio_full(args[0])) + "\\n")
         elif event == "subprocess.Popen":
-            cwd = _os.path.abspath(_os.fsdecode(args[2])) if args[2] is not None else _os.getcwd()
+            cwd = _nulavio_full(args[2]) if args[2] is not None else _os.getcwd()
             _log.write("run\\t" + _json.dumps([cwd, [_os.fsdecode(a) for a in args[1]]]) + "\\n")
         elif event in ("os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork"):
             _log.write("other\\t" + event + "\\n")
@@ -2285,14 +2393,15 @@ def trace_inputs(test: unittest.TestCase, lines: list[str], root: Path = ROOT) -
                 if code is None or "_nulavio_trace" not in argv[code]:
                     other.append(f"untraced python: {argv[:4]}")
             elif name in ("git", "gpg"):
-                read.update(os.path.abspath(os.path.join(cwd, arg)) for arg in argv[1:])
+                read.update(os.path.join(cwd, arg) for arg in argv[1:])  # not normalized, as the hook's names
             else:
                 other.append(f"unknown program: {argv[0]}")
         else:
             other.append(value)
     test.assertEqual(other, [], "the build starts a process this trace does not follow: teach traced_build_inputs about it")
     inputs = set()
-    for path in {Path(p) for name in read for p in (name, os.path.realpath(name), *links_met(name))}:
+    # Each name by its target and each link on the way, not by the name itself: link/../x is not x.
+    for path in {Path(p) for name in read for p in (os.path.realpath(name), *links_met(name))}:
         if path.parent.name == "__pycache__" and path.suffix == ".pyc":
             path = path.parent.parent / (path.name.split(".", 1)[0] + ".py")  # x.cpython-312.pyc is x.py
         if not path.is_relative_to(root) or not (path.is_file() or path.is_symlink()):  # a link to a directory too
@@ -2358,8 +2467,14 @@ class SiteWorkflowTest(unittest.TestCase):
         for line in paths:  # one-line items only: YAML folds a continued line into the entry above
             if self.indent(line) != self.indent(paths[0]) or not line.lstrip().startswith("- "):
                 raise ValueError(f"{line.strip()!r}: push_paths reads one-line list items only")
-        entries = [line.strip().removeprefix("- ").strip() for line in paths]
-        return [e[1:-1] if len(e) > 1 and e[0] == e[-1] and e[0] in "'\"" else e for e in entries]
+        patterns = []
+        for entry in (line.strip().removeprefix("- ").strip() for line in paths):
+            quote = entry[0] if len(entry) > 1 and entry[0] == entry[-1] and entry[0] in "'\"" else ""
+            if quote == '"' and "\\" in entry:  # YAML decodes it (#803): "\x21a" is !a, an exclusion
+                raise ValueError(f"{entry!r}: push_paths does not decode YAML's escapes; write the pattern without them")
+            # In single quotes YAML's one escape is '' for '.
+            patterns.append(entry[1:-1].replace("''", "'") if quote == "'" else entry[1:-1] if quote else entry)
+        return patterns
 
     def test_a_push_that_changes_anything_the_build_reads_runs_it(self):
         # #661: the build counted the defaults in browser/config/prefs/baseline.js and ran the
@@ -2392,6 +2507,38 @@ class SiteWorkflowTest(unittest.TestCase):
             (root / "site/assets/icon.svg").symlink_to("../../docs/current/icon.svg")
             inputs = hooked_trace(self, root, "open('site/assets/icon.svg').close()")
         self.assertEqual(inputs, {"site/assets/icon.svg", "docs/current", "site/real/icon.svg"})
+
+    def test_the_trace_follows_a_symlink_before_the_dotdot_after_it(self):
+        # #803: site/current/../logo.svg is docs/releases/logo.svg, not site/logo.svg: the kernel
+        # resolves site/current before it reads "..", so the name cannot be normalized as text.
+        with tempfile.TemporaryDirectory(prefix="nulavio-site-trace-") as tmp:
+            root = Path(os.path.realpath(tmp))
+            (root / "docs/releases/v1").mkdir(parents=True)
+            (root / "docs/releases/logo.svg").write_text("<svg/>", encoding="utf-8")
+            (root / "docs/releases/key.asc").write_text("", encoding="utf-8")
+            (root / "site").mkdir()
+            (root / "site/current").symlink_to("../docs/releases/v1")
+            self.assertEqual(
+                hooked_trace(self, root, "open('site/current/../logo.svg').close()"),
+                {"site/current", "docs/releases/logo.svg"},
+            )
+            # gpg is handed its file the same way, by its argument or through the cwd it runs in.
+            for argv, cwd in ((["gpg", "--show-keys", "site/current/../key.asc"], None), (["gpg", "key.asc"], "site/current/..")):
+                with self.subTest(argv=argv, cwd=cwd):
+                    code = f"import sys\nsys.audit('subprocess.Popen', 'gpg', {argv!r}, {cwd!r}, None)\n"
+                    (root / "trace.log").unlink(missing_ok=True)
+                    self.assertEqual(hooked_trace(self, root, code), {"site/current", "docs/releases/key.asc"})
+
+    def test_the_trace_counts_a_read_by_absolute_path_after_the_cwd_is_removed(self):
+        # The hook joins a name to the cwd only when it is relative: getcwd() fails in a removed cwd.
+        with tempfile.TemporaryDirectory(prefix="nulavio-site-trace-") as tmp:
+            root = Path(os.path.realpath(tmp))
+            (root / "x.txt").write_text("", encoding="utf-8")
+            (root / "key.asc").write_text("", encoding="utf-8")
+            code = "import os, sys\nos.mkdir('gone')\nos.chdir('gone')\nos.rmdir(os.path.join(os.pardir, 'gone'))\n"
+            code += f"open({str(root / 'x.txt')!r}).close()\n"
+            code += f"sys.audit('subprocess.Popen', 'gpg', ['gpg', 'key.asc'], {str(root)!r}, None)\n"
+            self.assertEqual(hooked_trace(self, root, code), {"x.txt", "key.asc"})
 
     def test_only_a_python_whose_code_is_its_own_c_counts_as_traced(self):
         # python3 tool.py -c x runs tool.py, with -c x as its argument: the hook would not run.
@@ -2440,6 +2587,21 @@ class SiteWorkflowTest(unittest.TestCase):
             "  workflow_dispatch:",
         ]  # fmt: skip
         self.assertEqual(self.push_paths(), ["site/**", "browser/config/prefs/**", "launcher/**"])
+
+    def test_the_push_paths_refuse_an_escape_in_a_double_quoted_entry(self):
+        # #803: YAML reads "\x21browser/..." as !browser/..., an exclusion; taken as text, the check
+        # would still count baseline.js as watched. A "\" is refused rather than decoded.
+        self.lines = [
+            "on:", "  push:", "    paths:", '      - "browser/config/prefs/**"',
+            '      - "\\x21browser/config/prefs/baseline.js"', "  workflow_dispatch:",
+        ]  # fmt: skip
+        with self.assertRaisesRegex(ValueError, "baseline.js"):
+            self.push_paths()
+
+    def test_the_push_paths_read_a_doubled_quote_in_a_single_quoted_entry(self):
+        # YAML's one escape in single quotes: '' is one '.
+        self.lines = ["on:", "  push:", "    paths:", "      - 'docs/it''s/**'", "  workflow_dispatch:"]
+        self.assertEqual(self.push_paths(), ["docs/it's/**"])
 
     def test_the_push_paths_refuse_an_entry_continued_on_the_next_line(self):
         # YAML folds the two lines into one pattern, browser/config/prefs/** extra, which baseline.js does not match.
@@ -2544,7 +2706,10 @@ class DownloadPagesTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp())
+        # The deepest GnuPG home below it: the manual check's check-<case>-<page>-<shell>/gnupg, for its longest case,
+        # page and shell. Room for the agent's socket in each (#1134).
+        deepest = "check-swapped-with-key-baixar-bash/gnupg"
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nv-pages-", dir=gnupg_base("nv-pages-", deepest)))
         cls.fpr, cls.armored = throwaway_key(cls.tmp / "gnupg")
 
     @classmethod
@@ -2609,7 +2774,7 @@ class DownloadPagesTest(unittest.TestCase):
         with self.assertRaises(build_site.BuildError):
             build_site.release_values(src)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        readme_block = re.search(r"(?m)^\(d=\$\(mktemp -d\) .*?nulavio\)$", readme, re.S).group(0)
+        readme_block = re.search(r"(?m)^\(d=\$\(mktemp .*?nulavio\)$", readme, re.S).group(0)
         readme_digest = hashlib.sha256((ROOT / build_site.SOURCES_FILE).read_bytes()).hexdigest()
         self.assertIn(f"echo '{readme_digest}  nulavio.sources' | sha256sum --check &&", readme_block)
         readme_block = readme_block.replace("https://nulavio.net/apt/nulavio.sources", on["sources_file"])
@@ -2634,8 +2799,9 @@ class DownloadPagesTest(unittest.TestCase):
                 self.assertNotIn("nulavio.sources", pages["off"][page])
                 self.assertIn("APT", pages["off"][page])  # "not yet: there is no APT repository"
                 on_page = pages["on"][page]
-                # Downloaded as the user, checked as a whole, and only then put where apt reads it.
-                self.assertIn("curl -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources", on_page)
+                # Downloaded as the user, checked as a whole, and only then put where apt reads it; `-q` first, so the
+                # reader's curlrc is not read (#921).
+                self.assertIn("curl -q -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources", on_page)
                 self.assertNotIn("sudo curl", on_page)
                 self.assertIn(on["sources_sha256"], on_page)
                 # #897: the README's steps (#878), with this release's file and digest. The checksum gates the install
@@ -2651,6 +2817,26 @@ class DownloadPagesTest(unittest.TestCase):
                 )
                 self.assertIsNotNone(refresh, readme)
                 self.assertIn(refresh.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
+                # The block is bash (fish refuses its subshell's assignment): the README names the shell next to it, in
+                # the page's words (#921).
+                shell = re.search(
+                    r"(?:Paste the whole block into bash|Cole o bloco inteiro no bash)[^:\n]*? (?:first|antes):",
+                    (ROOT / readme).read_text(encoding="utf-8"),
+                )
+                self.assertIsNotNone(shell, readme)
+                self.assertIn("fish", shell.group(0))
+                self.assertIn(shell.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
+                # Where the folder is made and why, in the README's words: the TMPDIR it avoids is one others can write
+                # without the sticky bit, since /tmp, which has it, is where the folder goes (#921 review).
+                folder = re.search(
+                    r"(?:The steps run in a subshell|Os passos rodam num subshell)[^\n]*? (?:elsewhere|outro lugar)\.",
+                    (ROOT / readme).read_text(encoding="utf-8"),
+                )
+                self.assertIsNotNone(folder, readme)
+                sticky = {"README.md": "other accounts can write without the sticky bit,",
+                          "README.pt-BR.md": "em que outras contas escrevem sem o sticky bit,"}  # fmt: skip
+                self.assertIn(f"`TMPDIR` {sticky[readme]}", folder.group(0))
+                self.assertIn(folder.group(0).replace("`", ""), html_module.unescape(re.sub(r"<[^>]+>", "", on_page)))
                 self.assertIn("sudo apt remove nulavio\nsudo rm /etc/apt/sources.list.d/nulavio.sources", on_page)
                 self.assertNotIn("apt remove", pages["off"][page])
                 self.assertIn("Ubuntu 24.04", on_page)
@@ -2677,48 +2863,88 @@ class DownloadPagesTest(unittest.TestCase):
         # Only the README's block runs (#878), with this release's file and digest: a changed block fails here before
         # bash sees it (OCR on #914).
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        expected = re.search(r"(?m)^\(d=\$\(mktemp -d\) .*?nulavio\)$", readme, re.S).group(0)
+        expected = re.search(r"(?m)^\(d=\$\(mktemp .*?nulavio\)$", readme, re.S).group(0)
         expected = re.sub(r"[0-9a-f]{64}", on["sources_sha256"], expected)
         expected = expected.replace("https://nulavio.net/apt/nulavio.sources", on["sources_file"])
         # curl and sudo are shell functions, and so are the tools the block needs, which call them by their full
         # path; PATH finds nothing, so not even `command curl` or `command sudo` reaches the real ones, and nothing is
         # run from the temporary folder, which may be mounted noexec (OCR on #914).
         # Made absolute: bash runs in another folder, where a relative PATH entry's tool is not found (OCR on #914).
-        tools = {name: shutil.which(name) for name in ("mktemp", "sha256sum", "cat", "cmp")}
+        tools = {name: shutil.which(name) for name in ("mktemp", "sha256sum", "cat", "cmp", "rm", "mkdir")}
         bash = shutil.which("bash")
         if bash is None or None in tools.values():
             self.skipTest(f"needs bash and {', '.join(tools)}")
         bash = os.path.abspath(bash)
         tools = {name: os.path.abspath(target) for name, target in tools.items()}
 
-        def run(page: str, case: str, body: bytes, curl_ok: bool = True, fail: str = "") -> list[str]:
+        def run(page: str, case: str, body: bytes, curl_ok: bool = True, fail: str = "", tmpdir: str = "tmp",
+                relative: bool = False, curlrc: bool = False, cdpath: bool = False) -> tuple[list[str], int]:  # fmt: skip
             work = self.tmp / f"apt-run-{case}-{page.split('/')[0]}"
-            tmpdir = work / "tmp"
-            tmpdir.mkdir(parents=True)
+            work.mkdir(parents=True)
+            # TMPDIR as the reader set it: a folder of the test's, given as an absolute path unless `relative`. A
+            # relative one is under the reader's folder, where the steps start.
+            (work / tmpdir).mkdir()
             (work / "nulavio.sources").write_text("the reader's own file\n", encoding="ascii")
             served_copy = work / "body"
             served_copy.write_bytes(body)
-            log = work / "sudo.log"
+            log, made, where = work / "sudo.log", work / "made.log", work / "curl.log"
             # The paths reach the fakes through the environment: a TMPDIR with a colon, quotes or non-ASCII letters
             # cannot break them. curl writes the file it would download; sudo records what it was asked to do and
             # checks that the file installed is the one checked.
-            curl = 'cat "$FAKE_BODY" > nulavio.sources' if curl_ok else "return 22"
+            # curl also does what a curlrc's `output-dir` makes it do (curl 8: `-O` writes there), unless `-q` comes
+            # first, which skips the curlrc (#921). It records the folder it ran in.
+            curl = (
+                'local out=.; if [ "$1" != -q ] && [ -n "$FAKE_RC_DIR" ]; then out=$FAKE_RC_DIR; fi; '
+                'pwd -P >> "$FAKE_WHERE"; cat "$FAKE_BODY" > "$out/nulavio.sources"'
+                if curl_ok
+                else "return 22"
+            )
             # sudo fails the command whose arguments start with `fail`: a source apt cannot refresh, or a file it
             # cannot install.
             failing = f'case "$*" in {shlex.quote(fail)}*) return 100;; esac; ' if fail else ""
             sudo = f'echo "$*" >> "$FAKE_LOG"; {failing}if [ "$1" = install ]; then cmp -s "$4" "$FAKE_BODY"; fi'
             fakes = f"curl() {{ {curl}; }}\nsudo() {{ {sudo}; }}\n"
-            fakes += "".join(f'{name}() {{ "$TOOL_{name.upper()}" "$@"; }}\n' for name in tools)
+            fakes += "".join(f'{name}() {{ "$TOOL_{name.upper()}" "$@"; }}\n' for name in tools if name != "mktemp")
+            # mktemp records the folder it made; with `cdpath`, another account that learnt its name makes a folder
+            # of the same name in a CDPATH entry it can write, before the block's `cd` (#921).
+            fakes += (
+                'mktemp() { local d; d=$("$TOOL_MKTEMP" "$@") || return; echo "$d" >> "$FAKE_MADE"; '
+                'if [ -n "$FAKE_CDPATH" ]; then mkdir -p -- "$FAKE_CDPATH/$d"; fi; echo "$d"; }\n'
+            )
             block = re.search(r'id="install-ubuntu-h".*?<code>(.*?)</code>', (out / page).read_text(encoding="utf-8"), re.S)
             self.assertEqual(html_module.unescape(block.group(1)), expected)
-            env = {"PATH": os.devnull, "HOME": str(work), "TMPDIR": str(tmpdir), "LC_ALL": "C",
-                   "FAKE_BODY": str(served_copy), "FAKE_LOG": str(log)}  # fmt: skip
+            env = {"PATH": os.devnull, "HOME": str(work), "TMPDIR": tmpdir if relative else str(work / tmpdir),
+                   "LC_ALL": "C", "FAKE_BODY": str(served_copy), "FAKE_LOG": str(log), "FAKE_MADE": str(made),
+                   "FAKE_WHERE": str(where)}  # fmt: skip
+            if curlrc:
+                (work / "rc").mkdir()
+                (work / "rc" / "nulavio.sources").write_text("the reader's other file\n", encoding="ascii")
+                (work / ".curlrc").write_text(f'output-dir = "{work / "rc"}"\n', encoding="utf-8")
+                env["FAKE_RC_DIR"] = str(work / "rc")
+            if cdpath:
+                (work / "cdpath").mkdir()
+                env["CDPATH"] = env["FAKE_CDPATH"] = str(work / "cdpath")
             env.update({f"TOOL_{name.upper()}": target for name, target in tools.items()})
-            subprocess.run([bash, "--noprofile", "--norc"], input=fakes + expected + "\n", cwd=work, env=env,
-                           capture_output=True, text=True, timeout=60)  # fmt: skip
+            done = subprocess.run([bash, "--noprofile", "--norc"], input=fakes + expected + "\n", cwd=work, env=env,
+                                  capture_output=True, text=True, timeout=60)  # fmt: skip
             # The reader's folder is left alone: the file is fetched into a new one.
             self.assertEqual((work / "nulavio.sources").read_text(encoding="ascii"), "the reader's own file\n")
-            return log.read_text(encoding="ascii").splitlines() if log.exists() else []
+            # One new folder, in /tmp whatever TMPDIR says (a TMPDIR others can write, a relative one that `cd` looks
+            # up in CDPATH or one that reads as an option, #921), the one curl ran in, and gone once the steps end,
+            # whether they succeeded or stopped (#921).
+            folders = [work / line for line in made.read_text(encoding="utf-8").splitlines()]
+            for folder in folders:
+                self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+            self.assertEqual(len(folders), 1, done.stderr)
+            self.assertEqual(folders[0].parent, Path("/tmp"))
+            self.assertFalse(os.path.lexists(folders[0]), "the temporary folder is left behind")
+            if curl_ok:
+                self.assertEqual(where.read_text(encoding="utf-8"), f"{os.path.realpath(folders[0])}\n")
+            if curlrc:
+                self.assertEqual((work / "rc" / "nulavio.sources").read_text(encoding="ascii"), "the reader's other file\n")
+            if cdpath:
+                self.assertEqual([p for p in (work / "cdpath").rglob("*") if p.is_file()], [])
+            return (log.read_text(encoding="ascii").splitlines() if log.exists() else [], done.returncode)
 
         install = "install -m 0644 nulavio.sources /etc/apt/sources.list.d/"
         update = (
@@ -2728,16 +2954,23 @@ class DownloadPagesTest(unittest.TestCase):
         for page in build_site.DOWNLOAD_PAGES:
             with self.subTest(page=page):
                 steps = [install, "apt-get update", update, "apt install nulavio"]
-                self.assertEqual(run(page, "good", served), steps)
+                # The exit status is the chain's: removing the folder on exit changes none of them (#921).
+                self.assertEqual(run(page, "good", served), (steps, 0))
                 # Nothing runs as root, not even the tolerant refresh, unless the file checks out: `|| true` is grouped,
                 # so it forgives that refresh alone.
-                self.assertEqual(run(page, "tampered", served + b"Types: deb\n"), [])
-                self.assertEqual(run(page, "no-download", served, curl_ok=False), [])
-                self.assertEqual(run(page, "no-install", served, fail="install "), [install])
+                self.assertEqual(run(page, "tampered", served + b"Types: deb\n"), ([], 1))
+                self.assertEqual(run(page, "no-download", served, curl_ok=False), ([], 22))
+                self.assertEqual(run(page, "no-install", served, fail="install "), ([install], 100))
                 # A source that fails the full refresh, such as a third party's expired key, does not stop the steps
                 # (#1084); Nulavio's own does (#1084, OCR on #1085).
-                self.assertEqual(run(page, "full-refresh-fails", served, fail="apt-get update"), steps)
-                self.assertEqual(run(page, "nulavio-refresh-fails", served, fail="apt-get -o"), steps[:3])
+                self.assertEqual(run(page, "full-refresh-fails", served, fail="apt-get update"), (steps, 0))
+                self.assertEqual(run(page, "nulavio-refresh-fails", served, fail="apt-get -o"), (steps[:3], 100))
+                # The reader's settings move nothing (#921): a curlrc's `output-dir`, a TMPDIR other accounts can write,
+                # a relative one that reads as an option, and a relative one with a CDPATH entry holding the same name.
+                self.assertEqual(run(page, "curlrc", served, curlrc=True), (steps, 0))
+                self.assertEqual(run(page, "tmpdir-shared", served, tmpdir="shared"), (steps, 0))
+                self.assertEqual(run(page, "tmpdir-option", served, tmpdir="-scratch", relative=True), (steps, 0))
+                self.assertEqual(run(page, "cdpath", served, tmpdir="rel", relative=True, cdpath=True), (steps, 0))
 
     def test_no_flatpak_bundle_is_offered_until_flathub(self):
         # #467: the bundle never updated itself (R75), so the pages offer none until Flathub (#88-#91), tell people who

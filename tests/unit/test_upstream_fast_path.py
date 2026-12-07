@@ -1480,20 +1480,21 @@ class AutobuildRunTest(TempDirTest):
 class ReleaseFilesTest(TempDirTest):
     def test_rehearsal_writes_a_manifest_of_what_it_checked(self):
         script = (ROOT / "scripts" / "release" / "rehearse_release.sh").read_text(encoding="utf-8")
-        match = re.search(
-            r"manifest\(\) \{\n    python3 -I - \"\$out\" \"\$version\" \"\$repo\" \"\$work/firefox-\$version\""
-            r" \"\$install\" <<'EOF'\n"
-            r"(.*?)\nEOF\n\}\nstep manifest manifest\n",
-            script,
-            re.S,
+        # Run the shell command for the manifest step, including its package selection, in isolation.
+        start = script.index("of_this_release() {")
+        helpers = script[start : script.index("\nif (( precheck )); then", start)]
+        start = script.index("\nmanifest() {")
+        manifest_step = script[start : script.index("\ntotal=", start)]
+        writer = (
+            "set -euo pipefail\nout=$1 version=$2 repo=$3 work=$4 install=$5 NULAVIO_RELEASE=0.1\n"
+            'step() { shift; "$@"; }\n' + helpers + manifest_step
         )
-        self.assertIsNotNone(match, "rehearse_release.sh must end with the manifest step")
-        writer = self.tmp / "manifest_writer.py"
-        writer.write_text(match.group(1), encoding="utf-8")
         repo = self.tmp / "repo"
         (repo / "browser" / "build").mkdir(parents=True)
         (repo / "browser" / "build" / "engine.json").write_text(json.dumps({"firefox": "159.0", "source_sha256": D159}))
         # The manifest step asks the reading's own module which Rust compiler the build names (#472).
+        (repo / "scripts" / "release").mkdir(parents=True)
+        shutil.copy(ROOT / "scripts/release/release_manifest.py", repo / "scripts/release")
         (repo / "scripts" / "build").mkdir(parents=True)
         for name in ("networking_check.py", "apply_patches.py"):
             shutil.copy(ROOT / "scripts" / "build" / name, repo / "scripts" / "build" / name)
@@ -1515,8 +1516,16 @@ class ReleaseFilesTest(TempDirTest):
         )
         rpm = out / "packages" / "x86_64" / "nulavio-159.0-0.1.fc44.x86_64.rpm"
         rpm.write_bytes(b"rpm")
-        (out / "packages" / "nulavio_159.0-0.1_amd64.deb").write_bytes(b"deb")
-        (out / "packages" / "nulavio_159.0-0.1_amd64.deb.cdx.json").write_text("{}")
+        deb = out / "packages" / "nulavio_159.0-0.1_amd64.deb"
+        deb.write_bytes(b"deb")
+        for package in (rpm, deb):
+            package_digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            hashes = [{"alg": "SHA-256", "content": package_digest}]
+            Path(f"{package}.cdx.json").write_text(json.dumps({"metadata": {"component": {"hashes": hashes}}}))
+        archive = out / "packages" / "nulavio-159.0-0.1.linux-x86_64.tar.xz"
+        archive.write_bytes(b"portable")
+        # Left behind when its package was moved out after the SBOM step.
+        (rpm.parent / (rpm.name.replace("fc44", "fc43") + ".cdx.json")).write_text("stale")
         tree = self.tmp / "build" / "firefox-159.0"  # the source tree the build compiled
         tree.mkdir(parents=True)
         (tree / ".nulavio-source-sha256").write_text(D159 + "\n")
@@ -1527,7 +1536,7 @@ class ReleaseFilesTest(TempDirTest):
         (install / "distribution").mkdir(parents=True)
 
         def write():
-            command = [sys.executable, "-I", str(writer), str(out), "159.0", str(repo), str(tree), str(install)]
+            command = ["bash", "-c", writer, "manifest", str(out), "159.0", str(repo), str(tree.parent), str(install)]
             # Under LC_ALL=C the writer's Python is in UTF-8 mode (PEP 540): it names paths in UTF-8 (#986).
             return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=env)
 
@@ -1541,7 +1550,44 @@ class ReleaseFilesTest(TempDirTest):
         self.assertRegex(manifest["nulavio_base_commit"], r"^[0-9a-f]{40}$")
         files = {entry["file"]: entry["sha256"] for entry in manifest["packages"]}
         self.assertEqual(files["packages/x86_64/nulavio-159.0-0.1.fc44.x86_64.rpm"], hashlib.sha256(b"rpm").hexdigest())
-        self.assertEqual([entry["file"] for entry in manifest["sboms"]], ["packages/nulavio_159.0-0.1_amd64.deb.cdx.json"])
+        self.assertEqual(set(files), {str(p.relative_to(out)) for p in (rpm, deb, archive)})
+        expected = [
+            {"file": f"{p.relative_to(out)}.cdx.json", "sha256": hashlib.sha256(Path(f"{p}.cdx.json").read_bytes()).hexdigest()}
+            for p in (deb, rpm)
+        ]
+        self.assertEqual(manifest["sboms"], expected)
+        # The filename survived a rebuild but the SBOM still describes the previous package.
+        saved = (out / "manifest.json").read_bytes()
+        rpm.write_bytes(b"rebuilt rpm")
+        run = write()
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn(f"{rpm.name}.cdx.json", run.stderr)
+        self.assertEqual((out / "manifest.json").read_bytes(), saved)
+        rpm.write_bytes(b"rpm")
+        # A package added since the SBOM step needs its sidecar and must belong to this release.
+        late = rpm.with_name(rpm.name.replace("fc44", "fc42"))
+        late.write_bytes(b"another RPM")
+        run = write()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(f"{late.name}.cdx.json", run.stderr)
+        late.unlink()
+        for package in (rpm, deb, archive):
+            with self.subTest(late=package.name):
+                stale = package.with_name(package.name.replace("0.1", "0.2"))
+                stale.write_bytes(b"previous release")
+                sidecar = Path(f"{stale}.cdx.json")
+                sidecar.write_text("previous SBOM")
+                run = write()
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(stale.name, run.stderr)
+                self.assertIn("not of release", run.stderr)
+                stale.unlink()
+                sidecar.unlink()
+        archive.unlink()  # Rehearsals without a portable archive have the same SBOM list.
+        self.assertEqual(write().returncode, 0)
+        repeated = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(repeated["sboms"], expected)
+        self.assertEqual([e["file"] for e in repeated["packages"]], [str(p.relative_to(out)) for p in (deb, rpm)])
         self.assertIsNone(manifest["whats_new"], "no notes packed: the manifest says so, and publishing refuses it")
         (install / "distribution" / "whats-new.json").write_text(json.dumps({"version": "159.0-0.1"}))
         self.assertEqual(write().returncode, 0)

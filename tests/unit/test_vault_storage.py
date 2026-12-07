@@ -1146,6 +1146,23 @@ class VaultFolderTest(StorageCase):
         profiles.unlock(prof, keyring=keyring).lock()
         profiles.lock(prof)
 
+    def test_a_protection_stopped_before_its_receipt_takes_back_its_computer_login_entry(self):
+        # #1206 review: a SIGTERM during the sync before the receipt left the key file for a later undo, so the entry
+        # was kept (_entry_unused), and that undo deleted the key file: an entry left that opens nothing. Undone at
+        # once again, the key file goes before the entry is looked at.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        (prof.path / "prefs.js").write_text(MARKER)
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(storage.os, "sync", side_effect=storage._Interrupted("SIGTERM")),
+            self.assertRaises(storage._Interrupted),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(keyring.items, {})
+        self.assertFalse(storage.Container(prof.path).root.exists())
+        self.assertEqual((prof.path / "prefs.js").read_text(), MARKER)
+
     def test_lock_on_exit_with_the_vault_folder_refused_watches_no_other_file_system_mounted_at_p(self):
         # A plain profile whose folder is the root of another FUSE mount (SSHFS), with a dangling P.vault beside it:
         # the watcher would unmount that file system once the browser exits. Only this profile's volume is watched.
@@ -2921,17 +2938,17 @@ class VaultFolderTest(StorageCase):
     # -- #1003: settling an interrupted protection with another file system at P -------------------------------------
 
     def _interrupted_protection(self, name: str, *, key_file: bool) -> tuple[profile.Profile, Path]:
-        """A protection stopped after the profile's files moved to P.plaintext-migrating: with no P.vault yet, or
+        """A protection stopped after the profile's files moved to P.plaintext-migrating: with no key file yet, or
         with its key file and no volume (a stop between the two, #411). P is there again, as the folder the user
         mounts another file system on."""
         prof = profile.create(name)
         (prof.path / "bookmarks.txt").write_text(MARKER)
         staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        box = storage.Container(prof.path)
+        storage._start_migration(prof.path, box.root)
         os.rename(prof.path, staging)
         prof.path.mkdir(mode=0o700)
         if key_file:
-            box = storage.Container(prof.path)
-            box.root.mkdir(mode=0o700)
             vault = Vault.create(box.vault_path)
             vault.add_password(PASSWORD, FAST)
             vault.save()
@@ -2975,7 +2992,8 @@ class VaultFolderTest(StorageCase):
                         self.assertEqual(storage.mountinfo_lines(), rows)
                         self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
                         self.assertTrue(prof.path.is_dir())
-                        self.assertEqual(root.is_dir(), key_file)
+                        self.assertTrue(root.is_dir())
+                        self.assertEqual(storage._migration_id(root), storage._migration_id(staging))
                         self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
 
     def test_another_file_system_at_the_profiles_folder_is_refused_before_its_engine_lock_is_read(self):
@@ -3800,7 +3818,10 @@ class InterruptedMigrationTest(StorageCase):
         with mock.patch.object(storage, "_fsync_dir", fsync_dir), mock.patch.object(Vault, "save", save):
             storage.encrypt_existing(path, vault)
         self.assertIn("save", order)
-        self.assertEqual(order[: order.index("save")], [f"fsync {path.parent.name}"])
+        self.assertEqual(
+            order[: order.index("save")],
+            [f"fsync {box.root.name}", f"fsync {path.name}", f"fsync {path.parent.name}", f"fsync {path.parent.name}"],
+        )
         vault.lock()
 
     def test_two_runs_at_once_protect_the_profile_once(self):
@@ -3842,14 +3863,14 @@ class InterruptedMigrationTest(StorageCase):
             return vault_cli.api_request({"op": "status", "path": str(path)})
 
     def test_the_chooser_s_status_settles_a_protection_stopped_before_its_key_file(self):
-        """#1023, window 1: the files moved to staging, no P and no P.vault, so the chooser read the profile as plain and
+        """#1023, window 1: the files moved to staging, no P and no key file, so the chooser read the profile as plain and
         started the engine on P. Its `status` call puts the profile back first, and the profile then reads as plain."""
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
         box = storage.Container(path)
         self.assertTrue(self.staging(path).exists())
         self.assertFalse(path.exists())
-        self.assertFalse(box.root.exists())
+        self.assertFalse(box.vault_path.exists())
         self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})
         self.assertFalse(self.staging(path).exists())
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
@@ -4154,6 +4175,9 @@ class InterruptedMigrationTest(StorageCase):
         prof = profile.Profile(name="work", path=path)
         self.assertFalse(profiles.is_encrypted(prof))
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+        # The empty P.vault the stop left beside the plain profile is gone too: the engine's chooser refuses a plain
+        # profile with a P.vault beside it ("a container without its key file", #1206 review).
+        self.assertFalse(box.root.exists())
 
     def test_a_key_file_already_there_is_not_replaced(self):
         path = self.plain_profile()
@@ -4406,13 +4430,614 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertEqual(path.is_symlink(), kind == "link")
                 self.assertEqual((folder / "file0.txt").read_text(), MARKER)
 
-    def test_a_folder_of_the_users_at_the_staging_path_is_still_settled(self):
-        # The one entry encrypt_existing() makes there: undone as before, the profile's files back at P.
+    def test_an_unmarked_staged_folder_alone_is_kept_for_manual_recovery(self):
         path = self.plain_profile()
-        os.rename(path, self.staging(path))
+        staging = self.staging(path)
+        os.rename(path, staging)
+        with self.assertRaises(storage.UnsafeStaging) as ctx:
+            self.chooser_status(path)
+        self.assertEqual(ctx.exception.code, "staging-refused")
+        self.assertFalse(path.exists())
+        self.assertEqual(sorted(p.name for p in staging.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_an_unrelated_staged_folder_beside_a_protected_profile_keeps_both_copies(self):
+        box, vault = self.new_container()
+        box.mount(vault)
+        (box.mountpoint / "current").write_text("newer session")
+        box.unmount()
+        staging = self.staging(box.mountpoint)
+        staging.mkdir()
+        (staging / "old").write_text("older session")
+        key = box.vault_path.read_bytes()
+        for opened in (False, True):
+            if opened:
+                box.mount(vault)
+            for complete in (False, True):
+                with self.subTest(opened=opened, complete=complete):
+                    if complete:
+                        (box.root / storage.MIGRATED).touch()  # legacy completion receipt
+                    with self.assertRaises(storage.UnsafeStaging) as ctx:
+                        self.chooser_status(box.mountpoint)
+                    self.assertEqual(ctx.exception.code, "staging-refused")
+                    self.assertEqual(box.mounted(), opened)
+                    self.assertEqual(box.vault_path.read_bytes(), key)
+                    self.assertEqual((staging / "old").read_text(), "older session")
+                    self.assertEqual((box.root / storage.MIGRATED).exists(), complete)
+                    if complete:
+                        (box.root / storage.MIGRATED).unlink()
+        self.assertEqual((box.mountpoint / "current").read_text(), "newer session")
+        box.unmount()
+
+    def test_a_stop_while_recording_keeps_the_plain_profile_and_can_be_retried(self):
+        path = self.plain_profile()
+        for how in ("kill-before-records", "kill-after-root-record", "kill-before-rename"):
+            with self.subTest(how=how):
+                self.assertEqual(self.interrupt(path, how).returncode, -signal.SIGKILL)
+                self.assertFalse(self.staging(path).exists())
+                self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})
+                self.assertEqual(len(list(path.iterdir())), 10)
+                # No empty P.vault is left beside the plain profile for the engine's chooser to refuse (#1206 review).
+                self.assertFalse(storage.Container(path).root.exists())
+        self.assertEqual(self.interrupt(path, "kill-after-volume").returncode, -signal.SIGKILL)
+        self.assertTrue(storage.Container(path).exists())
         self.assertEqual(storage.recover_interrupted(path), "undone")
-        self.assertFalse(os.path.lexists(self.staging(path)))
+        self.assertEqual(len(list(path.iterdir())), 10)
+
+    def test_a_filesystem_without_migration_attributes_leaves_the_original_profile_in_place(self):
+        path = self.plain_profile()
+        box = storage.Container(path)
+        vault = Vault.create(box.vault_path)
+        try:
+            with (
+                mock.patch.object(os, "setxattr", side_effect=OSError(errno.ENOTSUP, "not supported")),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                storage.encrypt_existing(path, vault)
+            # Said as the file system's limit, with nothing changed: "storage-failed" read as a volume that could not be
+            # opened, and the person was not told why every attempt failed (#1206 review).
+            self.assertEqual(ctx.exception.code, "attributes-unsupported")
+            said = vault_cli.refusal(ctx.exception, "fallback")
+            self.assertIn("extended attributes", said)
+            self.assertIn("nothing was changed", said)
+            for locale in ("en", "pt_BR"):
+                messages = json.loads((ROOT / "browser/shell/_locales" / locale / "messages.json").read_text("utf-8"))
+                self.assertIn("err_attributes_unsupported", messages, locale)
+            self.assertEqual(len(list(path.iterdir())), 10)
+            self.assertFalse(self.staging(path).exists())
+            self.assertFalse(box.vault_path.exists())
+            # Nor the empty P.vault made for the records: the engine's chooser refuses a plain profile with a P.vault
+            # beside it, and on such a file system every attempt failed this way (#1206 review).
+            self.assertFalse(box.root.exists())
+        finally:
+            vault.lock()
+
+    def test_a_start_that_fails_or_is_stopped_after_a_record_leaves_nothing_beside_the_plain_profile(self):
+        # #1206 review: the empty P.vault, and the record on P, stayed beside the plain profile after a failure or a
+        # SIGTERM between the first record and the rename, and the engine's chooser then refused to start the profile.
+        real_setxattr = os.setxattr
+        for name, failure, raised, recorded in (
+            ("no attributes on P", OSError(errno.EACCES, "denied"), storage.StorageError, False),
+            ("SIGTERM once both are recorded", storage._Interrupted("SIGTERM"), storage._Interrupted, True),
+        ):
+            with self.subTest(name):
+                for left in (self.tmp / "work", self.tmp / "work.vault"):
+                    shutil.rmtree(left, ignore_errors=True)
+                path = self.plain_profile()
+                box = storage.Container(path)
+                vault = Vault.create(box.vault_path)
+
+                def stamp(folder, *args, failure=failure, path=path, recorded=recorded, **kwargs):
+                    if Path(folder) != path:
+                        return real_setxattr(folder, *args, **kwargs)
+                    if recorded:
+                        real_setxattr(folder, *args, **kwargs)
+                    raise failure
+
+                try:
+                    with mock.patch.object(os, "setxattr", stamp), self.assertRaises(raised):
+                        storage.encrypt_existing(path, vault)
+                finally:
+                    vault.lock()
+                self.assertEqual(len(list(path.iterdir())), 10)
+                self.assertFalse(self.staging(path).exists())
+                self.assertFalse(box.root.exists())  # before any later use of the profile could remove it
+                self.assertIsNone(storage._migration_id(path))
+
+    def test_a_rename_that_fails_leaves_nothing_beside_the_plain_profile(self):
+        path = self.plain_profile()
+        box = storage.Container(path)
+        vault = Vault.create(box.vault_path)
+        real_rename = os.rename
+
+        def rename(source, target, *args, **kwargs):
+            if str(target).endswith(".plaintext-migrating"):
+                raise OSError(errno.EBUSY, "busy")
+            return real_rename(source, target, *args, **kwargs)
+
+        try:
+            with mock.patch.object(storage.os, "rename", rename), self.assertRaises(OSError):
+                storage.encrypt_existing(path, vault)
+        finally:
+            vault.lock()
+        self.assertEqual(len(list(path.iterdir())), 10)
+        self.assertFalse(self.staging(path).exists())
+        self.assertFalse(box.root.exists())
+        self.assertIsNone(storage._migration_id(path))
+
+    def test_a_stop_after_the_undo_put_the_profile_back_leaves_no_empty_vault_folder(self):
+        # #1206 review: the undo keeps the stamped P.vault until the profile is back at P, then removes it. A stop in
+        # between left an empty P.vault beside the restored plain profile, which nothing removed.
+        path = self.plain_profile()
+        box = storage.Container(path)
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        with mock.patch.object(Path, "rmdir", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            storage.recover_interrupted(path)
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(len(list(path.iterdir())), 10)
+        self.assertEqual(list(box.root.iterdir()), [])  # the state that stop leaves
+        self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})
+        self.assertFalse(box.root.exists())
+        self.assertIsNone(storage._migration_id(path))
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_an_empty_vault_folder_is_kept_while_a_protection_holds_its_lock_or_beside_no_profile(self):
+        path = self.plain_profile()
+        box = storage.Container(path)
+        box.root.mkdir(mode=0o700)
+        fd = storage._migration_lock(path, wait=False)
+        try:
+            self.assertIsNone(storage.recover_interrupted(path))  # a protection running now made it
+            self.assertTrue(box.root.is_dir())
+        finally:
+            storage._release(path, fd)
+        shutil.rmtree(path)
+        self.assertIsNone(storage.recover_interrupted(path))  # no plain profile at P: not one a protection left
+        self.assertTrue(box.root.is_dir())
+
+    def test_a_vault_folder_that_holds_anything_is_never_removed_beside_a_plain_profile(self):
+        path = self.plain_profile()
+        box = storage.Container(path)
+        box.root.mkdir(mode=0o700)
+        (box.root / "note").write_text("kept")
+        self.assertIsNone(storage.recover_interrupted(path))
+        self.assertEqual((box.root / "note").read_text(), "kept")
+
+    def test_a_matching_receipt_beside_an_incomplete_volume_keeps_the_staged_copy(self):
+        # The staged folder is then the only copy that can be opened: a receipt is no proof without the key file and
+        # the volume's own configuration (#1206 review: no test failed without this check).
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        receipt = (box.root / storage.MIGRATED).read_bytes()
+        for missing in (box.vault_path, box.cipher / "gocryptfs.conf"):
+            with self.subTest(missing=missing.name):
+                aside = self.tmp / "aside"
+                os.rename(missing, aside)
+                with self.assertRaises(storage.UnsafeStaging) as ctx:
+                    storage.recover_interrupted(path)
+                self.assertIn("incomplete", str(ctx.exception))
+                # Records that match: the words say to keep both folders, never that it was not recognized.
+                self.assertEqual(
+                    (ctx.exception.code, ctx.exception.what, ctx.exception.entry),
+                    ("staging-unproven", "a folder beside an incomplete protected profile", staging),
+                )
+                self.assertEqual(len(list(staging.iterdir())), 10)
+                self.assertEqual((box.root / storage.MIGRATED).read_bytes(), receipt)
+                os.rename(aside, missing)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+
+    def test_finishing_refuses_another_file_system_at_the_profile_folder(self):
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        receipt = (box.root / storage.MIGRATED).read_bytes()
+        sshfs = [(str(path).encode(), b"/", b"fuse.sshfs", b"host:")]
+        with (
+            mock.patch.object(storage.Container, "_mounts_at_mountpoint", return_value=sshfs),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            storage.recover_interrupted(path)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertEqual(len(list(staging.iterdir())), 10)
+        self.assertEqual((box.root / storage.MIGRATED).read_bytes(), receipt)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+
+    def test_the_undo_refuses_files_under_the_volume_it_unmounted(self):
+        # With the protection's volume at P, P is not looked at before the undo: what that volume concealed is read
+        # once it is unmounted, before anything in P.vault is removed (#1206 review: no test failed without it).
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        key = box.vault_path.read_bytes()
+        path.mkdir(mode=0o700)
+        (path / "session").write_text("written under the volume")
+        with (
+            mock.patch.object(storage, "_protection_volume", return_value=True),
+            mock.patch.object(storage.Container, "unmount"),
+            self.assertRaises(storage.UnsafeStaging) as ctx,
+        ):
+            storage.recover_interrupted(path)
+        self.assertIn("holds files", str(ctx.exception))
+        self.assertEqual(box.vault_path.read_bytes(), key)
+        self.assertEqual(len(list(staging.iterdir())), 10)
+        self.assertEqual((path / "session").read_text(), "written under the volume")
+
+    def test_a_mounted_profile_or_vault_folder_is_not_used_to_stage_a_protection(self):
+        path = self.plain_profile()
+        box = storage.Container(path)
+        for mounted in (path, box.root):
+            with self.subTest(mounted=mounted.name):
+                vault = Vault.create(box.vault_path)
+                try:
+                    with (
+                        mock.patch.object(storage, "mounted_paths", return_value={str(mounted.resolve())}),
+                        self.assertRaises(storage.StorageError) as ctx,
+                    ):
+                        storage.encrypt_existing(path, vault)
+                finally:
+                    vault.lock()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn("mounted directory", str(ctx.exception))
+                self.assertEqual(len(list(path.iterdir())), 10)
+                self.assertFalse(self.staging(path).exists())
+                self.assertFalse(box.root.exists())
+                self.assertIsNone(storage._migration_id(path))
+
+    def test_finishing_keeps_the_receipt_until_the_staged_folder_is_gone_on_disk(self):
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        order: list[str] = []
+        real_fsync_dir, real_rmtree, real_removexattr = storage._fsync_dir, shutil.rmtree, os.removexattr
+
+        def fsync_dir(target):
+            order.append(f"fsync {Path(target).name}")
+            return real_fsync_dir(target)
+
+        def rmtree(target, *args, **kwargs):
+            order.append(f"rmtree {Path(target).name}")
+            return real_rmtree(target, *args, **kwargs)
+
+        def removexattr(target, *args, **kwargs):
+            order.append(f"removexattr {Path(target).name}")
+            return real_removexattr(target, *args, **kwargs)
+
+        with (
+            mock.patch.object(storage, "_fsync_dir", fsync_dir),
+            mock.patch.object(storage.shutil, "rmtree", rmtree),
+            mock.patch.object(storage.os, "removexattr", removexattr),
+        ):
+            self.assertEqual(storage.recover_interrupted(path), "finished")
+        self.assertEqual(
+            order,
+            [
+                f"fsync {box.root.name}",  # the receipt, before anything it vouches for is deleted
+                f"rmtree {staging.name}",
+                f"fsync {path.parent.name}",  # the staged folder gone on disk before the receipt goes
+                f"removexattr {box.root.name}",
+                f"fsync {box.root.name}",
+            ],
+        )
+
+    def test_the_undo_keeps_the_stamped_vault_folder_until_the_profile_is_back_on_disk(self):
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        order: list[str] = []
+        real_fsync_dir, real_rename, real_rmdir = storage._fsync_dir, os.rename, Path.rmdir
+
+        def fsync_dir(target):
+            order.append(f"fsync {Path(target).name}")
+            return real_fsync_dir(target)
+
+        def rename(source, target, *args, **kwargs):
+            order.append(f"rename {Path(source).name}")
+            return real_rename(source, target, *args, **kwargs)
+
+        def rmdir(self):
+            order.append(f"rmdir {self.name}")
+            return real_rmdir(self)
+
+        with (
+            mock.patch.object(storage, "_fsync_dir", fsync_dir),
+            mock.patch.object(storage.os, "rename", rename),
+            mock.patch.object(Path, "rmdir", rmdir),
+        ):
+            self.assertEqual(storage.recover_interrupted(path), "undone")
+        self.assertEqual(
+            order,
+            [
+                f"fsync {box.root.name}",  # P.vault emptied on disk before the profile moves back
+                f"rename {staging.name}",
+                f"fsync {path.parent.name}",  # the profile back at P on disk before the stamped P.vault goes
+                f"rmdir {box.root.name}",
+            ],
+        )
+
+    def test_an_older_staging_folder_beside_a_different_interrupted_volume_is_preserved(self):
+        path = self.plain_profile()
+        staging = self.staging(path)
+        self.assertEqual(self.interrupt(path, "kill-after-rename").returncode, -signal.SIGKILL)
+        older = self.tmp / "older"
+        os.rename(staging, older)
+        storage.Container(path).root.rmdir()
+        self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        current = self.tmp / "current"
+        os.rename(staging, current)
+        os.rename(older, staging)
+        box = storage.Container(path)
+        key = box.vault_path.read_bytes()
+        with self.assertRaises(storage.UnsafeStaging):
+            self.chooser_status(path)
+        self.assertEqual(box.vault_path.read_bytes(), key)
+        self.assertFalse(path.exists())
+        self.assertEqual(len(list(staging.iterdir())), 10)
+        os.rename(staging, older)
+        os.rename(current, staging)
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+
+    def test_an_interruption_during_recovery_keeps_the_proof_for_its_retry(self):
+        path = self.plain_profile()
+        box, staging = storage.Container(path), self.staging(path)
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        with mock.patch.object(storage.os, "rename", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            storage.recover_interrupted(path)
+        self.assertEqual(list(box.root.iterdir()), [])
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+        self.assertEqual(len(list(path.iterdir())), 10)
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+
+        def stop_cleaning(folder):
+            (folder / "file0.txt").unlink()
+            raise InterruptedError
+
+        with mock.patch.object(storage.shutil, "rmtree", stop_cleaning), self.assertRaises(InterruptedError):
+            storage.recover_interrupted(path)
+        self.assertEqual(len(list(staging.iterdir())), 9)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+        vault = box.load_vault()
+        vault.unlock_password(PASSWORD)
+        box.mount(vault)
+        self.assertEqual((path / "file0.txt").read_text(), f"{MARKER} 0")
+        box.unmount()
+        vault.lock()
+
+    def test_mismatched_or_missing_records_preserve_even_a_completed_copy(self):
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        receipt = (box.root / storage.MIGRATED).read_bytes()
+        original_key = box.vault_path.read_bytes()
+        for location in (staging, box.root):
+            for value in (None, b"not a v1 ID", b"0" * 32):
+                with self.subTest(location=location, value=value):
+                    if value is None:
+                        os.removexattr(location, storage.MIGRATION_ATTR)
+                    else:
+                        os.setxattr(location, storage.MIGRATION_ATTR, value)
+                    with self.assertRaises(storage.UnsafeStaging):
+                        self.chooser_status(path)
+                    self.assertEqual((box.root / storage.MIGRATED).read_bytes(), receipt)
+                    self.assertEqual(box.vault_path.read_bytes(), original_key)
+                    self.assertEqual(len(list(staging.iterdir())), 10)
+                    os.setxattr(location, storage.MIGRATION_ATTR, receipt)
+        (box.root / storage.MIGRATED).write_bytes(b"1" * 32)
+        with self.assertRaises(storage.UnsafeStaging):
+            self.chooser_status(path)
+        self.assertEqual(len(list(staging.iterdir())), 10)
+        self.assertEqual(box.vault_path.read_bytes(), original_key)
+        (box.root / storage.MIGRATED).write_bytes(receipt)
+
+    def test_a_receipt_that_is_not_this_operation_s_own_file_keeps_the_staged_copy(self):
+        # Each check of the completion receipt alone (#1206 review, round 3): a receipt in the same form as a real one
+        # but another operation's, the receipt with a second link, one whose owner is another user, and a link of the
+        # receipt's length to a file that holds it. The records on both folders match, so the refusal is the one that
+        # says to keep both folders ("staging-unproven"). Put right, the same copy is finished.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        marker = box.root / storage.MIGRATED
+        receipt = marker.read_bytes()
+        original_key = box.vault_path.read_bytes()
+        inode = receipt.split(b":")[1]
+        other = os.urandom(16).hex().encode("ascii") + b":" + inode
+        self.assertNotEqual(other, receipt)
+        aside, held = self.tmp / "receipt-aside", self.tmp / ("r" * (len(receipt) - 3))
+        paths.write_private_file(held, receipt)
+        real_lstat = type(marker).lstat
+
+        def foreign_lstat(self_, *args, **kwargs):
+            st = real_lstat(self_, *args, **kwargs)
+            if self_ != marker:
+                return st
+            fields = list(st)
+            fields[stat.ST_UID] = os.getuid() + 1
+            return os.stat_result(fields)
+
+        def another_operation():
+            marker.write_bytes(other)
+            return contextlib.nullcontext(), lambda: marker.write_bytes(receipt)
+
+        def a_second_link():
+            os.link(marker, self.tmp / "receipt-link")
+            return contextlib.nullcontext(), lambda: (self.tmp / "receipt-link").unlink()
+
+        def another_owner():
+            return mock.patch.object(type(marker), "lstat", foreign_lstat), lambda: None
+
+        def a_link():
+            os.rename(marker, aside)
+            os.symlink(f"../{held.name}", marker)  # the receipt's length, to a file that holds the receipt
+            self.assertEqual((marker.lstat().st_size, marker.read_bytes()), (len(receipt), receipt))
+
+            def put_back():
+                marker.unlink()
+                os.rename(aside, marker)
+
+            return contextlib.nullcontext(), put_back
+
+        for name, make in (
+            ("another operation's", another_operation),
+            ("a second link", a_second_link),
+            ("another owner", another_owner),
+            ("a link", a_link),
+        ):
+            with self.subTest(name):
+                patch, put_back = make()
+                with patch, self.assertRaises(storage.UnsafeStaging) as ctx:
+                    storage.recover_interrupted(path)
+                put_back()
+                self.assertEqual(
+                    (ctx.exception.code, ctx.exception.what, ctx.exception.entry),
+                    ("staging-unproven", "a folder without a matching completion record", staging),
+                )
+                self.assertEqual(len(list(staging.iterdir())), 10)
+                self.assertEqual(box.vault_path.read_bytes(), original_key)
+                self.assertEqual(marker.read_bytes(), receipt)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+
+    def test_a_staged_folder_put_back_from_a_copy_with_its_records_is_not_settled(self):
+        # #1206 review: the records are copied with the folders. A backup taken during a copy, restored with its
+        # attributes once the protection was done ("rsync -aX --ignore-existing"), put back the staged folder and wrote
+        # the old ID on the newer P.vault: the undo then deleted that volume, the only copy of the newer data, and put
+        # the old files at P. The records also name the staged folder's inode, which a rename and a power cut keep and a
+        # copy does not.
+        for how, settled in (("kill-mid-copy", "undone"), ("kill-after-copy", "finished")):
+            with self.subTest(how):
+                for left in (self.tmp / "work", self.tmp / "work.vault", self.tmp / "aside"):
+                    shutil.rmtree(left, ignore_errors=True)
+                path = self.plain_profile()
+                self.assertEqual(self.interrupt(path, how).returncode, -signal.SIGKILL)
+                box, staging = storage.Container(path), self.staging(path)
+                if box.mounted():
+                    box.unmount()
+                key = box.vault_path.read_bytes()
+                aside = self.tmp / "aside"
+                os.rename(staging, aside)
+                shutil.copytree(aside, staging, symlinks=True)  # "cp -a": the files, the modes and the record
+                os.setxattr(staging, storage.MIGRATION_ATTR, os.getxattr(aside, storage.MIGRATION_ATTR))
+                with self.assertRaises(storage.UnsafeStaging) as ctx:
+                    storage.recover_interrupted(path)
+                self.assertEqual(ctx.exception.what, "a folder whose protection records were made on another folder")
+                self.assertEqual(box.vault_path.read_bytes(), key)
+                self.assertTrue((box.cipher / "gocryptfs.conf").exists())
+                self.assertEqual(len(list(staging.iterdir())), 10)
+                shutil.rmtree(staging)
+                os.rename(aside, staging)  # the folder the protection set aside, renamed back: settled as before
+                self.assertEqual(storage.recover_interrupted(path), settled)
+
+    def test_a_stop_or_a_failure_before_the_receipt_is_in_place_is_undone_at_once(self):
+        # #1206 review: the receipt was written outside the undo, so a SIGTERM or Ctrl-C during the sync after a long
+        # copy, or a full disk writing the receipt, left the plain profile in staging until the next use, and the new
+        # computer-login entry kept (vault.cli._entry_unused) for a key file the deferred undo then deleted.
+        real_write = paths.write_private_file
+
+        def fail_writing(target, *args, **kwargs):
+            if Path(target).name == storage.MIGRATED:
+                raise OSError(errno.ENOSPC, "no space")
+            return real_write(target, *args, **kwargs)
+
+        def fail_after_writing(target, *args, **kwargs):
+            real_write(target, *args, **kwargs)
+            if Path(target).name == storage.MIGRATED:
+                raise storage._Interrupted("SIGTERM")
+
+        for name, patch, raised in (
+            (
+                "SIGTERM during the sync",
+                mock.patch.object(storage.os, "sync", side_effect=storage._Interrupted("SIGTERM")),
+                storage._Interrupted,
+            ),
+            ("Ctrl-C during the sync", mock.patch.object(storage.os, "sync", side_effect=KeyboardInterrupt), KeyboardInterrupt),
+            ("a full disk writing the receipt", mock.patch.object(storage.paths, "write_private_file", fail_writing), OSError),
+        ):
+            with self.subTest(name):
+                for left in ("work", "work.vault", "work.plaintext-migrating"):  # each case on its own
+                    shutil.rmtree(self.tmp / left, ignore_errors=True)
+                path = self.plain_profile()
+                box = storage.Container(path)
+                vault = Vault.create(box.vault_path)
+                vault.add_password(PASSWORD, FAST)
+                try:
+                    with patch, self.assertRaises(raised):
+                        storage.encrypt_existing(path, vault)
+                finally:
+                    vault.lock()
+                self.assertFalse(self.staging(path).exists())
+                self.assertFalse(box.root.exists())  # the key file too
+                self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+                self.assertIsNone(storage._migration_id(path))
+        # Once the receipt is in place, a stop is left to recovery, which finishes it: never undone over it.
+        for left in ("work", "work.vault", "work.plaintext-migrating"):
+            shutil.rmtree(self.tmp / left, ignore_errors=True)
+        path = self.plain_profile()
+        box = storage.Container(path)
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        try:
+            with (
+                mock.patch.object(storage.paths, "write_private_file", fail_after_writing),
+                self.assertRaises(storage._Interrupted),
+            ):
+                storage.encrypt_existing(path, vault)
+        finally:
+            vault.lock()
+        self.assertEqual(len(list(self.staging(path).iterdir())), 10)
+        self.assertTrue(box.vault_path.exists())
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+
+    def test_the_copy_is_on_disk_before_its_receipt_is_written(self):
+        # #1206 review: no test failed without the sync. A receipt on disk before the volume's data, then a power cut
+        # once the finish deleted the staged folder, lost the only complete copy of the profile.
+        path = self.plain_profile()
+        box = storage.Container(path)
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        order: list[str] = []
+        real_sync, real_write = os.sync, paths.write_private_file
+
+        def sync():
+            order.append("sync")
+            return real_sync()
+
+        def write(target, *args, **kwargs):
+            order.append(f"write {Path(target).name}")
+            return real_write(target, *args, **kwargs)
+
+        try:
+            with mock.patch.object(storage.os, "sync", sync), mock.patch.object(storage.paths, "write_private_file", write):
+                storage.encrypt_existing(path, vault)
+        finally:
+            vault.lock()
+        self.assertIn(f"write {storage.MIGRATED}", order)
+        self.assertEqual(order[order.index(f"write {storage.MIGRATED}") - 1], "sync")
+        self.assertFalse(self.staging(path).exists())
+
+    def test_a_vault_folder_that_holds_a_volume_but_no_key_file_is_not_used_for_a_protection(self):
+        # #1206 review: no test failed without this check. A P.vault that holds an encrypted volume and no key file (a
+        # partial restore) passed the key file's check; the protection then stamped it and moved the profile, making
+        # the volume failed on its cipher/, and the undo deleted everything in P.vault, that volume with it.
+        path = self.plain_profile()
+        box = storage.Container(path)
+        box.cipher.mkdir(parents=True, mode=0o700)
+        (box.cipher / "gocryptfs.conf").write_text("another volume's configuration")
+        (box.cipher / "data").write_text("another volume's files")
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        try:
+            with self.assertRaises(storage.StorageError) as ctx:
+                storage.encrypt_existing(path, vault)
+        finally:
+            vault.lock()
+        self.assertEqual(ctx.exception.code, "exists")
+        self.assertEqual((box.cipher / "gocryptfs.conf").read_text(), "another volume's configuration")
+        self.assertEqual((box.cipher / "data").read_text(), "another volume's files")
+        self.assertFalse(box.vault_path.exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertFalse(self.staging(path).exists())
+        self.assertIsNone(storage._migration_id(path))
+        self.assertIsNone(storage._migration_id(box.root))
 
     # -- #1131: only a P that an interrupted protection can have left is undone over ------------------------------------
 
@@ -4643,6 +5268,51 @@ class InterruptedMigrationTest(StorageCase):
         )
         for words in ("not this profile's files", "place of the other", "which of the two", "can be used again"):
             self.assertNotIn(words, said)
+
+    def test_a_folder_whose_records_match_is_said_as_this_profile_s_with_both_to_keep(self):
+        # #1206 review, round 3: a staged folder whose records match this profile's protection, refused because the
+        # protected copy cannot be shown to be complete, was said as "not recognized as this profile's files", with a
+        # step to move it away, while it may hold the only copy that opens. Its words say what is true and to keep both;
+        # an entry that is not recognized keeps its own words.
+        entry = self.tmp / "work.plaintext-migrating"
+        quoted = profile.shell_quoted(entry)
+        docs = (
+            'See "An interrupted protection" in Nulavio\'s Vault documentation '
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)"
+        )
+        for what in ("a folder without a matching completion record", "a folder beside an incomplete protected profile"):
+            with self.subTest(what):
+                exc = storage.UnsafeStaging(what, entry, recognized=True)
+                self.assertEqual(exc.code, "staging-unproven")
+                said = vault_cli.refusal(exc, "fallback")
+                self.assertEqual(said, vault_cli.staging_refused(entry, what, "staging-unproven"))
+                self.assertNotIn("\n", said)
+                self.assertTrue(said.startswith("nothing was deleted: "), said)
+                self.assertIn(f"the records on {quoted} match this profile's interrupted protection", said)
+                self.assertIn("could not be shown to be complete, so Nulavio left both as they are", said)
+                self.assertIn(f"Keep both folders and move neither: {quoted} may hold the only copy", said)
+                self.assertTrue(said.endswith(docs), said)
+                for words in ("not recognized", f"move {quoted} away", "If no protection", "try again", "nulavio vault"):
+                    self.assertNotIn(words, said)
+
+                out = io.StringIO()
+                listed = profile.Profile(name="work", path=self.tmp / "work")
+                with (
+                    mock.patch.object(vault_cli.profile, "list_profiles", return_value=[listed]),
+                    mock.patch.object(vault_cli.profile, "refused_folders", return_value=[]),
+                    mock.patch.object(vault_cli.profiles, "status", side_effect=exc),
+                    contextlib.redirect_stdout(out),
+                ):
+                    self.assertEqual(vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False)), 1)
+                    self.assertEqual(out.getvalue(), f"{'work':16} {said}\n")
+                    out.seek(0)
+                    out.truncate()
+                    vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+                listing = [{"profile": "work", "error": "staging-unproven", "entry": str(entry), "what": what}]
+                self.assertEqual(json.loads(out.getvalue()), listing)
+        refused = vault_cli.refusal(storage.UnsafeStaging("a link", entry), "fallback")
+        self.assertEqual(refused, vault_cli.staging_refused(entry, "a link"))
+        self.assertIn("so it was not recognized as this profile's files", refused)
 
     # -- #1069: the refusal names the entry, for the person to move it away ------------------------------------------
 

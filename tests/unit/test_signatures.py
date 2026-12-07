@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 import signatures  # noqa: E402
 import verify_claude_code_release as verify_cc  # noqa: E402
 import verify_firefox_release as verify_ff  # noqa: E402
-from gpg_tool import requires_gpg  # noqa: E402
+from gpg_tool import gnupg_base, requires_gpg, short_tempdir  # noqa: E402
 
 P = "3D802B4BCE10F4BAF205DD4C2B18015146E64414"  # pinned primary (throwaway)
 CUR = "DA08803AFFEAB887CF6D0706FF9C724CE57530D6"  # allowed signing subkey
@@ -95,9 +95,10 @@ class RealGpgTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix="nv-gpg-"))
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nv-gpg-", dir=gnupg_base("nv-gpg-", "gnupg")))  # room for the agent (#1134)
         cls.home = cls.tmp / "gnupg"
         cls.home.mkdir(mode=0o700)
+        cls.enterClassContext(short_tempdir("nulavio-gpg-", "gnupg"))  # signatures.verify()'s own home (#1134)
         past = int(time.time()) - 3 * 365 * 86400
         cls.gpg("--faked-system-time", f"{past}!", "--quick-gen-key", "Pinned <p@example.invalid>", "ed25519", "cert", "never")
         cls.primary = cls.fingerprints("p@example.invalid")[0]
@@ -163,7 +164,7 @@ class RealGpgTest(unittest.TestCase):
 class PinnedKeysTest(unittest.TestCase):
     def keys_in(self, key: Path) -> dict[str, str]:
         """Fingerprint -> gpg validity letter ('r' revoked, 'e' expired, '-' fine) of each key in the file."""
-        with tempfile.TemporaryDirectory(prefix="nv-gpg-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="nv-gpg-", dir=gnupg_base("nv-gpg-")) as tmp:  # the home itself (#1134)
             env = {**os.environ, "GNUPGHOME": tmp, "LC_ALL": "C"}
             subprocess.run(["gpg", "--batch", "--quiet", "--import", str(key)], env=env, capture_output=True, check=True)
             out = subprocess.run(["gpg", "--with-colons", "--with-subkey-fingerprints", "--list-keys"],

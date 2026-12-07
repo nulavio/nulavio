@@ -36,7 +36,7 @@ function webUrl(raw) {
 }
 
 function setState(state, message = "", level = "info", error = null) {
-  guide.hidden = (error?.message ?? error) !== "staging-refused";
+  guide.hidden = !["staging-refused", "staging-unproven"].includes(error?.message ?? error);
   guideFeedback.textContent = "";
   document.body.dataset.state = state;
   announce(message, level);
