@@ -3416,19 +3416,32 @@ class AuditTest(Home):
                 self.assert_called_off(result, how, *said[tool])
 
     def test_a_call_ended_while_where_a_sent_form_left_the_tab_is_looked_up_says_the_form_went(self):
-        # _where after a form went out (#761 review): one the click made the page send, or one held from an earlier
-        # action that this call let go before anything else. It landed on another of the agent's sites, and a pause
-        # during that host's lookup ends the call: the refusal says the form went, so that it is not sent twice.
+        # _where after a form went out (#761 review): one the click or the answer to a dialog made the page send, or one
+        # held from an earlier action that this call let go before anything else. It landed on another of the agent's
+        # sites, and a pause during that host's lookup ends the call: the refusal says the form went, so that it is not
+        # sent twice.
+        answer = ("dialog", {"tab": "t1", "accept": True})
         cases = {
-            "click": "The click was done, and the form the page then tried to send was let go",
-            "earlier": "The form the page had tried to send after an earlier action was let go, and nothing else was done",
-        }
-        for case, done in cases.items():
+            "click": (self.CLICK, "The click was done, and the form the page then tried to send was let go"),
+            "dialog": (answer, "The answer was done, and the form the page then tried to send was let go"),
+            "earlier": (self.CLICK,
+                        "The form the page had tried to send after an earlier action was let go, and nothing else was done"),
+        }  # fmt: skip
+        for case, (call, done) in cases.items():
             with self.subTest(case=case):
                 approver = Approve("once")  # asked: a grant would let the page send its forms without holding them
                 bridge, page = self.page(approver)
                 if case == "click":
                     page.click = lambda page=page: setattr(page, "held", 1)  # a handler sends the form
+                elif case == "dialog":  # "if (confirm(…)) form.submit()"
+                    page.dialog, command = {"type": "confirm", "message": "Send?"}, page.engine.command.side_effect
+
+                    def answered(method, *a, page=page, command=command, **k):
+                        if method == "browsingContext.handleUserPrompt":
+                            page.dialog, page.held = None, 1
+                        return command(method, *a, **k)
+
+                    page.engine.command.side_effect = answered
                 else:
                     page.held = 1
                     page.click = lambda: self.fail("clicked: the earlier form comes first")
@@ -3436,8 +3449,8 @@ class AuditTest(Home):
                 hosts: list[str] = []
                 change = self.called_off("paused", bridge, threading.Event())
                 with self.during_lookup_of("other.example", change, hosts):
-                    result = bridge.call(*self.CLICK)
-                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                    result = bridge.call(*call)
+                self.assertEqual(approver.asked[-1], ("submit_forms", "https://example.org"))
                 self.assertEqual(page.sent, [("realm-1", self.CART)])
                 self.assertIn("other.example", hosts)
                 self.assert_called_off(result, "paused", done)
