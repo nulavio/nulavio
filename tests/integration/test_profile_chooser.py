@@ -604,10 +604,10 @@ class ProfileChooserTest(unittest.TestCase):
 
         allowed = "return S().nulavio.beforeLaunch(D(), await SPS.getProfile(args[0]));"
         self.open_chooser()
-        # Window 1: no P, no P.vault; the profile reads as plain. beforeLaunch settles it, then lets the launch go on.
+        # Window 1: no P, no key file; the profile reads as plain. beforeLaunch settles it, then lets the launch go on.
         interrupt("kill-after-rename")
         self.assertFalse(path.exists())
-        self.assertFalse(box.root.exists())
+        self.assertFalse(box.vault_path.exists())
         self.assertIs(self.call(allowed, profile_id), True)
         settled()
         self.assertIsNone(self.dialog())

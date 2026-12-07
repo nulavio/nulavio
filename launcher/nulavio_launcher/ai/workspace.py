@@ -28,12 +28,14 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 from .. import engine as engine_mod
 from .. import paths, prefs, profile
 from .bidi import Bidi
+from .websocket import WebSocketError
 
 APP_ID = "nulavio-ai-workspace"
 # The same value as the nulavio.ai.workspace pref, in the engine's environment: nothing in the
@@ -181,23 +183,28 @@ class Workspace:
             stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=lambda: os.umask(0o077),
         )  # fmt: skip
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise WorkspaceError(f"engine exited with {self.process.returncode}")
-            try:
-                port = int(json.loads(port_file.read_text())["ws_port"])
-            except (OSError, ValueError, KeyError):
-                time.sleep(0.2)
-                continue
-            if self.guarded() and not ready_file.exists():
-                time.sleep(0.2)  # the Shell's check of local addresses is not on yet: nothing is opened before it
-                continue
-            self.port = port
-            self.bidi = Bidi(port)
-            self.bidi.command("session.subscribe", {"events": EVENTS})
-            return self.bidi
-        self.stop()
-        raise WorkspaceError("the engine's automation endpoint, or its check of local addresses, did not start")
+        try:
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise WorkspaceError(f"engine exited with {self.process.returncode}")
+                try:
+                    port = int(json.loads(port_file.read_text())["ws_port"])
+                except (OSError, ValueError, KeyError):
+                    time.sleep(0.2)
+                    continue
+                if self.guarded() and not ready_file.exists():
+                    time.sleep(0.2)  # the Shell's check of local addresses is not on yet: nothing is opened before it
+                    continue
+                self.port = port
+                self.bidi = Bidi(port)
+                self.bidi.command("session.subscribe", {"events": EVENTS})
+                return self.bidi
+            raise WorkspaceError("the engine's automation endpoint, or its check of local addresses, did not start")
+        except Exception:
+            # Only the engine: the folders stay while the Bridge holds this workspace, and a later start() can use
+            # them; stop() at the end of the session removes a disposable one (#640).
+            self.stop_engine()
+            raise
 
     def guarded(self) -> bool:
         """The engine carries the Shell, which checks local addresses (GUARD_READY). start() drives only the Nulavio
@@ -207,6 +214,12 @@ class Workspace:
         return getattr(self.engine, "vendor", None) == "Nulavio"
 
     def stop(self) -> None:
+        self.stop_engine()
+        if self.disposable:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+    def stop_engine(self) -> None:
+        """The engine ends; the folders stay, and start() can start a new engine in them (#640)."""
         if self.bidi is not None:
             with contextlib.suppress(Exception):  # shutting down anyway
                 self.bidi.command("browser.close", {}, timeout=5)
@@ -223,8 +236,6 @@ class Workspace:
                     os.killpg(self.process.pid, signal.SIGKILL)
                     self.process.wait()
             self.process = None
-        if self.disposable:
-            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def die_with_parent() -> list[str]:
@@ -284,6 +295,7 @@ class ProfileTarget(Workspace):
         self.uploads_dir = None
         self.wrote_prefs = False  # this target put its lines in the profile: stop() takes them out of prefs.js too
         self.holding = False  # this target holds its protected profile's state lock (_held)
+        self._stopping = threading.Lock()  # a failed start and the Bridge's shutdown can both try to stop this target
 
     def check(self) -> None:
         from ..profile import Profile
@@ -316,8 +328,8 @@ class ProfileTarget(Workspace):
             existing += "\n"
         paths.write_private_file(user_js, existing + "\n".join(lines) + "\n")
 
-    def _remove_temporary(self, *, saved: bool = True) -> None:
-        """The temporary lines out of user.js and, with `saved`, the values the engine saved from them out of prefs.js.
+    def _remove_temporary(self) -> None:
+        """The temporary lines out of user.js and the values the engine saved from them out of prefs.js.
 
         Only while no engine uses the profile: the engine writes prefs.js as it exits and would put them back. prefs.js
         is cleared even when user.js cannot be (review 2 of #826), and never raises OSError (_remove_saved)."""
@@ -331,8 +343,7 @@ class ProfileTarget(Workspace):
                 else:
                     user_js.unlink()
         finally:
-            if saved:
-                self._remove_saved()
+            self._remove_saved()
 
     # How long the clean-up waits for a `nulavio run` that is changing prefs.js (review 2 of #826).
     PREFS_WAIT = 10.0
@@ -366,7 +377,15 @@ class ProfileTarget(Workspace):
             return self.bidi
         with self._held():
             self.check()
-            return super().start(timeout)
+            try:
+                return super().start(timeout)
+            except Exception as exc:
+                # Clean up before letting the Vault watcher take the state lock: the start stopped only the engine.
+                if self.wrote_prefs:
+                    self.stop()
+                if isinstance(exc, (OSError, WebSocketError)):
+                    raise WorkspaceError(f"could not start the engine for {self.label}: {exc}") from exc
+                raise
 
     @contextlib.contextmanager
     def _held(self, *, stopping: bool = False):
@@ -405,15 +424,19 @@ class ProfileTarget(Workspace):
             yield
 
     def stop(self) -> None:
-        with self._held(stopping=True):
+        with self._stopping, self._held(stopping=True):
             super().stop()  # the engine has exited (or was never started): prefs.js is as it left it
+            if not self.wrote_prefs:
+                return  # this target has no lines to clear, or already cleared them
+            self.wrote_prefs = False
             try:
-                self._remove_temporary(saved=self.wrote_prefs)
+                if profile.Profile(name=self.label, path=self.profile_dir).running_pid(strict=True):
+                    return  # another engine took over before the Bridge noticed this one had ended
+                self._remove_temporary()
             except (OSError, ValueError, paths.UnsafePathError):
                 # A user.js that cannot be cleaned (one saved in another encoding: UnicodeDecodeError) is left; the
                 # next agent session in this profile clears it (R36); the Bridge still closes its other engines.
                 pass
-            self.wrote_prefs = False
 
 
 # One user_pref() of one literal value, as the engine writes prefs.js, and nothing else on the line: a line that also

@@ -49,7 +49,7 @@ O Nulavio é um navegador de código aberto para Linux, compilado a partir do c�
 
 ## Status
 
-**Alpha.** A alpha pública, agora na <!--release-->[v161.0-0.1](https://github.com/nulavio/nulavio/releases/tag/v161.0-0.1)<!--/release-->, já saiu para o **Fedora** e o **Ubuntu**, por repositórios dnf e APT assinados. Um perfil pode ser desbloqueado pelo celular com o app Nulavio Companion para Android, que vem com cada release (ainda não está no F-Droid); a chave de segurança FIDO2 fica para depois da 1.0 e aparece no navegador como "ainda não disponível". Os [critérios de release](docs/product/release-criteria.md) mostram o que está pronto e o que falta, e o [roadmap](docs/product/roadmap.md), as fases.
+**Alpha.** A alpha pública, agora na <!--release-->[v161.0.1-0.1](https://github.com/nulavio/nulavio/releases/tag/v161.0.1-0.1)<!--/release-->, já saiu para o **Fedora** e o **Ubuntu**, por repositórios dnf e APT assinados. Um perfil pode ser desbloqueado pelo celular com o app Nulavio Companion para Android, que vem com cada release (ainda não está no F-Droid); a chave de segurança FIDO2 fica para depois da 1.0 e aparece no navegador como "ainda não disponível". Os [critérios de release](docs/product/release-criteria.md) mostram o que está pronto e o que falta, e o [roadmap](docs/product/roadmap.md), as fases.
 
 O Nulavio acompanha o canal de releases do Firefox e busca publicar cada atualização de segurança do Firefox em até 24 horas, 72 no máximo ([política de atualização](docs/architecture/update-policy.md)).
 
@@ -62,11 +62,11 @@ sudo dnf config-manager addrepo --from-repofile=https://nulavio.net/rpm/nulavio.
 sudo dnf install nulavio
 ```
 
-No Ubuntu 24.04 ou mais novo, x86_64:
+No Ubuntu 24.04 ou mais novo, x86_64. Cole o bloco inteiro no bash, o shell padrão do Ubuntu; em outro shell, como o fish, rode `bash` antes:
 
 ```sh
-(d=$(mktemp -d) && cd "$d" &&
-  curl -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources &&
+(d=$(mktemp -d -p /tmp) && trap 'rm -rf -- "$d"' EXIT && cd -- "$d" &&
+  curl -q -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources &&
   echo 'f77857a1515bcf9cb07a5e213f0525e36784e1d47bafb700f9d3e158fc537745  nulavio.sources' | sha256sum --check &&
   sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&
   { sudo apt-get update || true; } &&
@@ -74,7 +74,7 @@ No Ubuntu 24.04 ou mais novo, x86_64:
   sudo apt install nulavio)
 ```
 
-Os passos rodam num subshell, então o seu terminal fica na pasta em que estava. Eles rodam numa pasta nova que só a sua conta abre (`mktemp -d`; eles param se ela não puder ser criada), então nenhuma outra conta troca o arquivo entre a verificação e a instalação. O `sha256sum --check` os interrompe se o arquivo não tiver exatamente esse SHA-256. Depois, o primeiro `apt-get update` atualiza todos os repositórios, para o apt conhecer como estão hoje os pacotes de que o Nulavio precisa e os que ele recomenda (o gocryptfs, para os perfis criptografados, e a biblioteca de codecs do sistema, para mídia): com listas desatualizadas, o apt pode não encontrar ou não conseguir baixar um deles, e deixa de fora, sem erro, um pacote recomendado que elas não citam. O `|| true` deixa os passos seguirem quando um repositório falha, como outro cuja chave de assinatura expirou; o apt ainda mostra qual falhou. O segundo `apt-get update` atualiza só o repositório do Nulavio, e de forma estrita: o `sourcelist` aponta o arquivo dele e o `sourceparts=-` deixa os outros de fora, o `List-Cleanup=0` mantém as listas que o primeiro baixou dos outros, e o `Error-Mode=any` interrompe os passos quando o índice do Nulavio não pode ser baixado, em vez de instalar pela lista que o apt já tinha. O arquivo traz a chave pública citada logo abaixo, e o apt só aceita do repositório do Nulavio o que ela assinou; como em qualquer fonte do apt, porém, outro repositório que você adicionou e que ofereça um `nulavio` mais novo levaria a melhor ([R83](docs/security/residual-risks.md)).
+Os passos rodam num subshell, então o seu terminal fica na pasta em que estava. Eles rodam numa pasta nova que só a sua conta abre, criada em `/tmp` seja qual for o `TMPDIR` (`mktemp -d -p /tmp`; eles param se ela não puder ser criada), então nenhuma outra conta troca o arquivo entre a verificação e a instalação: um `TMPDIR` em que outras contas escrevem sem o sticky bit, ou um relativo que o `cd` procuraria no `CDPATH`, poderia permitir isso. A pasta é apagada quando os passos terminam, tenham ido até o fim ou parado (o `trap`). O `curl -q` deixa de fora as suas configurações do curl (`~/.curlrc`), então uma como `output-dir` não manda o arquivo para outro lugar. O `sha256sum --check` os interrompe se o arquivo não tiver exatamente esse SHA-256. Depois, o primeiro `apt-get update` atualiza todos os repositórios, para o apt conhecer como estão hoje os pacotes de que o Nulavio precisa e os que ele recomenda (o gocryptfs, para os perfis criptografados, e a biblioteca de codecs do sistema, para mídia): com listas desatualizadas, o apt pode não encontrar ou não conseguir baixar um deles, e deixa de fora, sem erro, um pacote recomendado que elas não citam. O `|| true` deixa os passos seguirem quando um repositório falha, como outro cuja chave de assinatura expirou; o apt ainda mostra qual falhou. O segundo `apt-get update` atualiza só o repositório do Nulavio, e de forma estrita: o `sourcelist` aponta o arquivo dele e o `sourceparts=-` deixa os outros de fora, o `List-Cleanup=0` mantém as listas que o primeiro baixou dos outros, e o `Error-Mode=any` interrompe os passos quando o índice do Nulavio não pode ser baixado, em vez de instalar pela lista que o apt já tinha. O arquivo traz a chave pública citada logo abaixo, e o apt só aceita do repositório do Nulavio o que ela assinou; como em qualquer fonte do apt, porém, outro repositório que você adicionou e que ofereça um `nulavio` mais novo levaria a melhor ([R83](docs/security/residual-risks.md)).
 
 Os pacotes e os metadados do repositório são assinados com a chave OpenPGP `298A 9093 BAAB B26F 79BB  29F4 BF47 E5FA 9EDB 8DB1` ([chave pública](https://nulavio.net/keys/nulavio-packages.asc)). Cada [release](https://github.com/nulavio/nulavio/releases) vem com um SBOM CycloneDX e um `SHA256SUMS` assinado. Outros sistemas: [entre na lista de espera](https://nulavio.net/) e você recebe um e-mail quando o seu for suportado.
 

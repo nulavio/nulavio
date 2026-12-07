@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "build"))
 
 import dev_sync  # noqa: E402
 import make_branding  # noqa: E402
+import shell_provenance  # noqa: E402
 
 BRANDING = "chrome/browser/content/branding/"
 # What the fake package holds before any sync: the build's own files.
@@ -104,6 +105,29 @@ class DevSyncTest(unittest.TestCase):
         self.assertEqual([n for n in now if n.endswith((".png", ".ico"))], [BRANDING + "about-logo.png", BRANDING + "icon16.png"])
         self.assertEqual(now["chrome/browser/content/browser/browser.xhtml"], b"the engine's own file")
         self.assertEqual(self.icon_files(), self.built_icons())  # untouched: no copy was needed
+
+    def test_the_shell_is_replaced_whole_and_stamped_with_the_checkouts_commit(self):
+        # #895: a site capture reads which Shell the package carries from this stamp.
+        stale = shell_provenance.PREFIX + "a-file-the-tree-no-longer-has.js"
+        with zipfile.ZipFile(self.omni, "a") as package:
+            package.writestr(stale, b"the build's")
+        source = {"commit": "d" * 40, "worktree_clean": False}
+        with mock.patch.object(shell_provenance, "source", lambda root: dict(source)):
+            said = self.sync("--no-branding", magick=False)
+        self.assertIn("shell: stamped dddddddddddd, tree with changes", said)
+        self.assertNotIn(stale, self.entries())
+        stamp = shell_provenance.packaged(self.omni)
+        self.assertEqual({k: stamp[k] for k in source}, source)
+        self.assertEqual(stamp["sha256"], shell_provenance.assembled())
+
+    def test_a_copy_that_is_not_a_git_checkout_is_synced_without_a_stamp(self):
+        with mock.patch.object(shell_provenance, "source", lambda root: None):
+            said = self.sync("--no-branding", magick=False)
+        self.assertIn("shell: not stamped", said)
+        self.assertNotIn(shell_provenance.STAMP, self.entries())
+        self.assertTrue(any(name.startswith(shell_provenance.PREFIX) for name in self.entries()))
+        with self.assertRaisesRegex(SystemExit, "no Shell provenance"):
+            shell_provenance.packaged(self.omni)
 
     def test_every_branding_file_is_text_or_rendered(self):
         # The text-only path leaves out exactly the files a rasteriser makes. A new entry of jar.mn that is

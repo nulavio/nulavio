@@ -45,13 +45,20 @@ Mutations each test below must catch (rerun them after a change to the scripts):
      check_rpm.sh, such as sign_repo.sh or make_rpm.sh; or check_rpm.sh's failure excerpt reduced to
      `tail -n 25 "$dnf_log"`, without its stdout
  13. (#1102, round 4) in this file's stand-ins: an exported shell function (`curl`, `sleep`), BASH_ENV, ENV or
-     TAR_OPTIONS from the shell reaching the scripts the cases run
+     TAR_OPTIONS from the shell reaching the scripts the cases run; (#1134) a `podman` function, or a BASH_ENV that
+     puts another podman first on PATH, running ahead of the stand-in
  14. (#1102, option (a)) test_signed_repo.sh or test_kms_signing.sh: the refusal's dnf output sent to /dev/null again,
      its tail dropped or printed on stdout (where it changes the "refused" result), its output printed when the
      install works, or a retry added to the install whose refusal is the check
  15. (#1102, option (a), round 1) the same two scripts: a log that cannot be made or opened counted as dnf's
      refusal (status 3 or "refused" without dnf running), a failed excerpt changing the refusal's status 3, or a
      caller taking any failure of the tampered install as the refusal
+ 16. (#1134) in this file's stand-ins: SignRepoTest's or TestKmsSigningTest's folder taken under a long TMPDIR that
+     leaves no room for gpg-agent's socket path (the case fails before dnf where the sockets are in GNUPGHOME)
+ 17. (#1271) in this file's stand-ins: Stubs.env() no longer checking that PATH finds each stand-in first (a ':' in
+     TMPDIR splits the stand-ins' entry, and the host's podman, curl and sleep would run), or no longer checking the
+     jail's; or its message blaming a ':' in TMPDIR for a stand-in that cannot run
+ 18. (#1271) the stand-in podman splitting a mount at its first ':' instead of reading its target from the right
 """
 
 from __future__ import annotations
@@ -75,7 +82,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import gpg_tool  # noqa: E402
-from gpg_tool import require, requires_gpg  # noqa: E402
+from gpg_tool import AGENT_SOCKET, SOCKET_PATH_MAX, require, requires_gpg, short_bases  # noqa: E402
 
 RELEASE = ROOT / "scripts" / "release"
 PYTHON = sys.executable
@@ -136,7 +143,8 @@ PODMAN = textwrap.dedent(
 
     # A mount from the test's own folder is applied by rewriting its destination in the script, longest first.
     root = os.path.realpath(os.environ["STUB_ROOT"]) + os.sep
-    mounts = [args[i + 1].split(":")[:2] for i, arg in enumerate(args[:-1]) if arg == "-v"]
+    # The host path may hold a ':' (#1271): the target is after the last one, once an optional :ro is dropped.
+    mounts = [args[i + 1].removesuffix(":ro").rsplit(":", 1) for i, arg in enumerate(args[:-1]) if arg == "-v"]
     for src, dst in sorted(mounts, key=lambda mount: -len(mount[1])):
         if os.path.realpath(src).startswith(root):
             marks = quoting(body)
@@ -257,20 +265,20 @@ RPM = textwrap.dedent(
 
 
 PREFIX = "nv-pm-"
-# Below the spaced rerun's folder: its "t mp", the KMS test's Stubs folder, then test_kms_signing.sh's work folder
-# and its GNUPGHOME, which holds the agent's sockets when there is no /run/user/<uid> (a container, a CI runner).
-SOCKET_TAIL = len(f"/{PREFIX}12345678/t mp/{PREFIX}12345678/nulavio-kmstest-123456/gnupg/S.gpg-agent.browser")
-UNIX_PATH_MAX = 107  # bytes in a Unix socket path on Linux, without the final NUL
+# Below a GnuPG fixture's Stubs folder: test_kms_signing.sh's work folder and its GNUPGHOME, the deepest of the homes
+# (SignRepoTest's is the Stubs folder's gnupg).
+GNUPG_TAIL = len(f"/{PREFIX}12345678/nulavio-kmstest-123456/gnupg/{AGENT_SOCKET}")
+# Below the spaced rerun's folder: its "t mp", then a GnuPG fixture's.
+SOCKET_TAIL = len(f"/{PREFIX}12345678/t mp") + GNUPG_TAIL
 
 
 def short_temporary_folder() -> Path | None:
     """A new folder under TMPDIR if it leaves room for SOCKET_TAIL and can be written, else under /tmp."""
-    for base in (tempfile.gettempdir(), "/tmp"):
-        if len(os.fsencode(base)) + SOCKET_TAIL <= UNIX_PATH_MAX:
-            try:
-                return Path(tempfile.mkdtemp(prefix=PREFIX, dir=base))
-            except OSError:
-                continue
+    for base in short_bases(SOCKET_TAIL):
+        try:
+            return Path(tempfile.mkdtemp(prefix=PREFIX, dir=base))
+        except OSError:
+            continue
     return None
 
 
@@ -297,8 +305,8 @@ def host_environment() -> dict[str, str]:
 class Stubs:
     """`podman` first on PATH, and the container's PATH: a stand-in apt-get and dnf, and the tools a failure needs."""
 
-    def __init__(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix=PREFIX))  # short: gpg-agent's socket lies below it (SOCKET_TAIL)
+    def __init__(self, base: str | None = None) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix=PREFIX, dir=base))  # short: gpg-agent's socket may lie below it
         try:
             self.bin = self.tmp / "bin"
             self.jail = self.tmp / "jail"
@@ -321,10 +329,30 @@ class Stubs:
 
     def env(self, **extra: str) -> dict[str, str]:
         self.log.write_text("")
-        return {**host_environment(), "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
-                "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), "STUB_LIB": str(ROOT / "tests" / "lib"),
-                "STUB_FAILS": "", "STUB_CUT": "",  # a mode exported in this shell is not the case's (mutation 11)
-                **extra}  # fmt: skip
+        env = {**host_environment(), "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(self.log),
+               "STUB_JAIL": str(self.jail), "STUB_ROOT": str(self.tmp), "STUB_LIB": str(ROOT / "tests" / "lib"),
+               "STUB_FAILS": "", "STUB_CUT": "",  # a mode exported in this shell is not the case's (mutation 11)
+               **extra}  # fmt: skip
+        self.check_found_first(env["PATH"])
+        return env
+
+    def check_found_first(self, path: str) -> None:
+        """Each stand-in is what its PATH finds, before any script runs with it (#1271, as #1113 in
+        test_release_script_protections.py): a TMPDIR holding ':' splits the folder's entry, and the scripts would reach
+        the host's podman, curl and sleep instead. A failure, not a skip (I12). The jail's stand-ins are checked on the
+        PATH the stand-in podman gives the container's script, the jail alone. Only stand-ins are checked (a script
+        beside its .py, or a link to a tool): the jail is also the container's HOME and TMPDIR, and keeps what the
+        scripts leave there."""
+        for folder, search in ((self.bin, path), (self.jail, str(self.jail))):
+            for tool in sorted(p.name for p in folder.iterdir() if p.is_symlink() or p.with_name(f"{p.name}.py").exists()):
+                found = shutil.which(tool, path=search)
+                if found == str(folder / tool):
+                    continue
+                if os.pathsep in str(folder):
+                    why = f"TMPDIR holds a {os.pathsep!r}: set it to a folder without one"
+                else:  # shutil.which passes over a file it cannot run
+                    why = "the stand-in cannot run (no x bit, or TMPDIR on a noexec mount?)"
+                raise RuntimeError(f"PATH does not find the stand-in {folder / tool} first (it finds {found}): {why}")
 
     def calls(self, tool: str) -> list[list[str]]:
         calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -332,6 +360,16 @@ class Stubs:
 
     def close(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def gnupg_stubs() -> Stubs:
+    """Stubs for a case whose gpg-agent keeps its sockets below their folder (#1134): under TMPDIR when it leaves room
+    for GNUPG_TAIL, else under /tmp (a long TMPDIR gave a socket path gpg-agent cannot start with, where there is no
+    /run/user/<uid>). Where neither can be written or run the stand-ins, under TMPDIR as before: then gpg says why."""
+    for base in short_bases(GNUPG_TAIL):
+        with contextlib.suppress(OSError, RuntimeError):  # not writable, or mounted noexec (Stubs refuses it)
+            return Stubs(base)
+    return Stubs()
 
 
 def apt_options(args: list[str]) -> dict[str, str]:
@@ -423,7 +461,7 @@ class SignRepoTest(Retried):
 
     @classmethod
     def setUpClass(cls):
-        cls.stubs = Stubs()
+        cls.stubs = gnupg_stubs()  # its gnupg home holds the agent's sockets where there is no /run/user/<uid>
         cls.addClassCleanup(cls.stubs.close)  # also when the rest of this setup fails; runs last
         tmp = cls.stubs.tmp
         cls.home = tmp / "gnupg"
@@ -489,7 +527,7 @@ class TestKmsSigningTest(Retried):
     """test_kms_signing.sh (the rehearsal's kms-signing step): dnf's own lines when rpm-build cannot be installed."""
 
     def test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines(self):  # mutations 1, 2 and 3
-        stubs = Stubs()
+        stubs = gnupg_stubs()  # test_kms_signing.sh's GNUPGHOME lies below it (GNUPG_TAIL)
         self.addCleanup(stubs.close)
         env = stubs.env(TMPDIR=str(stubs.tmp))
         env.pop("GNUPGHOME", None)
@@ -934,6 +972,56 @@ class StandInsTest(unittest.TestCase):
         self.assertEqual((result.failures, result.errors), ([], []))
         self.assertEqual(result.testsRun, len(cases))
 
+    def test_a_podman_of_the_host_shell_does_not_run_ahead_of_the_stand_in(self):  # mutation 13
+        """#1134: `bash script.sh` reads BASH_ENV and imports the exported functions before the script runs, so a
+        startup file that puts the host's folder first on PATH, or a `podman` function, would run the host's podman.
+        ENV (read by an interactive sh only) is left out as well."""
+        stubs = Stubs()
+        self.addCleanup(stubs.close)
+        host = stubs.tmp / "host"
+        host.mkdir()
+        script(host / "podman", "print('the host podman ran')\n")
+        (stubs.tmp / "startup").write_text(f"PATH={shlex.quote(str(host))}:/usr/bin:/bin\n", encoding="utf-8")
+        shell = {"BASH_ENV": str(stubs.tmp / "startup"), "ENV": str(stubs.tmp / "startup"),
+                 "BASH_FUNC_podman%%": "() {  echo 'the host podman ran'\n}"}  # fmt: skip
+        for name, value in shell.items():
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
+                env = stubs.env()
+                run = subprocess.run(["bash", "-c", "podman"], env=env, capture_output=True, text=True, timeout=30,
+                                     check=False)  # fmt: skip
+                self.assertNotIn("the host podman ran", run.stdout)
+                self.assertFalse(name in env, f"{name} reaches the scripts")
+                self.assertEqual(stubs.calls("podman"), [[]], run.stderr)  # the stand-in ran
+
+    @requires_gpg("gpgconf")
+    def test_the_gnupg_fixtures_leave_room_for_the_agent_socket_under_a_long_tmpdir(self):  # mutation 16
+        """#1134: where gpg-agent keeps its sockets in its home (no /run/user/<uid>: a container, some CI runners), a
+        longer socket path stops it, and the case fails before dnf is reached. Under a long TMPDIR, SignRepoTest's home
+        and the TMPDIR TestKmsSigningTest gives test_kms_signing.sh (whose GnuPG home lies a level deeper) leave room."""
+        long_base = Path(tempfile.mkdtemp(prefix=PREFIX)) / ("x" * 60)
+        self.addCleanup(shutil.rmtree, long_base.parent, ignore_errors=True)
+        long_base.mkdir()
+
+        class SignRepo(SignRepoTest):
+            pass
+
+        self.addCleanup(SignRepo.doClassCleanups)  # also when an assertion below fails; a second call does nothing
+        given = []
+        real = subprocess.run
+
+        def run(command, *args, **kwargs):
+            if command[:2] == ["bash", str(RELEASE / "test_kms_signing.sh")]:
+                given.append(kwargs["env"]["TMPDIR"])
+            return real(command, *args, **kwargs)
+
+        result = unittest.TestResult()
+        with mock.patch.object(tempfile, "tempdir", str(long_base)), mock.patch.object(subprocess, "run", run):
+            SignRepo.setUpClass()
+            TestKmsSigningTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines").run(result)
+        self.assertEqual((result.failures, result.errors), ([], []))
+        for deepest in (f"{SignRepo.home}/{AGENT_SOCKET}", f"{given[0]}/nulavio-kmstest-123456/gnupg/{AGENT_SOCKET}"):
+            self.assertLessEqual(len(os.fsencode(deepest)), SOCKET_PATH_MAX, deepest)
+
     def test_a_python_whose_path_holds_a_space_runs_the_stand_ins(self):
         tmp = Path(tempfile.mkdtemp(prefix=PREFIX))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
@@ -1030,13 +1118,14 @@ class StandInsTest(unittest.TestCase):
         outside = {name: value for name, value in os.environ.items() if name != gpg_tool.KNOB}
         for hidden in ("gpg-connect-agent", "gpgconf"):  # not AGENT_TOOLS: a tool dropped from it must still be hidden
             lacking = [tool for tool in ("gpg-connect-agent", "gpgconf") if tool == hidden or not real(tool)]
+
+            def which(name, path=None, hidden=hidden):  # Stubs.env() looks up its stand-ins on a PATH of its own
+                return None if name == hidden else real(name, path=path)
+
             for knob in ({}, {gpg_tool.KNOB: "1"}):
                 with self.subTest(hidden=hidden, knob=knob):
                     result = unittest.TestResult()
-                    with (
-                        mock.patch.dict(os.environ, outside | knob, clear=True),
-                        mock.patch.object(shutil, "which", lambda name, hidden=hidden: None if name == hidden else real(name)),
-                    ):
+                    with mock.patch.dict(os.environ, outside | knob, clear=True), mock.patch.object(shutil, "which", which):
                         test = SignRepoTest("test_dnf_failing_in_the_container_fails_the_step_with_its_own_lines")
                         unittest.TestSuite([test]).run(result)
                     self.assertEqual(result.failures, [])
@@ -1106,9 +1195,9 @@ class StandInsTest(unittest.TestCase):
             folder = short_temporary_folder()
         self.assertIsNotNone(folder)
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
-        self.assertLessEqual(len(os.fsencode(str(folder.parent))) + SOCKET_TAIL, UNIX_PATH_MAX, folder)
+        self.assertLessEqual(len(os.fsencode(str(folder.parent))) + SOCKET_TAIL, SOCKET_PATH_MAX, folder)
         deepest = f"{folder}/t mp/{PREFIX}12345678/nulavio-kmstest-123456/gnupg/S.gpg-agent.browser"
-        self.assertLessEqual(len(os.fsencode(deepest)), UNIX_PATH_MAX, deepest)
+        self.assertLessEqual(len(os.fsencode(deepest)), SOCKET_PATH_MAX, deepest)
 
     def test_a_mount_is_applied_wherever_the_script_quotes_it(self):
         """The test's folder may hold a space, a quote or a `$` (TMPDIR="/a b"): the rewritten path stays one word."""
@@ -1121,6 +1210,53 @@ class StandInsTest(unittest.TestCase):
                              env=stubs.env(), capture_output=True, text=True, timeout=30, check=False)  # fmt: skip
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), [f"{src}/{n}" for n in (1, 2, 3, 4)])
+
+    def test_the_stand_in_podman_reads_a_mount_from_the_right(self):  # mutation 18
+        # A host path may hold a ':' (#1271): the target is after the last one, once an optional :ro is dropped. Split at
+        # the first, `cd /work` would stay the host's /work.
+        stubs = Stubs()
+        self.addCleanup(stubs.close)
+        work, repo = stubs.tmp / "a:work", stubs.tmp / "b:c.repo"
+        work.mkdir()
+        repo.write_text("[nulavio]\n")
+        body = 'cd /work; printf "[%s]\\n" "$PWD" "$(< /nulavio.repo)"'
+        args = ["run", "--rm", "-v", f"{work}:/work", "-v", f"{repo}:/nulavio.repo:ro", FEDORA, "bash", "-euc", body]
+        run = subprocess.run([str(stubs.bin / "podman"), *args], env=stubs.env(), capture_output=True, text=True,
+                             timeout=30, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), [f"[{work}]", "[[nulavio]]"])
+
+    def test_a_stand_in_path_does_not_find_stops_the_case_before_any_script(self):  # mutation 17
+        """#1271, as #1113 in test_release_script_protections.py: a TMPDIR holding ':' splits the stand-ins' PATH entry,
+        and the scripts would run the host's podman, curl and sleep (the network, a real minute's wait). No script runs
+        here: env() refuses."""
+        base = Path(tempfile.mkdtemp(prefix=PREFIX))
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        colon = base / "tmp:colon"
+        colon.mkdir()
+        stubs = Stubs(str(colon))
+        self.addCleanup(stubs.close)
+        script(stubs.bin / "curl", CURL)  # added after the others, as CheckPublishedDnfTest does
+        with self.assertRaisesRegex(RuntimeError, r"PATH does not find the stand-in .*/bin/\w+ first .*TMPDIR holds a ':'"):
+            stubs.env()
+        # A stand-in its PATH would pass over (it cannot run): on the host's PATH, the host's would run instead.
+        stubs = Stubs(str(base))
+        self.addCleanup(stubs.close)
+        script(stubs.bin / "curl", CURL)
+        env = stubs.env()
+        for tool in ("podman", "curl"):
+            self.assertEqual(shutil.which(tool, path=env["PATH"]), str(stubs.bin / tool))
+        (stubs.bin / "curl").chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/bin/curl first .*: the stand-in cannot run") as caught:
+            stubs.env()
+        self.assertNotIn("TMPDIR holds", str(caught.exception))  # no ':' in this TMPDIR to blame
+        # The jail's, on the container's PATH; not what a script left in the jail (its HOME and TMPDIR).
+        (stubs.bin / "curl").chmod(0o755)
+        (stubs.jail / "tmp.dnf-log").write_text("")
+        stubs.env()
+        (stubs.jail / "dnf").chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/jail/dnf first .*: the stand-in cannot run"):
+            stubs.env()
 
     def test_the_cases_pass_where_the_temporary_folder_holds_a_space(self):
         if os.environ.get("NULAVIO_TEST_SPACED_TMPDIR"):
