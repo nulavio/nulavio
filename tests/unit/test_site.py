@@ -286,6 +286,7 @@ class SiteTest(unittest.TestCase):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.out = cls.tmp / "site"
         cls.files = set(build_site.build(cls.out))
+        cls.clips = build_site.load_clips(cls.out, build_site.load_manifest(cls.out)["buildid"])
 
     @classmethod
     def tearDownClass(cls):
@@ -661,7 +662,7 @@ class SiteTest(unittest.TestCase):
                 self.assertEqual(served, made, "copy it again, then run scene_stills.py")
         import record_site  # the recorder's own sentences (scripts/site is on the path)
 
-        clips = build_site.load_clips(ROOT)
+        clips = self.clips
         for locale in ("pt-BR", "en-US"):
             with self.subTest(locale=locale):
                 line = build_site.clip_edits({**clips, "_edits": list(record_site.EDITS)}, "link-routed", locale)
@@ -776,7 +777,7 @@ class SiteTest(unittest.TestCase):
                     origin, edits = (" ".join(n.text().split()) for n in nodes if "prov" in n.classes())
                     # What was done to the recording after its capture is on the page: each edit the manifest
                     # records, this recording's own cut with its seconds, and which frame the still is.
-                    self.assertEqual(edits, build_site.clip_edits(build_site.load_clips(ROOT), clip["scene"], locale))
+                    self.assertEqual(edits, build_site.clip_edits(self.clips, clip["scene"], locale))
                     typed = bool(build_site.TYPED.search(clip["transcript"]))
                     self.assertEqual(edits.count(" · ") + 1, len(manifest["edits"]) - 2 + typed + len(clip["cuts"]))
                     self.assertEqual(typed, clip["scene"] != "profile-opens", "typing is said where something is typed")
@@ -796,7 +797,7 @@ class SiteTest(unittest.TestCase):
                     metadata = next(n.text() for n in nodes if "scene-video-meta" in n.classes())
                     self.assertIn(f"{round(clip['duration_s'])} s", metadata)
         # An edit the page has no words for stops the build, and so does a cut the manifest's edits do not explain.
-        clips = build_site.load_clips(ROOT)
+        clips = self.clips
         self.assertRaises(
             build_site.BuildError, build_site.clip_edits, {**clips, "_edits": ["frames interpolated"]}, "link-routed", "en-US"
         )
@@ -2585,7 +2586,7 @@ class DownloadPagesTest(unittest.TestCase):
         for name, values in (("off", off), ("on", on)):
             out = self.tmp / f"apt-site-{name}"
             real = build_site.release_values
-            build_site.release_values = lambda src, values=values: values
+            build_site.release_values = lambda src, *, site, values=values: values
             try:
                 build_site.build(out)
             finally:
@@ -2636,7 +2637,7 @@ class DownloadPagesTest(unittest.TestCase):
         served = (self.tmp / "apt-run" / build_site.SOURCES_FILE).read_bytes()
         out = self.tmp / "apt-run-site"
         real = build_site.release_values
-        build_site.release_values = lambda src: on
+        build_site.release_values = lambda src, *, site: on
         try:
             build_site.build(out)
         finally:
@@ -2719,7 +2720,7 @@ class DownloadPagesTest(unittest.TestCase):
         values = build_site.release_values(self.source("fp-none", "159.0.1-0.1", self.fpr, self.armored, apt=True))
         out = self.tmp / "fp-site"
         real = build_site.release_values
-        build_site.release_values = lambda src: values
+        build_site.release_values = lambda src, *, site: values
         try:
             build_site.build(out)
         finally:
@@ -2779,7 +2780,7 @@ class DownloadPagesTest(unittest.TestCase):
         real = build_site.release_values
         for name, released in (("on", values), ("off", None)):
             out = self.tmp / f"eng-{name}"
-            build_site.release_values = lambda src, released=released: released
+            build_site.release_values = lambda src, *, site, released=released: released
             try:
                 build_site.build(out)
             finally:
@@ -2813,7 +2814,7 @@ class DownloadPagesTest(unittest.TestCase):
         built = {}
         for name, values in (("on", current), ("off", None), ("older", {**current, "release_version": "159.0.1-0.1"})):
             out = self.tmp / f"whats-new-{name}"
-            build_site.release_values = lambda src, values=values: values
+            build_site.release_values = lambda src, *, site, values=values: values
             try:
                 built[name] = (out, set(build_site.build(out)))
             finally:
@@ -2874,7 +2875,7 @@ class DownloadPagesTest(unittest.TestCase):
         real = build_site.release_values
         for name, values in (("on", on), ("off", {**on, "companion": "off"})):
             out = self.tmp / f"companion-site-{name}"
-            build_site.release_values = lambda src, values=values: values
+            build_site.release_values = lambda src, *, site, values=values: values
             try:
                 build_site.build(out)
             finally:
@@ -2896,7 +2897,7 @@ class DownloadPagesTest(unittest.TestCase):
         self.assertEqual(values["key_fpr"].replace(" ", ""), self.fpr)
         out = self.tmp / "released-site"
         real = build_site.release_values
-        build_site.release_values = lambda src: values
+        build_site.release_values = lambda src, *, site: values
         try:
             files = set(build_site.build(out))
         finally:
@@ -2968,7 +2969,7 @@ class DownloadPagesTest(unittest.TestCase):
             values = build_site.release_values(self.source(name, "159.0.1-0.1", fpr, key))
             built = self.tmp / f"{name}-site"
             real = build_site.release_values
-            build_site.release_values = lambda src: values
+            build_site.release_values = lambda src, *, site: values
             try:
                 build_site.build(built)
             finally:
