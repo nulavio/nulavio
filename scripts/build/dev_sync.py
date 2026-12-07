@@ -9,7 +9,9 @@ installed Track B build, for fast iteration without rebuilding the engine.
 Development only: the result is checked again with a real build
 (scripts/build/build_nulavio.sh) before anything ships. It rewrites
 <install>/browser/omni.ja, keeping the original as omni.ja.orig, and refreshes
-the distribution files and the Nulavio tools next to it.
+the distribution files and the Nulavio tools next to it. The Shell it packs is
+stamped with this checkout's commit (scripts/build/shell_provenance.py), which
+the site's captures read and compose stamps on the page.
 
 The branding that scripts/build/make_branding.py generates (the About dialog's
 name and logo, the Settings status illustrations, the window icons) is replaced
@@ -36,6 +38,7 @@ profile start the engine with -purgecaches.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -49,15 +52,22 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import make_shell  # noqa: E402
+import shell_provenance  # noqa: E402
 
 BRANDING = ROOT / "browser" / "branding" / "nulavio"
 
 
 def replacements(shell_dir: Path) -> dict[str, bytes]:
-    """omni.ja entry name -> new content."""
+    """omni.ja entry name -> new content. With the Shell goes its stamp (shell_provenance.py): the commit of
+    this checkout and a digest of the files, which a site capture reads; a copy that is not a Git checkout
+    gets none, and a capture refuses that package."""
     out: dict[str, bytes] = {}
-    for rel in make_shell.assemble(shell_dir):
-        out[f"chrome/browser/{make_shell.JAR_DIR}/{rel}"] = (shell_dir / rel).read_bytes()
+    files = make_shell.assemble(shell_dir)
+    for rel in files:
+        out[shell_provenance.PREFIX + rel] = (shell_dir / rel).read_bytes()
+    stamp = shell_provenance.stamp(shell_dir, files)
+    if stamp is not None:
+        out[shell_provenance.STAMP] = stamp
     for path in (BRANDING / "content" / "theme").glob("*.css"):
         out[f"chrome/browser/content/branding/theme/{path.name}"] = path.read_bytes()
     out["defaults/preferences/firefox-branding.js"] = (BRANDING / "pref" / "firefox-branding.js").read_bytes()
@@ -175,6 +185,8 @@ def rewrite(omni: Path, new: dict[str, bytes]) -> tuple[int, int]:
         with zipfile.ZipFile(original) as src, zipfile.ZipFile(tmp, "w") as dst:
             seen = set()
             for info in src.infolist():
+                if info.filename.startswith(shell_provenance.PREFIX) and info.filename not in new:
+                    continue  # the Shell is replaced whole: a file the tree no longer has goes too
                 data = new.get(info.filename)
                 if data is None:
                     data = src.read(info.filename)
@@ -253,6 +265,11 @@ def main() -> int:
     icon_count = sync_icons(icon_dir, icons)
     refresh(install)
     print(f"synced {install}: {replaced} entries replaced, {added} added; distribution and tools refreshed")
+    if shell_provenance.STAMP in new:
+        record = json.loads(new[shell_provenance.STAMP])
+        print(f"shell: stamped {record['commit'][:12]}" + ("" if record["worktree_clean"] else ", tree with changes"))
+    else:
+        print("shell: not stamped, this copy is not a Git checkout; a site capture refuses this package")
     print(
         {
             RENDERED: f"branding: rendered with ImageMagick, {len(branding)} files and {icon_count} window icons replaced",

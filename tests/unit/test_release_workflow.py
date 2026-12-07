@@ -1210,7 +1210,7 @@ class PrecheckTest(unittest.TestCase):
         after_tests = self.script[self.script.index("step precheck-result precheck_result") :]
         stop, packages = after_tests.index("    exit 0\nfi\n"), after_tests.index("step rpm ")
         self.assertLess(stop, packages)  # it leaves before the first packaging step
-        self.assertLess(packages, after_tests.index("step manifest manifest"))  # which a release run reaches last
+        self.assertLess(packages, after_tests.index("step manifest with_release_files manifest"))
         # The steps between the tests and that exit make nothing a release could use.
         self.assertNotRegex(after_tests[:stop], r"step (rpm|deb|archive|sbom|manifest|signed-repository)")
         self.assertIn('rm -f "$out/manifest.json" "$out/precheck.json"', self.script)

@@ -539,6 +539,24 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         create = self.assert_errortext_only_in("create.js", ["failureText"])
         self.assertIn('t("vaultCreateGone")', create)
 
+    def test_both_refusals_of_a_staged_folder_have_words_and_the_recovery_guide(self):
+        """#1206 review, round 3: a staged folder whose records match this profile's protection is refused with a code
+        of its own ("staging-unproven"), whose words say to keep both folders. The pages word it in both languages, the
+        unlock page offers the recovery guide for it as for "staging-refused", and a new key refused with it is said
+        as refused before anything was made."""
+        for name in ("en", "pt_BR"):
+            with self.subTest(locale=name):
+                messages = locale(name)
+                for key in ("err_staging_refused", "err_staging_unproven"):
+                    self.assertIn(key, messages)
+        unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
+        self.assertIn('guide.hidden = !["staging-refused", "staging-unproven"].includes(error?.message ?? error);', unlock)
+        methods = (SHELL / "vault" / "methods.js").read_text(encoding="utf-8")
+        start = methods.index("const REFUSED_BEFORE")
+        refused = methods[start : methods.index("]);", start)]
+        for code in ("staging-refused", "staging-unproven"):
+            self.assertIn(f'"{code}"', refused)
+
     def test_the_unlock_page_says_why_its_open_button_was_refused(self):
         """#1043 review, round 3: the "Open" button of a profile that is not locked only followed a success, so a
         refusal (switchTo's "migrating", for a protection it cannot settle) left the page with no word of it."""
@@ -1497,6 +1515,71 @@ class PasswordsTest(unittest.TestCase):
             ],
         )
         self.assertNotIn("why.hidden = false", page)
+
+
+@requires_node
+class LookalikeContinueFocusTest(unittest.TestCase):
+    """#836: "Continue" on the look-alike warning, pressed from the keyboard, when the choice cannot be saved. The page
+    runs under Node on a stand-in document that drops the focus off a button that becomes disabled or hidden, as the
+    HTML focus rules say (tests/lib/lookalike_page_driver.mjs); the real engine runs the page in
+    tests/integration/test_passwords.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        driver = ROOT / "tests" / "lib" / "lookalike_page_driver.mjs"
+        with tempfile.TemporaryDirectory() as tmp:
+            # A copy in a package that says its files are ES modules, as test_assistant's shell_package does: a node
+            # without module syntax detection (before 22.7 and 20.19) would read the page's `.js` files as CommonJS.
+            root = Path(tmp)
+            (root / "package.json").write_text('{"type": "module"}\n')
+            for part in ("passwords", "lib"):
+                shutil.copytree(SHELL / part, root / part)
+            (root / "modules").mkdir()
+            shutil.copy2(SHELL / "modules" / "NulavioAvatars.sys.mjs", root / "modules")  # ui.js imports it
+            page = root / "passwords" / "lookalike.js"
+            done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
+        cls.out = json.loads(done.stdout)
+
+    def test_the_focus_stays_on_continue_after_a_failed_save(self):
+        """Both failures the issue names: the save throws, and the module answers that nothing was remembered."""
+        for name in ("thrown", "refused"):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertEqual(case["before"], "continue")
+                self.assertEqual(case["pending"]["focused"], "continue", "the focus left Continue while it saved")
+                after = case["after"]
+                self.assertEqual((after["focused"], after["hidden"]), ("continue", False), case)
+                self.assertEqual((after["level"], after["went"]), ("error", None), "the failure is said, the site not opened")
+
+    def test_a_second_press_while_the_save_is_pending_does_nothing(self):
+        for name in ("thrown", "refused", "no_way_back"):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertEqual(case["pending"]["calls"], 1, case)
+                self.assertEqual(case["after"]["calls"], 1, case)
+
+    def test_the_pending_state_is_aria_disabled_and_the_button_never_disabled(self):
+        for name in ("thrown", "refused", "no_way_back"):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertEqual(case["pending"]["aria"], "true", "assistive technology hears the save is pending")
+                self.assertIsNone(case["after"]["aria"], "offered again after the failure")
+                self.assertFalse(case["after"]["everDisabled"], "a disabled button loses the keyboard focus")
+
+    def test_continue_works_again_after_a_failed_save(self):
+        for name in ("thrown", "refused"):
+            with self.subTest(name):
+                self.assertEqual(self.out[name]["again"], {"calls": 2, "went": "https://paypa1.example/login"})
+
+    def test_with_no_way_back_the_focus_goes_to_the_real_site(self):
+        """`no-way-back` hides Continue: the focus it had goes to the one way left, the real site's button."""
+        case = self.out["no_way_back"]["after"]
+        self.assertEqual((case["hidden"], case["focused"], case["level"]), (True, "go-real", "error"), case)
+        self.assertEqual(self.out["no_way_back"]["again"], {"calls": 1, "went": None})
+
+    def test_a_failure_does_not_take_the_focus_from_where_the_person_moved_it(self):
+        case = self.out["tabbed_away"]["after"]
+        self.assertEqual((case["focused"], case["level"]), ("go-real", "error"), case)
 
 
 class LayoutModuleTest(unittest.TestCase):
