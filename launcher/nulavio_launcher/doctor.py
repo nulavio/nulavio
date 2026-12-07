@@ -534,11 +534,63 @@ def check_guard(prof: profile.Profile) -> list[Check]:
     return checks
 
 
+def _owner_access_problem(path: Path, mode: int) -> str | None:
+    """A folder of the person's own that they cannot write to or enter: `nulavio run` creates its files there
+    (prefs.js, user.js, settings.json and the start page, through a temporary file beside each) and stops with a
+    PermissionError (#969). Read from the mode alone: nothing is written to find out. The way back is the mode the
+    launcher gives its folders (I9). The detail names only what the mode takes away: at 0500 the folder can still
+    be entered, at 0600 it can still be listed."""
+    missing = [what for bit, what in ((0o200, "write to it"), (0o100, "enter it")) if not mode & bit]
+    if not missing:
+        return None
+    return (
+        f"{path}: mode {mode:04o} does not let you {' or '.join(missing)}, so `nulavio run` cannot start this"
+        f" profile; run `chmod 0700 {profile.shell_quoted(path)}`"
+    )
+
+
+def _locked_mount_point(prof: profile.Profile, st: os.stat_result) -> bool:
+    """The folder of a protected profile with no volume mounted on it, which stays 0500 while it is locked (I8) and
+    which `nulavio run` unlocks rather than writes to. Seen without the Vault's own look (vault.profiles.container),
+    which repairs what it finds: P.vault beside it, and P on the file system of its parent folder."""
+    if not os.path.lexists(prof.path.with_name(prof.path.name + ".vault")):
+        return False
+    try:
+        return st.st_dev == os.lstat(prof.path.parent).st_dev
+    except OSError:
+        return False
+
+
+def _profile_access_problems(prof: profile.Profile) -> list[str]:
+    """What keeps the person from writing to the profile's folder and its nulavio/ folder (#969)."""
+    st = os.lstat(prof.path)  # check_private looked at it just before: the person's own folder, not a link
+    if _locked_mount_point(prof, st):
+        return []
+    problem = _owner_access_problem(prof.path, stat.S_IMODE(st.st_mode))
+    if problem:
+        return [problem]  # nulavio/ is looked at once its parent can be entered
+    try:
+        meta = os.lstat(prof.meta_dir)
+    except OSError:
+        return []  # missing or unreadable: check_seeds says so, as it does of a link or another user's entry there
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid():
+        return []
+    problem = _owner_access_problem(prof.meta_dir, stat.S_IMODE(meta.st_mode))
+    return [problem] if problem else []
+
+
+def _enterable(folder: Path) -> bool:
+    """Whether this user can go into `folder` (search permission, as the kernel decides it). check_private has
+    already refused a link at the profile's place, so `folder` is the profile's own directory."""
+    return os.access(folder, os.X_OK)
+
+
 def check_profiles() -> list[Check]:
     checks = []
     for prof in profile.list_profiles():
         try:
             problems = paths.check_private(prof.path, paths.PRIVATE_DIR_MODE)
+            problems += _profile_access_problems(prof)
         except paths.UnsafePathError as exc:
             checks.append(Check("profile", prof.name, "fail", str(exc)))
             continue
@@ -549,6 +601,8 @@ def check_profiles() -> list[Check]:
         )
         checks += check_seeds(prof)
         checks += check_guard(prof)
+        if not _enterable(prof.path):
+            continue  # nothing in it can be read: its permissions line already says so (#969; Python 3.12's exists() raises)
         locked = {e.id: e for e in extensions.load_lock().values()}
         for ext in extensions.installed_in_profile(prof.path):
             origin = "pinned in lock" if ext["id"] in locked else "installed by the user or another program"
