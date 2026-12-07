@@ -174,7 +174,13 @@ class Node(dict):
 
 
 def deserialize(value: dict):
-    """A BiDi RemoteValue as plain data; nodes become {"sharedId", "localName"} handles (Node)."""
+    """A BiDi RemoteValue as plain data; nodes become {"sharedId", "localName"} handles (Node).
+
+    An object is a dict (its keys are property names, which BiDi sends as strings). A Map is a list of
+    [key, value] pairs in the Map's order, whatever its keys: they can be of any type, and keys that read the
+    same as text (1 and "1"; null and "None") would be one entry of a dict, the last value replacing the others
+    (#789). A key is deserialized like any value, so null, undefined, NaN, Infinity and a BigInt too long for an
+    int are all None there, in separate pairs."""
     kind = value.get("type")
     if kind in ("string", "boolean"):
         return value["value"]
@@ -190,7 +196,9 @@ def deserialize(value: dict):
             return None
     if kind in ("array", "set", "nodelist", "htmlcollection"):
         return [deserialize(v) for v in value.get("value", [])]
-    if kind in ("object", "map"):
+    if kind == "map":
+        return [[key if isinstance(key, str) else deserialize(key), deserialize(item)] for key, item in value.get("value", [])]
+    if kind == "object":
         out = {}
         for key, item in value.get("value", []):
             out[key if isinstance(key, str) else str(deserialize(key))] = deserialize(item)

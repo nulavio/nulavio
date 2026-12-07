@@ -1958,6 +1958,106 @@ class DoctorGuardTest(TempHome):
                     profile.prepare_for_launch(self.prof, {"engine": "test"})
 
 
+class DoctorProfileAccessTest(TempHome):
+    """#969: a profile folder, or its nulavio/ folder, that its owner cannot write to or enter is a fail with
+    the chmod that puts it right; `nulavio run` stops there. Doctor finds it from the mode and writes nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.changed: list[Path] = []
+
+    def tearDown(self):
+        for folder in self.changed:  # before the temporary folder is removed
+            folder.chmod(0o700)
+        super().tearDown()
+
+    def set_mode(self, folder: Path, value: int) -> None:
+        self.changed.append(folder)
+        folder.chmod(value)
+
+    def snapshot(self) -> dict[str, tuple[int, int, int] | None]:
+        found = {}
+        for folder, subfolders, files in os.walk(self.home):
+            for name in subfolders + files:
+                try:
+                    st = os.lstat(Path(folder) / name)
+                except PermissionError:  # in a folder of mode 0600 or 0400, which can be listed but not entered
+                    found[os.path.relpath(Path(folder) / name, self.home)] = None
+                    continue
+                found[os.path.relpath(Path(folder) / name, self.home)] = (st.st_mode, st.st_size, st.st_mtime_ns)
+        return found
+
+    def permissions(self, name: str = "work") -> doctor.Check:
+        found = [c for c in doctor.check_profiles() if c.area == "profile" and c.name == f"{name} permissions"]
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_a_profile_folder_the_owner_cannot_write_to_or_enter_is_a_fail(self):
+        # Only what the mode takes away is named: 0500 can still be entered, 0600 cannot (#969 review).
+        for folder, value, missing in (
+            (self.prof.path, 0o500, "write to it"),
+            (self.prof.path, 0o600, "enter it"),
+            (self.prof.path, 0o400, "write to it or enter it"),
+            (self.prof.meta_dir, 0o500, "write to it"),
+            (self.prof.meta_dir, 0o600, "enter it"),
+            (self.prof.meta_dir, 0o400, "write to it or enter it"),
+        ):
+            with self.subTest(folder=folder.name, mode=oct(value)):
+                self.set_mode(folder, value)
+                try:
+                    before = self.snapshot()
+                    check = self.permissions()
+                    self.assertEqual(before, self.snapshot())  # nothing written, no mode changed
+                finally:
+                    folder.chmod(0o700)
+                self.assertEqual(check.status, "fail")
+                self.assertEqual(
+                    check.detail,
+                    f"{folder}: mode {value:04o} does not let you {missing}, so `nulavio run` cannot start this"
+                    f" profile; run `chmod 0700 {profile.shell_quoted(folder)}`",
+                )
+
+    def test_the_chmod_given_is_the_one_that_puts_it_right(self):
+        self.set_mode(self.prof.path, 0o500)
+        command = self.permissions().detail.rsplit("; run `", 1)[1].removesuffix("`")
+        self.assertTrue(command.startswith("chmod 0700 "), command)
+        subprocess.run(["bash", "-c", command], check=True)  # as pasted into a shell
+        self.assertEqual((self.permissions().status, self.permissions().detail), ("ok", "0700, owned by you"))
+
+    def test_a_folder_that_is_also_broader_than_0700_says_both(self):
+        self.set_mode(self.prof.path, 0o577)
+        detail = self.permissions().detail
+        self.assertIn(f"{self.prof.path}: mode 0577 broader than 0700; ", detail)
+        self.assertIn(f"`chmod 0700 {profile.shell_quoted(self.prof.path)}`", detail)
+
+    def test_a_profile_the_owner_can_write_to_is_ok(self):
+        self.assertEqual((self.permissions().status, self.permissions().detail), ("ok", "0700, owned by you"))
+
+    def test_a_locked_protected_profile_is_not_a_fail(self):
+        # Its folder stays 0500 while no volume is mounted on it (I8): `nulavio run` unlocks it, and no chmod is asked.
+        folder = paths.profiles_root() / "vaulted"
+        storage.Container(folder).root.mkdir(mode=0o700)
+        folder.mkdir(mode=storage.LOCKED_MODE)
+        self.changed.append(folder)
+        check = self.permissions("vaulted")
+        self.assertEqual((check.status, check.detail), ("ok", "0700, owned by you"))
+        self.assertNotIn("chmod", " ".join(c.detail for c in doctor.check_profiles()))
+
+    @unittest.skipIf(os.getuid() == 0, "root writes to a folder of mode 0500")
+    def test_the_launch_doctor_warns_of_stops_there(self):
+        for folder in (self.prof.path, self.prof.meta_dir):
+            for value in (0o500, 0o600):
+                with self.subTest(folder=folder.name, mode=oct(value)):
+                    self.set_mode(folder, value)
+                    try:
+                        self.assertEqual(self.permissions().status, "fail")
+                        with self.assertRaises(PermissionError):
+                            profile.prepare_for_launch(self.prof, {"engine": "test"})
+                    finally:
+                        folder.chmod(0o700)
+
+
 class MalformedInputTest(TempHome):
     """#675: a malformed URL, settings.json, extensions.json or native-messaging manifest gives a message, not a
     traceback."""
