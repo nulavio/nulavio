@@ -1899,8 +1899,8 @@ class Bridge:
         data = {"tab": tab, "profile": owner or "AI Workspace"}
         if url:
             bidi.command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"}, timeout=60, cancel=cancel)
-            done = "The tab was opened and the navigation was done"
-            data.update(self._landed(tab, self._arrived(tab, checked, cancel), cancel, done))
+            checked_at, sent = self._arrived(tab, checked, cancel)
+            data.update(self._landed(tab, checked_at, cancel, _done("The tab was opened and the navigation", sent)))
         else:
             data.update(url=self._url_of(tab, cancel), title=self._title(tab, cancel))
         return self._ok(data, LANDED), url
@@ -1988,24 +1988,28 @@ class Bridge:
         self.elements.pop(tab, None)
         self.bidi(tab).command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"},
                             timeout=60, cancel=cancel)  # fmt: skip
-        checked_at = self._arrived(tab, checked, cancel)
-        return self._ok({"tab": tab, **self._landed(tab, checked_at, cancel, "The navigation was done")}, LANDED), url
+        checked_at, sent = self._arrived(tab, checked, cancel)
+        landed = self._landed(tab, checked_at, cancel, _done("The navigation", sent))
+        return self._ok({"tab": tab, **landed}, LANDED), url
 
-    def _arrived(self, tab: str, checked: list[str], cancel) -> str:
+    def _arrived(self, tab: str, checked: list[str], cancel) -> tuple[str, bool]:
         """After a navigation: where a redirect took the tab is checked as if it had been asked for,
         and a form the new page sent by itself as it loaded is settled like any other. Where that
         form lands is checked the same way, a few times over (a chain of posted forms: four are
         sent, and where the fourth lands is checked like the others). Returns the address checked
-        last, which is what the call may describe (_landed)."""
+        last, which is what the call may describe (_landed), and whether a form was let go, which a
+        refusal at that description says (_done)."""
+        sent = False
         try:
             for more in (True, True, True, True, False):
                 final = self._url_of(tab, cancel)
                 self._in_scope_now(final)
                 self.require_needs(final, checked=checked)
                 if not more or self._open_dialog(tab) is not None:
-                    return final
+                    return final, sent
                 if not self._forms_settle(tab, final, "The navigation", checked, cancel):
-                    return final
+                    return final, sent
+                sent = True
         except Denied as denied:
             denied.detail = f"{denied.detail} The tab is {tab}.".strip()
             raise

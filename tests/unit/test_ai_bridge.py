@@ -3443,8 +3443,11 @@ class AuditTest(Home):
         # Said with the tab: tab_new's result was the only place its new tab's id was given.
         said = {"navigate": ("The navigation was done", "t1"),
                 "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
-        for (tool, arguments), how in itertools.product(calls, self.CALLED_OFF):
-            with self.subTest(tool=tool, how=how):
+        # `sent`: the loaded page sent a form by itself, which _arrived let go before the tab moved on; the refusal says
+        # so too (#1316 review), so that the agent does not navigate again and have it sent twice.
+        went = ", and the form the page then tried to send was let go"
+        for (tool, arguments), how, sent in itertools.product(calls, self.CALLED_OFF, (False, True)):
+            with self.subTest(tool=tool, how=how, sent=sent):
                 registry.set_stopped(False)
                 agent, _ = registry.add(f"landed-{tool}-{how}", "other", "autonomous")
                 bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
@@ -3456,15 +3459,17 @@ class AuditTest(Home):
                 with (
                     mock.patch.object(tools.Bridge, "bidi", return_value=engine),
                     mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
-                    mock.patch.object(tools.Bridge, "_forms_settle", return_value=False),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=[True, False] if sent else [False]) as settle,
                     mock.patch.object(tools.Bridge, "_url_of",
                                       side_effect=lambda *_a, t=titled, **_k: self.ANOTHER_SITE if t else self.CART),
                     mock.patch.object(tools.Bridge, "_title", side_effect=lambda *_a, t=titled: t.append(True) or "t"),
                     self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
                 ):  # fmt: skip
                     result = bridge.call(tool, arguments, cancel)
+                self.assertEqual(settle.call_count, 2 if sent else 1)
                 self.assertIn("other.example", hosts)
-                self.assert_called_off(result, how, *said[tool])
+                done, tab = said[tool]
+                self.assert_called_off(result, how, done + (went if sent else ""), tab)
 
     def test_a_call_ended_while_where_a_sent_form_left_the_tab_is_looked_up_says_the_form_went(self):
         # _where after a form went out (#761 review): one the click or the answer to a dialog made the page send, or one
@@ -4074,7 +4079,7 @@ class OpenProfileTest(Home):
 
     def test_a_new_tab_in_an_open_profile_asks_once_in_that_call_and_again_in_the_next(self):
         _agent, bridge, approver, _target, _commands = self.opened(answer="once")
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             made = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/new"})
         self.assertFalse(made["isError"], made)
         self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example")])  # asked once, not per step
@@ -4117,7 +4122,7 @@ class OpenProfileTest(Home):
         asks (multiple_profiles, the test above)."""
         _agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="deny")
         self.assertFalse(bridge.call("page_read", {"tab": "w1"})["isError"])
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             made = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/new"})
         self.assertFalse(made["isError"], made)
         self.assertEqual(approver.asked, [])
@@ -4136,7 +4141,7 @@ class OpenProfileTest(Home):
 
     def test_navigating_a_profiles_tab_asks_for_the_site_it_goes_to(self):
         _agent, bridge, approver, _target, commands = self.opened(answer="session")
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             self.assertFalse(bridge.call("navigate", {"tab": "w1", "url": "https://mail.example/sent"})["isError"])
             self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example")])
             later = Approve("deny")
@@ -4381,7 +4386,7 @@ class OpenProfileTest(Home):
         self.assertEqual(approver.asked, [("multiple_profiles", None), ("local_resources", "http://localhost:8080")])
         agent, bridge, approver, _target, _commands = self.opened(level="assisted", answer="once")
         registry.grant(agent["id"], "local_resources", "ask")
-        with mock.patch.object(tools.Bridge, "_arrived", return_value="http://localhost:8080/"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=("http://localhost:8080/", False)):
             result = bridge.call("navigate", {"tab": "w1", "url": "http://localhost:8080/"})
         self.assertFalse(result["isError"], result)
         self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
