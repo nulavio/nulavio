@@ -164,17 +164,25 @@ class _Module:
         if isinstance(target, ast.Name):
             nearest = next((n for n in self._ancestors(target) if isinstance(n, (*FUNCTIONS, ast.ClassDef))), None)
             body = [nearest] if isinstance(nearest, ast.ClassDef) else []
+            found: tuple | None = None  # the class body's own binding, when the name has one there
             for scope in [*body, *(n for n in self._ancestors(target) if isinstance(n, FUNCTIONS)), self.tree]:
                 key = (scope, target.id)
                 if isinstance(scope, FUNCTIONS):
                     a = scope.args
                     if a.kwarg is not None and a.kwarg.arg == target.id:
-                        return key, KWARGS
+                        return found or (key, KWARGS)
                     if target.id in {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg) if p}:
-                        return key, "parameter"
+                        return found or (key, "parameter")
                 values = [v for n, v in self._assignments(scope) if isinstance(n, ast.Name) and n.id == target.id]
+                if values and found is not None:  # `ENV = {**ENV, ...}` in a class body reads the outer ENV too
+                    return found[0], found[1] + values
+                if values and scope in body:
+                    found = (key, values)
+                    continue
                 if values:
                     return key, values
+            if found is not None:
+                return found
         elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
             klass = next((n for n in self._ancestors(target) if isinstance(n, ast.ClassDef)), None)
             if klass is not None:  # `self.x = ...` in its methods, or `x = ...` in the class body
@@ -292,6 +300,10 @@ class EveryUnitTestUsesTheHelperTest(unittest.TestCase):
             "a name of the class body": (
                 "class T:\n    BASE_ENV = {'PATH': '/bin'}\n    env = dict(BASE_ENV)\n"
                 "    def test(self):\n        subprocess.run([sys.executable], env=self.env)"
+            ),
+            "a class body name rebuilt from the module's": (
+                "ENV = {'PATH': '/bin'}\nclass T:\n    ENV = {**ENV, 'X': '1'}\n"
+                "    def test(self):\n        subprocess.run([sys.executable], env=self.ENV)"
             ),
             "the same name in the module": (
                 "env = {'PATH': '/bin'}\nbase = env\ndef test():\n    env = base\n    subprocess.run([sys.executable], env=env)"
