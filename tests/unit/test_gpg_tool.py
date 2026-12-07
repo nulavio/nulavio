@@ -36,6 +36,9 @@ UNDECLARED = {
     # Its class cleanup runs gpgconf only to stop an agent, passing over a gpgconf that is missing or cannot run; the
     # gpg-agent case that needs gpgconf asks for it with require(self, *AGENT_TOOLS).
     ("test_release_package_manager_logs.py", "SignRepoTest"): {"gpgconf"},
+    # Its trace tests write gpg's argument list into a sys.audit("subprocess.Popen", ...) event to check how the
+    # trace reads it (#803); no GnuPG tool is started.
+    ("test_site.py", "SiteWorkflowTest"): {"gpg"},
 }
 
 
