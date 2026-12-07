@@ -526,14 +526,15 @@ class Bridge:
         again = asked in self._approved
         decision = registry.decide(self.agent_id, capability, host=policy.host_of(url), target=target,
                                    session_id=self.session_id, place=place, cancel=self._cancel,
-                                   approver=_AllowedThisCall() if again else self.approver)  # fmt: skip
+                                   approver=_AllowedThisCall() if again else self.approver,
+                                   key_sha256=self.key_sha256)  # fmt: skip
         checked.append(capability)
         if not decision.allowed:
-            if decision.reason in ("revoked", "stopped"):
+            if decision.reason in ("revoked", "stopped", "key-replaced"):
                 self.close()
             raise Denied(decision)
-        # A request can stay open for minutes. decide() looks again at the stop, the pause, the
-        # revocation and the site list after the answer; the key is this session's to check.
+        # A request can stay open for minutes. decide() looks again at the stop, the pause, the revocation, this
+        # session's key (#817) and the site list after the answer; this session's own check once more after it.
         self._refuse_if_held(capability)
         if not again and decision.reason in ("approved-once", "approved-session"):
             self._questions += 1  # the person was asked: the call waited on them
@@ -618,12 +619,12 @@ class Bridge:
         self._refuse_if_held(capability, checked)
         decision = registry.decide(self.agent_id, capability, host=policy.host_of(url), target=policy.origin(url),
                                    session_id=self.session_id, place=place, cancel=self._cancel,
-                                   approver=registry.Approver())  # fmt: skip
+                                   approver=registry.Approver(), key_sha256=self.key_sha256)  # fmt: skip
         if decision.allowed or decision.mode == "ask":
             return decision
         self._target = at  # the activity record names the address the refusal would have come at
         checked.append(capability)
-        if decision.reason in ("revoked", "stopped"):
+        if decision.reason in ("revoked", "stopped", "key-replaced"):
             self.close()
         raise Denied(decision)
 
@@ -2435,7 +2436,7 @@ class _AllowedThisCall(registry.Approver):
     """The answer the person already gave in this call to the same question (Bridge._approved)."""
 
     def ask(self, agent: dict, capability: str, target: str | None, place: str = "",
-            cancel: threading.Event | None = None) -> str | None:  # fmt: skip
+            cancel: threading.Event | None = None, key_sha256: str | None = None) -> str | None:  # fmt: skip
         return "once"
 
 
