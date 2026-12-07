@@ -587,14 +587,27 @@ def first_newer(net: Net, guid: str, pinned: dict, newer: list[dict], hidden: se
     for at most VERSIONS_PAGES pages; the URLs are built here, a reply's "next" only says whether there is more.
     newer and hidden collect, page by page, the versions after the pin that count and those AMO does not list as
     public: a page that fails later leaves them to the caller, as a lower bound of the lag.
+    AMO pages by offset: a version leaving the list between two pages moves the next page one entry on, and the entry
+    it skipped could be the first after the pin (#830). So every page after the first must report the same count of
+    versions as the first; one that does not counts for nothing, as a malformed page, and the next run reads it again.
     """
     since = parse_time(pinned["created"])
     floor = version_key(pinned["version"])
+    total = None  # the count of versions the first page reported
     for page in range(1, VERSIONS_PAGES + 1):
         data = net.json(f"{AMO}addons/addon/{guid}/versions/?page={page}&page_size={VERSIONS_PAGE_SIZE}")
         results = data["results"]
         if not isinstance(results, list):
             raise ValueError("AMO's versions list is not a list")
+        count = data.get("count")
+        if not isinstance(count, int) or isinstance(count, bool):
+            count = None  # needed only once a second page is read
+        if page == 1:
+            total = count
+        elif total is None or count is None:
+            raise ValueError("AMO's versions list does not say how many versions it holds")
+        elif count != total:
+            raise ValueError(f"AMO's versions list changed while it was read: page {page} counts {count}, page 1 {total}")
         reached, counted, skipped = False, [], set()  # a page counts only once all of it has been read
         for item in results:
             if not isinstance(item, dict) or not isinstance(item.get("file"), dict) or not isinstance(item.get("version"), str):
