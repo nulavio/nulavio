@@ -2194,12 +2194,15 @@ class WaitlistRemovalTest(unittest.TestCase):
 # the cwd but not normalized: in link/../x the kernel resolves link before "..", so abspath, which
 # drops "link/.." as text, would name another file (#803).
 TRACE_HOOK = """import json as _json, os as _os, sys as _sys
+def _nulavio_full(name):  # getcwd() only when needed: it fails once the cwd is removed
+    name = _os.fsdecode(name)
+    return name if _os.path.isabs(name) else _os.path.join(_os.getcwd(), name)
 def _nulavio_trace(event, args, _log=open({log!r}, "a", encoding="utf-8", buffering=1)):
     try:
         if event == "open" and isinstance(args[0], (str, bytes)):
-            _log.write("open\\t" + _json.dumps(_os.path.join(_os.getcwd(), _os.fsdecode(args[0]))) + "\\n")
+            _log.write("open\\t" + _json.dumps(_nulavio_full(args[0])) + "\\n")
         elif event == "subprocess.Popen":
-            cwd = _os.path.join(_os.getcwd(), _os.fsdecode(args[2])) if args[2] is not None else _os.getcwd()
+            cwd = _nulavio_full(args[2]) if args[2] is not None else _os.getcwd()
             _log.write("run\\t" + _json.dumps([cwd, [_os.fsdecode(a) for a in args[1]]]) + "\\n")
         elif event in ("os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork"):
             _log.write("other\\t" + event + "\\n")
@@ -2436,6 +2439,17 @@ class SiteWorkflowTest(unittest.TestCase):
                     (root / "trace.log").unlink(missing_ok=True)
                     self.assertEqual(hooked_trace(self, root, code), {"site/current", "docs/releases/key.asc"})
 
+    def test_the_trace_counts_a_read_by_absolute_path_after_the_cwd_is_removed(self):
+        # The hook joins a name to the cwd only when it is relative: getcwd() fails in a removed cwd.
+        with tempfile.TemporaryDirectory(prefix="nulavio-site-trace-") as tmp:
+            root = Path(os.path.realpath(tmp))
+            (root / "x.txt").write_text("", encoding="utf-8")
+            (root / "key.asc").write_text("", encoding="utf-8")
+            code = "import os, sys\nos.mkdir('gone')\nos.chdir('gone')\nos.rmdir(os.path.join(os.pardir, 'gone'))\n"
+            code += f"open({str(root / 'x.txt')!r}).close()\n"
+            code += f"sys.audit('subprocess.Popen', 'gpg', ['gpg', 'key.asc'], {str(root)!r}, None)\n"
+            self.assertEqual(hooked_trace(self, root, code), {"x.txt", "key.asc"})
+
     def test_only_a_python_whose_code_is_its_own_c_counts_as_traced(self):
         # python3 tool.py -c x runs tool.py, with -c x as its argument: the hook would not run.
         self.assertEqual(python_code_at(["python3", "-I", "-B", "-c", "code", "prefs"]), 4)
@@ -2487,8 +2501,10 @@ class SiteWorkflowTest(unittest.TestCase):
     def test_the_push_paths_refuse_an_escape_in_a_double_quoted_entry(self):
         # #803: YAML reads "\x21browser/..." as !browser/..., an exclusion; taken as text, the check
         # would still count baseline.js as watched. A "\" is refused rather than decoded.
-        at = self.lines.index('      - "browser/config/prefs/**"') + 1  # site.yml's own list, the comment dropped
-        self.lines.insert(at, '      - "\\x21browser/config/prefs/baseline.js"')
+        self.lines = [
+            "on:", "  push:", "    paths:", '      - "browser/config/prefs/**"',
+            '      - "\\x21browser/config/prefs/baseline.js"', "  workflow_dispatch:",
+        ]  # fmt: skip
         with self.assertRaisesRegex(ValueError, "baseline.js"):
             self.push_paths()
 
