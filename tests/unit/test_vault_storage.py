@@ -6275,7 +6275,8 @@ class PathNameTest(StorageCase):
         self.assertIn("profile 'x\\x1b[31m\\n': its encrypted folder x\\x1b[31m\\n.vault is refused", said)
 
     def test_a_command_to_paste_names_the_folder_as_bash_reads_it_back(self):
-        # What profile.shell_quoted leaves as it is (a C1 control, a line separator) goes as its UTF-8 bytes.
+        # What profile.shell_quoted leaves as it is (a C1 control) goes as its UTF-8 bytes; a line separator and a bidi
+        # control it writes so itself (#1078, #1164).
         path = Path("/t/a\x1b\x9b\u2028\u202e b'\n")
         prof = profile.Profile(name=path.name, path=path)
         for args in (argparse.Namespace(path=str(path), name=None), argparse.Namespace(path=str(path), name="w\x1b\n")):
@@ -6288,6 +6289,14 @@ class PathNameTest(StorageCase):
         refused = vault_cli.staging_refused(path, "a file")
         self.assertTrue(refused.isprintable(), refused)
         self.assertIn(vault_cli._pasted(path), refused)
+        # Never escaped twice: what shell_quoted writes of a bidi control (#1164) is printable already, and kept as it is.
+        bidi = Path("/t/data\u202eatad/w\u2066x")
+        self.assertEqual(vault_cli._pasted(bidi), profile.shell_quoted(bidi))
+        self.assertEqual(vault_cli._pasted(bidi), "$'/t/data\\xe2\\x80\\xaeatad/w\\xe2\\x81\\xa6x'")
+        # What it still adds: a zero-width space and a no-break space, which shell_quoted leaves as they are.
+        unseen = Path("/t/a\u200bb\xa0c")
+        self.assertEqual(profile.shell_quoted(unseen), "$'/t/a\u200bb\xa0c'")
+        self.assertEqual(vault_cli._pasted(unseen), "$'/t/a\\xe2\\x80\\x8bb\\xc2\\xa0c'")
 
     def run_vault(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
         done = self.nulavio("vault", *args, stdin=stdin)

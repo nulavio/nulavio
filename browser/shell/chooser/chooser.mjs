@@ -512,6 +512,22 @@ function noticeDialog(document, headline, text, { path = false, actions = [] } =
   });
 }
 
+// The bidi formatting controls: the marks (U+061C, U+200E, U+200F), the embeddings and overrides (U+202A-U+202E) and
+// the isolates (U+2066-U+2069), the set lib/names.js removes from a name and the launcher's shell_quoted() escapes.
+const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * A path as a notice shows it, with each bidi formatting control in it written as `\u202e` and the like (#1164).
+ * Drawn as it is, such a control in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME) draws the rest of the
+ * path, the entry's own name too, in another order, and a person who looks for what they read looks for another name.
+ * Written out, as the launcher's vault lines write one in a name (printable()), never removed: the path stays that
+ * path. Done to the value, before Fluent puts it into the sentence: Fluent's own isolation of the placeable
+ * (U+2068 ... U+2069) is kept, and only the path's controls are written out.
+ */
+function visiblePath(path) {
+  return String(path).replace(BIDI_CONTROLS, control => `\\u${control.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /**
  * The notice for an entry at `P.plaintext-migrating` that is not a protection's (#1069): which entry, and that moving
  * it away lets the profile open, as `nulavio run` says it. Or, with `kind` "staging-unproven" (#1181), a folder whose
@@ -519,7 +535,7 @@ function noticeDialog(document, headline, text, { path = false, actions = [] } =
  */
 async function stagingRefused(document, profile, kind = "staging-refused") {
   const entry = PathUtils.join(PathUtils.parent(profile.path), `${PathUtils.filename(profile.path)}.plaintext-migrating`);
-  const text = await l10n.formatValue(`nulavio-chooser-${kind}`, { entry });
+  const text = await l10n.formatValue(`nulavio-chooser-${kind}`, { entry: visiblePath(entry) });
   return noticeDialog(document, t(`${kind}-headline`), text, {
     path: true,
     actions: recoveryGuide(document, t("copy-guide"), t("guide-copied"), t("guide-copy-failed")),
