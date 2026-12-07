@@ -2756,7 +2756,6 @@ class MalformedInputTest(TempHome):
             with self.subTest(mode=oct(value)), self.unenterable(value):
                 self.assertEqual(cli._filter_context(self.prof), {"filter": "", "filter_state": "absent"})
 
-    @unittest.skipIf(os.getuid() == 0, "root enters a folder of mode 0600")
     def test_extensions_list_refuses_a_profile_folder_that_cannot_be_entered_and_gives_the_chmod(self):
         # #1293: not a list of pins said to be absent from a folder it could not look into.
         self.put_ublock()
@@ -2768,6 +2767,10 @@ class MalformedInputTest(TempHome):
                 self.assertEqual((code, out), (1, ""), said)
                 self.assertOneLineError(said, f"{quoted}: ", "cannot be entered", f"run `chmod 0700 {quoted}`")
         code, out, said = self.cli("extensions", "list", "--profile", "work")  # after that chmod
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn("active", out.split())
+        with self.unenterable(0o500):  # as a locked protected profile's folder: it can be entered, and is listed
+            code, out, said = self.cli("extensions", "list", "--profile", "work")
         self.assertEqual((code, said), (0, ""))
         self.assertIn("active", out.split())
 

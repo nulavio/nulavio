@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
@@ -372,9 +373,10 @@ def cmd_extensions(args: argparse.Namespace) -> int:
     lock = extensions.load_lock()
     if args.ext_cmd == "list":
         prof = profile.get(args.profile)
-        if prof.path.exists() and not os.access(prof.path, os.X_OK):
+        if prof.path.exists() and not prof.path.stat().st_mode & stat.S_IXUSR:
             # A folder of mode 0600 or 0400: nothing in it can be read, and every pin would be listed as absent (#1293).
-            # A locked protected profile (0500) can be entered, and is listed.
+            # Read from the mode, as doctor does (#1290), so root is told the same. A locked protected profile (0500)
+            # can be entered, and is listed.
             quoted = profile.shell_quoted(prof.path)
             _err(f"{quoted}: this profile folder cannot be entered, so its extensions cannot be read; run `chmod 0700 {quoted}`")
             return 1
