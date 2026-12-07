@@ -506,6 +506,14 @@ class HeirProfileTest(unittest.TestCase):
         self.assertEqual(case["why"], ["missing", None], case)
         self.assertEqual((case["sent"], case["started"]), ([], []), case)
 
+    def test_a_running_instance_takes_that_link_from_the_command_line_and_holds_it(self):
+        """The running instance decides when the command line arrives: it takes the link off the command line, so the
+        engine does not open it here, and holds it as missing; this profile's own rule's link is left to the engine."""
+        case = self.cases["running_app_dead"]
+        self.assertEqual(case["left"], ["https://mail.example/inbox"], case)
+        self.assertEqual((case["opened"], case["why"]), (["routing/blocked.html"], ["missing"]), case)
+        self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
     def test_an_ask_rule_for_the_deleted_profile_goes_to_its_page(self):
         """As in any other profile: the page offers no profile for a rule state() reads as missing (#1130 review)."""
         case = self.cases["typed_ask_dead"]

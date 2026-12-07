@@ -792,11 +792,23 @@ async function hereLine() {
     delete P.currentForBand;
   }
 }
+/** A command line from another app with these links, received by this running instance: what it left for the engine
+to open here, and what routing did with the links it took. */
+async function receivedRunning(urls) {
+  reset({ rules: HEIR_RULES, running: false });
+  const cmdLine = commandLine(urls);
+  NulavioRouting.handleCommandLine(cmdLine);
+  for (let i = 0; i < 40; i++) {
+    await flush();
+  }
+  return { left: cmdLine.left, opened: state.opened, ...outcome() };
+}
 results.heir = {
   typed_dead: await routed({ running: false, rules: HEIR_RULES }, "https://bank.example/page"),
   typed_own: await routed({ running: false, rules: HEIR_RULES }, "https://mail.example/inbox"),
   typed_legacy: await routed({ running: false, rules: HEIR_RULES }, "https://news.example/today"),
   typed_ask_dead: await routed({ running: false, rules: HEIR_RULES }, "https://ask.example/page"),
+  running_app_dead: await receivedRunning(["https://bank.example/page", "https://mail.example/inbox"]),
   app_dead: await startedWith(["https://bank.example/page", "https://mail.example/inbox"], { rules: HEIR_RULES }),
   band_dead: arrivedBy("https://bank.example/page"),
   band_own: arrivedBy("https://mail.example/inbox"),
