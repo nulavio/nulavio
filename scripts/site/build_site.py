@@ -33,6 +33,7 @@ cuts, and which frame its still picture is, from stills.json of scripts/site/sce
 commit(s) the numbers, excerpts and captures come from; outside --release
 they say so when the tree had changes or the build predates the commit.
 The build fails if a ``{{`` is left.
+The agent instruction files of site/ (AGENT_FILES) are left out of the output.
 
 The "What's new" pages (novidades/, en/whats-new/, an index and one page per version)
 are generated from packaging/whats-new/ for the versions up to the published one
@@ -112,6 +113,9 @@ PAGES = {
     "404.html": None,
 }
 STYLESHEETS = ("site.css", "landing.css", "inter.css", "waitlist.css")  # served from /assets/
+# Instructions for agents working on site/ (site/AGENTS.md, and CLAUDE.md that imports it): kept in the
+# source, never copied into the build, so the deploy does not publish them (#1261). Any directory.
+AGENT_FILES = ("AGENTS.md", "CLAUDE.md")
 DOWNLOAD_PAGES = {"baixar/index.html": "pt-BR", "en/download/index.html": "en-US"}
 PUBLIC_KEY = Path("site/keys/nulavio-packages.asc")
 REPO_FILE = Path("site/rpm/nulavio.repo")
@@ -763,7 +767,7 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
         src = release_tree(commit, Path(tmp)) if release else ROOT
         # A capture can be refreshed while a local build runs. Check the bytes this build will serve.
         site = Path(tmp) / "site"
-        shutil.copytree(src / "site", site)
+        shutil.copytree(src / "site", site, ignore=shutil.ignore_patterns(*AGENT_FILES))
         manifest = load_manifest(site)
         if release and manifest["files"]:
             wanted = git("rev-parse", "--short=7", commit)
