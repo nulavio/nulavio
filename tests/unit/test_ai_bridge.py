@@ -34,7 +34,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 from unittest import mock
 
-from nulavio_launcher.ai import audit, mcp, policy, registry, tools
+from nulavio_launcher.ai import assistant, audit, mcp, policy, registry, tools
 from nulavio_launcher.ai import bidi as bidi_mod
 from nulavio_launcher.ai import cli as ai_cli
 from nulavio_launcher.ai.websocket import GUID, WebSocket, WebSocketError
@@ -2963,6 +2963,42 @@ class PageResultsTest(Home):
         read = self.reading(_obj(**good)).call("page_read", {"tab": "t1", "max_chars": 100})
         self.assertFalse(read["isError"], read)
         self.assertEqual((read["structuredContent"]["text"], read["structuredContent"]["title"]), ("Hello", "Example"))
+
+    def read_page(self, text: str, max_chars: int) -> dict:
+        page = _obj(title=_s("Example"), url=_s("https://example.org/"), text=_s(text))
+        result = self.reading(page).call("page_read", {"tab": "t1", "max_chars": max_chars})
+        self.assertFalse(result["isError"], result)
+        return result
+
+    def test_a_read_cut_at_max_chars_says_so_in_its_text(self):
+        # #1295: the cut was only in structuredContent's `truncated`; the text, all the built-in assistant gives the
+        # model and all most MCP clients show, read as the whole page. Its last line now says so, as the Bridge's.
+        result = self.read_page("x" * 99 + "END", 100)
+        data = result["structuredContent"]
+        self.assertEqual(set(data), {"tab", "url", "title", "text", "truncated", "dialog", "untrusted"})
+        self.assertEqual((data["text"], data["truncated"]), ("x" * 99 + "E", True))
+        text = result["content"][0]["text"]
+        head, line = text.rsplit("\n\n", 1)
+        self.assertTrue(head.endswith("\n\n" + "x" * 99 + "E"), head[-120:])
+        self.assertEqual(line, "[Nulavio: page_read cut the page's text here, at max_chars (100 characters); the page "
+                               "goes on. page_read returns more of it with a larger max_chars, up to 100,000.]")  # fmt: skip
+        # The built-in assistant gets the same line (its own cut, at 20,000 characters, is not reached here).
+        self.assertTrue(assistant._tool_text(result).endswith("\n\n" + line))
+        # At the largest max_chars there is no more to ask for, and the line does not suggest it.
+        text = self.read_page("y" * 100_001, 100_000)["content"][0]["text"]
+        self.assertTrue(text.endswith("\n\n[Nulavio: page_read cut the page's text here, at max_chars (100,000 "
+                                      "characters); the page goes on. 100,000 is the most page_read returns.]"))  # fmt: skip
+        self.assertNotIn("larger max_chars", text[-300:])
+
+    def test_a_read_that_fits_max_chars_ends_with_the_pages_text(self):
+        for page in ("Hello", "z" * 100):
+            with self.subTest(chars=len(page)):
+                result = self.read_page(page, 100)
+                self.assertEqual((result["structuredContent"]["text"], result["structuredContent"]["truncated"]),
+                                 (page, False))  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.endswith("URL: https://example.org/\n\n" + page), text[-200:])
+                self.assertNotIn("[Nulavio:", text)
 
     def test_a_snapshot_of_another_shape_is_a_tool_error(self):
         info = _obj(role=_s("link"), name=_s("Home"), tag=_s("a"))
