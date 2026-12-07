@@ -1543,7 +1543,15 @@ class AiBridgeTest(unittest.TestCase):
         agent, _ = self.agent()
         work = self.home / "user-profiles" / "work"
         work.mkdir(parents=True)
-        own_prefs = prefs_lines({"termsofuse.acceptedVersion": 4, "termsofuse.acceptedDate": "1761436800000"})
+        # A profile the user already uses, as Nulavio makes it (baseline.js): Mozilla's own builds ask to be the default
+        # browser from a profile's second start, the reopen here, and that window-modal question blocks new tabs.
+        own_prefs = prefs_lines(
+            {
+                "termsofuse.acceptedVersion": 4,
+                "termsofuse.acceptedDate": "1761436800000",
+                "browser.shell.checkDefaultBrowser": False,
+            }
+        )
         (work / "user.js").write_text(own_prefs)
         registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(work)}])
         registry.grant(agent["id"], "multiple_profiles", "allow")
