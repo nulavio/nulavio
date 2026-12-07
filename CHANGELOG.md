@@ -180,6 +180,9 @@ The side panel can open on the other side of the tabs, the engine an AI agent us
 
 - A new window's band says its profile and kind of window in its first frame and, in an ordinary wide window with tabs down the side, is already in the navigation row in that frame.
 - With the side panel open beside the page in a window without the tab bar and sidebar, the panel has the frame margin at the window's edge and a single gap to the page.
+- This release fixes nine groups of vulnerabilities (six medium, three low) in AI Bridge permissions, Shell pages, phone pairing, assistant keys, the waitlist, confined mode, the Vault, look-alike login warnings and Fedora update keys. [Published advisory GHSA-7qcr-35cg-393g](https://github.com/nulavio/nulavio/security/advisories/GHSA-7qcr-35cg-393g)
+- At commit `74edfea4`, GPT and Claude AI models reviewed 12 areas, including engine changes, the browser interface, the launcher, Companion, the website, dependencies and releases. Each area went to a model other than its main author. A second model checked each finding.
+- The review led to 90 public issues tracking bugs, documentation errors and hardening. The [review report](https://github.com/nulavio/nulavio/blob/main/docs/security/full-review-2026-11.md) also identifies five residual risks related to the fixes.
 
 In Portuguese and English: https://nulavio.net/novidades/160.0.1-0.3/ and https://nulavio.net/en/whats-new/160.0.1-0.3/
 
