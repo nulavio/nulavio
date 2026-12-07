@@ -682,6 +682,40 @@ class AssistantTest(unittest.TestCase):
         self.assertIsNone(assistant.load().get("key_for"))
         self.assertFalse(assistant.state()["hasKey"])
 
+    def test_a_first_key_and_forgetting_with_no_key_stored_are_no_keyring_error(self):
+        # #968: secret-tool clear exits 1 when it removed nothing; the first save clears before it stores, and
+        # forgetting a provider saved without a key clears a key that is not there. Neither is an error.
+        self.assertTrue(self.configure()["hasKey"])
+        self.store.write_text("[]")
+        assistant.forget()
+        self.assertFalse(assistant.state()["configured"])
+        self.configure(key=None)
+        assistant.forget()
+        self.assertEqual(json.loads(self.store.read_text()), [])
+
+    def test_a_key_the_keyring_refuses_to_remove_is_not_forgotten_without_a_word(self):
+        # #968: a removal secret-tool refused went unseen, and forget() said the key was gone. It now stops with
+        # keyring-clear-failed, before the agent is revoked or the settings are dropped.
+        state = self.configure()
+        refusing = self.home / "secret-tool-refusing"
+        refusing.write_text(
+            f"#!{sys.executable} -I\n"
+            "import os, sys\n"
+            "if sys.argv[1] == 'clear':\n"
+            "    sys.stderr.write('secret-tool: Cannot delete the item\\n')\n"
+            "    sys.exit(1)\n"
+            f"os.execv({str(self.home / 'secret-tool')!r}, [{str(self.home / 'secret-tool')!r}, *sys.argv[1:]])\n"
+        )
+        refusing.chmod(0o700)
+        from nulavio_launcher.vault.core import VaultError
+
+        with mock.patch.dict(os.environ, {"NULAVIO_SECRET_TOOL": str(refusing)}), self.assertRaises(VaultError) as caught:
+            assistant.forget()
+        self.assertEqual(caught.exception.code, "keyring-clear-failed")
+        self.assertTrue(assistant.state()["configured"] and assistant.state()["hasKey"])
+        self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
+        self.assertEqual(len(json.loads(self.store.read_text())), 1)
+
     def test_a_task_never_sends_a_key_saved_meanwhile_to_the_provider_it_started_with(self):
         """Settings saved for another provider, with its key, while a task runs: the run stops before its next model
         turn, and the new key never goes to the provider the run started with."""

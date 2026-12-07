@@ -88,20 +88,24 @@ with open(os.environ["NV_FAKE_KEYRING_ARGV"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 items = json.load(open(store)) if os.path.exists(store) else []
 cmd, rest = sys.argv[1], sys.argv[2:]
-# NV_FAKE_KEYRING_<COMMAND>: how that command fails ("hang", "refuse") or, for lookup, "other" (another secret).
+# NV_FAKE_KEYRING_<COMMAND>: how that command fails. "hang"; "refuse", an error from the Secret Service; for clear,
+# "locked" (the item is in a locked collection, which libsecret skips: nothing removed, nothing said) and "keep" (a
+# delete prompt dismissed: exit 0, nothing removed); for lookup, "other" (another secret, for an item that is there).
 mode = os.environ.get("NV_FAKE_KEYRING_" + cmd.upper())
 if mode == "hang":
     import time
     time.sleep(60)
 if mode == "refuse":
-    sys.stderr.write("secret-tool: Cannot delete an item in a locked collection\\n\\x1b[2J\\n")
+    sys.stderr.write("secret-tool: Cannot delete the item\\n\\x1b[2J\\n")
     sys.exit(1)
-if mode == "other":
-    sys.stdout.write("b3RoZXI=")
-    sys.exit(0)
+if mode in ("locked", "keep"):
+    sys.exit(1 if mode == "locked" else 0)
 if cmd == "store":
     rest = rest[1:]
 attrs = dict(zip(rest[::2], rest[1::2]))
+if mode == "other" and any(i["attrs"] == attrs for i in items):
+    sys.stdout.write("b3RoZXI=")
+    sys.exit(0)
 if cmd == "store":
     items = [i for i in items if i["attrs"] != attrs] + [{{"attrs": attrs, "secret": sys.stdin.read()}}]
 elif cmd == "lookup":
@@ -110,10 +114,13 @@ elif cmd == "lookup":
         sys.exit(1)
     sys.stdout.write(match[0]["secret"])
 elif cmd == "clear":
-    items = [i for i in items if i["attrs"] != attrs]
+    kept = [i for i in items if i["attrs"] != attrs]
+    removed, items = len(kept) < len(items), kept
 fd = os.open(store, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.write(fd, json.dumps(items).encode())
 os.close(fd)
+if cmd == "clear" and not removed:
+    sys.exit(1)  # as libsecret's secret-tool (0.20.5 to 0.21.8.2): nothing removed, nothing said
 """
 
 
@@ -1834,8 +1841,20 @@ class KeyringTest(VaultTestCase):
         with self.assertRaises(VaultError) as ctx:
             self.keyring_that(clear="refuse").clear(attributes)
         self.assertEqual(ctx.exception.code, "keyring-clear-failed")
-        self.assertEqual(str(ctx.exception), "secret-tool: Cannot delete an item in a locked collection\\n\\x1b[2J")
+        self.assertEqual(str(ctx.exception), "secret-tool: Cannot delete the item\\n\\x1b[2J")
         self.assertEqual(len(self.items()), 1)
+
+    def test_an_item_the_keyring_kept_without_a_word_is_a_refused_removal(self):
+        # secret-tool clear removes unlocked items only and exits 1 without a word when it removed nothing, as for an
+        # item that is not there; a dismissed delete prompt exits 0. The item looked up again tells them apart.
+        attributes = keyring_attributes("profile", "envelope")
+        self.keyring_that().store("Nulavio profile key", attributes, b"artificial")
+        for how in ("locked", "keep"):
+            with self.subTest(how=how):
+                with self.assertRaises(VaultError) as ctx:
+                    self.keyring_that(clear=how).clear(attributes)
+                self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-clear-failed", "still in the keyring"))
+                self.assertEqual(len(self.items()), 1)
 
     def test_a_read_back_that_fails_takes_back_the_item_it_stored(self):
         vault, _, _ = self.new_vault()
@@ -1844,8 +1863,15 @@ class KeyringTest(VaultTestCase):
             add_os_keyring(vault, self.keyring_that(lookup="hang"))
         self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-unavailable", "TimeoutExpired"))
         self.assertEqual(self.items(), [])
-        self.assertEqual(events, [])
+        # The look-up that would confirm the removal hangs too: what could not be confirmed is logged as left.
+        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-unavailable"})])
         self.assertEqual(vault.envelopes("os-keyring"), [])
+        events.clear()
+        with logged, self.assertRaises(VaultError) as ctx:
+            add_os_keyring(vault, self.keyring_that(lookup="other"))
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-store-failed", "read-back mismatch"))
+        self.assertEqual(self.items(), [])
+        self.assertEqual(events, [])  # removed and confirmed: nothing to log
 
     def test_a_failure_after_the_read_back_takes_back_the_item_too(self):
         vault, _, _ = self.new_vault()

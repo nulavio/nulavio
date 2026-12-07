@@ -69,12 +69,22 @@ class Keyring:
         return VaultError(code, printable(result.stderr.decode(errors="replace").strip()[:200]))
 
     def clear(self, attributes: dict[str, str]) -> None:
-        """Remove the items with these attributes. secret-tool clear exits 0 when none is there (libsecret removes
-        what matches and fails only on an error), so an item already gone is not an error; a removal it refuses (a
-        locked collection, an unlock prompt dismissed) raises, and the item is still in the keyring (#968)."""
+        """Remove the item with these attributes; one already gone is no error, one left in the keyring raises
+        "keyring-clear-failed" (#968).
+
+        What secret-tool clear says does not tell them apart (libsecret 0.20.5 to 0.21.8.2, tool/secret-tool.c and
+        libsecret/secret-methods.c): it exits 1 with secret-tool's words on an error from the Secret Service, and 1
+        without a word when it removed nothing, which is also what an item in a locked collection gets (only unlocked
+        items are removed); a delete prompt that was dismissed exits 0. So unless it wrote an error, the item is
+        looked up again: a lookup unlocks a locked collection with the keyring's own prompt, and an item it finds is
+        still there. What it cannot see is an item whose unlock prompt is dismissed: that reads as gone."""
         result = self._run(["clear", *self._attrs(attributes)])
-        if result.returncode != 0:
+        if result.returncode != 0 and result.stderr.strip():
             raise self._refused("keyring-clear-failed", result)
+        left = self.lookup(attributes)
+        if left is not None:
+            sodium.memzero(left)
+            raise VaultError("keyring-clear-failed", "still in the keyring")
 
 
 def keyring_attributes(profile_id: str, envelope_id: str) -> dict[str, str]:
@@ -107,7 +117,7 @@ def add_os_keyring(vault: Vault, keyring: Keyring, label: str = "") -> Envelope:
 
 
 def _take_back(keyring: Keyring, attributes: dict[str, str]) -> None:
-    """Clear an item that opens nothing, as well as it can: one the keyring keeps is logged (its code only)."""
+    """Clear an item that opens nothing, as well as it can: one not confirmed gone is logged (its code only)."""
     try:
         keyring.clear(attributes)
     except (VaultError, OSError) as exc:

@@ -76,13 +76,17 @@ elif cmd == "lookup":
         sys.exit(1)
     sys.stdout.write(match[0]["secret"])
 elif cmd == "clear":
-    items = [i for i in items if i["attrs"] != attrs]
+    kept = [i for i in items if i["attrs"] != attrs]
+    removed, items = len(kept) < len(items), kept
 open(store, "w").write(json.dumps(items))
+if cmd == "clear" and not removed:
+    sys.exit(1)  # as libsecret's secret-tool (0.20.5 to 0.21.8.2): nothing removed, nothing said
 """
 
 
 def refusing_secret_tool(folder: Path) -> tuple[Path, Path]:
-    """FAKE_SECRET_TOOL, and a secret-tool in front of it that refuses every removal as a locked collection does (#968)."""
+    """FAKE_SECRET_TOOL, and a secret-tool in front of it whose every removal fails with an error from the Secret
+    Service, which secret-tool writes out (#968)."""
     tool = folder / "secret-tool"
     tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
     tool.chmod(0o700)
@@ -91,7 +95,7 @@ def refusing_secret_tool(folder: Path) -> tuple[Path, Path]:
         f"#!{sys.executable} -I\n"
         "import os, sys\n"
         "if sys.argv[1] == 'clear':\n"
-        "    sys.stderr.write('secret-tool: Cannot delete an item in a locked collection\\n')\n"
+        "    sys.stderr.write('secret-tool: Cannot delete the item\\n')\n"
         "    sys.exit(1)\n"
         f"os.execv({str(tool)!r}, [{str(tool)!r}, *sys.argv[1:]])\n"
     )
