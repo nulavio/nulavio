@@ -102,24 +102,35 @@ MONTHS = {
 # A sentence that denies a Nulavio server, or data sent to one (#872). The project runs servers (the
 # waitlist's worker, the package repository), so such a sentence says it of the browser, and of the
 # browser on its own: docs/security/new-profile-connections.md tests a new profile left alone.
-_SERVER = r"servers?(?![\w-])"
-_SERVIDOR = r"servidor(es)?(?![\w-])"
+# "No server is needed" says what a feature needs, not that the project runs none (#904).
+_NOT_NEEDED = r"(?!\s+(is |are )?(needed|required))"
+_NAO_PRECISA = r"(?!\s+(é |são )?(necessári|exigid|precis))"
+_SERVER = rf"servers?(?![\w-]){_NOT_NEEDED}"
+_SERVIDOR = rf"servidor(es)?(?![\w-]){_NAO_PRECISA}"
 NO_NULAVIO_SERVER = re.compile(
     rf"(?i)\b(no (nulavio )?{_SERVER}|there (is|are) no (nulavio )?{_SERVER}|has no {_SERVER}"
     rf"|sem {_SERVIDOR}|não (existe|há|tem) (nenhum )?{_SERVIDOR}|nenhum {_SERVIDOR})"
 )
 NO_DATA_TO_NULAVIO = re.compile(
-    r"(?i)\b(no data to nulavio|não \w+ dados a servidores do nulavio|no service that receives data|nothing to us|nada para nós)"
+    r"(?i)\b(no data to nulavio|não \w+ dados a servidores do nulavio|no service that receives data|nothing to us|nada para nós"
+    r"|nothing is sent to (nulavio|us)|nada é enviado (ao nulavio|a nós|para nós))"
 )
 THE_BROWSER = re.compile(r"(?i)\b(browser|navegador)")
 ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
+# Where a sentence's clauses part: the qualifier must stand in the clause that makes the denial (#904).
+# A colon or semicolon parts clauses only before a space, so an address or a time stays whole.
+CLAUSE = re.compile(r"(?i)[;:](?=\s)|\b(?:because|porque|pois)\b")
 
 
 def unqualified_server_claim(sentence: str) -> bool:
-    """True when the sentence denies a Nulavio server or data sent to one without saying "the browser, on its own"."""
-    if NO_NULAVIO_SERVER.search(sentence) and not THE_BROWSER.search(sentence):
-        return True
-    return bool(NO_NULAVIO_SERVER.search(sentence) or NO_DATA_TO_NULAVIO.search(sentence)) and not ON_ITS_OWN.search(sentence)
+    """True when a clause of the sentence denies a Nulavio server or data sent to one without saying, in that same
+    clause, "the browser, on its own"."""
+    for clause in CLAUSE.split(sentence):
+        if NO_NULAVIO_SERVER.search(clause) and not THE_BROWSER.search(clause):
+            return True
+        if (NO_NULAVIO_SERVER.search(clause) or NO_DATA_TO_NULAVIO.search(clause)) and not ON_ITS_OWN.search(clause):
+            return True
+    return False
 
 
 # A figure whose label counts Nulavio servers and whose value is none: the label, read with its value,
@@ -256,12 +267,18 @@ def css_px_bound(value: str) -> float | None:
 
 # The blocks of prose the server-claim check reads, one by one: text() joins neighbouring cells with no
 # space between them, so a page's text is not read as one string.
-PROSE = {"p", "li", "td", "th", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "figcaption", "blockquote", "title"}
+PROSE = {"p", "li", "td", "th", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6", "figcaption", "blockquote", "title", "caption"}
+# The attributes a screen reader says in place of, or besides, what is drawn (#904).
+ACCESSIBLE_TEXT = ("aria-label", "alt")
 
 
 def prose_blocks(tree: Tree) -> list[str]:
-    """The text of each block of prose on the page, and each meta element's content."""
-    return [n.text() for n in tree.all() if n.tag in PROSE] + [n.attrs.get("content") or "" for n in tree.all("meta")]
+    """The text of each block of prose on the page, each meta element's content and each accessible label or alt text."""
+    return (
+        [n.text() for n in tree.all() if n.tag in PROSE]
+        + [n.attrs.get("content") or "" for n in tree.all("meta")]
+        + [n.attrs[name] or "" for n in tree.all() for name in ACCESSIBLE_TEXT if name in n.attrs]
+    )
 
 
 def figures(tree: Tree) -> list[tuple[str, str]]:
@@ -492,6 +509,18 @@ class SiteTest(unittest.TestCase):
             "The browser contacts no Nulavio server.",
             "It encrypts your profiles on disk and sends nothing to us.",
             "Cifra seus perfis no disco e não manda nada para nós.",
+            # A qualifier in one clause does not cover a denial in another (#904).
+            "On its own, the browser contacts Mozilla because there is no Nulavio server.",
+            "Sozinho, o navegador acessa a Mozilla porque não existe servidor do Nulavio.",
+            "The browser on its own contacts Mozilla; there is no Nulavio server.",
+            "Sozinho, o navegador acessa a Mozilla, pois não há servidor do Nulavio.",
+            "The browser, on its own: no Nulavio server.",
+            # Passive data claims (#904).
+            "Nothing is sent to Nulavio.",
+            "Nada é enviado ao Nulavio.",
+            "Read just now from the browser settings. Nothing is sent to Nulavio.",
+            # A feature that needs no server does not excuse a denial next to it (#904).
+            "No server is needed because there is no Nulavio server.",
         ]
         accepted = [
             "No telemetry, no account, and on its own the browser contacts no Nulavio server.",
@@ -503,6 +532,14 @@ class SiteTest(unittest.TestCase):
             "Agents use the browser through a Nulavio MCP server.",
             "No telemetry, no account.",
             "Ao enviar o formulário, o navegador envia dados a servidores do Nulavio.",
+            "On its own, the browser contacts Mozilla because it updates its blocklists.",
+            "Nothing is sent to Nulavio by the browser on its own.",
+            "Pelo navegador sozinho, nada é enviado ao Nulavio.",
+            # A local feature that needs no server denies none (#904).
+            "No server is needed to unlock a protected profile.",
+            "No server is required to unlock a protected profile.",
+            "Nenhum servidor é necessário para destravar um perfil protegido.",
+            "Destrava um perfil protegido sem precisar de servidor.",
         ]
         self.assertEqual([s for s in refused if not unqualified_server_claim(s)], [])
         self.assertEqual([s for s in accepted if unqualified_server_claim(s)], [])
@@ -542,6 +579,18 @@ class SiteTest(unittest.TestCase):
         self.assertEqual([f for f in figures(tree) if unqualified_server_figure(*f)], [])
         headings = Tree("".join(f"<h{level}>Heading {level}</h{level}>" for level in range(1, 7)))
         self.assertEqual(prose_blocks(headings), [f"Heading {level}" for level in range(1, 7)])
+        # A table's caption and the accessible text of a picture are read too (#904): a screen reader
+        # says them, and an element without that attribute adds nothing.
+        accessible = Tree(
+            "<table><caption>Caption, no Nulavio server</caption><tr><td>Cell</td></tr></table>"
+            '<div role="img" aria-label="Label, no Nulavio server"><span>Inside</span></div>'
+            '<img src="/a.webp" alt="Alt, no Nulavio server"><img src="/b.webp" alt="">'
+        )
+        self.assertEqual(
+            sorted(prose_blocks(accessible)),
+            sorted(["Caption, no Nulavio server", "Cell", "Label, no Nulavio server", "Alt, no Nulavio server", ""]),
+        )
+        self.assertEqual(len([t for t in prose_blocks(accessible) if unqualified_server_claim(t)]), 3)
 
     # -- landing page structure (spec §7, §9) ---------------------------------------------
 
