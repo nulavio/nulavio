@@ -34,6 +34,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import warnings
 import zlib
 from html import escape
 from pathlib import Path
@@ -993,7 +994,16 @@ class GeckoProfileSession:
     Nothing touches the real home or the real profiles.ini.
     """
 
+    # Defaults for an instance made without __init__ (the unit tests'): every process is recent enough to be the
+    # session's (`born`), none is known to be (`known`), and no handle is held.
+    born = 0
+    known: frozenset[tuple[int, int]] = frozenset()
+    tracked: tuple[subprocess.Popen, ...] = ()
+    process: subprocess.Popen | None = None
+    bus: subprocess.Popen | None = None
+
     def __init__(self, name: str = "Pessoal"):
+        self.born = boot_ticks()  # before anything of the session starts (#1055)
         self.engine = nulavio_engine()
         if self.engine is None:
             raise RuntimeError("GeckoProfileSession needs the Nulavio build (NULAVIO_ENGINE)")
@@ -1156,6 +1166,13 @@ class GeckoProfileSession:
                 self.process.wait(timeout=10)
             self.process = None
 
+    def track(self, process: subprocess.Popen) -> subprocess.Popen:
+        """Counts a process a test started itself for this session (an engine started with the session's environment,
+        as `StartupChooserTest.plain_start` does) as the session's until it is reaped: the clean-up kills and reaps it,
+        and holds every volume back while it is not reaped, whatever its environment shows (#1055)."""
+        self.tracked = (*self.tracked, process)
+        return process
+
     STOP_WAIT = 30.0  # seconds for the session's processes to be gone after SIGKILL
 
     def cleanup(self) -> None:
@@ -1165,13 +1182,21 @@ class GeckoProfileSession:
         still on it, and a kill that came after never retried it: the volume stayed mounted (its gocryptfs daemon has
         the runner's HOME, not the session's, so no kill reaches it). A volume still mounted at the end, or a process
         of the session still there, is not removed under: the tree is left and this raises, naming them. An error of
-        `stop()` (an engine that no longer answers) does not skip the rest."""
+        `stop()` (an engine that no longer answers) does not skip the rest.
+
+        The decision reads the processes again after the unmount, and then, when none is left, the mount table once
+        more (#1064): a process that outlived the stop's wait and went before the unmount no longer keeps the folder
+        (it is reported, as a warning), while one that turned up meanwhile, or a volume mounted after the unmount's last
+        look by a process gone since, still does. The list the stop returned is never what removes the folder."""
         try:
             self.stop()
         finally:
             self.client = None
-            processes = self.stop_processes()
+            outlived = self.stop_processes()
             mounts = self.unmount_volumes()
+            processes = self.processes_left()
+            if not processes and not mounts:
+                mounts = self.mount_points()
             if processes or mounts:
                 raise RuntimeError(
                     f"the session's clean-up left processes {processes} and still mounted {mounts}, so its folder is kept"
@@ -1179,42 +1204,143 @@ class GeckoProfileSession:
             for dirpath, _dirs, _files in os.walk(self.tmp):
                 os.chmod(dirpath, 0o700)  # a locked volume's folder is 0500
             shutil.rmtree(self.tmp, ignore_errors=True)
+            if outlived:
+                warnings.warn(
+                    f"the session's processes {outlived} outlived SIGKILL for {self.STOP_WAIT} s and were gone by the"
+                    " unmount; its folder was removed",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
-    def is_session_process(self, pid: int) -> bool:
-        """Whether `pid` runs with this session's HOME (an exact entry of its environment); never this process."""
+    OURS = "ours"  # the session's: it may be stopped
+    MAYBE = "maybe"  # cannot be told apart from the session's: never signalled, but waited for and counted as left
+
+    def attribution(self, pid: int) -> str | None:
+        """Whether `pid` is the session's (`OURS`), might be (`MAYBE`) or is not (None); never this process, a zombie or
+        one that is gone.
+
+        A process whose environment can be read is the session's when an exact entry of it is the session's HOME. One
+        that is not dumpable (a Vault helper, after `no_core_dumps()`) cannot have its environment, cwd, root or exe read
+        by another process of the same user without CAP_SYS_PTRACE; its stat, status and cmdline can (#1055). Such a
+        process of this user (real or saved uid) is the session's when an argument names a path in the session's folder
+        (`vault autolock --path`), or when it descends from a process of the session (its parent chain, read from
+        stat, reaches one, or a handle held). Otherwise, if it started after the session was made, it may be one the
+        session started whose parent has gone (a detached `vault phone-session` helper, which reads its profile from
+        stdin): `MAYBE`. One that started before the session cannot be the session's.
+
+        A process found to be the session's stays so by (PID, start time): killing its parent then does not make its
+        child unattributable once it is reparented, and a PID used again by another process is not taken for it."""
         if pid == os.getpid():
-            return False
+            return None
+        stat = proc_stat(pid)
+        if stat is None or stat[0] in ("Z", "X"):
+            return None
+        if (pid, stat[2]) in self.known:
+            return self.OURS
         try:
             environ = Path(f"/proc/{pid}/environ").read_bytes()
+        except PermissionError:
+            verdict = self._unreadable_attribution(pid, stat)
         except OSError:
-            return False  # gone, or not ours to read
+            return None  # gone
+        else:
+            verdict = self.OURS if self._has_home(environ) else None
+        if verdict == self.OURS:
+            self.known = self.known | {(pid, stat[2])}
+        return verdict
+
+    def _has_home(self, environ: bytes) -> bool:
         return f"HOME={self.env['HOME']}".encode() in environ.split(b"\0")
 
+    def _unreadable_attribution(self, pid: int, stat: tuple[str, int, int]) -> str | None:
+        uids = proc_uids(pid)
+        if uids is None or os.getuid() not in (uids[0], uids[2]):
+            return None  # gone, or another user's (a real or saved uid of ours is also what lets SIGKILL reach it)
+        if self._names_folder(pid) or self._descends_from_session(stat[1]):
+            return self.OURS
+        return self.MAYBE if stat[2] >= self.born else None
+
+    def _names_folder(self, pid: int) -> bool:
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            return False
+        tops = {os.fsencode(self.tmp), os.fsencode(self.tmp.resolve())}
+        for arg in args:
+            for value in (arg, arg.partition(b"=")[2]):
+                if any(value == top or value.startswith(top + b"/") for top in tops):
+                    return True
+        return False
+
+    def _handles(self) -> set[int]:
+        """The PIDs of the processes this object started (kept until it reaps them) or was handed and that are not
+        reaped: none can be another's."""
+        kept = {started.pid for started in (self.bus, self.process) if started is not None}
+        return kept | {started.pid for started in self.tracked if started.returncode is None}
+
+    def _descends_from_session(self, ppid: int) -> bool:
+        handles, seen = self._handles(), set()
+        while ppid > 1 and ppid not in seen:
+            seen.add(ppid)
+            if ppid in handles:
+                return True
+            stat = proc_stat(ppid)
+            if stat is None:
+                return False
+            if (ppid, stat[2]) in self.known:
+                return True
+            try:
+                if self._has_home(Path(f"/proc/{ppid}/environ").read_bytes()):
+                    return True
+            except OSError:
+                pass  # an ancestor not dumpable either: its own parent decides
+            ppid = stat[1]
+        return False
+
+    def is_session_process(self, pid: int) -> bool:
+        """Whether `pid` is the session's (`attribution`); never this process."""
+        return self.attribution(pid) == self.OURS
+
+    def _scan(self, wanted: str) -> list[int]:
+        found = []
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit() and self.attribution(int(entry.name)) == wanted:
+                found.append(int(entry.name))
+        return sorted(found)
+
     def session_processes(self) -> list[int]:
-        """Every process with this session's HOME: the engines it started, those the browser started itself, their
-        child processes and the private bus."""
-        return sorted(int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit() and self.is_session_process(int(e.name)))
+        """Every process of the session (`attribution`): the engines it started, those the browser started itself,
+        their child processes, the private bus, and the Vault helpers that can be told to be the session's."""
+        return self._scan(self.OURS)
+
+    def unattributed_processes(self) -> list[int]:
+        """The processes that might be the session's and cannot be told to be (`attribution`, `MAYBE`): a Vault helper
+        whose parent has gone and whose arguments name nothing of the session (#1055)."""
+        return self._scan(self.MAYBE)
 
     def processes_left(self) -> list[int]:
-        """The session's processes (`session_processes`), and those this object started whose handle it still holds,
-        not reaped: one whose environment cannot be read is still left (#1046 review, round 2). A process of the
-        session that is not dumpable (a Vault helper) and that this object did not start is not seen (#1055)."""
-        kept = {started.pid for started in (self.bus, self.process) if started is not None}
-        return sorted(set(self.session_processes()) | kept)
+        """The session's processes (`session_processes`), those that might be (`unattributed_processes`), and those this
+        object started or was handed (`track`) whose handle it still holds, not reaped: one whose environment cannot
+        be read is still left (#1046 review, round 2; #1055)."""
+        return sorted(set(self.session_processes()) | set(self.unattributed_processes()) | self._handles())
 
     def stop_processes(self) -> list[int]:
         """SIGKILL to every process of the session, each through a handle checked to be that process (`signal_checked`),
-        again at each look until none is left or `STOP_WAIT` passes; the ones this object started are then reaped. A
-        handle is let go only once its process is reaped, so a later clean-up can still reap it. Returns the processes
-        left: those of the session, and those this object started and could not reap (#1046 review, round 1)."""
+        again at each look until none is left, and none that might be the session's either, or `STOP_WAIT` passes; one
+        that might be the session's is waited for, never signalled. The ones this object started or was handed are
+        killed too, then reaped. A handle is let go only once its process is reaped, so a later clean-up can still
+        reap it. Returns the processes left: those of the session, those that might be, and those this object holds
+        and could not reap (#1046 review, round 1; #1055)."""
         if self.bus is not None:
             self.bus.kill()
+        for started in self.tracked:
+            started.kill()  # a no-op once it has exited
 
         def gone() -> bool:
             pids = self.session_processes()
             if pids:
                 signal_checked(pids, signal.SIGKILL, self.is_session_process)
-            return not pids
+            return not pids and not self.unattributed_processes()
 
         wait_until(gone, timeout=self.STOP_WAIT)
         for name in ("bus", "process"):
@@ -1226,46 +1352,62 @@ class GeckoProfileSession:
             except subprocess.TimeoutExpired:
                 continue  # kept, not reaped
             setattr(self, name, None)
+        kept = []
+        for started in self.tracked:
+            try:
+                started.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                kept.append(started)  # kept, not reaped
+        self.tracked = tuple(kept)
         return self.processes_left()
 
-    UNMOUNT_PASSES = 4  # passes over the volumes under the session's folder, while each one unmounts something
+    UNMOUNT_PASSES = 4  # passes over the volumes under the session's folder, while each one changes something
+
+    def mount_rows_under(self) -> list[tuple[int, str, str]]:
+        """The rows of the mount table (`mount_rows`) whose mount point is under the session's folder."""
+        top = str(self.tmp.resolve()) + os.sep
+        return [row for row in mount_rows() if row[1].startswith(top)]
+
+    def mount_points(self) -> list[str]:
+        """Every mount point under the session's folder, deepest first, from a new read of the mount table."""
+        return sorted({point for _id, point, _device in self.mount_rows_under()}, key=len, reverse=True)
 
     def unmount_volumes(self) -> list[str]:
         """Unmounts each file system mounted under the session's folder (the Vault volumes its profiles made), deepest
         first, found in the mount table: a volume whose `P.vault` a test renamed is still found, and nothing is walked
-        through a mount. Nothing is tried while a process of the session is left (`processes_left`, asked before each
-        attempt and before the detach), so never under an engine still on it; otherwise a plain unmount, then a lazy detach if
-        that keeps failing. The table is read again after each pass, and another pass made while the last one took a
-        mount away: one mounted over another at the same place, or one mounted meanwhile, gets its own attempt
-        (#1046 review, round 1). Returns every mount point still under the folder in the last read; a table that
-        cannot be read raises (`mount_rows`)."""
+        through a mount. Nothing is tried while a process of the session, or one that might be, is left
+        (`processes_left`, asked before each attempt and before the detach), so never under an engine still on it;
+        otherwise a plain unmount, then a lazy detach if that keeps failing. The table is read again after each pass,
+        and another pass made while the last one unmounted something or changed a row: one mounted over another at
+        the same place, or one mounted meanwhile, gets its own attempt (#1046 review, round 1). A row is its mount ID,
+        mount point and device together, and an unmount that succeeded counts by itself: the kernel gives a freed mount
+        ID, and a freed anonymous device number, to the next mount at once, so a volume mounted meanwhile can show the
+        ID of the one that went, even at the same place (#1064). Returns every mount point still under the folder in
+        the last read; a table that cannot be read raises (`mount_rows`)."""
         from nulavio_launcher.vault import storage
 
-        top = str(self.tmp.resolve()) + os.sep
-
-        def under() -> list[tuple[int, str]]:
-            return [(mount_id, point) for mount_id, point in mount_rows() if point.startswith(top)]
-
-        rows = under()
+        rows = self.mount_rows_under()
         for _ in range(self.UNMOUNT_PASSES):
             if not rows:
                 break
-            for mountpoint in sorted({point for _id, point in rows}, key=len, reverse=True):
+            unmounted = False
+            for mountpoint in sorted({point for _id, point, _device in rows}, key=len, reverse=True):
                 try:
                     storage.Container(Path(mountpoint)).unmount(lazy_after=True, unless=lambda: bool(self.processes_left()))
                 except (storage.StorageError, OSError, subprocess.SubprocessError):
                     continue  # judged below, from the mount table
-            before, rows = rows, under()
-            if not {mount_id for mount_id, _p in before} - {mount_id for mount_id, _p in rows}:
+                unmounted = True
+            before, rows = rows, self.mount_rows_under()
+            if not unmounted and not set(before) - set(rows):
                 break  # nothing went: another pass would only wait as long again
-        return sorted({point for _id, point in rows}, key=len, reverse=True)
+        return sorted({point for _id, point, _device in rows}, key=len, reverse=True)
 
 
 MOUNTINFO = Path("/proc/self/mountinfo")
 
 
-def mount_rows() -> list[tuple[int, str]]:
-    """(mount ID, mount point) of each row of the mount table, the point decoded as the Vault decodes it. Unlike the
+def mount_rows() -> list[tuple[int, str, str]]:
+    """(mount ID, mount point, device) of each row of the mount table, the point decoded as the Vault decodes it. Unlike the
     launcher's reader, which is empty when the table cannot be read, a read that fails raises here, and so does an
     empty table: a session's clean-up must not take that for "nothing mounted" and remove its folder through a live
     volume (#1046 review, round 1)."""
@@ -1275,7 +1417,7 @@ def mount_rows() -> list[tuple[int, str]]:
     for line in MOUNTINFO.read_bytes().split(b"\n"):
         fields = line.split(b" ")
         if len(fields) > 4:
-            rows.append((int(fields[0]), unescape_mount_field(fields[4])))
+            rows.append((int(fields[0]), unescape_mount_field(fields[4]), fields[2].decode(errors="replace")))
     if not rows:
         raise OSError(f"{MOUNTINFO} has no mount")
     return rows
@@ -1300,6 +1442,36 @@ def signal_checked(pids, sig: int, is_it) -> list[int]:
         finally:
             os.close(handle)
     return signalled
+
+
+def boot_ticks() -> int:
+    """Now, in the unit of a process's start time in /proc/<pid>/stat: clock ticks since boot, truncated as the kernel
+    truncates it, so a process started at or after this reads a start time at or above it."""
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
+
+
+def proc_stat(pid: int) -> tuple[str, int, int] | None:
+    """(state, parent PID, start time in clock ticks since boot) of a process, from /proc/<pid>/stat, which any process
+    can read, one that is not dumpable included; None when it is gone."""
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+    except OSError:
+        return None
+    fields = text.rsplit(")", 1)[1].split()  # after the command name, which may hold spaces and parentheses
+    return fields[0], int(fields[1]), int(fields[19])
+
+
+def proc_uids(pid: int) -> tuple[int, ...] | None:
+    """The real, effective, saved and file-system uids of a process, from /proc/<pid>/status (readable as stat is);
+    None when it is gone. Not the owner of /proc/<pid>, which reads as root for a process that is not dumpable."""
+    try:
+        lines = Path(f"/proc/{pid}/status").read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.startswith("Uid:"):
+            return tuple(int(value) for value in line.split()[1:])
+    return None
 
 
 def descendants(pid: int) -> list[int]:
