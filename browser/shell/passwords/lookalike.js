@@ -56,24 +56,40 @@ if (url && HOST.test(similar) && site) {
   const why = document.getElementById("why-continue");
   why.textContent = t(inPrivate ? "lookalikeWhy3Private" : "lookalikeWhy3");
   button.hidden = note.hidden = why.hidden = !onward;
+  // While the choice is being saved, "continue" is aria-disabled and a second press does nothing, but the button is
+  // never disabled: a disabled button can lose the keyboard focus, and after a failed save the person would have to
+  // find it again (#836). It stays pending once saved, while the page goes on to the site.
+  let pending = false;
+  const settle = () => {
+    pending = false;
+    button.removeAttribute("aria-disabled");
+  };
   button.addEventListener("click", async () => {
-    button.disabled = true;
+    if (pending) {
+      return;
+    }
+    pending = true;
+    button.setAttribute("aria-disabled", "true");
     let answer;
     try {
       // The pair this page shows: the module remembers it only if it still finds that same pair for the address.
       answer = await browser.nulavioPasswords.dismiss(origin, site, similar, back);
     } catch (e) {
       // Not remembered: do not open the site as if it were (the warning would silently differ next time). With no
-      // page to go back to any more, only the real site is left.
+      // page to go back to any more, only the real site is left, and the focus "continue" had goes to it.
       console.error("look-alike: could not remember the choice", e);
-      button.disabled = false;
+      settle();
+      const focused = document.activeElement === button;
       button.hidden = note.hidden = why.hidden = e?.message === "no-way-back";
+      if (focused && button.hidden) {
+        real.focus();
+      }
       announce(t("lookalikeDismissFailed"), "error");
       return;
     }
     if (answer?.dismissed !== true) {
       // Nothing remembered: the module no longer finds the pair shown (the saved logins changed meanwhile).
-      button.disabled = false;
+      settle();
       announce(t("lookalikeDismissFailed"), "error");
       return;
     }
