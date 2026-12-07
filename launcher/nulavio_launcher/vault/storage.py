@@ -92,11 +92,13 @@ class UnsafeStaging(StorageError):
     "staging-refused" (#1069), with `entry` and `what` for the person, who moves the entry away (vault.cli's
     refusal()). Except when what is there could not be read (`known` False: a look-up that failed, a mount table that
     could not be read): that may be the protection's own folder, never one to move away on a guess, so
-    "storage-failed"."""
+    "storage-failed". And except a folder whose records match this profile's protection while the protected copy
+    cannot be shown to be complete (`recognized`, #1181): it may hold the only copy that opens, so "staging-unproven",
+    whose words say to keep both folders and move neither."""
 
-    def __init__(self, what: str, entry: Path, *, known: bool = True):
+    def __init__(self, what: str, entry: Path, *, known: bool = True, recognized: bool = False):
         super().__init__(
-            "staging-refused" if known else "storage-failed",
+            "storage-failed" if not known else "staging-unproven" if recognized else "staging-refused",
             f"protecting this profile was interrupted, and {what} is where its files were set aside: it is not taken "
             "for them, and nothing was changed",
         )
@@ -1434,9 +1436,9 @@ def recover_interrupted(path: Path) -> str | None:
                 or st.st_size != len(operation)
                 or paths.read_private_file(marker) != operation
             ):
-                raise UnsafeStaging("a folder without a matching completion record", staging)
+                raise UnsafeStaging("a folder without a matching completion record", staging, recognized=True)
             if not container.exists():
-                raise UnsafeStaging("a folder beside an incomplete protected profile", staging)
+                raise UnsafeStaging("a folder beside an incomplete protected profile", staging, recognized=True)
             _finish_migration(staging, root)
             return "finished"
         # The mount table before P/lock is read (#1043 review): with another file system at P, its lock is not this

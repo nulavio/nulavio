@@ -4616,6 +4616,11 @@ class InterruptedMigrationTest(StorageCase):
                 with self.assertRaises(storage.UnsafeStaging) as ctx:
                     storage.recover_interrupted(path)
                 self.assertIn("incomplete", str(ctx.exception))
+                # Records that match: the words say to keep both folders, never that it was not recognized.
+                self.assertEqual(
+                    (ctx.exception.code, ctx.exception.what, ctx.exception.entry),
+                    ("staging-unproven", "a folder beside an incomplete protected profile", staging),
+                )
                 self.assertEqual(len(list(staging.iterdir())), 10)
                 self.assertEqual((box.root / storage.MIGRATED).read_bytes(), receipt)
                 os.rename(aside, missing)
@@ -4822,6 +4827,75 @@ class InterruptedMigrationTest(StorageCase):
             self.chooser_status(path)
         self.assertEqual(len(list(staging.iterdir())), 10)
         self.assertEqual(box.vault_path.read_bytes(), original_key)
+        (box.root / storage.MIGRATED).write_bytes(receipt)
+
+    def test_a_receipt_that_is_not_this_operation_s_own_file_keeps_the_staged_copy(self):
+        # Each check of the completion receipt alone (#1206 review, round 3): a receipt in the same form as a real one
+        # but another operation's, the receipt with a second link, one whose owner is another user, and a link of the
+        # receipt's length to a file that holds it. The records on both folders match, so the refusal is the one that
+        # says to keep both folders ("staging-unproven"). Put right, the same copy is finished.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-after-copy").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        marker = box.root / storage.MIGRATED
+        receipt = marker.read_bytes()
+        original_key = box.vault_path.read_bytes()
+        inode = receipt.split(b":")[1]
+        other = os.urandom(16).hex().encode("ascii") + b":" + inode
+        self.assertNotEqual(other, receipt)
+        aside, held = self.tmp / "receipt-aside", self.tmp / ("r" * (len(receipt) - 3))
+        paths.write_private_file(held, receipt)
+        real_lstat = type(marker).lstat
+
+        def foreign_lstat(self_, *args, **kwargs):
+            st = real_lstat(self_, *args, **kwargs)
+            if self_ != marker:
+                return st
+            fields = list(st)
+            fields[stat.ST_UID] = os.getuid() + 1
+            return os.stat_result(fields)
+
+        def another_operation():
+            marker.write_bytes(other)
+            return contextlib.nullcontext(), lambda: marker.write_bytes(receipt)
+
+        def a_second_link():
+            os.link(marker, self.tmp / "receipt-link")
+            return contextlib.nullcontext(), lambda: (self.tmp / "receipt-link").unlink()
+
+        def another_owner():
+            return mock.patch.object(type(marker), "lstat", foreign_lstat), lambda: None
+
+        def a_link():
+            os.rename(marker, aside)
+            os.symlink(f"../{held.name}", marker)  # the receipt's length, to a file that holds the receipt
+            self.assertEqual((marker.lstat().st_size, marker.read_bytes()), (len(receipt), receipt))
+
+            def put_back():
+                marker.unlink()
+                os.rename(aside, marker)
+
+            return contextlib.nullcontext(), put_back
+
+        for name, make in (
+            ("another operation's", another_operation),
+            ("a second link", a_second_link),
+            ("another owner", another_owner),
+            ("a link", a_link),
+        ):
+            with self.subTest(name):
+                patch, put_back = make()
+                with patch, self.assertRaises(storage.UnsafeStaging) as ctx:
+                    storage.recover_interrupted(path)
+                put_back()
+                self.assertEqual(
+                    (ctx.exception.code, ctx.exception.what, ctx.exception.entry),
+                    ("staging-unproven", "a folder without a matching completion record", staging),
+                )
+                self.assertEqual(len(list(staging.iterdir())), 10)
+                self.assertEqual(box.vault_path.read_bytes(), original_key)
+                self.assertEqual(marker.read_bytes(), receipt)
+        self.assertEqual(storage.recover_interrupted(path), "finished")
 
     def test_a_staged_folder_put_back_from_a_copy_with_its_records_is_not_settled(self):
         # #1206 review: the records are copied with the folders. A backup taken during a copy, restored with its
@@ -5194,6 +5268,51 @@ class InterruptedMigrationTest(StorageCase):
         )
         for words in ("not this profile's files", "place of the other", "which of the two", "can be used again"):
             self.assertNotIn(words, said)
+
+    def test_a_folder_whose_records_match_is_said_as_this_profile_s_with_both_to_keep(self):
+        # #1206 review, round 3: a staged folder whose records match this profile's protection, refused because the
+        # protected copy cannot be shown to be complete, was said as "not recognized as this profile's files", with a
+        # step to move it away, while it may hold the only copy that opens. Its words say what is true and to keep both;
+        # an entry that is not recognized keeps its own words.
+        entry = self.tmp / "work.plaintext-migrating"
+        quoted = profile.shell_quoted(entry)
+        docs = (
+            'See "An interrupted protection" in Nulavio\'s Vault documentation '
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)"
+        )
+        for what in ("a folder without a matching completion record", "a folder beside an incomplete protected profile"):
+            with self.subTest(what):
+                exc = storage.UnsafeStaging(what, entry, recognized=True)
+                self.assertEqual(exc.code, "staging-unproven")
+                said = vault_cli.refusal(exc, "fallback")
+                self.assertEqual(said, vault_cli.staging_refused(entry, what, "staging-unproven"))
+                self.assertNotIn("\n", said)
+                self.assertTrue(said.startswith("nothing was deleted: "), said)
+                self.assertIn(f"the records on {quoted} match this profile's interrupted protection", said)
+                self.assertIn("could not be shown to be complete, so Nulavio left both as they are", said)
+                self.assertIn(f"Keep both folders and move neither: {quoted} may hold the only copy", said)
+                self.assertTrue(said.endswith(docs), said)
+                for words in ("not recognized", f"move {quoted} away", "If no protection", "try again", "nulavio vault"):
+                    self.assertNotIn(words, said)
+
+                out = io.StringIO()
+                listed = profile.Profile(name="work", path=self.tmp / "work")
+                with (
+                    mock.patch.object(vault_cli.profile, "list_profiles", return_value=[listed]),
+                    mock.patch.object(vault_cli.profile, "refused_folders", return_value=[]),
+                    mock.patch.object(vault_cli.profiles, "status", side_effect=exc),
+                    contextlib.redirect_stdout(out),
+                ):
+                    self.assertEqual(vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False)), 1)
+                    self.assertEqual(out.getvalue(), f"{'work':16} {said}\n")
+                    out.seek(0)
+                    out.truncate()
+                    vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+                listing = [{"profile": "work", "error": "staging-unproven", "entry": str(entry), "what": what}]
+                self.assertEqual(json.loads(out.getvalue()), listing)
+        refused = vault_cli.refusal(storage.UnsafeStaging("a link", entry), "fallback")
+        self.assertEqual(refused, vault_cli.staging_refused(entry, "a link"))
+        self.assertIn("so it was not recognized as this profile's files", refused)
 
     # -- #1069: the refusal names the entry, for the person to move it away ------------------------------------------
 
