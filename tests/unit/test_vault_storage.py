@@ -6251,6 +6251,150 @@ class EncryptedProfileTest(StorageCase):
         self.assertEqual(self.nulavio("vault", "unlock", "home", "--password-stdin", stdin="nope\n").returncode, 1)
 
 
+class PathNameTest(StorageCase):
+    """#1070, #1140: with --path, a profile's name is its folder's, which can hold a line feed or a terminal's escape.
+    Every `nulavio vault` line that says it stays one line, with no control or escape character in it."""
+
+    def test_a_name_is_said_in_printable_characters_only(self):
+        for name, said in (
+            ("work", "work"),
+            ("café perfil", "café perfil"),
+            ("x\n", "x\\n"),
+            ("x\x1b[31m", "x\\x1b[31m"),
+            ("a\tb\rc\x7f", "a\\tb\\rc\\x7f"),
+            ("\x85  \x9b‮", "\\x85\\u2028\\u2029\\x9b\\u202e"),  # NEL, separators, CSI, RTL override
+            ("caf\udce9", "caf\\xe9"),  # a byte that is not UTF-8 (PEP 383)
+            ("a\\nb", "a\\\\nb"),  # a backslash in the name is not read as an escape
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(profiles.printable(name), said)
+                self.assertTrue(profiles.printable(name).isprintable())
+        # What `vault lock` prints of a refused P.vault with another file system at P names the profile and that folder.
+        said = str(profiles.OtherFileSystem("x\x1b[31m\n", "x\x1b[31m\n.vault", ["fuse.sshfs"]))
+        self.assertTrue(said.isprintable(), said)
+        self.assertIn("profile 'x\\x1b[31m\\n': its encrypted folder x\\x1b[31m\\n.vault is refused", said)
+
+    def test_a_command_to_paste_names_the_folder_as_bash_reads_it_back(self):
+        # What profile.shell_quoted leaves as it is (a C1 control, a line separator) goes as its UTF-8 bytes.
+        path = Path("/t/a\x1b\x9b\u2028\u202e b'\n")
+        prof = profile.Profile(name=path.name, path=path)
+        for args in (argparse.Namespace(path=str(path), name=None), argparse.Namespace(path=str(path), name="w\x1b\n")):
+            said = vault_cli._again(args, prof)
+            self.assertTrue(said.isprintable(), said)
+            self.assertTrue(said.startswith("--path $'"), said)
+            read = subprocess.run(["bash", "-c", f"printf %s {said.removeprefix('--path ')}"], capture_output=True, check=True)
+            self.assertEqual(read.stdout, os.fsencode(str(path)))
+        self.assertEqual(vault_cli._again(argparse.Namespace(path=None, name="work"), prof), "work")
+        refused = vault_cli.staging_refused(path, "a file")
+        self.assertTrue(refused.isprintable(), refused)
+        self.assertIn(vault_cli._pasted(path), refused)
+
+    def run_vault(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
+        done = self.nulavio("vault", *args, stdin=stdin)
+        for stream in (done.stdout, done.stderr):
+            self.assertNotIn("\x1b", stream)
+            self.assertEqual([c for c in stream if not (c.isprintable() or c == "\n")], [], stream)
+        return done
+
+    def test_vault_lines_say_a_path_name_with_a_line_feed_and_an_escape_in_one_line(self):
+        path = self.tmp / "x\x1b[31m\n"
+        path.mkdir()
+        (path / "prefs.js").write_text(MARKER)
+        shown = "x\\x1b[31m\\n"
+        status = self.run_vault("status", "--path", str(path))
+        self.assertEqual(status.stdout.splitlines(), [f"{shown:16} not encrypted"])
+        for command in (("unlock", "--password-stdin"), ("rekey", "--password-stdin")):
+            refused = self.run_vault(command[0], "--path", str(path), *command[1:], stdin=PASSWORD + "\n")
+            self.assertEqual(refused.stderr.splitlines(), [f"nulavio: profile '{shown}' is not encrypted"])
+        refused = self.run_vault("lock", "--path", str(path))
+        self.assertEqual(
+            refused.stderr.splitlines(), [f"nulavio: not-encrypted: profile '{shown}' is not protected: there is nothing to lock"]
+        )
+
+        done = self.run_vault("encrypt", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines()[0], f"Profile '{shown}' is now encrypted and locked.")
+        again = self.run_vault("encrypt", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(again.stderr.splitlines(), [f"nulavio: profile '{shown}' is already encrypted"])
+        status = self.run_vault("status", "--path", str(path))
+        self.assertEqual(len(status.stdout.splitlines()), 1, status.stdout)
+        self.assertTrue(status.stdout.startswith(f"{shown:16} locked "), status.stdout)
+        opened = self.run_vault("unlock", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        # The way to lock it again names the folder as bash reads it back: a command that works when pasted.
+        again = f"nulavio vault lock --path {profile.shell_quoted(path.resolve())}"
+        self.assertEqual(opened.stdout.splitlines(), [f"Profile '{shown}' is unlocked until `{again}`."])
+        self.assertEqual((path / "prefs.js").read_text(), MARKER)
+        locked = self.run_vault("lock", "--path", str(path))
+        self.assertEqual(locked.stdout.splitlines(), [f"Profile '{shown}' is locked."])
+        # A name given beside --path is not what the command used (target()), nor what its way back names.
+        opened = self.run_vault("unlock", "w\x1b[32m\n", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertEqual(opened.stdout.splitlines(), [f"Profile '{shown}' is unlocked until `{again}`."])
+        self.assertEqual(self.run_vault("lock", "--path", str(path)).returncode, 0)
+        rekeyed = self.run_vault("rekey", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(rekeyed.returncode, 0, rekeyed.stderr)
+        lines = rekeyed.stdout.splitlines()
+        self.assertTrue(lines[0].startswith(f"A new key for '{shown}': the profile's files ("), lines[0])
+        self.assertIn(f"Profile '{shown}' has a new key. Still opens it: password.", lines)
+        again = f"nulavio vault new-recovery-code --path {profile.shell_quoted(path.resolve())}"
+        self.assertIn(f"It has no recovery code now. Make one: `{again}`.", lines)
+
+    def test_a_refusal_that_names_the_folder_says_it_in_one_line(self):
+        # Codes with no MESSAGES entry ("unreadable", "exists", "missing") are said as `code: detail`, and the detail
+        # names the folder: in one line, printable, as printable() says it, whatever the folder's name holds.
+        path = self.tmp / "x\x1b[31m\n"
+        path.mkdir()
+        (path / "prefs.js").write_text(MARKER)
+        vault_json = storage.Container(path.resolve()).vault_path  # P.vault/vault.json, beside the folder
+        key_file = profiles.printable(str(vault_json))
+        for command in ("new-recovery-code", "add-keyring"):
+            refused = self.run_vault(command, "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+            self.assertEqual(refused.stderr.splitlines(), [f"nulavio: unreadable: {key_file}"], command)
+        done = self.run_vault("encrypt", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        os.chmod(vault_json, 0o600)
+        vault_json.write_text("{")  # damaged; the copy beside it does not say which profile it was
+        status = self.run_vault("status", "--path", str(path))
+        self.assertEqual(
+            status.stderr.splitlines(),
+            [
+                f"nulavio: unreadable: {key_file} does not say which profile it belongs to, so its copy is not shown; an "
+                "unlock still tries the copy"
+            ],
+        )
+        vault_json.with_name("vault.json.bak").unlink()
+        opened = self.run_vault("unlock", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.stderr.splitlines(), [f"nulavio: unreadable: {key_file}"])
+        # And as raised: a key file that is there already, a profile's folder that is not.
+        with self.assertRaises(VaultError) as ctx:
+            Vault.create(vault_json)
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("exists", key_file))
+        gone = self.tmp / "z\x1b[31m\n"
+        vault = Vault.create(self.tmp / "unused.json")
+        with self.assertRaises(storage.StorageError) as ctx:
+            storage.encrypt_existing(gone, vault)
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), ("missing", profiles.printable(str(gone))))
+
+    def test_an_interrupted_protection_is_said_in_one_line(self):
+        # #1070's case: a folder whose name ends in a line feed, its protection stopped between the key file and the
+        # volume; `vault status --path` settles it and says so.
+        path = self.tmp / "y\x1b]0;title\x07\n"
+        path.mkdir()
+        (path / "prefs.js").write_text(MARKER)
+        script = self.tmp / "migrate.py"
+        script.write_text(INTERRUPTED_MIGRATION)
+        args = [sys.executable, str(script), str(ROOT / "launcher"), str(path), "kill-before-volume", PASSWORD]
+        self.assertEqual(subprocess.run(args, capture_output=True, timeout=120).returncode, -signal.SIGKILL)
+        shown = "y\\x1b]0;title\\x07\\n"
+        status = self.run_vault("status", "--path", str(path))
+        self.assertEqual(
+            status.stderr.splitlines(), ["nulavio: " + profiles.RECOVERED["undone"].format(name=shown)], status.stderr
+        )
+        self.assertEqual(status.stdout.splitlines(), [f"{shown:16} not encrypted"])
+        self.assertEqual((path / "prefs.js").read_text(), MARKER)
+
+
 class UnreadableEngineLockTest(StorageCase):
     """#1054: an engine's lock in the mounted volume that cannot be read (os.readlink of P/lock failing with EIO, as in
     a damaged volume). The watcher and "lock on exit" took it for no engine and detached the volume under the engine

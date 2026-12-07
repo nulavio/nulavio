@@ -20,7 +20,7 @@ import time
 
 from .. import log, profile
 from . import storage
-from .core import RECOVERY_KDF, Vault, VaultError
+from .core import RECOVERY_KDF, Vault, VaultError, printable
 from .providers import Keyring, add_os_keyring, unlock_os_keyring
 from .storage import Container, recover_interrupted, recover_rekey
 
@@ -79,7 +79,8 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         outcome = None
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
-        print("nulavio: " + RECOVERED[outcome].format(name=prof.name), file=sys.stderr)  # never stdout: a helper's protocol
+        # Never stdout: a helper's protocol. The name in one line (#1070).
+        print("nulavio: " + RECOVERED[outcome].format(name=printable(prof.name)), file=sys.stderr)
     outcome = recover_rekey(prof.path)
     if outcome:
         log.event("vault.rekey-recovered", profile=prof.name, outcome=outcome)
@@ -170,9 +171,9 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         plain = _plain(box, strict=True)
         mounted = not plain and not refused and box.mounted(strict=True)
     except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
-        raise storage.mount_check_failed(prof.name, exc) from None
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
     if plain:
-        raise VaultError("not-encrypted", f"profile '{prof.name}' is not protected: there is nothing to lock")
+        raise VaultError("not-encrypted", f"profile '{printable(prof.name)}' is not protected: there is nothing to lock")
     if refused:
         # P.vault refused (a link, one that leads nowhere too): by the mount table's type field alone, as #1017
         # decides everywhere else (#1111, option 2). The mount visible at P, the one an unmount there takes, is
@@ -188,7 +189,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     pid = prof.running_pid()
     if pid:
         if not force:
-            raise profile.ProfileInUse(f"profile '{prof.name}' is open (pid {pid}); close it or use --force")
+            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' is open (pid {pid}); close it or use --force")
         # Signalled only when the engine's two marks name it, the `.parentlock` holder and the `+` link the engine
         # writes with its own PID, and /proc does not show a later process that got a crashed engine's PID
         # (Profile.may_signal). Anything else (another tool that took a lock of the engine's shape over a crash's link,
@@ -199,7 +200,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
             pid = prof.running_pid()
             if pid and not prof.may_signal(pid):
                 raise profile.ProfileInUse(
-                    f"profile '{prof.name}' is held by pid {pid}, which is not the engine its lock link names; it was "
+                    f"profile '{printable(prof.name)}' is held by pid {pid}, which is not the engine its lock link names; it was "
                     "not signalled: close it, or try again in a moment"
                 )
     if pid:
@@ -208,7 +209,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         while prof.running_pid() and time.monotonic() < deadline:
             time.sleep(0.3)
         if prof.running_pid():
-            raise profile.ProfileInUse(f"profile '{prof.name}' did not close in {wait:.0f} s")
+            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' did not close in {wait:.0f} s")
     if after_exit:
         engine = _Engine(prof, box, grace=AUTOLOCK_GRACE)
         budget = 60.0
@@ -226,7 +227,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
                 # handle that nothing is mounted there, and then the error (#1076 review, round 3).
                 with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
                     box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
-                raise storage.mount_check_failed(prof.name, exc) from None
+                raise storage.mount_check_failed(printable(prof.name), exc) from None
             if not mounted:
                 # Unmounted meanwhile (`nulavio vault lock`, or by hand): the bare folder is still made read-only, as
                 # the end of an unmount makes it (#1076 review, round 2).
@@ -235,7 +236,9 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
                 break
             outcome, spent = _unmount_unless_taken(box, prof, engine, wait=budget, strict=True, guard=guard)
         if outcome == "taken":
-            raise profile.ProfileInUse(f"profile '{prof.name}' was opened again while it was being locked; it stays unlocked")
+            raise profile.ProfileInUse(
+                f"profile '{printable(prof.name)}' was opened again while it was being locked; it stays unlocked"
+            )
         if outcome == "busy":
             raise storage.StorageError("busy", "another change to this profile is in progress")
     else:
@@ -254,7 +257,7 @@ class OtherFileSystem(storage.StorageError):
         where = "mounted on top at its folder" if over else "mounted at its folder"
         super().__init__(
             "storage-failed",
-            f"profile '{name}': its encrypted folder {root} is refused, and another file system "
+            f"profile '{printable(name)}': its encrypted folder {printable(root)} is refused, and another file system "
             f"({', '.join(types)}) is {where}; nothing was unmounted. Unmount it yourself, then lock again",
         )
         self.types = types
@@ -270,7 +273,7 @@ def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
     try:
         rows = box._mounts_at_mountpoint(strict_table=True)
     except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
-        raise storage.mount_check_failed(prof.name, exc) from None
+        raise storage.mount_check_failed(printable(prof.name), exc) from None
     if not rows:
         return False
     covered = {parent for _mount, parent, _kind, _source in rows}
