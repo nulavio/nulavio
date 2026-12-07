@@ -266,6 +266,21 @@ class GnupgFolderTest(unittest.TestCase):
     home and does not start when the longest socket path passes gpg_tool.SOCKET_PATH_MAX bytes. A long TMPDIR gave such
     paths, and the GnuPG tests failed before reaching what they check."""
 
+    def setUp(self) -> None:
+        # These cases model where a folder goes, not the host's mounts: /tmp (and a folder made in it) reads as a place
+        # that can run programs, also on a host that mounts /tmp noexec. The noexec case below sets the flag itself.
+        real = os.statvfs
+
+        def statvfs(path):
+            found = real(path)
+            if os.fspath(path) != "/tmp" and not os.fspath(path).startswith("/tmp/"):
+                return found
+            return os.statvfs_result((*found[:8], found.f_flag & ~getattr(os, "ST_NOEXEC", 0), *found[9:]))
+
+        patcher = mock.patch.object(os, "statvfs", statvfs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def long_tmpdir(self, extra: int, root: str | None = None) -> str:
         base = Path(tempfile.mkdtemp(prefix="nv-gpgdir-", dir=root))
         self.addCleanup(base.rmdir)
