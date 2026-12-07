@@ -7405,19 +7405,28 @@ class DisconnectTest(Home):
             os.set_blocking(read_fd, True)
 
     def fresh_log(self, dropped: int = 0):
-        """The log's state for this test alone: lines lost, a line left open, the encoder of a stream."""
+        """The log's state for this test alone (#1057: one per stream), with `dropped` lines lost on sys.stderr."""
         from nulavio_launcher.ai import log
 
-        for name, value in (("_dropped", dropped), ("_open", False), ("_tail", b""), ("_sink", None)):
-            self.enterContext(mock.patch.object(log, name, value))
+        self.enterContext(mock.patch.object(log, "_streams", {}))
+        if dropped:
+            log._state(sys.stderr).dropped = dropped
         return log
 
-    def stderr_on(self, read_fd: int, write_fd: int, encoding: str = "utf-8"):
+    @staticmethod
+    def lost(stream=None) -> int:
+        """The lines lost on that stream (sys.stderr by default) that no line has reported yet."""
+        from nulavio_launcher.ai import log
+
+        return log._state(sys.stderr if stream is None else stream).dropped
+
+    def stderr_on(self, read_fd: int, write_fd: int, encoding: str = "utf-8", errors: str = "backslashreplace"):
         """sys.stderr on that pipe, line-buffered as the interpreter's own: a print of a line writes it at once."""
-        stderr = os.fdopen(write_fd, "w", buffering=1, encoding=encoding, errors="backslashreplace")
+        stderr = os.fdopen(write_fd, "w", buffering=1, encoding=encoding, errors=errors)
         self.addCleanup(stderr.close)
         self.addCleanup(self.read_all, read_fd)  # so the stream can close
         self.enterContext(mock.patch.object(sys, "stderr", stderr))
+        return stderr
 
     def test_a_log_to_a_full_stderr_is_dropped_and_counted(self):
         from nulavio_launcher.ai import log
@@ -7431,11 +7440,11 @@ class DisconnectTest(Home):
         self.assertFalse(thread.is_alive(), "a log waited for a stderr nobody reads")
         os.read(read_fd, 100)  # less than a page read: still no room for a line
         log.log("line 3")
-        self.assertEqual(log._dropped, 4)
+        self.assertEqual(self.lost(), 4)
         self.read_all(read_fd)  # the client reads it all
         log.log("after")
         self.assertEqual(self.read_now(read_fd), b"nulavio-ai: 4 log lines dropped: stderr was not read\nafter\n")
-        self.assertEqual(log._dropped, 0)
+        self.assertEqual(self.lost(), 0)
         log.log("y" * 10 * log.LINE)  # a line longer than one atomic write is cut
         self.assertEqual(len(self.read_now(read_fd)), log.LINE)
         log.log("ç" * log.LINE)  # two bytes each in UTF-8: never cut in two
@@ -7453,7 +7462,7 @@ class DisconnectTest(Home):
         self.assertEqual(self.read_now(read_fd), b"nulavio: /home/jo\xe3o/.local is not safe \\u2192 refused\n")
         log.log("ã" * 2 * log.LINE)  # cut whole characters, at most one atomic write
         self.assertEqual(self.read_now(read_fd), b"\xe3" * (log.LINE - 1) + b"\n")
-        self.assertEqual(log._dropped, 0)
+        self.assertEqual(self.lost(), 0)
 
     def test_a_log_writes_a_byte_order_mark_once_as_the_stream_would(self):
         read_fd, write_fd = os.pipe()
@@ -7489,10 +7498,11 @@ class DisconnectTest(Home):
                 raise RuntimeError("no encoding")
 
         log = self.fresh_log()
-        with mock.patch.object(sys, "stderr", Odd()):
+        odd = Odd()
+        with mock.patch.object(sys, "stderr", odd):
             log.log("joão \udc80")  # no exception out of the log, which the end of a session relies on
         self.assertEqual(self.read_now(read_fd), b"jo\xc3\xa3o \\udc80\n")
-        self.assertEqual(log._dropped, 0)
+        self.assertEqual(self.lost(odd), 0)
 
     def test_a_log_to_a_unix_socket_with_little_room_does_not_wait(self):
         """A socket's POLLOUT does not promise room for a whole line: with the smallest send buffer and one short
@@ -7524,8 +7534,8 @@ class DisconnectTest(Home):
             while chunk := peer.recv(65536):
                 got += chunk
         line = b"z" * (log.LINE - 1) + b"\n"
-        self.assertIn((got, log._dropped), [(b"x" + line, 0), (got, 1)])  # whole, or cut short and counted
-        if log._dropped:  # the next line, its note first, starts on a line of its own
+        self.assertIn((got, self.lost()), [(b"x" + line, 0), (got, 1)])  # whole, or cut short and counted
+        if self.lost():  # the next line, its note first, starts on a line of its own
             log.log("after")
             peer.setblocking(True)
             peer.settimeout(10)
@@ -7543,7 +7553,7 @@ class DisconnectTest(Home):
         cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:10]), fstat=os.fstat)
         with mock.patch.object(log, "os", cut):
             log.log("cut short")  # a file at its size limit takes only the first bytes
-        self.assertEqual(log._dropped, 3)
+        self.assertEqual(self.lost(), 3)
         log.log("after")  # on a line of its own: a reader of lines still finds the note
         note = b"nulavio-ai: 3 log lines dropped: stderr was not read\n"
         self.assertEqual(self.read_now(read_fd), b"nulavio-ai\n" + note + b"after\n")
@@ -7570,7 +7580,7 @@ class DisconnectTest(Home):
                         log.log("lost")
                 log.log("after")
                 self.assertEqual(self.read_now(read_fd).decode(encoding), want)
-                self.assertEqual((log._dropped, log._tail), (0, b""))
+                self.assertEqual((self.lost(), log._state(sys.stderr).tail), (0, b""))
 
     def test_a_log_owed_bytes_fit_in_one_write_and_stay_with_their_stream(self):
         read_fd, write_fd = os.pipe()
@@ -7580,18 +7590,23 @@ class DisconnectTest(Home):
         cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:1]), fstat=os.fstat)
         with mock.patch.object(log, "os", cut):
             log.log("ç")  # one byte of "ç" went out: one is owed
-        self.assertEqual(log._tail, b"\xa7")
+        self.assertEqual(log._state(sys.stderr).tail, b"\xa7")
         log.log("ç" * log.LINE)  # what is owed counts in the one atomic write
         line = self.read_now(read_fd)
         self.assertLessEqual(len(line), log.LINE)
         self.assertTrue(line.decode().startswith("ç\nnulavio-ai: 1 log line dropped"), line[:80])
         with mock.patch.object(log, "os", cut):
             log.log("ç")
+        first = sys.stderr
         read2, write2 = os.pipe()
         self.addCleanup(os.close, read2)
-        self.stderr_on(read2, write2)  # another stream: the byte owed to the first never goes to it
+        self.stderr_on(read2, write2)  # another stream (#1057): neither the byte owed to the first nor its count
         log.log("other")
-        self.assertEqual(self.read_now(read2), b"\nnulavio-ai: 1 log line dropped: stderr was not read\nother\n")
+        self.assertEqual(self.read_now(read2), b"other\n")
+        with mock.patch.object(sys, "stderr", first):
+            log.log("back")  # the first stream gets them back: the byte that finishes "ç", then a line of its own
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
+        self.assertEqual(self.read_now(read_fd), b"\xc3\xa7\n" + note + b"back\n")
 
     def test_a_log_to_a_stream_without_a_descriptor_never_raises(self):
         from nulavio_launcher.ai import log
@@ -7609,11 +7624,139 @@ class DisconnectTest(Home):
         with mock.patch.object(sys, "stderr", closed):
             log.log("lost")  # a stream closed by its caller: the line is lost and counted
             log.log("lost too")
-        self.assertEqual(log._dropped, 2)
+        self.assertEqual(self.lost(closed), 2)
         with mock.patch.object(sys, "stderr", Stub()) as stub:
-            log.log("back")  # a stream that takes it again says what was lost first
-        self.assertEqual(stub.getvalue(), "nulavio-ai: 2 log lines dropped: stderr was not read\nback\n")
-        self.assertEqual(log._dropped, 0)
+            log.log("other")  # another stream (#1057): the losses are the closed stream's, not its own
+        self.assertEqual((stub.getvalue(), self.lost(closed)), ("other\n", 2))
+        stub.write = mock.Mock(side_effect=OSError("full"))
+        with mock.patch.object(sys, "stderr", stub):
+            log.log("lost")
+            del stub.write  # a stream that takes it again says what was lost first
+            log.log("back")
+        self.assertEqual(stub.getvalue(), "other\nnulavio-ai: 1 log line dropped: stderr was not read\nback\n")
+        self.assertEqual(self.lost(stub), 0)
+        with mock.patch.object(sys, "stderr", None):
+            log.log("nowhere")  # no stderr at all (pythonw, a closed descriptor 2 at start): nothing raised
+
+    # #1057: the log's state belongs to the stream it was written for.
+
+    def test_a_log_reports_lost_lines_once_when_a_stream_goes_both_ways(self):
+        """Case 1: one stream written by both paths at once (its descriptor, then its own write() while that write is
+        under way): the note of the lines lost goes out once, and the count never goes below zero."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+
+        class Both(io.StringIO):
+            descriptor = True
+
+            def fileno(self):
+                if self.descriptor:
+                    return write_fd
+                raise OSError("no descriptor now")
+
+        both = Both()
+        self.enterContext(mock.patch.object(sys, "stderr", both))
+        log = self.fresh_log(dropped=2)
+
+        def write(fd, data):
+            both.descriptor = False
+            log.log("inner")  # the other path, while this write is under way
+            return os.write(fd, data)
+
+        with mock.patch.object(log, "os", SimpleNamespace(write=write, fstat=os.fstat)):
+            log.log("outer")
+        note = b"nulavio-ai: 2 log lines dropped: stderr was not read\n"
+        self.assertEqual((self.read_now(read_fd), both.getvalue()), (note + b"outer\n", "inner\n"))
+        self.assertEqual(self.lost(both), 0)
+
+    def test_a_log_keeps_each_streams_mark_open_line_and_owed_bytes(self):
+        """Case 2: lines go to stream A (UTF-8 with a byte-order mark), one cut inside a character, then to stream B,
+        then to A again. A gets one mark, its cut line ended by the bytes owed to it and its own note; B gets none of
+        A's: no newline, no note, no half character."""
+        read_a, write_a = os.pipe()
+        self.addCleanup(os.close, read_a)
+        a = self.stderr_on(read_a, write_a, encoding="utf-8-sig")
+        log = self.fresh_log()
+        log.log("one")
+        cut = SimpleNamespace(write=lambda fd, data: os.write(fd, data[:1]), fstat=os.fstat)
+        with mock.patch.object(log, "os", cut):
+            log.log("ç")  # one byte of "ç" went out: one is owed to A
+        read_b, write_b = os.pipe()
+        self.addCleanup(os.close, read_b)
+        self.stderr_on(read_b, write_b, encoding="utf-8-sig")
+        log.log("two")
+        self.assertEqual(self.read_now(read_b), b"\xef\xbb\xbftwo\n")
+        self.assertEqual(self.lost(), 0)
+        with mock.patch.object(sys, "stderr", a):
+            log.log("three")
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
+        self.assertEqual(self.read_now(read_a), b"\xef\xbb\xbfone\n" + "ç".encode() + b"\n" + note + b"three\n")
+
+    def test_a_log_does_not_keep_a_retired_stream_alive(self):
+        """Case 3: a host logs to a pipe-backed stderr, puts the old one back and drops the pipe's stream without
+        closing it. Nothing in the log holds that stream, so its write end closes and the reader sees the end."""
+        import gc
+        import weakref
+
+        log = self.fresh_log()
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        stream = os.fdopen(write_fd, "w", buffering=1, encoding="utf-8", errors="backslashreplace")
+        with mock.patch.object(sys, "stderr", stream):
+            log.log("while it is stderr")
+        self.assertEqual(self.read_now(read_fd), b"while it is stderr\n")
+        retired = weakref.ref(stream)
+        del stream
+        gc.collect()
+        if retired() is not None:  # without the fix: close it here, or the test's pipe stays open
+            retired().close()
+            self.fail("the log keeps a stream that is no longer stderr")
+        self.assertEqual(self.read_now(read_fd), b"")  # the end of the pipe: no writer left
+        self.assertEqual(log._streams, {})  # its state went with it
+
+    def test_a_log_to_a_text_stream_that_takes_part_of_a_line_counts_it(self):
+        """Case 4: a stream with no descriptor whose write() takes only part of the text (it returns how much): the
+        line counts as lost with the earlier ones, and the next line starts on a line of its own with the note."""
+
+        class Part(io.StringIO):
+            room = 10
+
+            def fileno(self):
+                raise OSError("no descriptor")
+
+            def write(self, text):
+                taken = text[: self.room]
+                super().write(taken)
+                return len(taken)
+
+        part = Part()
+        self.enterContext(mock.patch.object(sys, "stderr", part))
+        log = self.fresh_log(dropped=2)
+        log.log("cut short")
+        self.assertEqual((part.getvalue(), self.lost()), ("nulavio-ai", 3))
+        part.room = 1000
+        log.log("after")
+        note = "nulavio-ai: 3 log lines dropped: stderr was not read\n"
+        self.assertEqual((part.getvalue(), self.lost()), ("nulavio-ai\n" + note + "after\n", 0))
+
+    def test_a_log_a_strict_stream_cannot_encode_is_lost_not_written_in_utf8(self):
+        """Case 5: a Latin-1 stderr with the strict handler raises on "→", as print did on main: that line is lost and
+        counted, never written in UTF-8 between Latin-1 lines. Only a codec Python does not know gets UTF-8."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd, encoding="latin-1", errors="strict")
+        log = self.fresh_log()
+        log.log("joão")
+        log.log("joão \u2192 refused")
+        self.assertEqual(self.lost(), 1)
+        log.log("after")
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n"
+        self.assertEqual(self.read_now(read_fd), b"jo\xe3o\n" + note + b"after\n")
+        unknown = SimpleNamespace(fileno=lambda: write_fd, encoding="x-no-such-codec", errors="strict")
+        with mock.patch.object(sys, "stderr", unknown):
+            log.log("joão \u2192 x")
+        self.assertEqual(self.read_now(read_fd), "joão \u2192 x\n".encode())
 
     def serve_process(self, bridge: str):
         """`mcp.Server(Bridge()).serve()` in a process of its own, its stderr a full pipe nobody reads. It writes
@@ -7633,7 +7776,7 @@ class DisconnectTest(Home):
             "    def end(self): os.write(mark, b'ended\\n')\n"
             "mcp.DRAIN = 0.5\n"
             "mcp.Server(Bridge()).serve()\n"
-            "os.write(mark, f'returned {log._dropped}\\n'.encode())\n"
+            "os.write(mark, f'returned {log._state(sys.stderr).dropped}\\n'.encode())\n"
         )
         launcher = str(Path(mcp.__file__).resolve().parents[2])
         with contextlib.ExitStack() as child_ends:  # each end has one owner from the moment it opens, also on failure
@@ -7714,7 +7857,6 @@ class DisconnectTest(Home):
         self.assertEqual(self.exits_soon(process, marks), b"returned 1")  # the writer's line, dropped
 
     def test_serve_on_the_command_line_does_not_wait_for_a_full_stderr(self):
-        from nulavio_launcher.ai import log
         from nulavio_launcher.cli import main
 
         _agent, token = registry.add("Silent", "other", "restricted")
@@ -7737,19 +7879,19 @@ class DisconnectTest(Home):
             return results[0]
 
         self.assertEqual(returns(["ai", "serve", "--headless"]), 0)
-        self.assertEqual(log._dropped, 1)  # the line naming the session
+        self.assertEqual(self.lost(), 1)  # the line naming the session
         with mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": "nope"}):
             self.assertEqual(returns(["ai", "serve"]), 2)
-        self.assertEqual(log._dropped, 2)
+        self.assertEqual(self.lost(), 2)
         # An error closing the session, which serve() raises again: main's line goes through the log too.
         server.return_value.serve.side_effect = PermissionError("the local-address file could not be removed")
         self.assertEqual(returns(["ai", "serve"]), 1)
-        self.assertEqual(log._dropped, 4)  # the session's line and the error
+        self.assertEqual(self.lost(), 4)  # the session's line and the error
         handlers = {"agents": mock.Mock(side_effect=PermissionError("denied"))}
         with mock.patch.dict(ai_cli.HANDLERS, handlers), mock.patch.object(sys, "stderr", io.StringIO()) as err:
             self.assertEqual(main(["ai", "agents"]), 1)  # any other command prints it as before
         self.assertEqual(err.getvalue(), "nulavio: PermissionError: denied\n")
-        self.assertEqual(log._dropped, 4)
+        self.assertEqual(self.lost(), 4)
 
 
 class ProfilesAndKeysTest(Home):
