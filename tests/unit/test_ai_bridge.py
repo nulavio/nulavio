@@ -2238,9 +2238,8 @@ class AuditTest(Home):
         """A patch of this computer's lookup that lists the hosts looked up; other.example resolves to it."""
         return mock.patch.object(policy, "_resolves_locally", side_effect=lambda h: hosts.append(h) or h == "other.example")
 
-    def destination_bridge(self, level, grants=(), sites=None, interact="allow"):
+    def destination_bridge(self, level, grants=(), sites=None):
         agent, _ = registry.add(f"dest-{len(registry.load()['agents'])}", "other", level)
-        registry.grant(agent["id"], "interact", interact)  # no question before the link
         for name, mode in grants:
             registry.grant(agent["id"], name, mode)
         if sites:
@@ -2268,6 +2267,7 @@ class AuditTest(Home):
                     ):
                         result = bridge.call(tool, arguments)
                     self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+                    self.assertEqual(hosts, ["other.example"] if looked else [])  # looked up once, or not at all
 
     def test_a_links_host_is_looked_up_only_when_navigate_can_go_there(self):
         # interact allowed: no question before the link, so the look before it (#748) refuses nothing, and the
@@ -2304,6 +2304,31 @@ class AuditTest(Home):
         ):
             result = bridge.call("navigate", {"tab": "t1", "url": self.DESTINATION})
         self.assert_destination_refused(result, bridge, hosts, True, "local_resources", "preset:restricted")
+        self.assertEqual(hosts, ["other.example"])
+
+    def test_an_address_agents_never_go_to_is_refused_as_before_whatever_navigate_is(self):
+        # Classified before the lookup is decided: the same tool error with navigate blocked, outside the sites or
+        # neither, and nothing looked up.
+        for url, message in (
+            ("https://a%41.example/", "addresses with an encoded host are not opened"),
+            ("https://u:p@other.example/", "addresses with a user name or password are not opened"),
+            ("javascript:alert(1)", "javascript: addresses are not opened"),
+        ):
+            for tool in ("navigate", "tab_new"):
+                for grants, sites, *_ in self.DESTINATION_CASES:
+                    with self.subTest(url=url[:30], tool=tool, grants=grants, sites=sites):
+                        bridge = self.destination_bridge("restricted", grants, sites)
+                        hosts: list[str] = []
+                        arguments = {"url": url, **({"tab": "t1"} if tool == "navigate" else {})}
+                        with (
+                            self.resolver(hosts),
+                            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                        ):
+                            result = bridge.call(tool, arguments)
+                        self.assertTrue(result["isError"], result)
+                        self.assertIn(message, result["content"][0]["text"])
+                        self.assertEqual((hosts, bridge.approver.asked), ([], []))
 
     def test_the_look_has_one_time_budget_for_all_the_documents(self):
         # Documents that do not answer: the look stops at its budget, not after each of them, and the call goes on

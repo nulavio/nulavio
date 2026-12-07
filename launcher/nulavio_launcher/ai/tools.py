@@ -637,9 +637,13 @@ class Bridge:
         was not is classified again once navigate is allowed (require_url)."""
         if resolve:
             self._go_on("navigate", at=url)
-            resolve = always or self._looks_up(url)
         try:
-            target = policy.classify_url(url, resolve)
+            # Classified first without the lookup: what it refuses is refused whatever navigate is, and _looks_up reads
+            # only an address it let through.
+            target = policy.classify_url(url, resolve=False)
+            resolve = resolve and (always or self._looks_up(url))
+            if resolve:
+                target = policy.classify_url(url)
         except policy.UrlRefused as exc:
             self._target = url
             raise ToolError(str(exc)) from None
