@@ -6263,7 +6263,7 @@ class PathNameTest(StorageCase):
             ("x\x1b[31m", "x\\x1b[31m"),
             ("a\tb\rc\x7f", "a\\tb\\rc\\x7f"),
             ("\x85  \x9b‮", "\\x85\\u2028\\u2029\\x9b\\u202e"),  # NEL, separators, CSI, RTL override
-            ("caf" + os.fsdecode(b"\xe9"), "caf\\xe9"),  # a byte that is not UTF-8 (PEP 383)
+            ("caf\udce9", "caf\\xe9"),  # a byte that is not UTF-8 (PEP 383)
             ("a\\nb", "a\\\\nb"),  # a backslash in the name is not read as an escape
         ):
             with self.subTest(name=name):
@@ -6273,6 +6273,21 @@ class PathNameTest(StorageCase):
         said = str(profiles.OtherFileSystem("x\x1b[31m\n", "x\x1b[31m\n.vault", ["fuse.sshfs"]))
         self.assertTrue(said.isprintable(), said)
         self.assertIn("profile 'x\\x1b[31m\\n': its encrypted folder x\\x1b[31m\\n.vault is refused", said)
+
+    def test_a_command_to_paste_names_the_folder_as_bash_reads_it_back(self):
+        # What profile.shell_quoted leaves as it is (a C1 control, a line separator) goes as its UTF-8 bytes.
+        path = Path("/t/a\x1b\x9b\u2028\u202e b'\n")
+        prof = profile.Profile(name=path.name, path=path)
+        for args in (argparse.Namespace(path=str(path), name=None), argparse.Namespace(path=str(path), name="w\x1b\n")):
+            said = vault_cli._again(args, prof)
+            self.assertTrue(said.isprintable(), said)
+            self.assertTrue(said.startswith("--path $'"), said)
+            read = subprocess.run(["bash", "-c", f"printf %s {said.removeprefix('--path ')}"], capture_output=True, check=True)
+            self.assertEqual(read.stdout, os.fsencode(str(path)))
+        self.assertEqual(vault_cli._again(argparse.Namespace(path=None, name="work"), prof), "work")
+        refused = vault_cli.staging_refused(path, "a file")
+        self.assertTrue(refused.isprintable(), refused)
+        self.assertIn(vault_cli._pasted(path), refused)
 
     def run_vault(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
         done = self.nulavio("vault", *args, stdin=stdin)
@@ -6312,6 +6327,18 @@ class PathNameTest(StorageCase):
         self.assertEqual((path / "prefs.js").read_text(), MARKER)
         locked = self.run_vault("lock", "--path", str(path))
         self.assertEqual(locked.stdout.splitlines(), [f"Profile '{shown}' is locked."])
+        # A name given beside --path is not what the command used (target()), nor what its way back names.
+        opened = self.run_vault("unlock", "w\x1b[32m\n", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.assertEqual(opened.stdout.splitlines(), [f"Profile '{shown}' is unlocked until `{again}`."])
+        self.assertEqual(self.run_vault("lock", "--path", str(path)).returncode, 0)
+        rekeyed = self.run_vault("rekey", "--path", str(path), "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(rekeyed.returncode, 0, rekeyed.stderr)
+        lines = rekeyed.stdout.splitlines()
+        self.assertTrue(lines[0].startswith(f"A new key for '{shown}': the profile's files ("), lines[0])
+        self.assertIn(f"Profile '{shown}' has a new key. Still opens it: password.", lines)
+        again = f"nulavio vault new-recovery-code --path {profile.shell_quoted(path.resolve())}"
+        self.assertIn(f"It has no recovery code now. Make one: `{again}`.", lines)
 
     def test_an_interrupted_protection_is_said_in_one_line(self):
         # #1070's case: a folder whose name ends in a line feed, its protection stopped between the key file and the

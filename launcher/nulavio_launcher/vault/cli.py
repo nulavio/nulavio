@@ -143,8 +143,8 @@ STAGING_CODES = frozenset({"staging-refused", "staging-unproven"})
 
 
 def staging_refused(entry: str | Path, what: str, code: str = "staging-refused") -> str:
-    """MESSAGES[code] for that entry, as bash reads it back, in one line (#1069)."""
-    return MESSAGES[code].format(entry=profile.shell_quoted(Path(entry)), what=what)
+    """MESSAGES[code] for that entry, as bash reads it back, in one line (#1069, #1140)."""
+    return MESSAGES[code].format(entry=_pasted(entry), what=what)
 
 
 def _as_text(path: str) -> str:
@@ -184,10 +184,17 @@ def read_secret(prompt: str, *, from_stdin: bool, confirm: bool = False) -> str 
     return None
 
 
+def _pasted(path: str | Path) -> str:
+    """A path as bash reads it back (profile.shell_quoted), with what that still leaves unprintable (a C1 control, a
+    line separator, a bidi control) written as its UTF-8 bytes, \\xNN, which `$'...'` reads back the same: one line,
+    no control or escape character (#1140)."""
+    return "".join(c if c.isprintable() else "".join(f"\\x{b:02x}" for b in c.encode()) for c in profile.shell_quoted(Path(path)))
+
+
 def _again(args, prof: profile.Profile) -> str:
-    """The profile as a `nulavio vault` command to paste takes it: its name, or --path and its folder as bash reads it
-    back, in one line (#1140)."""
-    return args.name or f"--path {profile.shell_quoted(prof.path)}"
+    """The profile as a `nulavio vault` command to paste takes it: --path and its folder when it was chosen so, as
+    target() chooses it (a name given beside --path is not looked at), else its name (#1140)."""
+    return f"--path {_pasted(prof.path)}" if getattr(args, "path", None) else args.name
 
 
 def target(args) -> profile.Profile:
