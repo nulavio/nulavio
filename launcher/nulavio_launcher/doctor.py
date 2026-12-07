@@ -579,6 +579,12 @@ def _profile_access_problems(prof: profile.Profile) -> list[str]:
     return [problem] if problem else []
 
 
+def _enterable(folder: Path) -> bool:
+    """Whether this user can go into `folder` (search permission, as the kernel decides it). check_private has
+    already refused a link at the profile's place, so `folder` is the profile's own directory."""
+    return os.access(folder, os.X_OK)
+
+
 def check_profiles() -> list[Check]:
     checks = []
     for prof in profile.list_profiles():
@@ -595,6 +601,8 @@ def check_profiles() -> list[Check]:
         )
         checks += check_seeds(prof)
         checks += check_guard(prof)
+        if not _enterable(prof.path):
+            continue  # nothing in it can be read: its permissions line already says so (#969; Python 3.12's exists() raises)
         locked = {e.id: e for e in extensions.load_lock().values()}
         for ext in extensions.installed_in_profile(prof.path):
             origin = "pinned in lock" if ext["id"] in locked else "installed by the user or another program"
