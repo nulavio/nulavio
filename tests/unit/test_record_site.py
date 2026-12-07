@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -547,10 +548,29 @@ class OutsideTheSuiteTest(unittest.TestCase):
 
     WRAPPER = "scripts/site/record_site.sh"  # as the documentation writes it: by its path from the checkout
 
+    # A stand-in for podman that records its arguments and captures nothing. The log's path comes from the
+    # environment, so no character of TMPDIR reaches shell source (#892).
+    PODMAN = '#!/bin/sh\nprintf "%s\\n" "$@" >> "$RECORD_SITE_TEST_PODMAN_LOG"\n'
+
+    def podman(self, tmp: str) -> tuple[str, Path]:
+        """The PATH that puts the stand-in first, and its log. The wrapper runs only when that PATH finds the stand-in:
+        a TMPDIR with a colon splits the entry, and the host's podman would then build the release test image (#892)."""
+        bin_dir = Path(tmp) / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "podman").write_text(self.PODMAN, encoding="utf-8")
+        (bin_dir / "podman").chmod(0o755)
+        path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        if shutil.which("podman", path=path) != str(bin_dir / "podman"):
+            self.skipTest(f"PATH cannot put the podman stand-in in {bin_dir} first (TMPDIR has a {os.pathsep!r}?)")
+        return path, Path(tmp) / "podman.args"
+
     def wrapper(self, tmp: str, *args: str, cwd: Path = ROOT, path: str | None = None):
-        """Run for real. `cache` has a space in its name, and CDPATH is set, as a maintainer's shell may have them."""
+        """Run for real. `cache` has a space in its name, and CDPATH is set, as a maintainer's shell may have them.
+        NULAVIO_ASAN_LOG_DIR is left out: the integration runner would make that directory on the host (#892)."""
         cache = Path(tmp) / "not there" / "yet"
         env = {**os.environ, "XDG_CACHE_HOME": str(cache), "CDPATH": ".", "PATH": path or os.environ["PATH"]}
+        env["RECORD_SITE_TEST_PODMAN_LOG"] = str(Path(tmp) / "podman.args")
+        env.pop("NULAVIO_ASAN_LOG_DIR", None)
         wrapper = self.WRAPPER if cwd == ROOT else str(ROOT / self.WRAPPER)
         done = subprocess.run(["bash", wrapper, *args], cwd=cwd, env=env, capture_output=True, text=True, check=False)
         return done, list(cache.glob("nulavio-record.*"))
@@ -559,9 +579,11 @@ class OutsideTheSuiteTest(unittest.TestCase):
         """With an install directory that has no build: the integration runner refuses it before any container or engine
         starts."""
         with tempfile.TemporaryDirectory() as tmp:
-            done, kept = self.wrapper(tmp, str(Path(tmp) / "no-build"))
+            path, log = self.podman(tmp)
+            done, kept = self.wrapper(tmp, str(Path(tmp) / "no-build"), path=path)
             self.assertEqual(done.returncode, 2, done.stderr)
             self.assertIn("has no nulavio executable", done.stderr)
+            self.assertFalse(log.exists(), done.stderr)  # refused before podman
             self.assertEqual(len(kept), 1, done.stderr)
             self.assertIn(f"the capture failed (status 2); its files are kept in {kept[0]}/recordings", done.stderr)
             self.assertNotIn("compose them again", done.stderr)  # a capture that failed is not composed
@@ -580,25 +602,23 @@ class OutsideTheSuiteTest(unittest.TestCase):
         that records its arguments and captures nothing, so compose then refuses and the wrapper prints the command that
         composes again, which must run as pasted."""
         with tempfile.TemporaryDirectory() as tmp:
-            install, bin_dir = Path(tmp) / "-install dir", Path(tmp) / "bin"
+            install = Path(tmp) / "-install dir"
             install.mkdir()
-            bin_dir.mkdir()
             (install / "nulavio").write_text("#!/bin/sh\n", encoding="utf-8")
             (install / "nulavio").chmod(0o755)
-            log = shlex.quote(str(Path(tmp) / "podman.args"))
-            (bin_dir / "podman").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {log}\n', encoding="utf-8")
-            (bin_dir / "podman").chmod(0o755)
-            path = f"{bin_dir}:{os.environ['PATH']}"
+            path, log = self.podman(tmp)
             done, kept = self.wrapper(tmp, "./-install dir", cwd=Path(tmp), path=path)
             self.assertEqual(done.returncode, 2, done.stderr)
-            args = (Path(tmp) / "podman.args").read_text(encoding="utf-8").splitlines()
-            self.assertIn(f"{install}:/opt/nulavio-built:ro", args)
+            args = log.read_text(encoding="utf-8").splitlines()
+            # The runner mounts the directories it resolved: TMPDIR may be reached through a link.
+            self.assertIn(f"{install.resolve()}:/opt/nulavio-built:ro", args)
             self.assertIn(f"{ROOT}:/src:ro", args)
             self.assertEqual(args[-1], "record_site_scenes.py")
-            self.assertIn(f"{kept[0]}:/artifacts", args)
+            self.assertIn(f"{kept[0].resolve()}:/artifacts", args)
             self.assertIn("the compose failed (status 2)", done.stderr)
+            # Printed shell-quoted (%q): a checkout path with a space is escaped, so the words are read as a shell would.
             again = done.stderr.split("compose them again with: ")[1].splitlines()[0]
-            self.assertIn(str(ROOT / "scripts" / "site" / "record_site.py"), again)
+            self.assertIn(str(ROOT / "scripts" / "site" / "record_site.py"), shlex.split(again))
             retried = subprocess.run(["bash", "-c", again], cwd=tmp, capture_output=True, text=True, check=False)
             self.assertEqual(retried.returncode, 2, retried.stderr)
             self.assertIn(f"no timeline.json under {kept[0]}/recordings for", retried.stderr)
