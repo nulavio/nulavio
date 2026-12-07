@@ -29,6 +29,8 @@ Urgency: <urgent | standard> (<reasons>). Source SHA-256 <digest> (Mozilla's sig
 
 ## Unreleased (on `main`, after 161.0.1-0.1)
 
+**Nulavio fixes**:
+
 - **AI Bridge, a script's Map** (#789): `evaluate` returned a JavaScript `Map` as an object keyed by the text of each key, so keys of different types that read the same became one entry and the last value replaced the others, in a result that reported success: `1` and `"1"`, or `null`, `undefined`, `NaN`, `Infinity`, a BigInt of more than 4300 digits and the string `"None"`. A `Map` is now always a list of its `[key, value]` pairs, in the Map's order, each key read like any value, also when every key is a string; an object stays an object ([what `evaluate` returns](../ai/connect-an-agent.md)). The value stays page content, marked untrusted (AI-T1). An agent or a script that read a returned `Map` as an object needs a change.
 
 ## Nulavio 161.0.1-0.1 (Firefox 161.0.1), published 2026-12-07
