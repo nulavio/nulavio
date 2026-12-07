@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import kms_import_key as kik  # noqa: E402
 import openpgp_sign as ops  # noqa: E402
-from gpg_tool import requires_gpg  # noqa: E402
+from gpg_tool import gnupg_base, requires_gpg  # noqa: E402
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
@@ -105,7 +105,7 @@ def write_fake_aws(bin_dir: Path) -> None:
 class KmsImportKeyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix="nulavio-kik-"))
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nulavio-kik-", dir=gnupg_base("nulavio-kik-", "gnupg")))  # #1134
         home = cls.tmp / "gnupg"
         home.mkdir(mode=0o700)
         cls.home = home

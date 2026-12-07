@@ -50,6 +50,14 @@ make_deb.sh (#1090)
 tests (#1090)
   22. the stand-in podman putting a host path into the container's script as text, or as a variable that is not
       one word in each of its contexts: the make_deb tests run in a folder whose name has a space
+tests (#1113)
+  23. Stubs.env() no longer checking that PATH finds each stand-in first (a ':' in TMPDIR splits the stand-ins' entry,
+      and the host's podman, curl, sleep and aws would run), or no longer checking the apt stand-ins; or its message
+      blaming a ':' in TMPDIR for a stand-in that cannot run
+  24. the stand-in podman splitting a mount at its first ':' instead of reading its target from the right
+tests (#1134)
+  25. Stubs.env() passing on BASH_ENV, ENV or an exported function (BASH_FUNC_*) from the shell that runs the tests:
+      a startup file or a `podman` function would run ahead of the stand-in
 """
 
 from __future__ import annotations
@@ -81,7 +89,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import networking_fixture  # noqa: E402
 from child_env import child_env  # noqa: E402
-from gpg_tool import require, requires_gpg  # noqa: E402
+from gpg_tool import gnupg_base, require, requires_gpg  # noqa: E402
 from verify_firefox_release import SIGNING_SUBKEYS  # noqa: E402
 
 PYTHON = sys.executable
@@ -115,7 +123,7 @@ PODMAN = textwrap.dedent(
         paths = {"STUB_PATH_TMP": tmp}
         body = re.sub(r"(?<![\\w./-])/tmp/", lambda _: '${STUB_PATH_TMP+"$STUB_PATH_TMP"}/', body)
         for n, mount in enumerate(mounts):
-            source, target = mount.split(":")[:2]
+            source, target = mount.removesuffix(":ro").rsplit(":", 1)  # the host path may hold a ':' (#1113)
             paths[f"STUB_PATH_{n}"] = source
             body = re.sub(rf"(?<![\\w./-]){re.escape(target)}(?![\\w.-])",
                           lambda _, v=f"STUB_PATH_{n}": f'${{{v}+"${v}"}}', body)
@@ -262,12 +270,58 @@ class StandInScriptTest(unittest.TestCase):
             self.assertIn("Failed to fetch", run.stderr)
             self.assertEqual(json.loads(log.read_text()), ["apt-get", *args])
 
+    def test_a_stand_in_path_does_not_find_stops_the_case_before_any_script(self):  # mutation 23
+        """#1113: a TMPDIR holding ':' splits the stand-ins' PATH entry, and the scripts would run the host's podman,
+        curl, sleep and aws (the network, a real minute's wait, a real KMS). No script runs here: env() refuses."""
+        base = Path(tempfile.mkdtemp(prefix="nulavio-stubs-path-"))
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        colon = base / "tmp:colon"
+        colon.mkdir()
+        with mock.patch.object(tempfile, "tempdir", str(colon)):
+            stubs = Stubs("nulavio-colon-")
+        self.addCleanup(stubs.close)
+        script(stubs.bin / "curl", "#!/bin/sh\nexit 22\n")  # added after the others, as CheckPublishedTest does
+        with self.assertRaisesRegex(RuntimeError, r"PATH does not find the stand-in .*/bin/\w+ first .*TMPDIR holds a ':'"):
+            stubs.env()
+        # A stand-in apt the stand-in podman's PATH would pass over (it cannot run): the host's would run instead.
+        with mock.patch.object(tempfile, "tempdir", str(base)):
+            stubs = Stubs("nulavio-plain-")
+        self.addCleanup(stubs.close)
+        env = stubs.env()
+        for tool in ("podman", "sleep", "aws"):
+            self.assertEqual(shutil.which(tool, path=env["PATH"]), str(stubs.bin / tool))
+        (stubs.apt_bin / "apt-get").chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/apt-bin/apt-get first .*: the stand-in cannot run") as caught:
+            stubs.env()
+        self.assertNotIn("TMPDIR holds", str(caught.exception))  # no ':' in this TMPDIR to blame
+
+    def test_the_host_shells_startup_file_and_functions_do_not_reach_the_scripts(self):  # mutation 25
+        """#1134: `bash script.sh` reads BASH_ENV and imports the exported functions before the script runs, so either
+        could put another podman ahead of the stand-in. ENV (read by an interactive sh only) is left out as well."""
+        stubs = Stubs("nulavio-host-shell-")
+        self.addCleanup(stubs.close)
+        host = stubs.tmp / "host"
+        host.mkdir()
+        script(host / "podman", "#!/bin/sh\necho 'the host podman ran'\n")
+        (stubs.tmp / "startup").write_text(f"PATH={shlex.quote(str(host))}:/usr/bin:/bin\n", encoding="utf-8")
+        shell = {"BASH_ENV": str(stubs.tmp / "startup"), "ENV": str(stubs.tmp / "startup"),
+                 "BASH_FUNC_podman%%": "() {  echo 'the host podman ran'\n}"}  # fmt: skip
+        for name, value in shell.items():
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
+                stubs.log.write_text("")
+                env = stubs.env()
+                run = subprocess.run(["bash", "-c", "podman"], env=env, capture_output=True, text=True, timeout=30,
+                                     check=False)  # fmt: skip
+                self.assertNotIn("the host podman ran", run.stdout)
+                self.assertFalse(name in env, f"{name} reaches the scripts")
+                self.assertEqual(stubs.log.read_text(), '["podman"]\n', run.stderr)  # the stand-in ran
+
 
 class Stubs:
     """A temporary directory with stand-ins first on PATH and a log of the podman calls."""
 
-    def __init__(self, prefix: str):
-        self.tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    def __init__(self, prefix: str, base: str | None = None):
+        self.tmp = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         script(self.bin / "podman", PODMAN)
@@ -284,8 +338,29 @@ class Stubs:
         self.log.touch()
 
     def env(self, **extra: str) -> dict[str, str]:
-        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
-                "STUB_APT_BIN": str(self.apt_bin), **extra}  # fmt: skip
+        # Not the shell's startup files or exported functions (#1134): `bash script.sh` reads BASH_ENV and imports each
+        # BASH_FUNC_* before the script runs, so either could put another podman ahead of the stand-in.
+        shell = {name: value for name, value in os.environ.items()
+                 if not name.startswith("BASH_FUNC_") and name not in ("BASH_ENV", "ENV")}  # fmt: skip
+        env = {**shell, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(self.log),
+               "STUB_APT_BIN": str(self.apt_bin), **extra}  # fmt: skip
+        self.check_found_first(env["PATH"])
+        return env
+
+    def check_found_first(self, path: str) -> None:
+        """Each stand-in is what its PATH finds, before any script runs with it (#1113): a TMPDIR holding ':' splits
+        the folder's entry, and the scripts would reach the host's podman, curl, sleep and aws instead. A failure, not
+        a skip (I12). The apt stand-ins are checked on the PATH the stand-in podman gives the container's script."""
+        for folder, search in ((self.bin, path), (self.apt_bin, f"{self.apt_bin}{os.pathsep}{path}")):
+            for tool in sorted(p.name for p in folder.iterdir() if p.suffix != ".py"):
+                found = shutil.which(tool, path=search)
+                if found == str(folder / tool):
+                    continue
+                if os.pathsep in str(folder):
+                    why = f"TMPDIR holds a {os.pathsep!r}: set it to a folder without one"
+                else:  # shutil.which passes over a file it cannot run
+                    why = "the stand-in cannot run (no x bit, or TMPDIR on a noexec mount?)"
+                raise RuntimeError(f"PATH does not find the stand-in {folder / tool} first (it finds {found}): {why}")
 
     def close(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -312,7 +387,7 @@ class AptCalls:
 class SignAptRepoTest(AptCalls, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.stubs = Stubs("nulavio-apt-protections-")
+        cls.stubs = Stubs("nulavio-apt-protections-", gnupg_base("nulavio-apt-protections-", "gnupg"))  # #1134
         tmp = cls.stubs.tmp
         home = tmp / "gnupg"
         home.mkdir(mode=0o700)
@@ -476,6 +551,20 @@ class MakeDebAptTest(AptCalls, unittest.TestCase):
         said = (self.stubs.tmp / "said").read_text(encoding="utf-8").splitlines()
         self.assertEqual(said, [f"[{work}]", f"[{work}/x]", f"[{work}]"])
 
+    def test_the_stand_in_podman_reads_a_mount_from_the_right(self):  # mutation 24
+        # A host path may hold a ':' (#1113): the target is after the last one, once an optional :ro is dropped. Split at
+        # the first, `cd /work` would stay the host's /work.
+        work, sources = self.stubs.tmp / "a:work", self.stubs.tmp / "b:c.sources"
+        work.mkdir()
+        sources.write_text("Types: deb\n")
+        body = 'cd /work; printf "[%s]\\n" "$PWD" "$(cat /nulavio.sources)" >"/tmp/said"'
+        args = ["run", "--rm", "-v", f"{work}:/work", "-v", f"{sources}:/nulavio.sources:ro", IMAGE, "bash", "-euc", body]
+        run = subprocess.run([str(self.stubs.bin / "podman"), *args], env=self.stubs.env(STUB_PODMAN="run-apt"),
+                             capture_output=True, text=True, check=False)  # fmt: skip
+        self.assertEqual(run.returncode, 0, run.stderr)
+        said = (self.stubs.tmp / "said").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(said, [f"[{work}]", "[Types: deb]"])
+
     def test_a_contents_index_apt_file_could_not_fetch_is_named_when_no_package_is_found(self):  # mutation 21
         # apt-file update warns and exits 0 when a Contents index times out (seen in the pinned image, #1090). The
         # step then fails on the first library it cannot map to a package, and says which index could not be fetched.
@@ -516,7 +605,10 @@ class RehearsalRepo:
     """A copy of the release scripts in a git repository of their own, with an origin, and rehearsals of it."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="nulavio-publish-protections-"))
+        # The GnuPG homes below it: gnupg, gpg_home_with()'s nulavio-gpgmode-XXXXXXXX (the deepest), and the folder itself as
+        # PublishReleaseTest's GNUPGHOME. Room for the agent's socket in each (#1134).
+        prefix = "nulavio-publish-protections-"
+        self.tmp = Path(tempfile.mkdtemp(prefix=prefix, dir=gnupg_base(prefix, "nulavio-gpgmode-12345678")))
         self.repo = self.tmp / "repo"
         for part in ("scripts/release", "scripts/upstream", "scripts/build", "ci/containers"):
             shutil.copytree(ROOT / part, self.repo / part, ignore=shutil.ignore_patterns("__pycache__"))
