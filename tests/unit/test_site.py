@@ -111,9 +111,12 @@ NO_NULAVIO_SERVER = re.compile(
     rf"(?i)\b(no (nulavio )?{_SERVER}|there (is|are) no (nulavio )?{_SERVER}|has no {_SERVER}"
     rf"|sem {_SERVIDOR}|não (existe|há|tem) (nenhum )?{_SERVIDOR}|nenhum {_SERVIDOR})"
 )
+# The passive forms take "ever"/"nunca", "gets", "no data"/"nenhum dado" and "para o"/"aos servidores do"; the
+# closing \b keeps "nothing to users" or "sent to user accounts" out.
 NO_DATA_TO_NULAVIO = re.compile(
     r"(?i)\b(no data to nulavio|não \w+ dados a servidores do nulavio|no service that receives data|nothing to us|nada para nós"
-    r"|nothing is sent to (nulavio|us)|nada é enviado (ao nulavio|a nós|para nós))"
+    r"|(nothing|no data) (ever )?(is|gets) (ever )?sent to (the )?(nulavio|us)"
+    r"|(nada|nenhum dado) (jamais |nunca )?é enviado (a|ao|aos|para|para o|para os) (servidores do )?(nulavio|nós))\b"
 )
 THE_BROWSER = re.compile(r"(?i)\b(browser|navegador)")
 ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
@@ -522,6 +525,12 @@ class SiteTest(unittest.TestCase):
             "It encrypts your profiles on disk, and nothing is sent to us.",
             "Cifra seus perfis no disco, e nada é enviado para nós.",
             "Cifra seus perfis no disco, e nada é enviado a nós.",
+            "Nada é enviado para o Nulavio.",
+            "Nada jamais é enviado aos servidores do Nulavio.",
+            "Nenhum dado é enviado ao Nulavio.",
+            "Nothing is ever sent to Nulavio.",
+            "Nothing gets sent to Nulavio.",
+            "No data is sent to the Nulavio servers.",
             # A feature that needs no server does not excuse a denial next to it (#904).
             "No server is needed because there is no Nulavio server.",
         ]
@@ -538,6 +547,10 @@ class SiteTest(unittest.TestCase):
             "On its own, the browser contacts Mozilla because it updates its blocklists.",
             "Nothing is sent to Nulavio by the browser on its own.",
             "Pelo navegador sozinho, nada é enviado ao Nulavio.",
+            "Nothing is ever sent to Nulavio by the browser on its own.",
+            "Pelo navegador sozinho, nada jamais é enviado aos servidores do Nulavio.",
+            "Nothing is sent to users who did not ask for it.",
+            "Nothing is sent to user accounts.",
             # A local feature that needs no server denies none (#904).
             "No server is needed to unlock a protected profile.",
             "No server is required to unlock a protected profile.",
