@@ -874,9 +874,10 @@ class Bridge:
                 self._cancel = cancel
                 self._checked, self._entered = checked, set()
                 self._capability = tool.capability or name
+                # Before a held session is refused: it only stops engines that already ended, for a paused agent too
+                self._reap_engines()
                 if name != "session_state":  # the one tool a held session keeps: it says why
                     self._refuse_if_held(tool.capability or name, checked)
-                self._reap_profiles()
                 self._sync_profiles()
                 try:
                     self._sync_downloads()
@@ -888,7 +889,7 @@ class Bridge:
                     self._approved = set()
                     self._checked, self._entered = None, set()
                     self._write_local()
-                    self._reap_profiles()
+                    self._reap_engines()
             outcome, decision, reason = "ok", "allow", None
         except Denied as denied:
             d = denied.decision
@@ -1046,9 +1047,12 @@ class Bridge:
         try:
             return bidi.command("browsingContext.getTree", {"maxDepth": 0}, cancel=cancel).get("contexts", [])
         except BidiError as exc:
-            if not label or exc.error != "disconnected" or not bidi.disconnected:
+            if exc.error != "disconnected" or not bidi.disconnected:
                 raise
-            self._close_profile(label)
+            if label:
+                self._close_profile(label)
+            else:
+                self._stop_workspace_engine()
             return []
 
     @staticmethod
@@ -1123,14 +1127,34 @@ class Bridge:
             for label in list(self.profiles):
                 self._close_profile(label)
 
-    def _reap_profiles(self) -> None:
-        """Stop profiles whose window or BiDi connection ended, before doing more work with them."""
+    def _reap_engines(self) -> None:
+        """Stop engines whose window or BiDi connection ended, before doing more work with them: one of the user's
+        profiles closes (_close_profile), and the AI Workspace's engine stops, for the next call that needs it to start
+        a new one there (_stop_workspace_engine)."""
         with self._closing:
+            if self.workspace is not None and self._engine_ended(self.workspace):
+                self._stop_workspace_engine()
             for label, target in list(self.profiles.items()):
-                if target.bidi is not None and (
-                    target.bidi.disconnected is True or (target.process is not None and target.process.poll() is not None)
-                ):
+                if self._engine_ended(target):
                     self._close_profile(label)
+
+    @staticmethod
+    def _engine_ended(target: Workspace) -> bool:
+        return target.bidi is not None and (
+            target.bidi.disconnected is True or (target.process is not None and target.process.poll() is not None)
+        )
+
+    def _stop_workspace_engine(self) -> None:
+        """The AI Workspace's engine ended: its tabs, element ids and download mode are forgotten before it is stopped,
+        so none of them reaches the engine that starts there next. The workspace and its folders stay the agent's."""
+        with self._closing:
+            if self.workspace is None or self.workspace.bidi is None:
+                return
+            for tab in [t for t, owner in self.owner.items() if owner == ""]:
+                del self.owner[tab]
+                self.elements.pop(tab, None)
+            self._downloads_mode.pop("", None)
+            self.workspace.stop_engine()
 
     def _close_profile(self, label: str) -> None:
         with self._closing:
@@ -1830,7 +1854,7 @@ class Bridge:
         if {name for name, _ in self._engines()} - {label}:
             self.require("multiple_profiles", checked=checked, place=label)  # about the places: it names no site
         # (_opening_needs says the same, for tab_new to look at before it asks anything.)
-        self._reap_profiles()  # the engine may have closed while the user answered
+        self._reap_engines()  # the engine may have closed while the user answered
         target = self.profiles.get(label)
         if target is None:
             target = ProfileTarget(self.agent_id, label, Path(entry["path"]), downloads_dir=self._workspace().downloads_dir,

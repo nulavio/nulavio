@@ -209,6 +209,12 @@ class Workspace:
         return getattr(self.engine, "vendor", None) == "Nulavio"
 
     def stop(self) -> None:
+        self.stop_engine()
+        if self.disposable:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+    def stop_engine(self) -> None:
+        """The engine ends; the folders stay, and start() can start a new engine in them (#640)."""
         if self.bidi is not None:
             with contextlib.suppress(Exception):  # shutting down anyway
                 self.bidi.command("browser.close", {}, timeout=5)
@@ -225,8 +231,6 @@ class Workspace:
                     os.killpg(self.process.pid, signal.SIGKILL)
                     self.process.wait()
             self.process = None
-        if self.disposable:
-            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def die_with_parent() -> list[str]:
