@@ -38,6 +38,14 @@ PAGE_FIELDS = 'It is what these fields hold ("untrusted"): %s.'
 LANDED = ("url", "title")  # where navigate and tab_new left the tab
 WHERE = ("url", "dialog.message")  # where an action left the tab, and the dialog open there (_where)
 DOWNLOADS = ("downloads[].file", "downloads[].from", "downloads[].path")
+READ_MAX_CHARS = 100_000  # the most page_read returns of a page's text (its max_chars)
+# The last line of page_read's text when it cut the page at max_chars (#1295): `truncated` was only in its
+# structuredContent, and the text (all the built-in assistant gives the model) read as the whole page. Kept shorter than
+# the assistant's own TOOL_CUT (#860): once the assistant ends a result it cuts with that line, which takes its place in
+# the 20,000 characters, a result it cuts loses this line whole, never a part of it.
+READ_CUT = "\n\n[Nulavio: page_read cut the page's text here, at max_chars ({limit:,} characters); the page goes on. {more}]"
+READ_MORE = "page_read returns more of it with a larger max_chars, up to {most:,}."
+READ_MOST = "{most:,} is the most page_read returns."
 
 SNAPSHOT_FN = r"""(max) => {
   const sel = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],' +
@@ -302,7 +310,7 @@ TOOLS: tuple[Tool, ...] = (
     Tool("navigate", "Go to an address", "Load an http(s) address in a tab and wait for the page.", "navigate",
          _schema({"tab": TAB, "url": URL}, ("tab", "url")), False, 60),
     Tool("page_read", "Read a page", "Return the visible text of a page (untrusted web content).", "read_pages",
-         _schema({"tab": TAB, "max_chars": {"type": "integer", "minimum": 100, "maximum": 100000}}, ("tab",)), True),
+         _schema({"tab": TAB, "max_chars": {"type": "integer", "minimum": 100, "maximum": READ_MAX_CHARS}}, ("tab",)), True),
     Tool("page_snapshot", "Page elements",
          "List the page's interactive elements (role, name, value) with ids for click and type. "
          "Password values are never returned.",
@@ -1957,6 +1965,9 @@ class Bridge:
                 "truncated": len(text) > limit, "dialog": self._open_dialog(tab)}  # fmt: skip
         self._say_forms_held(tab, data, cancel)
         body = f"Title: {data['title']}\nURL: {data['url']}\n\n{data['text']}"
+        if data["truncated"]:
+            more = (READ_MORE if limit < READ_MAX_CHARS else READ_MOST).format(most=READ_MAX_CHARS)
+            body += READ_CUT.format(limit=limit, more=more)
         return self._ok(data, ("url", "title", "text", "dialog.message"), body), url
 
     def _say_forms_held(self, tab: str, data: dict, cancel) -> None:
