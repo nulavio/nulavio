@@ -535,13 +535,14 @@ def check_guard(prof: profile.Profile) -> list[Check]:
 
 
 def _owner_access_problem(path: Path, mode: int) -> str | None:
-    """A folder of the person's own that they cannot read, write to or enter: `nulavio run` creates its files there
+    """A folder of the person's own that they cannot write to or enter: `nulavio run` creates its files there
     (prefs.js, user.js, settings.json and the start page, through a temporary file beside each) and stops with a
-    PermissionError (#969). Read from the mode alone: nothing is written to find out."""
-    if mode & 0o700 == 0o700:
+    PermissionError (#969). Read from the mode alone: nothing is written to find out. The way back is the mode the
+    launcher gives its folders (I9)."""
+    if mode & 0o300 == 0o300:
         return None
     return (
-        f"{path}: mode {mode:04o} does not let you read, write to and enter it, so `nulavio run` cannot start this"
+        f"{path}: mode {mode:04o} does not let you write to it or enter it, so `nulavio run` cannot start this"
         f" profile; run `chmod 0700 {profile.shell_quoted(path)}`"
     )
 

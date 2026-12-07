@@ -1959,7 +1959,7 @@ class DoctorGuardTest(TempHome):
 
 
 class DoctorProfileAccessTest(TempHome):
-    """#969: a profile folder, or its nulavio/ folder, that its owner cannot read, write to or enter is a fail with
+    """#969: a profile folder, or its nulavio/ folder, that its owner cannot write to or enter is a fail with
     the chmod that puts it right; `nulavio run` stops there. Doctor finds it from the mode and writes nothing."""
 
     def setUp(self):
@@ -1999,7 +1999,6 @@ class DoctorProfileAccessTest(TempHome):
             (self.prof.path, 0o600),
             (self.prof.meta_dir, 0o500),
             (self.prof.meta_dir, 0o600),
-            (self.prof.meta_dir, 0o300),
         ):
             with self.subTest(folder=folder.name, mode=oct(value)):
                 self.set_mode(folder, value)
@@ -2012,7 +2011,7 @@ class DoctorProfileAccessTest(TempHome):
                 self.assertEqual(check.status, "fail")
                 self.assertEqual(
                     check.detail,
-                    f"{folder}: mode {value:04o} does not let you read, write to and enter it, so `nulavio run` cannot"
+                    f"{folder}: mode {value:04o} does not let you write to it or enter it, so `nulavio run` cannot"
                     f" start this profile; run `chmod 0700 {profile.shell_quoted(folder)}`",
                 )
 
@@ -2045,14 +2044,15 @@ class DoctorProfileAccessTest(TempHome):
     @unittest.skipIf(os.getuid() == 0, "root writes to a folder of mode 0500")
     def test_the_launch_doctor_warns_of_stops_there(self):
         for folder in (self.prof.path, self.prof.meta_dir):
-            with self.subTest(folder=folder.name):
-                self.set_mode(folder, 0o500)
-                try:
-                    self.assertEqual(self.permissions().status, "fail")
-                    with self.assertRaises(PermissionError):
-                        profile.prepare_for_launch(self.prof, {"engine": "test"})
-                finally:
-                    folder.chmod(0o700)
+            for value in (0o500, 0o600):
+                with self.subTest(folder=folder.name, mode=oct(value)):
+                    self.set_mode(folder, value)
+                    try:
+                        self.assertEqual(self.permissions().status, "fail")
+                        with self.assertRaises(PermissionError):
+                            profile.prepare_for_launch(self.prof, {"engine": "test"})
+                    finally:
+                        folder.chmod(0o700)
 
 
 class MalformedInputTest(TempHome):
