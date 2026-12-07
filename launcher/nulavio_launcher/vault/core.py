@@ -216,9 +216,11 @@ def _generation(meta: dict) -> int | None:
 
 def _shown(value: Any) -> str:
     """A key file's value for a log message: a list or an object is shown by its kind only, because one nested deep
-    enough to parse still raised RecursionError when made into text, out of `load()` (#1024)."""
+    enough to parse still raised RecursionError when made into text, out of `load()` (#1024). A string from the file
+    is said in printable characters (printable()), since `nulavio vault` prints it as the detail of its
+    `unsupported-version` line: a line feed or a terminal's escape in it stays one line, with no escape byte (#1303)."""
     if value is None or isinstance(value, (str, int, float)):
-        return str(value)
+        return printable(str(value))
     return type(value).__name__
 
 
