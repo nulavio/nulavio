@@ -316,7 +316,9 @@ class CleanupOrderTest(unittest.TestCase):
             return left
 
         self.session.stop_processes = stopped_late
-        with self.assertWarnsRegex(RuntimeWarning, r"\[4101, 4102\], .* still there after the stop's 0.5 s wait"):
+        with self.assertWarnsRegex(
+            RuntimeWarning, r"\[4101, 4102\], the session's or maybe its, were still there after the stop's 0.5 s wait"
+        ):
             self.cleanup()
         self.assertIn(("unmount", str(self.volume.resolve()), True, False), self.events)
         self.assertEqual(self.kinds()[-1], "rmtree")
