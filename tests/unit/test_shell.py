@@ -1499,6 +1499,62 @@ class PasswordsTest(unittest.TestCase):
         self.assertNotIn("why.hidden = false", page)
 
 
+@requires_node
+class LookalikeContinueFocusTest(unittest.TestCase):
+    """#836: "Continue" on the look-alike warning, pressed from the keyboard, when the choice cannot be saved. The page
+    runs under Node on a stand-in document that drops the focus off a button that becomes disabled or hidden, as the
+    HTML focus rules say (tests/lib/lookalike_page_driver.mjs); the real engine runs the page in
+    tests/integration/test_passwords.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        driver = ROOT / "tests" / "lib" / "lookalike_page_driver.mjs"
+        page = SHELL / "passwords" / "lookalike.js"
+        done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
+        cls.out = json.loads(done.stdout)
+
+    def test_the_focus_stays_on_continue_after_a_failed_save(self):
+        """Both failures the issue names: the save throws, and the module answers that nothing was remembered."""
+        for name in ("thrown", "refused"):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertEqual(case["before"], "continue")
+                self.assertEqual(case["pending"]["focused"], "continue", "the focus left Continue while it saved")
+                after = case["after"]
+                self.assertEqual((after["focused"], after["hidden"]), ("continue", False), case)
+                self.assertEqual((after["level"], after["went"]), ("error", None), "the failure is said, the site not opened")
+
+    def test_a_second_press_while_the_save_is_pending_does_nothing(self):
+        for name in ("thrown", "refused", "no_way_back"):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertEqual(case["pending"]["calls"], 1, case)
+                self.assertEqual(case["after"]["calls"], 1, case)
+
+    def test_the_pending_state_is_aria_disabled_and_the_button_never_disabled(self):
+        for name in ("thrown", "refused", "no_way_back"):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertEqual(case["pending"]["aria"], "true", "assistive technology hears the save is pending")
+                self.assertIsNone(case["after"]["aria"], "offered again after the failure")
+                self.assertFalse(case["after"]["everDisabled"], "a disabled button loses the keyboard focus")
+
+    def test_continue_works_again_after_a_failed_save(self):
+        for name in ("thrown", "refused"):
+            with self.subTest(name):
+                self.assertEqual(self.out[name]["again"], {"calls": 2, "went": "https://paypa1.example/login"})
+
+    def test_with_no_way_back_the_focus_goes_to_the_real_site(self):
+        """`no-way-back` hides Continue: the focus it had goes to the one way left, the real site's button."""
+        case = self.out["no_way_back"]["after"]
+        self.assertEqual((case["hidden"], case["focused"], case["level"]), (True, "go-real", "error"), case)
+        self.assertEqual(self.out["no_way_back"]["again"], {"calls": 1, "went": None})
+
+    def test_a_failure_does_not_take_the_focus_from_where_the_person_moved_it(self):
+        case = self.out["tabbed_away"]["after"]
+        self.assertEqual((case["focused"], case["level"]), ("go-real", "error"), case)
+
+
 class LayoutModuleTest(unittest.TestCase):
     """D-UX2 and UX3E: safe new-profile Lateral adoption, P3-1 listener safety and P3-2 window swap."""
 
