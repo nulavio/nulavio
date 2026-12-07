@@ -2222,6 +2222,89 @@ class AuditTest(Home):
                     bridge.call("click", {"tab": "t1", "element": "e1"})
                 self.assertEqual("other.example" in hosts, looked, hosts)
 
+    # #754: navigate, tab_new and a click's link looked their destination's host up on this computer before
+    # _refuse_blocked and require_url refused it, with navigate blocked or for a host outside the agent's sites.
+    DESTINATION = "https://other.example/next"
+    DESTINATION_CASES = (
+        # (grants, sites, looked up, refusal: capability, reason). Restricted blocks local_resources, and the resolver
+        # says other.example is on this computer: a host looked up is refused for that, one not looked up for navigate.
+        ((("navigate", "block"),), None, False, "navigate", "grant"),
+        ((), ["example.org"], False, "navigate", "out-of-scope"),
+        ((), None, True, "local_resources", "preset:restricted"),
+    )
+
+    @staticmethod
+    def resolver(hosts: list[str]):
+        """A patch of this computer's lookup that lists the hosts looked up; other.example resolves to it."""
+        return mock.patch.object(policy, "_resolves_locally", side_effect=lambda h: hosts.append(h) or h == "other.example")
+
+    def destination_bridge(self, level, grants=(), sites=None, interact="allow"):
+        agent, _ = registry.add(f"dest-{len(registry.load()['agents'])}", "other", level)
+        registry.grant(agent["id"], "interact", interact)  # no question before the link
+        for name, mode in grants:
+            registry.grant(agent["id"], name, mode)
+        if sites:
+            registry.set_domains(agent["id"], sites)
+        return tools.Bridge(agent["id"], "s-1", approver=Approve("deny"))
+
+    def assert_destination_refused(self, result, bridge, hosts, looked, capability, reason):
+        self.assertTrue(result["isError"], result)
+        self.assertEqual("other.example" in hosts, looked, hosts)
+        self.assertEqual(bridge.approver.asked, [])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]), (capability, reason))  # the last checked
+
+    def test_a_destination_is_looked_up_only_when_navigate_can_go_there(self):
+        for tool in ("navigate", "tab_new"):
+            for grants, sites, looked, capability, reason in self.DESTINATION_CASES:
+                with self.subTest(tool=tool, grants=grants, sites=sites):
+                    bridge = self.destination_bridge("restricted", grants, sites)
+                    hosts: list[str] = []
+                    arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                    with (
+                        self.resolver(hosts),
+                        mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                        mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                    ):
+                        result = bridge.call(tool, arguments)
+                    self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+
+    def test_a_links_host_is_looked_up_only_when_navigate_can_go_there(self):
+        # interact allowed: no question before the link, so the look before it (#748) refuses nothing, and the
+        # click's own check of the link (require_url) is what refuses it.
+        for grants, sites, looked, capability, reason in self.DESTINATION_CASES:
+            with self.subTest(grants=grants, sites=sites):
+                bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                        grants=(("interact", "allow"), *grants))  # fmt: skip
+                if sites:
+                    registry.set_domains(bridge.agent_id, sites)
+                hosts: list[str] = []
+                with self.resolver(hosts):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_destination_not_looked_up_is_looked_up_once_navigate_is_allowed(self):
+        # navigate blocked when the destination was classified, allowed by the time decide() checks it (the user
+        # changed it meanwhile): what it needs on this computer is still checked, from a lookup made then.
+        bridge = self.destination_bridge("restricted", (("navigate", "block"),))
+        hosts: list[str] = []
+        refuse_blocked = tools.Bridge._refuse_blocked
+
+        def unblocked_meanwhile(self_, needs, **kwargs):
+            if not hosts:
+                registry.grant(bridge.agent_id, "navigate", "allow")
+            return refuse_blocked(self_, needs, **kwargs)
+
+        with (
+            self.resolver(hosts),
+            mock.patch.object(tools.Bridge, "_refuse_blocked", unblocked_meanwhile),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("navigate", {"tab": "t1", "url": self.DESTINATION})
+        self.assert_destination_refused(result, bridge, hosts, True, "local_resources", "preset:restricted")
+
     def test_the_look_has_one_time_budget_for_all_the_documents(self):
         # Documents that do not answer: the look stops at its budget, not after each of them, and the call goes on
         # as before (asked, then settled after the question).
