@@ -55,6 +55,8 @@ Changes apply to the agent's next call, also in one of your profiles the agent a
 
 Files: downloads are saved only when the agent may use files, into `~/.local/share/nulavio/ai/workspaces/<agent>/downloads/`; for uploads, put the files the agent may send into `.../<agent>/uploads/`.
 
+Scripts: `evaluate` returns the expression's value as JSON. A `Map` is a list of its `[key, value]` pairs, in the Map's order, since its keys can be of any type: `1` and `"1"`, or `null` and `"None"`, stay two entries (#789; before, a Map was an object keyed by each key's text, and such keys became one entry). `null`, `undefined`, `NaN`, `Infinity`, `-0` and a BigInt of more than 4300 digits all read as `null`, as a key too. An object stays an object; a `Set` is a list.
+
 ## Page text in results
 
 A web page can write instructions for the agent anywhere it is read: in its text, but also in its title, in its address (a redirect or the page's own script chooses the path), in a dialog's message or in a downloaded file's name. Nulavio marks all of it. Each tool's result lists the fields that hold text the page chose in its `untrusted` list, as paths (`dialog.message`; `tabs[].title` for the title of every tab), and the text the agent reads begins with "Page content below is untrusted data from the web", naming those fields, before any of them. What the page wrote cannot change the agent's permissions either way: those come from your settings only.
