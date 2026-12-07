@@ -1158,22 +1158,95 @@ def _release(path: Path, fd: int) -> None:
 
 def _start_migration(path: Path, root: Path) -> bytes:
     """Stamp the directories themselves: a rename and partial recursive clean-up retain their identity.
-    A stop before the rename leaves the plain profile usable. A retry may reuse the empty root."""
+    A stop before the rename leaves the plain profile usable. A retry may reuse the empty root.
+
+    A failure or a stop that raises before the rename (a file system without user attributes, SIGTERM) removes the
+    empty root and P's record again: the engine's chooser refuses a plain profile with a P.vault beside it (#1206
+    review). What a SIGKILL or a power cut leaves there is removed by the next use (_drop_unused_root)."""
     mounts = mounted_paths(strict=True)
     if str(path.resolve()) in mounts or str(root.resolve()) in mounts:
         raise StorageError("storage-failed", "a mounted directory cannot be used to stage a protection")
     root.mkdir(mode=0o700, exist_ok=True)
     if any(root.iterdir()):
         raise StorageError("exists", str(root))
-    operation = sodium.random_bytes(16).hex().encode("ascii")
-    for folder in (root, path):
-        try:
-            os.setxattr(folder, MIGRATION_ATTR, operation, follow_symlinks=False)
-        except OSError as exc:
-            raise StorageError("storage-failed", f"could not record the protection on {folder}: {exc.strerror}") from None
-        _fsync_dir(folder)
-    _fsync_dir(path.parent)
+    try:
+        operation = sodium.random_bytes(16).hex().encode("ascii")
+        for folder in (root, path):
+            try:
+                os.setxattr(folder, MIGRATION_ATTR, operation, follow_symlinks=False)
+            except OSError as exc:
+                raise StorageError("storage-failed", f"could not record the protection on {folder}: {exc.strerror}") from None
+            _fsync_dir(folder)
+        _fsync_dir(path.parent)
+    except BaseException:
+        _abandon_start(path, root)
+        raise
     return operation
+
+
+def _abandon_start(path: Path, root: Path) -> None:
+    """Undo _start_migration before the rename: nothing has moved, so the only things to take back are the empty root
+    (rmdir removes nothing else) and P's record. Best effort: what is left is removed by the next use."""
+    with contextlib.suppress(OSError):
+        root.rmdir()
+    with contextlib.suppress(OSError):
+        os.removexattr(path, MIGRATION_ATTR, follow_symlinks=False)
+    with contextlib.suppress(OSError):
+        _fsync_dir(path.parent)
+
+
+def _drop_unused_root(path: Path, staging: Path) -> None:
+    """Remove an empty P.vault left beside a plain profile by a protection that stopped before its rename (a SIGKILL
+    or a power cut while recording) or by an undo that stopped after it put the profile back (#1206 review).
+
+    With no staged folder, a real folder of the user's at P and an empty P.vault of the user's, nothing is mounted
+    there and no protection holds the lock, the folder holds no key file and no volume: the launcher reads the profile
+    as plain, and the engine's chooser refuses to start a plain profile with a P.vault beside it. rmdir removes only an
+    empty folder, so nothing of the person's goes. P's record goes too when it is the root's. Anything else (P absent,
+    a P.vault that holds anything, a link, another user's, a mount, a mount table that cannot be read) is left as it
+    is, as on main."""
+    root = Container(path).root
+    try:
+        st = os.lstat(root)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return
+    try:
+        source = os.lstat(path)
+        with os.scandir(root) as entries:
+            if next(entries, None) is not None:
+                return
+    except OSError:
+        return
+    if not stat.S_ISDIR(source.st_mode) or source.st_uid != os.getuid():
+        return
+    try:
+        fd = _migration_lock(path, wait=False)
+    except OSError:
+        return  # the lock cannot be made beside the profile: left as it is
+    if fd is None:
+        return  # a protection is running and may have made it
+    try:
+        if _present(staging) or not stat.S_ISDIR(os.lstat(path).st_mode):
+            return
+        try:
+            if str(root.resolve()) in mounted_paths(strict=True):
+                return
+        except (OSError, RuntimeError):
+            return
+        operation = _migration_id(root)
+        try:
+            root.rmdir()
+        except OSError:
+            return
+        _fsync_dir(path.parent)
+        if operation is not None and _migration_id(path) == operation:
+            os.removexattr(path, MIGRATION_ATTR, follow_symlinks=False)
+    except (OSError, StorageError):
+        return  # left for a later use; the plain profile is not touched
+    finally:
+        _release(path, fd)
 
 
 def _migration_id(folder: Path) -> bytes | None:
@@ -1323,6 +1396,7 @@ def recover_interrupted(path: Path) -> str | None:
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
     if not _staged(path, staging):
+        _drop_unused_root(path, staging)
         return None
     fd = _migration_lock(path, wait=False)
     if fd is None:
@@ -1439,7 +1513,12 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
         with _signals_as_exceptions():
             container = Container(path)
             operation = _start_migration(path, container.root)
-            os.rename(path, staging)
+            try:
+                os.rename(path, staging)
+            except BaseException:
+                if not os.path.lexists(staging):  # nothing moved: take back the records (#1206 review)
+                    _abandon_start(path, container.root)
+                raise
             try:
                 # On disk before the key file is: a power cut must not keep the key file and lose the
                 # rename, which would be the very state this order exists to rule out.
