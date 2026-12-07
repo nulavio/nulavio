@@ -1914,6 +1914,27 @@ class KeyringTest(VaultTestCase):
         remove_os_keyring(vault, self.keyring_that(), env.id)
         self.assertEqual(vault.envelopes("os-keyring"), [])
 
+    def test_a_new_key_drops_the_computer_login_when_the_keyring_refuses_everything(self):
+        # A keyring gone for good (no Secret Service answers) refuses the removal every time; a new key typed with
+        # the password is the way out: the method is dropped, and its old item is left where it is.
+        from nulavio_launcher.vault import profiles
+
+        old, _, _ = self.new_vault()
+        add_os_keyring(old, self.keyring_that(), label="computer login")
+        old = self.reopen(old)
+        old.unlock_password(PASSWORD)
+        new = Vault.create(self.dir / "new.json", old.profile_id)
+        gone = self.keyring_that(store="refuse", lookup="refuse", clear="refuse")
+        events, logged = self.events()
+        with logged:
+            carried, dropped, undo, after = profiles._carry(old, new, "password", PASSWORD, gone)
+        self.assertEqual(carried, [{"method": "password", "label": "password"}])
+        self.assertEqual(dropped, [{"method": "os-keyring", "label": "computer login"}])
+        self.assertEqual((undo, after), ([], []))
+        self.assertEqual(new.envelopes("os-keyring"), [])
+        self.assertIn(("vault.rekey-not-carried", {"method": "os-keyring", "code": "keyring-store-failed"}), events)
+        self.assertEqual(len(self.items()), 1)  # the old item: it opens nothing with the new key file
+
 
 # #1303: `nulavio vault` prints `code: detail` for a code with no MESSAGES entry; a detail read from the key file or
 # from secret-tool is said in one line of printable characters, as #1140 says a folder's name.
