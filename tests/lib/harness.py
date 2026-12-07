@@ -1302,28 +1302,38 @@ class GeckoProfileSession:
         """Whether `pid` is the session's (`attribution`); never this process."""
         return self.attribution(pid) == self.OURS
 
-    def _scan(self, wanted: str) -> list[int]:
-        found = []
+    def scan(self) -> tuple[list[int], list[int]]:
+        """(the session's processes, those that might be) in one look, each process attributed once (`attribution`).
+        Two looks, one for each, could miss a process that changes between them: a helper that might be the session's
+        (not dumpable) and runs a program whose environment shows the session's HOME (dumpable again) is `MAYBE` in
+        the first and `OURS` in the second, and so in neither list (#1064)."""
+        ours, maybe = [], []
         for entry in Path("/proc").iterdir():
-            if entry.name.isdigit() and self.attribution(int(entry.name)) == wanted:
-                found.append(int(entry.name))
-        return sorted(found)
+            if not entry.name.isdigit():
+                continue
+            verdict = self.attribution(int(entry.name))
+            if verdict == self.OURS:
+                ours.append(int(entry.name))
+            elif verdict == self.MAYBE:
+                maybe.append(int(entry.name))
+        return sorted(ours), sorted(maybe)
 
     def session_processes(self) -> list[int]:
         """Every process of the session (`attribution`): the engines it started, those the browser started itself,
         their child processes, the private bus, and the Vault helpers that can be told to be the session's."""
-        return self._scan(self.OURS)
+        return self.scan()[0]
 
     def unattributed_processes(self) -> list[int]:
         """The processes that might be the session's and cannot be told to be (`attribution`, `MAYBE`): a Vault helper
         whose parent has gone and whose arguments name nothing of the session (#1055)."""
-        return self._scan(self.MAYBE)
+        return self.scan()[1]
 
     def processes_left(self) -> list[int]:
-        """The session's processes (`session_processes`), those that might be (`unattributed_processes`), and those this
-        object started or was handed (`track`) whose handle it still holds, not reaped: one whose environment cannot
-        be read is still left (#1046 review, round 2; #1055)."""
-        return sorted(set(self.session_processes()) | set(self.unattributed_processes()) | self._handles())
+        """The session's processes, those that might be (both from one `scan`), and those this object started or was
+        handed (`track`) whose handle it still holds, not reaped: one whose environment cannot be read is still left
+        (#1046 review, round 2; #1055)."""
+        ours, maybe = self.scan()
+        return sorted({*ours, *maybe} | self._handles())
 
     def stop_processes(self) -> list[int]:
         """SIGKILL to every process of the session, each through a handle checked to be that process (`signal_checked`),
@@ -1331,17 +1341,22 @@ class GeckoProfileSession:
         that might be the session's is waited for, never signalled. The ones this object started or was handed are
         killed too, then reaped. A handle is let go only once its process is reaped, so a later clean-up can still
         reap it. Returns the processes left: those of the session, those that might be, and those this object holds
-        and could not reap (#1046 review, round 1; #1055)."""
+        and could not reap (#1046 review, round 1; #1055).
+
+        A look comes before those kills: a child of one of them that only its parent shows to be the session's (not
+        dumpable, nothing of the session in its arguments) is then known by (PID, start time), and still the session's
+        once the kill has it reparented; found after, it could only be one that might be, never stopped (#1055)."""
+        self.scan()
         if self.bus is not None:
             self.bus.kill()
         for started in self.tracked:
             started.kill()  # a no-op once it has exited
 
         def gone() -> bool:
-            pids = self.session_processes()
+            pids, maybe = self.scan()
             if pids:
                 signal_checked(pids, signal.SIGKILL, self.is_session_process)
-            return not pids and not self.unattributed_processes()
+            return not pids and not maybe
 
         wait_until(gone, timeout=self.STOP_WAIT)
         for name in ("bus", "process"):

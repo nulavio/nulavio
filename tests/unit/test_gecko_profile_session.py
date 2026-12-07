@@ -94,9 +94,8 @@ class CleanupOrderTest(unittest.TestCase):
         s.client = s.process = s.bus = None
         s.STOP_WAIT = 0.5
         s.stop = lambda: self.events.append("stop")
-        s.session_processes = lambda: list(self.live)
         self.maybe = []  # processes that might be the session's (#1055); none unless a test says so
-        s.unattributed_processes = lambda: list(self.maybe)
+        s.scan = lambda: (list(self.live), list(self.maybe))
         self.volume = s.tmp / "home" / ".config" / "profiles" / "Banco"
         (self.volume.with_name("Banco.vault") / "cipher").mkdir(parents=True)
         self.volume.mkdir()
@@ -290,16 +289,16 @@ class CleanupOrderTest(unittest.TestCase):
     def test_a_process_that_might_be_the_session_s_is_waited_for_before_the_unmount(self):
         """#1055: one that ends by itself within the wait lets the volume go and the folder with it."""
         self.maybe = [4300]
-        real = self.session.unattributed_processes
+        real = self.session.scan
         looks = []
 
-        def unattributed():
+        def scan():
             looks.append("look")
-            if len(looks) > 2:
+            if len(looks) > 3:
                 self.maybe.clear()  # the helper ended by itself
             return real()
 
-        self.session.unattributed_processes = unattributed
+        self.session.scan = scan
         self.cleanup()
         self.assertNotIn(4300, [pid for e in self.events if e[0] == "signal" for pid in e[2]], "never signalled")
         self.assertEqual(self.kinds()[-2:], ["unmount", "rmtree"])
@@ -563,6 +562,14 @@ HELPER = (
     "import ctypes, signal, sys; ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0);"
     " sys.stdout.write('ready\\n'); sys.stdout.flush(); signal.pause()"
 )
+# The same helper, which on SIGUSR1 runs another program in its place (exec): the new program is dumpable, so its
+# environment, the session's HOME included, becomes readable, under the same PID and start time.
+EXECS = (
+    "import ctypes, os, signal, sys; ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0);"
+    " signal.signal(signal.SIGUSR1, lambda *_: os.execv(sys.executable, [sys.executable, '-I', '-c',"
+    " 'import signal; signal.pause()']));"
+    " sys.stdout.write('ready\\n'); sys.stdout.flush(); signal.pause()"
+)
 # Its parent, standing for the session's `vault api` process: it starts the helper, prints the helper's PID, and then
 # either stays (argv[1] "stay") or exits, leaving the helper to whoever reaps orphans.
 PARENT = (
@@ -586,11 +593,11 @@ class UnreadableProcessTest(unittest.TestCase):
         s.born = harness.boot_ticks()  # as __init__ records it, before anything of the session starts
         self.session = s
 
-    def helper(self, *args: str, parent: str = "stay", env: dict | None = None) -> int:
+    def helper(self, *args: str, parent: str = "stay", env: dict | None = None, code: str = HELPER) -> int:
         """Starts the helper through its parent, with the session's HOME unless `env` says otherwise; returns its PID.
         The test keeps a pidfd on it, so it is stopped at the end and only it."""
         started = subprocess.Popen(
-            [sys.executable, "-I", "-c", PARENT, parent, HELPER, *args],
+            [sys.executable, "-I", "-c", PARENT, parent, code, *args],
             env=child_env({"PATH": "/usr/bin:/bin", **(env or {"HOME": self.session.env["HOME"]})}),
             stdout=subprocess.PIPE,
         )
@@ -656,6 +663,56 @@ class UnreadableProcessTest(unittest.TestCase):
         self.session.STOP_WAIT = 0.5
         self.assertIn(pid, self.session.stop_processes())
         self.assertFalse(self.ended(pid), "a process that might not be the session's was signalled")
+
+    def test_a_tracked_engine_s_helper_is_the_session_s_though_it_is_reparented_before_the_first_look(self):
+        """#1055: a helper whose only link to the session is its parent, an engine the test handed over (`track`), is
+        seen as the session's before that engine is killed, so it is stopped once reparented, not left as one that
+        might be the session's to hold the folder and the volumes."""
+        pid = self.helper("vault", "phone-session")
+        engine = self.session.track(self.parent)
+        kill = engine.kill
+
+        def kill_and_reparent():
+            kill()
+            self.assertTrue(harness.wait_until(lambda: harness.proc_stat(pid)[1] != engine.pid, timeout=10))
+
+        engine.kill = kill_and_reparent  # the helper is reparented before the stop's first look
+        self.session.STOP_WAIT = 0.5
+        left = self.session.stop_processes()
+        self.assertNotIn(pid, left)
+        self.assertTrue(harness.wait_until(lambda: self.ended(pid), timeout=10), "the helper was not stopped")
+        self.assertEqual(self.session.tracked, (), "the engine is reaped")
+
+    def test_a_helper_that_runs_a_readable_program_between_two_looks_still_keeps_the_folder(self):
+        """#1064: one that might be the session's and, while the processes are read after the unmount, runs a program
+        whose environment shows the session's HOME, is counted once, as one or the other, never as neither: with no
+        volume, the folder is kept while it runs."""
+        pid = self.helper("vault", "phone-session", parent="exit", code=EXECS)
+        self.session.STOP_WAIT = 0.5
+        self.session.stop = lambda: None
+        unmounted = []
+        self.session.unmount_volumes = lambda: unmounted.append(True) or []
+        attribution = self.session.attribution
+
+        def readable() -> bool:
+            try:
+                return f"HOME={self.session.env['HOME']}".encode() in Path(f"/proc/{pid}/environ").read_bytes()
+            except OSError:
+                return False
+
+        def execs_after_the_first_look(seen: int):
+            verdict = attribution(seen)
+            if seen == pid and unmounted and not readable():
+                os.kill(pid, signal.SIGUSR1)
+                self.assertTrue(harness.wait_until(readable, timeout=10), "the helper did not run the other program")
+            return verdict
+
+        self.session.attribution = execs_after_the_first_look
+        with self.assertRaisesRegex(RuntimeError, rf"left processes \[{pid}\] and still mounted \[\]"):
+            self.session.cleanup()
+        self.assertTrue(readable(), "the case is not made: the helper still runs the first program")
+        self.assertTrue(self.session.tmp.exists(), "the folder was removed while one of the session's processes ran")
+        self.assertFalse(self.ended(pid))
 
     def test_a_process_not_dumpable_that_started_before_the_session_is_not_the_session_s(self):
         pid = self.helper("vault", "phone-session", parent="exit", env={"HOME": "/nonexistent/nulavio-gps-unit/other"})
