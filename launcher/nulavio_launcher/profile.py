@@ -37,6 +37,7 @@ from typing import Any
 from . import log, paths, prefs
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+NAME_RULES = "1-32 chars, lowercase letters, digits and '-', not starting with '-'"  # what NAME_RE takes, in words
 SETTINGS_SCHEMA = 1
 BASELINE_VERSION = "2026.10-preview.1"
 USER_JS_HEADER = (
@@ -484,7 +485,7 @@ class Profile:
 def validate_name(name: str) -> str:
     # fullmatch: `$` also matches before one final line feed, and "work\n" split one-line messages (#1053).
     if not NAME_RE.fullmatch(name):
-        raise ProfileError("profile names: 1-32 chars, lowercase letters, digits and '-', not starting with '-'")
+        raise ProfileError(f"profile names: {NAME_RULES}")
     return name
 
 
@@ -556,7 +557,8 @@ def refused_folders() -> list[Path]:
 
 def shell_quoted(path: Path) -> str:
     """The path as bash reads it back, in one line: `$'...'` turns `\\n` into the line feed again. A plain repr pasted
-    into a shell is a different path, with a backslash and an `n` (#1056 review, round 2)."""
+    into a shell is a different path, with a backslash and an `n` (#1056 review, round 2). One line also for
+    str.splitlines(), which ends a line at U+0085, U+2028 and U+2029 too (#1078)."""
     out = []
     for char in str(path):
         code = ord(char)
@@ -568,9 +570,18 @@ def shell_quoted(path: Path) -> str:
             out.append(f"\\x{code:02x}")
         elif 0xDC80 <= code <= 0xDCFF:  # a byte that is not UTF-8, kept by the file system encoding
             out.append(f"\\x{code - 0xDC00:02x}")
+        elif char in "\x85\u2028\u2029":
+            # Lines for str.splitlines(), as \n and the C0 separators above are: written as their UTF-8 bytes, which
+            # bash puts back whatever its locale, so that the message stays one line for every reader (#1078).
+            out.append("".join(f"\\x{byte:02x}" for byte in char.encode("utf-8")))
         else:
             out.append(char)
     return "$'" + "".join(out) + "'"
+
+
+# The name a refused folder is renamed to: one this launcher opens, said with its rules and an example, since a name
+# it refuses (`Work`) would then be shown nowhere, neither listed nor said as a refused folder (#1078).
+_NEW_NAME = f"a name NEW ({NAME_RULES}; such as work-2) for which no NEW, NEW.vault or NEW.plaintext-migrating exists yet"
 
 
 def refused_folder_message(path: Path) -> str:
@@ -603,14 +614,14 @@ def refused_folder_message(path: Path) -> str:
         return (
             f"the protected profile {quoted} has a name that ends in a line feed, which this launcher no longer opens, "
             f"and only its encrypted folder {shell_quoted(path.with_name(path.name + '.vault'))} is there: rename that "
-            "folder to NEW.vault, for a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating exists yet, "
-            "and make an empty folder NEW beside it (`mkdir -m 700 NEW`), where its files are opened"
+            f"folder to NEW.vault, for {_NEW_NAME}, and make an empty folder NEW beside it (`mkdir -m 700 NEW`), "
+            "where its files are opened"
         )
     return (
         f"the profile folder {quoted} has a name that ends in a line feed, which this launcher no longer opens; "
         f"its data is still there. With Nulavio closed (and the profile locked with `nulavio vault lock --path {quoted}` "
-        "if it is protected), rename that folder to a name NEW for which no NEW, NEW.vault or NEW.plaintext-migrating "
-        "exists yet, and the '.vault' folder beside it, if there is one, to NEW.vault"
+        f"if it is protected), rename that folder to {_NEW_NAME}, and the '.vault' folder beside it, if there is one, "
+        "to NEW.vault"
     )
 
 
