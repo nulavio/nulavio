@@ -44,8 +44,8 @@ mkdir -p "$out/logs"
 report="$out/rehearsal.md"
 start=$(date +%s)
 
-# Whether each package named is of this release (#637). A reused directory (the default one is per Firefox version)
-# may still hold another revision's: the manifest would list it and its SBOM would carry this release's name.
+# A reused directory (the default is per Firefox version) may hold another revision's packages or portable
+# archive. The manifest would list them, and the SBOMs would describe those packages as this release's.
 of_this_release() {
     local file name dist release="$version-$NULAVIO_RELEASE"
     for file in "$@"; do
@@ -55,6 +55,7 @@ of_this_release() {
         dist=${name#"nulavio-$release."}
         dist=${dist%.x86_64.rpm}
         if [[ $name == "nulavio_${release}_amd64.deb" ]]; then continue; fi
+        if [[ $name == "nulavio-$release.linux-x86_64.tar.xz" ]]; then continue; fi
         if [[ $name == "nulavio-$release.$dist.x86_64.rpm" && $dist =~ ^[a-z][a-z0-9_]*$ ]]; then continue; fi
         echo "rehearsal: $name is not of release $release: rehearse into a clean directory" >&2
         return 1
@@ -69,7 +70,7 @@ else
     mkdir -p "$out/packages"
     # Refused before anything runs, and before the earlier rehearsal's report is overwritten.
     shopt -s nullglob
-    found=("$out"/packages/x86_64/nulavio-*.rpm "$out"/packages/nulavio_*.deb)
+    found=("$out"/packages/x86_64/nulavio-*.rpm "$out"/packages/nulavio_*.deb "$out"/packages/nulavio-*.linux-x86_64.tar.xz)
     shopt -u nullglob
     of_this_release "${found[@]}" || exit 2
     printf '# Release rehearsal: Firefox %s\n\nStarted %s.\n\n| Step | Time | Result |\n|---|---|---|\n' "$version" "$(date -u +%FT%TZ)" > "$report"
@@ -115,7 +116,11 @@ sbom() {
     # One list for the check and the SBOMs: each SBOM names its package by this release (#637), and is written only
     # once every package is of it. Without nullglob: a package that is missing is refused too.
     local file packages=("$out"/packages/x86_64/nulavio-*.rpm "$out"/packages/nulavio_*.deb)
-    of_this_release "${packages[@]}" || return 1
+    # Check any portable archives too, before writing sidecars. Only RPMs and .debs get SBOMs.
+    shopt -s nullglob
+    local archives=("$out"/packages/nulavio-*.linux-x86_64.tar.xz)
+    shopt -u nullglob
+    of_this_release "${packages[@]}" "${archives[@]}" || return 1
     for file in "${packages[@]}"; do
         python3 -I "$repo/scripts/release/sbom.py" --package "$file" --engine-version "$version" \
             --release-version "$version-$NULAVIO_RELEASE" > "$file.cdx.json"

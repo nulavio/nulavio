@@ -278,7 +278,76 @@ class ComposeChecksTest(unittest.TestCase):
         self.assertEqual(found(manifest, [*seen, "the band reads “someone · desk-7”"], "/root", "someone", "desk-7"),
                          ["someone", "desk-7"])  # fmt: skip
         self.assertEqual(found(manifest, ["the address “http://desk-7.example:1/” is typed"], "/", "", "desk-7"), [])
+        self.assertEqual(found(manifest, ["desk-7.example and sub.desk-7"], "/", "", "desk-7"), [])
         self.assertEqual(found(manifest, ["encrypted"], "", "en", "crypt"), [])  # a word, not a part of one
+
+    def test_only_browser_words_of_the_persisted_recording_are_personal(self):
+        for locale in record_site.LOCALES:
+            cases = [
+                ("profile-opens", record_site.profile_transcript(locale, "screen · «Desk»"), ["screen · «Desk»"]),
+                ("link-routed", record_site.routed_transcript(locale, "http://localhost:4040/intranet", "desk-7"), ["desk-7"]),
+                ("protected-unlocks", record_site.unlock_transcript(locale, "lab", "Welcome “back”"), ["Welcome “back”", "lab"]),
+                ("protected-unlocks", record_site.unlock_transcript(locale, "lab", None), ["lab"]),
+            ]
+            for scene, transcript, expected in cases:
+                with self.subTest(scene=scene, transcript=transcript):
+                    recording = {"scene": scene, "locale": locale, "transcript": transcript}
+                    self.assertEqual(record_site.recording_words(recording), expected)
+                    changed = dict(recording, transcript=transcript + " nv-test-host-q7")
+                    self.assertEqual(record_site.recording_words(changed), [changed["transcript"]])
+
+    def test_compose_checks_the_saved_transcript_before_replacing_the_recordings(self):
+        def frames(_src, _timeline, work):
+            work.mkdir()
+            return 2, 2, 30
+
+        def loop(_work, _span, dest):
+            dest.write_bytes(webp(1, [1000]))
+            return dest
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root, out = Path(tmp) / "recordings", Path(tmp) / "out"
+            src = root / "link-routed-en-US"
+            src.mkdir(parents=True)
+            (src / "0000.png").write_bytes(png(2, 2))
+            for name, replacement in {
+                "SCENES": ("link-routed",),
+                "LOCALES": ("en-US",),
+                "compose_frames": frames,
+                "encode": lambda *_: [],
+                "loop_webp": loop,
+                "poster_webp": lambda frame, _dest: frame,
+                "git": lambda *_: "abc1234",
+            }.items():
+                stack.enter_context(unittest.mock.patch.object(record_site, name, replacement))
+            stack.enter_context(unittest.mock.patch.object(record_site.shutil, "which", return_value="ffmpeg"))
+            stack.enter_context(unittest.mock.patch.dict(os.environ, {"USER": "screen", "HOME": "/nv-test-home-q7"}))
+            stack.enter_context(unittest.mock.patch.object(os, "uname", return_value=unittest.mock.Mock(nodename="desk-7")))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            errors = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            timeline = {**self.TIMELINE, "captions": [], "cuts": [], "size": [2, 2], "window_css": [2, 2],
+                        "scale": 1, "notes": [], "buildid": "1", "firefox": "1"}  # fmt: skip
+            transcript = ("On screen: in the “Personal” profile, the address “http://localhost:4040/intranet” is typed;"
+                          " it opens in the “Work” window, whose band says “Opened by rule”.")  # fmt: skip
+
+            def compose(text, **fields):
+                (src / "timeline.json").write_text(json.dumps(dict(timeline, transcript=text, **fields)), encoding="utf-8")
+                return record_site.compose(root, out)
+
+            self.assertEqual(compose(transcript), 0, errors.getvalue())
+            saved = (out / "manifest.json").read_bytes()
+            self.assertEqual(json.loads(saved)["recordings"]["link-routed-en-US"]["transcript"], transcript)
+            for text, fields in (
+                (transcript.replace("Opened by rule", "screen"), {}),
+                (transcript.replace("Opened by rule", "desk-7"), {}),
+                (transcript + " desk-7", {}),
+                (transcript, {"notes": ["/nv-test-home-q7/file"]}),
+                (transcript.replace("Opened by rule", "Computer desk-7."), {}),
+            ):
+                with self.subTest(text=text, fields=fields):
+                    self.assertEqual(compose(text, **fields), 1)
+                    self.assertIn("personal value", errors.getvalue())
+                    self.assertEqual((out / "manifest.json").read_bytes(), saved)
 
     def test_a_capture_run_starts_from_an_empty_directory(self):
         """A run that fails before any scene leaves no timeline of an earlier run for compose to publish."""

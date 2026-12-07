@@ -93,6 +93,14 @@ class ReleaseNotesTest(unittest.TestCase):
         for text in ("old feature", "future change", "PRIVATE BODY"):
             self.assertNotIn(text, result.stdout)
 
+    def test_notes_name_both_assets_excluded_from_the_checksum_list(self):
+        result = self.notes()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "`SHA256SUMS` lists every release asset except itself and its detached signature, `SHA256SUMS.asc`.",
+            result.stdout,
+        )
+
     def test_what_is_new_comes_first_from_the_record_committed_with_the_release(self):
         result = self.notes()
         self.assertEqual(result.returncode, 0, result.stderr)

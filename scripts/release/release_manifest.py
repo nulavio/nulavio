@@ -16,10 +16,11 @@
 ``verify`` refuses a rehearsal that is not fit to publish: not finished, built
 from a tree with uncommitted or untracked changes, an engine pin that differs
 from the source it built, a listed file missing or with another SHA-256, a base
-commit that is not on ``--on`` (default origin/main), a .deb whose version is not
-the RPM's, or a release the networking check's record does not cover: at the base
-commit, browser/build/networking-check.json is missing, names another Firefox
-release or source digest, was read with another mozconfig, variant or patch stack,
+commit that is not on ``--on`` (default origin/main), a .deb or portable archive
+whose release does not match the RPM's, or a release the networking check's
+record does not cover: at the base commit, browser/build/networking-check.json
+is missing, names another Firefox release or source digest, was read with
+another mozconfig, variant or patch stack,
 or says neither "passed" nor "accepted" with an issue number (#430). On success it
 prints JSON: the release tag (``v<version>-<release>`` from
 the RPM), the RPMs, the .debs, the portable archives, the SBOMs.
@@ -599,6 +600,11 @@ def verify(out: Path, repo: Path, ref: str) -> dict:
     check_networking(manifest, repo)
     release_tag, rpms = tag(manifest)
     deb_files = debs(manifest, release_tag)
+    archives = [e["file"] for e in manifest["packages"] if e["file"].endswith(ARCHIVE_SUFFIX)]
+    expected_archive = f"nulavio-{release_tag.removeprefix('v')}{ARCHIVE_SUFFIX}"
+    for name in archives:
+        if Path(name).name != expected_archive:
+            raise ManifestError(f"{name}: expected {expected_archive} for {release_tag}")
     check_newer(release_tag, repo)
     if manifest.get("whats_new") != release_tag.removeprefix("v"):
         # #198: the browser shows the notes packed with it; a pre-build made before they were written has none.
@@ -612,7 +618,7 @@ def verify(out: Path, repo: Path, ref: str) -> dict:
         "commit": manifest["nulavio_base_commit"],
         "rpms": rpms,
         "debs": deb_files,
-        "archives": [e["file"] for e in manifest["packages"] if e["file"].endswith(ARCHIVE_SUFFIX)],
+        "archives": archives,
         "sboms": [e["file"] for e in manifest["sboms"]],
     }
 
