@@ -3261,5 +3261,88 @@ class Issue1161Test(unittest.TestCase):
                     self.assertEqual(planted.read_text(), '{"planted": true}')
 
 
+class InterruptionThenErrorTest(unittest.TestCase):
+    """#1065: a Ctrl-C that ends one write, followed by an OSError in the write made after it, raises the Ctrl-C with
+    that error as its cause, so main() still raises it after printing the report. Without that, the OSError took its
+    place: main() said the write failed (report_write_error) and the Ctrl-C was lost. Two places do it: write_existing,
+    when the in-place write made again fails, and write_in_folder, when the staged file's removal after a failed link is
+    interrupted and the in-place write then fails."""
+
+    NEW = Issue1065EveryStepTest.NEW
+    EARLIER = Issue1065EveryStepTest.EARLIER
+
+    def interrupted_then_denied(self, folder, at, when, faults):
+        """write_atomically with a Ctrl-C at step `at` (`when`), the report's open denied once it has come: returns the
+        exception raised and the steps."""
+        steps = OneInterruption(at, when, faults)
+
+        def deny_report_after_the_interruption(name, *args, **kwargs):
+            if steps.fired is not None and name == "report.json":
+                raise PermissionError(errno.EACCES, "Permission denied", "report.json")
+
+        steps.faults["open"] = deny_report_after_the_interruption
+        with steps, self.assertRaises(BaseException) as raised:
+            spike.write_atomically(folder / "report.json", self.NEW)
+        return raised.exception, steps
+
+    @staticmethod
+    def first(calls, name, after=None):
+        start = 0 if after is None else next(i for i, (n, _, _) in enumerate(calls) if n == after)
+        return next(i for i, (n, _, _) in enumerate(calls) if i > start and n == name)
+
+    def clean_calls(self, prepare, faults):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "artifacts"
+            prepare(folder)
+            steps = OneInterruption(faults=faults)
+            with steps:
+                self.assertIsNone(spike.write_atomically(folder / "report.json", self.NEW))
+            return steps.calls
+
+    def test_a_write_in_place_made_again_that_fails_keeps_the_interruption(self):
+        def prepare(folder):
+            folder.mkdir(parents=True)
+            (folder / "report.json").write_text(self.EARLIER)
+
+        at = self.first(self.clean_calls(prepare, {}), "write")  # the report's first write, in place
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "artifacts"
+            prepare(folder)
+            error, steps = self.interrupted_then_denied(folder, at, "halfway", {})
+            self.assertEqual(steps.fired, ("write", "halfway"))
+            self.assertIsInstance(error, KeyboardInterrupt)  # the PermissionError on 1bb146e3 without the branch
+            self.assertIsInstance(error.__cause__, PermissionError)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["report.json"])
+
+    def test_a_failed_link_whose_staged_file_removal_is_interrupted_keeps_the_interruption(self):
+        faults = {"link": no_hard_links}
+        at = self.first(self.clean_calls(Issue1065EveryStepTest.new_folder, faults), "unlink", after="link")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "artifacts"
+            folder.mkdir()
+            error, steps = self.interrupted_then_denied(folder, at, "before", faults)
+            self.assertEqual(steps.fired, ("unlink", "before"))
+            self.assertIsInstance(error, KeyboardInterrupt)  # the PermissionError on 1bb146e3 without the branch
+            self.assertIsInstance(error.__cause__, PermissionError)
+            self.assertEqual(list(folder.iterdir()), [])  # the staged file is removed (the unlink made again)
+
+    def test_main_still_raises_the_interruption_after_a_write_made_again_fails(self):
+        def prepare(artifacts):
+            artifacts.mkdir(parents=True)
+            (artifacts / "report.json").write_text(self.EARLIER)
+
+        failing = mock.patch.object(
+            spike,
+            "write_in_place",
+            side_effect=[KeyboardInterrupt(), PermissionError(errno.EACCES, "Permission denied", "report.json")],
+        )
+        error, _ = RoundOneReviewTest.run_main(self, raises=KeyboardInterrupt, prepare=prepare, extra=[lambda tmp: failing])
+        printed = json.loads(self.printed.getvalue())
+        self.assertIsInstance(error, KeyboardInterrupt)  # the step's RuntimeError on 1bb146e3 without the branch
+        self.assertIsInstance(error.__cause__, PermissionError)
+        self.assertIn("report_write_error", printed)  # the write did fail: the report is in the log
+        self.assertIn("boom", printed["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
