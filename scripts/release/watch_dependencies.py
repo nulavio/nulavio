@@ -56,7 +56,8 @@ MIN_REQUEST_SECONDS = 10
 RETRY_DELAYS = (2, 8, 30)  # a transient GitHub failure is retried before it is reported (as watch_upstream.py does)
 GITHUB_BUDGET = 120  # seconds of retrying across all repositories, so the step ends and writes its summary in time
 # seconds for every addons.mozilla.org request together: AMO timing out (30 s a request) cost main 150 s, one request
-# for each of the five extensions; the watch now asks AMO up to 7 times each, so it is capped here instead, and
+# for each of the five extensions; the watch now asks AMO 4 to 7 times each (the versions list also for a pin AMO
+# names current: #840), so it is capped here instead, and
 # OSV (60 s) plus AMO (120 s) leave 180 s of the 360 for GitHub (GITHUB_BUDGET) and the registries
 AMO_BUDGET = 120
 WATCH_BUDGET = 360  # seconds for the whole watch (every request of every check); the step's timeout-minutes is 8 (480 s)
@@ -587,14 +588,27 @@ def first_newer(net: Net, guid: str, pinned: dict, newer: list[dict], hidden: se
     for at most VERSIONS_PAGES pages; the URLs are built here, a reply's "next" only says whether there is more.
     newer and hidden collect, page by page, the versions after the pin that count and those AMO does not list as
     public: a page that fails later leaves them to the caller, as a lower bound of the lag.
+    AMO pages by offset: a version leaving the list between two pages moves the next page one entry on, and the entry
+    it skipped could be the first after the pin (#830). So every page after the first must report the same count of
+    versions as the first; one that does not counts for nothing, as a malformed page, and the next run reads it again.
     """
     since = parse_time(pinned["created"])
     floor = version_key(pinned["version"])
+    total = None  # the count of versions the first page reported
     for page in range(1, VERSIONS_PAGES + 1):
         data = net.json(f"{AMO}addons/addon/{guid}/versions/?page={page}&page_size={VERSIONS_PAGE_SIZE}")
         results = data["results"]
         if not isinstance(results, list):
             raise ValueError("AMO's versions list is not a list")
+        count = data.get("count")
+        if not isinstance(count, int) or isinstance(count, bool):
+            count = None  # needed only once a second page is read
+        if page == 1:
+            total = count
+        elif total is None or count is None:
+            raise ValueError("AMO's versions list does not say how many versions it holds")
+        elif count != total:
+            raise ValueError(f"AMO's versions list changed while it was read: page {page} counts {count}, page 1 {total}")
         reached, counted, skipped = False, [], set()  # a page counts only once all of it has been read
         for item in results:
             if not isinstance(item, dict) or not isinstance(item.get("file"), dict) or not isinstance(item.get("version"), str):
@@ -625,9 +639,13 @@ def earliest(versions: list[dict]) -> dict | None:
 
 
 def after_pin(current, served: dict, hidden: set[str]) -> bool:
-    """Does AMO's current version count as one published after the pin: listed and public, higher, made later?"""
+    """Does AMO's current version count as one published after the pin: listed and public, higher, made later?
+
+    Public in AMO's summary as well as in its versions list (#840): AMO should not name a disabled file current.
+    """
     return (
         isinstance(current, dict)
+        and current.get("status") == "public"
         and current["version"] not in hidden
         and version_key(current["version"]) > version_key(served["version"])
         and parse_time(current["created"]) > parse_time(served["created"])
@@ -655,24 +673,33 @@ def extension_verdict(
     failure = pin_failure(entry, served, block, current)
     if failure:
         return "fail", failure
-    if current["version"] == pinned:
-        return "ok", f"{entry['key']} {pinned} is AMO's current version"
     # the earliest of the list's first newer version and AMO's current one, when that came after the pin: the same
     # selection as when a reply is missing, so a version the list does not show still counts
-    since = earliest(([newer] if newer else []) + ([current] if after_pin(current, served, hidden) else []))
+    checked = after_pin(current, served, hidden)
+    since = earliest(([newer] if newer else []) + ([current] if checked else []))
+    if since is None and current["version"] == pinned:
+        if not complete:  # the list's unread part could hold a newer version (#840)
+            return "error", f"{entry['key']} {pinned} is AMO's current version, and AMO's versions list was not read back to it"
+        return "ok", f"{entry['key']} {pinned} is AMO's current version"
     if since is None:  # AMO's current version is a backport, say: following it would downgrade the pin
-        why = "is not listed and public in AMO's versions list" if current["version"] in hidden else "is not newer than the pin"
+        if current["version"] in hidden:
+            why = "is not listed and public in AMO's versions list"
+        elif current.get("status") != "public":
+            why = "is not public on AMO"
+        else:
+            why = "is not newer than the pin"
         text = f"{entry['key']} pinned {pinned}, AMO's current version {current['version']} {why}"
         if not complete:
             return "error", f"{text}, and AMO's versions list was not read back to the pin"
         return "warn", text
-    return lag(entry, since, current, now, complete)
+    return lag(entry, since, current, now, complete, checked)
 
 
-def lag(entry: dict, since: dict, current, now: _dt.datetime, complete: bool) -> tuple[str, str]:
+def lag(entry: dict, since: dict, current, now: _dt.datetime, complete: bool, checked: bool) -> tuple[str, str]:
     """How long the pin has lagged since `since`, the first version AMO published after it (a lower bound if not complete).
 
-    current may be MISSING (the add-on's summary did not come).
+    current may be MISSING (the add-on's summary did not come); checked: whether it counts as published after the pin
+    (after_pin), the only case in which refresh_extensions_lock.py, which takes AMO's current version, is advised.
     """
     pinned = entry["version"]
     days = (now - parse_time(since["created"])).days
@@ -680,8 +707,9 @@ def lag(entry: dict, since: dict, current, now: _dt.datetime, complete: bool) ->
     if isinstance(current, dict) and since["version"] != current["version"]:
         text += f" (current {current['version']})"
     if days > EXTENSION_LAG_DAYS:
-        if isinstance(current, dict) and version_key(current["version"]) <= version_key(pinned):
-            # refresh_extensions_lock.py takes AMO's current version: here that would downgrade the pin
+        if not checked:
+            # refresh_extensions_lock.py takes AMO's current version: here that would downgrade the pin, keep it, take
+            # a version AMO does not list as public, or one the watch could not read (#840)
             return "fail", f"{text}: update the lock to {since['version']} by hand and review"
         return "fail", f"{text}: run scripts/upstream/refresh_extensions_lock.py and review"
     if not complete:
@@ -702,7 +730,14 @@ def pin_failure(entry: dict, served, block, current) -> str | None:
     ):
         return f"{entry['key']} {pinned} is on Mozilla's blocklist: refresh the lock now"
     if served is None:
-        return f"{entry['key']} {pinned}: AMO no longer serves the pinned version: refresh the lock now"
+        text = f"{entry['key']} {pinned}: AMO no longer serves the pinned version"
+        if (
+            isinstance(current, dict)
+            and current.get("status") == "public"
+            and version_key(current["version"]) > version_key(pinned)
+        ):  # what refresh_extensions_lock.py takes; the pin's date is gone with it
+            return f"{text}: refresh the lock now"
+        return f"{text}: update the lock by hand to a version AMO serves now, and review"  # the script would keep it
     if served is not MISSING and (served["sha256"] != entry["sha256"].lower() or served["size"] != int(entry["size"])):
         return f"{entry['key']} {pinned}: AMO now serves a different file than the pinned SHA-256 and size"
     if current is not MISSING and current["version"] == pinned and current["sha256"] != entry["sha256"].lower():
@@ -720,7 +755,12 @@ def read(problems: list[Exception], fetch, *args, **kwargs):
 
 
 def current_file(net: Net, guid: str) -> dict:
-    return amo_file(net.json(f"{AMO}addons/addon/{guid}/")["current_version"])
+    """AMO's current version, with its file's status: after_pin needs it public (#840)."""
+    current = net.json(f"{AMO}addons/addon/{guid}/")["current_version"]
+    found = amo_file(current)
+    if not isinstance(current["file"].get("status"), str):
+        raise ValueError(f"AMO's summary does not say whether {found['version']} is public")
+    return {**found, "status": current["file"]["status"]}
 
 
 def pinned_file(net: Net, guid: str, entry: dict) -> dict | None:
@@ -765,8 +805,8 @@ def extension_rows(net: Net, now: _dt.datetime, root: Path = ROOT) -> list[Row]:
         found, newer, complete = MISSING, None, True
         seen: list[dict] = []  # the versions after the pin the list showed, also when a later page failed
         hidden: set[str] = set()
-        if isinstance(served, dict) and not (isinstance(current, dict) and current["version"] == entry["version"]):
-            found = read(problems, first_newer, net, guid, served, seen, hidden)  # also without AMO's summary
+        if isinstance(served, dict):  # also without AMO's summary, and when it names the pin (#840)
+            found = read(problems, first_newer, net, guid, served, seen, hidden)
             if found is not MISSING:
                 newer, complete = found
         try:
@@ -775,10 +815,10 @@ def extension_rows(net: Net, now: _dt.datetime, root: Path = ROOT) -> list[Row]:
             elif failure := pin_failure(entry, served, block, current):  # confirmed whatever the missing reply says
                 state, text = "fail", failure
             elif isinstance(served, dict) and (
-                since := earliest(seen + ([current] if after_pin(current, served, hidden) else []))
+                since := earliest(seen + ([current] if (checked := after_pin(current, served, hidden)) else []))
             ):
                 # a lag needs the pin's own reply; what did come bounds it, and over the limit it is confirmed
-                state, text = lag(entry, since, current, now, found is not MISSING and complete)
+                state, text = lag(entry, since, current, now, found is not MISSING and complete, checked)
             else:
                 state = "error"
         except UNAVAILABLE as exc:  # a malformed date, say
