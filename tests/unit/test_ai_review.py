@@ -29,7 +29,8 @@ import ai_review_api  # noqa: E402
 import ai_review_failure  # noqa: E402
 import ai_review_input  # noqa: E402
 import verify_claude_code_release as verify_cc  # noqa: E402
-from gpg_tool import requires_gpg  # noqa: E402
+from gpg_tool import requires_gpg, short_tempdir  # noqa: E402
+from path_filter import path_filter_matches  # noqa: E402
 
 WORKFLOW = (ROOT / ".github" / "workflows" / "ai-review.yml").read_text()
 INSTRUCTIONS = (ROOT / ".github" / "ai-review" / "instructions.md").read_text()
@@ -88,21 +89,6 @@ def trigger_paths() -> list[str]:
     block = re.search(r"^    paths:\n((?:      - .*\n)+)", WORKFLOW, re.M)
     assert block
     return re.findall(r'^      - "([^"]+)"$', block.group(1), re.M)
-
-
-def github_path_filter_matches(patterns: list[str], path: str) -> bool:
-    """GitHub's path filter: * and ? stop at "/", ** crosses it; the last matching pattern decides, "!" excludes."""
-    included = False
-    for pattern in patterns:
-        negative = pattern.startswith("!")
-        glob = pattern[1:] if negative else pattern
-        regex = "".join(
-            ".*" if token == "**" else "[^/]*" if token == "*" else "[^/]" if token == "?" else re.escape(token)
-            for token in re.findall(r"\*\*|\*|\?|[^*?]+", glob)
-        )
-        if re.fullmatch(regex, path):
-            included = not negative
-    return included
 
 
 class WorkflowTest(unittest.TestCase):
@@ -227,16 +213,22 @@ class WorkflowTest(unittest.TestCase):
             "docs/product/roadmap.md",  # plans that agents follow, and claims about what is done
         ):
             with self.subTest(path=path):
-                self.assertTrue(github_path_filter_matches(patterns, path))
+                self.assertTrue(path_filter_matches(patterns, path))
         for path in ("docs/research/x.md", "docs/brand/tokens.json", "docs/design/architecture.md", "LICENSE"):
             with self.subTest(path=path):
-                self.assertFalse(github_path_filter_matches(patterns, path))
+                self.assertFalse(path_filter_matches(patterns, path))
 
     def test_path_filter_helper_follows_githubs_rules(self):
-        self.assertTrue(github_path_filter_matches(["docs/**"], "docs/a/b.md"))
-        self.assertFalse(github_path_filter_matches(["docs/*"], "docs/a/b.md"))
-        self.assertFalse(github_path_filter_matches(["**", "!docs/**"], "docs/a.md"))
-        self.assertTrue(github_path_filter_matches(["**", "!docs/**", "docs/security/**"], "docs/security/a.md"))
+        self.assertTrue(path_filter_matches(["docs/**"], "docs/a/b.md"))
+        self.assertFalse(path_filter_matches(["docs/*"], "docs/a/b.md"))
+        self.assertFalse(path_filter_matches(["**", "!docs/**"], "docs/a.md"))
+        self.assertTrue(path_filter_matches(["**", "!docs/**", "docs/security/**"], "docs/security/a.md"))
+        self.assertTrue(path_filter_matches(["**/README.md"], "README.md"), "**/ matches at the root too")
+        # GitHub: ? makes the character before it optional, + repeats it, [] is a class of one character.
+        # Read as fnmatch would, post_ai_revie?.py would count post_ai_review.py as a trigger.
+        for pattern in ("scripts/ci/post_ai_revie?.py", "scripts/ci/post_ai_revie+.py", "scripts/[cr]i/**", "!docs/]"):
+            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
+                path_filter_matches([pattern], "scripts/ci/post_ai_review.py")
 
 
 class ReviewApiTest(unittest.TestCase):
@@ -706,6 +698,10 @@ class ReviewInputTest(unittest.TestCase):
 
 @requires_gpg
 class VerifyClaudeCodeReleaseTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.enterClassContext(short_tempdir("nulavio-gpg-", "gnupg"))  # signatures.verify()'s own home (#1134)
+
     def verify(self, manifest: Path = FIXTURES / "manifest.json", version: str = "2.1.318", platform: str = "linux-x64"):
         return verify_cc.verify_manifest(
             manifest, FIXTURES / "manifest.json.sig", FIXTURES / "claude-code.asc", version, platform

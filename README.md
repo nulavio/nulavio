@@ -49,7 +49,7 @@ Nulavio is an open-source desktop browser for Linux, built from Mozilla's signat
 
 ## Status
 
-**Alpha.** The public alpha, now <!--release-->[v161.0-0.1](https://github.com/nulavio/nulavio/releases/tag/v161.0-0.1)<!--/release-->, is out for **Fedora** and **Ubuntu**, through signed dnf and APT repositories. A profile can be unlocked with a phone through the Nulavio Companion app for Android, which comes with each release (it is not on F-Droid yet); a FIDO2 security key comes after 1.0 and is shown as "not available yet" in the browser. The [release criteria](docs/product/release-criteria.md) list what is done and what is left, and the [roadmap](docs/product/roadmap.md) the phases.
+**Alpha.** The public alpha, now <!--release-->[v161.0.1-0.1](https://github.com/nulavio/nulavio/releases/tag/v161.0.1-0.1)<!--/release-->, is out for **Fedora** and **Ubuntu**, through signed dnf and APT repositories. A profile can be unlocked with a phone through the Nulavio Companion app for Android, which comes with each release (it is not on F-Droid yet); a FIDO2 security key comes after 1.0 and is shown as "not available yet" in the browser. The [release criteria](docs/product/release-criteria.md) list what is done and what is left, and the [roadmap](docs/product/roadmap.md) the phases.
 
 Nulavio follows Firefox's release channel and aims to ship each Firefox security release within 24 hours, 72 at most ([update policy](docs/architecture/update-policy.md)).
 
@@ -62,11 +62,11 @@ sudo dnf config-manager addrepo --from-repofile=https://nulavio.net/rpm/nulavio.
 sudo dnf install nulavio
 ```
 
-On Ubuntu 24.04 or later, x86_64:
+On Ubuntu 24.04 or later, x86_64. Paste the whole block into bash, Ubuntu's default shell; in another shell, such as fish, run `bash` first:
 
 ```sh
-(d=$(mktemp -d) && cd "$d" &&
-  curl -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources &&
+(d=$(mktemp -d -p /tmp) && trap 'rm -rf -- "$d"' EXIT && cd -- "$d" &&
+  curl -q -fsSLO --proto '=https' https://nulavio.net/apt/nulavio.sources &&
   echo 'f77857a1515bcf9cb07a5e213f0525e36784e1d47bafb700f9d3e158fc537745  nulavio.sources' | sha256sum --check &&
   sudo install -m 0644 nulavio.sources /etc/apt/sources.list.d/ &&
   { sudo apt-get update || true; } &&
@@ -74,7 +74,7 @@ On Ubuntu 24.04 or later, x86_64:
   sudo apt install nulavio)
 ```
 
-The steps run in a subshell, so your terminal stays where it was. They run in a new folder only your account can open (`mktemp -d`; they stop if it cannot be made), so no other account can swap the file between the check and the install. `sha256sum --check` stops them unless the file has exactly that SHA-256. The first `apt-get update` then refreshes every repository, so that apt knows the packages Nulavio needs and recommends as they are now (gocryptfs for encrypted profiles, the system's codec library for media): from lists that are out of date, apt may not find or download one of them, and it leaves out without an error a recommended package they do not name. `|| true` lets the steps go on when a repository fails, such as another one whose signing key expired; apt still prints which one failed. The second `apt-get update` refreshes Nulavio's repository only, and strictly: `sourcelist` names its file and `sourceparts=-` leaves the others out, `List-Cleanup=0` keeps the lists the first one fetched for the others, and `Error-Mode=any` stops the steps when Nulavio's index cannot be fetched, instead of installing from the list apt had before. The file carries the public key named just below, and apt accepts from Nulavio's repository only what that key signed; like any apt source, though, another repository you added that offers a newer `nulavio` would win ([R83](docs/security/residual-risks.md)).
+The steps run in a subshell, so your terminal stays where it was. They run in a new folder only your account can open, made in `/tmp` whatever `TMPDIR` says (`mktemp -d -p /tmp`; they stop if it cannot be made), so no other account can swap the file between the check and the install: a `TMPDIR` other accounts can write without the sticky bit, or a relative one that `cd` would look up in `CDPATH`, could let one. The folder is removed when the steps end, whether they finish or stop (the `trap`). `curl -q` leaves out your curl settings (`~/.curlrc`), so one such as `output-dir` cannot send the file elsewhere. `sha256sum --check` stops them unless the file has exactly that SHA-256. The first `apt-get update` then refreshes every repository, so that apt knows the packages Nulavio needs and recommends as they are now (gocryptfs for encrypted profiles, the system's codec library for media): from lists that are out of date, apt may not find or download one of them, and it leaves out without an error a recommended package they do not name. `|| true` lets the steps go on when a repository fails, such as another one whose signing key expired; apt still prints which one failed. The second `apt-get update` refreshes Nulavio's repository only, and strictly: `sourcelist` names its file and `sourceparts=-` leaves the others out, `List-Cleanup=0` keeps the lists the first one fetched for the others, and `Error-Mode=any` stops the steps when Nulavio's index cannot be fetched, instead of installing from the list apt had before. The file carries the public key named just below, and apt accepts from Nulavio's repository only what that key signed; like any apt source, though, another repository you added that offers a newer `nulavio` would win ([R83](docs/security/residual-risks.md)).
 
 Packages and the repository metadata are signed with the OpenPGP key `298A 9093 BAAB B26F 79BB  29F4 BF47 E5FA 9EDB 8DB1` ([public key](https://nulavio.net/keys/nulavio-packages.asc)). Every [release](https://github.com/nulavio/nulavio/releases) comes with a CycloneDX SBOM and a signed `SHA256SUMS`. Other systems: [join the waitlist](https://nulavio.net/en/) and you get an e-mail when yours is supported.
 
