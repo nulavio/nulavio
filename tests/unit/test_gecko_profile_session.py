@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -94,7 +95,8 @@ class CleanupOrderTest(unittest.TestCase):
         s.client = s.process = s.bus = None
         s.STOP_WAIT = 0.5
         s.stop = lambda: self.events.append("stop")
-        s.session_processes = lambda: list(self.live)
+        self.maybe = []  # processes that might be the session's (#1055); none unless a test says so
+        s.scan = lambda: (list(self.live), list(self.maybe))
         self.volume = s.tmp / "home" / ".config" / "profiles" / "Banco"
         (self.volume.with_name("Banco.vault") / "cipher").mkdir(parents=True)
         self.volume.mkdir()
@@ -272,6 +274,178 @@ class CleanupOrderTest(unittest.TestCase):
         self.assertNotIn("rmtree", self.kinds())
         self.assertTrue(self.session.tmp.exists())
 
+    def test_a_process_that_might_be_the_session_s_holds_the_volume_and_keeps_the_folder(self):
+        """#1055: a Vault helper whose environment cannot be read and whose parent has gone is never signalled, but
+        is waited for and counted as left, so no volume is detached under it and the folder stays."""
+        self.maybe = [4300]
+        with self.assertRaisesRegex(RuntimeError, "4300") as raised:
+            self.cleanup()
+        self.assertIn(str(self.volume.resolve()), str(raised.exception))
+        self.assertNotIn(4300, [pid for e in self.events if e[0] == "signal" for pid in e[2]], "never signalled")
+        self.assertIn(("unmount", str(self.volume.resolve()), True, True), self.events)
+        self.assertNotIn(("unmount", str(self.volume.resolve()), True, False), self.events)
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertTrue((self.volume / "prefs.js").exists(), "nothing removed through a mounted volume")
+
+    def test_a_process_that_might_be_the_session_s_is_waited_for_before_the_unmount(self):
+        """#1055: one that ends by itself within the wait lets the volume go and the folder with it: the stop waits for
+        it, so the stop does not return it and no warning reports it."""
+        self.maybe = [4300]
+        self.session.STOP_WAIT = 5.0  # time for the looks below
+        real = self.session.scan
+        looks = []
+
+        def scan():
+            if not self.live:  # the looks of the wait, after the SIGKILL
+                looks.append("look")
+                if len(looks) > 2:
+                    self.maybe.clear()  # the helper ended by itself, at the wait's third look
+            return real()
+
+        stop_processes = self.session.stop_processes
+        returned = []
+
+        def stopped():
+            returned.extend(stop_processes())
+            return list(returned)
+
+        self.session.scan = scan
+        self.session.stop_processes = stopped
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            self.cleanup()
+        self.assertEqual(returned, [], "the stop returned before the helper ended: it was not waited for")
+        self.assertEqual([str(w.message) for w in warned if issubclass(w.category, RuntimeWarning)], [])
+        self.assertNotIn(("unmount", str(self.volume.resolve()), True, True), self.events)
+        self.assertNotIn(4300, [pid for e in self.events if e[0] == "signal" for pid in e[2]], "never signalled")
+        self.assertEqual(self.kinds()[-2:], ["unmount", "rmtree"])
+        self.assertFalse(self.session.tmp.exists())
+
+    def test_a_process_that_outlived_the_wait_and_went_before_the_unmount_does_not_keep_the_folder(self):
+        """#1064: the decision reads the processes after the unmount; the one still there after the wait is reported."""
+        self.stubborn = True
+        stop_processes = self.session.stop_processes
+
+        def stopped_late():
+            left = stop_processes()
+            self.live.clear()  # gone after the wait, before the unmount's guard is asked
+            return left
+
+        self.session.stop_processes = stopped_late
+        with self.assertWarnsRegex(
+            RuntimeWarning, r"\[4101, 4102\], the session's or maybe its, were still there after the stop's 0.5 s wait"
+        ):
+            self.cleanup()
+        self.assertIn(("unmount", str(self.volume.resolve()), True, False), self.events)
+        self.assertEqual(self.kinds()[-1], "rmtree")
+        self.assertFalse(self.session.tmp.exists())
+
+    def test_one_that_might_be_the_session_s_and_went_before_the_unmount_is_not_said_to_have_outlived_sigkill(self):
+        """#1055, #1064: it was waited for, never signalled, and the warning that reports it says nothing of SIGKILL."""
+        self.maybe = [4300]
+        stop_processes = self.session.stop_processes
+
+        def stopped_late():
+            left = stop_processes()
+            self.maybe.clear()  # the helper ended by itself after the wait, before the unmount's guard is asked
+            return left
+
+        self.session.stop_processes = stopped_late
+        with self.assertWarns(RuntimeWarning) as warned:
+            self.cleanup()
+        self.assertNotIn(4300, [pid for e in self.events if e[0] == "signal" for pid in e[2]], "never signalled")
+        message = str(warned.warning)
+        self.assertIn("[4300]", message)
+        self.assertNotIn("SIGKILL", message, "a process that was never signalled is not said to have outlived SIGKILL")
+        self.assertEqual(self.kinds()[-1], "rmtree")
+        self.assertFalse(self.session.tmp.exists())
+
+    def test_a_process_that_turns_up_after_the_stop_keeps_the_folder(self):
+        """#1064: why the list read after the unmount decides: the stop's own list knew nothing of this one."""
+        del self.mounts[1:]
+        stop_processes = self.session.stop_processes
+
+        def started_meanwhile():
+            left = stop_processes()
+            self.live.append(4400)
+            return left
+
+        self.session.stop_processes = started_meanwhile
+        with self.assertRaisesRegex(RuntimeError, r"left processes \[4400\]"):
+            self.cleanup()
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertTrue(self.session.tmp.exists())
+
+    def test_a_volume_mounted_after_the_unmount_s_last_look_keeps_the_folder(self):
+        """#1064: a process mounts a volume after the unmount's last read of the table and is gone by the decision:
+        the table is read once more once no process is left."""
+        late = str(self.session.tmp.resolve() / "home" / "late")
+        Path(late).mkdir()
+        unmount_volumes = self.session.unmount_volumes
+
+        def mounted_meanwhile():
+            left = unmount_volumes()
+            self.mounts.append((60, late))
+            return left
+
+        self.session.unmount_volumes = mounted_meanwhile
+        with self.assertRaisesRegex(RuntimeError, "late"):
+            self.cleanup()
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertTrue(self.session.tmp.exists())
+
+    def test_a_mount_made_meanwhile_that_gets_the_freed_mount_id_gets_its_attempt(self):
+        """#1064: the kernel gives the next mount the ID just freed; one made elsewhere under the folder during the
+        pass is not taken for "nothing went"."""
+        later = str(self.session.tmp.resolve() / "home" / "elsewhere")
+        Path(later).mkdir()
+        self.on_unmount = lambda mountpoint: later not in dict(self.mounts).values() and self.mounts.append((50, later))
+        self.refused = {later}
+        with self.assertRaisesRegex(RuntimeError, "elsewhere"):
+            self.cleanup()
+        self.assertIn(("unmount", later, True, False), self.events)
+        self.assertNotIn("rmtree", self.kinds())
+
+    def test_a_volume_mounted_again_at_the_same_place_with_the_same_id_and_device_is_unmounted_too(self):
+        """#1064: the same mount ID, place and device as the one that went (the device number is freed and given again
+        too): the unmount that succeeded counts as a change, so the new one gets its attempt."""
+        point = str(self.volume.resolve())
+        again = []
+
+        def mounted_again(mountpoint):
+            if not again:
+                again.append(mountpoint)
+                self.mounts.append((50, point))
+
+        self.on_unmount = mounted_again
+        self.cleanup()
+        self.assertEqual(self.kinds(), ["stop", "signal", "unmount", "unmount", "rmtree"])
+        self.assertFalse(self.session.tmp.exists())
+
+    def test_an_engine_a_test_started_itself_is_killed_reaped_and_holds_the_volume_until_then(self):
+        """#1055 (comment): the handle a test hands over (`track`) counts until reaped, whatever the scan finds."""
+        engine = mock.Mock(pid=4500, returncode=None)
+        engine.wait.side_effect = subprocess.TimeoutExpired(["nulavio"], 10)
+        self.assertIs(self.session.track(engine), engine)
+        with self.assertRaisesRegex(RuntimeError, "4500"):
+            self.cleanup()
+        engine.kill.assert_called_once_with()
+        self.assertIn(("unmount", str(self.volume.resolve()), True, True), self.events)
+        self.assertNotIn("rmtree", self.kinds())
+        self.assertEqual(self.session.tracked, (engine,), "kept until reaped")
+
+        self.events.clear()
+
+        def reaped(timeout=None):
+            engine.returncode = -signal.SIGKILL
+            return engine.returncode
+
+        engine.wait.side_effect = reaped
+        self.cleanup()
+        self.assertEqual(self.session.tracked, ())
+        self.assertEqual(self.kinds()[-2:], ["unmount", "rmtree"])
+        self.assertFalse(self.session.tmp.exists())
+
 
 class StartupChooserCleanTest(unittest.TestCase):
     """`StartupChooserTest.clean()` stops its private display even when the session's clean-up raises (#1046 review,
@@ -297,6 +471,15 @@ class StartupChooserCleanTest(unittest.TestCase):
             test.clean()
         test.xvfb.terminate.assert_called_once_with()
         test.xvfb.wait.assert_called_once_with(10)
+
+    def test_an_engine_started_by_the_test_is_handed_to_the_session(self):
+        """#1055 (comment): the session's clean-up reaps it and holds each volume back until it has."""
+        module, test = self.chooser_test()
+        with mock.patch.object(module.subprocess, "Popen") as popen:
+            engine = test.plain_start({"HOME": str(test.session.tmp / "home")})
+        self.assertIs(engine, popen.return_value)
+        self.assertEqual(test.engines, [engine])
+        test.session.track.assert_called_once_with(engine)
 
     def test_a_volume_is_left_to_the_session_s_clean_up(self):
         """#1046 review, round 2: `clean()` unmounts nothing itself, so no volume is detached under an engine still on
@@ -343,6 +526,7 @@ class IntegrationTeardownTest(unittest.TestCase):
                     session.stop = mock.Mock()
                     session.stop_processes = mock.Mock(return_value=[4101])
                     session.unmount_volumes = mock.Mock(return_value=[])
+                    session.processes_left = mock.Mock(return_value=[4101])  # read again after the unmount (#1064)
                     resources = mock.MagicMock()
                     fixtures = {callback.split(".")[0]: getattr(resources, callback.split(".")[0]) for callback in callbacks}
                     prefs = {"kept": False, "changed": "temporary", "added": True}
@@ -378,6 +562,7 @@ class SignalCheckedTest(unittest.TestCase):
 
     def test_the_session_s_processes_are_those_with_its_home_exactly(self):
         s = object.__new__(harness.GeckoProfileSession)
+        s.tmp = Path("/nonexistent/nulavio-gps-unit")
         s.env = {"HOME": "/nonexistent/nulavio-gps-unit/home"}
         ours = self.child(HOME="/nonexistent/nulavio-gps-unit/home")
         other = self.child(HOME="/nonexistent/nulavio-gps-unit/home2", XDG_CONFIG_HOME="/nonexistent/nulavio-gps-unit/home")
@@ -386,6 +571,188 @@ class SignalCheckedTest(unittest.TestCase):
         self.assertFalse(s.is_session_process(os.getpid()))
         self.assertIn(ours.pid, s.session_processes())
         self.assertNotIn(other.pid, s.session_processes())
+
+
+# A Vault helper as `spawn_phone_session` starts one: Python, in a session of its own, not dumpable once it runs
+# (`no_core_dumps()`); its arguments are this test's (argv[1:]). It says "ready" once it is not dumpable.
+HELPER = (
+    "import ctypes, signal, sys; ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0);"
+    " sys.stdout.write('ready\\n'); sys.stdout.flush(); signal.pause()"
+)
+# The same helper, which on SIGUSR1 runs another program in its place (exec): the new program is dumpable, so its
+# environment, the session's HOME included, becomes readable, under the same PID and start time.
+EXECS = (
+    "import ctypes, os, signal, sys; ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0);"
+    " signal.signal(signal.SIGUSR1, lambda *_: os.execv(sys.executable, [sys.executable, '-I', '-c',"
+    " 'import signal; signal.pause()']));"
+    " sys.stdout.write('ready\\n'); sys.stdout.flush(); signal.pause()"
+)
+# Its parent, standing for the session's `vault api` process: it starts the helper, prints the helper's PID, and then
+# either stays (argv[1] "stay") or exits, leaving the helper to whoever reaps orphans.
+PARENT = (
+    "import subprocess, sys; helper = subprocess.Popen([sys.executable, '-I', '-c', sys.argv[2], *sys.argv[3:]],"
+    " stdout=subprocess.PIPE, start_new_session=True); helper.stdout.readline(); print(helper.pid, flush=True);"
+    " sys.argv[1] == 'stay' and __import__('signal').pause()"
+)
+
+
+class UnreadableProcessTest(unittest.TestCase):
+    """#1055: a process of the session that is not dumpable, real and the test's own: its environment cannot be read."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="nulavio-gps-unit-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        s = object.__new__(harness.GeckoProfileSession)
+        s.tmp = tmp
+        s.env = {"HOME": str(tmp / "home")}
+        s.client = None
+        s.STOP_WAIT = 10.0
+        s.born = harness.boot_ticks()  # as __init__ records it, before anything of the session starts
+        self.session = s
+
+    def helper(self, *args: str, parent: str = "stay", env: dict | None = None, code: str = HELPER) -> int:
+        """Starts the helper through its parent, with the session's HOME unless `env` says otherwise; returns its PID.
+        The test keeps a pidfd on it, so it is stopped at the end and only it."""
+        started = subprocess.Popen(
+            [sys.executable, "-I", "-c", PARENT, parent, code, *args],
+            env=child_env({"PATH": "/usr/bin:/bin", **(env or {"HOME": self.session.env["HOME"]})}),
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(lambda: started.poll() is None and (started.kill() or started.wait(10)))
+        self.addCleanup(started.stdout.close)
+        pid = int(started.stdout.readline())
+        handle = os.pidfd_open(pid)
+        self.addCleanup(os.close, handle)
+        self.addCleanup(self.stop_helper, handle)
+        if parent == "exit":
+            self.assertEqual(started.wait(10), 0)
+        self.parent = started
+        with self.assertRaises(PermissionError, msg="the helper's environment is readable: the case is not made"):
+            Path(f"/proc/{pid}/environ").read_bytes()
+        return pid
+
+    def test_a_look_that_reads_an_empty_environment_counts_the_process_as_unreadable(self):
+        """A look that lands while a helper is inside execve() opens its environ and reads nothing (the new image is
+        dumpable before its environment is set). Such a look must not count the helper as neither the session's nor
+        possibly the session's, or a clean-up whose last look hits it removes the folder under it."""
+        pid = self.helper(parent="exit")
+        self.assertEqual(self.session.attribution(pid), harness.GeckoProfileSession.MAYBE)
+        read_bytes = Path.read_bytes
+
+        def mid_exec(path: Path) -> bytes:
+            return b"" if str(path) == f"/proc/{pid}/environ" else read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", mid_exec):
+            self.assertEqual(self.session.attribution(pid), harness.GeckoProfileSession.MAYBE)
+            self.assertIn(pid, self.session.processes_left())
+
+    @staticmethod
+    def stop_helper(handle: int) -> None:
+        try:
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    @staticmethod
+    def ended(pid: int) -> bool:
+        stat = harness.proc_stat(pid)
+        return stat is None or stat[0] in ("Z", "X")
+
+    def test_a_helper_whose_parent_is_the_session_s_is_the_session_s_and_is_stopped(self):
+        pid = self.helper()
+        self.assertTrue(self.session.is_session_process(pid))
+        self.assertIn(pid, self.session.session_processes())
+        self.assertIn(self.parent.pid, self.session.session_processes())
+        left = self.session.stop_processes()
+        self.assertNotIn(pid, left)
+        self.assertTrue(harness.wait_until(lambda: self.ended(pid), timeout=10), "the helper was not stopped")
+
+    def test_a_helper_stays_the_session_s_once_its_parent_is_killed(self):
+        """Seen while its parent was there, it is still the session's once it is reparented, so the kill of the
+        parent before it in the same look does not leave it out."""
+        pid = self.helper()
+        self.assertTrue(self.session.is_session_process(pid))
+        self.parent.kill()
+        self.parent.wait(10)
+        self.assertTrue(harness.wait_until(lambda: harness.proc_stat(pid)[1] != self.parent.pid, timeout=10))
+        self.assertTrue(self.session.is_session_process(pid))
+        self.session.stop_processes()
+        self.assertTrue(harness.wait_until(lambda: self.ended(pid), timeout=10), "the helper was not stopped")
+
+    def test_a_helper_whose_arguments_name_the_session_s_folder_is_the_session_s(self):
+        """`vault autolock --path P`, its parent gone: the path names the session's folder."""
+        pid = self.helper("vault", "autolock", "--path", str(self.session.tmp / "home" / "profiles" / "Banco"), parent="exit")
+        self.assertTrue(self.session.is_session_process(pid))
+        self.session.stop_processes()
+        self.assertTrue(harness.wait_until(lambda: self.ended(pid), timeout=10), "the helper was not stopped")
+
+    def test_a_helper_whose_parent_has_gone_might_be_the_session_s_and_is_left_but_not_signalled(self):
+        """`vault phone-session`, its parent gone and its profile read from stdin: nothing shows whose it is."""
+        pid = self.helper("vault", "phone-session", parent="exit")
+        self.assertFalse(self.session.is_session_process(pid))
+        self.assertIn(pid, self.session.unattributed_processes())
+        self.assertIn(pid, self.session.processes_left())
+        self.session.STOP_WAIT = 0.5
+        self.assertIn(pid, self.session.stop_processes())
+        self.assertFalse(self.ended(pid), "a process that might not be the session's was signalled")
+
+    def test_a_tracked_engine_s_helper_is_the_session_s_though_it_is_reparented_before_the_first_look(self):
+        """#1055: a helper whose only link to the session is its parent, an engine the test handed over (`track`), is
+        seen as the session's before that engine is killed, so it is stopped once reparented, not left as one that
+        might be the session's to hold the folder and the volumes."""
+        pid = self.helper("vault", "phone-session")
+        engine = self.session.track(self.parent)
+        kill = engine.kill
+
+        def kill_and_reparent():
+            kill()
+            self.assertTrue(harness.wait_until(lambda: harness.proc_stat(pid)[1] != engine.pid, timeout=10))
+
+        engine.kill = kill_and_reparent  # the helper is reparented before the stop's first look
+        self.session.STOP_WAIT = 0.5
+        left = self.session.stop_processes()
+        self.assertNotIn(pid, left)
+        self.assertTrue(harness.wait_until(lambda: self.ended(pid), timeout=10), "the helper was not stopped")
+        self.assertEqual(self.session.tracked, (), "the engine is reaped")
+
+    def test_a_helper_that_runs_a_readable_program_between_two_looks_still_keeps_the_folder(self):
+        """#1064: one that might be the session's and, while the processes are read after the unmount, runs a program
+        whose environment shows the session's HOME, is counted once, as one or the other, never as neither: with no
+        volume, the folder is kept while it runs."""
+        pid = self.helper("vault", "phone-session", parent="exit", code=EXECS)
+        self.session.STOP_WAIT = 0.5
+        self.session.stop = lambda: None
+        unmounted = []
+        self.session.unmount_volumes = lambda: unmounted.append(True) or []
+        attribution = self.session.attribution
+
+        def readable() -> bool:
+            try:
+                return f"HOME={self.session.env['HOME']}".encode() in Path(f"/proc/{pid}/environ").read_bytes()
+            except OSError:
+                return False
+
+        def execs_after_the_first_look(seen: int):
+            verdict = attribution(seen)
+            if seen == pid and unmounted and not readable():
+                os.kill(pid, signal.SIGUSR1)
+                self.assertTrue(harness.wait_until(readable, timeout=10), "the helper did not run the other program")
+            return verdict
+
+        self.session.attribution = execs_after_the_first_look
+        with self.assertRaisesRegex(RuntimeError, rf"left processes \[{pid}\] and still mounted \[\]"):
+            self.session.cleanup()
+        self.assertTrue(readable(), "the case is not made: the helper still runs the first program")
+        self.assertTrue(self.session.tmp.exists(), "the folder was removed while one of the session's processes ran")
+        self.assertFalse(self.ended(pid))
+
+    def test_a_process_not_dumpable_that_started_before_the_session_is_not_the_session_s(self):
+        pid = self.helper("vault", "phone-session", parent="exit", env={"HOME": "/nonexistent/nulavio-gps-unit/other"})
+        started = harness.proc_stat(pid)[2]
+        self.assertTrue(harness.wait_until(lambda: harness.boot_ticks() > started, timeout=10))
+        self.session.born = harness.boot_ticks()
+        self.assertIsNone(self.session.attribution(pid))
+        self.assertNotIn(pid, self.session.processes_left())
 
 
 if __name__ == "__main__":
