@@ -151,6 +151,7 @@
   "chooseEngineHost": {"message": "Searches go to $HOST$.", "placeholders": {"host": {"content": "$1"}}},
   "engineNamedHost": {"message": "$NAME$ ($HOST$)", "placeholders": {"name": {"content": "$1"}, "host": {"content": "$2"}}},
   "chooseSuggestTo": {"message": "Suggestions ticked: what you type goes to $HOST$ while you type.", "placeholders": {"host": {"content": "$1"}}},
+  "chooseSuggestToNormalOnly": {"message": "Suggestions ticked: in normal windows only, what you type goes to $HOST$ while you type.", "placeholders": {"host": {"content": "$1"}}},
   "err_invalid_search_choice": {"message": "That choice could not be made. The list was refreshed."},
   "err_invalid_profile_search": {"message": "The search chosen for the new profile could not be used. Choose it again, or create the profile with Nulavio's default search."},
   "addSearxngLabel": {"message": "Address of the instance"},
