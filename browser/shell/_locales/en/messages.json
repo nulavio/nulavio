@@ -71,6 +71,7 @@
   "settingsNeedsBuild": {"message": "These settings need the Nulavio build. In this browser, use Settings → Search."},
   "engineSuggestLabel": {"message": "Suggestions while you type"},
   "engineSuggestOn": {"message": "On: what you type is sent to $HOST$ while you type.", "placeholders": {"host": {"content": "$1"}}},
+  "engineSuggestOnNormalOnly": {"message": "On in normal windows only: what you type is sent to $HOST$ while you type.", "placeholders": {"host": {"content": "$1"}}},
   "engineSuggestOff": {"message": "Off: nothing is sent until you search. Switched on, what you type goes to $HOST$ while you type.", "placeholders": {"host": {"content": "$1"}}},
   "engineSuggestPaused": {"message": "Allowed, but search suggestions are off in the browser, so nothing is sent until you search."},
   "engineRemove": {"message": "Remove"},

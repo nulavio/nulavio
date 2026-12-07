@@ -1483,6 +1483,7 @@
     }));
     const searchBench = workbench({ fresh: { searxng: "", opensearch: "" } }, search);
     const enginesNow = () => (search.state.ready ? (search.state.value?.engines ?? []) : []);
+    const suggestionsOn = host => msg(search.state.value?.suggestionsPrivate ? "engineSuggestOn" : "engineSuggestOnNormalOnly", host);
     // #828: an engine in a sentence, isolated (#796) and, when it is not one of Nulavio's curated providers, with the
     // host its searches go to: an engine names itself, and two of them may have names that read the same.
     const curatedKeys = () => new Set((search.state.value?.providers ?? []).map(provider => provider.key));
@@ -1539,7 +1540,7 @@
               description: !engine.suggestOptIn
                 ? msg("engineSuggestOff", engine.suggestHost)
                 : search.state.value?.suggestions
-                  ? msg("engineSuggestOn", engine.suggestHost)
+                  ? suggestionsOn(engine.suggestHost)
                   : msg("engineSuggestPaused"),
               class: "nulavio-engine",
               "data-engine": engine.id,
@@ -1638,7 +1639,7 @@
     const choiceSaid = () => {
       const said = chooseBench.state.said;
       const suggesting = Boolean(lastChoice?.suggestHost && chosenNow()?.suggestOptIn && search.state.value?.suggestions);
-      return suggesting ? `${said} ${msg("engineSuggestOn", lastChoice.suggestHost)}` : said;
+      return suggesting ? `${said} ${suggestionsOn(lastChoice.suggestHost)}` : said;
     };
     const chooseSetup = (emitChange, stops) => {
       stops.push(search.listen(emitChange));
