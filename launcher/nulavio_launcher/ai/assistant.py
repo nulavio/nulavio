@@ -57,6 +57,13 @@ MAX_REQUEST_CHARS = 200_000  # a conversation above this is refused, never cut s
 MAX_TURNS = 50
 MAX_STEPS = 8
 MAX_NOTE_CHARS = 400  # the Bridge's note on page text in a tool's result, kept whole beside the 20,000 of the rest
+MAX_TOOL_CHARS = 20_000  # what the model gets of a tool's result, besides that note and its `untrusted` list
+# The last line of a tool's result the assistant cut (#860), within those 20,000 characters: the model is told.
+TOOL_CUT = (
+    "\n\n[Nulavio: the assistant cut this tool's result here, at its limit of 20,000 characters; the rest was not "
+    "sent. A page's text goes on past this point, even when the page fitted the tool's own limit (page_read's "
+    "max_chars), and a JSON result is incomplete: it does not parse as it is.]"
+)
 TIMEOUT = 120
 ANTHROPIC_MAX_TOKENS = 4096  # Anthropic needs a limit; OpenAI-compatible requests set none (Q14)
 TRUNCATED = {"max_tokens", "length"}  # stop reasons that mean the provider's limit cut the answer
@@ -869,7 +876,9 @@ def _tool_text(result: dict) -> str:
     Bridge's note that names the fields holding page text (UNTRUSTED, up to its blank line) is not counted: the rest
     keeps the budget it had before the note named them (OpenCodeReview on #854). Nor is the result's `untrusted` list,
     where the text is the result's JSON, alone (round 2) or after the Bridge's own note (a held form let go, round 3):
-    a result that fitted without the list still does, as valid JSON."""
+    a result that fitted without the list still does, as valid JSON. A result that does not fit ends with TOOL_CUT,
+    inside the same budget (#860): a page's text, a page_read whose page fitted its max_chars included, or a JSON
+    result cut there never reads to the model as whole."""
     texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
     text, note, extra = "\n".join(texts), "", 0
     if text.startswith(UNTRUSTED) and (end := text.find("\n\n", 0, MAX_NOTE_CHARS)) != -1:
@@ -879,7 +888,14 @@ def _tool_text(result: dict) -> str:
         whole = json.dumps(data, ensure_ascii=False)
         if text == whole or text.endswith("\n\n" + whole):
             extra = len(whole) - len(json.dumps({k: v for k, v in data.items() if k != "untrusted"}, ensure_ascii=False))
-    return (note + text[: 20_000 + extra]) or json.dumps(result.get("structuredContent", {}))[:20_000]
+    if not note and not text:
+        text = json.dumps(result.get("structuredContent", {}))
+    return note + _cut(text, MAX_TOOL_CHARS + extra)
+
+
+def _cut(text: str, limit: int) -> str:
+    """`text` whole when it fits `limit` characters, or its start and TOOL_CUT, together `limit` characters."""
+    return text if len(text) <= limit else text[: limit - len(TOOL_CUT)] + TOOL_CUT
 
 
 def run_task(task: str, profile: str, *, headless: bool = False, bridge: Bridge | None = None,

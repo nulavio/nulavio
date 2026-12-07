@@ -866,6 +866,69 @@ class AssistantTest(unittest.TestCase):
         extra = len(', "untrusted": ["url", "dialog.message"]')
         self.assertEqual(len(assistant._tool_text(result).split("\n\n", 1)[1]), 20_000 + extra)
 
+    def test_a_page_read_the_assistant_cut_says_the_page_goes_on(self):
+        # #860: page_read reads 20,000 characters of the page by default and says truncated=false when they were all
+        # of it; its title and address come before them in what the model gets, so the assistant cut the page's end
+        # without a word. The text now ends with the assistant's line, inside the same 20,000 characters.
+        data = {"tab": "t1", "url": "https://example.org/", "title": "t", "dialog": None, "truncated": False}
+        data["text"] = "x" * 19_997 + "END"
+        head = f"Title: t\nURL: {data['url']}\n\n"
+        result = tools.Bridge._ok(data, ("url", "title", "text", "dialog.message"), head + data["text"])
+        self.assertFalse(result["structuredContent"]["truncated"])  # the page fitted page_read's own limit
+        note, body = assistant._tool_text(result).split("\n\n", 1)
+        self.assertEqual(note, f"{tools.UNTRUSTED} {tools.PAGE_FIELDS % 'url, title, text, dialog.message'}")
+        self.assertEqual(len(body), 20_000)
+        self.assertTrue(body.endswith(assistant.TOOL_CUT), body[-300:])
+        self.assertTrue(body.startswith(head + "x"), body[:100])
+        self.assertNotIn("END", body)
+        self.assertIn("20,000 characters", assistant.TOOL_CUT)
+        self.assertIn("max_chars", assistant.TOOL_CUT)
+
+    def test_a_result_that_fits_has_no_cut_line_and_one_character_more_has(self):
+        # #860: the line is there exactly when something was left out, with and without the Bridge's note.
+        for size, cut in ((20_000, False), (20_001, True)):
+            with self.subTest(size=size):
+                plain = assistant._tool_text({"content": [{"type": "text", "text": "z" * size}]})
+                self.assertEqual(len(plain), 20_000)
+                self.assertEqual(plain.endswith(assistant.TOOL_CUT), cut)
+                self.assertEqual(plain == "z" * size, not cut)
+                data = {"tab": "t1", "url": "https://example.org/", "title": "t", "text": "", "truncated": False}
+                head = "Title: t\nURL: https://example.org/\n\n"
+                data["text"] = "x" * (size - len(head))
+                result = tools.Bridge._ok(data, ("url", "title", "text"), head + data["text"])
+                body = assistant._tool_text(result).split("\n\n", 1)[1]
+                self.assertEqual(body.endswith(assistant.TOOL_CUT), cut)
+                self.assertEqual(body == head + data["text"], not cut)
+
+    def test_a_json_result_the_assistant_cut_says_it_is_incomplete(self):
+        # #860: page_snapshot (up to 500 elements) and evaluate give JSON; cut at 20,000 characters it ended
+        # mid-structure with nothing to say so. Whole up to the limit (with its `untrusted` list's allowance), and
+        # past it marked: what comes before the line does not parse.
+        elements = [{"element": f"e{i}", "role": "link", "name": "n" * 80, "href": "https://example.org/" + "h" * 400}
+                    for i in range(1, 201)]  # fmt: skip
+        snapshot = {"tab": "t1", "url": "https://example.org/", "title": "t", "elements": elements}
+        evaluated = {"tab": "t1", "value": ["v" * 100] * 300}
+        cases = [("page_snapshot", snapshot, ("url", "title", "elements"), None),
+                 ("evaluate", evaluated, ("value",), json.dumps(evaluated["value"], ensure_ascii=False))]  # fmt: skip
+        for tool, data, page, text in cases:
+            with self.subTest(tool=tool):
+                result = tools.Bridge._ok(dict(data), page, text)
+                body = assistant._tool_text(result).split("\n\n", 1)[1]
+                self.assertTrue(body.endswith(assistant.TOOL_CUT), body[-300:])
+                self.assertIn("JSON", assistant.TOOL_CUT)
+                with self.assertRaises(json.JSONDecodeError):
+                    json.loads(body[: -len(assistant.TOOL_CUT)])
+                extra = len(json.dumps(result["structuredContent"], ensure_ascii=False)) - len(
+                    json.dumps(data, ensure_ascii=False)) if text is None else 0  # fmt: skip
+                self.assertEqual(len(body), 20_000 + extra)
+        # A JSON result that fits is whole and parses: no line.
+        small = tools.Bridge._ok({"tab": "t1", "value": [1, 2]}, ("value",), "[1, 2]")
+        self.assertEqual(assistant._tool_text(small).split("\n\n", 1)[1], "[1, 2]")
+        # A result with no text gives its JSON, marked the same way when it is cut.
+        bare = assistant._tool_text({"content": [], "structuredContent": {"value": "w" * 30_000}})
+        self.assertEqual(len(bare), 20_000)
+        self.assertTrue(bare.endswith(assistant.TOOL_CUT))
+
 
 # The Shell's side of #653 under Node: the module, with a stand-in for the one engine call it makes when loaded.
 SHELL_COUNTS = """
