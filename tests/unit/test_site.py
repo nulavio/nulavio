@@ -32,7 +32,7 @@ import verify_live  # noqa: E402
 import waitlist_remove  # noqa: E402
 from child_env import child_env  # noqa: E402
 from contrast import ratio  # noqa: E402
-from gpg_tool import requires_gpg  # noqa: E402
+from gpg_tool import gnupg_base, requires_gpg  # noqa: E402
 from node_tool import requires_node  # noqa: E402
 from path_filter import path_filter_matches  # noqa: E402
 from pillow_tool import requires_pillow  # noqa: E402
@@ -2603,7 +2603,10 @@ class DownloadPagesTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp())
+        # The deepest GnuPG home below it: the manual check's check-<case>-<page>-<shell>/gnupg, for its longest case,
+        # page and shell. Room for the agent's socket in each (#1134).
+        deepest = "check-swapped-with-key-baixar-bash/gnupg"
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nv-pages-", dir=gnupg_base("nv-pages-", deepest)))
         cls.fpr, cls.armored = throwaway_key(cls.tmp / "gnupg")
 
     @classmethod

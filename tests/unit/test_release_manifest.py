@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import release_manifest  # noqa: E402
 import networking_fixture  # noqa: E402
-from gpg_tool import requires_gpg  # noqa: E402
+from gpg_tool import gnupg_base, requires_gpg, short_tempdir  # noqa: E402
 from verify_firefox_release import SIGNING_SUBKEYS  # noqa: E402
 
 RPM = "packages/x86_64/nulavio-159.0.1-0.1.fc44.x86_64.rpm"
@@ -733,11 +733,13 @@ class VerifySignedTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix="nulavio-verify-test-"))
+        # make_key()'s homes lie below it, "withsub" the longest: room for the agent's socket in each (#1134).
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nulavio-verify-test-", dir=gnupg_base("nulavio-verify-test-", "withsub")))
         cls.homes = []
         # Before any key is made: unittest skips tearDownClass when setUpClass fails, not a class cleanup (the review
         # of e665e9f7).
         cls.addClassCleanup(cls.cleanup)
+        cls.enterClassContext(short_tempdir("nulavio-verify-"))  # release_manifest's own home, under TMPDIR (#1134)
         # The release key's shape (a primary key that signs), another key, and a key that signs with a subkey.
         cls.release = cls.make_key("release", "sign")
         cls.other = cls.make_key("other", "sign")
