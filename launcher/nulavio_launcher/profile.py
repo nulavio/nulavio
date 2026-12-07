@@ -540,7 +540,9 @@ def unreadable_profiles() -> list[tuple[Path, OSError]]:
 
 
 def unreadable_profile_message(path: Path, error: OSError) -> str:
-    """One line for an entry under a profile's name that cannot be looked at, with the path as bash reads it."""
+    """One line for an entry under a profile's name that cannot be looked at, with the path as bash reads it. "Skipped"
+    fits each command that says it: `profile list` does not list it, doctor checks nothing in it, and `vault status`
+    gives it this line as its row instead of a status (#1077 review)."""
     quoted = shell_quoted(path)
     reason = error.strerror or errno.errorcode.get(error.errno or 0, "error")
     try:
@@ -550,19 +552,19 @@ def unreadable_profile_message(path: Path, error: OSError) -> str:
     if link:
         # Never followed further: doctor refuses a link at a profile's place (paths.check_private) once it can be listed.
         return (
-            f"the profile entry {quoted} is a link, and what it leads to cannot be looked at ({reason}), so it is not "
-            "listed: remove the link itself if you no longer need it"
+            f"the profile entry {quoted} is a link, and what it leads to cannot be looked at ({reason}), so it is "
+            "skipped: remove the link itself if you no longer need it"
         )
     if error.errno == errno.ENOTCONN:
         # A protection's volume left mounted with nothing serving it: unmounted first, as refused_folder_message says
         # of one under a refused name.
         return (
             f"the profile folder {quoted} cannot be read ({reason}; a protected profile's volume left mounted?), so it "
-            f"is not listed: close Nulavio, unmount it with `fusermount -u {quoted}` (or `fusermount3 -u`), then run "
+            f"is skipped: close Nulavio, unmount it with `fusermount -u {quoted}` (or `fusermount3 -u`), then run "
             "this command again"
         )
     return (
-        f"the profile entry {quoted} cannot be looked at ({reason}), so it is not listed: check its permissions, "
+        f"the profile entry {quoted} cannot be looked at ({reason}), so it is skipped: check its permissions, "
         "and what is mounted there"
     )
 

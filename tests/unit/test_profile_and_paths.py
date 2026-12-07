@@ -2549,7 +2549,7 @@ class MalformedInputTest(TempHome):
                 with self.subTest(python=python, errno=errno.errorcode[err]), looked_at:
                     code, out, said = self.cli("profile", "list")
                     self.assertEqual(code, 1, said)
-                    self.assertOneLineError(said, profile.shell_quoted(entry), os.strerror(err), words, "not listed")
+                    self.assertOneLineError(said, profile.shell_quoted(entry), os.strerror(err), words, "so it is skipped")
                     self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
                     if err != errno.ENOTCONN:
                         self.assertNotIn("fusermount", said)
@@ -2558,6 +2558,10 @@ class MalformedInputTest(TempHome):
                     self.assertEqual([c.name for c in failed], ["mid"])
                     self.assertIn(words, failed[0].detail)
                     self.assertNotIn("\n", failed[0].detail)
+                    # "Skipped", not "not listed": doctor checks rather than lists, and `vault status` lists it as a
+                    # row (#1077 review).
+                    self.assertIn("so it is skipped", failed[0].detail)
+                    self.assertNotIn("listed", failed[0].detail)
                     named = {c.name for c in doctor.check_profiles()}
                     self.assertTrue({"other permissions", "work permissions"} <= named, named)
 
@@ -2573,6 +2577,8 @@ class MalformedInputTest(TempHome):
                     self.assertEqual([line.split()[0] for line in lines], ["mid", "other", "work"])
                     self.assertIn(profile.shell_quoted(entry), lines[0])
                     self.assertIn(words, lines[0])
+                    self.assertIn("so it is skipped", lines[0])
+                    self.assertNotIn("listed", lines[0])
                 if through_link:
                     entry.unlink()
                     entry.mkdir(mode=0o700)
