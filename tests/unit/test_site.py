@@ -20,6 +20,7 @@ import tempfile
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "site"))
@@ -339,6 +340,14 @@ class SiteTest(unittest.TestCase):
                 with self.subTest(sheet=sheet, ref=ref):
                     self.assertTrue(ref.startswith("/"), "from this origin, by an absolute path")
                     self.assertIn(ref.lstrip("/"), self.files)
+
+    def test_agent_instructions_stay_out_of_the_build(self):
+        """site/AGENTS.md and site/CLAUDE.md are for agents working on the source, not pages to publish (#1261)."""
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertTrue((ROOT / "site" / name).is_file(), f"site/{name} is kept in the source")
+        names = {"agents.md", "claude.md"}
+        published = sorted(str(p.relative_to(self.out)) for p in self.out.rglob("*") if p.name.lower() in names)
+        self.assertEqual(published, [], "agent instruction files in the built site, in any directory")
 
     def test_every_page_uses_the_multisize_brand_favicon(self):
         expected = [{"rel": "icon", "href": "/favicon.ico"}]
@@ -1707,6 +1716,49 @@ class LinkPreviewTest(unittest.TestCase):
         with self.assertRaisesRegex(build_site.BuildError, "a description"):
             build_site.link_preview(self.page(description='<meta name="description" content="  ">\n'), "x")
 
+    def test_rel_is_a_list_of_tokens_in_any_case(self):
+        # #900: HTML reads rel as whitespace-separated tokens without case.
+        for canonical in ("Canonical", "canonical nofollow", "\tCANONICAL\n"):
+            with self.subTest(rel=canonical):
+                text = self.page().replace('rel="canonical"', f'rel="{canonical}"')
+                self.assertEqual(self.card(text)["og:url"], "https://nulavio.net/en/x/")
+        other = '<link rel="Alternate  nofollow" hreflang="pt-BR" href="https://nulavio.net/x/">\n'
+        self.assertEqual(self.card(self.page(alternate=other))["og:locale:alternate"], "pt_BR")
+        self.assertEqual(build_site.Discovery(self.page(alternate=other)).alternates[-1]["rel"], "alternate")
+        # An alternate style sheet is no translation.
+        sheet = '<link rel="alternate stylesheet" hreflang="pt-BR" href="https://nulavio.net/x.css">\n'
+        self.assertNotIn("og:locale:alternate", self.card(self.page(alternate=sheet)))
+
+    def test_the_head_ends_at_its_own_end_tag(self):
+        # #900: not at a </head> inside a comment, and also at an upper-case one.
+        commented = self.page("<!-- moved up from </head> -->\n")
+        made = build_site.link_preview(commented, "x")
+        self.assertIn("<!-- moved up from </head> -->\n", made)
+        self.assertEqual(build_site.Discovery(made).card["og:title"], 'Tom & "Jerry"')
+        self.assertLess(made.index("<!-- moved up"), made.index('<meta property="og:type"'))
+        upper = self.page().replace("</head>", "</HEAD>")
+        made = build_site.link_preview(upper, "x")
+        self.assertRegex(made, r'<meta name="twitter:image:alt" content="[^"]*">\n</HEAD>\n<body>')
+        self.assertEqual(build_site.Discovery(made).card["og:url"], "https://nulavio.net/en/x/")
+        # what the body says is not the head's
+        body = self.page().replace("<body>\n", '<body>\n<link rel="canonical" href="https://nulavio.net/other/">\n')
+        self.assertEqual(build_site.Discovery(body).canonicals, ["https://nulavio.net/en/x/"])
+        with self.assertRaisesRegex(build_site.BuildError, "has none"):
+            build_site.link_preview(self.page().replace("</head>\n", ""), "x")
+
+    def test_a_title_is_text(self):
+        # #900: a literal < in a title is part of it, with the parser this Python has and with one that
+        # reads a title as markup: one without the escapable raw text of Python 3.14 (backported to some
+        # 3.12 releases only, not 3.12.11), which has no RCDATA_CONTENT_ELEMENTS or no title in it.
+        text = self.page().replace('Tom &amp; "Jerry"', "When <code> is &lt;useful&gt; &amp; </Title >")
+        for parser in ("this one", "older"):
+            older = mock.patch.object(build_site.Discovery, "RCDATA_CONTENT_ELEMENTS", (), create=True)
+            with self.subTest(parser=parser), older if parser == "older" else contextlib.nullcontext():
+                discovery = build_site.Discovery(text)
+                self.assertEqual(discovery.title, "When <code> is <useful> & ")
+                self.assertEqual(discovery.canonicals, ["https://nulavio.net/en/x/"])
+                self.assertEqual(self.card(text)["og:title"], "When <code> is <useful> &")
+
     def test_a_page_behind_noindex_has_no_preview(self):
         for robots in ("noindex", "NONE", "NoIndex, follow"):
             noindex = f'<meta name="robots" content="{robots}">\n'
@@ -2979,9 +3031,28 @@ class DownloadPagesTest(unittest.TestCase):
         self.assertNotEqual(listed.returncode, 0, listed.stderr)
         self.assertEqual([line.split(":")[0] for line in listed.stdout.splitlines() if line[:4] in ("pub:", "sec:")],
                          ["pub"], listed.stdout)  # fmt: skip
+        # #776: a gpg whose colon listing prints the key file's keys, the release key alone, and then exits 130, as
+        # one interrupted after its listing would. Every other gpg call goes to the real gpg, found on the PATH
+        # without the shim's folder.
+        gpg_shim = self.tmp / "gpg-shim" / "gpg"
+        gpg_shim.parent.mkdir(exist_ok=True)
+        gpg_shim.write_text(f"""#!/bin/sh
+PATH={shlex.quote(os.environ.get("PATH", os.defpath))}
+case " $* " in
+*" --with-colons "*) gpg "$@"; exit 130 ;;
+esac
+exec gpg "$@"
+""", encoding="utf-8")  # fmt: skip
+        gpg_shim.chmod(0o755)
+        shimmed = subprocess.run([str(gpg_shim), "--batch", "--show-keys", "--with-colons", "-"], input=self.armored,
+                                 capture_output=True, text=True, env={"PATH": os.environ.get("PATH", os.defpath),
+                                 "GNUPGHOME": str(self.tmp / "gnupg"), "LC_ALL": "C"})  # fmt: skip
+        self.assertEqual(shimmed.returncode, 130, shimmed.stderr)
+        self.assertIn(f"fpr:::::::::{self.fpr}:", shimmed.stdout.splitlines())
 
         def run(page: str, case: str, signer: Path, key: str, tamper: bool = False, keyring: str = "",
-                built: Path = out, extra_sig: bool = False, shell: str = "bash", prelude: str = "") -> str:  # fmt: skip
+                built: Path = out, extra_sig: bool = False, shell: str = "bash", prelude: str = "",
+                shim: bool = False) -> str:  # fmt: skip
             work = self.tmp / f"check-{case}-{page.split('/')[0]}-{shell}"
             home = work / "gnupg"
             home.mkdir(parents=True, mode=0o700)
@@ -3012,7 +3083,9 @@ class DownloadPagesTest(unittest.TestCase):
             block = re.search(r'<section id="verify".*?<code>(.*?)</code>', html, re.S).group(1)
             blocks.add(block)
             before = primary_keys(env)
-            ran = subprocess.run([shell], input=prelude + html_module.unescape(block) + "\n", cwd=work, env=env,
+            # #776: with the shim first on PATH, every gpg the block runs is the shim.
+            paste_env = {**env, "PATH": f"{gpg_shim.parent}{os.pathsep}{env['PATH']}"} if shim else env
+            ran = subprocess.run([shell], input=prelude + html_module.unescape(block) + "\n", cwd=work, env=paste_env,
                                  capture_output=True, text=True, timeout=60)  # fmt: skip
             keyrings[case, page, shell] = (before, primary_keys(env))
             # Review of #752: the block writes no file of its own, so a file the reader had keeps its content.
@@ -3062,6 +3135,10 @@ class DownloadPagesTest(unittest.TestCase):
                 # status stops the block too, as it did before #744; awk alone would have passed it.
                 self.assertNotIn("nulavio.rpm", run(page, "unreadable", ours, unreadable, shell=sh))
                 self.assertEqual(keyrings["unreadable", page, sh], ([], []))
+                # #776: the colon listing prints the release key alone and then fails. Its exit status stops the
+                # block before the import, though awk, at the end of its pipeline, saw the key it wanted.
+                self.assertNotIn("nulavio.rpm", run(page, "listing-failed", ours, self.armored, shim=True, shell=sh))
+                self.assertEqual(keyrings["listing-failed", page, sh], ([], []))
                 # The list changed after it was signed.
                 self.assertNotIn("nulavio.rpm", run(page, "tampered", ours, self.armored, tamper=True, shell=sh))
                 # gpg found our valid signature but failed on another one, and exited non-zero.
