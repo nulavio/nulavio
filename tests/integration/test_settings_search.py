@@ -79,6 +79,7 @@ return true;
 
 
 OFF = "Desligado: nada é enviado até você pesquisar. Ligado, o que você digita vai para {host} enquanto você digita."
+NORMAL_ONLY = "Ligado apenas nas janelas normais: o que você digita é enviado a {host} enquanto você digita."
 TAKEN = (
     "Outro mecanismo deste perfil tem este nome, então este provedor não pode ser adicionado."
     " Remova aquele mecanismo da lista para adicioná-lo."
@@ -144,7 +145,7 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertEqual(self.state()["optIn"], [engine["id"]])
         self.assertTrue(self.state()["master"])
         says = next(r for r in on["engines"] if r["id"] == engine["id"])["says"]
-        self.assertEqual(says, f"Ligado: o que você digita é enviado a {engine['host']} enquanto você digita.")
+        self.assertEqual(says, NORMAL_ONLY.format(host=engine["host"]))
         self.assertEqual(sum(r["on"] for r in on["engines"]), 1, "another engine was switched on with it")
         # Off again: the last one off turns the engine's own switch off too.
         self.m.chrome(TOGGLE, [engine["id"]])
@@ -194,7 +195,7 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertEqual(self.state()["optIn"], [own])
         self.assertEqual(
             next(r for r in on["engines"] if r["id"] == own)["says"],
-            "Ligado: o que você digita é enviado a other.example enquanto você digita.",
+            NORMAL_ONLY.format(host="other.example"),
         )
         self.m.chrome(TOGGLE, [own])
         self.seen(lambda n: not next(r for r in n["engines"] if r["id"] == own)["on"])
@@ -310,8 +311,8 @@ class SettingsSearchTest(unittest.TestCase):
         told = self.seen(lambda n: (n["chose"] or "").startswith("\u2068Brave Search") and n["suggest"] is False)
         self.assertEqual(
             told["chose"],
-            "\u2068Brave Search\u2069 é a pesquisa deste perfil nas janelas normais."
-            " Ligado: o que você digita é enviado a search.brave.com enquanto você digita.",
+            "\u2068Brave Search\u2069 é a pesquisa deste perfil nas janelas normais. "
+            + NORMAL_ONLY.format(host="search.brave.com"),
         )
         self.assertIs(told["suggest"], False)
         self.assertEqual(len(self.state()["optIn"]), 1)
@@ -637,6 +638,26 @@ class SettingsSearchTest(unittest.TestCase):
         self.assertFalse(harness.wait_until(lambda: self.m.chrome(PAGE)["chose"], 3), now)
         self.assertIsNone(self.m.chrome(S + "return S.namedOf(arguments[0]);", [ddg]))
         self.assertNotIn(ddg, [e["id"] for e in self.state()["engines"]])
+
+    def check_suggestion_words(self, private: bool, expected: str) -> None:
+        self.m.chrome(S + "return S.setSuggestPrivate(arguments[0]);", [private])
+        self.open()
+        self.seen(lambda n: n["privateToo"] is True and any(r["key"] == "provider-ecosia" for r in n["choices"]))
+        self.assertTrue(self.m.chrome(CLICK, ["#nulavio-search-choose-suggest"]))
+        self.seen(lambda n: n["suggest"] is True)
+        button = '#nulavio-search-choose moz-button[data-action="choose"][data-choice="provider-ecosia"]'
+        self.assertTrue(self.m.chrome(CLICK, [button]))
+        done = self.seen(lambda n: n["chose"] and any(r["name"] == "Ecosia" and r["on"] for r in n["engines"]))
+        row = next(r for r in done["engines"] if r["name"] == "Ecosia")
+        chosen = "\u2068Ecosia\u2069 é a pesquisa deste perfil nas janelas normais e nas privadas."
+        self.assertEqual((row["says"], done["chose"]), (expected, f"{chosen} {expected}"))
+        self.assertIs(self.m.chrome(S + "return S.state().then(s => s.suggestionsPrivate);"), private)
+
+    def test_14_suggestions_off_in_private_windows_are_said_to_send_only_in_normal_windows(self):
+        self.check_suggestion_words(False, NORMAL_ONLY.format(host="ac.ecosia.org"))
+
+    def test_15_suggestions_on_in_private_windows_keep_the_sending_sentence(self):
+        self.check_suggestion_words(True, "Ligado: o que você digita é enviado a ac.ecosia.org enquanto você digita.")
 
 
 if __name__ == "__main__":
