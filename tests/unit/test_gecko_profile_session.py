@@ -631,6 +631,21 @@ class UnreadableProcessTest(unittest.TestCase):
             Path(f"/proc/{pid}/environ").read_bytes()
         return pid
 
+    def test_a_look_that_reads_an_empty_environment_counts_the_process_as_unreadable(self):
+        """A look that lands while a helper is inside execve() opens its environ and reads nothing (the new image is
+        dumpable before its environment is set). Such a look must not count the helper as neither the session's nor
+        possibly the session's, or a clean-up whose last look hits it removes the folder under it."""
+        pid = self.helper(parent="exit")
+        self.assertEqual(self.session.attribution(pid), harness.GeckoProfileSession.MAYBE)
+        read_bytes = Path.read_bytes
+
+        def mid_exec(path: Path) -> bytes:
+            return b"" if str(path) == f"/proc/{pid}/environ" else read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", mid_exec):
+            self.assertEqual(self.session.attribution(pid), harness.GeckoProfileSession.MAYBE)
+            self.assertIn(pid, self.session.processes_left())
+
     @staticmethod
     def stop_helper(handle: int) -> None:
         try:
