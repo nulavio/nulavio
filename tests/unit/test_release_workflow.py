@@ -965,6 +965,22 @@ class ReleaseWorkflowTest(unittest.TestCase):
         reads = script[script.index("apt=$(") : script.index(form)]
         self.assertNotIn("|", reads.replace("||", ""))
 
+    def test_the_security_changelog_records_the_verified_publish_read(self):
+        # Review of #738 (REVIEW.md I11): a change to a release check is recorded in the security changelog, as #729
+        # recorded the build job's reads, and states what a signature does not prove.
+        changelog = (ROOT / "docs" / "security" / "changelog.md").read_text(encoding="utf-8")
+        start = changelog.index("\n## Unreleased")
+        unreleased = changelog[start : changelog.index("\n## Nulavio ", start)]
+        entries = [line for line in unreleased.splitlines() if line.startswith("- **") and "(#738)" in line]
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertIn("`publish` job", entry)
+        self.assertIn("`InRelease` only once the release key's signature verifies", entry)
+        self.assertIn("bounded in size and time", entry)
+        self.assertIn("not freshness", entry)
+        risks = (ROOT / "docs" / "security" / "residual-risks.md").read_text(encoding="utf-8")
+        self.assertIn("#738", next(line for line in risks.splitlines() if line.startswith("| R60 |")))
+
     def test_the_build_takes_a_revision_above_the_served_one_and_builds_that_one(self):
         # #656: a run that uploaded and stopped before its draft left no tag and no draft, only the bucket's index.
         # The build job counts the served version, computes the revision once, and both the whats-new check and the
