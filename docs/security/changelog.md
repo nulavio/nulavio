@@ -29,7 +29,7 @@ Urgency: <urgent | standard> (<reasons>). Source SHA-256 <digest> (Mozilla's sig
 
 ## Unreleased (on `main`, after 161.0-0.1)
 
-**Firefox 161.0.1 in preparation for the alpha.** Mozilla published the update on 2026-12-02 at 13:46:25 UTC. The upstream tracker classified it as standard after six hours without a security advisory. The 72-hour publication deadline is 2026-12-05 at 13:46:25 UTC. The source tarball matches SHA-256 `6b87d451c34a5d9887ba8943fd422b41178c0ec8e7fe5e06e96a9d7689947967` from Mozilla's signed checksums. The update fixes HTTPS upgrades on sites that send the upgrade directive in a separate Content Security Policy. [Mozilla release notes](https://www.firefox.com/en-US/firefox/161.0.1/releasenotes/), [upstream tracking and timing](https://github.com/nulavio/nulavio/issues/1173).
+**Firefox 161.0.1 in preparation for the alpha.** Mozilla published the update on 2026-12-02 at 13:46:25 UTC. The upstream tracker classified it as standard after six hours without a security advisory. The 72-hour publication deadline was 2026-12-05 at 13:46:25 UTC and passed before publication: the candidate's build waited for a host with enough memory, and its pre-check (build, networking check, unit and integration suites) finished at 13:01 UTC that day, too late for a release run within the deadline. The source tarball matches SHA-256 `6b87d451c34a5d9887ba8943fd422b41178c0ec8e7fe5e06e96a9d7689947967` from Mozilla's signed checksums. The update fixes HTTPS upgrades on sites that send the upgrade directive in a separate Content Security Policy. [Mozilla release notes](https://www.firefox.com/en-US/firefox/161.0.1/releasenotes/), [upstream tracking and timing](https://github.com/nulavio/nulavio/issues/1173).
 
 **Nulavio fixes**:
 
