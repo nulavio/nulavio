@@ -7,15 +7,18 @@
 That is both steps on one machine. They are two because the release test container, where the site's
 recordings are made and whose fonts are fixed, has no Pillow and only a copy of the checkout:
 
-1. capture (needs the engine): ``tests/integration/capture_site_shots.py``, run by name where the
-   integration tests run, writes the window screenshots as they came and ``captures.json`` (crops in CSS
-   px, what the DOM said) to ``<artifacts>/site-shots/``, marked ``complete`` once every scene asked for
-   was tried;
-2. compose (needs Pillow and git, no engine): ``python3 -I scripts/site/capture_site.py compose <dir>``
-   refuses a capture that did not finish, cuts and encodes the rest into the tree and writes the manifest,
-   staging every file before it replaces any. It stamps this checkout's commit: run it on the commit the
-   build's Shell was packed from. ``python3 -I scripts/site/capture_site.py cut`` makes the landing's cuts
-   (CUTS) again from the composed pictures, without a capture.
+1. capture (needs the engine, synced with scripts/build/dev_sync.py from a Git checkout):
+   ``tests/integration/capture_site_shots.py``, run by name where the integration tests run, writes the
+   window screenshots as they came and ``captures.json`` (crops in CSS px, what the DOM said, the Shell
+   stamp the package carries) to a directory of its own, ``<artifacts>/site-shots/<run>/``, which it prints
+   first, marked ``complete`` once every scene asked for was tried. It refuses a package without a stamp,
+   one whose Shell is not the one stamped, and a directory that already exists;
+2. compose (needs Pillow and git, no engine): ``python3 -I scripts/site/capture_site.py compose <run dir>``
+   refuses a capture that did not finish, and one whose Shell is not the one this checkout assembles; it
+   cuts and encodes the rest into the tree and writes the manifest, staging every file before it replaces
+   any. It stamps the commit the package's Shell was synced from, not this checkout's.
+   ``python3 -I scripts/site/capture_site.py cut`` makes the landing's cuts (CUTS) again from the composed
+   pictures, without a capture.
 
 Every scene runs on tests/lib/harness.GeckoProfileSession: a throwaway HOME,
 registered engine profiles, headless, never a user profile. The cast is the one of the
@@ -67,6 +70,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import ssl
 import struct
@@ -78,9 +82,15 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / "launcher"), str(ROOT / "tests" / "lib")]
+sys.path[:0] = [
+    str(Path(__file__).resolve().parent),
+    str(ROOT / "launcher"),
+    str(ROOT / "tests" / "lib"),
+    str(ROOT / "scripts" / "build"),
+]
 
 import harness  # noqa: E402
+import shell_provenance  # noqa: E402
 from capture_manifest import personal_values, transcript_fields  # noqa: E402
 
 SHOTS = ROOT / "site" / "assets" / "shots"
@@ -595,7 +605,6 @@ class Output:
         self.raw = raw
         self.entries: list[dict] = []
         self.figures: dict = {}
-        raw.mkdir(parents=True, exist_ok=True)
 
     def save(self, png: bytes, name: str, crop_css: dict | None, meta: dict, strip: dict | None = None) -> None:
         file = hashlib.sha256(png).hexdigest()[:20] + ".png"  # one screenshot is cut several times
@@ -924,16 +933,25 @@ def left_out_reason(label: str, error: BaseException) -> str:
     return f"{label}: {type(error).__name__}: {PATH.sub('<path>', str(error))}"
 
 
+def run_dir(artifacts: Path) -> Path:
+    """A directory for one capture run under ``artifacts``, named by its start and a random part."""
+    return artifacts / RAW / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(4)}"
+
+
 def capture(raw: Path, locales: list[str], only: set[str]) -> int:
-    """Step 1: run the scenes, leave the screenshots and ``captures.json`` in ``raw``. No Pillow, no git."""
-    if raw.exists():
-        # First, before anything can stop the run: compose never finds a screenshot or a record of an earlier run.
-        shutil.rmtree(raw)
+    """Step 1: run the scenes, leave the screenshots and ``captures.json`` in ``raw``, a directory this run
+    makes: never one that exists, so two runs never write over or delete each other's. No Pillow, no git."""
     engine = harness.nulavio_engine()
     if engine is None:
         print("needs the Nulavio build (NULAVIO_ENGINE)", file=sys.stderr)
         return 2
     info = build_info(Path(engine.path))
+    shell = shell_provenance.packaged(Path(engine.path).parent / "browser" / "omni.ja")
+    try:
+        raw.mkdir(parents=True)
+    except FileExistsError:
+        raise SystemExit(f"{raw} exists: each capture writes to a directory of its own") from None
+    print(f"capture directory: {raw}", flush=True)
     out = Output(raw)
     argv = ["--locales", *locales, "--only", ",".join(sorted(only))]
     # The container is named only when the runner says which one it is: another image has other fonts and tools.
@@ -948,7 +966,7 @@ def capture(raw: Path, locales: list[str], only: set[str]) -> int:
     def write(complete: bool) -> None:
         # Written after each scene, so a run that stops keeps what it made; `complete` only once every scene it
         # was asked for has been tried, and compose refuses a record without it (a run stopped between languages).
-        record = {"schema": 1, "harness": meta["harness"], "buildid": info["buildid"], "firefox": info["version"],
+        record = {"schema": 2, "shell": shell, "harness": meta["harness"], "buildid": info["buildid"], "firefox": info["version"],
                   "args": argv, "scale": SCALE, "complete": complete,
                   "dom_changes": DOM_CHANGES, "left_out": left_out, "figures": out.figures, "entries": out.entries}  # fmt: skip
         (raw / "captures.json").write_text(json.dumps(record, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -1164,7 +1182,16 @@ def compose(raw: Path) -> int:
     for e in record["entries"]:  # names become paths in the tree: only the shapes the capture step writes
         if not NAME.fullmatch(e["name"]) or not RAW_FILE.fullmatch(e["raw"]):
             raise SystemExit(f"captures.json: not a capture's name or file: {e['name']!r}, {e['raw']!r}")
-    commit, clean = git("rev-parse", "--short=7", "HEAD"), not git("status", "--porcelain")
+    # The commit is the one the package's Shell was synced from, and only while this checkout assembles the
+    # same Shell: a compose on a later checkout whose Shell changed stamps nothing.
+    shell = shell_provenance.validate(record.get("shell"))
+    if shell_provenance.assembled() != shell["sha256"]:
+        raise SystemExit("the Shell this checkout assembles is not the captured package's; compose where it is the same")
+    try:
+        commit = git("rev-parse", "--verify", "--short=7", shell["commit"] + "^{commit}")
+    except subprocess.CalledProcessError:
+        raise SystemExit(f"the package's commit {shell['commit']} is not in this repository; fetch it first") from None
+    clean = shell["worktree_clean"]
     manifest_path = SHOTS / "manifest.json"
     old = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
     strips = strip_boxes(record["entries"])
