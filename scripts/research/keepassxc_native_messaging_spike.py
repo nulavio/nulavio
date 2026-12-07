@@ -24,8 +24,8 @@ Only throwaway data is used. The report is printed as JSON, and saved with the
 popup captures and, at a failure, a picture of the X screen in --artifacts.
 A new report.json is saved through a temporary file in that folder, so an
 interruption leaves none or a whole one; a report.json already there is written
-in place, as before, and an interruption can leave it partial (#1161). The
-printed report is whole either way.
+in place, as before, and a write that an interruption ends is made again, so
+that it is left whole too (#1065). The printed report is whole either way.
 """
 
 from __future__ import annotations
@@ -799,37 +799,45 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
 
     A report already there: written in place, exactly as main's Path.write_text did, so everything about that file
     stays (owner, group, mode, ACL, other extended attributes, SELinux label, hard links, a bind mount). That write is
-    not atomic: an interruption in the middle of it can leave a partial report, as on main (#1161). A report that is
-    not writable is refused by the kernel, as on main. Left as it is (round 1): an entry that is not a regular file
-    (a link, a folder, a FIFO): neither followed nor replaced.
+    not atomic, so one that an interruption ends is made again (write_existing, #1065): the report is left whole, and
+    the interruption is returned. A report that is not writable is refused by the kernel, as on main. Left as it is
+    (round 1): an entry that is not a regular file (a link, a folder, a FIFO): neither followed nor replaced.
 
     Every step goes through one descriptor of the folder, so a folder renamed meanwhile still gets the report and no
     stray temporary file (round 3).
 
     The link publishes the report. An interruption once it is done (found by `path` now being the temporary file's
-    inode) is returned, not raised: the caller raises it after printing the report, which is not a failed write."""
+    inode), or once the report is written in place, is returned, not raised: the caller raises it after printing the
+    report, which is not a failed write. So is one that comes as the folder's descriptor is closed (#1065)."""
     data = text.encode("utf-8")  # before any file exists: an encoding error leaves nothing behind
     # O_PATH needs no read permission on the folder, as the in-place write did not.
     folder = os.open(path.parent, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        return write_in_folder(folder, path, data)
-    finally:
+        late = write_in_folder(folder, path, data)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(folder)
+        raise
+    try:
         os.close(folder)
+    except OSError:
+        pass
+    except BaseException as exc:  # the report is written: not a failed write
+        return late or exc
+    return late
 
 
 def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | None:
     """write_atomically, for the folder open at `folder`; `path` names the report in what it raises."""
     name = path.name
     if entry_at(folder, name) is not None:
-        write_existing(folder, path, data)
-        return None
+        return write_existing(folder, path, data)
     temporary = f".{name}.{os.getpid()}.{secrets.token_hex(8)}.part"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(temporary, flags, 0o666, dir_fd=folder)
     except OSError:
-        write_existing(folder, path, data)  # a folder that cannot take it: as main, whatever that gives
-        return None
+        return write_existing(folder, path, data)  # a folder that cannot take it: as main, whatever that gives
     except BaseException:  # an interruption as the open returns: the name is this write's own (O_EXCL, random part)
         with contextlib.suppress(OSError):
             os.unlink(temporary, dir_fd=folder)
@@ -861,8 +869,7 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
         if now_published:
             return None if isinstance(exc, Exception) else exc  # only an interruption is raised later
         if isinstance(exc, OSError):
-            write_existing(folder, path, data)  # any error before the report is published: in place, as main
-            return None
+            return write_existing(folder, path, data)  # any error before the report is published: in place, as main
         raise
     # Best effort: a folder that cannot be synced, or an interruption as the report is published (above), leaves the
     # new name unsynced, and a crash of the machine may then undo it (#1161). The report is published either way.
@@ -879,9 +886,37 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
     return None
 
 
-def write_existing(folder: int, path: Path, data: bytes) -> None:
+WRITE_ATTEMPTS = 3  # in-place writes of one report, in all, when interruptions end them (#1065)
+
+
+def write_existing(folder: int, path: Path, data: bytes) -> BaseException | None:
     """Writes `data` into the report at `path` in place, as main's Path.write_text did (it makes the report when there is
-    none). An entry that is not a regular file is left as it is (round 1): neither followed nor opened."""
+    none), so that an interruption cannot leave it partial (#1065).
+
+    That write truncates the report before its data is in: an interruption (a Ctrl-C) in between left a report that
+    does not parse. Here it does not end the write: the write is made again from the start, and the interruption is
+    returned, for the caller to raise once the report is printed. A Ctrl-C is one signal, so the write made again
+    is not interrupted by it. Only when each of WRITE_ATTEMPTS writes is interrupted is the first interruption raised,
+    and the report can be left partial then. An error of a write made after an interruption raises that interruption
+    (the error is its cause), so the interruption is not lost. A first write that fails raises its error, as main."""
+    interrupted: BaseException | None = None
+    for _ in range(WRITE_ATTEMPTS):
+        try:
+            write_in_place(folder, path, data)
+        except Exception as exc:
+            if interrupted is not None:
+                raise interrupted from exc
+            raise
+        except BaseException as exc:
+            interrupted = interrupted or exc
+            continue
+        return interrupted
+    raise interrupted
+
+
+def write_in_place(folder: int, path: Path, data: bytes) -> None:
+    """One write of write_existing: `data` into the report at `path`, truncated first, as main's Path.write_text. An
+    entry that is not a regular file is left as it is (round 1): neither followed nor opened."""
     name = path.name
     now = entry_at(folder, name)
     if now is not None and not stat.S_ISREG(now.st_mode):
@@ -894,7 +929,9 @@ def write_existing(folder: int, path: Path, data: bytes) -> None:
     try:
         handle = os.fdopen(fd, "wb")
     except BaseException:
-        os.close(fd)
+        # An interruption as fdopen returns drops the file it made, which closes the descriptor: EBADF here then.
+        with contextlib.suppress(OSError):
+            os.close(fd)
         raise
     with handle:
         handle.write(data)
@@ -1243,9 +1280,9 @@ def main() -> int:
                     attempt(shutil.rmtree, runtime, True)
                 # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
                 # that cannot be written, or a write that an interruption ends, is said in the log, which shows the
-                # report either way (round 3 of #1044). A new report is written atomically: an interrupted write
-                # leaves no report.json that does not parse (#1065). One already there is written in place, as
-                # before, and can still be left partial (#1161).
+                # report either way (round 3 of #1044). A new report is written atomically, and one already there
+                # in place, as before, with an interrupted write made again: no report.json that does not parse is
+                # left (#1065).
                 if args.artifacts is None:
                     report["report_write_error"] = "no artifacts folder: the temporary folder could not be found"
                 else:
