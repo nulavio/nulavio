@@ -704,8 +704,10 @@ class ChooserLaunchTest(unittest.TestCase):
                     expected = f"nulavio-chooser-{notices[headline]}"
                     self.assertEqual((dialog["status"], dialog["description"]), (expected, expected))
                     shown.add(headline)
-        # Every notice the driver reaches: "gone" needs the helper to answer "not-found", which the driver's never does.
-        self.assertEqual(shown, set(notices) - {"gone-headline"})
+        self.assertEqual(shown, set(notices))  # every notice, so none is left out of the check
+        gone = self.cases["locked_gone"]
+        self.assertEqual((gone["answer"], gone["helper"]), (False, ["status"]), gone)
+        self.assertEqual(gone["dialogs"], [{"headline": "nulavio-chooser-gone-headline", "password": False}], gone)
         for locale in ("en-US", "pt-BR"):
             text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
             values = dict(line.split(" = ", 1) for line in text.splitlines() if line.startswith("nulavio-chooser-"))

@@ -608,6 +608,8 @@ const unproven = () => {
 const cases = {
   plain: () => launch(),
   locked: () => launch({ lock: "locked" }),
+  // The helper's `status` finds no profile there any more (deleted after the window opened): "gone" (#1146).
+  locked_gone: () => launch({ lock: "locked", settle: () => { throw Object.assign(new Error("gone"), { code: "not-found" }); } }),
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),
