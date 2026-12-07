@@ -192,16 +192,18 @@ def requirements_text(data: bytes, name: str) -> str:
 
 
 def requirement_problems(data: bytes, name: str) -> list[str]:
-    """What keeps a requirements file from pinning every package by version and hash alone; empty when nothing."""
+    """Check that pip can install only wheels pinned by version and hash."""
     try:
         requirements = pip_lines(requirements_text(data, name))
     except AssertionError as error:
         return [str(error)]
-    # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
-    # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
+    # A pin's hashes do not say which one covers an sdist. Require wheels only in every file (#1177).
     options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
     # Only an option's name and a requirement's leading name reach the log, never a value such as a URL (I3).
-    problems = [f"{name}: option {OPTION_NAME.match(o).group()}" for o in options if o != "--only-binary=:all:"]
+    wheels_only = "--only-binary=:all:"
+    problems = [f"{name}: option {OPTION_NAME.match(o).group()}" for o in options if o != wheels_only]
+    if wheels_only not in options:
+        problems.append(f"{name}: no {wheels_only} line")
     requirements = [r for r in requirements if not r.lstrip().startswith("-")]
     if not requirements:
         problems.append(f"{name}: no requirement")
@@ -217,13 +219,15 @@ class OtherPinsTest(unittest.TestCase):
     def test_python_tools_are_pinned_with_hashes(self):
         files = sorted((ROOT / "requirements").glob("*.txt"))
         self.assertIn("fuzz.txt", [f.name for f in files])
-        # Its sdist is pinned too, so wheels only: as a line pip reads, not text a comment could swallow (#1166).
-        fuzz = ROOT / "requirements" / "fuzz.txt"
-        # Not assertIn: its message would print every line, values included (I3).
-        lines = pip_lines(requirements_text(fuzz.read_bytes(), fuzz.name))
-        self.assertTrue("--only-binary=:all:" in lines, "fuzz.txt: no --only-binary=:all: line")
         for path in files:
             self.assertEqual(requirement_problems(path.read_bytes(), path.name), [])
+
+    def test_wheels_only_must_be_a_pip_option_in_each_file(self):
+        pin = b"example==1.0 --hash=sha256:" + b"a" * 64 + b"\n"
+        self.assertEqual(requirement_problems(b"--only-binary=:all:\n" + pin, "extra.txt"), [])
+        for header in (b"", b"# --only-binary=:all:\n"):
+            with self.subTest(header=header):
+                self.assertEqual(requirement_problems(header + pin, "extra.txt"), ["extra.txt: no --only-binary=:all: line"])
 
     def test_pin_check_refuses_what_pip_would_read_differently(self):
         # Each case on dev.txt's own pin and hashes, laid out as pip-compile and Dependabot write them (so a
@@ -232,7 +236,8 @@ class OtherPinsTest(unittest.TestCase):
         self.assertEqual(requirement_problems(actual, "dev.txt"), [])
         pin, *hashes = next(r for r in pip_lines(actual.decode("utf-8")) if not r.startswith("-")).split()
         hashes *= 2 if len(hashes) == 1 else 1  # the cases below need a second hash line, even for a one-hash pin
-        real = f"# Development tools only.\n{pin} \\\n".encode() + b" \\\n".join(b"    " + h.encode() for h in hashes) + b"\n"
+        header = b"# Development tools only.\n--only-binary=:all:\n"
+        real = header + f"{pin} \\\n".encode() + b" \\\n".join(b"    " + h.encode() for h in hashes) + b"\n"
         self.assertEqual(requirement_problems(real, "dev.txt"), [])
         # pip parts the pin from its options at spaces, then reads the options with shlex: a tab before the first
         # hash leaves that hash inside the pin, a tab between later hashes is read as a space.
@@ -251,7 +256,7 @@ class OtherPinsTest(unittest.TestCase):
             "option between hashes": real.replace(b" \\\n", b" --global-option=x \\\n", 1),
             "trailing text": last + b" x\n",
             "environment marker": re.sub(rb"(==[^ ]+) ", rb'\1;python_version>"3" ', real, count=1),
-            "no hash": pin.encode() + b"\n",
+            "no hash": header + pin.encode() + b"\n",
             "malformed version": real.replace(b"==", b"==0..", 1),
             "version pip normalises": real.replace(b"==", b"==0", 1),
             "name pip refuses": real.replace(b"==", b"-==", 1),

@@ -15,7 +15,7 @@ password prompt showed the window after it. So, for each recording in ``site/ass
 * ``<scene>-<locale>-detail.webp``: the band of the window the scene ends in, at the capture's own scale.
 
 Nothing is drawn or put together: a still is one rectangle of one frame, without the cursor the videos get
-afterwards. The frames are not in the repository, so ``stills.json`` says which frame of which recording
+afterwards. The frames are not in the repository, so ``stills.json`` names the WebM by its SHA-256 and says which frame
 each still is, from which time of the encoded video it is on screen (``shown_s``: the first and the end of the
 frames that show it, at the video's frame rate), and its rectangle; the script refuses frames whose timeline is
 not the capture the manifest describes (its time and the recording script's blob), frame files that are not the
@@ -35,6 +35,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import record_site  # the recorder's own checks of what a capture holds, and its frame rate
+from clip_identity import webm_sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 CLIPS = ROOT / "site" / "assets" / "clips"
@@ -113,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     for key, clip in manifest["recordings"].items():
         src = frames_root / key
         try:  # the recorder's checks: its own frame names, regular files in the scene's directory, never a link
+            source_sha256 = webm_sha256(CLIPS, key, clip)
             timeline = json.loads(record_site.captured(src / "timeline.json").read_text(encoding="utf-8"))
             record_site.check_timeline(timeline, clip["scene"], clip["locale"])
         except ValueError as e:
@@ -139,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
             written[name] = data
             stills[name] = {
                 "recording": key,
+                "source_webm_sha256": source_sha256,
                 "frame": frame["file"],
                 "t": frame["t"],
                 "shown_s": shown_s(timeline, frame["file"]),
