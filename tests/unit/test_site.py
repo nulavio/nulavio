@@ -340,6 +340,14 @@ class SiteTest(unittest.TestCase):
                     self.assertTrue(ref.startswith("/"), "from this origin, by an absolute path")
                     self.assertIn(ref.lstrip("/"), self.files)
 
+    def test_agent_instructions_stay_out_of_the_build(self):
+        """site/AGENTS.md and site/CLAUDE.md are for agents working on the source, not pages to publish (#1261)."""
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertTrue((ROOT / "site" / name).is_file(), f"site/{name} is kept in the source")
+        names = {"agents.md", "claude.md"}
+        published = sorted(str(p.relative_to(self.out)) for p in self.out.rglob("*") if p.name.lower() in names)
+        self.assertEqual(published, [], "agent instruction files in the built site, in any directory")
+
     def test_every_page_uses_the_multisize_brand_favicon(self):
         expected = [{"rel": "icon", "href": "/favicon.ico"}]
         self.assertIn("favicon.ico", self.files)
