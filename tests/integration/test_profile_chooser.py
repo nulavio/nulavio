@@ -1080,6 +1080,8 @@ class StartupChooserTest(unittest.TestCase):
             start_new_session=True,
         )
         self.engines.append(engine)
+        # The session's clean-up reaps it and holds each volume back until it has, whatever its environment shows (#1055).
+        self.session.track(engine)
         return engine
 
     def chrome(self, m, body: str, *args):
