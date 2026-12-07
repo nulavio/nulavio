@@ -158,36 +158,47 @@ class _Module:
         """What the name or `self.x` attribute `target` holds: the values the nearest scope that has it gives it,
         or KWARGS, or "parameter" (not followed). A name in a class body is looked up in that class first; the
         functions defined in it do not see it, as in Python."""
+        return self.binding(target)[1]
+
+    def binding(self, target: ast.AST) -> tuple[tuple, list[ast.AST] | str]:
+        """Which binding `target` reads, as a key (the scope that has the name and the name, or the class and the
+        attribute), and what `assigned` says of it. The walks visit a binding once on a path: by the name's text,
+        the same name in another scope would be cut as a cycle, and by the name node, `env = {**env, ...}` rebinds
+        would be walked on every path through them (#901)."""
         if isinstance(target, ast.Name):
             nearest = next((n for n in self._ancestors(target) if isinstance(n, (*FUNCTIONS, ast.ClassDef))), None)
             body = [nearest] if isinstance(nearest, ast.ClassDef) else []
             for scope in [*body, *(n for n in self._ancestors(target) if isinstance(n, FUNCTIONS)), self.tree]:
+                key = (scope, target.id)
                 if isinstance(scope, FUNCTIONS):
                     a = scope.args
                     if a.kwarg is not None and a.kwarg.arg == target.id:
-                        return KWARGS
+                        return key, KWARGS
                     if target.id in {p.arg for p in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg) if p}:
-                        return "parameter"
+                        return key, "parameter"
                 values = [v for n, v in self._assignments(scope) if isinstance(n, ast.Name) and n.id == target.id]
                 if values:
-                    return values
+                    return key, values
         elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
             klass = next((n for n in self._ancestors(target) if isinstance(n, ast.ClassDef)), None)
             if klass is not None:  # `self.x = ...` in its methods, or `x = ...` in the class body
-                return [v for n, v in self._assignments(klass, self._inside(klass)) if isinstance(n, ast.Attribute)
-                        and n.attr == target.attr and isinstance(n.value, ast.Name) and n.value.id == "self"] + \
+                values = [v for n, v in self._assignments(klass, self._inside(klass)) if isinstance(n, ast.Attribute)
+                          and n.attr == target.attr and isinstance(n.value, ast.Name) and n.value.id == "self"] + \
                     [v for n, v in self._assignments(klass) if isinstance(n, ast.Name) and n.id == target.attr]  # fmt: skip
-        return []
+                return ("self", klass, target.attr), values
+        return (target,), []
 
     def starts_python(self, expr: ast.AST, seen: frozenset = frozenset()) -> bool:
         """Whether `expr` (a call's command) holds sys.executable, through the names it uses. `seen` holds the
-        name nodes on the way, not their text: the same name in another scope is another binding (#901)."""
+        bindings on the way (`binding`)."""
         for node in ast.walk(expr):
             if _is_executable(node):
                 return True
-            if isinstance(node, (ast.Name, ast.Attribute)) and node not in seen:
-                values = self.assigned(node)
-                if isinstance(values, list) and any(self.starts_python(v, seen | {node}) for v in values):
+            if isinstance(node, (ast.Name, ast.Attribute)):
+                key, values = self.binding(node)
+                if key in seen or not isinstance(values, list):
+                    continue
+                if any(self.starts_python(v, seen | {key}) for v in values):
                     return True
         return False
 
@@ -216,12 +227,14 @@ class _Module:
             return self._either((self.built(expr.body, seen), self.built(expr.orelse, seen)))
         if _is_environ(expr) or (isinstance(expr, ast.Constant) and expr.value is None):
             return False
-        if isinstance(expr, (ast.Name, ast.Attribute)) and expr not in seen:  # by node, as in starts_python
-            values = self.assigned(expr)
+        if isinstance(expr, (ast.Name, ast.Attribute)):  # by binding, as in starts_python
+            key, values = self.binding(expr)
+            if key in seen:
+                return None
             if values == KWARGS:
                 return True
             if isinstance(values, list) and values:
-                return self._either(self.built(v, seen | {expr}) for v in values)
+                return self._either(self.built(v, seen | {key}) for v in values)
         return None
 
     def offending_lines(self) -> list[int]:
@@ -326,6 +339,56 @@ class EveryUnitTestUsesTheHelperTest(unittest.TestCase):
         for case, source in passing.items():
             with self.subTest(case):
                 self.assertEqual(offending_lines(source), [], source)
+
+    def test_names_rebuilt_from_themselves_are_followed_once_per_binding(self):
+        # #901 review: a visited set of name nodes walks every path through `env = {**env, ...}` rebinds, n! of
+        # them, and stalls the suite. Each lookup is counted, and a walk past the budget fails at once.
+        budget, n = 500, 12
+        cases = {
+            "env from itself": (
+                "env = {'A': '1'}\n" + "".join(f"env = {{**env, 'X{i}': '1'}}\n" for i in range(n)),
+                "subprocess.run([sys.executable], env=env)",
+                True,
+            ),
+            "self.env from itself": (
+                "class T:\n    def setUp(self):\n        self.env = {'A': '1'}\n"
+                + "".join(f"    def m{i}(self):\n        self.env = {{**self.env, 'X': {i}}}\n" for i in range(n)),
+                "    def test(self):\n        subprocess.run([sys.executable], env=self.env)",
+                True,
+            ),
+            "a command from itself": (
+                "command = [sys.executable]\n" + "".join(f"command = [*command, 'a{i}']\n" for i in range(n)),
+                "subprocess.run(command, env={'A': '1'})",
+                True,
+            ),
+            "git from itself": (
+                "cmd = ['git']\n" + "".join(f"cmd = [*cmd, 'a{i}']\n" for i in range(n)),
+                "subprocess.run(cmd, env={'A': '1'})",
+                False,
+            ),
+            "git from two names": (
+                "args = []\n"
+                + "".join(f"args = args + ['a{i}']\n" for i in range(n))
+                + "cmd = ['git']\n"
+                + "cmd = [*cmd, *args]\n" * n,
+                "subprocess.run(cmd, env={'A': '1'})",
+                False,
+            ),
+        }
+        lookup = _Module.binding
+        for case, (bindings, call, flagged) in cases.items():
+            calls = 0
+
+            def counted(module, target):
+                nonlocal calls
+                calls += 1
+                if calls > budget:
+                    raise AssertionError(f"more than {budget} lookups")
+                return lookup(module, target)
+
+            with self.subTest(case), mock.patch.object(_Module, "binding", counted):
+                source = f"{bindings}{call}\n"
+                self.assertEqual(offending_lines(source) != [], flagged, source)
 
 
 if __name__ == "__main__":
