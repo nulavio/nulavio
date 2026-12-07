@@ -49,7 +49,7 @@ The engine update ([release](https://github.com/nulavio/nulavio/releases/tag/v16
 
 | Mozilla's release | Detected | Ready to sign | Published | Target | Deadline |
 |---|---|---|---|---|---|
-| 2026-12-02 13:46:25 UTC | staged, by the `upstream` workflow, −14.5 h (#1173 opened 2026-12-01 23:15 UTC); published seen +14.6 h; picked up +61.5 h (2026-12-05 03:14 UTC) | 2026-12-07 12:26 UTC, +118.7 h (rehearsal of run 47806756262, attempt 1: build, unit, integration, RPM, .deb, signed-repository, KMS and APT-repository checks, 1 h 18 min) | 2026-12-07 13:21:17 UTC, +119.6 h (signed through KMS in attempt 2 by 13:14 UTC; packages in the repositories at 13:15 UTC, installed from the site's dnf and APT files in clean Fedora and Ubuntu containers by 13:19 UTC) | 72 h, standard (2026-12-05 13:46 UTC): missed | 72 h (2026-12-05 13:46 UTC): missed, by 47.6 h |
+| 2026-12-02 13:46:25 UTC | staged, by the `upstream` workflow, −14.5 h (#1173 opened 2026-12-01 23:15 UTC); published seen +14.6 h; picked up +61.5 h (2026-12-05 03:14 UTC) | 2026-12-07 12:26 UTC, +118.7 h (rehearsal of run 47806756262, attempt 1: build, unit, integration, RPM, .deb, signed-repository, KMS and APT-repository checks, 1 h 18 min) | 2026-12-07 13:21:17 UTC, +119.6 h (signed through KMS in attempt 2 by 13:14 UTC; packages in the repositories at 13:15 UTC, installed from the site's dnf and APT files in clean Fedora and Ubuntu containers by 13:19 UTC) | 72 h (2026-12-05 13:46 UTC): missed | 72 h (2026-12-05 13:46 UTC): missed, by 47.6 h |
 
 **Nulavio fixes**:
 
