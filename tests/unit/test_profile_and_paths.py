@@ -2867,11 +2867,13 @@ class MalformedInputTest(TempHome):
         self.assertEqual(cli._filter_context(self.prof)["filter"], f"{ublock.name} {ublock.version}")  # not registered yet
 
     @contextlib.contextmanager
-    def unenterable(self, value: int):
-        """The profile folder at mode `value`, which can be listed but not entered, with Path.exists() and
-        Path.is_dir() raising PermissionError for what is in it, as Python 3.12's do (#1293); 3.14 and later return
-        False. Reproduced from the mode, so that it holds on every Python and for root too, who enters every folder."""
-        folder = self.prof.path
+    def unenterable(self, value: int, folder: Path | None = None):
+        """The profile folder (or `folder`, its nulavio/ one) at mode `value`, which can be listed but not entered,
+        with Path.exists() and Path.is_dir() raising PermissionError for what is in it, as Python 3.12's do (#1293);
+        3.14 and later return False. Reproduced from the mode, so that it holds on every Python and for root too, who
+        enters every folder."""
+        folder = folder or self.prof.path
+        before = stat.S_IMODE(os.stat(folder).st_mode)
 
         def as_on_312(real):
             def check(path, *args, **kwargs):
@@ -2889,7 +2891,7 @@ class MalformedInputTest(TempHome):
             ):
                 yield
         finally:
-            folder.chmod(0o700)  # before the temporary folder is removed
+            folder.chmod(before)  # before the temporary folder is removed
 
     def put_ublock(self) -> extensions.LockedExtension:
         """uBlock Origin registered, and waiting in extensions/: what an unenterable folder hides."""
@@ -2951,6 +2953,31 @@ class MalformedInputTest(TempHome):
             code, out, said = self.cli("run", "--dry-run", "--profile", "work")
         self.assertEqual((code, said), (0, ""))
         self.assertIn(str(self.prof.path), shlex.split(out))
+
+    def test_run_refuses_a_nulavio_folder_that_cannot_be_entered_and_gives_the_chmod(self):
+        # #1302: the profile folder can be entered, its nulavio/ folder cannot. Not a bare PermissionError (Python
+        # 3.12) from reading settings.json, nor "does not exist yet; run `nulavio setup`" (newer ones).
+        quoted = profile.shell_quoted(self.prof.meta_dir)
+        for value in (0o600, 0o400):
+            with self.subTest(mode=oct(value)):
+                with self.unenterable(value, self.prof.meta_dir):
+                    code, out, said = self.cli("run", "--dry-run", "--profile", "work")
+                self.assertEqual((code, out), (1, ""), said)
+                self.assertOneLineError(said, f"{quoted}: ", "cannot be entered", f"run `chmod 0700 {quoted}`")
+                self.assertNotIn("nulavio setup", said)
+        code, out, said = self.cli("run", "--dry-run", "--profile", "work")  # after that chmod
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn(str(self.prof.path), shlex.split(out))
+
+    def test_run_names_no_chmod_for_a_nulavio_entry_that_is_not_a_folder(self):
+        # #1302: only a folder is told to be entered; a file in its place (no search bit) is what it was before.
+        shutil.rmtree(self.prof.meta_dir)
+        self.prof.meta_dir.write_text("")
+        self.prof.meta_dir.chmod(0o600)
+        code, out, said = self.cli("run", "--dry-run", "--profile", "work")
+        self.assertEqual((code, out), (1, ""), said)
+        self.assertNotIn("chmod", said)
+        self.assertNotIn("cannot be entered", said)
 
 
 class OnePasswordDoctorTest(unittest.TestCase):

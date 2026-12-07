@@ -14,7 +14,7 @@ import shutil
 import subprocess
 
 from . import sodium
-from .core import Envelope, Vault, VaultError, new_id
+from .core import Envelope, Vault, VaultError, new_id, printable
 
 SERVICE = "secret-service"
 TIMEOUT = 20  # the keyring may show its own unlock prompt
@@ -51,7 +51,9 @@ class Keyring:
         encoded = base64.b64encode(bytes(secret))
         result = self._run(["store", f"--label={label}", *self._attrs(attributes)], encoded)
         if result.returncode != 0:
-            raise VaultError("keyring-store-failed", result.stderr.decode(errors="replace")[:200])
+            # What secret-tool wrote, as `nulavio vault` prints it after the code: in one line of printable characters,
+            # without the line feed it ends with (#1303).
+            raise VaultError("keyring-store-failed", printable(result.stderr.decode(errors="replace").strip()[:200]))
 
     def lookup(self, attributes: dict[str, str]) -> bytearray | None:
         result = self._run(["lookup", *self._attrs(attributes)])
