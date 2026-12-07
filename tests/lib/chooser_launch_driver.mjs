@@ -401,6 +401,9 @@ const BIDI_PATH = "/home/me/data\u202eatad/other"; // a right-to-left override i
 const INVISIBLE_PATH = "/home/me/a\u2028b\u200bc\\d\\u202ee/f\ng\u0085h\u009bi\u00adj\u00a0k\ufeffl\u{e0001}m/other";
 // What stays as it is: a space, an accented letter, an emoji, a character from another script.
 const PRINTABLE_PATH = "/home/me/caf\u00e9 \u{1f600} \u05d0/other";
+// A lone high and a lone low surrogate (Cs), then a low one before a high one, which is no pair either: each is
+// written as its own value, not as the launcher's \xNN for a PEP 383 byte.
+const SURROGATE_PATH = "/home/me/a\ud800b\udc80c\udfff\udbffd/other";
 const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
 const PROCESSES_OTHER = () => ({
   comm: "nulavio-bin",
@@ -684,6 +687,7 @@ const cases = {
   staged_file_invisible: () => launch({ staged: "file", path: INVISIBLE_PATH }),
   staged_folder_unproven_invisible: () => launch({ staged: true, settle: unproven, path: INVISIBLE_PATH }),
   staged_file_printable: () => launch({ staged: "file", path: PRINTABLE_PATH }),
+  staged_file_surrogates: () => launch({ staged: "file", path: SURROGATE_PATH }),
   // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
   // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),

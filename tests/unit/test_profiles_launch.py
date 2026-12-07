@@ -728,6 +728,15 @@ class ChooserLaunchTest(unittest.TestCase):
         entries = [f["args"]["entry"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-refused"]
         self.assertEqual(entries, ["/home/me/caf\u00e9 \U0001f600 \u05d0/other.plaintext-migrating"], case)
 
+    def test_a_lone_surrogate_in_the_entry_s_path_is_written_as_its_own_value(self):
+        """#1310 review: a lone surrogate, high or low, is written as its own `\\ud800`-`\\udfff` value, one escape
+        each, a low one before a high one too (no pair). Not the launcher's `\\xNN` for a PEP 383 byte (printable()):
+        the chooser has no bytes to name, only the path's code points."""
+        case = self.cases["staged_file_surrogates"]
+        self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-staging-refused-headline", "password": False}], case)
+        entries = [f["args"]["entry"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-refused"]
+        self.assertEqual(entries, [r"/home/me/a\ud800b\udc80c\udfff\udbffd/other.plaintext-migrating"], case)
+
     def test_every_notice_dialog_is_described_by_its_text_in_both_locales(self):
         """#1146: a notice's text is in the dialog before it opens, so its live region announces nothing, and focus goes
         to "Back": a screen reader that reads the dialog's name and the focused control would not read it. Every notice
