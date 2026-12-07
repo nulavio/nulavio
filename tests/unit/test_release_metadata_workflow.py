@@ -119,9 +119,13 @@ class MetadataWorkflowTest(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, text=True, check=True).stdout
 
-    def step(self, name):
+    def step(self, name, env=None):
         return subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", shell_step(name)], cwd=self.repo, env=self.env, capture_output=True, text=True
+            ["bash", "-euo", "pipefail", "-c", shell_step(name)],
+            cwd=self.repo,
+            env=env or self.env,
+            capture_output=True,
+            text=True,
         )
 
     def prepare(self):
@@ -184,6 +188,41 @@ class MetadataWorkflowTest(unittest.TestCase):
         self.assertIn("git apply --include=README.md --include=README.pt-BR.md release-metadata.patch", summary)
         self.assertEqual(self.git("branch", "--show-current").strip(), "main")
         self.assertNotIn('"create"', Path(self.env["GH_CALLS"]).read_text())
+
+    def test_an_open_pr_that_cannot_be_fetched_or_compared_is_reported_as_unverified(self):
+        # #907: a failed fetch of the open PR's branch, or a failed comparison, was reported as a PR that differs. It
+        # is now "could not verify"; the mismatch warning is kept for a comparison that found differences.
+        self.prepare()
+        self.env["GH_TOKEN"] = "test-only-placeholder"
+        self.env["EXISTING_PR"] = "https://github.com/nulavio/nulavio/pull/999"
+        branch = "agent/release/chore-metadata-v160.0-0.2"
+        shim = self.base / "shim"
+        shim.mkdir()
+        git = shim / "git"
+        # Fails only the comparison with the fetched branch; every other git call is the real one.
+        git.write_text(
+            f"#!/bin/sh\ncase \" $* \" in *' diff --quiet FETCH_HEAD '*) exit 128;; esac\nexec '{shutil.which('git')}' \"$@\"\n"
+        )
+        git.chmod(0o700)
+        for case in ("fetch", "comparison"):
+            with self.subTest(failure=case):
+                summary = Path(self.env["GITHUB_STEP_SUMMARY"])
+                summary.write_text("")
+                env = dict(self.env)
+                if case == "comparison":
+                    # The branch exists, so the fetch works and the comparison is what fails.
+                    self.git("push", "-q", "origin", f"main:refs/heads/{branch}")
+                    env["PATH"] = f"{shim}:{env['PATH']}"
+                result = self.step("Open the metadata pull request, or report recovery instructions", env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("::warning::Could not verify the open metadata PR", result.stdout)
+                self.assertNotIn("differs", result.stdout)
+                text = summary.read_text()
+                self.assertIn("Could not verify it", text)
+                self.assertNotIn("differs", text)
+                self.assertIn("release-metadata.patch", text)
+                self.assertEqual(self.git("branch", "--show-current").strip(), "main")
+                self.assertNotIn('"create"', Path(self.env["GH_CALLS"]).read_text())
 
     def test_bad_attestation_stops_before_bookkeeping_and_invalid_tag_never_reaches_gh(self):
         self.env["ATTESTATION_RC"] = "1"
