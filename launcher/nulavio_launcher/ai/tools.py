@@ -668,9 +668,10 @@ class Bridge:
         return needs
 
     def require_url(self, url: str, *, checked: list[str], target: policy.Target | None = None,
-                    resolved: bool = True) -> policy.Target:  # fmt: skip
+                    resolved: bool = False) -> policy.Target:  # fmt: skip
         """`target`: the address as the caller classified it before its own checks (classified once); `resolved`:
-        whether its host was looked up then (_address)."""
+        whether its host was looked up then (_address). Left out, it is not known to be: looked up again once navigate
+        is allowed (at worst a second lookup, never none)."""
         if target is None:
             target, resolved = self._address(url)
             self._refuse_internal(target, url, checked)
