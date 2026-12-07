@@ -3016,6 +3016,40 @@ class PageResultsTest(Home):
         self.assertEqual(title(self.reading(BIGINT), "t1", None), "")
         self.assertEqual(bidi_mod.deserialize(_arr(BIGINT, {"type": "bigint", "value": "-12"})), [None, -12])
 
+    def test_a_maps_keys_that_read_the_same_keep_every_entry(self):
+        # #789: a Map became a dict keyed by str() of each key, so keys of different types that read the same
+        # (null, undefined, NaN or a BigInt too long for an int and the string "None"; 1 and "1") were one entry,
+        # the last value silently replacing the others. A Map is now its [key, value] pairs, in the Map's order.
+        def map_of(*entries) -> dict:
+            return {"type": "map", "value": [list(entry) for entry in entries]}
+
+        null, undefined = {"type": "null"}, {"type": "undefined"}
+        nan, infinity = {"type": "number", "value": "NaN"}, {"type": "number", "value": "Infinity"}
+        for name, value, expected in (
+            ('null and "None"', map_of((null, _s("a")), ("None", _s("b"))), [[None, "a"], ["None", "b"]]),
+            ('1 and "1"', map_of(({"type": "number", "value": 1}, _s("a")), ("1", _s("b"))), [[1, "a"], ["1", "b"]]),
+            ('"None" and a BigInt too long for an int', map_of(("None", _s("a")), (BIGINT, _s("b"))),
+             [["None", "a"], [None, "b"]]),
+            ("NaN, undefined and Infinity", map_of((nan, _s("a")), (undefined, _s("b")), (infinity, _s("c"))),
+             [[None, "a"], [None, "b"], [None, "c"]]),
+            ("string keys", map_of(("b", NUMBER), ("a", _s("x"))), [["b", 7], ["a", "x"]]),
+            ("an object as a key", map_of((_obj(k=_s("v")), _s("a")),), [[{"k": "v"}, "a"]]),
+            ("no entries", map_of(), []),
+            ("past maxObjectDepth: no value", {"type": "map"}, []),
+            ("a Map inside an object", _obj(m=map_of((NUMBER, _s("a")),)), {"m": [[7, "a"]]}),
+        ):  # fmt: skip
+            with self.subTest(name):
+                self.assertEqual(bidi_mod.deserialize(value), expected)
+        # An object's keys are its property names, which BiDi sends as strings: still a dict.
+        self.assertEqual(bidi_mod.deserialize(_obj(a=NUMBER, b=_s("x"))), {"a": 7, "b": "x"})
+
+        # Through evaluate: a successful result that holds both entries.
+        bridge = self.reading(map_of(({"type": "number", "value": 1}, _s("a")), ("1", _s("b"))))
+        registry.grant(bridge.agent_id, "execute_js", "allow")
+        result = bridge.call("evaluate", {"tab": "t1", "expression": "new Map([[1, 'a'], ['1', 'b']])"})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(result["structuredContent"]["value"], [[1, "a"], ["1", "b"]])
+
 
 class PageTextMarkedTest(Home):
     """#665, AI-T1: every field of a tool's result whose text the page chose (an address a redirect or pushState
