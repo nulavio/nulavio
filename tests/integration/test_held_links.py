@@ -40,9 +40,12 @@ PRELUDE = (
 ELSEWHERE = "https://elsewhere.example/landing?id=from-the-other-extension"
 
 PAGE = """
+if (document.documentElement?.dataset.ready !== 'true') {
+  return {ready: false};
+}
 const seen = e => e && !e.hidden && e.checkVisibility();
 return {
-  ready: document.documentElement.dataset.ready === 'true',
+  ready: true,
   state: document.body.dataset.state ?? null,
   title: document.title,
   text: document.querySelector('main').textContent,
@@ -162,6 +165,19 @@ class HeldLinksTest(unittest.TestCase):
                 )
             except MarionetteError:
                 return  # the tab was closed
+
+    def test_00_the_page_snapshot_waits_for_the_document(self):
+        early_states = self.m.execute(
+            "const page = document.implementation.createHTMLDocument();"
+            "const root = page.documentElement;"
+            "root.remove();"
+            f"const snapshot = function(document) {{ {PAGE} }};"
+            "const withoutRoot = snapshot(page);"
+            "page.append(root);"
+            "root.replaceChildren();"
+            "return [withoutRoot, snapshot(page)];"
+        )
+        self.assertEqual(early_states, [{"ready": False}, {"ready": False}])
 
     def test_01_the_blocked_page_offers_no_other_profile_from_its_address(self):
         page = self.open_from_another_extension(

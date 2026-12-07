@@ -25,7 +25,7 @@ flowchart LR
     KR[(Secret Service / KWallet)] -. "KEK, os_user_protected" .-> V
   end
   subgraph Phone["Phone (Companion)"]
-    HW[[Keystore / StrongBox / Secure Enclave]] -- "unwraps phone key after biometrics" --> App[Companion app]
+    KS[[Android Keystore]] -- "unwraps phone keys after local authentication" --> App[Companion app]
   end
   UC -- "unlock request: signed, expiring, QR or local network" --> App
   App -- "KEK, encrypted to a one-time desktop key, signed" --> UC
@@ -37,7 +37,7 @@ flowchart LR
 | UB2 Vault ↔ disk | Envelopes, metadata | AEAD with headers as associated data; atomic writes; metadata MAC after unlock; no DEK or KEK on disk |
 | UB3 Vault ↔ OS keyring | A random KEK | Secret Service access control (none against same-user processes; shown as such) |
 | UB4 Unlocked storage ↔ same-user processes | Profile files | **None** while unlocked (TB6); only locking protects |
-| UB5 Phone app ↔ phone hardware | Phone private keys | Non-exportable hardware key, per-use biometrics or PIN |
+| UB5 Phone app ↔ Android Keystore | Phone private keys | Keystore wrapping key, non-exportable through the API, with per-use biometrics or device credential. Hardware backing where provided, software backing allowed. Companion displays the reported level or says it could not determine it ([ADR 0005](../adr/0005-phone-profile-unlock.md#android-key-protection-clarification-2026-12-04)) |
 
 ## Phone protocol `nv1`
 
@@ -48,7 +48,7 @@ Implemented in `launcher/nulavio_launcher/vault/phone.py` (desktop) and `tests/l
 ### Identities
 
 - Desktop: Ed25519 `Dsig` and X25519 `Dkx`, per installation, stored 0600 in the Vault directory.
-- Phone: Ed25519 `Psig` and X25519 `Pkx`, generated on the phone, stored encrypted under the hardware key. `phone_id = BLAKE2b(Psig_pk)[0:16]`.
+- Phone: Ed25519 `Psig` and X25519 `Pkx`, generated on the phone, stored encrypted under the Keystore key (UB5). `phone_id = BLAKE2b(Psig_pk)[0:16]`.
 
 ### Pairing (requires the profile unlocked: adding a method needs the DEK)
 

@@ -291,6 +291,17 @@ class AssetsTest(unittest.TestCase):
         ):
             self.assertTrue(path.is_file(), path)
 
+    def test_favicon_embeds_the_png_masters_for_tabs_and_shortcuts(self):
+        data = (ASSETS / "favicon" / "favicon.ico").read_bytes()
+        sizes = (16, 24, 32, 48, 128)
+        self.assertEqual(struct.unpack_from("<HHH", data), (0, 1, len(sizes)))
+        for index, size in enumerate(sizes):
+            with self.subTest(size=size):
+                width, height, _, _, _, depth, length, offset = struct.unpack_from("<BBBBHHII", data, 6 + 16 * index)
+                self.assertEqual((width, height, depth), (size, size, 32))
+                master = ASSETS / "icons" / "hicolor" / f"{size}x{size}" / "apps" / "nulavio.png"
+                self.assertEqual(data[offset : offset + length], master.read_bytes())
+
     def test_svgs_are_static_and_self_contained(self):
         svgs = list(ASSETS.rglob("*.svg"))
         self.assertGreaterEqual(len(svgs), 15)
@@ -534,6 +545,14 @@ class DocsTest(unittest.TestCase):
                 self.assertNotIn("Recommended packages:", text)
                 # A test count goes stale with the next test; the README names none.
                 self.assertNotRegex(text, r"\b\d+ (tests|testes)\b")
+
+    def test_readmes_state_the_ai_workspace_default_and_profile_grant(self):
+        claims = (ROOT / "docs" / "marketing" / "claims.md").read_text(encoding="utf-8")
+        _, english, portuguese, *_ = next(line for line in claims.splitlines() if line.startswith("| C15 |")).split(" | ")
+        for readme, claim, start in (("README.md", english, "By default"), ("README.pt-BR.md", portuguese, "Por padrão")):
+            with self.subTest(readme=readme):
+                sentence = next(sentence for sentence in claim.split(". ") if sentence.startswith(start))
+                self.assertIn(f"{sentence}.", (ROOT / readme).read_text(encoding="utf-8"))
 
     def test_adr_has_required_sections(self):
         text = (ROOT / "docs" / "adr" / "0001-engine-selection.md").read_text()

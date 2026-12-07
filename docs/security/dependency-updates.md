@@ -7,7 +7,7 @@ Everything Nulavio pins, except the Firefox engine, and how it stays current. Th
 | Pin | Where | Pinned by | Kept current by | Vulnerability signal |
 |---|---|---|---|---|
 | GitHub Actions | `.github/workflows/*.yml` | commit SHA plus `# vX.Y.Z` on the same line | Dependabot, weekly | the daily watch (GitHub raises no alerts for actions pinned by SHA) |
-| ruff (development only) | `requirements/dev.txt` | version and SHA-256 (`--require-hashes`) | Dependabot, monthly | the daily watch; Dependabot alerts once enabled |
+| ruff (development only) | `requirements/dev.txt` | version and SHA-256 of every wheel and the sdist, wheels only (`--require-hashes`, `--only-binary=:all:`) | Dependabot, monthly | the daily watch; Dependabot alerts once enabled |
 | Hypothesis and sortedcontainers (fuzzing only, #149) | `requirements/fuzz.txt` | version and SHA-256 of every Hypothesis wheel and its sdist, and of sortedcontainers' wheel; wheels only (`--require-hashes`, `--only-binary=:all:`) | Dependabot, monthly (same directory) | the daily watch; Dependabot alerts once enabled |
 | Gradle | `android/gradle/wrapper/gradle-wrapper.properties` | version and `distributionSha256Sum` | Dependabot, monthly | the daily watch (OSV lists Gradle's own advisories under "Bitnami") |
 | Companion libraries and the Android Gradle plugin | `android/*/build.gradle.kts` | version, SHA-256 of every artifact in `android/gradle/verification-metadata.xml`, and the APK's classpath in `android/app/gradle.lockfile` (`nv1` in `android/nv1/gradle.lockfile`) | Dependabot, monthly, plus a local step (below) | the daily watch, for every component in the metadata (213 today), build-time ones included |
@@ -72,7 +72,7 @@ The first entries (2026-10-27, until 2026-12-31) are advisories in tooling of th
 `.github/dependabot.yml` groups updates to keep pull requests and CI minutes down. Its own runs are free; each pull request runs CI (about 14 billed minutes). Nothing merges automatically. Branch protection on `main` requires the quick CI checks; the engine integration result and the diff are read by hand: **merge only with green CI, after reading the diff.** Merge in GitHub (a direct push to `main` is refused); Dependabot closes a pull request once `main` has the version.
 
 - **Actions**, weekly on Wednesdays (Firefox releases on Tuesdays), with a 7-day cooldown so that a hijacked tag has time to be noticed. Check that the new SHA is the tag's commit (`git ls-remote https://github.com/<owner>/<repo> refs/tags/<tag>^{}`).
-- **pip**, monthly. Dependabot writes one hash per file PyPI publishes for the new version, so one hash becomes about twenty. That is expected.
+- **pip**, monthly. Dependabot writes one hash per file PyPI publishes for the new version, including the source distribution (sdist). Keep `--only-binary=:all:` in each requirements file. On a platform without a compatible wheel, pip stops. Building the sdist would fetch build requirements outside the checked hashes.
 - **docker**, monthly, digest updates within the pinned release only. Moving to Fedora 45 or Ubuntu 27.04 is a product decision (major versions are ignored; Fedora's newest numeric tag is Rawhide). The release scripts follow the Containerfiles automatically. Ubuntu only: Dependabot cannot read `registry.fedoraproject.org` without credentials, so a newer Fedora 44 digest comes from the daily watch, and the update is the command below.
 - **gradle**, monthly (major versions wait 30 days). These pull requests fail CI until the step below is done.
 

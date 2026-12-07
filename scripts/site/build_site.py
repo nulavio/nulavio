@@ -86,6 +86,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import privacytests_pages
 import whats_new_pages
+from clip_identity import checked_sha256, webm_sha256
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = {
@@ -134,6 +135,27 @@ NOTES = {
               "numbers": "numbers and excerpts", "shots": "captures", "and": " and ", "then": " and commit "},
 }  # fmt: skip
 REF = re.compile(r'(<code class="ref"[^>]*>)([^<]*)(</code>)')
+# The link preview (#199). The landing and the fingerprinting comparison write their own; every other
+# page that a search engine may list takes the site's picture in its language, with the page's own
+# title, description and address (link_preview). The pictures come from scripts/site/og-template.html
+# and the alternative text is what each one shows; a page behind noindex (the waitlist's link page,
+# the 404) gets none, because its address is not one to share.
+LINK_PREVIEW = {
+    "pt-BR": {
+        "image": "assets/og-pt.png",
+        "locale": "pt_BR",
+        "other": "en_US",
+        "alt": "Nulavio. A web é sua. Seus dados também. Navegador para Linux. nulavio.net",
+    },
+    "en": {
+        "image": "assets/og-en.png",
+        "locale": "en_US",
+        "other": "pt_BR",
+        "alt": "Nulavio. Your web. Your rules. A browser for Linux. nulavio.net/en",
+    },
+}
+LINK_PREVIEW_SIZE = (1200, 630)
+ORIGIN = "https://nulavio.net/"
 
 
 class BuildError(RuntimeError):
@@ -187,10 +209,10 @@ def excerpt_e1(src: Path) -> str:
     return "\n".join(blocks)
 
 
-def header_lines(src: Path) -> list[str]:
+def header_lines(site: Path) -> list[str]:
     """The header lines of site/_headers: no comments, no blank lines, no path patterns."""
     out = []
-    for line in (src / "site" / "_headers").read_text(encoding="utf-8").splitlines():
+    for line in (site / "_headers").read_text(encoding="utf-8").splitlines():
         if line.strip() and not line.lstrip().startswith("#") and line[:1].isspace():
             out.append(line.strip())
     return out
@@ -210,7 +232,7 @@ def armored_fingerprint(path: Path) -> str | None:
     return fprs[0] if result.returncode == 0 and fprs else None
 
 
-def release_values(src: Path) -> dict[str, str] | None:
+def release_values(src: Path, *, site: Path | None = None) -> dict[str, str] | None:
     """Values for the download pages, or None while no release is published (the pages are then left out)."""
     release = json.loads((src / "packaging" / "release.json").read_text(encoding="utf-8"))
     version, fpr = release.get("version", ""), release.get("key_fingerprint", "").replace(" ", "").upper()
@@ -218,7 +240,9 @@ def release_values(src: Path) -> dict[str, str] | None:
         return None
     if not re.fullmatch(r"[0-9]+(\.[0-9]+)+-[0-9.]+", version):
         raise BuildError(f"packaging/release.json: version {version!r} is not <firefox>-<release> (as in the tag)")
-    key = src / PUBLIC_KEY
+    if site is None:
+        site = src / "site"
+    key = site / PUBLIC_KEY.relative_to("site")
     if not key.is_file():
         raise BuildError(f"packaging/release.json names a key but {PUBLIC_KEY} is missing")
     if armored_fingerprint(key) != fpr:
@@ -227,7 +251,8 @@ def release_values(src: Path) -> dict[str, str] | None:
     # package bucket, where whoever can upload packages could also turn the checks off.
     if release["repo_file"] != f"https://nulavio.net/{REPO_FILE.relative_to('site')}":
         raise BuildError(f"packaging/release.json: repo_file must be the site's own {REPO_FILE}")
-    repo_lines = (src / REPO_FILE).read_text(encoding="utf-8").splitlines() if (src / REPO_FILE).is_file() else []
+    repo_file = site / REPO_FILE.relative_to("site")
+    repo_lines = repo_file.read_text(encoding="utf-8").splitlines() if repo_file.is_file() else []
     if not {"gpgcheck=1", "repo_gpgcheck=1", f"gpgkey={release['key_url']}"} <= set(repo_lines):
         raise BuildError(f"{REPO_FILE} must have gpgcheck=1, repo_gpgcheck=1 and gpgkey={release['key_url']}")
     values = {
@@ -247,7 +272,7 @@ def release_values(src: Path) -> dict[str, str] | None:
         # sets the name from the published assets). The certificate is the one in this tree.
         if not re.fullmatch(r"nulavio-companion-[0-9]+(\.[0-9]+)+\.apk", release["companion_apk"]):
             raise BuildError("packaging/release.json: companion_apk must be nulavio-companion-<version>.apk")
-        certificate = src / "site" / "keys" / "nulavio-companion.der"
+        certificate = site / "keys" / "nulavio-companion.der"
         values.update(
             companion="on",
             companion_apk=release["companion_apk"],
@@ -258,9 +283,10 @@ def release_values(src: Path) -> dict[str, str] | None:
         # the site's own, and the key in it is the one the pages show.
         if release["apt_sources"] != f"https://nulavio.net/{SOURCES_FILE.relative_to('site')}":
             raise BuildError(f"packaging/release.json: apt_sources must be the site's own {SOURCES_FILE}")
-        if sources_key(src / SOURCES_FILE) != key.read_text(encoding="ascii").strip("\n").split("\n"):
+        sources_file = site / SOURCES_FILE.relative_to("site")
+        if sources_key(sources_file) != key.read_text(encoding="ascii").strip("\n").split("\n"):
             raise BuildError(f"{SOURCES_FILE} must carry {PUBLIC_KEY} as its Signed-By key")
-        digest = hashlib.sha256((src / SOURCES_FILE).read_bytes()).hexdigest()
+        digest = hashlib.sha256(sources_file.read_bytes()).hexdigest()
         values.update(apt="on", sources_file=release["apt_sources"], sources_sha256=digest)
     return values
 
@@ -322,24 +348,52 @@ def shot_notes(entry: dict, manifest: dict) -> list[str]:
     return notes
 
 
-def load_manifest(src: Path) -> dict:
-    path = src / "site" / "assets" / "shots" / "manifest.json"
+def load_manifest(site: Path) -> dict:
+    path = site / "assets" / "shots" / "manifest.json"
     if not path.exists():
         return {"files": [], "figures": {}}
-    return json.loads(path.read_text(encoding="utf-8"))
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for shot in manifest["files"]:
+        name = shot["file"]
+        if Path(name).name != name:
+            raise BuildError(f"invalid screenshot filename in manifest: {name!r}")
+        try:
+            checked_sha256(path.parent / name, shot.get("sha256"))
+        except ValueError as exc:
+            raise BuildError(str(exc)) from exc
+    return manifest
 
 
-def load_clips(src: Path) -> dict:
-    """The recorded scenes' manifest: "<scene>-<locale>" -> what record_site.py wrote about that recording."""
-    path = src / "site" / "assets" / "clips" / "manifest.json"
+def load_clips(site: Path, captures_buildid: str) -> dict:
+    """Check each recording against the captures' build and each of its stills against the WebM being served."""
+    path = site / "assets" / "clips" / "manifest.json"
     if not path.exists():
         return {}
     record = json.loads(path.read_text(encoding="utf-8"))
     clips = record["recordings"]
-    clips["_edits"] = record.get("edits", [])
-    stills = path.with_name("stills.json")
-    clips["_stills"] = json.loads(stills.read_text(encoding="utf-8"))["stills"] if stills.exists() else {}
-    return clips
+    stills_path = path.with_name("stills.json")
+    stills = json.loads(stills_path.read_text(encoding="utf-8"))["stills"] if stills_path.exists() else {}
+    expected = set()
+    for key, clip in clips.items():
+        buildid = clip.get("capture", {}).get("buildid")
+        if not re.fullmatch(r"[0-9]{14}", captures_buildid):
+            raise BuildError(f"{key}: no valid captures' BuildID to compare with recording build {buildid!r}")
+        if buildid != captures_buildid:
+            raise BuildError(f"{key}: recording build {buildid!r} differs from captures' build {captures_buildid!r}")
+        try:
+            digest = webm_sha256(path.parent, key, clip)
+            for suffix in ("still", "still-narrow", "detail"):
+                name = f"{key}-{suffix}.webp"
+                expected.add(name)
+                still = stills.get(name, {})
+                if still.get("recording") != key or still.get("source_webm_sha256") != digest:
+                    raise BuildError(f"{name}: stills.json must identify {key}.webm with SHA-256 {digest}")
+                checked_sha256(path.parent / name, still.get("sha256"))
+        except ValueError as e:
+            raise BuildError(str(e)) from e
+    if extra := stills.keys() - expected:
+        raise BuildError(f"stills without a matching recording: {sorted(extra)}")
+    return {**clips, "_edits": record.get("edits", []), "_stills": stills}
 
 
 # What was done to a recording after its capture, as the page says it: one phrase for each sentence of the
@@ -464,11 +518,13 @@ def clip_stamp(clips: dict, name: str, scene: str, locale: str | None, page: str
         raise BuildError(f"{page}: no recording of {scene} ({locale}) in the clips manifest") from None
 
 
-def stamps(src: Path, commit: str, manifest: dict) -> dict[str, str]:
+def stamps(src: Path, commit: str, manifest: dict, site: Path) -> dict[str, str]:
     date = commit_date(commit)
     buildids = {f["buildid"] for f in manifest["files"]}
     if len(buildids) > 1:
         raise BuildError(f"the captures come from different builds: {sorted(buildids)}")
+    if buildids and "buildid" in manifest and manifest["buildid"] not in buildids:
+        raise BuildError(f"the captures' manifest names build {manifest['buildid']!r}, but its files name {sorted(buildids)}")
     values = {
         "commit": git("rev-parse", "--short=7", commit),
         "date_pt": date.strftime("%d/%m/%Y"),
@@ -480,7 +536,7 @@ def stamps(src: Path, commit: str, manifest: dict) -> dict[str, str]:
         "buildid": next(iter(buildids)) if buildids else "",
         "shots_firefox": manifest.get("firefox", ""),
         "e1": html.escape(excerpt_e1(src), quote=False),
-        "e2": html.escape("\n".join(header_lines(src)), quote=False),
+        "e2": html.escape("\n".join(header_lines(site)), quote=False),
     }
     return {k: v for k, v in values.items() if v}
 
@@ -561,6 +617,60 @@ def keep_addresses(text: str, page: str) -> str:
     return text.replace("<body>", f"<body>\n{EMAIL_OFF[0]}").replace("</body>", f"{EMAIL_OFF[1]}\n</body>")
 
 
+# A page that writes its own preview writes all of it, none blank; a partial one would hide the site's picture.
+CARD = (
+    "og:type", "og:site_name", "og:locale", "og:url", "og:title", "og:description", "og:image", "og:image:type",
+    "og:image:width", "og:image:height", "og:image:alt", "twitter:card", "twitter:image", "twitter:image:alt",
+)  # fmt: skip
+
+
+def link_preview(text: str, page: str) -> str:
+    """The page with the link-preview tags in its head, when it is to have them and has none. The head
+    is read as HTML (attributes in any order, comments ignored); a page behind noindex has no preview,
+    and a page that writes its own writes a whole one."""
+    discovery = Discovery(text)
+    shared = not discovery.noindex and bool(discovery.canonicals)
+    if discovery.card:
+        if not shared:
+            raise BuildError(f"{page}: a page behind noindex or without a canonical address has no link preview")
+        missing = [key for key in CARD if not discovery.card.get(key, "").strip()]
+        if missing:
+            raise BuildError(f"{page}: its own link preview lacks {', '.join(missing)}")
+        return text
+    if not shared:
+        return text
+    language, title, description = discovery.language, discovery.title.strip(), discovery.description.strip()
+    if not (language in LINK_PREVIEW and title and description and len(discovery.canonicals) == 1):
+        raise BuildError(f"{page}: a link preview needs a language of the site, a title, a description and one canonical address")
+    preview = LINK_PREVIEW[language]
+    image = ORIGIN + preview["image"]
+    # Another language only when a link names it at another address: a page's link to itself is no translation.
+    other = preview["other"].split("_")[0].lower()
+    translated = any(
+        a.get("hreflang", "").split("-")[0].lower() == other and a.get("href") != discovery.canonicals[0]
+        for a in discovery.alternates
+    )
+    alternate = f'<meta property="og:locale:alternate" content="{preview["other"]}">\n' if translated else ""
+    tags = (
+        '<meta property="og:type" content="website">\n'
+        '<meta property="og:site_name" content="Nulavio">\n'
+        f'<meta property="og:locale" content="{preview["locale"]}">\n'
+        f"{alternate}"
+        f'<meta property="og:url" content="{html.escape(discovery.canonicals[0])}">\n'
+        f'<meta property="og:title" content="{html.escape(" ".join(title.split()))}">\n'
+        f'<meta property="og:description" content="{html.escape(description)}">\n'
+        f'<meta property="og:image" content="{image}">\n'
+        '<meta property="og:image:type" content="image/png">\n'
+        f'<meta property="og:image:width" content="{LINK_PREVIEW_SIZE[0]}">\n'
+        f'<meta property="og:image:height" content="{LINK_PREVIEW_SIZE[1]}">\n'
+        f'<meta property="og:image:alt" content="{html.escape(preview["alt"])}">\n'
+        '<meta name="twitter:card" content="summary_large_image">\n'
+        f'<meta name="twitter:image" content="{image}">\n'
+        f'<meta name="twitter:image:alt" content="{html.escape(preview["alt"])}">\n'
+    )
+    return text.replace("</head>", tags + "</head>", 1)
+
+
 # -- build --------------------------------------------------------------------------------
 
 
@@ -572,16 +682,36 @@ class Discovery(HTMLParser):
         self.canonicals: list[str] = []
         self.alternates: list[dict[str, str]] = []
         self.noindex = False
+        # For the link preview: the page's language, title and description, and the preview tags it wrote.
+        self.language = self.title = self.description = ""
+        self.card: dict[str, str] = {}
+        self._in_title = False
         self.feed(text.partition("</head>")[0])
 
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
+        attrs = {key: value or "" for key, value in attrs}
+        self._in_title = tag == "title"
+        if tag == "html":
+            self.language = attrs.get("lang", "")
+        if tag == "meta":
+            key = attrs.get("property") or attrs.get("name", "")
+            if key.lower() == "description":
+                self.description = attrs.get("content", "")
+            if key.lower().startswith(("og:", "twitter:")):
+                self.card[key.lower()] = attrs.get("content", "")
         if tag == "meta" and attrs.get("name", "").lower() == "robots":
             self.noindex |= bool({"noindex", "none"} & set(re.split(r"[\s,]+", attrs.get("content", "").lower())))
         if tag == "link" and attrs.get("rel") == "canonical":
             self.canonicals.append(attrs["href"])
         if tag == "link" and attrs.get("rel") == "alternate" and "hreflang" in attrs:
             self.alternates.append(attrs)
+
+    def handle_endtag(self, tag):
+        self._in_title &= tag != "title"
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
 
 
 def write_sitemap(out: Path, pages: dict) -> None:
@@ -631,8 +761,10 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
         raise BuildError(f"evidence mode {evidence!r} is not implemented; the repository is private (spec §2.2)")
     with tempfile.TemporaryDirectory(prefix="nulavio-site-") as tmp:
         src = release_tree(commit, Path(tmp)) if release else ROOT
-        manifest = load_manifest(src)
-        clips = load_clips(src)
+        # A capture can be refreshed while a local build runs. Check the bytes this build will serve.
+        site = Path(tmp) / "site"
+        shutil.copytree(src / "site", site)
+        manifest = load_manifest(site)
         if release and manifest["files"]:
             wanted = git("rev-parse", "--short=7", commit)
             found = {f["commit"] for f in manifest["files"]}
@@ -641,17 +773,19 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
             unfit = sorted(f["file"] for f in manifest["files"] if shot_notes(f, manifest))
             if unfit:
                 raise BuildError(f"captures from a changed tree or a build older than {wanted}: {unfit[:3]}…; capture again")
-        values = stamps(src, commit, manifest)
+        values = stamps(src, commit, manifest, site)
+        clips = load_clips(site, values.get("buildid", ""))
+        released = release_values(src, site=site)
         values["source_dirty"] = "" if release else git("status", "--porcelain", "--untracked-files=normal")
         if out.exists():
             shutil.rmtree(out)
-        shutil.copytree(src / "site", out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(site, out)
         (out / "assets").mkdir(exist_ok=True)
         for sheet in STYLESHEETS:
             shutil.move(out / sheet, out / "assets" / sheet)
         for relative, source in ASSETS.items():
             shutil.copyfile(src / source, out / relative)
-        released = release_values(src)
         pages = dict(PAGES)
         if released is None:
             for page in DOWNLOAD_PAGES:
@@ -692,7 +826,7 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
             if "{{" in text:
                 left = sorted(set(re.findall(r"\{\{[^}]*\}\}", text)))
                 raise BuildError(f"{page}: placeholders left: {left}")
-            path.write_text(text, encoding="utf-8")
+            path.write_text(link_preview(text, page), encoding="utf-8")
         # The fingerprinting probes side by side (#437), from tests/fixtures/privacytests/.
         try:
             comparison = privacytests_pages.pages(src, {"pt-BR": values["date_pt"], "en-US": values["date_en"]})
@@ -702,7 +836,7 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
         for page, text in generated.items():
             locale = "pt-BR" if page.startswith((whats_new_pages.BASE["pt-BR"], privacytests_pages.BASE["pt-BR"])) else "en-US"
             (out / page).parent.mkdir(parents=True, exist_ok=True)
-            (out / page).write_text(stamp_page(text, values, manifest, locale, page), encoding="utf-8")
+            (out / page).write_text(link_preview(stamp_page(text, values, manifest, locale, page), page), encoding="utf-8")
             pages[page] = locale
         write_sitemap(out, pages)
     return sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())

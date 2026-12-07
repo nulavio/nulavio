@@ -22,7 +22,7 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once.
 // exitOnSend: the profile's engine exits as a command line is sent to it (it does not answer, and its process is gone).
 // processes: pid -> what /proc says of it (see PROCESSES), read by the real NulavioEngineLock.
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), made: new Map(), settle: null };
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null };
 
 const service = {
   currentProfile: { id: "current" },
@@ -104,6 +104,7 @@ globalThis.ChromeUtils = {
 globalThis.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 0 } };
 // /proc as the engine's lock reader sees it: booted BOOT_AGE ms ago, the lock made LOCK_AGE ms ago; a process's
 // start is given in ms before now.
+const FIXTURE_NOW = 1_800_000_000_000;
 const BOOT_AGE = 1e7;
 const LOCK_AGE = 6e5;
 const proc = path => {
@@ -179,7 +180,7 @@ globalThis.Cc = {
         return state.targets.get(this.path) ?? "";
       },
       get lastModifiedTimeOfLink() {
-        return state.made.get(this.path) ?? Date.now() - LOCK_AGE;
+        return FIXTURE_NOW - (state.lockAges.get(this.path) ?? LOCK_AGE);
       },
     }),
   },
@@ -243,7 +244,7 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
-  state.made = new Map();
+  state.lockAges = new Map();
   state.files.set("/profiles/personal", "folder"); // another profile's folder
   state.files.set(PROFILE, "folder");
   if (engine) {
@@ -256,7 +257,7 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
       if (holds) {
         state.files.set(`${holds}/lock`, "link");
         state.targets.set(`${holds}/lock`, "127.0.1.1:+4242");
-        state.made.set(`${holds}/lock`, Date.now() - (age - 30e3));
+        state.lockAges.set(`${holds}/lock`, age - 30e3);
       }
     }
   }
@@ -385,7 +386,14 @@ const cases = {
 };
 
 const results = {};
-for (const [name, run] of Object.entries(cases)) {
-  results[name] = await run();
+const wallClock = Date.now;
+// The reader converts the synthetic start ticks to wall time using Date.now(). Keep that clock with the lock ages.
+Date.now = () => FIXTURE_NOW;
+try {
+  for (const [name, run] of Object.entries(cases)) {
+    results[name] = await run();
+  }
+} finally {
+  Date.now = wallClock;
 }
 process.stdout.write(JSON.stringify(results));

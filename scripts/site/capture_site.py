@@ -78,9 +78,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "launcher"), str(ROOT / "tests" / "lib")]
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / "launcher"), str(ROOT / "tests" / "lib")]
 
 import harness  # noqa: E402
+from capture_manifest import personal_values, transcript_fields  # noqa: E402
 
 SHOTS = ROOT / "site" / "assets" / "shots"
 MASTERS = ROOT / "docs" / "design" / "screenshots" / "site"
@@ -544,6 +545,40 @@ def transcript_of(state: dict) -> str:
     return " · ".join(c["text"] for c in state["cues"])
 
 
+def window_transcript(locale: str, band: list[str], titles: list[str], address: str) -> str:
+    t = TEXT[locale]
+    tabs = [f"«{x}»" for x in titles]
+    tab_list = ", ".join(tabs[:-1]) + t["and"] + tabs[-1] if len(tabs) > 1 else tabs[0]
+    band_list = t["and"].join(f"«{x}»" for x in band)
+    if locale == "pt-BR":
+        return f"Na tela: faixa {band_list}; abas {tab_list}; endereço «{address}»."
+    return f"On screen: band {band_list}; tabs {tab_list}; address «{address}»."
+
+
+def guard_transcript(locale: str, title: str, headings: list[str]) -> str:
+    cards = ", ".join(f"«{c}»" for c in headings)
+    if locale == "pt-BR":
+        return f"Na tela: «{title}», com um cartão para cada mudança: {cards}."
+    return f"On screen: «{title}», with a card for each change: {cards}."
+
+
+def screenshot_words(figure: str, locale: str, entry: dict) -> list[str]:
+    """Band transcripts are all DOM text. The window and Guard quote the DOM inside fixed narration.
+    Check every word if the saved sentence doesn't match the capture's format."""
+    transcript = entry.get("transcript", "")
+    fields = None
+    if figure == "fig-1" and locale in TEXT:
+        # scene_protected checks for two cues; check_window verifies every fixture tab.
+        template = window_transcript(locale, ["{}"] * 2, ["{}"] * len(TEXT[locale]["pages"]), "{}")
+        fields = transcript_fields(transcript, template)
+    elif figure == "fig-5" and locale in TEXT:
+        # The headings inside the quotes are joined only by punctuation.
+        fields = transcript_fields(transcript, guard_transcript(locale, "{}", ["{}"]))
+    words = fields if fields is not None else [transcript]
+    # These fields are copied directly from the browser as well, even when stored separately from the transcript.
+    return [*words, *entry.get("cards", []), *entry.get("band_data", {}).values(), entry.get("identity_box") or ""]
+
+
 # -- image output -------------------------------------------------------------------------
 
 
@@ -716,13 +751,7 @@ def scene_protected(out: Output, locale: str, fixtures: Fixtures, meta: dict) ->
                     " address: gURLBar.inputField.value, size: [innerWidth, innerHeight]};"
                 )
                 band = [c["text"] for c in state["cues"]]
-                tabs = [f"«{x}»" for x in screen["tabs"]]
-                tab_list = ", ".join(tabs[:-1]) + t["and"] + tabs[-1] if len(tabs) > 1 else tabs[0]
-                band_list = t["and"].join(f"«{x}»" for x in band)
-                if locale == "pt-BR":
-                    transcript = f"Na tela: faixa {band_list}; abas {tab_list}; endereço «{screen['address']}»."
-                else:
-                    transcript = f"On screen: band {band_list}; tabs {tab_list}; address «{screen['address']}»."
+                transcript = window_transcript(locale, band, screen["tabs"], screen["address"])
                 if "127.0.0.1" in transcript or "localhost" in transcript:
                     raise RuntimeError(f"loopback on screen: {transcript}")
                 png = window_png(child)
@@ -866,11 +895,7 @@ def scene_guard(out: Output, locale: str, meta: dict, theme: str) -> None:
             png = m.screenshot_png(full=True)
             px_w, px_h = png_size(png)
             crop = {"x": 0, "y": 0, "w": px_w / SCALE, "h": min(px_h / SCALE, page["bottom"] + 8)}
-            cards = ", ".join(f"«{c}»" for c in page["cards"])
-            if locale == "pt-BR":
-                transcript = f"Na tela: «{page['title']}», com um cartão para cada mudança: {cards}."
-            else:
-                transcript = f"On screen: «{page['title']}», with a card for each change: {cards}."
+            transcript = guard_transcript(locale, page["title"], page["cards"])
             base = {**meta, "figure": "fig-5", "state": "guard-review", "locale": locale, "theme": theme,
                     "viewport_css": [page["width"], 900], "transcript": transcript, "port": None,
                     "capture": "document (content), not the window; session started in this theme"}  # fmt: skip
@@ -1070,6 +1095,25 @@ def cut_entries(files: list[dict], picture) -> tuple[list[dict], dict[str, tuple
     return entries, staged
 
 
+def manifest_text(manifest: dict) -> str:
+    text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    # A failed scene can include text returned by the browser in its exception message.
+    seen = []
+    for reason in manifest.get("not_captured", []):
+        if reason not in NOT_ATTEMPTED:
+            label, _, detail = reason.partition(": ")
+            if detail != "not available in this environment":
+                seen.append(detail or label)
+    for key, locales in manifest.get("figures", {}).items():
+        for locale, entry in locales.items():
+            seen.extend(screenshot_words(key, locale, entry))
+    for entry in manifest["files"]:
+        seen.extend(screenshot_words(entry.get("figure", ""), entry.get("locale", ""), entry))
+    for private in personal_values(text, seen, str(Path.home()), os.environ.get("USER", ""), os.uname().nodename):
+        raise SystemExit(f"manifest would contain a personal value ({private!r}); not written")
+    return text
+
+
 def cut() -> int:
     """Cut the landing's cuts again from the composed pictures in the tree, without a capture: the pictures are
     lossless, so a rectangle of one is the same pixels as that rectangle of its screenshot."""
@@ -1084,7 +1128,7 @@ def cut() -> int:
     publishing: dict[Path, bytes] = {}
     for name, (master, data) in staged.items():
         publishing[MASTERS / f"{name}.png"], publishing[SHOTS / f"{name}.webp"] = master, data
-    publishing[manifest_path] = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    publishing[manifest_path] = manifest_text(manifest).encode("utf-8")
     publish(publishing)
     for entry in entries:
         print(f"  {entry['file']} {entry['width']}x{entry['height']} of {entry['cut_of']}", flush=True)
@@ -1184,10 +1228,7 @@ def compose(raw: Path) -> int:
         "figures": figures,
         "files": sorted(kept + files, key=lambda f: f["file"]),
     }
-    text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
-    for private in (str(Path.home()), os.environ.get("USER", ""), os.uname().nodename):
-        if private and private in text:
-            raise SystemExit(f"manifest would contain a personal value ({private!r}); not written")
+    text = manifest_text(manifest)
     SHOTS.mkdir(parents=True, exist_ok=True)
     MASTERS.mkdir(parents=True, exist_ok=True)
     publishing: dict[Path, bytes] = {}

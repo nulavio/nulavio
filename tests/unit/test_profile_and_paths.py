@@ -27,7 +27,10 @@ sys.path.insert(0, str(ROOT / "launcher"))
 
 from nulavio_launcher import cli, confine, doctor, extensions, guard, log, paths, prefs, profile  # noqa: E402
 from nulavio_launcher import engine as engine_mod  # noqa: E402
+from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import sodium, storage  # noqa: E402
+
+LOCK_FIXTURE_NOW = 1_800_000_000
 
 
 def without_libsodium(test):
@@ -112,6 +115,34 @@ class TempHome(unittest.TestCase):
         os.umask(self.old_umask)
         self._env.stop()
         self._tmp.cleanup()
+
+
+class VaultDependencyTest(TempHome):
+    def test_create_lists_install_commands_for_missing_dependencies(self):
+        for storage_available, sodium_available, message in (
+            (
+                False,
+                True,
+                "encrypted profiles need gocryptfs and FUSE "
+                "(run `sudo dnf install gocryptfs fuse3` on Fedora or `sudo apt install gocryptfs fuse3` on Ubuntu)",
+            ),
+            (
+                True,
+                False,
+                "encrypted profiles need libsodium "
+                "(run `sudo dnf install libsodium` on Fedora or `sudo apt install libsodium23` on Ubuntu)",
+            ),
+        ):
+            err = io.StringIO()
+            with (
+                self.subTest(storage_available=storage_available, sodium_available=sodium_available),
+                mock.patch.object(vault_cli, "tools_available", return_value=storage_available),
+                mock.patch.object(sodium, "available", return_value=sodium_available),
+                redirect_stderr(err),
+            ):
+                code = cli.main(["vault", "create", "work"])
+                self.assertEqual(code, 1)
+                self.assertEqual(err.getvalue(), f"nulavio: {message}\n")
 
 
 class PathsTest(TempHome):
@@ -320,6 +351,198 @@ class ProfileTest(TempHome):
         prof.save_settings(settings)
         self.set_pref(prof, self.OVERRIDES, value)
         return prof
+
+    def test_new_seeds_respect_saved_values_and_explain_a_protection_once(self):
+        home = "browser.startup.homepage"
+        milestone = "browser.startup.homepage_override.mstone"
+        protection = "network.http.speculative-parallel-limit"
+        newly_added = {home, milestone, protection}
+        baseline = profile.baseline_prefs()
+        prof = self.make()
+        with mock.patch.object(profile, "baseline_prefs", return_value=[p for p in baseline if p.name not in newly_added]):
+            profile.prepare_for_launch(prof, {})
+        self.set_pref(prof, home, "")
+        self.set_pref(prof, milestone, "161.0")  # Gecko itself can write this
+        self.set_pref(prof, protection, 3)
+        paths.write_private_file(prof.path / "user.js", prefs.format_pref(protection, 0))
+
+        def report():
+            files = [prof.path / "prefs.js", prof.path / "user.js", prof.settings_path]
+            before = [f.read_bytes() for f in files]
+            checks = [c.detail for c in doctor.check_profiles() if c.area == "defaults" and c.name.endswith(protection)]
+            self.assertEqual([f.read_bytes() for f in files], before)
+            return " ".join(checks)
+
+        upcoming = profile.next_launch_prefs(prof, prof.load_settings())
+        self.assertEqual((upcoming[home], upcoming[milestone], upcoming[protection]), ("", "161.0", 0))
+        self.assertIn("next start", report())
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [protection])
+        self.assertEqual((self.value(prof, home), self.value(prof, milestone), self.value(prof, protection)), ("", "161.0", 0))
+        self.assertIn("introduced", report())
+        self.set_pref(prof, home, "about:blank")
+        self.set_pref(prof, protection, 5)
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [])
+        self.assertEqual((self.value(prof, home), self.value(prof, protection)), ("about:blank", 5))
+        self.assertIn("introduced", report())
+        self.assertNotIn("next start", report())
+
+    def test_first_encounter_without_seed_records_distinguishes_false_zero_and_absence(self):
+        prof = self.make()
+        settings = prof.load_settings()
+        settings.pop("seeded")
+        prof.save_settings(settings)
+        self.set_pref(prof, self.CHOICE, 0)  # the ordinary seed wants false
+        self.set_pref(prof, "network.http.speculative-parallel-limit", False)  # the protection wants integer zero
+        applied = profile.prepare_for_launch(prof, {})
+        self.assertNotIn(self.CHOICE, applied)
+        self.assertIs(type(self.value(prof, self.CHOICE)), int)
+        self.assertIs(type(self.value(prof, "network.http.speculative-parallel-limit")), int)
+        self.assertIn("browser.startup.homepage", applied)  # absent ordinary seed still gets installed
+        self.assertIn("dom.security.https_only_mode", applied)  # absent protective seed too
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [])
+
+    def test_an_interrupted_seed_write_keeps_the_explanation_on_retry(self):
+        prof = self.make()
+        name = "privacy.query_stripping.strip_list"
+        self.set_pref(prof, name, "private-old-value")
+        save = prof.save_settings
+
+        def interrupt_final_save(settings):
+            if name in settings["seeded"]:
+                raise OSError("settings write interrupted")
+            save(settings)
+
+        with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaisesRegex(OSError, "interrupted"):
+            profile.prepare_for_launch(prof, {})
+        self.assertNotIn("private-old-value", prof.settings_path.read_text())
+        self.assertNotEqual(self.value(prof, name), "private-old-value")
+        # Replace the entire file, dropping even the launcher's comments.
+        paths.write_private_file(prof.path / "prefs.js", prefs.format_pref(name, "after-interruption"))
+        for _ in range(2):
+            self.assertEqual(profile.next_launch_prefs(prof, prof.load_settings())[name], "after-interruption")
+            report = [c.detail for c in doctor.check_seeds(prof) if c.name.endswith(name)]
+            self.assertEqual(len(report), 1)
+            self.assertIn("introduced", report[0])
+            self.assertNotIn(name, profile.prepare_for_launch(prof, {}))
+
+    def test_retry_preserves_a_later_edit_to_a_protection_first_introduced_without_conflict(self):
+        absent = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        conflict = "network.http.speculative-parallel-limit"
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                prof = self.make("mixed" if mixed else "fresh")
+                if mixed:
+                    self.set_pref(prof, conflict, 3)
+                save = prof.save_settings
+
+                def interrupt_final_save(settings, save=save):
+                    if absent in settings["seeded"]:
+                        raise OSError("final settings write interrupted")
+                    save(settings)
+
+                with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+                    profile.prepare_for_launch(prof, {})
+                self.assertIs(self.value(prof, absent), False)
+                self.set_pref(prof, absent, True)
+                self.assertIs(profile.next_launch_prefs(prof, prof.load_settings())[absent], True)
+                self.assertNotIn(absent, profile.prepare_for_launch(prof, {}))
+                self.assertIs(self.value(prof, absent), True)
+                self.assertFalse(any(row.name.endswith(absent) for row in doctor.check_seeds(prof)))
+                if mixed:
+                    (notice,) = [row for row in doctor.check_seeds(prof) if row.name.endswith(conflict)]
+                    self.assertIn("introduced", notice.detail)
+
+    def test_retry_preserves_a_legacy_profiles_default_change_warning(self):
+        conflict = "network.http.speculative-parallel-limit"
+        prof = self.seeded_before_384("+WebGLRendererConstant,+ScreenOrientation")
+        settings = prof.load_settings()
+        del settings["seeded"][conflict]
+        prof.save_settings(settings)
+        self.set_pref(prof, conflict, 3)
+
+        def warnings():
+            return [row.detail for row in doctor.check_seeds(prof) if row.name.endswith(self.OVERRIDES) and row.status == "warn"]
+
+        before = warnings()
+        self.assertEqual(len(before), 1)
+        save = prof.save_settings
+
+        def interrupt_final_save(settings):
+            if conflict in settings["seeded"]:
+                raise OSError("final settings write interrupted")
+            save(settings)
+
+        with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.assertEqual(self.value(prof, conflict), 0)
+        self.assertEqual(warnings(), before)
+        profile.prepare_for_launch(prof, {})
+        self.assertEqual(warnings(), before)
+
+    def test_provider_change_after_an_interrupted_checkpoint_keeps_the_new_queue(self):
+        prof = self.make()
+        name = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        save = prof.save_settings
+
+        def interrupt_final_save(settings):
+            if name in settings["seeded"]:
+                raise OSError("final settings write interrupted")
+            save(settings)
+
+        with mock.patch.object(prof, "save_settings", interrupt_final_save), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.set_pref(prof, name, True)
+        selected = profile.set_provider(prof, "proton-pass")
+        self.assertEqual(prof.load_settings()["pending_prefs"], selected["prefs"])
+        written = profile.prepare_for_launch(prof, {})
+        self.assertNotIn(name, written)
+        for key, value in selected["prefs"].items():
+            self.assertIn(key, written)
+            self.assertEqual(self.value(prof, key), value)
+        self.assertIs(self.value(prof, name), True)
+        self.assertEqual(prof.load_settings()["pending_prefs"], {})
+
+    def test_failure_before_prefs_replacement_retries_the_protective_seed(self):
+        prof = self.make()
+        name = "browser.newtabpage.activity-stream.showSponsoredTopSites"
+        target = prof.path / "prefs.js"
+        self.set_pref(prof, name, True)
+        replace = os.replace
+
+        def out_of_space(src, dst):
+            if dst == target:
+                raise OSError(errno.ENOSPC, "test volume full")
+            return replace(src, dst)
+
+        with mock.patch.object(os, "replace", out_of_space), self.assertRaises(OSError):
+            profile.prepare_for_launch(prof, {})
+        self.assertIs(self.value(prof, name), True)
+        (staged,) = prof.path.glob(".nulavio-prefs.pending-*")
+        self.assertEqual(staged.read_bytes(), b"")
+        report = [c.detail for c in doctor.check_seeds(prof) if c.name.endswith(name)]
+        self.assertEqual(len(report), 1)
+        self.assertIn("will replace", report[0])
+        self.assertIs(profile.next_launch_prefs(prof, prof.load_settings())[name], False)
+        self.assertIn(name, profile.prepare_for_launch(prof, {}))
+        self.assertIs(self.value(prof, name), False)
+        self.assertEqual(profile.prepare_for_launch(prof, {}), [])
+
+    def test_an_open_profile_and_an_explicit_pending_value_do_not_report_a_protective_write(self):
+        prof = self.make()
+        name = "network.http.speculative-parallel-limit"
+        self.set_pref(prof, name, 2)
+        with mock.patch.object(profile.Profile, "running_pid", return_value=4321):
+            self.assertEqual(doctor.check_seeds(prof), [])
+            with self.assertRaises(profile.ProfileInUse):
+                profile.prepare_for_launch(prof, {})
+        settings = prof.load_settings()
+        settings["pending_prefs"][name] = 4
+        prof.save_settings(settings)
+        self.assertEqual(doctor.check_seeds(prof), [])
+        self.assertEqual(profile.next_launch_prefs(prof, settings)[name], 4)
+        self.assertEqual(profile.prepare_for_launch(prof, {}).count(name), 1)
+        self.assertEqual(self.value(prof, name), 4)
+        self.assertEqual(doctor.check_seeds(prof), [])
 
     def test_the_history_is_the_baselines(self):
         data = json.loads((paths.config_dir() / "prefs" / "seed-history.json").read_text(encoding="utf-8"))
@@ -612,6 +835,7 @@ class ProfileTest(TempHome):
         no exec since (a fork server's child); an engine started from a command line was not."""
         lock = Path(self._tmp.name) / "lock"
         lock.touch()
+        os.utime(lock, (LOCK_FIXTURE_NOW - 120,) * 2)
         cmdline = b"\0".join(os.fsencode(arg) for arg in argv) + b"\0"
         real = Path.read_bytes
         real_readlink = os.readlink
@@ -631,8 +855,7 @@ class ProfileTest(TempHome):
             return real_stat(path, *args, **kwargs)
 
         with (
-            mock.patch.object(profile, "_started_after", return_value=True),
-            mock.patch.object(profile, "_start_time", return_value=time.time() - 60),
+            mock.patch.object(profile, "_start_time", return_value=LOCK_FIXTURE_NOW - 60),
             mock.patch.object(profile, "_forked_without_exec", return_value=forked),
             mock.patch.object(os, "readlink", readlink),
             mock.patch.object(os, "stat", stat),
@@ -696,6 +919,8 @@ class ProfileTest(TempHome):
         # This profile's lock names the process too, and is as recent: only the comparison of the folders as files
         # tells a link to this folder, or another spelling of it, from another profile's (#1074 review).
         (mine / "lock").symlink_to("127.0.0.1:+4242")
+        for folder in (mine, other):
+            os.utime(folder / "lock", (LOCK_FIXTURE_NOW,) * 2, follow_symlinks=False)
         (base / "alias").symlink_to(mine)
         engine = "/usr/lib64/nulavio/nulavio-bin"
         another = {
@@ -737,6 +962,7 @@ class ProfileTest(TempHome):
         third = base / "third"
         third.mkdir()
         (third / "lock").symlink_to("127.0.0.1:+5353")
+        os.utime(third / "lock", (LOCK_FIXTURE_NOW,) * 2, follow_symlinks=False)
         (base / "retargeted").symlink_to(third)
         installed = base / "my -contentproc build" / "nulavio-bin"
         installed.parent.mkdir()
@@ -792,7 +1018,7 @@ class ProfileTest(TempHome):
         stale = base / "stale"
         stale.mkdir()
         (stale / "lock").symlink_to("127.0.0.1:+4242")
-        made = time.time() - 3600  # an hour ago; the process started a minute ago
+        made = LOCK_FIXTURE_NOW - 3600  # an hour ago; the process started a minute ago
         os.utime(stale / "lock", (made, made), follow_symlinks=False)
         with self.subTest("another profile's stale lock"):
             self.assertFalse(self.later_process(engine, ["nulavio-bin", "--profile", str(stale)], mine))
@@ -802,6 +1028,8 @@ class ProfileTest(TempHome):
         elsewhere.mkdir()
         # Its own engine's lock, as recent: this profile's lock (the PID), read with that one's time, would pass.
         (elsewhere / "lock").symlink_to("127.0.0.1:+5353")
+        for folder in (mine, elsewhere):
+            os.utime(folder / "lock", (LOCK_FIXTURE_NOW,) * 2, follow_symlinks=False)
         alias = base / "alias"
         alias.symlink_to(elsewhere)
         real_samefile, real_fstat = os.path.samefile, os.fstat
@@ -834,7 +1062,7 @@ class ProfileTest(TempHome):
         # the wall clock's time, so after a step back a new one can be older than the one it replaces. One of the same
         # time, to the nanosecond, is another lock still (its inode): kept too, as any change.
         real_readlink = os.readlink
-        recent = time.time()
+        recent = LOCK_FIXTURE_NOW
         replacements = {
             "a stale lock that names it, replaced after its PID is read": (False, ("4242", made), ("5353", recent)),
             "a recent lock, replaced before its PID is read by a stale one": (True, ("5353", recent), ("4242", made)),
@@ -1814,6 +2042,43 @@ class MalformedInputTest(TempHome):
         self.assertIn("provider=?", out.splitlines()[0])
         self.assertIn("provider=builtin", out.splitlines()[2])
 
+    def test_a_line_feed_in_the_profile_path_is_escaped_only_for_display(self):
+        with mock.patch.dict(os.environ, locale_env(self.home / "a '\"\\dir\nnext")):
+            prof = profile.create("work")
+            path = str(prof.path)
+            shown = path.replace("\n", r"\n")
+            self.assertEqual(self.cli("profile", "path", "work"), (0, path + "\n", ""))
+            with self.subTest("profile list"):
+                code, out, said = self.cli("profile", "list")
+                self.assertEqual((code, said), (0, ""))
+                self.assertEqual(out.splitlines(), [f"{'work':16} provider={'builtin':12} {'stopped':8} {shown}"])
+
+            for argv, warning in (
+                (("setup", "--profile", "work"), f"profile 'work' already exists at {shown}"),
+                (
+                    ("profile", "delete", "work"),
+                    f"this permanently deletes {shown} (history, cookies, saved logins). Re-run with --yes",
+                ),
+            ):
+                with self.subTest(argv=argv):
+                    self.assertEqual(self.cli(*argv), (1, "", f"nulavio: {warning}\n"))
+                    self.assertTrue(prof.exists())
+
+            paths.write_private_file(prof.settings_path, '{"schema": 1, "provider": 5}')
+            detail = f"unreadable Nulavio settings in {prof.settings_path}: 'provider' is not a string"
+            for argv in (("profile", "list"), ("provider", "show", "--profile", "work")):
+                with self.subTest(argv=argv):
+                    code, _, said = self.cli(*argv)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(said.splitlines(), ["nulavio: " + detail.replace("\n", r"\n")])
+            with mock.patch.object(doctor, "run_all", side_effect=doctor.check_profiles):
+                code, report, said = self.cli("doctor", "--json")
+                self.assertEqual((code, said), (1, ""))
+                self.assertEqual([c["detail"] for c in json.loads(report) if c["name"] == "work settings"], [as_reported(detail)])
+                code, report, said = self.cli("doctor")
+                self.assertEqual((code, said), (1, ""))
+                self.assertIn("  ✗ work settings: " + as_reported(detail).replace("\n", r"\n"), report.splitlines())
+
     def test_a_native_messaging_manifest_of_another_shape_is_reported_and_doctor_goes_on(self):
         hosts = self.home / "native-messaging-hosts"
         hosts.mkdir(parents=True)
@@ -1894,7 +2159,7 @@ class MalformedInputTest(TempHome):
         settings.symlink_to(self.home / "nowhere.json")
         code, out, said = self.cli("profile", "list")
         self.assertEqual(code, 1, said)
-        self.assertOneLineError(said, "symlink", str(settings))
+        self.assertOneLineError(said, "symlink", str(settings).replace("\n", r"\n"))
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
     @without_libsodium
@@ -2268,7 +2533,8 @@ class MalformedInputTest(TempHome):
         self.assertRegex(details[("native-messaging", "\\xff.json")], "^unreadable manifest: ")
         for (area, name), detail in details.items():
             self.assertNotRegex(detail, "[\ud800-\udfff]", (area, name))
-            self.assertIn(f"{name}: {detail}", as_text)
+            row = f"{name}: {detail}"
+            self.assertIn(row.replace("\n", r"\n") if area in ("profile", "guard") else row, as_text)
 
     def test_doctor_escapes_each_lone_surrogate_on_its_own(self):
         # Review 1 of #975: two escaped bytes that are UTF-8 together (as a rule's text in guard-rules.json may hold)
@@ -2340,7 +2606,7 @@ class MalformedInputTest(TempHome):
         finally:
             os.chmod(locked, 0o700)
         self.assertEqual(code, 1, said)
-        self.assertOneLineError(said, f"refusing to use symlink: {meta}")
+        self.assertOneLineError(said, f"refusing to use symlink: {meta}".replace("\n", r"\n"))
         self.assertNotIn("settings.json", said)
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
@@ -2367,7 +2633,7 @@ class MalformedInputTest(TempHome):
         meta.symlink_to(self.home / "nowhere")
         code, out, said = self.cli("profile", "list")
         self.assertEqual(code, 1, said)
-        self.assertOneLineError(said, "symlink", str(meta))
+        self.assertOneLineError(said, "symlink", str(meta).replace("\n", r"\n"))
         self.assertEqual([line.split()[0] for line in out.splitlines()], ["other", "work"])
 
     def test_a_host_that_cannot_be_inspected_is_not_called_missing(self):

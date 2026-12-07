@@ -176,6 +176,7 @@ class AI {
   #contexts = new WeakMap(); // window -> Map<chipId, {kind, tabId, url, title, text, chars, truncated}>
   // How many times each window's items were taken (#678): an Include that began before a take keeps nothing.
   #takes = new WeakMap(); // window -> count
+  #latestInclude = new WeakMap(); // window -> latest page read
   // Assistant runs (UX5-C2): runId -> {win, kind, owner, handle, state, sent, steps, cutBy}. Events go
   // only to the pages of the run's window (the panel there); a run never starts in a private window.
   #runs = new Map();
@@ -655,7 +656,13 @@ class AI {
     // A message that starts while this one reads takes the window's items: this page was not for it, nor for
     // the next one, and no panel may be left to remove it (#678). It is kept only if no take came meanwhile.
     const takes = this.#takes.get(win) ?? 0;
-    const current = () => (this.#takes.get(win) ?? 0) === takes || fail("page-changed");
+    const include = {};
+    this.#latestInclude.set(win, include);
+    const current = () => {
+      if ((this.#takes.get(win) ?? 0) !== takes || this.#latestInclude.get(win) !== include) {
+        fail("page-changed");
+      }
+    };
     if (await this.workspaceAgent()) {
       fail("ai-workspace");
     }

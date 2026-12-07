@@ -45,6 +45,8 @@ class BaselineTest(unittest.TestCase):
             with self.subTest(pref=pref.name):
                 self.assertIn(pref.mode, prefs.VALID_MODES)
                 self.assertTrue(pref.category, "missing @category")
+                if pref.mode == "seed":
+                    self.assertIn(pref.meta.get("seed"), {"ordinary", "protective"})
                 self.assertGreater(len(pref.why), 20, "missing or too short @why")
 
     def test_no_protection_is_weakened(self):
@@ -78,6 +80,13 @@ class BaselineTest(unittest.TestCase):
             bad.write_text('// @mode sometimes\nuser_pref("a.b", true);\n')
             with self.assertRaises(prefs.PrefFileError):
                 prefs.parse_annotated(bad)
+
+    def test_gecko_saved_strings_have_literal_controls_and_escaped_line_endings(self):
+        value = 'a\tb\v\f\x08\x1c\x85\u2028\u2029"\\\r\nend'
+        raw = '"a\tb\v\f\x08\x1c\x85\u2028\u2029' + r'\"\\\r\nend"'
+        self.assertEqual(prefs.parse_user_prefs(f'user_pref("example", {raw});\r\n'), {"example": value})
+        with self.assertRaises(prefs.PrefFileError):
+            prefs.parse_value(raw)
 
     def test_format_roundtrip_and_escaping(self):
         line = prefs.format_pref("x.y", 'say "hi" \\ there')

@@ -2,7 +2,7 @@
 
 It follows docs/architecture/vault-and-unlock.md and is the executable spec the
 Android app (S11) must match. Keys stay in memory here; on a phone they sit
-under a hardware key released by biometrics, which `biometric` simulates.
+encrypted under a Keystore key with per-use authentication, which `biometric` simulates.
 """
 
 from __future__ import annotations

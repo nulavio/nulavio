@@ -3,7 +3,7 @@
 ## Principles
 
 - Security updates are never disabled to simplify development or testing.
-- No silent downgrades. The engine's profile-downgrade protection stays on (the launcher removes `MOZ_ALLOW_DOWNGRADE`).
+- No silent downgrades. The engine checks for a profile created by a newer version. The source launcher removes `MOZ_ALLOW_DOWNGRADE` from its child environment. The RPM and DEB entry points pass the session environment to the engine.
 - Every artefact Nulavio pins has a verifiable identity: a GPG key fingerprint, or a SHA-256 plus a Mozilla signature.
 - Pins other than the engine (actions, ruff, Gradle and the Companion's libraries, base images, extensions) are kept current by Dependabot and checked daily for known vulnerabilities: [dependency updates](../security/dependency-updates.md).
 

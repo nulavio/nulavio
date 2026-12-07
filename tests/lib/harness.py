@@ -397,18 +397,22 @@ class FixtureServer:
 
     def route(self, raw: str):
         path, _, qs = raw.partition("?")
-        query = dict(part.split("=", 1) for part in qs.split("&") if "=" in part)
+        query_fields = qs.split("&")
+        query = dict(part.split("=", 1) for part in query_fields if "=" in part)
         html = "text/html; charset=utf-8"
         if path.startswith("/page/"):
             name = path.rsplit("/", 1)[-1]
             # `frame=<address>`: the page holds a frame (#f) with that address, also when it is loaded again.
-            # Decoded once and kept as given (only escaped for the attribute). A given value that is not an http(s)
-            # address with a host, an empty one included, is a 404.
+            # Decoded once and kept as given (only escaped for the attribute). A bare key or a value without
+            # an http(s) address with a host and a valid port (if specified) is a 404.
+            if "frame" in query_fields:
+                return None, html, {}
             frame = ""
             if "frame" in query:
                 address = urllib.parse.unquote_plus(query["frame"])
                 try:
                     parts = urllib.parse.urlsplit(address)
+                    _ = parts.port  # urlsplit only checks the port when it is read.
                 except ValueError:
                     return None, html, {}
                 if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -785,11 +789,17 @@ class Session:
         return self.home / "data" / "profiles" / self.profile_name
 
     def prepare(self) -> list[str]:
+        # Gecko uses UTF-8 for the download directory. Recover the filesystem bytes first: under an ASCII locale,
+        # a UTF-8 name in TMPDIR reaches Python as surrogate escapes (#1016).
+        try:
+            download_dir = os.fsencode(self.downloads).decode("utf-8")
+        except UnicodeError as exc:
+            raise ValueError(f"browser.download.dir path is not valid UTF-8: {self.downloads!r}; check TMPDIR") from exc
         self.nulavio("setup", "--yes", "--profile", self.profile_name, *self.setup_args)
         dry = self.nulavio("run", "--dry-run", "--profile", self.profile_name, *self.run_args)
         command = engine_command(dry.stdout)
         prefs = dict(TEST_PREFS)
-        prefs["browser.download.dir"] = str(self.downloads)
+        prefs["browser.download.dir"] = download_dir
         lines = [f'user_pref("{k}", {self._js(v)});' for k, v in prefs.items()]
         with open(self.profile_dir / "user.js", "a", encoding="utf-8") as handle:
             handle.write("// test harness overlay (disposable profile only)\n" + "\n".join(lines) + "\n")

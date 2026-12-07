@@ -739,42 +739,61 @@ class ProfileChooserTest(unittest.TestCase):
             # As bytes: the process's own name need not be UTF-8; what follows it is ASCII (field 3 first).
             return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].decode("ascii").split()
 
-        def of_this_engine(pid: int) -> bool:
+        def of_this_engine(parent: int) -> bool:
             # Its parent, or the fork server's child's parent, up to this session's engine (#1074 review): a child
             # of another browser could be older than the lock.
             for _ in range(8):
-                pid = int(stat_fields(pid)[1])  # field 4, the parent
-                if pid == engine_pid:
+                if parent == engine_pid:
                     return True
-                if pid <= 1:
+                if parent <= 1:
                     return False
+                parent = int(stat_fields(parent)[1])  # field 4, the parent
             return False
 
-        def content_process(entry: Path) -> bool:
+        def content_start_ticks(entry: Path, retitled_only: bool) -> str | None:
             try:
+                fields = stat_fields(int(entry.name))
+                if fields[0] in {"Z", "X", "x"}:
+                    return None
                 exe = Path(os.readlink(entry / "exe")).name
-                argv = (entry / "cmdline").read_bytes().replace(b"\0", b" ").split()
-                return exe in profile.ENGINE_NAMES and b"-contentproc" in argv and of_this_engine(int(entry.name))
+                cmdline = (entry / "cmdline").read_bytes().rstrip(b"\0")
+                if retitled_only and b"\0" in cmdline:
+                    return None
+                argv = cmdline.replace(b"\0", b" ").split()
+                if exe in profile.ENGINE_NAMES and b"-contentproc" in argv and of_this_engine(int(fields[1])):
+                    return fields[19]  # field 22, the start ticks
             except (OSError, ValueError, IndexError):
-                return False  # gone since it was listed, or not ours
+                pass  # gone since it was listed, or not ours
+            return None
 
-        children = [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit() and content_process(entry)]
-        self.assertTrue(children, "the engine runs no content process")
-        self.assertEqual(readings(children[0], before()), (False, False), "a browser's child process")
-        self.assertTrue(Path(f"/proc/{children[0]}").exists(), "the content process ended while it was read")
+        def live_child_readings(retitled_only: bool = False) -> tuple[bool, bool] | None:
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                ticks = content_start_ticks(entry, retitled_only)
+                if ticks is None:
+                    continue
+                pid = int(entry.name)
+                result = readings(pid, before())
+                try:
+                    fields = stat_fields(pid)
+                    if fields[0] not in {"Z", "X", "x"} and fields[19] == ticks:
+                        return result
+                except (OSError, ValueError, IndexError):
+                    continue  # reaped between the two readers, or before the final stat
+            return None
+
+        self.assertEqual(
+            harness.wait_until(live_child_readings, timeout=10), (False, False), "a live browser child across both readings"
+        )
 
         # #1074 round 2: a fork server's child is retitled to one string, which must start with its own executable's
         # path for either reader to take it for a child. The fork server is on by default on Linux.
-        def retitled(pid: int) -> bool:
-            try:
-                return b"\0" not in Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0")
-            except OSError:
-                return False
-
-        forked = [pid for pid in children if retitled(pid)]
-        self.assertTrue(forked, "no fork server's child among the engine's content processes")
-        self.assertEqual(readings(forked[0], before()), (False, False), "a fork server's child")
-        self.assertTrue(Path(f"/proc/{forked[0]}").exists(), "the content process ended while it was read")
+        self.assertEqual(
+            harness.wait_until(lambda: live_child_readings(retitled_only=True), timeout=10),
+            (False, False),
+            "a live fork server child across both readings",
+        )
         other = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
@@ -952,6 +971,14 @@ class Keyboard:
         self.display = self.x.XOpenDisplay(display.encode())
         if not self.display:
             raise RuntimeError(f"no X display at {display}")
+
+    def clipboard_owner(self) -> int:
+        """Which window owns CLIPBOARD on this private display (zero before anything is copied)."""
+        self.x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.x.XInternAtom.restype = ctypes.c_ulong
+        self.x.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x.XGetSelectionOwner.restype = ctypes.c_ulong
+        return self.x.XGetSelectionOwner(self.display, self.x.XInternAtom(self.display, b"CLIPBOARD", 0))
 
     def windows(self) -> int:
         """How many top-level windows the display has."""
@@ -1240,6 +1267,74 @@ class StartupChooserTest(unittest.TestCase):
         self.assertEqual(sections(), [f"Path={path.name}", "[Profile0]"], "a profile was made outside the group")
         self.assertEqual(sorted(entry.name for entry in path.parent.iterdir()), folders, "a new profile folder was made")
         self.assertFalse(gone.exists(), "the deleted profile's folder was made again")
+
+    def test_copy_recovery_guide_from_unlock_and_from_a_plain_start(self):
+        """#1193: a regular file beside a disposable profile is enough to show the refusal on both surfaces."""
+        display, keyboard = self.private_display()
+        self.session.env.pop("MOZ_HEADLESS", None)
+        self.session.env.update(DISPLAY=display, GDK_BACKEND="x11")
+        m = self.session.start()
+        result = self.chrome(
+            m,
+            "const id = await P.create({name: 'Banco'});"
+            "await SPS.setShowProfileSelectorWindow(true);"
+            "return {id, path: (await SPS.getProfile(id)).path};",
+        )
+        self.assertIn("ok", result, result)
+        made = result["ok"]
+        path = Path(made["path"])
+        staging = path.with_name(path.name + ".plaintext-migrating")
+        staging.write_text("fixture")
+        base = m.chrome("return WebExtensionPolicy.getByID('shell@nulavio.net').getURL('vault/unlock.html');")
+        m.navigate(f"{base}?p={made['id']}")
+        self.assertTrue(harness.wait_until(lambda: m.execute("return document.body.dataset.state === 'error';")))
+        refusal = "return document.getElementById('status').textContent === browser.i18n.getMessage('err_staging_refused');"
+        self.assertTrue(m.execute(refusal))
+        focused = "return document.activeElement.matches('#recovery-guide button:focus-visible');"
+        keyboard.key("Tab")
+        self.assertTrue(m.execute(focused), "Tab did not focus the guide on the unlock page")
+        self.capture(display, "unlock-recovery-guide-focus")
+        self.assertTrue(m.execute("return document.activeElement.textContent === browser.i18n.getMessage('vaultCopyGuide');"))
+        self.assertEqual(keyboard.clipboard_owner(), 0, "showing the refusal or focusing the button wrote the clipboard")
+        keyboard.key("Return")
+        self.assertTrue(
+            harness.wait_until(
+                lambda: m.execute(
+                    "const feedback = document.querySelector('#recovery-guide [role=status]');"
+                    "return feedback.textContent === browser.i18n.getMessage('vaultGuideCopied');"
+                )
+            )
+        )
+        self.assertEqual(
+            m.chrome("return navigator.clipboard.readText();"),
+            "https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection",
+        )
+        self.assertTrue(m.execute(refusal), "copy feedback replaced the refusal")
+        self.session.stop()
+        plain = {k: v for k, v in self.session.env.items() if k != "MOZ_MARIONETTE"}
+        # The harness used -P. Let the first unnamed start register this group as the installation default.
+        ini = next(Path(plain["HOME"]).rglob("profiles.ini"))
+        self.assertIn("ShowSelector=1", ini.read_text())
+        first = self.plain_start(plain | {"MOZ_HEADLESS": "1"})
+        self.assertTrue(harness.wait_until(lambda: "Default=1" in ini.read_text(), timeout=60))
+        os.killpg(first.pid, signal.SIGTERM)
+        first.wait(30)
+        self.assertIn("ShowSelector=1", ini.read_text())
+
+        self.plain_start(plain)
+        cards = keyboard.drawn()
+        self.assertIsNotNone(cards, "the start-up chooser did not appear")
+        keyboard.key("Tab")  # Banco, the first card
+        keyboard.key("Return")
+        self.assertIsNotNone(keyboard.drawn(after=cards), "the refusal did not appear")
+        self.assertEqual(keyboard.clipboard_owner(), 0)
+        keyboard.key("Tab")  # from Back to the next control in the modal
+        self.assertEqual(keyboard.clipboard_owner(), 0)
+        keyboard.key("space")
+        self.assertTrue(harness.wait_until(keyboard.clipboard_owner), "the start-up chooser did not copy the guide")
+        self.capture(display, "startup-recovery-guide-copied")
+        self.assertFalse(self.session.processes_for(path), "copying launched the refused profile")
+        self.assertEqual(staging.read_text(), "fixture")
 
     def test_a_locked_profile_chosen_at_start_up_is_unlocked_and_started(self):
         m = self.session.start()

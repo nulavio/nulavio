@@ -36,7 +36,7 @@
   </picture>
 </p>
 
-Nulavio is an open-source desktop browser for Linux, built from Mozilla's signature-verified Firefox source. It blocks trackers from the first launch and ads once uBlock Origin has installed itself and loaded its lists, keeps each part of your life in its own profile and encrypts the profiles you protect. There is no telemetry and no Nulavio account, and on its own the browser contacts no Nulavio server.
+Nulavio is an open-source desktop browser for Linux, built from Mozilla's signature-verified Firefox source. The engine’s Strict tracking protection is active from the first launch. uBlock Origin installs itself and adds ad and tracker filtering once its lists are loaded. Nulavio keeps each part of your life in its own profile and encrypts the profiles you protect. There is no telemetry and no Nulavio account, and on its own the browser contacts no Nulavio server.
 
 ## Highlights
 
@@ -44,7 +44,7 @@ Nulavio is an open-source desktop browser for Linux, built from Mozilla's signat
 - **One profile for each part of your life.** Personal, work, banking and research profiles, each in its own browser instance with its own cookies, logins and extensions. Links from other apps and addresses you type open in the profile your rules say.
 - **Profiles encrypted on disk, and you hold the key.** A protected profile opens with its password, a recovery code or your desktop login. There is no master key, not even for Nulavio ([ADR 0006](docs/adr/0006-nulavio-vault.md)).
 - **You hear about changes made from outside.** Nulavio Guard compares each start with the last one: extensions, certificate authorities, security modules, protective settings, `user.js`. You keep each change, or undo it where Guard can; for `user.js` it shows you the file to fix.
-- **AI that goes only as far as you let it.** Connect Claude Code, Codex or any MCP client. Each agent works in a profile of its own, with the permissions you grant, an activity log and an emergency stop ([ADR 0007](docs/adr/0007-ai-bridge.md)).
+- **AI that goes only as far as you let it.** Connect Claude Code, Codex or any MCP client. By default each one works in an AI Workspace, a profile of its own, away from your logins; it reaches one of your profiles only if you give it that profile. You grant its permissions, can review its activity log and can use the emergency stop ([ADR 0007](docs/adr/0007-ai-bridge.md)).
 - **Also built in:** your password manager (Proton Pass, Bitwarden, KeePassXC or the browser's own), search suggestions only from the engines you allow, your choice of DNS, downloads that never start a program from the browser, links that open a page at a highlighted passage (with a clean version that drops tracking parameters; not in PDFs), split view (two tabs side by side, from the tab's menu; the address bar names the focused side's site), tab groups (named and coloured, never in the colours Nulavio keeps for its alerts; restored with the session), KDE Plasma and desktop portal integration, English and Portuguese.
 
 ## Status
@@ -90,10 +90,10 @@ The build itself runs in a disposable container limited to 16 GiB of memory and 
 
 ```sh
 git clone https://github.com/nulavio/nulavio.git && cd nulavio
-scripts/build/build_nulavio.sh 161.0
+scripts/build/build_nulavio.sh 161.0.1
 ```
 
-The script checks Mozilla's signed checksums before it builds anything, applies the [patch stack](browser/patches/series), and writes `nulavio-161.0.en-US.linux-x86_64.tar.xz`. Packaging, signing and the release rehearsal are described in [build](docs/architecture/build.md) and the [update policy](docs/architecture/update-policy.md).
+The script checks Mozilla's signed checksums before it builds anything, applies the [patch stack](browser/patches/series), and writes `nulavio-161.0.1.en-US.linux-x86_64.tar.xz`. Packaging, signing and the release rehearsal are described in [build](docs/architecture/build.md) and the [update policy](docs/architecture/update-policy.md).
 
 ### If you used the preview
 
