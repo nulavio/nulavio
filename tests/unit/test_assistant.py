@@ -1224,8 +1224,9 @@ class ShellContextTest(unittest.TestCase):
 
 
 # The panel itself (browser/shell/assistant/panel.js) on a fake DOM, with a fake browser whose item-list replies the
-# script can hold back: a reply the browser read before a Send reaches the panel after it (#739).
-PANEL_CHIPS = """
+# script can hold back: a reply the browser read before a Send reaches the panel after it (#739). PANEL_FAKES sets them
+# up; the scenarios that follow it import the panel.
+PANEL_FAKES = """
 // The assistant panel (browser/shell/assistant/panel.js) on a fake DOM just big enough for it, with a fake
 // browser whose item-list replies (assistantChips) the script can hold back until after a Send.
 process.on("unhandledRejection", e => {
@@ -1409,6 +1410,11 @@ const send = async (question, mode = "ask") => {
 };
 const finish = () => emit({ type: "done", runId: `run-${starts.length}`, answer: "Ok.", chars: 1, recipient: "Provedor" });
 const out = {};
+"""
+
+PANEL_CHIPS = (
+    PANEL_FAKES
+    + """
 
 // The panel opens with an item the browser kept: it shows it, and Send takes it (the fakes work).
 kept = [item("c1", "Primeira")];
@@ -2530,6 +2536,100 @@ out.olderError = { announcements: announced.length - announcementsBefore, checks
 
 console.log(JSON.stringify(out));
 """
+)
+
+# #671: an answer the Markdown renderer cannot take. With the real renderer, a line of 50000 ">" (it nested one quote per
+# ">", one call each, until the stack ran out); with "stub", a renderer that throws on the answer, for the panel's own
+# guard. Either way the conversation is drawn, the panel opens again, a run ends, and "Começar conversa nova" works.
+PANEL_DEEP_ANSWER = (
+    PANEL_FAKES
+    + """
+const kind = process.argv[2];
+const answer = kind === "stub" ? "BOOM: the renderer throws on this answer" : ">".repeat(50000) + " x";
+const errors = () => announced.filter(([level]) => level === "error").map(([, text]) => text);
+const quoteDepth = el => {
+  let depth = 0;
+  for (let at = el?.children.find(c => c instanceof El && c.tagName === "BLOCKQUOTE"); at;
+    at = at.children.find(c => c instanceof El && c.tagName === "BLOCKQUOTE")) {
+    depth++;
+  }
+  return depth;
+};
+const turn = question => ({ state: "done", question, answer, chars: 1, recipient });
+const turnAnswerBox = li => li?.children.find(c => c instanceof El && c.className === "assistant__turn-answer");
+$("answer-section").hidden = true; // as in panel.html
+$("thread-section").hidden = true;
+threadReply = { historyTurns: 1, historyChars: 30, recipient, turns: [turn("Primeira")] };
+await import(process.argv[1]);
+await idle();
+const box = turnAnswerBox($("thread").children[0]);
+out.open = { section: !$("thread-section").hidden, turns: $("thread").children.length, text: box?.textContent,
+  depth: quoteDepth(box), sendDisabled: $("send").disabled, errors: errors() };
+$("allow-profile").fire("click"); // the panel drawn again, as when it is opened again
+await idle();
+out.reopen = { turns: $("thread").children.length, text: turnAnswerBox($("thread").children[0])?.textContent,
+  errors: errors() };
+
+// Send, and the answer is another such answer: it is shown, and Send is Send again.
+await send("Segunda");
+out.sendRunning = { starts: starts.length, button: $("send").textContent };
+threadReply = { historyTurns: 2, historyChars: 60, recipient, turns: [turn("Primeira"), turn("Segunda")] };
+await emit({ type: "done", runId: `run-${starts.length}`, answer, chars: 1, recipient });
+out.done = { button: $("send").textContent, text: $("answer").textContent, depth: quoteDepth($("answer")),
+  turns: $("thread").children.length, errors: errors() };
+
+// The same answer cut by an error, then by a stop: what came is shown, and the run ends.
+await send("Terceira");
+await emit({ type: "delta", runId: `run-${starts.length}`, text: answer });
+await emit({ type: "error", runId: `run-${starts.length}`, code: "provider-timeout" });
+out.error = { button: $("send").textContent, text: $("answer").textContent };
+await send("Quarta");
+await emit({ type: "delta", runId: `run-${starts.length}`, text: answer });
+$("ask").fire("submit"); // "Parar"
+await emit({ type: "done", runId: `run-${starts.length}`, cancelled: true, sent: true });
+out.stopped = { button: $("send").textContent, text: $("answer").textContent };
+
+// "Começar conversa nova".
+threadReply = null;
+$("new-thread").fire("click");
+await idle();
+out.cleared = { sectionHidden: $("thread-section").hidden, turns: $("thread").children.length,
+  announced: announced.some(([, text]) => text === "assistantThreadCleared") };
+await send("Quinta");
+out.afterClear = { starts: starts.length, button: $("send").textContent };
+await finish();
+
+if (kind !== "stub") {
+  // The renderer itself: quotes up to its depth as before, and the text of an answer it cannot draw.
+  const { renderMarkdown } = await import(new URL("../lib/markdown.js", process.argv[1]));
+  const shallow = new El("div");
+  renderMarkdown(shallow, "> a\\n> > b\\n\\nc");
+  out.shallow = { depth: quoteDepth(shallow), text: shallow.textContent };
+  const make = document.createElement;
+  document.createElement = tag => {
+    if (tag === "p") {
+      throw new RangeError("too much recursion");
+    }
+    return make(tag);
+  };
+  const failed = new El("div");
+  renderMarkdown(failed, "Texto **forte**");
+  document.createElement = make;
+  out.fallback = { text: failed.textContent, children: failed.children.length };
+}
+console.log(JSON.stringify(out));
+"""
+)
+
+# A renderer that throws on the answer above, as the real one did on a deep quote (#671): the panel's own guard.
+THROWING_MARKDOWN = """
+export function renderMarkdown(container, text) {
+  if (String(text).startsWith("BOOM")) {
+    throw new RangeError("too much recursion");
+  }
+  container.textContent = String(text ?? "");
+}
+"""
 
 
 def shell_package(tmp: Path) -> Path:
@@ -2942,3 +3042,66 @@ class PanelChipsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@requires_node
+class PanelDeepAnswerTest(unittest.TestCase):
+    """#671: an answer the Markdown renderer could not take (a line of thousands of ">") broke the panel of that window:
+    the conversation was not drawn, the panel did not open again, and Send stayed "Parar". The renderer bounds quote
+    nesting and shows such an answer as text, and the panel survives a renderer that throws all the same."""
+
+    _out: dict | None = None
+
+    @classmethod
+    def _run(cls, kind: str) -> dict:
+        if cls._out is None:
+            cls._out = {}
+        if kind not in cls._out:
+            with tempfile.TemporaryDirectory() as tmp:
+                panel = shell_package(Path(tmp))
+                if kind == "stub":
+                    (Path(tmp) / "lib" / "markdown.js").write_text(THROWING_MARKDOWN)
+                done = subprocess.run(["node", "--input-type=module", "-e", PANEL_DEEP_ANSWER, panel.as_uri(), kind],
+                                      capture_output=True, text=True, timeout=60, check=False)  # fmt: skip
+            if done.returncode:
+                raise AssertionError(f"the panel script failed ({done.returncode}): {done.stderr[-2000:]}")
+            cls._out[kind] = json.loads(done.stdout)
+        return cls._out[kind]
+
+    def _the_panel_keeps_working(self, out: dict, text: str) -> None:
+        self.assertEqual(out["open"]["section"], True)  # the conversation is shown, with "Começar conversa nova"
+        self.assertEqual(out["open"]["turns"], 1)
+        self.assertEqual(out["open"]["text"], text)
+        self.assertFalse(out["open"]["sendDisabled"])
+        self.assertEqual(out["open"]["errors"], [])
+        self.assertEqual(out["reopen"], {"turns": 1, "text": text, "errors": []})
+        self.assertEqual(out["sendRunning"], {"starts": 1, "button": "assistantStop"})
+        self.assertEqual(out["done"]["button"], "assistantSend")
+        self.assertEqual(out["done"]["text"], text)
+        self.assertEqual(out["done"]["turns"], 1)  # the earlier turn above, the latest one below
+        self.assertEqual(out["done"]["errors"], [])
+        self.assertEqual(out["error"]["button"], "assistantSend")
+        self.assertEqual(out["error"]["text"], text)
+        self.assertEqual(out["stopped"]["button"], "assistantSend")
+        self.assertEqual(out["stopped"]["text"], text)
+        self.assertEqual(out["cleared"], {"sectionHidden": True, "turns": 0, "announced": True})
+        self.assertEqual(out["afterClear"], {"starts": 4, "button": "assistantStop"})
+
+    def test_a_deep_quote_is_drawn_capped_and_the_panel_keeps_working(self):
+        out = self._run("real")
+        # Eight quotes, then the rest of the line as it is: the ">" left over and the text.
+        self._the_panel_keeps_working(out, ">" * (50000 - 8) + " x")
+        self.assertEqual(out["open"]["depth"], 8)
+        self.assertEqual(out["done"]["depth"], 8)
+
+    def test_quotes_within_the_depth_are_drawn_as_before(self):
+        out = self._run("real")
+        self.assertEqual(out["shallow"], {"depth": 2, "text": "abc"})
+
+    def test_an_answer_the_renderer_cannot_draw_is_shown_as_text(self):
+        out = self._run("real")
+        self.assertEqual(out["fallback"], {"text": "Texto **forte**", "children": 0})
+
+    def test_the_panel_survives_a_renderer_that_throws(self):
+        out = self._run("stub")
+        self._the_panel_keeps_working(out, "BOOM: the renderer throws on this answer")
