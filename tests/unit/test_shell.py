@@ -534,7 +534,7 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         phone = self.assert_errortext_only_in("phone.js", ["readText", "failure"])
         self.assertIn('t("phoneMethodGone")', phone)
         self.assertIn('t("vaultGone")', phone)
-        unlock = self.assert_errortext_only_in("unlock.js", ["failureText", "unreadable"])
+        unlock = self.assert_errortext_only_in("unlock.js", ["showFailure", "unreadable"])
         self.assertIn('t("vaultMethodGone")', unlock)
         create = self.assert_errortext_only_in("create.js", ["failureText"])
         self.assertIn('t("vaultCreateGone")', create)
@@ -546,7 +546,9 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         start = unlock.index("const open = () =>")
         handler = unlock[start : unlock.index(";\n", start)]
         self.assertIn("browser.nulavioProfiles.switchTo(profileId)", handler)
-        refused = r'async e => setState\("error", await failureText\(e\), "error"\)'
+        self.assertIn('async function showFailure(e, state = "error")', unlock)
+        self.assertIn('setState(state, errorText(e), "error", e)', unlock)
+        refused = r"e => showFailure\(e\)"
         self.assertRegex(handler, r"\.then\(\s*closeSoon,\s*" + refused + r"\s*\)")
 
     def test_the_words_exist_in_both_languages_and_say_nothing_about_a_refreshed_list(self):
