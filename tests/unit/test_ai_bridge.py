@@ -375,7 +375,7 @@ class Approve(registry.Approver):
         self.places = []
         self.meanwhile = meanwhile  # what the user does while the prompt is open
 
-    def ask(self, agent, capability, target, place="", cancel=None):
+    def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
         self.asked.append((capability, target))
         self.places.append(place)
         if self.meanwhile:
@@ -1081,6 +1081,57 @@ class AuditTest(Home):
         self.assertEqual(denied.exception.decision.reason, "key-replaced")
         self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
 
+    def test_a_request_open_when_the_key_is_replaced_closes_as_expired_at_once(self):
+        """#817: Settings replaces the key while the request page is shown. The request closes as expired now, not
+        when it expires two minutes later, the session is refused as re-keyed (and closed), and nothing is kept."""
+        agent, _ = registry.add("rekeyed", "other", "assisted")
+        shown: list[dict] = []
+
+        def rotate_once_seen():
+            for _ in range(100):
+                pending = list(registry.requests_dir().glob("*.json"))
+                if pending:
+                    pending[0].with_suffix(".seen").touch()
+                    time.sleep(0.3)
+                    registry.rotate_token(agent["id"])
+                    return
+                time.sleep(0.05)
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=10, poll=0.05,
+                                            on_request=shown.append)  # fmt: skip
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver, key_sha256=agent["token_sha256"])
+        thread = threading.Thread(target=rotate_once_seen)
+        thread.start()
+        started = time.monotonic()
+        with mock.patch.object(tools.Bridge, "close") as close, self.assertRaises(tools.Denied) as denied:
+            bridge.require("submit_forms", "https://example.org/", checked=[])
+        elapsed = time.monotonic() - started
+        thread.join()
+        self.assertEqual(denied.exception.decision.reason, "key-replaced")
+        self.assertLess(elapsed, 3)  # well before its expiry
+        close.assert_called()
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])  # the page closes as expired
+        with self.assertRaises(registry.RegistryError):
+            registry.answer_request(shown[0]["id"], "once")  # an answer now is for no one
+        self.assertFalse(registry.get(agent["id"]).get("session_grants"))
+
+    def test_a_key_replaced_as_the_person_answers_keeps_no_answer_for_the_old_session(self):
+        """#817: an answer read in the same look as the key was replaced, or given before it: "allow until the agent
+        disconnects" is not kept for a session whose key is gone, and decide() itself refuses it as re-keyed."""
+        agent, _ = registry.add("answered", "other", "assisted")
+        old = agent["token_sha256"]
+        approver = Approve("session", meanwhile=lambda: registry.rotate_token(agent["id"]))
+        decision = registry.decide(agent["id"], "submit_forms", host="example.org", target="https://example.org",
+                                   session_id="s-1", approver=approver, key_sha256=old)  # fmt: skip
+        self.assertEqual((decision.allowed, decision.reason), (False, "key-replaced"))
+        self.assertFalse(registry.get(agent["id"]).get("session_grants"))
+        # Replaced before the question: no one is asked.
+        approver = Approve("once")
+        decision = registry.decide(agent["id"], "submit_forms", host="example.org", target="https://example.org",
+                                   session_id="s-1", approver=approver, key_sha256=old)  # fmt: skip
+        self.assertEqual((decision.allowed, decision.reason, approver.asked), (False, "key-replaced", []))
+
     def test_a_site_list_also_bounds_addresses_without_a_host(self):
         # "Only these sites": a file: address has no site, so it is not one of them; local_resources alone does not
         # open it for such an agent. Without a site list it stays what local_resources allows.
@@ -1609,7 +1660,7 @@ class AuditTest(Home):
         self.assertEqual((entry["capability"], entry["target"]), ("interact,submit_forms", "https://pay.example"))
 
         class FormsOnly(Approve):  # yes to submitting, no to the local network
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "once" if capability == "submit_forms" else "deny"
 
@@ -1731,7 +1782,7 @@ class AuditTest(Home):
 
     def test_the_activity_names_the_site_that_was_refused(self):
         class Answers(Approve):  # one answer for each question, in order
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return self.answer.pop(0)
 
@@ -2466,7 +2517,7 @@ class AuditTest(Home):
         # A page on this computer, local_resources on ask (an earlier answer "once" was for that call): nothing is
         # read of it, nor its held form dropped, before that question; the call asks as before #736.
         class Answers(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "local_resources" else "once"
 
@@ -4099,7 +4150,7 @@ class OpenProfileTest(Home):
         # A redirect, or a page after a click, can take a profile's tab to another of the agent's sites: the user's
         # signed-in session there is asked about for that site too (a navigation), or its address is not described.
         class PerSite(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if target == "https://bank.example" else "once"
 
@@ -4146,7 +4197,7 @@ class OpenProfileTest(Home):
                    "https://third.example": "https://bank.example/account"}  # fmt: skip
 
         class GoesOn(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 for tab, at in list(test.tabs.items()):
                     if target in goes_on and policy.origin(at) == target:
                         test.tabs[tab] = goes_on[target]
@@ -4366,7 +4417,7 @@ class OpenProfileTest(Home):
         registry.grant(agent["id"], "multiple_profiles", "ask")
 
         class SecondNo(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "multiple_profiles" else "once"
 
@@ -4575,7 +4626,7 @@ class OpenProfileTest(Home):
         registry.grant(agent["id"], "submit_forms", "ask")
 
         class NoToInteract(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "interact" else "session"
 
@@ -6936,11 +6987,13 @@ class AutonomyControlsTest(Home):
             ("cancel", lambda a: cancel.set()),
             ("stop", lambda a: registry.set_stopped(True)),
             ("pause", lambda a: registry.pause(a, True)),
+            ("rotate", registry.rotate_token),  # #817: the key the calling session holds was replaced
         )
         real_write = registry.paths.write_private_file
         for name, act in cases:
             with self.subTest(name):
                 agent, _ = registry.add("o", "other", "restricted")
+                key = agent["token_sha256"]
                 cancel.clear()
                 act(agent["id"])
                 written: list[str] = []
@@ -6953,7 +7006,8 @@ class AutonomyControlsTest(Home):
                 approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05,
                                                     on_request=shown.append)  # fmt: skip
                 with mock.patch.object(registry.paths, "write_private_file", write):
-                    self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
+                    self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel,
+                                                  key_sha256=key), "deny")  # fmt: skip
                 self.assertEqual((written, shown), ([], []))
                 registry.set_stopped(False)
 
