@@ -54,6 +54,9 @@ tests (#1113)
   23. Stubs.env() no longer checking that PATH finds each stand-in first (a ':' in TMPDIR splits the stand-ins' entry,
       and the host's podman, curl, sleep and aws would run), or no longer checking the apt stand-ins
   24. the stand-in podman splitting a mount at its first ':' instead of reading its target from the right
+tests (#1134)
+  25. Stubs.env() passing on BASH_ENV, ENV or an exported function (BASH_FUNC_*) from the shell that runs the tests:
+      a startup file or a `podman` function would run ahead of the stand-in
 """
 
 from __future__ import annotations
@@ -290,6 +293,27 @@ class StandInScriptTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"the stand-in .*/apt-bin/apt-get"):
             stubs.env()
 
+    def test_the_host_shells_startup_file_and_functions_do_not_reach_the_scripts(self):  # mutation 25
+        """#1134: `bash script.sh` reads BASH_ENV and imports the exported functions before the script runs, so either
+        could put another podman ahead of the stand-in. ENV (read by an interactive sh only) is left out as well."""
+        stubs = Stubs("nulavio-host-shell-")
+        self.addCleanup(stubs.close)
+        host = stubs.tmp / "host"
+        host.mkdir()
+        script(host / "podman", "#!/bin/sh\necho 'the host podman ran'\n")
+        (stubs.tmp / "startup").write_text(f"PATH={shlex.quote(str(host))}:/usr/bin:/bin\n", encoding="utf-8")
+        shell = {"BASH_ENV": str(stubs.tmp / "startup"), "ENV": str(stubs.tmp / "startup"),
+                 "BASH_FUNC_podman%%": "() {  echo 'the host podman ran'\n}"}  # fmt: skip
+        for name, value in shell.items():
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
+                stubs.log.write_text("")
+                env = stubs.env()
+                run = subprocess.run(["bash", "-c", "podman"], env=env, capture_output=True, text=True, timeout=30,
+                                     check=False)  # fmt: skip
+                self.assertNotIn("the host podman ran", run.stdout)
+                self.assertFalse(name in env, f"{name} reaches the scripts")
+                self.assertEqual(stubs.log.read_text(), '["podman"]\n', run.stderr)  # the stand-in ran
+
 
 class Stubs:
     """A temporary directory with stand-ins first on PATH and a log of the podman calls."""
@@ -312,7 +336,11 @@ class Stubs:
         self.log.touch()
 
     def env(self, **extra: str) -> dict[str, str]:
-        env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(self.log),
+        # Not the shell's startup files or exported functions (#1134): `bash script.sh` reads BASH_ENV and imports each
+        # BASH_FUNC_* before the script runs, so either could put another podman ahead of the stand-in.
+        shell = {name: value for name, value in os.environ.items()
+                 if not name.startswith("BASH_FUNC_") and name not in ("BASH_ENV", "ENV")}  # fmt: skip
+        env = {**shell, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(self.log),
                "STUB_APT_BIN": str(self.apt_bin), **extra}  # fmt: skip
         self.check_found_first(env["PATH"])
         return env
