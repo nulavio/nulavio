@@ -22,10 +22,15 @@ Steps:
 
 Only throwaway data is used. The report is printed as JSON, and saved with the
 popup captures and, at a failure, a picture of the X screen in --artifacts.
-A new report.json is saved through a temporary file in that folder, so an
-interruption leaves none or a whole one; a report.json already there is written
-in place, as before, and a write that an interruption ends is made again, so
-that it is left whole too (#1065). The printed report is whole either way.
+A new report.json is saved through a temporary file in that folder, published
+with a hard link, so an interruption leaves none or a whole one. A report.json
+already there, or a new one where that file or the link cannot be made, is
+written in place, as before, and a write that an interruption ends is made
+again (#1065). That write is not atomic: it can still leave a report.json that
+does not parse when an interruption ends every attempt, when the write made
+after one fails, when the disk fills up partway, or when the process is killed
+(SIGKILL, a SIGTERM left to its default) or the machine stops during it. The
+printed report is whole either way.
 """
 
 from __future__ import annotations
@@ -801,9 +806,10 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
 
     A report already there: written in place, exactly as main's Path.write_text did, so everything about that file
     stays (owner, group, mode, ACL, other extended attributes, SELinux label, hard links, a bind mount). That write is
-    not atomic, so one that an interruption ends is made again (write_existing, #1065): the report is left whole, and
-    the interruption is returned. A report that is not writable is refused by the kernel, as on main. Left as it is
-    (round 1): an entry that is not a regular file (a link, a folder, a FIFO): neither followed nor replaced.
+    not atomic, so one that an interruption ends is made again (write_existing, #1065), and the interruption is returned
+    once a write is whole; write_existing lists what can still leave the report partial. A report that is not writable
+    is refused by the kernel, as on main. Left as it is (round 1): an entry that is not a regular file (a link, a
+    folder, a FIFO): neither followed nor replaced.
 
     Every step goes through one descriptor of the folder, so a folder renamed meanwhile still gets the report and no
     stray temporary file (round 3).
@@ -921,14 +927,18 @@ WRITE_ATTEMPTS = 3  # in-place writes of one report, in all, when interruptions 
 
 def write_existing(folder: int, path: Path, data: bytes) -> BaseException | None:
     """Writes `data` into the report at `path` in place, as main's Path.write_text did (it makes the report when there is
-    none), so that an interruption cannot leave it partial (#1065).
+    none), so that one interruption does not leave it partial (#1065). It is not atomic, so the report can still be
+    left partial: see below.
 
     That write truncates the report before its data is in: an interruption (a Ctrl-C) in between left a report that
     does not parse. Here it does not end the write: the write is made again from the start, and the interruption is
     returned, for the caller to raise once the report is printed. A Ctrl-C is one signal, so the write made again
     is not interrupted by it. Only when each of WRITE_ATTEMPTS writes is interrupted is the first interruption raised,
     and the report can be left partial then. An error of a write made after an interruption raises that interruption
-    (the error is its cause), so the interruption is not lost. A first write that fails raises its error, as main."""
+    (the error is its cause), so the interruption is not lost, and the report can be left partial then too. A first
+    write that fails raises its error, as main. Nothing here helps against a full disk partway through a write, a
+    process that is killed (SIGKILL, a SIGTERM left to its default) or a machine that stops: each can leave a partial
+    report, as on main."""
     interrupted: BaseException | None = None
     for _ in range(WRITE_ATTEMPTS):
         try:
@@ -1310,9 +1320,10 @@ def main() -> int:
                     attempt(shutil.rmtree, runtime, True)
                 # Written on every way out, an exception included, so the uploaded artifacts always hold it; a file
                 # that cannot be written, or a write that an interruption ends, is said in the log, which shows the
-                # report either way (round 3 of #1044). A new report is written atomically, and one already there
-                # in place, as before, with an interrupted write made again: no report.json that does not parse is
-                # left (#1065).
+                # report either way (round 3 of #1044). A new report is written atomically where the folder takes a
+                # hard link, and one already there in place, as before, with an interrupted write made again: a Ctrl-C
+                # leaves no report.json that does not parse (#1065) unless it ends every attempt or the write made
+                # after it fails. A killed process, a full disk or a crash can still leave one (write_existing).
                 if args.artifacts is None:
                     report["report_write_error"] = "no artifacts folder: the temporary folder could not be found"
                 else:
