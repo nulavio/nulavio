@@ -116,12 +116,21 @@ def socket_tail(prefix: str, home: str = "") -> int:
     return len(os.fsencode("/".join(["", f"{prefix}12345678", *filter(None, [home]), AGENT_SOCKET])))
 
 
+def usable(base: str) -> bool:
+    """A folder the tests can write in and run a file from: the folder around a GnuPG home often holds a stand-in or a
+    shim the case runs (a /tmp mounted noexec would stop those where TMPDIR did not)."""
+    try:
+        return os.access(base, os.W_OK | os.X_OK) and not os.statvfs(base).f_flag & getattr(os, "ST_NOEXEC", 0)
+    except OSError:
+        return False
+
+
 def gnupg_base(prefix: str, home: str = "") -> str | None:
     """The `dir` for a folder made with `prefix` that holds a GnuPG home at `home` below it (#1134): TMPDIR when it leaves
-    room for the agent's socket path, else /tmp. None (TMPDIR, as before) where neither leaves room or can be written:
+    room for the agent's socket path, else /tmp. None (TMPDIR, as before) where neither leaves room or is usable():
     then gpg says why, a failure and not a skip."""
     for base in short_bases(socket_tail(prefix, home)):
-        if os.access(base, os.W_OK | os.X_OK):
+        if usable(base):
             return base
     return None
 

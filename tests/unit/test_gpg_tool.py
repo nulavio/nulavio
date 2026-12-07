@@ -257,6 +257,7 @@ GNUPG_FOLDERS = {
     "test_release_manifest.py": 2,
     "test_site.py": 1,
     "test_release_script_protections.py": 2,
+    "test_ai_review.py": 1,
 }
 
 
@@ -306,6 +307,24 @@ class GnupgFolderTest(unittest.TestCase):
         short = self.long_tmpdir(1, "/tmp")
         with mock.patch.object(tempfile, "tempdir", short), mock.patch.object(os, "access", lambda path, mode: path != short):
             self.assertEqual(gpg_tool.gnupg_base("nv-", "gnupg"), "/tmp")
+
+    def test_a_tmp_mounted_noexec_is_not_where_a_long_tmpdir_moves_to(self):
+        """The folder around a home holds stand-ins and shims the cases run: under a long TMPDIR that can run them, a
+        /tmp mounted noexec would stop them where they passed before. Then the folder stays under TMPDIR, as before."""
+        long = self.long_tmpdir(80)
+        real = os.statvfs
+
+        def statvfs(path):
+            found = real(path)
+            if path != "/tmp":
+                return found
+            return os.statvfs_result((*found[:8], found.f_flag | os.ST_NOEXEC, *found[9:]))
+
+        with mock.patch.object(tempfile, "tempdir", long):
+            self.assertEqual(gpg_tool.gnupg_base("nv-", "gnupg"), "/tmp")
+            with mock.patch.object(os, "statvfs", statvfs):
+                self.assertFalse(gpg_tool.usable("/tmp"))
+                self.assertIsNone(gpg_tool.gnupg_base("nv-", "gnupg"))
 
     def test_the_gnupg_fixtures_take_their_folder_from_the_helper(self):
         """Not vacuous: each file #1134 lists still makes its GnuPG folders through the helper."""
