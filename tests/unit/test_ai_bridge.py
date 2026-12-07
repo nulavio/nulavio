@@ -2263,6 +2263,175 @@ class AuditTest(Home):
                     bridge.call("click", {"tab": "t1", "element": "e1"})
                 self.assertEqual("other.example" in hosts, looked, hosts)
 
+    # #754: navigate, tab_new and a click's link looked their destination's host up on this computer before
+    # _refuse_blocked and require_url refused it, with navigate blocked or for a host outside the agent's sites.
+    DESTINATION = "https://other.example/next"
+    DESTINATION_CASES = (
+        # (grants, sites, looked up, refusal: capability, reason). Restricted blocks local_resources, and the resolver
+        # says other.example is on this computer: a host looked up is refused for that, one not looked up for navigate.
+        ((("navigate", "block"),), None, False, "navigate", "grant"),
+        ((), ["example.org"], False, "navigate", "out-of-scope"),
+        ((), None, True, "local_resources", "preset:restricted"),
+    )
+
+    @staticmethod
+    def resolver(hosts: list[str]):
+        """A patch of this computer's lookup that lists the hosts looked up; other.example resolves to it."""
+        return mock.patch.object(policy, "_resolves_locally", side_effect=lambda h: hosts.append(h) or h == "other.example")
+
+    def destination_bridge(self, level, grants=(), sites=None):
+        agent, _ = registry.add(f"dest-{len(registry.load()['agents'])}", "other", level)
+        for name, mode in grants:
+            registry.grant(agent["id"], name, mode)
+        if sites:
+            registry.set_domains(agent["id"], sites)
+        return tools.Bridge(agent["id"], "s-1", approver=Approve("deny"))
+
+    def assert_destination_refused(self, result, bridge, hosts, looked, capability, reason):
+        self.assertTrue(result["isError"], result)
+        self.assertEqual("other.example" in hosts, looked, hosts)
+        self.assertEqual(bridge.approver.asked, [])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]), (capability, reason))  # the last checked
+
+    def test_a_destination_is_looked_up_only_when_navigate_can_go_there(self):
+        for tool in ("navigate", "tab_new"):
+            for grants, sites, looked, capability, reason in self.DESTINATION_CASES:
+                with self.subTest(tool=tool, grants=grants, sites=sites):
+                    bridge = self.destination_bridge("restricted", grants, sites)
+                    hosts: list[str] = []
+                    arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                    with (
+                        self.resolver(hosts),
+                        mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                        mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                    ):
+                        result = bridge.call(tool, arguments)
+                    self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+                    self.assertEqual(hosts, ["other.example"] if looked else [])  # looked up once, or not at all
+
+    def test_a_links_host_is_looked_up_only_when_navigate_can_go_there(self):
+        # interact allowed: no question before the link, so the look before it (#748) refuses nothing, and the
+        # click's own check of the link (require_url) is what refuses it.
+        for grants, sites, looked, capability, reason in self.DESTINATION_CASES:
+            with self.subTest(grants=grants, sites=sites):
+                bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                        grants=(("interact", "allow"), *grants))  # fmt: skip
+                if sites:
+                    registry.set_domains(bridge.agent_id, sites)
+                hosts: list[str] = []
+                with self.resolver(hosts):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_destination_not_looked_up_is_looked_up_once_navigate_is_allowed(self):
+        # navigate blocked when the destination was classified, allowed by the time decide() checks it (the user
+        # changed it meanwhile): what it needs on this computer is still checked, from a lookup made then. For each
+        # caller of require_url: navigate and tab_new hand it the address they classified, a click's link is
+        # classified there (as navigate's destination in a profile's tab is).
+        address = tools.Bridge._address
+
+        def unblocked_meanwhile(self_, url, **kwargs):
+            target, resolved = address(self_, url, **kwargs)
+            if not resolved:
+                registry.grant(self_.agent_id, "navigate", "allow")
+            return target, resolved
+
+        for tool in ("navigate", "tab_new", "click"):
+            with self.subTest(tool=tool):
+                hosts: list[str] = []
+                if tool == "click":
+                    bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                            grants=(("interact", "allow"), ("navigate", "block")))  # fmt: skip
+                    arguments = {"tab": "t1", "element": "e1"}
+                    went = contextlib.nullcontext()
+                else:
+                    bridge, done = self.destination_bridge("restricted", (("navigate", "block"),)), []
+                    arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                    went = contextlib.ExitStack()
+                    went.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART))
+                    went.enter_context(mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")))
+                with self.resolver(hosts), mock.patch.object(tools.Bridge, "_address", unblocked_meanwhile), went:
+                    result = bridge.call(tool, arguments)
+                self.assert_destination_refused(result, bridge, hosts, True, "local_resources", "preset:restricted")
+                self.assertEqual(hosts.count("other.example"), 1, hosts)  # looked up once (a click: the tab's too)
+                self.assertNotIn("input.performActions", done)
+
+    def test_the_lookup_once_navigate_is_allowed_is_made_whatever_navigate_is_by_then(self):
+        # As above, and navigate blocked again (or the site removed again) between decide() allowing it and the lookup
+        # made then: that lookup is made all the same (require_url's always=True), so a name on this computer is still
+        # refused for local_resources rather than opened with nothing more checked (outside the sites, decide() refuses
+        # it for that).
+        address = tools.Bridge._address
+
+        def navigate(mode):
+            return lambda agent: registry.grant(agent, "navigate", mode)
+
+        def sites(*domains):
+            return lambda agent: registry.set_domains(agent, list(domains))
+
+        changes = {
+            "block": (navigate("allow"), navigate("block"), "preset:restricted"),
+            "sites": (sites("example.org", "other.example"), sites("example.org"), "out-of-scope"),
+        }
+        for change, (lifted, back, reason) in changes.items():
+
+            def lifted_then_back(self_, url, *, always=False, lifted=lifted, back=back, **kwargs):
+                if always:
+                    back(self_.agent_id)  # after decide() allowed navigate, before the lookup made then
+                target, resolved = address(self_, url, always=always, **kwargs)
+                if not resolved:
+                    lifted(self_.agent_id)
+                return target, resolved
+
+            for tool in ("navigate", "tab_new", "click"):
+                with self.subTest(change=change, tool=tool):
+                    hosts: list[str] = []
+                    grants = (("navigate", "block"),) if change == "block" else ()
+                    if tool == "click":
+                        bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                                grants=(("interact", "allow"), *grants))  # fmt: skip
+                        arguments = {"tab": "t1", "element": "e1"}
+                        went = contextlib.nullcontext()
+                    else:
+                        bridge, done = self.destination_bridge("restricted", grants), []
+                        arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                        went = contextlib.ExitStack()
+                        went.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART))
+                        went.enter_context(mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")))
+                    if change == "sites":
+                        registry.set_domains(bridge.agent_id, ["example.org"])
+                    with self.resolver(hosts), mock.patch.object(tools.Bridge, "_address", lifted_then_back), went:
+                        result = bridge.call(tool, arguments)
+                    self.assert_destination_refused(result, bridge, hosts, True, "local_resources", reason)
+                    self.assertEqual(hosts.count("other.example"), 1, hosts)
+                    self.assertNotIn("input.performActions", done)
+
+    def test_an_address_agents_never_go_to_is_refused_as_before_whatever_navigate_is(self):
+        # Classified before the lookup is decided: the same tool error with navigate blocked, outside the sites or
+        # neither, and nothing looked up.
+        for url, message in (
+            ("https://a%41.example/", "addresses with an encoded host are not opened"),
+            ("https://u:p@other.example/", "addresses with a user name or password are not opened"),
+            ("javascript:alert(1)", "javascript: addresses are not opened"),
+        ):
+            for tool in ("navigate", "tab_new"):
+                for grants, sites, *_ in self.DESTINATION_CASES:
+                    with self.subTest(url=url[:30], tool=tool, grants=grants, sites=sites):
+                        bridge = self.destination_bridge("restricted", grants, sites)
+                        hosts: list[str] = []
+                        arguments = {"url": url, **({"tab": "t1"} if tool == "navigate" else {})}
+                        with (
+                            self.resolver(hosts),
+                            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                        ):
+                            result = bridge.call(tool, arguments)
+                        self.assertTrue(result["isError"], result)
+                        self.assertIn(message, result["content"][0]["text"])
+                        self.assertEqual((hosts, bridge.approver.asked), ([], []))
+
     def test_the_look_has_one_time_budget_for_all_the_documents(self):
         # Documents that do not answer: the look stops at its budget, not after each of them, and the call goes on
         # as before (asked, then settled after the question).
