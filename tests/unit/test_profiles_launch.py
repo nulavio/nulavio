@@ -679,6 +679,27 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-staging-unproven-headline", "password": False}], case)
 
+    def test_a_bidi_control_in_the_entry_s_path_is_shown_written_out_never_as_a_live_control(self):
+        """#1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), drawn as it is,
+        draws the rest of the path, `.plaintext-migrating` too, reversed, and a person looks for another name. Both
+        notices that name the entry (`$entry`) get it written out as `\\u202e`, the path otherwise as it is; Fluent puts it
+        into the sentence with its own isolation, which the chooser leaves on (it never sets useIsolating)."""
+        bidi = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+        for name, kind in (("staged_file_bidi", "staging-refused"), ("staged_folder_unproven_bidi", "staging-unproven")):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["dialogs"], [{"headline": f"nulavio-chooser-{kind}-headline", "password": False}], case)
+                entries = [f["args"]["entry"] for f in case["formatted"] if f["id"] == f"nulavio-chooser-{kind}"]
+                self.assertEqual(entries, ["/home/me/data\\u202eatad/other.plaintext-migrating"], case)
+                self.assertEqual([c for c in entries[0] if c in bidi], [], entries)
+        # A path with none is given as it is.
+        case = self.cases["staged_file"]
+        entries = [f["args"]["entry"] for f in case["formatted"] if f["id"] == "nulavio-chooser-staging-refused"]
+        self.assertEqual(entries, ["/profiles/other.plaintext-migrating"], case)
+        chooser = CHOOSER.read_text(encoding="utf-8")
+        self.assertNotIn("useIsolating", chooser)
+        self.assertIn("{ entry: visiblePath(entry) }", chooser)
+
     def test_every_notice_dialog_is_described_by_its_text_in_both_locales(self):
         """#1146: a notice's text is in the dialog before it opens, so its live region announces nothing, and focus goes
         to "Back": a screen reader that reads the dialog's name and the focused control would not read it. Every notice

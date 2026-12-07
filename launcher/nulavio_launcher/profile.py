@@ -555,10 +555,16 @@ def refused_folders() -> list[Path]:
     return sorted(found)
 
 
+# The bidi formatting controls: the marks (U+061C, U+200E, U+200F), the embeddings and overrides (U+202A-U+202E) and
+# the isolates (U+2066-U+2069), the set the Shell's lib/names.js removes from a name put into a sentence (#796).
+_BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
 def shell_quoted(path: Path) -> str:
     """The path as bash reads it back, in one line: `$'...'` turns `\\n` into the line feed again. A plain repr pasted
     into a shell is a different path, with a backslash and an `n` (#1056 review, round 2). One line also for
-    str.splitlines(), which ends a line at U+0085, U+2028 and U+2029 too (#1078)."""
+    str.splitlines(), which ends a line at U+0085, U+2028 and U+2029 too (#1078). And drawn in the order bash reads it:
+    a bidi formatting control in it is written as its bytes too (#1164)."""
     out = []
     for char in str(path):
         code = ord(char)
@@ -570,9 +576,11 @@ def shell_quoted(path: Path) -> str:
             out.append(f"\\x{code:02x}")
         elif 0xDC80 <= code <= 0xDCFF:  # a byte that is not UTF-8, kept by the file system encoding
             out.append(f"\\x{code - 0xDC00:02x}")
-        elif char in "\x85\u2028\u2029":
+        elif char in "\x85\u2028\u2029" or char in _BIDI_CONTROLS:
             # Lines for str.splitlines(), as \n and the C0 separators above are: written as their UTF-8 bytes, which
-            # bash puts back whatever its locale, so that the message stays one line for every reader (#1078).
+            # bash puts back whatever its locale, so that the message stays one line for every reader (#1078). The
+            # same for a bidi control, which a terminal or a viewer that renders bidi text would obey: the rest of the
+            # path, its last name too, drawn in another order than the one bash reads (#1164).
             out.append("".join(f"\\x{byte:02x}" for byte in char.encode("utf-8")))
         else:
             out.append(char)

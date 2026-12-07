@@ -242,6 +242,20 @@ def _unenterable(prof) -> str | None:
     return None
 
 
+def _unenterable_meta(prof) -> str | None:
+    """The profile's nulavio/ folder, quoted as bash reads it back, when it is a folder whose mode does not let its
+    owner enter it (0600, 0400), else None (#1302). Asked once the profile's folder can be entered. Its own entry, as
+    doctor looks at it: a link or a file there is not told to be chmod-ed, which through a link would change the
+    folder it leads to; it goes on to what `_run` says of it today."""
+    try:
+        st = prof.meta_dir.lstat()
+    except OSError:
+        return None
+    if stat.S_ISDIR(st.st_mode) and not st.st_mode & stat.S_IXUSR:
+        return profile.shell_quoted(prof.meta_dir)
+    return None
+
+
 def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None) -> int:
     """Prepare the profile, audit it and start the engine on it. `box`: a protected profile's container, whose folder
     is looked at once more right before the engine is started (#1013)."""
@@ -250,6 +264,11 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
         # Before anything in it is looked at: Python 3.12's exists() raises there, and newer ones would call the
         # folder missing (#1294). A protected profile comes here unlocked, its volume mounted over the 0500 folder.
         _err(f"{quoted}: this profile folder cannot be entered, so it cannot be started; run `chmod 0700 {quoted}`")
+        return 1
+    quoted = _unenterable_meta(prof)
+    if quoted:
+        # The same one level down: exists() below reads nulavio/settings.json (#1302).
+        _err(f"{quoted}: this profile's nulavio folder cannot be entered, so it cannot be started; run `chmod 0700 {quoted}`")
         return 1
     if not prof.exists():
         _err(f"profile '{prof.name}' does not exist yet; run `nulavio setup` first")
