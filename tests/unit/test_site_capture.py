@@ -463,6 +463,41 @@ class LeftOutReasonTest(unittest.TestCase):
 
 @requires_pillow
 class SceneStillsTest(unittest.TestCase):
+    def test_each_cut_records_the_digest_of_the_checked_webm(self):
+        import scene_stills
+
+        clips = scene_stills.CLIPS
+        key = "profile-opens-pt-BR"
+        record = json.loads((clips / "manifest.json").read_bytes())
+        clip = record["recordings"][key]
+        record["recordings"] = {key: clip}
+        webm = f"{key}.webm"
+        digest = next(f["sha256"] for f in clip["files"] if f["file"] == webm)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            frames = root / "frames" / key
+            frames.mkdir(parents=True)
+            timeline = {
+                "schema": 1, "scene": clip["scene"], "locale": clip["locale"], "captured": clip["capture"]["utc"],
+                "script_blob": clip["capture"]["script_blob"], "buildid": clip["capture"]["buildid"],
+                "scale": clip["scale"], "frames": [{"t": 0, "file": "0000.png"}], "poster": "0000.png", "cursor": [],
+            }  # fmt: skip
+            (frames / "timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
+            (frames / "0000.png").write_bytes(png(*clip["captured_px"]))
+            (root / "manifest.json").write_text(json.dumps(record), encoding="utf-8")
+            (root / webm).write_bytes((clips / webm).read_bytes())
+            with unittest.mock.patch.object(scene_stills, "CLIPS", root):
+                self.assertEqual(scene_stills.main([str(frames.parent)]), 0)
+                saved = (root / "stills.json").read_bytes()
+                stills = json.loads(saved)["stills"]
+                self.assertEqual(set(stills), {f"{key}-{suffix}.webp" for suffix in ("still", "still-narrow", "detail")})
+                for entry in stills.values():
+                    self.assertEqual(entry.get("source_webm_sha256"), digest)
+                (root / webm).write_bytes((clips / "profile-opens-en-US.webm").read_bytes())
+                with self.assertRaisesRegex(SystemExit, key):
+                    scene_stills.main([str(frames.parent)])
+                self.assertEqual((root / "stills.json").read_bytes(), saved)
+
     def test_a_frame_of_another_size_or_a_rectangle_outside_it_is_refused(self):
         import scene_stills
 
