@@ -1170,11 +1170,16 @@ def _start_migration(path: Path, root: Path) -> bytes:
     if any(root.iterdir()):
         raise StorageError("exists", str(root))
     try:
-        operation = sodium.random_bytes(16).hex().encode("ascii")
+        # The ID and the inode of P, which the rename and a power cut keep: the records are copied with the folders (a
+        # backup restored with its attributes), so they alone would also vouch for a copy of the staged folder put back
+        # beside a newer volume, which the undo then deleted (#1206 review). Not st_dev: Btrfs may change it after a reboot.
+        operation = sodium.random_bytes(16).hex().encode("ascii") + b":" + str(os.lstat(path).st_ino).encode("ascii")
         for folder in (root, path):
             try:
                 os.setxattr(folder, MIGRATION_ATTR, operation, follow_symlinks=False)
             except OSError as exc:
+                if exc.errno == errno.ENOTSUP:  # said as the file system's limit, not as a failed volume (#1206 review)
+                    raise StorageError("attributes-unsupported", f"{folder}: {exc.strerror}") from None
                 raise StorageError("storage-failed", f"could not record the protection on {folder}: {exc.strerror}") from None
             _fsync_dir(folder)
         _fsync_dir(path.parent)
@@ -1256,13 +1261,20 @@ def _migration_id(folder: Path) -> bytes | None:
         if exc.errno in (errno.ENOENT, errno.ENODATA, errno.ENOTSUP):
             return None
         raise StorageError("storage-failed", f"could not check the protection on {folder}: {exc.strerror}") from None
-    return value if re.fullmatch(b"[a-f0-9]{32}", value) else None
+    return value if re.fullmatch(b"[a-f0-9]{32}:[0-9]{1,20}", value) else None
 
 
 def _require_migration(staging: Path, root: Path) -> bytes:
+    """The two records, equal, and naming the staged folder itself: a copy of it (a restore) has another inode."""
     operation = _migration_id(staging)
     if operation is None or _migration_id(root) != operation:
         raise UnsafeStaging("a folder without matching protection records", staging)
+    try:
+        inode = os.lstat(staging).st_ino
+    except OSError as exc:
+        raise StorageError("storage-failed", f"{staging.name} cannot be looked up ({type(exc).__name__})") from None
+    if operation.split(b":")[1] != str(inode).encode("ascii"):
+        raise UnsafeStaging("a folder whose protection records were made on another folder", staging)
     return operation
 
 
@@ -1536,8 +1548,20 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
             except BaseException:
                 _undo(path, staging)
                 raise
-            # Once the receipt can be visible, only recovery may decide the outcome.
-            _mark_complete(container.root, operation)
+            try:
+                _mark_complete(container.root, operation)
+            except BaseException:
+                # Until the receipt is in place (the sync, its temporary file), a stop or a failure is undone at once,
+                # as before (#1206 review), which also clears a new computer-login entry (vault.cli._entry_unused). Once
+                # it can be visible, only recovery may decide the outcome; one that cannot be looked up is not taken for
+                # none.
+                try:
+                    published = _present(container.root / MIGRATED)
+                except StorageError:
+                    published = True
+                if not published:
+                    _undo(path, staging)
+                raise
             _finish_migration(staging, container.root)
     finally:
         _release(path, fd)

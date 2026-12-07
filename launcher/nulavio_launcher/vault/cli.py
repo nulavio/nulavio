@@ -41,6 +41,10 @@ MESSAGES = {
     "open, and nothing was changed. Close the profile's windows, then use it again",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
+    # A file system without user extended attributes, where a protection cannot record its progress (storage, #1181):
+    # said as that, never as a failed volume (#1206 review).
+    "attributes-unsupported": "the profile's folder is on a file system that cannot store extended attributes, which "
+    "protecting a profile in place needs to record its progress; nothing was changed",
     # What is at P.plaintext-migrating is not taken for a protection's set-aside files (storage.UnsafeStaging, #1032): said with
     # that entry and what it is (#1069), never as it stands here: refusal() fills it in.
     # Minimal and safe (#1131 review, round 2): every recipe for the interrupted case (try again after unmounting it,

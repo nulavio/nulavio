@@ -1146,6 +1146,23 @@ class VaultFolderTest(StorageCase):
         profiles.unlock(prof, keyring=keyring).lock()
         profiles.lock(prof)
 
+    def test_a_protection_stopped_before_its_receipt_takes_back_its_computer_login_entry(self):
+        # #1206 review: a SIGTERM during the sync before the receipt left the key file for a later undo, so the entry
+        # was kept (_entry_unused), and that undo deleted the key file: an entry left that opens nothing. Undone at
+        # once again, the key file goes before the entry is looked at.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        (prof.path / "prefs.js").write_text(MARKER)
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(storage.os, "sync", side_effect=storage._Interrupted("SIGTERM")),
+            self.assertRaises(storage._Interrupted),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(keyring.items, {})
+        self.assertFalse(storage.Container(prof.path).root.exists())
+        self.assertEqual((prof.path / "prefs.js").read_text(), MARKER)
+
     def test_lock_on_exit_with_the_vault_folder_refused_watches_no_other_file_system_mounted_at_p(self):
         # A plain profile whose folder is the root of another FUSE mount (SSHFS), with a dangling P.vault beside it:
         # the watcher would unmount that file system once the browser exits. Only this profile's volume is watched.
@@ -4476,7 +4493,15 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertRaises(storage.StorageError) as ctx,
             ):
                 storage.encrypt_existing(path, vault)
-            self.assertEqual(ctx.exception.code, "storage-failed")
+            # Said as the file system's limit, with nothing changed: "storage-failed" read as a volume that could not be
+            # opened, and the person was not told why every attempt failed (#1206 review).
+            self.assertEqual(ctx.exception.code, "attributes-unsupported")
+            said = vault_cli.refusal(ctx.exception, "fallback")
+            self.assertIn("extended attributes", said)
+            self.assertIn("nothing was changed", said)
+            for locale in ("en", "pt_BR"):
+                messages = json.loads((ROOT / "browser/shell/_locales" / locale / "messages.json").read_text("utf-8"))
+                self.assertIn("err_attributes_unsupported", messages, locale)
             self.assertEqual(len(list(path.iterdir())), 10)
             self.assertFalse(self.staging(path).exists())
             self.assertFalse(box.vault_path.exists())
@@ -4797,6 +4822,148 @@ class InterruptedMigrationTest(StorageCase):
             self.chooser_status(path)
         self.assertEqual(len(list(staging.iterdir())), 10)
         self.assertEqual(box.vault_path.read_bytes(), original_key)
+
+    def test_a_staged_folder_put_back_from_a_copy_with_its_records_is_not_settled(self):
+        # #1206 review: the records are copied with the folders. A backup taken during a copy, restored with its
+        # attributes once the protection was done ("rsync -aX --ignore-existing"), put back the staged folder and wrote
+        # the old ID on the newer P.vault: the undo then deleted that volume, the only copy of the newer data, and put
+        # the old files at P. The records also name the staged folder's inode, which a rename and a power cut keep and a
+        # copy does not.
+        for how, settled in (("kill-mid-copy", "undone"), ("kill-after-copy", "finished")):
+            with self.subTest(how):
+                for left in (self.tmp / "work", self.tmp / "work.vault", self.tmp / "aside"):
+                    shutil.rmtree(left, ignore_errors=True)
+                path = self.plain_profile()
+                self.assertEqual(self.interrupt(path, how).returncode, -signal.SIGKILL)
+                box, staging = storage.Container(path), self.staging(path)
+                if box.mounted():
+                    box.unmount()
+                key = box.vault_path.read_bytes()
+                aside = self.tmp / "aside"
+                os.rename(staging, aside)
+                shutil.copytree(aside, staging, symlinks=True)  # "cp -a": the files, the modes and the record
+                os.setxattr(staging, storage.MIGRATION_ATTR, os.getxattr(aside, storage.MIGRATION_ATTR))
+                with self.assertRaises(storage.UnsafeStaging) as ctx:
+                    storage.recover_interrupted(path)
+                self.assertEqual(ctx.exception.what, "a folder whose protection records were made on another folder")
+                self.assertEqual(box.vault_path.read_bytes(), key)
+                self.assertTrue((box.cipher / "gocryptfs.conf").exists())
+                self.assertEqual(len(list(staging.iterdir())), 10)
+                shutil.rmtree(staging)
+                os.rename(aside, staging)  # the folder the protection set aside, renamed back: settled as before
+                self.assertEqual(storage.recover_interrupted(path), settled)
+
+    def test_a_stop_or_a_failure_before_the_receipt_is_in_place_is_undone_at_once(self):
+        # #1206 review: the receipt was written outside the undo, so a SIGTERM or Ctrl-C during the sync after a long
+        # copy, or a full disk writing the receipt, left the plain profile in staging until the next use, and the new
+        # computer-login entry kept (vault.cli._entry_unused) for a key file the deferred undo then deleted.
+        real_write = paths.write_private_file
+
+        def fail_writing(target, *args, **kwargs):
+            if Path(target).name == storage.MIGRATED:
+                raise OSError(errno.ENOSPC, "no space")
+            return real_write(target, *args, **kwargs)
+
+        def fail_after_writing(target, *args, **kwargs):
+            real_write(target, *args, **kwargs)
+            if Path(target).name == storage.MIGRATED:
+                raise storage._Interrupted("SIGTERM")
+
+        for name, patch, raised in (
+            (
+                "SIGTERM during the sync",
+                mock.patch.object(storage.os, "sync", side_effect=storage._Interrupted("SIGTERM")),
+                storage._Interrupted,
+            ),
+            ("Ctrl-C during the sync", mock.patch.object(storage.os, "sync", side_effect=KeyboardInterrupt), KeyboardInterrupt),
+            ("a full disk writing the receipt", mock.patch.object(storage.paths, "write_private_file", fail_writing), OSError),
+        ):
+            with self.subTest(name):
+                for left in ("work", "work.vault", "work.plaintext-migrating"):  # each case on its own
+                    shutil.rmtree(self.tmp / left, ignore_errors=True)
+                path = self.plain_profile()
+                box = storage.Container(path)
+                vault = Vault.create(box.vault_path)
+                vault.add_password(PASSWORD, FAST)
+                try:
+                    with patch, self.assertRaises(raised):
+                        storage.encrypt_existing(path, vault)
+                finally:
+                    vault.lock()
+                self.assertFalse(self.staging(path).exists())
+                self.assertFalse(box.root.exists())  # the key file too
+                self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+                self.assertIsNone(storage._migration_id(path))
+        # Once the receipt is in place, a stop is left to recovery, which finishes it: never undone over it.
+        for left in ("work", "work.vault", "work.plaintext-migrating"):
+            shutil.rmtree(self.tmp / left, ignore_errors=True)
+        path = self.plain_profile()
+        box = storage.Container(path)
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        try:
+            with (
+                mock.patch.object(storage.paths, "write_private_file", fail_after_writing),
+                self.assertRaises(storage._Interrupted),
+            ):
+                storage.encrypt_existing(path, vault)
+        finally:
+            vault.lock()
+        self.assertEqual(len(list(self.staging(path).iterdir())), 10)
+        self.assertTrue(box.vault_path.exists())
+        self.assertEqual(storage.recover_interrupted(path), "finished")
+
+    def test_the_copy_is_on_disk_before_its_receipt_is_written(self):
+        # #1206 review: no test failed without the sync. A receipt on disk before the volume's data, then a power cut
+        # once the finish deleted the staged folder, lost the only complete copy of the profile.
+        path = self.plain_profile()
+        box = storage.Container(path)
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        order: list[str] = []
+        real_sync, real_write = os.sync, paths.write_private_file
+
+        def sync():
+            order.append("sync")
+            return real_sync()
+
+        def write(target, *args, **kwargs):
+            order.append(f"write {Path(target).name}")
+            return real_write(target, *args, **kwargs)
+
+        try:
+            with mock.patch.object(storage.os, "sync", sync), mock.patch.object(storage.paths, "write_private_file", write):
+                storage.encrypt_existing(path, vault)
+        finally:
+            vault.lock()
+        self.assertIn(f"write {storage.MIGRATED}", order)
+        self.assertEqual(order[order.index(f"write {storage.MIGRATED}") - 1], "sync")
+        self.assertFalse(self.staging(path).exists())
+
+    def test_a_vault_folder_that_holds_a_volume_but_no_key_file_is_not_used_for_a_protection(self):
+        # #1206 review: no test failed without this check. A P.vault that holds an encrypted volume and no key file (a
+        # partial restore) passed the key file's check; the protection then stamped it and moved the profile, making
+        # the volume failed on its cipher/, and the undo deleted everything in P.vault, that volume with it.
+        path = self.plain_profile()
+        box = storage.Container(path)
+        box.cipher.mkdir(parents=True, mode=0o700)
+        (box.cipher / "gocryptfs.conf").write_text("another volume's configuration")
+        (box.cipher / "data").write_text("another volume's files")
+        vault = Vault.create(box.vault_path)
+        vault.add_password(PASSWORD, FAST)
+        try:
+            with self.assertRaises(storage.StorageError) as ctx:
+                storage.encrypt_existing(path, vault)
+        finally:
+            vault.lock()
+        self.assertEqual(ctx.exception.code, "exists")
+        self.assertEqual((box.cipher / "gocryptfs.conf").read_text(), "another volume's configuration")
+        self.assertEqual((box.cipher / "data").read_text(), "another volume's files")
+        self.assertFalse(box.vault_path.exists())
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertFalse(self.staging(path).exists())
+        self.assertIsNone(storage._migration_id(path))
+        self.assertIsNone(storage._migration_id(box.root))
 
     # -- #1131: only a P that an interrupted protection can have left is undone over ------------------------------------
 

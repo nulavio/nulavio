@@ -2239,8 +2239,9 @@ class MalformedInputTest(TempHome):
         # The same path with genuine v1 records can be recovered without a cryptographic operation.
         root = storage.Container(folder).root
         root.mkdir(mode=0o700)
+        record = b"0123456789abcdef" * 2 + b":" + str(staging.stat().st_ino).encode()  # the ID, and the folder's inode
         for stamped in (staging, root):
-            os.setxattr(stamped, storage.MIGRATION_ATTR, b"0123456789abcdef" * 2)
+            os.setxattr(stamped, storage.MIGRATION_ATTR, record)
         code, _out, said = self.cli(*command)
         self.assertEqual(code, 0, said)
         self.assertEqual((folder / "prefs.js").read_text(), "// the person's own\n")
