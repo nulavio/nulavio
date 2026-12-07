@@ -29,6 +29,7 @@ import threading
 import time
 import tomllib
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -2206,6 +2207,46 @@ class AuditTest(Home):
         self.assertEqual((done.count("drop"), page["held"]), (0, 1))
         self.assertEqual(approver.asked, [])
 
+    def test_a_held_forms_drop_after_a_cancel_depends_on_which_question_it_closed(self):
+        # #831, independent review of the changelog's line: a form held from an earlier action is dropped when the
+        # cancel closes the question about that form itself (_forms_settle sends the drop without the call's cancel),
+        # and stays held when the cancel closes an earlier question of the call (interact) or Enter's own submit_forms,
+        # which a refusal leaves held anyway (test_enter_refused_while_the_page_is_read_leaves_a_held_form_held).
+        for tool, extra, at, dropped in (
+            ("click", {}, "submit_forms", True),
+            ("type", {"text": "x"}, "submit_forms", True),
+            ("click", {}, "interact", False),
+            ("type", {"text": "x", "submit": True}, "interact", False),
+            ("type", {"text": "x", "submit": True}, "submit_forms", False),  # Enter's own question
+        ):
+            with self.subTest(tool=tool, extra=extra, at=at):
+                cancel = threading.Event()
+                approver = Approve("once")
+                approver.meanwhile = lambda at=at, c=cancel, a=approver: c.set() if a.asked[-1][0] == at else None
+                bridge, done, page = self.element_page("restricted", approver, self.FIELD, held=1)
+                drops = []
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def recording(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, drops=drops):
+                    if fn == tools.FORMS_DROP_FN:
+                        drops.append(cancel_)
+                    return real(bridge_, tab, realms, fn, cancel_, until=until)
+
+                with mock.patch.object(tools.Bridge, "_in_realms", recording):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra}, cancel)
+                self.assertTrue(cancel.is_set())
+                self.assertEqual(approver.asked[-1], (at, "https://example.org"))
+                self.assertTrue(result["isError"], result)
+                self.assertIn("the call was cancelled while the user answered", result["content"][0]["text"])
+                self.assertNotIn("input.performActions", done)
+                self.assertFalse({"send", "open"} & set(done), done)
+                if dropped:
+                    self.assertEqual((drops, page["held"]), ([None], 0))  # sent without the call's cancel
+                    self.assertIn("An earlier action was done; the form the page then tried to send was not sent.",
+                                  result["content"][0]["text"])  # fmt: skip
+                else:
+                    self.assertEqual((drops, page["held"]), ([], 1))
+
     def test_a_links_host_is_not_looked_up_when_a_block_before_it_refuses_the_call(self):
         # navigate blocked, or submit_forms for a submit button with that link: refused before its host is looked up.
         for grants, info, looked in (
@@ -2221,6 +2262,175 @@ class AuditTest(Home):
                 with looks_up:
                     bridge.call("click", {"tab": "t1", "element": "e1"})
                 self.assertEqual("other.example" in hosts, looked, hosts)
+
+    # #754: navigate, tab_new and a click's link looked their destination's host up on this computer before
+    # _refuse_blocked and require_url refused it, with navigate blocked or for a host outside the agent's sites.
+    DESTINATION = "https://other.example/next"
+    DESTINATION_CASES = (
+        # (grants, sites, looked up, refusal: capability, reason). Restricted blocks local_resources, and the resolver
+        # says other.example is on this computer: a host looked up is refused for that, one not looked up for navigate.
+        ((("navigate", "block"),), None, False, "navigate", "grant"),
+        ((), ["example.org"], False, "navigate", "out-of-scope"),
+        ((), None, True, "local_resources", "preset:restricted"),
+    )
+
+    @staticmethod
+    def resolver(hosts: list[str]):
+        """A patch of this computer's lookup that lists the hosts looked up; other.example resolves to it."""
+        return mock.patch.object(policy, "_resolves_locally", side_effect=lambda h: hosts.append(h) or h == "other.example")
+
+    def destination_bridge(self, level, grants=(), sites=None):
+        agent, _ = registry.add(f"dest-{len(registry.load()['agents'])}", "other", level)
+        for name, mode in grants:
+            registry.grant(agent["id"], name, mode)
+        if sites:
+            registry.set_domains(agent["id"], sites)
+        return tools.Bridge(agent["id"], "s-1", approver=Approve("deny"))
+
+    def assert_destination_refused(self, result, bridge, hosts, looked, capability, reason):
+        self.assertTrue(result["isError"], result)
+        self.assertEqual("other.example" in hosts, looked, hosts)
+        self.assertEqual(bridge.approver.asked, [])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]), (capability, reason))  # the last checked
+
+    def test_a_destination_is_looked_up_only_when_navigate_can_go_there(self):
+        for tool in ("navigate", "tab_new"):
+            for grants, sites, looked, capability, reason in self.DESTINATION_CASES:
+                with self.subTest(tool=tool, grants=grants, sites=sites):
+                    bridge = self.destination_bridge("restricted", grants, sites)
+                    hosts: list[str] = []
+                    arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                    with (
+                        self.resolver(hosts),
+                        mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                        mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                    ):
+                        result = bridge.call(tool, arguments)
+                    self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+                    self.assertEqual(hosts, ["other.example"] if looked else [])  # looked up once, or not at all
+
+    def test_a_links_host_is_looked_up_only_when_navigate_can_go_there(self):
+        # interact allowed: no question before the link, so the look before it (#748) refuses nothing, and the
+        # click's own check of the link (require_url) is what refuses it.
+        for grants, sites, looked, capability, reason in self.DESTINATION_CASES:
+            with self.subTest(grants=grants, sites=sites):
+                bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                        grants=(("interact", "allow"), *grants))  # fmt: skip
+                if sites:
+                    registry.set_domains(bridge.agent_id, sites)
+                hosts: list[str] = []
+                with self.resolver(hosts):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assert_destination_refused(result, bridge, hosts, looked, capability, reason)
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_destination_not_looked_up_is_looked_up_once_navigate_is_allowed(self):
+        # navigate blocked when the destination was classified, allowed by the time decide() checks it (the user
+        # changed it meanwhile): what it needs on this computer is still checked, from a lookup made then. For each
+        # caller of require_url: navigate and tab_new hand it the address they classified, a click's link is
+        # classified there (as navigate's destination in a profile's tab is).
+        address = tools.Bridge._address
+
+        def unblocked_meanwhile(self_, url, **kwargs):
+            target, resolved = address(self_, url, **kwargs)
+            if not resolved:
+                registry.grant(self_.agent_id, "navigate", "allow")
+            return target, resolved
+
+        for tool in ("navigate", "tab_new", "click"):
+            with self.subTest(tool=tool):
+                hosts: list[str] = []
+                if tool == "click":
+                    bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                            grants=(("interact", "allow"), ("navigate", "block")))  # fmt: skip
+                    arguments = {"tab": "t1", "element": "e1"}
+                    went = contextlib.nullcontext()
+                else:
+                    bridge, done = self.destination_bridge("restricted", (("navigate", "block"),)), []
+                    arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                    went = contextlib.ExitStack()
+                    went.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART))
+                    went.enter_context(mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")))
+                with self.resolver(hosts), mock.patch.object(tools.Bridge, "_address", unblocked_meanwhile), went:
+                    result = bridge.call(tool, arguments)
+                self.assert_destination_refused(result, bridge, hosts, True, "local_resources", "preset:restricted")
+                self.assertEqual(hosts.count("other.example"), 1, hosts)  # looked up once (a click: the tab's too)
+                self.assertNotIn("input.performActions", done)
+
+    def test_the_lookup_once_navigate_is_allowed_is_made_whatever_navigate_is_by_then(self):
+        # As above, and navigate blocked again (or the site removed again) between decide() allowing it and the lookup
+        # made then: that lookup is made all the same (require_url's always=True), so a name on this computer is still
+        # refused for local_resources rather than opened with nothing more checked (outside the sites, decide() refuses
+        # it for that).
+        address = tools.Bridge._address
+
+        def navigate(mode):
+            return lambda agent: registry.grant(agent, "navigate", mode)
+
+        def sites(*domains):
+            return lambda agent: registry.set_domains(agent, list(domains))
+
+        changes = {
+            "block": (navigate("allow"), navigate("block"), "preset:restricted"),
+            "sites": (sites("example.org", "other.example"), sites("example.org"), "out-of-scope"),
+        }
+        for change, (lifted, back, reason) in changes.items():
+
+            def lifted_then_back(self_, url, *, always=False, lifted=lifted, back=back, **kwargs):
+                if always:
+                    back(self_.agent_id)  # after decide() allowed navigate, before the lookup made then
+                target, resolved = address(self_, url, always=always, **kwargs)
+                if not resolved:
+                    lifted(self_.agent_id)
+                return target, resolved
+
+            for tool in ("navigate", "tab_new", "click"):
+                with self.subTest(change=change, tool=tool):
+                    hosts: list[str] = []
+                    grants = (("navigate", "block"),) if change == "block" else ()
+                    if tool == "click":
+                        bridge, done, _page = self.element_page("restricted", Approve("deny"), self.LINK,
+                                                                grants=(("interact", "allow"), *grants))  # fmt: skip
+                        arguments = {"tab": "t1", "element": "e1"}
+                        went = contextlib.nullcontext()
+                    else:
+                        bridge, done = self.destination_bridge("restricted", grants), []
+                        arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                        went = contextlib.ExitStack()
+                        went.enter_context(mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART))
+                        went.enter_context(mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")))
+                    if change == "sites":
+                        registry.set_domains(bridge.agent_id, ["example.org"])
+                    with self.resolver(hosts), mock.patch.object(tools.Bridge, "_address", lifted_then_back), went:
+                        result = bridge.call(tool, arguments)
+                    self.assert_destination_refused(result, bridge, hosts, True, "local_resources", reason)
+                    self.assertEqual(hosts.count("other.example"), 1, hosts)
+                    self.assertNotIn("input.performActions", done)
+
+    def test_an_address_agents_never_go_to_is_refused_as_before_whatever_navigate_is(self):
+        # Classified before the lookup is decided: the same tool error with navigate blocked, outside the sites or
+        # neither, and nothing looked up.
+        for url, message in (
+            ("https://a%41.example/", "addresses with an encoded host are not opened"),
+            ("https://u:p@other.example/", "addresses with a user name or password are not opened"),
+            ("javascript:alert(1)", "javascript: addresses are not opened"),
+        ):
+            for tool in ("navigate", "tab_new"):
+                for grants, sites, *_ in self.DESTINATION_CASES:
+                    with self.subTest(url=url[:30], tool=tool, grants=grants, sites=sites):
+                        bridge = self.destination_bridge("restricted", grants, sites)
+                        hosts: list[str] = []
+                        arguments = {"url": url, **({"tab": "t1"} if tool == "navigate" else {})}
+                        with (
+                            self.resolver(hosts),
+                            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                        ):
+                            result = bridge.call(tool, arguments)
+                        self.assertTrue(result["isError"], result)
+                        self.assertIn(message, result["content"][0]["text"])
+                        self.assertEqual((hosts, bridge.approver.asked), ([], []))
 
     def test_the_look_has_one_time_budget_for_all_the_documents(self):
         # Documents that do not answer: the look stops at its budget, not after each of them, and the call goes on
@@ -5943,6 +6153,151 @@ class BidiEventsTest(unittest.TestCase):
             bidi_mod.Bidi(9)
         self.assertEqual(caught.exception.error, "session not created")
         self.assertEqual([s.closed for s in socket_class.made], [True])
+
+
+class RepliesSocket:
+    """A connection that answers session.new, records every other command, and answers a method in `answers` with
+    that result. `on_send(connection, sent)` runs after a recorded send: what happens while the command waits."""
+
+    answers: ClassVar[dict] = {}
+    on_send: ClassVar[Callable | None] = None
+
+    def __init__(self, *_a, **_k):
+        self.queue: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+        self.sent: list[dict] = []
+
+    def send_text(self, text):
+        sent = json.loads(text)
+        if sent["method"] == "session.new":
+            self.queue.put(json.dumps({"type": "success", "id": sent["id"], "result": {}}))
+            return
+        self.sent.append(sent)
+        if sent["method"] in self.answers:
+            self.queue.put(json.dumps({"type": "success", "id": sent["id"], "result": self.answers[sent["method"]]}))
+        if self.on_send is not None:
+            type(self).on_send(self, sent)
+
+    def recv_text(self):
+        text = self.queue.get()
+        if text is None:
+            raise bidi_mod.ConnectionClosed("closed")
+        return text
+
+    def close(self):
+        self.queue.put(None)
+
+
+class BidiRepliesTest(unittest.TestCase):
+    """#765: a reply that comes after its command stopped waiting (a timeout, a cancel, `until`) is not kept.
+    #831: a command for a call already cancelled is never sent."""
+
+    def connect(self, **attributes) -> bidi_mod.Bidi:
+        socket_class = type("Socket", (RepliesSocket,), attributes)
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        return connection
+
+    def read_through(self, connection: bidi_mod.Bidi) -> None:
+        """Wait until the reader has handled everything queued so far: an event queued after it, and then seen."""
+        mark = connection.mark()
+        connection.ws.queue.put(json.dumps({"type": "event", "method": "test.flush", "params": {"context": "x"}}))
+        self.assertIsNotNone(connection.wait_event("test.flush", "x", mark, 5))
+
+    def answer_late(self, connection: bidi_mod.Bidi, command_id: int) -> None:
+        connection.ws.queue.put(json.dumps({"type": "success", "id": command_id, "result": {"late": True}}))
+        self.read_through(connection)
+
+    def test_a_reply_after_the_timeout_is_not_kept(self):
+        connection = self.connect()
+        with self.assertRaises(bidi_mod.BidiError) as caught:
+            connection.command("script.evaluate", {}, timeout=0.05)
+        self.assertEqual(caught.exception.error, "timeout")
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_after_the_cancel_is_not_kept(self):
+        cancel = threading.Event()
+        connection = self.connect(on_send=lambda _socket, _sent: cancel.set())  # cancelled while it waits
+        with self.assertRaises(bidi_mod.Cancelled):
+            connection.command("script.evaluate", {}, cancel=cancel)
+        self.assertEqual(len(connection.ws.sent), 1)  # not cancelled yet when it was sent
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_after_until_is_not_kept(self):
+        prompt = {"type": "event", "method": "browsingContext.userPromptOpened", "params": {"context": "t1"}}
+        connection = self.connect(on_send=lambda socket, _sent: socket.queue.put(json.dumps(prompt)))
+        mark = connection.mark()
+        self.assertIsNone(connection.command("input.performActions", {}, until=(prompt["method"], "t1", mark)))
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_in_time_is_returned_and_not_kept(self):
+        connection = self.connect(answers={"script.evaluate": {"ok": 1}})
+        self.assertEqual(connection.command("script.evaluate", {}), {"ok": 1})
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+        # A reply to no command it sent (an id it never used, or one answered already) is not kept either.
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.answer_late(connection, 10_000)
+        self.assertEqual(connection._results, {})
+
+    def test_a_command_for_a_call_already_cancelled_is_not_sent(self):
+        cancel = threading.Event()
+        cancel.set()
+        connection = self.connect(answers={"input.setFiles": {}})
+        with self.assertRaises(bidi_mod.Cancelled):
+            connection.command("input.setFiles", {"context": "t1"}, cancel=cancel)
+        self.assertEqual(connection.ws.sent, [])
+        self.assertEqual(connection._waiting, set())
+        # Without the cancel the same connection still sends and answers.
+        self.assertEqual(connection.command("input.setFiles", {"context": "t1"}), {})
+        self.assertEqual([s["method"] for s in connection.ws.sent], ["input.setFiles"])
+
+
+class FormsDropWhenCancelledTest(Home):
+    """#831: the drop of the forms a call was refused for still goes out when the refusal came from a cancel (the
+    question answered as the call was cancelled), while an ordinary command for that call is no longer sent."""
+
+    CART = "https://example.org/cart"
+
+    def test_the_drop_goes_out_and_an_ordinary_command_does_not(self):
+        cancel = threading.Event()
+        dropped = {"type": "success", "result": {"type": "number", "value": 1}, "realm": "realm-1"}
+        socket_class = type("Socket", (RepliesSocket,), {"answers": {"script.callFunction": dropped}})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        agent, _ = registry.add("forms-cancel", "other", "assisted")
+        approver = Approve("once", meanwhile=cancel.set)  # the call is cancelled while the person answers
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+        bridge._cancel = cancel
+        bridge._forms_ever = True
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for name, how in (
+            ("bidi", {"return_value": connection}),
+            ("_url_of", {"return_value": self.CART}),
+            ("_forms_where", {"return_value": ["realm-1"]}),
+        ):
+            stack.enter_context(mock.patch.object(tools.Bridge, name, **how))
+        with self.assertRaises(tools.Denied) as caught:
+            bridge._forms_settle("t1", self.CART, "The click", [], cancel)
+        self.assertEqual(caught.exception.decision.reason, "cancelled")
+        self.assertEqual(caught.exception.detail, "The click was done; the form the page then tried to send was not sent.")
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual(
+            [(s["method"], s["params"]["functionDeclaration"], s["params"]["target"]) for s in connection.ws.sent],
+            [("script.callFunction", tools.FORMS_DROP_FN, {"realm": "realm-1"})],
+        )
+        # What the call would send on its own behalf now stops at the cancel, before it is sent.
+        with self.assertRaises(bidi_mod.Cancelled):
+            bridge._in_realms("t1", ["realm-1"], tools.FORMS_SEND_FN, cancel)
+        self.assertEqual(len(connection.ws.sent), 1)
 
 
 class WebSocketTest(unittest.TestCase):

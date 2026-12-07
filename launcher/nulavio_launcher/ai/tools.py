@@ -627,21 +627,38 @@ class Bridge:
             self.close()
         raise Denied(decision)
 
-    def _address(self, url: str, *, resolve: bool = True) -> policy.Target:
+    def _address(self, url: str, *, resolve: bool = True, always: bool = False) -> tuple[policy.Target, bool]:
         """Where a call goes: an address agents never go to is a tool error, an internal page a refusal; both before
         anything is asked. `resolve=False`: its host is not looked up on this computer (before a profile's questions).
         A host is looked up only for a call that goes on, and the call is checked again after the lookup (_go_on): the
-        refusal names navigate, which every caller checks next."""
+        refusal names navigate, which every caller checks next. Nor is it looked up when navigate, which comes before
+        what the lookup decides, refuses the call whatever it says (_looks_up, #754); `always`: looked up anyway, once
+        require() allowed navigate there. Returns the address classified and whether its host was looked up: one that
+        was not is classified again once navigate is allowed (require_url)."""
         if resolve:
             self._go_on("navigate", at=url)
         try:
-            target = policy.classify_url(url, resolve)
+            # Classified first without the lookup: what it refuses is refused whatever navigate is, and _looks_up reads
+            # only an address it let through.
+            target = policy.classify_url(url, resolve=False)
+            resolve = resolve and (always or self._looks_up(url))
+            if resolve:
+                target = policy.classify_url(url)
         except policy.UrlRefused as exc:
             self._target = url
             raise ToolError(str(exc)) from None
         if resolve:
             self._go_on("navigate", at=url)
-        return target
+        return target, resolve
+
+    def _looks_up(self, url: str) -> bool:
+        """Whether going to `url` may look its host up on this computer: only for one of the agent's sites, as the tab's
+        own address (_looked_at), and only when navigate is not blocked there. Otherwise decide() refuses navigate
+        whatever the lookup says, and this computer's resolver is not always the one the engine uses (#754)."""
+        agent = self._agent()
+        if agent is None:
+            return False  # removed meanwhile: require() refuses the call, and closes its engines
+        return policy.in_scope(agent, policy.host_of(url)) and not self._blocks(agent, "navigate", url)
 
     def _url_needs(self, target: policy.Target, url: str) -> list[Need]:
         """What require_url asks, in its order."""
@@ -650,13 +667,22 @@ class Bridge:
             needs.append(("authenticated_sessions", url, place))
         return needs
 
-    def require_url(self, url: str, *, checked: list[str], target: policy.Target | None = None) -> policy.Target:
-        """`target`: the address as the caller classified it before its own checks (classified once)."""
+    def require_url(self, url: str, *, checked: list[str], target: policy.Target | None = None,
+                    resolved: bool = False) -> policy.Target:  # fmt: skip
+        """`target`: the address as the caller classified it before its own checks (classified once); `resolved`:
+        whether its host was looked up then (_address). Left out, it is not known to be: looked up again once navigate
+        is allowed (at worst a second lookup, never none)."""
         if target is None:
-            target = self._address(url)
+            target, resolved = self._address(url)
             self._refuse_internal(target, url, checked)
             self._refuse_blocked(self._url_needs(target, url), checked=checked)
         self.require("navigate", url, checked=checked)
+        if not resolved:
+            # Not looked up (outside the agent's sites, or navigate blocked there, when it was classified), and
+            # navigate is allowed now (a block that ended meanwhile): what it needs on this computer is known only
+            # from the lookup, made now, and checked as before.
+            target, _ = self._address(url, always=True)
+            self._refuse_blocked(self._url_needs(target, url), checked=checked)
         for capability in target.needs:
             self.require(capability, url, checked=checked)
         if (place := self._place()) and place in self.profiles:
@@ -1696,8 +1722,12 @@ class Bridge:
             except Denied as denied:
                 # A session ended meanwhile (a stop, a revocation, a new key) has no engine any more,
                 # and asking for one would start it again: nothing is asked of the page then.
+                # The drop takes back what the page holds for the refused form and sends nothing out: it goes without
+                # the call's cancel, so a refusal that came from a cancel (the question closed as the call was
+                # cancelled) still drops the forms, in every document counted. With the cancel, Bidi.command would no
+                # longer send it (#831); each document's drop still has its own time limit.
                 if not self._held():
-                    self._in_realms(tab, realms, FORMS_DROP_FN, cancel)  # one that cannot be dropped stays held
+                    self._in_realms(tab, realms, FORMS_DROP_FN, None)  # one that cannot be dropped stays held
                 denied.detail = f"{what} was done; the form the page then tried to send was not sent."
                 raise
             allowed = self._may_submit()  # "for this session": these documents stop holding, too
@@ -1799,9 +1829,9 @@ class Bridge:
         if label not in (None, "", "AI Workspace") and all(p.get("label") != label for p in agent.get("profiles", [])):
             # Before anything is asked: a question names the place it is for, and this one is not the agent's.
             self._not_given(checked)
-        target = None
+        target, resolved = None, True
         if url:
-            target = self._address(url)
+            target, resolved = self._address(url)
             self._refuse_internal(target, url, checked)
             agent = self._agent() or {}  # as it is after the lookup, which can take seconds (a profile given back)
         # Everything this call asks, in its order, looked at before the first question (_refuse_blocked, #730).
@@ -1821,7 +1851,7 @@ class Bridge:
 
         self._refuse_blocked(needs, checked=checked, then=then)
         if url:
-            self.require_url(url, checked=checked, target=target)
+            self.require_url(url, checked=checked, target=target, resolved=resolved)
         else:
             self.require("navigate", checked=checked)
         agent = self._agent() or {}
@@ -1920,10 +1950,10 @@ class Bridge:
         # In one of the user's profiles the destination's host is looked up only once the profile's questions are
         # answered, and classified again then (it may point elsewhere by that time), as before #730.
         entry = bool(self._entry_needs(tab, here))
-        target = self._address(url, resolve=not entry)
+        target, resolved = self._address(url, resolve=not entry)
         self._refuse_internal(target, url, checked)
         self._enter_for(tab, here, self._url_needs(target, url), checked)
-        self.require_url(url, checked=checked, target=None if entry else target)
+        self.require_url(url, checked=checked, target=None if entry else target, resolved=resolved)
         self.elements.pop(tab, None)
         self.bidi(tab).command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"},
                             timeout=60, cancel=cancel)  # fmt: skip
