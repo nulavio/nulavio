@@ -16,13 +16,16 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import zipfile
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts" / "site"), str(ROOT / "tests" / "lib"), str(ROOT / "launcher")]
 
-import capture_site  # noqa: E402
+import capture_site  # noqa: E402  (puts scripts/build on the path)
+import dev_sync  # noqa: E402
+import shell_provenance  # noqa: E402
 from pillow_tool import KNOB, requires_pillow  # noqa: E402
 
 
@@ -71,7 +74,21 @@ class ComposeTest(unittest.TestCase):
         (self.raw / ("0" * 20 + ".png")).write_bytes(png(400, 60))
         stack.enter_context(unittest.mock.patch.object(capture_site, "SHOTS", self.shots))
         stack.enter_context(unittest.mock.patch.object(capture_site, "MASTERS", self.masters))
-        stack.enter_context(unittest.mock.patch.object(capture_site, "git", lambda *a: "" if a[0] == "status" else "abc1234"))
+        # The package's Shell was synced from commit aaaa…, with changes in its tree; this checkout's HEAD is
+        # something else and its tree is clean, and compose must stamp the package's, never this checkout's.
+        self.shell = {"commit": "a" * 40, "worktree_clean": False, "sha256": "5" * 64}
+        self.assembled = stack.enter_context(
+            unittest.mock.patch.object(capture_site.shell_provenance, "assembled", return_value="5" * 64)
+        )
+
+        def git(*args):
+            if args == ("rev-parse", "--verify", "--short=7", "a" * 40 + "^{commit}"):
+                return "aaaaaaa"
+            if args[-1].endswith("^{commit}"):  # a commit this repository does not have
+                raise subprocess.CalledProcessError(128, ["git", *args])
+            return "" if args[0] == "status" else "abc1234"  # the checkout's own HEAD, clean
+
+        stack.enter_context(unittest.mock.patch.object(capture_site, "git", git))
         # The manifest is refused when it holds this machine's home, user or host name: fixed values that no
         # fixture contains, so a runner whose user is called `light` or `en` tests the same thing.
         stack.enter_context(unittest.mock.patch.dict(os.environ, {"USER": "nv-test-user-q7"}))
@@ -84,8 +101,8 @@ class ComposeTest(unittest.TestCase):
     def record(
         self, entries: list[dict], figures: dict | None = None, buildid: str = "20261119020726", complete: bool = True
     ) -> None:
-        record = {"schema": 1, "harness": "h", "buildid": buildid, "firefox": "160.0.1", "args": [], "scale": 2,
-                  "complete": complete, "dom_changes": [], "left_out": [], "figures": figures or {},
+        record = {"schema": 2, "shell": self.shell, "harness": "h", "buildid": buildid, "firefox": "160.0.1",
+                  "args": [], "scale": 2, "complete": complete, "dom_changes": [], "left_out": [], "figures": figures or {},
                   "entries": entries}  # fmt: skip
         (self.raw / "captures.json").write_text(json.dumps(record), encoding="utf-8")
 
@@ -230,16 +247,36 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(self.tree(), before, "no picture replaced, no manifest written, nothing staged left")
 
-    def test_a_capture_that_cannot_start_leaves_no_earlier_run_to_compose(self):
-        # The engine is not found: the run stops before any scene, and the record of the run before is gone, so
-        # compose cannot stamp its screenshots with this checkout's commit.
+    def test_compose_stamps_the_commit_the_packages_shell_was_synced_from(self):
+        # #895: the stamp was this checkout's HEAD (abc1234, clean), whatever Shell the package carried.
         self.record([shot("window-en-US-light")])
-        no_engine = unittest.mock.patch.object(capture_site.harness, "nulavio_engine", lambda: None)
-        with no_engine, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(capture_site.capture(self.raw, ["en-US"], {"window"}), 2)
-        self.assertFalse((self.raw / "captures.json").exists())
-        with self.assertRaises(FileNotFoundError):
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        manifest = self.manifest()
+        for entry in (manifest, *manifest["files"]):
+            self.assertEqual((entry["commit"], entry["worktree_clean"]), ("aaaaaaa", False))
+
+    def test_a_checkout_that_assembles_another_shell_composes_nothing(self):
+        self.record([shot("window-en-US-light")])
+        self.assembled.return_value = "6" * 64
+        with self.assertRaisesRegex(SystemExit, "Shell this checkout assembles"):
             capture_site.compose(self.raw)
+        self.assertEqual(self.tree(), {})
+
+    def test_a_capture_without_the_packages_stamp_composes_nothing(self):
+        for shell in (None, {}, {**self.shell, "commit": "aaaaaaa"}, {**self.shell, "worktree_clean": None}):
+            with self.subTest(shell=shell):
+                self.shell = shell
+                self.record([shot("window-en-US-light")])
+                with self.assertRaisesRegex(SystemExit, "Shell provenance"):
+                    capture_site.compose(self.raw)
+                self.assertEqual(self.tree(), {})
+
+    def test_a_commit_this_repository_does_not_have_composes_nothing(self):
+        self.shell = {**self.shell, "commit": "b" * 40}
+        self.record([shot("window-en-US-light")])
+        with self.assertRaisesRegex(SystemExit, "not in this repository"):
+            capture_site.compose(self.raw)
+        self.assertEqual(self.tree(), {})
 
     def test_a_cut_outside_the_screenshot_is_refused(self):
         self.record([{**shot("window-en-US-light"), "crop_css": {"x": 150, "y": 0, "w": 100, "h": 20}}])
@@ -390,6 +427,112 @@ class CaptureCommandTest(unittest.TestCase):
                         capture_site.main(["--only", only])
                     self.assertEqual(raised.exception.code, 2)
             capture.assert_not_called()
+
+
+class CaptureRunTest(unittest.TestCase):
+    """The capture step on a fake install synced by dev_sync.py, the scenes left out: which Shell the record
+    names, and which directory each run writes to (#895)."""
+
+    def setUp(self):
+        self.STAMPED = {"commit": "c" * 40, "worktree_clean": True}
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        install = self.tmp / "install"
+        (install / "browser").mkdir(parents=True)
+        (install / "application.ini").write_text("[App]\nBuildID=20261119020726\nVersion=161.0\nVendor=Nulavio\n")
+        self.omni = install / "browser" / "omni.ja"
+        with zipfile.ZipFile(self.omni, "w") as package:
+            package.writestr(shell_provenance.PREFIX + "gone.js", b"a file the tree no longer has")
+            package.writestr("engine-file", b"the engine's own")
+        stack.enter_context(unittest.mock.patch.object(shell_provenance, "source", lambda root: dict(self.STAMPED)))
+        self.shell = dev_sync.replacements(self.tmp / "assembly")
+        dev_sync.rewrite(self.omni, self.shell)
+        engine = unittest.mock.Mock(path=install / "nulavio")
+        stack.enter_context(unittest.mock.patch.object(capture_site.harness, "nulavio_engine", return_value=engine))
+        for scene in ("scene_first_profile", "scene_temporary", "scene_protected", "scene_guard", "Fixtures"):
+            stack.enter_context(unittest.mock.patch.object(capture_site, scene))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def capture(self, raw: Path) -> dict:
+        self.assertEqual(capture_site.capture(raw, ["en-US"], {"bands"}), 0)
+        return json.loads((raw / "captures.json").read_text(encoding="utf-8"))
+
+    def test_the_package_holds_the_synced_shell_whole_and_its_stamp(self):
+        with zipfile.ZipFile(self.omni) as package:
+            names = package.namelist()
+            self.assertEqual(package.read("engine-file"), b"the engine's own")
+        self.assertNotIn(shell_provenance.PREFIX + "gone.js", names)
+        self.assertIn(shell_provenance.PREFIX + "manifest.json", names)
+        stamp = shell_provenance.packaged(self.omni)
+        self.assertEqual({k: stamp[k] for k in self.STAMPED}, self.STAMPED)
+        self.assertEqual(stamp["sha256"], shell_provenance.assembled(), "compose would find this checkout's Shell")
+
+    def test_the_record_names_the_packages_shell(self):
+        record = self.capture(capture_site.run_dir(self.tmp / "artifacts"))
+        self.assertEqual(record["shell"], shell_provenance.packaged(self.omni))
+        self.assertIs(record["complete"], True)
+
+    def test_each_run_writes_to_a_directory_of_its_own_and_says_which(self):
+        artifacts = self.tmp / "artifacts"
+        first, second = capture_site.run_dir(artifacts), capture_site.run_dir(artifacts)
+        self.assertNotEqual(first, second)
+        self.assertEqual((first.parent, second.parent), (artifacts / capture_site.RAW,) * 2)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.capture(first)
+        self.assertIn(f"capture directory: {first}", said.getvalue())
+        self.capture(second)
+        made = sorted(p.parent for p in (artifacts / capture_site.RAW).glob("*/captures.json"))
+        self.assertEqual(made, sorted([first, second]))
+
+    def test_a_run_never_writes_over_or_deletes_a_directory_that_exists(self):
+        # Before #895 a second run with the same artifacts directory emptied the first run's folder.
+        raw = self.tmp / "artifacts" / capture_site.RAW / "run"
+        record = self.capture(raw)
+        (raw / ("0" * 20 + ".png")).write_bytes(b"a screenshot of that run")
+        before = {p.name: p.read_bytes() for p in raw.iterdir()}
+        with self.assertRaisesRegex(SystemExit, "exists"):
+            capture_site.capture(raw, ["en-US"], {"bands"})
+        self.assertEqual({p.name: p.read_bytes() for p in raw.iterdir()}, before)
+        self.assertEqual(json.loads((raw / "captures.json").read_text(encoding="utf-8")), record)
+
+    def test_a_package_without_a_stamp_or_with_another_shell_is_not_captured(self):
+        raw = self.tmp / "artifacts" / capture_site.RAW / "run"
+        changed = {**self.shell, shell_provenance.PREFIX + "manifest.json": b"{}"}
+        for label, package in (("no stamp", {k: v for k, v in self.shell.items() if k != shell_provenance.STAMP}),
+                               ("another shell", changed)):  # fmt: skip
+            with self.subTest(label):
+                dev_sync.rewrite(self.omni, package)
+                with self.assertRaisesRegex(SystemExit, "provenance|differs from its stamp"):
+                    capture_site.capture(raw, ["en-US"], {"bands"})
+                self.assertFalse(raw.exists(), "no directory made for a run that cannot start")
+
+
+class ShellSourceTest(unittest.TestCase):
+    """What dev_sync.py stamps: the commit of the checkout and whether its tree had changes, or nothing."""
+
+    def test_a_checkout_clean_and_with_changes_and_a_copy_without_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "file").write_text("one")
+            git = ["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "file"], check=True)
+            subprocess.run([*git, "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
+            head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            self.assertEqual(shell_provenance.source(root), {"commit": head, "worktree_clean": True})
+            (root / "file").write_text("two")
+            self.assertEqual(shell_provenance.source(root), {"commit": head, "worktree_clean": False})
+            copy = root / "copy"
+            copy.mkdir()
+            self.assertIsNone(shell_provenance.source(copy))
+            shell = root / "shell"
+            shell.mkdir()
+            (shell / "a.js").write_text("a")
+            self.assertIsNone(shell_provenance.stamp(shell, ["a.js"], copy))
+            stamped = json.loads(shell_provenance.stamp(shell, ["a.js"], root))
+            self.assertEqual(shell_provenance.validate(stamped)["commit"], head)
 
 
 class FixturesTest(unittest.TestCase):
