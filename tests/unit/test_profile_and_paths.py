@@ -31,6 +31,8 @@ from nulavio_launcher.vault import cli as vault_cli  # noqa: E402
 from nulavio_launcher.vault import sodium, storage  # noqa: E402
 
 LOCK_FIXTURE_NOW = 1_800_000_000
+# The bidi formatting controls (#1164): the marks, the embeddings and overrides, and the isolates.
+BIDI_CONTROLS = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 
 
 def without_libsodium(test):
@@ -2307,18 +2309,32 @@ class MalformedInputTest(TempHome):
         # Round 2 of the #1056 review: a repr pasted into a shell is another path, with a backslash and an "n".
         for name in ("work\n", "it's\n", "a\\b\n", "tab\there\n", "caf\u00e9\n", "raw\udcff\n"):
             # #1078: a Unicode line separator in the parent path (NULAVIO_HOME, XDG_DATA_HOME) is written as its bytes,
-            # so that a reader splitting with str.splitlines() sees one line too.
-            for parent in (self.home, self.home / "a\u2028b\x85c\u2029d"):
+            # so that a reader splitting with str.splitlines() sees one line too. #1164: so is a bidi formatting
+            # control, which would draw the rest of the path, the name too, in another order than bash reads it.
+            for parent in (self.home, self.home / "a\u2028b\x85c\u2029d", self.home / "data\u202eatad"):
                 with self.subTest(name=name, parent=str(parent)):
                     path = parent / name
                     quoted = profile.shell_quoted(path)
                     self.assertNotIn("\n", quoted)
                     self.assertEqual(len(quoted.splitlines()), 1, quoted)
+                    self.assertEqual([c for c in quoted if c in BIDI_CONTROLS], [], quoted)
                     said = subprocess.run(["bash", "-c", f"printf %s {quoted}"], capture_output=True, check=True).stdout
                     self.assertEqual(said, os.fsencode(path))
         self.assertEqual(
             profile.shell_quoted(Path("/h/a\u2028b\x85c\u2029d")), "$'/h/a\\xe2\\x80\\xa8b\\xc2\\x85c\\xe2\\x80\\xa9d'"
         )
+        # Every one of them, the Arabic letter mark's two bytes included, and as bash reads it back.
+        path = Path("/h/" + "".join(BIDI_CONTROLS))
+        quoted = profile.shell_quoted(path)
+        self.assertEqual([c for c in quoted if c in BIDI_CONTROLS], [], quoted)
+        self.assertTrue(quoted.isprintable(), quoted)
+        self.assertEqual(
+            quoted,
+            "$'/h/\\xd8\\x9c\\xe2\\x80\\x8e\\xe2\\x80\\x8f\\xe2\\x80\\xaa\\xe2\\x80\\xab\\xe2\\x80\\xac"
+            "\\xe2\\x80\\xad\\xe2\\x80\\xae\\xe2\\x81\\xa6\\xe2\\x81\\xa7\\xe2\\x81\\xa8\\xe2\\x81\\xa9'",
+        )
+        said = subprocess.run(["bash", "-c", f"printf %s {quoted}"], capture_output=True, check=True).stdout
+        self.assertEqual(said, os.fsencode(path))
 
     def test_a_refused_folder_under_a_unicode_line_separator_is_said_in_one_line(self):
         # #1078: with U+2028, U+0085 or U+2029 in NULAVIO_HOME or XDG_DATA_HOME, the way back and an entry refused at

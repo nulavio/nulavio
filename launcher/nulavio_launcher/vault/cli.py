@@ -184,9 +184,11 @@ def read_secret(prompt: str, *, from_stdin: bool, confirm: bool = False) -> str 
 
 
 def _pasted(path: str | Path) -> str:
-    """A path as bash reads it back (profile.shell_quoted), with what that still leaves unprintable (a C1 control, a
-    line separator, a bidi control) written as its UTF-8 bytes, \\xNN, which `$'...'` reads back the same: one line,
-    no control or escape character (#1140)."""
+    """A path as bash reads it back (profile.shell_quoted), with what that still leaves unprintable (a C1 control other
+    than U+0085, a space other than U+0020, a format character such as U+200B or U+FEFF, a private-use or unassigned
+    code point) written as its UTF-8 bytes, \\xNN, which `$'...'` reads back the same: one line, no control or escape
+    character (#1140). A line separator or a bidi control shell_quoted writes as \\xNN itself (#1078, #1164), and this
+    leaves that as it is: nothing is escaped twice."""
     return "".join(c if c.isprintable() else "".join(f"\\x{b:02x}" for b in c.encode()) for c in profile.shell_quoted(Path(path)))
 
 

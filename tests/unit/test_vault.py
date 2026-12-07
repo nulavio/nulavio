@@ -9,6 +9,8 @@ stub `secret-tool` in a temporary directory, never the real one.
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import logging
 import os
@@ -30,6 +32,7 @@ if not sodium.available():  # pragma: no cover - CI installs libsodium and sets 
         raise RuntimeError("libsodium is required for the Vault tests")
     raise unittest.SkipTest("libsodium is not installed")
 
+from nulavio_launcher.vault import cli as vault_cli
 from nulavio_launcher.vault.coordinator import Coordinator, DeviceUnavailable, State, Transport
 from nulavio_launcher.vault.core import Vault, VaultError, b64d, b64e, canonical, combined_kek
 from nulavio_launcher.vault.phone import (
@@ -1789,6 +1792,59 @@ class KeyringTest(VaultTestCase):
         with self.assertRaises(VaultError) as ctx:
             add_os_keyring(vault, Keyring(str(self.dir / "absent")))
         self.assertEqual(ctx.exception.code, "keyring-unavailable")
+
+
+# #1303: `nulavio vault` prints `code: detail` for a code with no MESSAGES entry; a detail read from the key file or
+# from secret-tool is said in one line of printable characters, as #1140 says a folder's name.
+class FallbackDetailTest(VaultTestCase):
+    def refused(self, exc: VaultError) -> str:
+        """What `nulavio vault` writes to stderr for a command that raised `exc`."""
+        args = mock.Mock(vault_cmd="probe")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(vault_cli.HANDLERS, {"probe": mock.Mock(side_effect=exc)}),
+            mock.patch.object(vault_cli, "tools_available", return_value=True),
+            mock.patch.object(vault_cli, "no_core_dumps"),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(vault_cli.cmd(args), 1)
+        said = stderr.getvalue()
+        self.assertNotIn("\x1b", said)
+        self.assertEqual(said.count("\n"), 1, said)
+        self.assertTrue(said.endswith("\n") and said[:-1].isprintable(), said)
+        return said[:-1]
+
+    def test_a_key_files_version_and_suite_are_said_in_one_line(self):
+        vault, _, _ = self.new_vault()
+        vault.save()
+        good = json.loads(vault.path.read_text())
+        for version, suite, said in (
+            (2, "nv1", "2/nv1"),
+            (1, "nv2", "1/nv2"),
+            ("1\n\x1b[31m", "nv1\x1b]0;x\x07\n", "1\\n\\x1b[31m/nv1\\x1b]0;x\\x07\\n"),
+        ):
+            with self.subTest(version=version, suite=suite):
+                vault.path.write_text(json.dumps(dict(good, version=version, suite=suite)))
+                with self.assertRaises(VaultError) as ctx:
+                    Vault.load(vault.path)
+                self.assertEqual(ctx.exception.code, "unsupported-version")
+                self.assertEqual(self.refused(ctx.exception), f"nulavio: unsupported-version: {said}")
+
+    def test_secret_tools_error_is_said_in_one_line(self):
+        tool = self.dir / "secret-tool"
+        tool.write_text(f"#!{sys.executable} -I\nimport os, sys\nsys.stderr.write(os.environ['NV_STDERR'])\nsys.exit(1)\n")
+        tool.chmod(0o700)
+        locked = "secret-tool: Cannot create an item in a locked collection"
+        for stderr, said in (
+            (locked + "\n", locked),
+            ("secret-tool: no\n\x1b[2Jcleared\x1b]0;x\x07\n", "secret-tool: no\\n\\x1b[2Jcleared\\x1b]0;x\\x07"),
+        ):
+            with self.subTest(stderr=stderr):
+                keyring = Keyring(str(tool), child_env({"NV_STDERR": stderr}))
+                with self.assertRaises(VaultError) as ctx:
+                    keyring.store("Nulavio profile key", {"application": "nulavio"}, b"artificial")
+                self.assertEqual(ctx.exception.code, "keyring-store-failed")
+                self.assertEqual(self.refused(ctx.exception), f"nulavio: keyring-store-failed: {said}")
 
 
 # Threat model U-T15: logs and errors never carry secrets.

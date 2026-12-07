@@ -25,6 +25,7 @@ const state = {
   helper: [],
   dialogs: [],
   described: [],
+  formatted: [],
   logged: [],
   files: new Map(),
   targets: new Map(),
@@ -203,11 +204,15 @@ globalThis.ChromeUtils = {
 };
 globalThis.L10nRegistry = { getInstance: () => ({ hasSource: () => true, registerSources() {} }) };
 globalThis.L10nFileSource = class {};
+// Each message is its id; what a message with arguments was given is kept in `formatted` (#1164).
 globalThis.Localization = class {
   async formatValues(ids) {
     return ids.map(({ id }) => id);
   }
-  async formatValue(id) {
+  async formatValue(id, args) {
+    if (args) {
+      state.formatted.push({ id, args });
+    }
     return id;
   }
 };
@@ -370,7 +375,7 @@ const staging = () => `${profile.path}.plaintext-migrating`;
 
 /** The cards of a group whose one profile is this one (lockStates), and what the chooser says of its checkbox. */
 async function cards({ lock = "plain", filler = 0, at = null, unreadable = false } = {}) {
-  Object.assign(state, { driven: false, lock, reads: 0, helper: [], dialogs: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
+  Object.assign(state, { driven: false, lock, reads: 0, helper: [], dialogs: [], formatted: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
   profile.path = PATH;
   state.files = new Map();
   state.targets = new Map();
@@ -389,6 +394,7 @@ const REMOVED = "/opt/old -contentproc build/nulavio-bin"; // an engine's execut
 const TITLE = `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27103 -parentBuildID 20261127145149 4000 tab`;
 const PERSONAL_LOSSY = "/profiles/personal\uFFFD";
 const RENAMED = "/opt/custom/mybrowser"; // an engine built or installed under another executable name
+const BIDI_PATH = "/home/me/data\u202eatad/other"; // a right-to-left override in the parent folder (#1164)
 const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
 const PROCESSES_OTHER = () => ({
   comm: "nulavio-bin",
@@ -512,7 +518,7 @@ async function launch({
   twin = [],
   unreadable = false,
 } = {}) {
-  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
+  Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -558,6 +564,7 @@ async function launch({
     helper: state.helper,
     dialogs: state.dialogs,
     described: state.described,
+    formatted: state.formatted,
     logged: state.logged,
     staged: state.files.has(staging()),
   };
@@ -664,6 +671,9 @@ const cases = {
   // A folder there that the helper refuses as no protection's (another user's, a mount): said as the others (#1069).
   staged_folder_not_a_protections: () => launch({ staged: true, settle: notAProtections }),
   staged_folder_unproven: () => launch({ staged: true, settle: unproven }),
+  // #1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), for both notices.
+  staged_file_bidi: () => launch({ staged: "file", path: BIDI_PATH }),
+  staged_folder_unproven_bidi: () => launch({ staged: true, settle: unproven, path: BIDI_PATH }),
   // Already open (the Shell's menus started it, #1033): reused as on main, and the helper's undo never runs under its
   // engine (#1028 review, round 2). A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
