@@ -82,8 +82,11 @@ def bump(version: str, *, engine: Path, allow_staged: bool, published, verify) -
         raise BumpError(2, f"{version!r} is not a Release-channel version such as 159.0 or 159.0.1 (ESR is not built)")
     data = read_engine(engine)
     previous = data["firefox"]
+    if not watch_upstream.RELEASE_RE.fullmatch(previous):
+        # Without a Release version to compare, the downgrade check below could not run (#1117).
+        raise BumpError(2, f"engine.json pins {previous!r}, not a Release-channel version: correct it by hand")
     key = watch_upstream.version_key
-    if watch_upstream.RELEASE_RE.fullmatch(previous) and key(version) <= key(previous):
+    if key(version) <= key(previous):
         raise BumpError(3, f"engine.json already pins Firefox {previous}; {version} is not newer (no downgrades)")
     if not allow_staged:
         try:

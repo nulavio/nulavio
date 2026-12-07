@@ -1093,6 +1093,19 @@ class BumpTest(TempDirTest):
             with self.subTest(pin=pin, digest=digest), self.assertRaisesRegex(bump_engine.BumpError, message):
                 bump_engine.check(engine=self.engine, verify=lambda v: (D158, SUBKEY))
 
+    def test_bump_refuses_a_pin_that_is_not_a_release_version(self):
+        # #1117: a pin "158.0.1\n" used to be read as 158.0.1 and still refused 158.0 (3); now that
+        # RELEASE_RE refuses it, the downgrade guard would be skipped. Like check(), bump() refuses it.
+        untouched = AssertionError("Mozilla reached")
+        for pin, version in (("158.0.1\n", "158.0"), ("158.0.1\n", "159.0"), ("junk", "159.0")):
+            text = json.dumps({"firefox": pin, "source_sha256": D158})
+            self.engine.write_text(text, encoding="utf-8")
+            with self.subTest(pin=pin, version=version):
+                with self.assertRaisesRegex(bump_engine.BumpError, "not a Release-channel version") as caught:
+                    self.bump(version, published=untouched, verify=untouched)
+                self.assertEqual(caught.exception.code, 2)
+                self.assertEqual(self.engine.read_text(encoding="utf-8"), text)
+
     def test_check_detects_a_missing_or_different_digest(self):
         self.assertEqual(bump_engine.check(engine=self.engine, verify=lambda v: (D158, SUBKEY))["version"], "158.0.1")
         with self.assertRaises(bump_engine.BumpError) as caught:
