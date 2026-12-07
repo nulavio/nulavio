@@ -20,6 +20,7 @@ import tempfile
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "site"))
@@ -1705,6 +1706,49 @@ class LinkPreviewTest(unittest.TestCase):
     def test_a_blank_description_is_no_description(self):
         with self.assertRaisesRegex(build_site.BuildError, "a description"):
             build_site.link_preview(self.page(description='<meta name="description" content="  ">\n'), "x")
+
+    def test_rel_is_a_list_of_tokens_in_any_case(self):
+        # #900: HTML reads rel as whitespace-separated tokens without case.
+        for canonical in ("Canonical", "canonical nofollow", "\tCANONICAL\n"):
+            with self.subTest(rel=canonical):
+                text = self.page().replace('rel="canonical"', f'rel="{canonical}"')
+                self.assertEqual(self.card(text)["og:url"], "https://nulavio.net/en/x/")
+        other = '<link rel="Alternate  nofollow" hreflang="pt-BR" href="https://nulavio.net/x/">\n'
+        self.assertEqual(self.card(self.page(alternate=other))["og:locale:alternate"], "pt_BR")
+        self.assertEqual(build_site.Discovery(self.page(alternate=other)).alternates[-1]["rel"], "alternate")
+        # An alternate style sheet is no translation.
+        sheet = '<link rel="alternate stylesheet" hreflang="pt-BR" href="https://nulavio.net/x.css">\n'
+        self.assertNotIn("og:locale:alternate", self.card(self.page(alternate=sheet)))
+
+    def test_the_head_ends_at_its_own_end_tag(self):
+        # #900: not at a </head> inside a comment, and also at an upper-case one.
+        commented = self.page("<!-- moved up from </head> -->\n")
+        made = build_site.link_preview(commented, "x")
+        self.assertIn("<!-- moved up from </head> -->\n", made)
+        self.assertEqual(build_site.Discovery(made).card["og:title"], 'Tom & "Jerry"')
+        self.assertLess(made.index("<!-- moved up"), made.index('<meta property="og:type"'))
+        upper = self.page().replace("</head>", "</HEAD>")
+        made = build_site.link_preview(upper, "x")
+        self.assertRegex(made, r'<meta name="twitter:image:alt" content="[^"]*">\n</HEAD>\n<body>')
+        self.assertEqual(build_site.Discovery(made).card["og:url"], "https://nulavio.net/en/x/")
+        # what the body says is not the head's
+        body = self.page().replace("<body>\n", '<body>\n<link rel="canonical" href="https://nulavio.net/other/">\n')
+        self.assertEqual(build_site.Discovery(body).canonicals, ["https://nulavio.net/en/x/"])
+        with self.assertRaisesRegex(build_site.BuildError, "has none"):
+            build_site.link_preview(self.page().replace("</head>\n", ""), "x")
+
+    def test_a_title_is_text(self):
+        # #900: a literal < in a title is part of it, with the parser this Python has and with one that
+        # reads a title as markup: one without the escapable raw text of Python 3.14 (backported to some
+        # 3.12 releases only, not 3.12.11), which has no RCDATA_CONTENT_ELEMENTS or no title in it.
+        text = self.page().replace('Tom &amp; "Jerry"', "When <code> is &lt;useful&gt; &amp; </Title >")
+        for parser in ("this one", "older"):
+            older = mock.patch.object(build_site.Discovery, "RCDATA_CONTENT_ELEMENTS", (), create=True)
+            with self.subTest(parser=parser), older if parser == "older" else contextlib.nullcontext():
+                discovery = build_site.Discovery(text)
+                self.assertEqual(discovery.title, "When <code> is <useful> & ")
+                self.assertEqual(discovery.canonicals, ["https://nulavio.net/en/x/"])
+                self.assertEqual(self.card(text)["og:title"], "When <code> is <useful> &")
 
     def test_a_page_behind_noindex_has_no_preview(self):
         for robots in ("noindex", "NONE", "NoIndex, follow"):
