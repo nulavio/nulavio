@@ -1277,7 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["compose"]:
         parser = argparse.ArgumentParser(prog="capture_site.py compose", description="Cut and encode a capture into the tree.")
-        parser.add_argument("raw", type=Path, help="the site-shots/ directory the capture wrote")
+        parser.add_argument("raw", type=Path, help="the run directory the capture printed (site-shots/<run>/)")
         return compose(parser.parse_args(argv[1:]).raw)
     if argv[:1] == ["cut"]:
         argparse.ArgumentParser(prog="capture_site.py cut", description=cut.__doc__).parse_args(argv[1:])
