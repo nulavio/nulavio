@@ -21,6 +21,14 @@ and Ubuntu's `test_1password` popup smoke test. Run `47183774726` skipped engine
 and is outside the count. 1Password login, desktop-app unlock and autofill remain manual.
 [Run and job evidence for #815](https://github.com/nulavio/nulavio/issues/815#issuecomment-7397685621).
 
+**Firefox 161.0.1 preparation, 2026-12-05.** On Mozilla's signed Linux x86-64
+en-US build (`20261130185826`), the Nulavio source launcher's
+`test_password_extensions.py` passed all four popup checks in a disposable profile.
+1Password 8.12.46.29, Bitwarden 2026.11.0, KeePassXC-Browser 1.10.4.1 and
+Proton Pass 1.44.0 each had a valid Mozilla signature, a running background
+extension and a rendered popup. The Nulavio Track B build, account sign-in,
+unlock and autofill need their own checks. [Engine preparation and verification](https://github.com/nulavio/nulavio/pull/1241).
+
 ## Platform behaviour (Gecko, Track A)
 
 | Behaviour | Result | Evidence |

@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 
 import openpgp_sign as ops  # noqa: E402
 from child_env import child_env  # noqa: E402
-from gpg_tool import require, requires_gpg  # noqa: E402
+from gpg_tool import gnupg_base, require, requires_gpg  # noqa: E402
 
 SCRIPT = ROOT / "scripts" / "release" / "openpgp_sign.py"
 
@@ -88,7 +88,7 @@ else:
 class OpenPgpSignTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix="nulavio-ops-"))
+        cls.tmp = Path(tempfile.mkdtemp(prefix="nulavio-ops-", dir=gnupg_base("nulavio-ops-", "gnupg")))  # #1134
         cls.home = cls.tmp / "gnupg"
         cls.home.mkdir(mode=0o700)
         cls.gpg(

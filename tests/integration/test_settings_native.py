@@ -235,6 +235,9 @@ class NativeSettingsTest(unittest.TestCase):
         self.assertNotIn("profiles", general)
         self.assertIn("defaultBrowserSync", general)
         self.assertEqual(self.groups("paneNulavioProfiles"), ["nulavioHere", "nulavioProfilesManage", "nulavioRouting"])
+        help_row = self.control('setting-group[groupid="nulavioRouting"] #nulavio-google-sign-in')
+        self.assertEqual(help_row["label"], "Serviços do Google em que você faz login")
+        self.assertIn("endereço IP", help_row["description"])
 
     def test_01c_the_assistant_and_the_engines_ai_controls_are_one_pane(self):
         label = DOC + "return d.getElementById(arguments[0])?.textContent.trim() ?? null;"
@@ -346,6 +349,9 @@ class NativeSettingsTest(unittest.TestCase):
             + """return group?.querySelector("moz-fieldset")?.label ?? null;"""
         )
         self.assertEqual(harness.wait_until(lambda: self.m.chrome(heading), 15), "Which site opens in which profile")
+        help_row = self.control('setting-group[groupid="nulavioRouting"] #nulavio-google-sign-in')
+        self.assertEqual(help_row["label"], "Google services you sign in to")
+        self.assertIn("IP address", help_row["description"])
         self.assertEqual(self.control("#nulavio-routing-enabled", lambda s: s.get("label"))["label"], "Use routing rules")
         self.assertEqual(self.control("#nulavio-profile-new-create", lambda s: s.get("label"))["label"], "Create profile")
 

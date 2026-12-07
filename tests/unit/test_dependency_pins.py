@@ -192,16 +192,18 @@ def requirements_text(data: bytes, name: str) -> str:
 
 
 def requirement_problems(data: bytes, name: str) -> list[str]:
-    """What keeps a requirements file from pinning every package by version and hash alone; empty when nothing."""
+    """Check that pip can install only wheels pinned by version and hash."""
     try:
         requirements = pip_lines(requirements_text(data, name))
     except AssertionError as error:
         return [str(error)]
-    # The one pip option allowed: wheels only, so pip never builds an sdist with build requirements
-    # that no hash covers (#1166). No index, trusted host or other option may change where pins come from.
+    # A pin's hashes do not say which one covers an sdist. Require wheels only in every file (#1177).
     options = [r.strip() for r in requirements if r.lstrip().startswith("-")]
     # Only an option's name and a requirement's leading name reach the log, never a value such as a URL (I3).
-    problems = [f"{name}: option {OPTION_NAME.match(o).group()}" for o in options if o != "--only-binary=:all:"]
+    wheels_only = "--only-binary=:all:"
+    problems = [f"{name}: option {OPTION_NAME.match(o).group()}" for o in options if o != wheels_only]
+    if wheels_only not in options:
+        problems.append(f"{name}: no {wheels_only} line")
     requirements = [r for r in requirements if not r.lstrip().startswith("-")]
     if not requirements:
         problems.append(f"{name}: no requirement")
@@ -217,13 +219,15 @@ class OtherPinsTest(unittest.TestCase):
     def test_python_tools_are_pinned_with_hashes(self):
         files = sorted((ROOT / "requirements").glob("*.txt"))
         self.assertIn("fuzz.txt", [f.name for f in files])
-        # Its sdist is pinned too, so wheels only: as a line pip reads, not text a comment could swallow (#1166).
-        fuzz = ROOT / "requirements" / "fuzz.txt"
-        # Not assertIn: its message would print every line, values included (I3).
-        lines = pip_lines(requirements_text(fuzz.read_bytes(), fuzz.name))
-        self.assertTrue("--only-binary=:all:" in lines, "fuzz.txt: no --only-binary=:all: line")
         for path in files:
             self.assertEqual(requirement_problems(path.read_bytes(), path.name), [])
+
+    def test_wheels_only_must_be_a_pip_option_in_each_file(self):
+        pin = b"example==1.0 --hash=sha256:" + b"a" * 64 + b"\n"
+        self.assertEqual(requirement_problems(b"--only-binary=:all:\n" + pin, "extra.txt"), [])
+        for header in (b"", b"# --only-binary=:all:\n"):
+            with self.subTest(header=header):
+                self.assertEqual(requirement_problems(header + pin, "extra.txt"), ["extra.txt: no --only-binary=:all: line"])
 
     def test_pin_check_refuses_what_pip_would_read_differently(self):
         # Each case on dev.txt's own pin and hashes, laid out as pip-compile and Dependabot write them (so a
@@ -232,7 +236,8 @@ class OtherPinsTest(unittest.TestCase):
         self.assertEqual(requirement_problems(actual, "dev.txt"), [])
         pin, *hashes = next(r for r in pip_lines(actual.decode("utf-8")) if not r.startswith("-")).split()
         hashes *= 2 if len(hashes) == 1 else 1  # the cases below need a second hash line, even for a one-hash pin
-        real = f"# Development tools only.\n{pin} \\\n".encode() + b" \\\n".join(b"    " + h.encode() for h in hashes) + b"\n"
+        header = b"# Development tools only.\n--only-binary=:all:\n"
+        real = header + f"{pin} \\\n".encode() + b" \\\n".join(b"    " + h.encode() for h in hashes) + b"\n"
         self.assertEqual(requirement_problems(real, "dev.txt"), [])
         # pip parts the pin from its options at spaces, then reads the options with shlex: a tab before the first
         # hash leaves that hash inside the pin, a tab between later hashes is read as a space.
@@ -251,7 +256,7 @@ class OtherPinsTest(unittest.TestCase):
             "option between hashes": real.replace(b" \\\n", b" --global-option=x \\\n", 1),
             "trailing text": last + b" x\n",
             "environment marker": re.sub(rb"(==[^ ]+) ", rb'\1;python_version>"3" ', real, count=1),
-            "no hash": pin.encode() + b"\n",
+            "no hash": header + pin.encode() + b"\n",
             "malformed version": real.replace(b"==", b"==0..", 1),
             "version pip normalises": real.replace(b"==", b"==0", 1),
             "name pip refuses": real.replace(b"==", b"-==", 1),
@@ -541,7 +546,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_extension_verdicts(self):
         entry = {"key": "x", "id": "x@y", "version": "1.0", "sha256": "a" * 64, "size": 10}
-        same = {"version": "1.0", "sha256": "a" * 64, "size": 10, "created": "2026-01-01T00:00:00Z"}
+        same = {"version": "1.0", "sha256": "a" * 64, "size": 10, "created": "2026-01-01T00:00:00Z", "status": "public"}
         now = watch.parse_time("2026-03-01T00:00:00Z")
 
         def verdict(current, block=None, served=same, newer=None, complete=True):
@@ -886,6 +891,7 @@ class ExtensionLagTest(unittest.TestCase):
                     raise OSError(f"test: page {page} is down")
                 more = page * size < len(versions)
                 return {
+                    "count": len(versions),  # as AMO's reply has it (tests/fixtures/amo/)
                     "next": "https://elsewhere.example/next" if more else None,
                     "results": versions[(page - 1) * size : page * size],
                 }
@@ -1087,6 +1093,101 @@ class ExtensionLagTest(unittest.TestCase):
     def test_a_lock_size_held_as_text_is_read_as_the_launcher_reads_it(self):
         row, _ = self.stream_row(self.stream(0), at("2026-06-20T00:00:00Z"), size="10")  # the launcher takes int("10")
         self.assertEqual((row.state, row.text), ("ok", "x 1.0 is AMO's current version"))
+
+    def test_a_versions_list_that_shrinks_between_pages_is_unavailable_data(self):
+        # #830: AMO pages by offset, newest first. uBlock Origin's recorded list (159 versions) in pages of two: 1.77.2
+        # and 1.77.0, then 1.76.6 and the pin. If 1.77.2 leaves the list before the second page is read, that page
+        # starts one entry later (the pin and 1.76.2) and 1.76.6, the first version after the pin, is never seen.
+        now = at("2026-12-22T20:00:00Z")  # 1.76.6 is 32 days old, 1.77.0 only 30
+        recorded = RecordedAmo(["ublock-origin"]).replies[UBLOCK + "versions/?page=1&page_size=50"]
+        results = recorded["results"]
+        self.assertEqual([v["version"] for v in results[:4]], ["1.77.2", "1.77.0", "1.76.6", "1.76.4"])
+
+        def pages(second, count):
+            return {
+                UBLOCK + "versions/?page=1&page_size=2": {**recorded, "count": 159, "results": results[:2]},
+                UBLOCK + "versions/?page=2&page_size=2": {**recorded, "count": count, "results": second},
+            }
+
+        with mock.patch.object(watch, "VERSIONS_PAGE_SIZE", 2):
+            row = self.rows(RecordedAmo(["ublock-origin"], pages(results[2:4], 159)), now)["ublock-origin"]
+            self.assertEqual(row.state, "fail", row.text)  # the list as it was: counted from 1.76.6
+            self.assertIn("AMO has had 1.76.6 for 32 days", row.text)
+            row = self.rows(RecordedAmo(["ublock-origin"], pages(results[3:5], 158)), now)["ublock-origin"]
+            self.assertEqual(row.state, "error", row.text)  # not a warning counted from 1.77.0
+            self.assertIn("no data from addons.mozilla.org", row.text)
+            # a page that does not say how many versions the list holds cannot show that it did not change
+            second = {k: v for k, v in pages(results[2:4], 159)[UBLOCK + "versions/?page=2&page_size=2"].items() if k != "count"}
+            change = {**pages(results[2:4], 159), UBLOCK + "versions/?page=2&page_size=2": second}
+            row = self.rows(RecordedAmo(["ublock-origin"], change), now)["ublock-origin"]
+            self.assertEqual(row.state, "error", row.text)
+
+    # OCR round 3 on #820 (#840) ----------------------------------------------------------------------------------
+
+    def test_the_refresh_script_is_advised_only_for_a_checked_current_version(self):
+        # the refresh script takes AMO's current version: advised only when that version is listed, public, higher
+        # than the pin and made after it; otherwise the row names the version to take by hand
+        versions = self.stream(2)  # 1.2 (2026-05-21), 1.1 (2026-05-11) and the pin
+        public = versions[0]
+        versions[0] = {**public, "file": {**public["file"], "status": "disabled"}}  # the list shows 1.2 disabled
+        row, _ = self.stream_row(versions, at("2026-06-20T00:00:00Z"), current=public)
+        self.assertEqual(row.state, "fail", row.text)
+        self.assertIn("AMO has had 1.1 for 40 days (current 1.2): update the lock to 1.1 by hand", row.text)
+        row, _ = self.stream_row(self.stream(2), at("2026-06-20T00:00:00Z"))  # 1.2 listed and public: the script
+        self.assertIn("for 40 days (current 1.2): run scripts/upstream/refresh_extensions_lock.py", row.text)
+        # AMO's summary did not come: nothing says what the script would take
+        net = RecordedAmo(["ublock-origin"], {UBLOCK: {"current_version": None}})
+        row = self.rows(net, at("2026-12-22T20:00:00Z"))["ublock-origin"]
+        self.assertEqual(row.state, "fail", row.text)
+        self.assertIn("AMO has had 1.76.6 for 32 days: update the lock to 1.76.6 by hand", row.text)
+        # the pinned version is gone and AMO's summary still names it: the script would see no change
+        pinned = "addons/addon/keepassxc-browser%40keepassxc.org/versions/1.10.4.1/"
+        row = self.rows(RecordedAmo(["keepassxc-browser"], {pinned: None}), at("2026-11-26T20:00:00Z"))["keepassxc-browser"]
+        self.assertEqual(row.state, "fail", row.text)
+        self.assertIn("AMO no longer serves the pinned version", row.text)
+        self.assertNotIn("refresh the lock now", row.text)
+        self.assertIn("by hand", row.text)
+        # gone while AMO's current version is a newer, public one: the script takes that one
+        row = self.rows(RecordedAmo(["ublock-origin"], {UBLOCK + "versions/1.76.4/": None}), at("2026-11-26T20:00:00Z"))
+        self.assertIn("no longer serves the pinned version: refresh the lock now", row["ublock-origin"].text)
+
+    def test_a_summary_that_names_the_pin_does_not_hide_a_newer_version_in_the_list(self):
+        versions = self.stream(1)  # 1.1 (2026-05-11), listed and public, and the pin, which AMO's summary names current
+        row, requested = self.stream_row(versions, at("2026-06-20T00:00:00Z"), current=versions[-1])
+        self.assertTrue([u for u in requested if "versions/?" in u], "the versions list is read")
+        self.assertEqual(row.state, "fail", row.text)
+        self.assertIn("AMO has had 1.1 for 40 days (current 1.0): update the lock to 1.1 by hand", row.text)
+        row, _ = self.stream_row(versions, at("2026-05-31T00:00:00Z"), current=versions[-1])
+        self.assertEqual(row.state, "warn", row.text)
+        # nothing newer in the list: the pin is current
+        row, _ = self.stream_row(versions[-1:], at("2026-06-20T00:00:00Z"))
+        self.assertEqual((row.state, row.text), ("ok", "x 1.0 is AMO's current version"))
+        # the pages read hold only unlisted versions and stop before the pin: its unread part is not known to be empty
+        unlisted = [{**v, "channel": "unlisted"} for v in self.stream(3)[:-1]]
+        pin = versions[-1]
+        row, _ = self.stream_row([*unlisted, pin], at("2026-06-20T00:00:00Z"), page_size=1, pages=2, current=pin)
+        self.assertEqual(row.state, "error", row.text)
+        self.assertIn("not read back to it", row.text)
+
+    def test_a_current_version_whose_file_is_not_public_does_not_bound_the_lag(self):
+        versions = self.stream(17)  # the list down: AMO's current version 1.17 (58 days on 2026-12-15) is all there is
+        current = {**versions[0], "file": {**versions[0]["file"], "status": "disabled"}}
+        row, _ = self.stream_row(versions, at("2026-12-15T00:00:00Z"), down_pages=(1,), current=current)
+        self.assertEqual(row.state, "error", row.text)
+        # every reply there: the list's first version after the pin counts, the summary's disabled file does not
+        row, _ = self.stream_row(versions[-1:], at("2026-12-15T00:00:00Z"), current=current)
+        self.assertEqual(row.state, "warn", row.text)
+        self.assertIn("1.17 is not public on AMO", row.text)
+
+    def test_the_security_changelog_states_the_new_lag_rules(self):
+        # REVIEW.md I11: the watch's verdicts and advice changed (#830, #840), so the security changelog says how
+        changelog = (ROOT / "docs" / "security" / "changelog.md").read_text(encoding="utf-8")
+        entry = next(line for line in changelog.splitlines() if line.startswith("- **Dependency watch, extension lag** "))
+        self.assertIn("(#830, #840)", entry)
+        for rule in ("count of versions differs", "read also when AMO's summary names the pin", "update the lock by hand"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, entry)
+        self.assertTrue(entry.endswith("It is a maintainer-side alert: nothing changes in the browser."), entry)
 
     def test_a_slow_amo_still_reads_every_blocklist(self):
         # every AMO request answers after 10 s: AMO_BUDGET covers the 10 summary and blocklist requests main made, so
