@@ -33,6 +33,7 @@ cuts, and which frame its still picture is, from stills.json of scripts/site/sce
 commit(s) the numbers, excerpts and captures come from; outside --release
 they say so when the tree had changes or the build predates the commit.
 The build fails if a ``{{`` is left.
+The agent instruction files of site/ (AGENT_FILES) are left out of the output.
 
 The "What's new" pages (novidades/, en/whats-new/, an index and one page per version)
 are generated from packaging/whats-new/ for the versions up to the published one
@@ -112,6 +113,9 @@ PAGES = {
     "404.html": None,
 }
 STYLESHEETS = ("site.css", "landing.css", "inter.css", "waitlist.css")  # served from /assets/
+# Instructions for agents working on site/ (site/AGENTS.md, and CLAUDE.md that imports it): kept in the
+# source, never copied into the build, so the deploy does not publish them (#1261). Any directory.
+AGENT_FILES = ("AGENTS.md", "CLAUDE.md")
 DOWNLOAD_PAGES = {"baixar/index.html": "pt-BR", "en/download/index.html": "en-US"}
 PUBLIC_KEY = Path("site/keys/nulavio-packages.asc")
 REPO_FILE = Path("site/rpm/nulavio.repo")
@@ -626,8 +630,9 @@ CARD = (
 
 def link_preview(text: str, page: str) -> str:
     """The page with the link-preview tags in its head, when it is to have them and has none. The head
-    is read as HTML (attributes in any order, comments ignored); a page behind noindex has no preview,
-    and a page that writes its own writes a whole one."""
+    is read as HTML (attributes in any order, comments ignored) and the tags go before its own </head>
+    end tag, in any case and never one inside a comment; a page behind noindex has no preview, and a
+    page that writes its own writes a whole one."""
     discovery = Discovery(text)
     shared = not discovery.noindex and bool(discovery.canonicals)
     if discovery.card:
@@ -668,14 +673,27 @@ def link_preview(text: str, page: str) -> str:
         f'<meta name="twitter:image" content="{image}">\n'
         f'<meta name="twitter:image:alt" content="{html.escape(preview["alt"])}">\n'
     )
-    return text.replace("</head>", tags + "</head>", 1)
+    if discovery.head_end is None:
+        raise BuildError(f"{page}: a link preview goes before the head's </head>, and the page has none")
+    return text[: discovery.head_end] + tags + text[discovery.head_end :]
 
 
 # -- build --------------------------------------------------------------------------------
 
 
+def rel_tokens(value: str) -> set[str]:
+    """A rel attribute as HTML reads it: tokens split on ASCII whitespace, compared without case."""
+    return {token.lower() for token in re.split(r"[\t\n\f\r ]+", value) if token}
+
+
 class Discovery(HTMLParser):
-    """Read discovery directives from the rendered head, including future noindex pages."""
+    """Read discovery directives from the rendered head, including future noindex pages.
+
+    The head is read as HTML (#900): it ends at the parser's own </head> end tag (in any case, never
+    one inside a comment, a script or the title) or where the body starts, and head_end is where that
+    end tag starts in the text (None when the page writes none). rel is a list of tokens, and a title
+    is text: a literal < in it is part of it, also on a parser without the escapable raw text of
+    Python 3.14, which not every 3.12 release has (3.12.11 does not)."""
 
     def __init__(self, text: str):
         super().__init__()
@@ -685,12 +703,25 @@ class Discovery(HTMLParser):
         # For the link preview: the page's language, title and description, and the preview tags it wrote.
         self.language = self.title = self.description = ""
         self.card: dict[str, str] = {}
-        self._in_title = False
-        self.feed(text.partition("</head>")[0])
+        self.head_end: int | None = None
+        self._in_title = self._raw_title = self._done = False
+        self._lines = [0] + [match.end() for match in re.finditer("\n", text)]
+        self.feed(text)
+        self.close()
+        if self._raw_title:
+            self.title = html.unescape(self.title)
 
     def handle_starttag(self, tag, attrs):
+        if self._done or tag == "body":
+            self._done = True
+            return
         attrs = {key: value or "" for key, value in attrs}
         self._in_title = tag == "title"
+        if self._in_title and "title" not in getattr(self, "RCDATA_CONTENT_ELEMENTS", ()):
+            # An older parser reads the title's text as markup: read it to its end tag as raw text, as
+            # script is read, and resolve its character references once it is whole.
+            self.set_cdata_mode("title")
+            self._raw_title = True
         if tag == "html":
             self.language = attrs.get("lang", "")
         if tag == "meta":
@@ -701,16 +732,24 @@ class Discovery(HTMLParser):
                 self.card[key.lower()] = attrs.get("content", "")
         if tag == "meta" and attrs.get("name", "").lower() == "robots":
             self.noindex |= bool({"noindex", "none"} & set(re.split(r"[\s,]+", attrs.get("content", "").lower())))
-        if tag == "link" and attrs.get("rel") == "canonical":
+        rel = rel_tokens(attrs.get("rel", "")) if tag == "link" else set()
+        if "canonical" in rel:
             self.canonicals.append(attrs["href"])
-        if tag == "link" and attrs.get("rel") == "alternate" and "hreflang" in attrs:
-            self.alternates.append(attrs)
+        # A translation; an alternate style sheet is not one.
+        if "alternate" in rel and "stylesheet" not in rel and "hreflang" in attrs:
+            self.alternates.append({**attrs, "rel": "alternate"})
 
     def handle_endtag(self, tag):
+        if self._done:
+            return
         self._in_title &= tag != "title"
+        if tag == "head":
+            line, column = self.getpos()
+            self.head_end = self._lines[line - 1] + column
+            self._done = True
 
     def handle_data(self, data):
-        if self._in_title:
+        if self._in_title and not self._done:
             self.title += data
 
 
@@ -763,7 +802,7 @@ def build(out: Path, *, release: bool = False, commit: str = "HEAD", evidence: s
         src = release_tree(commit, Path(tmp)) if release else ROOT
         # A capture can be refreshed while a local build runs. Check the bytes this build will serve.
         site = Path(tmp) / "site"
-        shutil.copytree(src / "site", site)
+        shutil.copytree(src / "site", site, ignore=shutil.ignore_patterns(*AGENT_FILES))
         manifest = load_manifest(site)
         if release and manifest["files"]:
             wanted = git("rev-parse", "--short=7", commit)
