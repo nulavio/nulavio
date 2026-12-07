@@ -1509,8 +1509,17 @@ class LookalikeContinueFocusTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         driver = ROOT / "tests" / "lib" / "lookalike_page_driver.mjs"
-        page = SHELL / "passwords" / "lookalike.js"
-        done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            # A copy in a package that says its files are ES modules, as test_assistant's shell_package does: a node
+            # without module syntax detection (before 22.7 and 20.19) would read the page's `.js` files as CommonJS.
+            root = Path(tmp)
+            (root / "package.json").write_text('{"type": "module"}\n')
+            for part in ("passwords", "lib"):
+                shutil.copytree(SHELL / part, root / part)
+            (root / "modules").mkdir()
+            shutil.copy2(SHELL / "modules" / "NulavioAvatars.sys.mjs", root / "modules")  # ui.js imports it
+            page = root / "passwords" / "lookalike.js"
+            done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
         cls.out = json.loads(done.stdout)
 
     def test_the_focus_stays_on_continue_after_a_failed_save(self):
