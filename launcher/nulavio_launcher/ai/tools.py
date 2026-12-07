@@ -855,7 +855,7 @@ class Bridge:
         address is read once more after it and judged then: the last read before the action is the tab's address, as
         it was before that check came (OpenCodeReview on #812, round 3). A move to another of the agent's sites has its
         host looked up to know whether the error may name it (_hidden), and the call is checked before and after that
-        lookup too (#843): one ended or cancelled meanwhile gets its own refusal, not the move."""
+        lookup too (#843): one ended meanwhile gets its own refusal, not the move, and one cancelled ends as cancelled."""
         self._url_of(tab, cancel, timeout=timeout)
         self._go_on()
         now = self._url_of(tab, cancel, timeout=timeout)
@@ -1826,8 +1826,8 @@ class Bridge:
     def _needs_not_allowed(self, agent: dict, url: str, place: str = "") -> list[str]:
         """The capabilities the address needs that this agent does not have without asking, there (`place`). Its host
         is looked up only to word a result (tabs_list, _hidden), and the call is checked before and after that lookup
-        (_go_on, #843): one cancelled, stopped, paused, revoked or re-keyed meanwhile ends with its own refusal, and
-        nothing is looked up for it or said of the site."""
+        (_go_on, #843): one stopped, paused, revoked or re-keyed meanwhile ends with its own refusal, one cancelled ends
+        as cancelled, and nothing is looked up for it or said of the site."""
 
         def lookup(host: str) -> bool:
             self._go_on()
