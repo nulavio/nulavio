@@ -121,8 +121,12 @@ NO_DATA_TO_NULAVIO = re.compile(
 THE_BROWSER = re.compile(r"(?i)\b(browser|navegador)")
 ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
 # Where a sentence's clauses part: the qualifier must stand in the clause that makes the denial (#904).
-# A colon or semicolon parts clauses only before a space, so an address or a time stays whole.
-CLAUSE = re.compile(r"(?i)[;:](?=\s)|\b(?:because|porque|pois)\b")
+# A colon or semicolon parts clauses only before a space, so an address or a time stays whole. A dash or a
+# parenthesis parts them too, so an aside is its own clause: "There is no Nulavio server (on its own, the
+# browser contacts Mozilla)." is refused, and so is "The browser (on its own) contacts no Nulavio server.",
+# which the site writes with commas. "So" and "então" part clauses after a comma only, and "as" not at all:
+# "The browser, as shipped and on its own, contacts no Nulavio server." would be refused.
+CLAUSE = re.compile(r"(?i)[;:](?=\s)|[()—–]|\s-\s|\b(?:because|since|porque|pois|já que)\b|,\s*(?:so|então)\b")
 
 
 def unqualified_server_claim(sentence: str) -> bool:
@@ -518,6 +522,21 @@ class SiteTest(unittest.TestCase):
             "The browser on its own contacts Mozilla; there is no Nulavio server.",
             "Sozinho, o navegador acessa a Mozilla, pois não há servidor do Nulavio.",
             "The browser, on its own: no Nulavio server.",
+            "On its own, the browser contacts Mozilla since there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla, so there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla — there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla—there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla – there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla - there is no Nulavio server.",
+            "On its own, the browser contacts Mozilla (there is no Nulavio server).",
+            "There is no Nulavio server (on its own, the browser contacts Mozilla).",
+            "There is no Nulavio server — on its own, the browser contacts Mozilla.",
+            "Sozinho, o navegador acessa a Mozilla já que não há servidor do Nulavio.",
+            "Sozinho, o navegador acessa a Mozilla, então não há servidor do Nulavio.",
+            "Sozinho, o navegador acessa a Mozilla (não há servidor do Nulavio).",
+            # An aside is a clause of its own, also when it holds the qualifier: the site writes it with commas.
+            "The browser (on its own) contacts no Nulavio server.",
+            "The browser — on its own — contacts no Nulavio server.",
             # Passive data claims (#904).
             "Nothing is sent to Nulavio.",
             "Nada é enviado ao Nulavio.",
@@ -545,6 +564,12 @@ class SiteTest(unittest.TestCase):
             "No telemetry, no account.",
             "Ao enviar o formulário, o navegador envia dados a servidores do Nulavio.",
             "On its own, the browser contacts Mozilla because it updates its blocklists.",
+            "Since 161.0, the browser on its own contacts no Nulavio server.",
+            "The browser, as shipped and on its own, contacts no Nulavio server.",
+            "On its own, the browser contacts no Nulavio server, so it sends you nothing.",
+            "The built-in blocker loads its lists; on its own, the browser contacts no Nulavio server.",
+            "Sozinho, o navegador não acessa nenhum servidor do Nulavio (só a Mozilla, para atualizar listas).",
+            "On its own, the browser contacts no Nulavio server — only Mozilla, for its blocklists.",
             "Nothing is sent to Nulavio by the browser on its own.",
             "Pelo navegador sozinho, nada é enviado ao Nulavio.",
             "Nothing is ever sent to Nulavio by the browser on its own.",
