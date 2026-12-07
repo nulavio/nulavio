@@ -2990,6 +2990,15 @@ class PageResultsTest(Home):
                                       "characters); the page goes on. 100,000 is the most page_read returns.]"))  # fmt: skip
         self.assertNotIn("larger max_chars", text[-300:])
 
+    def test_the_read_cut_line_is_shorter_than_the_assistants_cut_line(self):
+        """The assistant ends a result it cuts with TOOL_CUT inside its 20,000 characters (#860): page_read's own line
+        (#1295) must be shorter, so such a result loses it whole and never ends in a part of it."""
+        longest = tools.READ_CUT.format(limit=tools.READ_MAX_CHARS, more=tools.READ_MORE.format(most=tools.READ_MAX_CHARS))
+        self.assertLess(len(longest), len(assistant.TOOL_CUT))
+        cut = assistant._cut("x" * 19_900 + longest, assistant.MAX_TOOL_CHARS)
+        self.assertTrue(cut.endswith(assistant.TOOL_CUT))
+        self.assertNotIn("[Nulavio: page_read", cut)
+
     def test_a_read_that_fits_max_chars_ends_with_the_pages_text(self):
         for page in ("Hello", "z" * 100):
             with self.subTest(chars=len(page)):
