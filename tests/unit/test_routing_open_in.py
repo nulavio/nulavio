@@ -897,8 +897,12 @@ class ReplacedProfileSourceTest(unittest.TestCase):
     def test_the_unlock_page_reads_itself_again_after_a_refused_send(self):
         text = UNLOCK_PAGE.read_text(encoding="utf-8")
         self.assertIn('const isRefused = e => String(e?.message ?? e) === "invalid-profile";', text)
-        self.assertIn("if (!isGone(e) && !isRefused(e)) {\n    return errorText(e);", text)
-        self.assertIn('return isRefused(e) ? errorText(e) : t("vaultMethodGone");', text)
+        self.assertIn(
+            'if (!isGone(e) && !isRefused(e)) {\n    setState(state, errorText(e), "error", e);\n'
+            "    return;\n  }\n  try {\n    await render();",
+            text,
+        )
+        self.assertIn('setState(state, isRefused(e) ? errorText(e) : t("vaultMethodGone"), "error");', text)
 
     def test_the_settings_rule_row_shows_the_profile_routing_named(self):
         text = SETTINGS_PANES.read_text(encoding="utf-8")

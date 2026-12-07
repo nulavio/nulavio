@@ -110,6 +110,81 @@ class ComposeTest(unittest.TestCase):
             {"en-US": {"transcript": "On screen"}, "pt-BR": {"transcript": "Na tela, de novo"}},
         )
 
+    def test_compose_checks_browser_words_even_when_it_keeps_an_earlier_capture(self):
+        window = "On screen: band «Banking» and «Protected»; tabs «Monthly», «Bills» and «Savings»; address «bank.example»."
+        guard = "On screen: «Changes», with a card for each change: «Added»."
+        en = shot("window-en-US-light")
+        en["meta"].update(figure="fig-1", locale="en-US", transcript=window)
+        figures = {"fig-5": {"en-US": {"transcript": guard, "cards": ["Added"]}}}
+        self.record([en], figures)
+        for user, host in (("en", "site"), ("screen", "and"), ("card", "capture_site")):
+            with (
+                self.subTest(user=user, host=host),
+                unittest.mock.patch.dict(os.environ, {"USER": user}),
+                unittest.mock.patch.object(capture_site.os, "uname", return_value=unittest.mock.Mock(nodename=host)),
+            ):
+                self.assertEqual(capture_site.compose(self.raw), 0)
+                self.assertEqual(self.manifest()["files"][0]["transcript"], window)
+        before = self.tree()
+        with unittest.mock.patch.dict(os.environ, {"USER": "Added"}), self.assertRaisesRegex(SystemExit, "personal value"):
+            capture_site.cut()
+        self.assertEqual(self.tree(), before)
+        self.record([shot("window-pt-BR-light")])
+        for name in ("Banking", "Bills", "bank.example", "Changes", "Added"):
+            with self.subTest(name=name), unittest.mock.patch.dict(os.environ, {"USER": name}):
+                with self.assertRaisesRegex(SystemExit, "personal value"):
+                    capture_site.compose(self.raw)
+                self.assertEqual(self.tree(), before)
+
+    def test_compose_refuses_private_dom_fields_and_home_in_metadata_before_publishing(self):
+        for fields in (
+            {"transcript": "nv-test-user-q7 · Protected"},
+            {"band_data": {"name": "nv-test-host-q7"}},
+            {"identity_box": "verified nv-test-host-q7"},
+            {"harness": "/nv-test-home-q7/bin"},
+        ):
+            with self.subTest(fields=fields):
+                entry = shot("band-en-US-light")
+                entry["meta"].update(figure="fig-2", **fields)
+                self.record([entry])
+                with self.assertRaisesRegex(SystemExit, "personal value"):
+                    capture_site.compose(self.raw)
+                self.assertEqual(self.tree(), {})
+
+    def test_guard_titles_check_sentence_final_names_and_the_localhost_login(self):
+        self.record([shot("window-en-US-light")])
+        self.assertEqual(capture_site.compose(self.raw), 0)
+        before = self.tree()
+        for locale, title, user in (
+            ("pt-BR", "Computador nv-test-host-q7.", "en"),
+            ("en-US", "Account localhost", "localhost"),
+        ):
+            with self.subTest(title=title), unittest.mock.patch.dict(os.environ, {"USER": user}):
+                guard = capture_site.guard_transcript(locale, title, ["TLS"])
+                self.record([shot("window-en-US-light")], {"fig-5": {locale: {"transcript": guard}}})
+                with self.assertRaisesRegex(SystemExit, "personal value"):
+                    capture_site.compose(self.raw)
+                self.assertEqual(self.tree(), before)
+
+    def test_home_with_a_quote_is_checked_as_it_is_written_in_json(self):
+        home = Path('/nv-test-home-"q7"')
+        entry = shot("window-en-US-light")
+        entry["meta"]["harness"] = str(home / "bin")
+        self.record([entry])
+        with unittest.mock.patch.object(Path, "home", return_value=home), self.assertRaisesRegex(SystemExit, "personal value"):
+            capture_site.compose(self.raw)
+        self.assertEqual(self.tree(), {})
+
+    def test_a_failed_scene_can_quote_browser_text_in_its_reason(self):
+        self.record([shot("window-en-US-light")])
+        raw = self.raw / "captures.json"
+        record = json.loads(raw.read_text(encoding="utf-8"))
+        record["left_out"] = [capture_site.left_out_reason("fig-1 en-US", RuntimeError("unexpected tab: nv-test-user-q7"))]
+        raw.write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "personal value"):
+            capture_site.compose(self.raw)
+        self.assertEqual(self.tree(), {})
+
     def test_names_that_are_not_a_captures_shape_change_nothing(self):
         for bad in ({"name": "../../outside"}, {"name": "/tmp/x"}, {"raw": "../secret.png"}, {"raw": "/etc/x.png"}):
             with self.subTest(bad=bad):
@@ -388,6 +463,41 @@ class LeftOutReasonTest(unittest.TestCase):
 
 @requires_pillow
 class SceneStillsTest(unittest.TestCase):
+    def test_each_cut_records_the_digest_of_the_checked_webm(self):
+        import scene_stills
+
+        clips = scene_stills.CLIPS
+        key = "profile-opens-pt-BR"
+        record = json.loads((clips / "manifest.json").read_bytes())
+        clip = record["recordings"][key]
+        record["recordings"] = {key: clip}
+        webm = f"{key}.webm"
+        digest = next(f["sha256"] for f in clip["files"] if f["file"] == webm)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            frames = root / "frames" / key
+            frames.mkdir(parents=True)
+            timeline = {
+                "schema": 1, "scene": clip["scene"], "locale": clip["locale"], "captured": clip["capture"]["utc"],
+                "script_blob": clip["capture"]["script_blob"], "buildid": clip["capture"]["buildid"],
+                "scale": clip["scale"], "frames": [{"t": 0, "file": "0000.png"}], "poster": "0000.png", "cursor": [],
+            }  # fmt: skip
+            (frames / "timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
+            (frames / "0000.png").write_bytes(png(*clip["captured_px"]))
+            (root / "manifest.json").write_text(json.dumps(record), encoding="utf-8")
+            (root / webm).write_bytes((clips / webm).read_bytes())
+            with unittest.mock.patch.object(scene_stills, "CLIPS", root):
+                self.assertEqual(scene_stills.main([str(frames.parent)]), 0)
+                saved = (root / "stills.json").read_bytes()
+                stills = json.loads(saved)["stills"]
+                self.assertEqual(set(stills), {f"{key}-{suffix}.webp" for suffix in ("still", "still-narrow", "detail")})
+                for entry in stills.values():
+                    self.assertEqual(entry.get("source_webm_sha256"), digest)
+                (root / webm).write_bytes((clips / "profile-opens-en-US.webm").read_bytes())
+                with self.assertRaisesRegex(SystemExit, key):
+                    scene_stills.main([str(frames.parent)])
+                self.assertEqual((root / "stills.json").read_bytes(), saved)
+
     def test_a_frame_of_another_size_or_a_rectangle_outside_it_is_refused(self):
         import scene_stills
 

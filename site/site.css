@@ -644,6 +644,19 @@ td .icon { display: inline-block; vertical-align: -3px; margin-right: var(--nv-s
 @container (width < 17rem) {
   .table-scroll :is(tbody th, thead th:first-child) { position: static; }
 }
+@media print {
+  /* Keep all six columns on the sheet at the existing text size. */
+  .cmp { min-width: 0; table-layout: fixed; }
+  .cmp td, .cmp th[scope] {
+    min-width: 0;
+    width: auto;
+    padding: var(--nv-space-2);
+    overflow-wrap: anywhere;
+  }
+  .cmp tbody th, .cmp thead th:first-child { position: static; }
+  .cmp caption { position: static; max-width: none; break-inside: avoid; }
+  #comparison .scroll-hint { display: none; }
+}
 .choose { display: grid; gap: var(--nv-space-6); margin-top: var(--nv-space-7); max-width: 60rem; }
 .choose ul { margin: 0; padding-left: 1.25em; }
 .choose li + li { margin-top: var(--nv-space-2); }

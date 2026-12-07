@@ -397,18 +397,22 @@ class FixtureServer:
 
     def route(self, raw: str):
         path, _, qs = raw.partition("?")
-        query = dict(part.split("=", 1) for part in qs.split("&") if "=" in part)
+        query_fields = qs.split("&")
+        query = dict(part.split("=", 1) for part in query_fields if "=" in part)
         html = "text/html; charset=utf-8"
         if path.startswith("/page/"):
             name = path.rsplit("/", 1)[-1]
             # `frame=<address>`: the page holds a frame (#f) with that address, also when it is loaded again.
-            # Decoded once and kept as given (only escaped for the attribute). A given value that is not an http(s)
-            # address with a host, an empty one included, is a 404.
+            # Decoded once and kept as given (only escaped for the attribute). A bare key or a value without
+            # an http(s) address with a host and a valid port (if specified) is a 404.
+            if "frame" in query_fields:
+                return None, html, {}
             frame = ""
             if "frame" in query:
                 address = urllib.parse.unquote_plus(query["frame"])
                 try:
                     parts = urllib.parse.urlsplit(address)
+                    _ = parts.port  # urlsplit only checks the port when it is read.
                 except ValueError:
                     return None, html, {}
                 if parts.scheme not in ("http", "https") or not parts.hostname:

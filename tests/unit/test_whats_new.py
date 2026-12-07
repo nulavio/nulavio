@@ -72,6 +72,20 @@ class WhatsNewTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(whats_new.RecordError):
                 whats_new.validate(data, file_name)
 
+    def test_autolink_like_text_is_refused(self):
+        for text in (
+            "Read_www.example.invalid/a_b",
+            "Read_https://example.invalid/a_b",
+            "1https://example.invalid/a",
+            "a1https://example.invalid/a",
+            "/https://example.invalid/a",
+            "-https://example.invalid/a",
+            "éhttps://example.invalid/a",
+            "ſhttps://example.invalid/a",
+        ):
+            with self.subTest(text), self.assertRaisesRegex(whats_new.RecordError, "plain text only"):
+                whats_new.validate(changed(en_US__summary=text))
+
     def test_only_published_versions_are_shown_newest_first(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

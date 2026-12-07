@@ -4722,6 +4722,7 @@ class WorkspaceTest(Home):
         (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
         prof = profile.Profile(name="Trabalho", path=folder)
         target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        prof.save_settings({"schema": profile.SETTINGS_SCHEMA, "pending_prefs": {"nulavio.test.pending": 7}})
         me = threading.get_ident()
         real_read = paths.read_private_file
         launch: list[threading.Thread] = []
@@ -4730,7 +4731,7 @@ class WorkspaceTest(Home):
             data = real_read(path)
             if threading.get_ident() == me and Path(path).name == "prefs.js" and not launch:
                 # Between the Bridge's read and its replace, the launcher prepares the profile.
-                launch.append(threading.Thread(target=profile._append_prefs_js, args=(prof, [("nulavio.test.pending", 7)])))
+                launch.append(threading.Thread(target=profile.prepare_for_launch, args=(prof, {})))
                 launch[0].start()
                 launch[0].join(0.5)
             return data
@@ -4906,7 +4907,7 @@ class WorkspaceTest(Home):
         (folder / "prefs.js").write_text(self.KEPT_PREFS, encoding="utf-8")
         prof = profile.Profile(name="work", path=folder)
         with mock.patch.object(profile.Profile, "running_pid", return_value=4242), self.assertRaises(profile.ProfileInUse):
-            profile._append_prefs_js(prof, [("nulavio.test.pending", 7)])
+            profile.prepare_for_launch(prof, {})
         self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
 
     def test_a_launch_behind_a_stuck_prefs_js_change_is_refused_as_busy(self):
@@ -4924,7 +4925,7 @@ class WorkspaceTest(Home):
 
         def launch():
             try:
-                profile._append_prefs_js(prof, [("nulavio.test.pending", 7)])
+                profile.prepare_for_launch(prof, {})
                 outcome.append("appended")
             except profile.ProfileError as exc:
                 outcome.append(str(exc))

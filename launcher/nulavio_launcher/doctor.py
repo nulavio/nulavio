@@ -440,8 +440,7 @@ def check_1password(engine_path: Path | None = None) -> list[Check]:
 
 
 def check_seeds(prof: profile.Profile) -> list[Check]:
-    """A default of Nulavio whose value changed since this profile got it (#384): on its way, or kept as the
-    person's. A choice is only named when the default moved after it was made; any other choice is just a choice."""
+    """Explain introductions that affect this profile (#935) and defaults that moved after it was seeded (#384)."""
     try:
         settings = prof.load_settings()
     except profile.ProfileError as exc:
@@ -457,12 +456,38 @@ def check_seeds(prof: profile.Profile) -> list[Check]:
         where = exc.filename if isinstance(exc.filename, str) else prof.settings_path
         return [Check("profile", f"{prof.name} settings", "fail", f"{where}: {exc.strerror or exc}")]
     try:
-        states = profile.seed_states(prof, settings)
+        baseline = profile.baseline_prefs()
+        states = profile.seed_states(prof, settings, baseline=baseline)
     except (paths.UnsafePathError, OSError, ValueError):
         return []  # prefs.js, the baseline or the seed history cannot be read: nothing to compare; check_guard says why
     checks = []
-    for name, (state, want) in sorted(states.items()):
-        if state == "follows":
+    closed = prof.running_pid() is None
+    for pref in sorted(baseline, key=lambda p: p.name):
+        name = pref.name
+        if name not in states:
+            continue
+        state, want = states[name]
+        if name in settings.get("introduced_protections", {}) and (name in settings.get("seeded", {}) or state == "current"):
+            detail = "When this protection was introduced, the profile had a different saved value."
+            if profile.introduced_value_matches(settings, name, want):
+                detail += f" The one-time default was {prefs.format_value(want)}. {pref.why}"
+            checks.append(Check("defaults", f"{prof.name}: {name}", "info", detail + " Later changes are kept."))
+        if closed and state == "protect":
+            detail = (
+                f"At the next start, the launcher will replace a different saved value with the new protection"
+                f" {prefs.format_value(want)}. {pref.why} Later changes are kept."
+            )
+            checks.append(Check("defaults", f"{prof.name}: {name}", "info", detail))
+        elif closed and state == "new" and settings.get("seeded") and pref.meta.get("seed") == "protective":
+            detail = f"At the next start, the launcher will seed this new protection with {prefs.format_value(want)}. {pref.why}"
+            checks.append(Check("defaults", f"{prof.name}: {name}", "info", detail))
+        elif closed and state == "preserve":
+            checks.append(
+                Check(
+                    "defaults", f"{prof.name}: {name}", "info", "A different saved value predates this default and will be kept."
+                )
+            )
+        elif state == "follows":
             detail = "has an earlier default of Nulavio; the next start of this profile brings the current one"
             checks.append(Check("defaults", f"{prof.name}: {name}", "info", detail))
         elif state == "kept" and profile.default_moved(settings, name, want):

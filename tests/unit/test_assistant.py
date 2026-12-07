@@ -1127,6 +1127,22 @@ const out = {};
   show(win, "https://h.example/outra", "Outra texto");
   out.movedSelected = await attempt(entries.start(chip));
 }
+{  // #784: the older extraction still answers for its original tab, but the newer Include wins.
+  const [win] = newWindow("https://a.example/old", "Antiga");
+  let release;
+  const oldPage = show(win, "https://a.example/old", "Antiga", () => new Promise(resolve => { release = resolve; }));
+  const old = ai.assistantInclude(oldPage, win).then(() => "kept", e => e.code);
+  await settle();
+  const nextTab = { id: tabs.size + 1, ownerGlobal: win };
+  tabs.set(nextTab.id, nextTab);
+  win.gBrowser.selectedTab = nextTab;
+  const chip = await ai.assistantInclude(show(win, "https://b.example/new", "Nova"), win);
+  release({ text: "Antiga" });
+  out.olderInclude = await old;
+  out.newerInclude = left(win);
+  out.newerSent = await ai.assistantStart("ask", { question: "E?", chips: [chip.chipId], expected }, win)
+    .then(() => last().page.title, e => e.code);
+}
 console.log(JSON.stringify(out));
 """
 
@@ -1188,6 +1204,12 @@ class ShellContextTest(unittest.TestCase):
     def test_an_entry_point_says_whether_it_changed_the_items(self):
         # The shortcut and "@ia" change none; a selection and the address bar's page add one (#813).
         self.assertEqual(self._run()["offerItems"], [False, False, True, True])
+
+    def test_an_older_include_cannot_replace_the_newer_page(self):
+        out = self._run()
+        self.assertEqual(out["olderInclude"], "page-changed")
+        self.assertEqual(out["newerInclude"], ["Nova"])
+        self.assertEqual(out["newerSent"], "Nova")
 
     def test_an_item_of_a_tab_no_longer_selected_is_refused_before_anything_goes(self):
         out = self._run()  # #861: the browser checks the selected tab, not only the item's own tab and address
@@ -1318,7 +1340,7 @@ globalThis.browser = {
       return hold ? new Promise(resolve => held.push(() => resolve(lateRead ? [...kept] : list))) : Promise.resolve(list);
     },
     assistantThread: () =>
-      holdThread ? new Promise(resolve => threadHeld.push(() => resolve(null))) : Promise.resolve(threadReply),
+      holdThread ? new Promise(resolve => threadHeld.push(() => resolve(threadReply))) : Promise.resolve(threadReply),
     // The selected tab: the panel keeps the items that came from it.
     assistantPage() {
       ++pageReads;
@@ -1345,7 +1367,9 @@ globalThis.browser = {
     assistantInclude({ tabId }) {
       const chip = item(`inc${++includes}`, "Incluída", [tab, otherTab].find(at => at.tabId === tabId));
       const store = () => ((kept = [...kept.filter(c => c.kind !== "page"), chip]), chip);
-      return holdInclude ? new Promise(resolve => includeHeld.push(() => resolve(store()))) : Promise.resolve(store());
+      return holdInclude
+        ? new Promise((resolve, reject) => includeHeld.push(reason => reason ? reject(new Error(reason)) : resolve(store())))
+        : Promise.resolve(store());
     },
     assistantAllow: async () => {},
     assistantRemove: async chipId => {
@@ -1391,19 +1415,38 @@ kept = [item("c1", "Primeira")];
 // #773 (OpenCodeReview, round 2): while it first reads the conversation, the panel draws neither the line above Send
 // nor the "no page" hint: it knows neither the conversation's size nor the selected tab yet. As in panel.html:
 $("no-page").hidden = true;
+$("include-page").hidden = true;
+$("summarize").hidden = true;
 holdThread = true;
 await import(process.argv[1]);
 await idle();
 out.firstNoPageHidden = $("no-page").hidden;
 out.firstLine = $("send-line").textContent;
+out.firstSendDisabled = $("send").disabled;
+$("prompt").value = "Rascunho";
+$("prompt").fire("input");
+out.firstTypedLine = $("send-line").textContent;
+activated.forEach(listener => listener({ windowId: 1 }));
+await idle();
+out.firstTabOfferHidden = $("include-page").hidden;
+$("ask").fire("change", { target: { name: "mode" } });
+out.firstModeLine = $("send-line").textContent;
+$("prompt").fire("keydown", { key: "Enter", ctrlKey: true });
+await idle();
+out.firstStarts = starts.length;
+if (starts.length) await finish();
+kept = [item("c1", "Primeira")];
+threadReply = { historyTurns: 1, historyChars: 23, recipient };
 holdThread = false;
 threadHeld.splice(0).forEach(answer => answer());
 await idle();
 out.openShown = shown();
 await send("Pergunta 1");
 out.openSent = starts.at(-1).chips;
+out.openChars = started.at(-1).expected.chars;
 out.openAfter = shown();
 await finish();
+threadReply = null;
 
 // A render whose item-list reply was read before a Send and arrives after it.
 kept = [item("c2", "Segunda")];
@@ -2443,6 +2486,48 @@ for (const [n, reason] of [[50, "tab-changed"], [51, "page-changed"]]) {
 }
 threadReply = null;
 selected = tab;
+await focusRender();
+// #784: the ready render's own tab check begins before Summarise finishes including the page.
+holdThread = true;
+$("allow-profile").fire("click");
+await idle();
+holdInclude = true;
+$("summarize").fire("click");
+await idle();
+holdPage = true;
+holdThread = false;
+threadHeld.splice(0).forEach(answer => answer());
+await idle();
+out.readyChecks = pageHeld.length;
+holdInclude = false;
+includeHeld.splice(0).forEach(answer => answer());
+await idle();
+holdPage = false;
+pageHeld.splice(0).forEach(answer => answer());
+await idle();
+out.readyIncluded = shown();
+out.readyPrompt = $("prompt").value;
+await send(out.readyPrompt);
+out.readySent = starts.at(-1).chips;
+await finish();
+
+// The engine refuses the older extraction. Its late error must not disturb the page now shown for the newer Include.
+holdInclude = true;
+$("include-page").fire("click");
+await idle();
+const older = includeHeld.shift();
+selected = otherTab;
+activated.forEach(listener => listener({ windowId: 1 }));
+await idle();
+holdInclude = false;
+$("include-page").fire("click");
+await idle();
+const announcementsBefore = announced.length;
+const readsBeforeOldError = pageReads;
+older("page-changed");
+await idle();
+out.olderError = { announcements: announced.length - announcementsBefore, checks: pageReads - readsBeforeOldError };
+
 console.log(JSON.stringify(out));
 """
 
@@ -2568,6 +2653,25 @@ class PanelChipsTest(unittest.TestCase):
         self.assertTrue(out["firstNoPageHidden"])
         self.assertEqual(out["firstLine"], "")
         self.assertEqual(out["openShown"], ["c1"])
+
+    def test_first_send_waits_for_the_conversation_and_items(self):
+        out = self._run()
+        self.assertTrue(out["firstSendDisabled"])
+        self.assertTrue(out["firstTabOfferHidden"])
+        self.assertEqual(out["firstTypedLine"], "")
+        self.assertEqual(out["firstModeLine"], "")
+        self.assertEqual(out["firstStarts"], 0)
+        self.assertEqual(out["openChars"], 100 + 23 + 40 + len("Question: Pergunta 1"))
+
+    def test_a_ready_render_does_not_cancel_summarise(self):
+        out = self._run()
+        self.assertEqual(out["readyChecks"], 1)
+        self.assertEqual(len(out["readyIncluded"]), 1)
+        self.assertEqual(out["readyPrompt"], "assistantSummarizePrompt")
+        self.assertEqual(out["readySent"], out["readyIncluded"])
+
+    def test_an_older_include_error_does_not_announce_or_read_the_tab_again(self):
+        self.assertEqual(self._run()["olderError"], {"announcements": 0, "checks": 0})
 
     def test_after_a_pause_the_line_waits_for_the_reads(self):
         out = self._run()  # neither the recipient, the items nor a size from before the pause
