@@ -2383,21 +2383,21 @@ class Bridge:
             raise ToolError("uploads were not allowed when this workspace started; reconnect the agent after allowing files")
 
         def there() -> Path | None:
-            """The file the name points to now, in the uploads folder."""
-            path = (folder / args["file"]).resolve()
-            return path if path.parent == folder and path.is_file() else None
+            """The file the name points to now, in the uploads folder. A name that cannot be resolved or checked (a
+            loop of links on Python before 3.13, a folder it may not read) is not known to be one: none (#766)."""
+            try:
+                path = (folder / args["file"]).resolve()
+                return path if path.parent == folder and path.is_file() else None
+            except (OSError, RuntimeError):
+                return None
 
         # A form held from an earlier action, before the question; refused after it, as before, when the file is not
         # there (a call refused for that leaves the form to the next one). The name is resolved again after the
-        # question: what is uploaded is what it points to then.
+        # question: what is uploaded is what it points to then. A name that cannot be resolved before the question is
+        # not there yet, so the call asks files as on main (#748), and after it is no file in the folder (#766).
         def ready() -> bool:
-            """Whether the file is there before the question. A name that cannot be resolved now (a loop of links on
-            Python before 3.13, a folder it may not read) is not known to be: it is resolved again after the
-            question, as before."""
-            try:
-                return there() is not None
-            except (OSError, RuntimeError):
-                return False
+            """Whether the file is there before the question."""
+            return there() is not None
 
         url = self._act_here("files", url, checked, cancel, ready=ready)
         self.still_at(tab, url, cancel)

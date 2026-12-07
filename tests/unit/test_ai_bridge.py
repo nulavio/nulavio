@@ -2590,6 +2590,41 @@ class AuditTest(Home):
         self.assertEqual(approver.asked, [("files", "https://example.org")])
         self.assertEqual((done.count("drop"), page["held"], "input.setFiles" in done), (0, 1, False))
 
+    def test_a_file_name_that_cannot_be_resolved_after_the_question_is_no_file(self):
+        # Issue #766. After files is allowed, a name that cannot be resolved (a loop of links: RuntimeError before
+        # Python 3.13) or checked (a folder the launcher may not read: PermissionError) is a tool error, not an
+        # internal one, and nothing is uploaded. The held form stays for the next call.
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "loop.txt").write_text("artificial")
+        real_resolve, real_is_file = Path.resolve, Path.is_file
+
+        def resolve(path, *args, **kwargs):
+            if path.name == "loop.txt":
+                raise RuntimeError(f"Symlink loop from {path}")
+            return real_resolve(path, *args, **kwargs)
+
+        def is_file(path, *args, **kwargs):
+            if path.name == "loop.txt":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_is_file(path, *args, **kwargs)
+
+        for method, fake in (("resolve", resolve), ("is_file", is_file)):
+            with self.subTest(method=method):
+                approver = Approve("once")
+                bridge, done, page = self.element_page("assisted", approver, self.FIELD, held=1)
+                bridge.workspace = mock.Mock(uploads=True, bidi=None)
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(Path, method, fake),
+                ):
+                    result = bridge.call("upload", {"tab": "t1", "element": "e1", "file": "loop.txt"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("no file named 'loop.txt' in this agent's uploads folder", result["content"][0]["text"])
+                self.assertEqual(approver.asked, [("files", "https://example.org")])
+                self.assertEqual((done.count("drop"), page["held"], "input.setFiles" in done), (0, 1, False))
+
     # Issue #764: what can change while the page is read or a host is looked up is checked again before the result is
     # acted on: where the tab is, the cancel, the session.
     ELSEWHERE = "https://elsewhere.example/"

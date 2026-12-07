@@ -233,9 +233,24 @@ def _guard_allows(args: argparse.Namespace, prof) -> bool:
     return True
 
 
+def _unenterable(prof) -> str | None:
+    """The profile's folder, quoted as bash reads it back, when its mode does not let its owner enter it (0600, 0400),
+    else None. Read from the mode, as doctor does (#1290), so root is told the same. A locked protected profile's
+    folder (0500, I8) can be entered."""
+    if prof.path.exists() and not prof.path.stat().st_mode & stat.S_IXUSR:
+        return profile.shell_quoted(prof.path)
+    return None
+
+
 def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None) -> int:
     """Prepare the profile, audit it and start the engine on it. `box`: a protected profile's container, whose folder
     is looked at once more right before the engine is started (#1013)."""
+    quoted = _unenterable(prof)
+    if quoted:
+        # Before anything in it is looked at: Python 3.12's exists() raises there, and newer ones would call the
+        # folder missing (#1294). A protected profile comes here unlocked, its volume mounted over the 0500 folder.
+        _err(f"{quoted}: this profile folder cannot be entered, so it cannot be started; run `chmod 0700 {quoted}`")
+        return 1
     if not prof.exists():
         _err(f"profile '{prof.name}' does not exist yet; run `nulavio setup` first")
         return 1
@@ -373,11 +388,9 @@ def cmd_extensions(args: argparse.Namespace) -> int:
     lock = extensions.load_lock()
     if args.ext_cmd == "list":
         prof = profile.get(args.profile)
-        if prof.path.exists() and not prof.path.stat().st_mode & stat.S_IXUSR:
-            # A folder of mode 0600 or 0400: nothing in it can be read, and every pin would be listed as absent (#1293).
-            # Read from the mode, as doctor does (#1290), so root is told the same. A locked protected profile (0500)
-            # can be entered, and is listed.
-            quoted = profile.shell_quoted(prof.path)
+        quoted = _unenterable(prof)
+        if quoted:
+            # Nothing in it can be read, and every pin would be listed as absent (#1293).
             _err(f"{quoted}: this profile folder cannot be entered, so its extensions cannot be read; run `chmod 0700 {quoted}`")
             return 1
         installed = {e["id"]: e for e in extensions.installed_in_profile(prof.path)} if prof.path.exists() else {}
