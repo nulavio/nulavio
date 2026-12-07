@@ -2199,14 +2199,19 @@ class WaitlistRemovalTest(unittest.TestCase):
 # What scripts/site/build_site.py reads, traced while it builds (#661). The hook logs every file a
 # process opens (Python's "open" audit event, imports included) and every process it starts. The
 # build runs in a child of the test with the hook installed first; the python3 -c child the build
-# starts for `prefs explain` gets the same hook put ahead of its own code.
+# starts for `prefs explain` gets the same hook put ahead of its own code. Names are logged joined to
+# the cwd but not normalized: in link/../x the kernel resolves link before "..", so abspath, which
+# drops "link/.." as text, would name another file (#803).
 TRACE_HOOK = """import json as _json, os as _os, sys as _sys
+def _nulavio_full(name):  # getcwd() only when needed: it fails once the cwd is removed
+    name = _os.fsdecode(name)
+    return name if _os.path.isabs(name) else _os.path.join(_os.getcwd(), name)
 def _nulavio_trace(event, args, _log=open({log!r}, "a", encoding="utf-8", buffering=1)):
     try:
         if event == "open" and isinstance(args[0], (str, bytes)):
-            _log.write("open\\t" + _json.dumps(_os.path.abspath(_os.fsdecode(args[0]))) + "\\n")
+            _log.write("open\\t" + _json.dumps(_nulavio_full(args[0])) + "\\n")
         elif event == "subprocess.Popen":
-            cwd = _os.path.abspath(_os.fsdecode(args[2])) if args[2] is not None else _os.getcwd()
+            cwd = _nulavio_full(args[2]) if args[2] is not None else _os.getcwd()
             _log.write("run\\t" + _json.dumps([cwd, [_os.fsdecode(a) for a in args[1]]]) + "\\n")
         elif event in ("os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork"):
             _log.write("other\\t" + event + "\\n")
@@ -2285,14 +2290,15 @@ def trace_inputs(test: unittest.TestCase, lines: list[str], root: Path = ROOT) -
                 if code is None or "_nulavio_trace" not in argv[code]:
                     other.append(f"untraced python: {argv[:4]}")
             elif name in ("git", "gpg"):
-                read.update(os.path.abspath(os.path.join(cwd, arg)) for arg in argv[1:])
+                read.update(os.path.join(cwd, arg) for arg in argv[1:])  # not normalized, as the hook's names
             else:
                 other.append(f"unknown program: {argv[0]}")
         else:
             other.append(value)
     test.assertEqual(other, [], "the build starts a process this trace does not follow: teach traced_build_inputs about it")
     inputs = set()
-    for path in {Path(p) for name in read for p in (name, os.path.realpath(name), *links_met(name))}:
+    # Each name by its target and each link on the way, not by the name itself: link/../x is not x.
+    for path in {Path(p) for name in read for p in (os.path.realpath(name), *links_met(name))}:
         if path.parent.name == "__pycache__" and path.suffix == ".pyc":
             path = path.parent.parent / (path.name.split(".", 1)[0] + ".py")  # x.cpython-312.pyc is x.py
         if not path.is_relative_to(root) or not (path.is_file() or path.is_symlink()):  # a link to a directory too
@@ -2358,8 +2364,14 @@ class SiteWorkflowTest(unittest.TestCase):
         for line in paths:  # one-line items only: YAML folds a continued line into the entry above
             if self.indent(line) != self.indent(paths[0]) or not line.lstrip().startswith("- "):
                 raise ValueError(f"{line.strip()!r}: push_paths reads one-line list items only")
-        entries = [line.strip().removeprefix("- ").strip() for line in paths]
-        return [e[1:-1] if len(e) > 1 and e[0] == e[-1] and e[0] in "'\"" else e for e in entries]
+        patterns = []
+        for entry in (line.strip().removeprefix("- ").strip() for line in paths):
+            quote = entry[0] if len(entry) > 1 and entry[0] == entry[-1] and entry[0] in "'\"" else ""
+            if quote == '"' and "\\" in entry:  # YAML decodes it (#803): "\x21a" is !a, an exclusion
+                raise ValueError(f"{entry!r}: push_paths does not decode YAML's escapes; write the pattern without them")
+            # In single quotes YAML's one escape is '' for '.
+            patterns.append(entry[1:-1].replace("''", "'") if quote == "'" else entry[1:-1] if quote else entry)
+        return patterns
 
     def test_a_push_that_changes_anything_the_build_reads_runs_it(self):
         # #661: the build counted the defaults in browser/config/prefs/baseline.js and ran the
@@ -2392,6 +2404,38 @@ class SiteWorkflowTest(unittest.TestCase):
             (root / "site/assets/icon.svg").symlink_to("../../docs/current/icon.svg")
             inputs = hooked_trace(self, root, "open('site/assets/icon.svg').close()")
         self.assertEqual(inputs, {"site/assets/icon.svg", "docs/current", "site/real/icon.svg"})
+
+    def test_the_trace_follows_a_symlink_before_the_dotdot_after_it(self):
+        # #803: site/current/../logo.svg is docs/releases/logo.svg, not site/logo.svg: the kernel
+        # resolves site/current before it reads "..", so the name cannot be normalized as text.
+        with tempfile.TemporaryDirectory(prefix="nulavio-site-trace-") as tmp:
+            root = Path(os.path.realpath(tmp))
+            (root / "docs/releases/v1").mkdir(parents=True)
+            (root / "docs/releases/logo.svg").write_text("<svg/>", encoding="utf-8")
+            (root / "docs/releases/key.asc").write_text("", encoding="utf-8")
+            (root / "site").mkdir()
+            (root / "site/current").symlink_to("../docs/releases/v1")
+            self.assertEqual(
+                hooked_trace(self, root, "open('site/current/../logo.svg').close()"),
+                {"site/current", "docs/releases/logo.svg"},
+            )
+            # gpg is handed its file the same way, by its argument or through the cwd it runs in.
+            for argv, cwd in ((["gpg", "--show-keys", "site/current/../key.asc"], None), (["gpg", "key.asc"], "site/current/..")):
+                with self.subTest(argv=argv, cwd=cwd):
+                    code = f"import sys\nsys.audit('subprocess.Popen', 'gpg', {argv!r}, {cwd!r}, None)\n"
+                    (root / "trace.log").unlink(missing_ok=True)
+                    self.assertEqual(hooked_trace(self, root, code), {"site/current", "docs/releases/key.asc"})
+
+    def test_the_trace_counts_a_read_by_absolute_path_after_the_cwd_is_removed(self):
+        # The hook joins a name to the cwd only when it is relative: getcwd() fails in a removed cwd.
+        with tempfile.TemporaryDirectory(prefix="nulavio-site-trace-") as tmp:
+            root = Path(os.path.realpath(tmp))
+            (root / "x.txt").write_text("", encoding="utf-8")
+            (root / "key.asc").write_text("", encoding="utf-8")
+            code = "import os, sys\nos.mkdir('gone')\nos.chdir('gone')\nos.rmdir(os.path.join(os.pardir, 'gone'))\n"
+            code += f"open({str(root / 'x.txt')!r}).close()\n"
+            code += f"sys.audit('subprocess.Popen', 'gpg', ['gpg', 'key.asc'], {str(root)!r}, None)\n"
+            self.assertEqual(hooked_trace(self, root, code), {"x.txt", "key.asc"})
 
     def test_only_a_python_whose_code_is_its_own_c_counts_as_traced(self):
         # python3 tool.py -c x runs tool.py, with -c x as its argument: the hook would not run.
@@ -2440,6 +2484,21 @@ class SiteWorkflowTest(unittest.TestCase):
             "  workflow_dispatch:",
         ]  # fmt: skip
         self.assertEqual(self.push_paths(), ["site/**", "browser/config/prefs/**", "launcher/**"])
+
+    def test_the_push_paths_refuse_an_escape_in_a_double_quoted_entry(self):
+        # #803: YAML reads "\x21browser/..." as !browser/..., an exclusion; taken as text, the check
+        # would still count baseline.js as watched. A "\" is refused rather than decoded.
+        self.lines = [
+            "on:", "  push:", "    paths:", '      - "browser/config/prefs/**"',
+            '      - "\\x21browser/config/prefs/baseline.js"', "  workflow_dispatch:",
+        ]  # fmt: skip
+        with self.assertRaisesRegex(ValueError, "baseline.js"):
+            self.push_paths()
+
+    def test_the_push_paths_read_a_doubled_quote_in_a_single_quoted_entry(self):
+        # YAML's one escape in single quotes: '' is one '.
+        self.lines = ["on:", "  push:", "    paths:", "      - 'docs/it''s/**'", "  workflow_dispatch:"]
+        self.assertEqual(self.push_paths(), ["docs/it's/**"])
 
     def test_the_push_paths_refuse_an_entry_continued_on_the_next_line(self):
         # YAML folds the two lines into one pattern, browser/config/prefs/** extra, which baseline.js does not match.
