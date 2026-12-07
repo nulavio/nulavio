@@ -2312,6 +2312,7 @@ class MalformedInputTest(TempHome):
                 with self.subTest(name=name, parent=str(parent)):
                     path = parent / name
                     quoted = profile.shell_quoted(path)
+                    self.assertNotIn("\n", quoted)
                     self.assertEqual(len(quoted.splitlines()), 1, quoted)
                     said = subprocess.run(["bash", "-c", f"printf %s {quoted}"], capture_output=True, check=True).stdout
                     self.assertEqual(said, os.fsencode(path))
