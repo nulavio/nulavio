@@ -154,17 +154,13 @@ class _Module:
                 for value in node.iter.elts if literal else [node.iter]:
                     yield from cls._pairs(node.target, value)
 
-    def assigned(self, target: ast.AST) -> list[ast.AST] | str:
-        """What the name or `self.x` attribute `target` holds: the values the nearest scope that has it gives it,
-        or KWARGS, or "parameter" (not followed). A name in a class body is looked up in that class first; the
-        functions defined in it do not see it, as in Python."""
-        return self.binding(target)[1]
-
     def binding(self, target: ast.AST) -> tuple[tuple, list[ast.AST] | str]:
-        """Which binding `target` reads, as a key (the scope that has the name and the name, or the class and the
-        attribute), and what `assigned` says of it. The walks visit a binding once on a path: by the name's text,
-        the same name in another scope would be cut as a cycle, and by the name node, `env = {**env, ...}` rebinds
-        would be walked on every path through them (#901)."""
+        """Which binding the name or `self.x` attribute `target` reads, as a key (the scope that has the name and
+        the name, or the class and the attribute), and what it holds: the values the nearest scope that has it
+        gives it, or KWARGS, or "parameter" (not followed). A name in a class body is looked up in that class first;
+        the functions defined in it do not see it, as in Python. The walks visit a binding once on a path: by the
+        name's text, the same name in another scope would be cut as a cycle, and by the name node, `env = {**env,
+        ...}` rebinds would be walked on every path through them (#901)."""
         if isinstance(target, ast.Name):
             nearest = next((n for n in self._ancestors(target) if isinstance(n, (*FUNCTIONS, ast.ClassDef))), None)
             body = [nearest] if isinstance(nearest, ast.ClassDef) else []
