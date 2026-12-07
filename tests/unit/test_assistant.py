@@ -3040,10 +3040,6 @@ class PanelChipsTest(unittest.TestCase):
         self.assertTrue(out["focusGoneScrolls"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 @requires_node
 class PanelDeepAnswerTest(unittest.TestCase):
     """#671: an answer the Markdown renderer could not take (a line of thousands of ">") broke the panel of that window:
@@ -3105,3 +3101,7 @@ class PanelDeepAnswerTest(unittest.TestCase):
     def test_the_panel_survives_a_renderer_that_throws(self):
         out = self._run("stub")
         self._the_panel_keeps_working(out, "BOOM: the renderer throws on this answer")
+
+
+if __name__ == "__main__":
+    unittest.main()
