@@ -2496,15 +2496,24 @@ class MalformedInputTest(TempHome):
                 for err in (errno.ENOTCONN, errno.EIO):
                     case = dict(beside=suffix, folder=with_folder, python=python, errno=errno.errorcode[err])
                     with dead_at(beside, err, python):
-                        for argv in (("profile", "list"), ("vault", "status"), ("profile", "path", "work\n")):
+                        listings = (("profile", "list"), ("vault", "status"))
+                        for argv in (*listings, ("profile", "path", "work\n"), ("vault", "status", "work\n")):
                             with self.subTest(argv=argv, **case):
                                 code, out, said = self.cli(*argv)
                                 self.assertEqual(code, 1, said)
                                 self.assertOneLineError(said, quoted, *words)
-                                if argv[0] != "profile" or argv[1] == "list":
+                                if argv in listings:
                                     self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
                                 if words is interrupted:
                                     self.assertNotIn("rename", said)
+                        if words is interrupted:
+                            # The step it gives, over a staging folder it cannot look at: refused in one line, and
+                            # nothing is moved.
+                            with self.subTest("vault status --path", **case):
+                                code, out, said = self.cli("vault", "status", "--path", str(folder))
+                                self.assertEqual((code, out), (1, ""), said)
+                                self.assertOneLineError(said, "nothing was changed")
+                                self.assertEqual(folder.is_dir(), with_folder)
                         with self.subTest("vault status --json", **case):
                             code, out, said = self.cli("vault", "status", "--json")
                             self.assertEqual(code, 1, said)
