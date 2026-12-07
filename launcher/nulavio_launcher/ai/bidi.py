@@ -1,8 +1,10 @@
 """WebDriver BiDi client for the engine's remote agent (https://w3c.github.io/webdriver-bidi/).
 
 One reader thread routes command results by id; callers block with a timeout
-and an optional cancel event. Remote values are converted to plain Python
-values, with DOM nodes kept as `{"sharedId": ...}` handles.
+and an optional cancel event. A command whose cancel is already set is not sent
+(#831), and a result is kept only while its command still waits for it: one that
+comes after a timeout, a cancel or `until` is dropped (#765). Remote values are
+converted to plain Python values, with DOM nodes kept as `{"sharedId": ...}` handles.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ class Bidi:
         self._ids = itertools.count(1)
         self._lock = threading.Condition()
         self._results: dict[int, dict] = {}
+        self._waiting: set[int] = set()  # the ids of the commands still waiting for their result (#765)
         self._closed: str | None = None
         self._seq = 0
         self.events: list[tuple[int, dict]] = []
@@ -81,7 +84,10 @@ class Bidi:
                 message = json.loads(self.ws.recv_text())
                 with self._lock:
                     if "id" in message and message.get("type") in ("success", "error"):
-                        self._results[message["id"]] = message
+                        # Only for a command that still waits: one that stopped waiting (a timeout, a cancel, `until`)
+                        # would never take it, and the connection would keep it until it closed (#765).
+                        if isinstance(message["id"], int) and message["id"] in self._waiting:
+                            self._results[message["id"]] = message
                     elif message.get("type") == "event":
                         handler = self._handlers.get(message.get("method", ""))
                         if handler is not None:
@@ -109,33 +115,45 @@ class Bidi:
     def command(self, method: str, params: dict, timeout: float = 30.0, cancel: threading.Event | None = None,
                 until: tuple[str, str, int] | None = None) -> dict | None:  # fmt: skip
         """Send a command and wait for its result. `until=(event, context, mark)`: stop waiting (return None)
-        if that event arrives first, e.g. a page dialog that holds the command until it is answered."""
+        if that event arrives first, e.g. a page dialog that holds the command until it is answered.
+
+        `cancel`: the call's cancel. Set before the command is sent, the command is not sent (#831); set while it
+        waits, the wait stops. Either way Cancelled. What a call does to take back its own refusal (the drop of the
+        forms it was refused for) is sent without the call's cancel, so it still goes out (Bridge._forms_settle)."""
         command_id = next(self._ids)
         with self._lock:
             if self._closed:
                 raise BidiError("disconnected", self._closed)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()  # a call already cancelled sends nothing more to the engine (#831)
+            self._waiting.add(command_id)  # before the send: its result may come before the send returns
         try:
-            self.ws.send_text(json.dumps({"id": command_id, "method": method, "params": params}))
-        except OSError as exc:
-            self._disconnect(exc)
-            raise BidiError("disconnected", str(exc)) from exc
-        deadline = time.monotonic() + timeout
-        with self._lock:
-            while command_id not in self._results:
-                if self._closed:
-                    raise BidiError("disconnected", self._closed)
-                if cancel is not None and cancel.is_set():
-                    raise Cancelled()
-                if until is not None and any(
-                    seq > until[2] and e.get("method") == until[0] and e.get("params", {}).get("context") == until[1]
-                    for seq, e in self.events
-                ):
-                    return None
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise BidiError("timeout", f"{method} took longer than {timeout:.0f} s")
-                self._lock.wait(min(remaining, 0.2))
-            message = self._results.pop(command_id)
+            try:
+                self.ws.send_text(json.dumps({"id": command_id, "method": method, "params": params}))
+            except OSError as exc:
+                self._disconnect(exc)
+                raise BidiError("disconnected", str(exc)) from exc
+            deadline = time.monotonic() + timeout
+            with self._lock:
+                while command_id not in self._results:
+                    if self._closed:
+                        raise BidiError("disconnected", self._closed)
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    if until is not None and any(
+                        seq > until[2] and e.get("method") == until[0] and e.get("params", {}).get("context") == until[1]
+                        for seq, e in self.events
+                    ):
+                        return None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise BidiError("timeout", f"{method} took longer than {timeout:.0f} s")
+                    self._lock.wait(min(remaining, 0.2))
+                message = self._results.pop(command_id)
+        finally:
+            with self._lock:  # it waits no more, whatever ended the wait: a later result is dropped (#765)
+                self._waiting.discard(command_id)
+                self._results.pop(command_id, None)
         if message["type"] == "error":
             raise BidiError(message.get("error", "unknown error"), message.get("message", "")[:300])
         return message.get("result", {})

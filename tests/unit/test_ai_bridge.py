@@ -29,6 +29,7 @@ import threading
 import time
 import tomllib
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -2205,6 +2206,46 @@ class AuditTest(Home):
             bridge.call("click", {"tab": "t1", "element": "e1"}, cancel)
         self.assertEqual((done.count("drop"), page["held"]), (0, 1))
         self.assertEqual(approver.asked, [])
+
+    def test_a_held_forms_drop_after_a_cancel_depends_on_which_question_it_closed(self):
+        # #831, independent review of the changelog's line: a form held from an earlier action is dropped when the
+        # cancel closes the question about that form itself (_forms_settle sends the drop without the call's cancel),
+        # and stays held when the cancel closes an earlier question of the call (interact) or Enter's own submit_forms,
+        # which a refusal leaves held anyway (test_enter_refused_while_the_page_is_read_leaves_a_held_form_held).
+        for tool, extra, at, dropped in (
+            ("click", {}, "submit_forms", True),
+            ("type", {"text": "x"}, "submit_forms", True),
+            ("click", {}, "interact", False),
+            ("type", {"text": "x", "submit": True}, "interact", False),
+            ("type", {"text": "x", "submit": True}, "submit_forms", False),  # Enter's own question
+        ):
+            with self.subTest(tool=tool, extra=extra, at=at):
+                cancel = threading.Event()
+                approver = Approve("once")
+                approver.meanwhile = lambda at=at, c=cancel, a=approver: c.set() if a.asked[-1][0] == at else None
+                bridge, done, page = self.element_page("restricted", approver, self.FIELD, held=1)
+                drops = []
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def recording(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, drops=drops):
+                    if fn == tools.FORMS_DROP_FN:
+                        drops.append(cancel_)
+                    return real(bridge_, tab, realms, fn, cancel_, until=until)
+
+                with mock.patch.object(tools.Bridge, "_in_realms", recording):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra}, cancel)
+                self.assertTrue(cancel.is_set())
+                self.assertEqual(approver.asked[-1], (at, "https://example.org"))
+                self.assertTrue(result["isError"], result)
+                self.assertIn("the call was cancelled while the user answered", result["content"][0]["text"])
+                self.assertNotIn("input.performActions", done)
+                self.assertFalse({"send", "open"} & set(done), done)
+                if dropped:
+                    self.assertEqual((drops, page["held"]), ([None], 0))  # sent without the call's cancel
+                    self.assertIn("An earlier action was done; the form the page then tried to send was not sent.",
+                                  result["content"][0]["text"])  # fmt: skip
+                else:
+                    self.assertEqual((drops, page["held"]), ([], 1))
 
     def test_a_links_host_is_not_looked_up_when_a_block_before_it_refuses_the_call(self):
         # navigate blocked, or submit_forms for a submit button with that link: refused before its host is looked up.
@@ -6112,6 +6153,151 @@ class BidiEventsTest(unittest.TestCase):
             bidi_mod.Bidi(9)
         self.assertEqual(caught.exception.error, "session not created")
         self.assertEqual([s.closed for s in socket_class.made], [True])
+
+
+class RepliesSocket:
+    """A connection that answers session.new, records every other command, and answers a method in `answers` with
+    that result. `on_send(connection, sent)` runs after a recorded send: what happens while the command waits."""
+
+    answers: ClassVar[dict] = {}
+    on_send: ClassVar[Callable | None] = None
+
+    def __init__(self, *_a, **_k):
+        self.queue: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+        self.sent: list[dict] = []
+
+    def send_text(self, text):
+        sent = json.loads(text)
+        if sent["method"] == "session.new":
+            self.queue.put(json.dumps({"type": "success", "id": sent["id"], "result": {}}))
+            return
+        self.sent.append(sent)
+        if sent["method"] in self.answers:
+            self.queue.put(json.dumps({"type": "success", "id": sent["id"], "result": self.answers[sent["method"]]}))
+        if self.on_send is not None:
+            type(self).on_send(self, sent)
+
+    def recv_text(self):
+        text = self.queue.get()
+        if text is None:
+            raise bidi_mod.ConnectionClosed("closed")
+        return text
+
+    def close(self):
+        self.queue.put(None)
+
+
+class BidiRepliesTest(unittest.TestCase):
+    """#765: a reply that comes after its command stopped waiting (a timeout, a cancel, `until`) is not kept.
+    #831: a command for a call already cancelled is never sent."""
+
+    def connect(self, **attributes) -> bidi_mod.Bidi:
+        socket_class = type("Socket", (RepliesSocket,), attributes)
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        return connection
+
+    def read_through(self, connection: bidi_mod.Bidi) -> None:
+        """Wait until the reader has handled everything queued so far: an event queued after it, and then seen."""
+        mark = connection.mark()
+        connection.ws.queue.put(json.dumps({"type": "event", "method": "test.flush", "params": {"context": "x"}}))
+        self.assertIsNotNone(connection.wait_event("test.flush", "x", mark, 5))
+
+    def answer_late(self, connection: bidi_mod.Bidi, command_id: int) -> None:
+        connection.ws.queue.put(json.dumps({"type": "success", "id": command_id, "result": {"late": True}}))
+        self.read_through(connection)
+
+    def test_a_reply_after_the_timeout_is_not_kept(self):
+        connection = self.connect()
+        with self.assertRaises(bidi_mod.BidiError) as caught:
+            connection.command("script.evaluate", {}, timeout=0.05)
+        self.assertEqual(caught.exception.error, "timeout")
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_after_the_cancel_is_not_kept(self):
+        cancel = threading.Event()
+        connection = self.connect(on_send=lambda _socket, _sent: cancel.set())  # cancelled while it waits
+        with self.assertRaises(bidi_mod.Cancelled):
+            connection.command("script.evaluate", {}, cancel=cancel)
+        self.assertEqual(len(connection.ws.sent), 1)  # not cancelled yet when it was sent
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_after_until_is_not_kept(self):
+        prompt = {"type": "event", "method": "browsingContext.userPromptOpened", "params": {"context": "t1"}}
+        connection = self.connect(on_send=lambda socket, _sent: socket.queue.put(json.dumps(prompt)))
+        mark = connection.mark()
+        self.assertIsNone(connection.command("input.performActions", {}, until=(prompt["method"], "t1", mark)))
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+
+    def test_a_reply_in_time_is_returned_and_not_kept(self):
+        connection = self.connect(answers={"script.evaluate": {"ok": 1}})
+        self.assertEqual(connection.command("script.evaluate", {}), {"ok": 1})
+        self.assertEqual(connection._results, {})
+        self.assertEqual(connection._waiting, set())
+        # A reply to no command it sent (an id it never used, or one answered already) is not kept either.
+        self.answer_late(connection, connection.ws.sent[-1]["id"])
+        self.answer_late(connection, 10_000)
+        self.assertEqual(connection._results, {})
+
+    def test_a_command_for_a_call_already_cancelled_is_not_sent(self):
+        cancel = threading.Event()
+        cancel.set()
+        connection = self.connect(answers={"input.setFiles": {}})
+        with self.assertRaises(bidi_mod.Cancelled):
+            connection.command("input.setFiles", {"context": "t1"}, cancel=cancel)
+        self.assertEqual(connection.ws.sent, [])
+        self.assertEqual(connection._waiting, set())
+        # Without the cancel the same connection still sends and answers.
+        self.assertEqual(connection.command("input.setFiles", {"context": "t1"}), {})
+        self.assertEqual([s["method"] for s in connection.ws.sent], ["input.setFiles"])
+
+
+class FormsDropWhenCancelledTest(Home):
+    """#831: the drop of the forms a call was refused for still goes out when the refusal came from a cancel (the
+    question answered as the call was cancelled), while an ordinary command for that call is no longer sent."""
+
+    CART = "https://example.org/cart"
+
+    def test_the_drop_goes_out_and_an_ordinary_command_does_not(self):
+        cancel = threading.Event()
+        dropped = {"type": "success", "result": {"type": "number", "value": 1}, "realm": "realm-1"}
+        socket_class = type("Socket", (RepliesSocket,), {"answers": {"script.callFunction": dropped}})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        agent, _ = registry.add("forms-cancel", "other", "assisted")
+        approver = Approve("once", meanwhile=cancel.set)  # the call is cancelled while the person answers
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+        bridge._cancel = cancel
+        bridge._forms_ever = True
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for name, how in (
+            ("bidi", {"return_value": connection}),
+            ("_url_of", {"return_value": self.CART}),
+            ("_forms_where", {"return_value": ["realm-1"]}),
+        ):
+            stack.enter_context(mock.patch.object(tools.Bridge, name, **how))
+        with self.assertRaises(tools.Denied) as caught:
+            bridge._forms_settle("t1", self.CART, "The click", [], cancel)
+        self.assertEqual(caught.exception.decision.reason, "cancelled")
+        self.assertEqual(caught.exception.detail, "The click was done; the form the page then tried to send was not sent.")
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual(
+            [(s["method"], s["params"]["functionDeclaration"], s["params"]["target"]) for s in connection.ws.sent],
+            [("script.callFunction", tools.FORMS_DROP_FN, {"realm": "realm-1"})],
+        )
+        # What the call would send on its own behalf now stops at the cancel, before it is sent.
+        with self.assertRaises(bidi_mod.Cancelled):
+            bridge._in_realms("t1", ["realm-1"], tools.FORMS_SEND_FN, cancel)
+        self.assertEqual(len(connection.ws.sent), 1)
 
 
 class WebSocketTest(unittest.TestCase):

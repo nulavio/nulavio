@@ -1722,8 +1722,12 @@ class Bridge:
             except Denied as denied:
                 # A session ended meanwhile (a stop, a revocation, a new key) has no engine any more,
                 # and asking for one would start it again: nothing is asked of the page then.
+                # The drop takes back what the page holds for the refused form and sends nothing out: it goes without
+                # the call's cancel, so a refusal that came from a cancel (the question closed as the call was
+                # cancelled) still drops the forms, in every document counted. With the cancel, Bidi.command would no
+                # longer send it (#831); each document's drop still has its own time limit.
                 if not self._held():
-                    self._in_realms(tab, realms, FORMS_DROP_FN, cancel)  # one that cannot be dropped stays held
+                    self._in_realms(tab, realms, FORMS_DROP_FN, None)  # one that cannot be dropped stays held
                 denied.detail = f"{what} was done; the form the page then tried to send was not sent."
                 raise
             allowed = self._may_submit()  # "for this session": these documents stop holding, too
