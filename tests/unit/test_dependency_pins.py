@@ -546,7 +546,7 @@ class WatcherTest(unittest.TestCase):
 
     def test_extension_verdicts(self):
         entry = {"key": "x", "id": "x@y", "version": "1.0", "sha256": "a" * 64, "size": 10}
-        same = {"version": "1.0", "sha256": "a" * 64, "size": 10, "created": "2026-01-01T00:00:00Z"}
+        same = {"version": "1.0", "sha256": "a" * 64, "size": 10, "created": "2026-01-01T00:00:00Z", "status": "public"}
         now = watch.parse_time("2026-03-01T00:00:00Z")
 
         def verdict(current, block=None, served=same, newer=None, complete=True):
@@ -1121,6 +1121,63 @@ class ExtensionLagTest(unittest.TestCase):
             change = {**pages(results[2:4], 159), UBLOCK + "versions/?page=2&page_size=2": second}
             row = self.rows(RecordedAmo(["ublock-origin"], change), now)["ublock-origin"]
             self.assertEqual(row.state, "error", row.text)
+
+    # OCR round 3 on #820 (#840) ----------------------------------------------------------------------------------
+
+    def test_the_refresh_script_is_advised_only_for_a_checked_current_version(self):
+        # the refresh script takes AMO's current version: advised only when that version is listed, public, higher
+        # than the pin and made after it; otherwise the row names the version to take by hand
+        versions = self.stream(2)  # 1.2 (2026-05-21), 1.1 (2026-05-11) and the pin
+        public = versions[0]
+        versions[0] = {**public, "file": {**public["file"], "status": "disabled"}}  # the list shows 1.2 disabled
+        row, _ = self.stream_row(versions, at("2026-06-20T00:00:00Z"), current=public)
+        self.assertEqual(row.state, "fail", row.text)
+        self.assertIn("AMO has had 1.1 for 40 days (current 1.2): update the lock to 1.1 by hand", row.text)
+        row, _ = self.stream_row(self.stream(2), at("2026-06-20T00:00:00Z"))  # 1.2 listed and public: the script
+        self.assertIn("for 40 days (current 1.2): run scripts/upstream/refresh_extensions_lock.py", row.text)
+        # AMO's summary did not come: nothing says what the script would take
+        net = RecordedAmo(["ublock-origin"], {UBLOCK: {"current_version": None}})
+        row = self.rows(net, at("2026-12-22T20:00:00Z"))["ublock-origin"]
+        self.assertEqual(row.state, "fail", row.text)
+        self.assertIn("AMO has had 1.76.6 for 32 days: update the lock to 1.76.6 by hand", row.text)
+        # the pinned version is gone and AMO's summary still names it: the script would see no change
+        pinned = "addons/addon/keepassxc-browser%40keepassxc.org/versions/1.10.4.1/"
+        row = self.rows(RecordedAmo(["keepassxc-browser"], {pinned: None}), at("2026-11-26T20:00:00Z"))["keepassxc-browser"]
+        self.assertEqual(row.state, "fail", row.text)
+        self.assertIn("AMO no longer serves the pinned version", row.text)
+        self.assertNotIn("refresh the lock now", row.text)
+        self.assertIn("by hand", row.text)
+        # gone while AMO's current version is a newer, public one: the script takes that one
+        row = self.rows(RecordedAmo(["ublock-origin"], {UBLOCK + "versions/1.76.4/": None}), at("2026-11-26T20:00:00Z"))
+        self.assertIn("no longer serves the pinned version: refresh the lock now", row["ublock-origin"].text)
+
+    def test_a_summary_that_names_the_pin_does_not_hide_a_newer_version_in_the_list(self):
+        versions = self.stream(1)  # 1.1 (2026-05-11), listed and public, and the pin, which AMO's summary names current
+        row, requested = self.stream_row(versions, at("2026-06-20T00:00:00Z"), current=versions[-1])
+        self.assertTrue([u for u in requested if "versions/?" in u], "the versions list is read")
+        self.assertEqual(row.state, "fail", row.text)
+        self.assertIn("AMO has had 1.1 for 40 days (current 1.0): update the lock to 1.1 by hand", row.text)
+        row, _ = self.stream_row(versions, at("2026-05-31T00:00:00Z"), current=versions[-1])
+        self.assertEqual(row.state, "warn", row.text)
+        # nothing newer in the list: the pin is current
+        row, _ = self.stream_row(versions[-1:], at("2026-06-20T00:00:00Z"))
+        self.assertEqual((row.state, row.text), ("ok", "x 1.0 is AMO's current version"))
+        # the pages read hold only unlisted versions and stop before the pin: its unread part is not known to be empty
+        unlisted = [{**v, "channel": "unlisted"} for v in self.stream(3)[:-1]]
+        pin = versions[-1]
+        row, _ = self.stream_row([*unlisted, pin], at("2026-06-20T00:00:00Z"), page_size=1, pages=2, current=pin)
+        self.assertEqual(row.state, "error", row.text)
+        self.assertIn("not read back to it", row.text)
+
+    def test_a_current_version_whose_file_is_not_public_does_not_bound_the_lag(self):
+        versions = self.stream(17)  # the list down: AMO's current version 1.17 (58 days on 2026-12-15) is all there is
+        current = {**versions[0], "file": {**versions[0]["file"], "status": "disabled"}}
+        row, _ = self.stream_row(versions, at("2026-12-15T00:00:00Z"), down_pages=(1,), current=current)
+        self.assertEqual(row.state, "error", row.text)
+        # every reply there: the list's first version after the pin counts, the summary's disabled file does not
+        row, _ = self.stream_row(versions[-1:], at("2026-12-15T00:00:00Z"), current=current)
+        self.assertEqual(row.state, "warn", row.text)
+        self.assertIn("1.17 is not public on AMO", row.text)
 
     def test_a_slow_amo_still_reads_every_blocklist(self):
         # every AMO request answers after 10 s: AMO_BUDGET covers the 10 summary and blocklist requests main made, so
