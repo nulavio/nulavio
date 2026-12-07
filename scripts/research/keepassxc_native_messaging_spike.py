@@ -790,10 +790,12 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
     No report yet: the data goes into a temporary file in the same folder, synced, then linked to `path` (os.link, which
     never replaces an entry) and unlinked. A write that an interruption ends removes that file and leaves no `path`. The
     new report is 0666 less the umask, or what the folder's default ACL gives, as the in-place write made it; CI uploads
-    it as another user than the step's. A report that appears meanwhile (EEXIST) is written in place, as below. Any
-    other error of os.link (a file system without hard links, or a policy that denies the link) gets os.replace
-    instead, which can replace an entry that appeared in the microseconds before it (#1161). Any error before the
-    report is published (the temporary file, its data, its sync) removes that file and writes in place, as main did.
+    it as another user than the step's. A report that appears meanwhile (EEXIST) is written in place, as below. So is
+    the report after any other error of os.link (a file system without hard links, or a policy that denies the link):
+    nothing is renamed over an entry that appeared just before, which main's in-place write followed or left as it
+    was (#1161, point 2). Any error before the report is published (the temporary file, its data, its sync) removes
+    that file and writes in place, as main did. The folder is synced once the report is published, also when an
+    interruption comes as it is (#1161, point 1).
     The temporary name is new for each write (a random part, O_EXCL, O_NOFOLLOW): an entry already there is never
     opened.
 
@@ -852,11 +854,11 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
         handle.close()
         try:
             os.link(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)  # never replaces an entry
-        except FileExistsError:
-            raise  # a report appeared meanwhile: written in place below
-        except OSError:
-            os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)  # no hard links here (#1161)
-        os.unlink(temporary, dir_fd=folder)  # gone after os.replace: FileNotFoundError, handled below
+            link_error = None
+        except OSError as exc:
+            link_error = exc
+        if link_error is None:
+            os.unlink(temporary, dir_fd=folder)
     except BaseException as exc:
         with contextlib.suppress(OSError):
             if handle is None:
@@ -866,24 +868,52 @@ def write_in_folder(folder: int, path: Path, data: bytes) -> BaseException | Non
         now_published = staged is not None and published(entry_at(folder, name, quiet=True), staged)
         with contextlib.suppress(OSError):
             os.unlink(temporary, dir_fd=folder)  # after a link, the report keeps its own name
-        if now_published:
-            return None if isinstance(exc, Exception) else exc  # only an interruption is raised later
+        if now_published:  # synced as below (#1161, point 1); only an interruption is raised later
+            late = best_effort(sync_folder, folder)
+            return late if isinstance(exc, Exception) else exc
         if isinstance(exc, OSError):
             return write_existing(folder, path, data)  # any error before the report is published: in place, as main
         raise
-    # Best effort: a folder that cannot be synced, or an interruption as the report is published (above), leaves the
-    # new name unsynced, and a crash of the machine may then undo it (#1161). The report is published either way.
-    try:
-        synced = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=folder)
+    if link_error is not None:
+        # EEXIST (a report appeared meanwhile), or no hard links here: the staged file goes and the report is written
+        # in place, as main. Nothing is renamed over an entry that appeared just before (#1161, point 2).
+        late = best_effort(os.unlink, temporary, dir_fd=folder)
         try:
-            os.fsync(synced)
-        finally:
-            os.close(synced)
-    except OSError:
-        pass
-    except BaseException as exc:  # the report is already published
-        return exc
-    return None
+            written = write_existing(folder, path, data)
+        except Exception as exc:
+            if late is not None:
+                raise late from exc  # the interruption is not lost
+            raise
+        return late or written
+    return best_effort(sync_folder, folder)
+
+
+def sync_folder(folder: int) -> None:
+    """Syncs the folder open at `folder` once the report is linked there, so that a crash of the machine does not undo
+    the new name (#1161, point 1)."""
+    synced = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=folder)
+    try:
+        os.fsync(synced)
+    finally:
+        os.close(synced)
+
+
+def best_effort(step, *args, **kwargs) -> BaseException | None:
+    """Runs step(*args, **kwargs), leaving an OSError be: a folder that cannot be synced is left so, as a staged file
+    that cannot be removed is, and the report is written either way. An interruption does not end it: the step is made
+    again, once (a Ctrl-C is one signal), and the interruption is returned, for the caller to raise once the report is
+    printed (#1161)."""
+    interrupted: BaseException | None = None
+    for _ in range(2):
+        try:
+            step(*args, **kwargs)
+        except OSError:
+            pass
+        except BaseException as exc:
+            interrupted = interrupted or exc
+            continue
+        break
+    return interrupted
 
 
 WRITE_ATTEMPTS = 3  # in-place writes of one report, in all, when interruptions end them (#1065)
@@ -950,7 +980,7 @@ def entry_at(folder: int, name: str, quiet: bool = False) -> os.stat_result | No
 
 
 def published(now: os.stat_result | None, staged: os.stat_result) -> bool:
-    """Whether `now` is the staged file: the report is published (by os.link, or os.replace after a link error)."""
+    """Whether `now` is the staged file: the report is published (by os.link)."""
     return now is not None and (now.st_dev, now.st_ino) == (staged.st_dev, staged.st_ino)
 
 

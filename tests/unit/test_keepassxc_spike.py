@@ -2847,7 +2847,8 @@ class Pr1118RoundSixTest(unittest.TestCase):
         self.assertIn("boom", report["error"])
         self.assertEqual(left, [])
 
-    def test_a_file_system_without_hard_links_gets_the_report_through_a_rename(self):
+    def test_a_file_system_without_hard_links_gets_the_report(self):
+        # Through os.replace until #1161's fix (point 2), in place since.
         def link(*args, **kwargs):
             raise OSError(errno.EPERM, "Operation not permitted")  # as on a file system without hard links
 
@@ -3187,6 +3188,77 @@ class Issue1065EveryStepTest(unittest.TestCase):
         self.assertEqual(json.loads(text), printed)  # the whole report, in the same file
         self.assertEqual(inode, seen["inode"])
         self.assertEqual(written, printed)
+
+
+def no_hard_links(*args, **kwargs):
+    raise OSError(errno.EPERM, "Operation not permitted")  # as on a file system without hard links
+
+
+class Issue1161Test(unittest.TestCase):
+    """#1161: the folder is synced also when an interruption comes as the report is published (point 1), and where
+    os.link fails with anything but EEXIST the report is written in place, as main, rather than renamed over an entry
+    that appeared just before (point 2). Point 3, an interruption of the in-place write, is #1065's fix
+    (Issue1065EveryStepTest). Each test fails on 2c27942f, which skipped that sync and fell back to os.replace."""
+
+    each_step = Issue1065EveryStepTest.each_step
+    write = Issue1065EveryStepTest.write
+    check = Issue1065EveryStepTest.check
+    new_folder = staticmethod(Issue1065EveryStepTest.new_folder)
+    NEW = Issue1065EveryStepTest.NEW
+
+    def test_the_folder_is_synced_after_the_link_whatever_step_is_interrupted(self):
+        for label, folder, raised, returned, steps in self.each_step(self.new_folder):
+            with self.subTest(label):
+                self.check(label, folder, raised, returned, steps, None)
+                linked = [i for i, (name, _, done) in enumerate(steps.calls) if name == "link" and done]
+                if linked:  # the report is published: its name is synced, also after an interruption of the sync
+                    synced = [name for name, detail, done in steps.calls[linked[0] :] if detail == "folder" and done]
+                    self.assertIn("fsync", synced, label)
+
+    def test_a_new_report_on_a_file_system_without_hard_links(self):
+        for label, folder, raised, returned, steps in self.each_step(self.new_folder, {"link": no_hard_links}):
+            with self.subTest(label):
+                self.check(label, folder, raised, returned, steps, None)
+
+    def test_an_entry_that_appears_where_the_link_fails_is_not_replaced(self):
+        # The rename that followed a link error replaced it; main's in-place write followed a regular file and the
+        # write leaves any other entry as it is (round 1 of #1118).
+        real_link = os.link  # os.link is the step's failing one while the report is written
+
+        def regular(folder):
+            (folder / "report.json").write_text('{"planted": true}')
+            real_link(folder / "report.json", folder.parent / "planted")
+
+        def link_to_elsewhere(folder):
+            (folder.parent / "planted").write_text('{"planted": true}')
+            (folder / "report.json").symlink_to(folder.parent / "planted")
+
+        for plant, error in ((regular, None), (link_to_elsewhere, FileExistsError)):
+            with self.subTest(plant.__name__), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp) / "artifacts"
+                folder.mkdir()
+
+                def link(*args, plant=plant, folder=folder, **kwargs):
+                    plant(folder)  # appears right before the publication
+                    no_hard_links()
+
+                steps = OneInterruption(faults={"link": link})
+                with steps:
+                    try:
+                        outcome = spike.write_atomically(folder / "report.json", self.NEW)
+                    except OSError as exc:
+                        outcome = exc
+                planted = folder.parent / "planted"
+                left = sorted(p.name for p in folder.iterdir())
+                self.assertEqual(left, ["report.json"])
+                if error is None:
+                    self.assertIsNone(outcome)
+                    self.assertTrue((folder / "report.json").samefile(planted))  # written into it, in place
+                    self.assertEqual(planted.read_text(), self.NEW)
+                else:
+                    self.assertIsInstance(outcome, error)
+                    self.assertTrue((folder / "report.json").is_symlink())  # neither replaced nor followed
+                    self.assertEqual(planted.read_text(), '{"planted": true}')
 
 
 if __name__ == "__main__":
