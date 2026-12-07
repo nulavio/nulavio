@@ -2474,6 +2474,61 @@ class MalformedInputTest(TempHome):
             self.assertOneLineError(said, *steps)
 
     @without_libsodium
+    def test_a_refused_name_whose_staging_or_vault_folder_cannot_be_looked_at_is_said_and_the_others_listed(self):
+        # #1077 review: the look at what is beside a refused name, its staging folder and its P.vault, went through
+        # Path.is_dir(), which raises on 3.11 to 3.13 for an errno but ENOENT, ENOTDIR, EBADF and ELOOP: the three
+        # listings, which look for refused names, ended in a traceback (and `vault status` printed no row), and on
+        # 3.14 a P.vault that cannot be looked at, with no P, was left out unseen. Such an entry is there: a staging
+        # folder is the interrupted protection (`vault status --path` first, never a rename that would leave it
+        # behind), a P.vault is the protected profile's encrypted folder. The same in both versions.
+        folder = paths.profiles_root() / "work\n"
+        quoted = profile.shell_quoted(folder)
+        interrupted = (f"nulavio vault status --path {quoted}", "interrupted")
+        restored = ("encrypted folder", "NEW.vault")
+        cases = [(".plaintext-migrating", True, interrupted), (".plaintext-migrating", False, interrupted)]
+        cases.append((".vault", False, restored))
+        for suffix, with_folder, words in cases:
+            beside = paths.profiles_root() / f"work\n{suffix}"
+            beside.mkdir(mode=0o700)
+            if with_folder:
+                folder.mkdir(mode=0o700)
+            for python in ("3.14", "3.12"):
+                for err in (errno.ENOTCONN, errno.EIO):
+                    case = dict(beside=suffix, folder=with_folder, python=python, errno=errno.errorcode[err])
+                    with dead_at(beside, err, python):
+                        for argv in (("profile", "list"), ("vault", "status"), ("profile", "path", "work\n")):
+                            with self.subTest(argv=argv, **case):
+                                code, out, said = self.cli(*argv)
+                                self.assertEqual(code, 1, said)
+                                self.assertOneLineError(said, quoted, *words)
+                                if argv[0] != "profile" or argv[1] == "list":
+                                    self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
+                                if words is interrupted:
+                                    self.assertNotIn("rename", said)
+                        with self.subTest("vault status --json", **case):
+                            code, out, said = self.cli("vault", "status", "--json")
+                            self.assertEqual(code, 1, said)
+                            self.assertOneLineError(said, quoted, *words)
+                            self.assertEqual(json.loads(out), [{"profile": "work", "encrypted": False}])
+                        with self.subTest("doctor", **case):
+                            failed = [c for c in doctor.check_profiles() if c.status == "fail"]
+                            self.assertEqual([c.name for c in failed], ["'work\\n'"])
+                            for part in words:
+                                self.assertIn(part, failed[0].detail)
+            beside.rmdir()
+            if with_folder:
+                folder.rmdir()
+        # A link at P.vault is still not taken for its encrypted folder, followed or not: with nothing else there,
+        # no refused name is said.
+        link = paths.profiles_root() / "work\n.vault"
+        link.symlink_to(self.home / "closed" / "inside")
+        for python in ("3.14", "3.12"):
+            with self.subTest("link at P.vault", python=python), dead_at(link, errno.EACCES, python, through_link=True):
+                code, out, said = self.cli("profile", "list")
+                self.assertEqual((code, said), (0, ""))
+                self.assertEqual([line.split()[0] for line in out.splitlines()], ["work"])
+
+    @without_libsodium
     def test_the_listings_say_an_entry_they_cannot_look_at_and_list_the_others(self):
         # #1077: on Python 3.11 to 3.13, Path.is_dir() raises any errno but ENOENT, ENOTDIR, EBADF and ELOOP, and the
         # listings looked at every entry with it before checking its name: a protected profile's volume whose daemon

@@ -570,13 +570,25 @@ def unreadable_profile_message(path: Path, error: OSError) -> str:
 _STAGING = ".plaintext-migrating"  # vault/storage.py: where a protection keeps the profile's files while it copies them
 
 
+def _folder_beside(path: Path) -> bool:
+    """Whether the staging folder or the P.vault beside a refused name is there: a folder, never a link (nor followed
+    through one). One that cannot be looked at (a volume whose daemon is gone, ENOTCONN; EIO) is there too, in every
+    Python: Path.is_dir() raised that on 3.11 to 3.13, which ended the three listings in a traceback, and 3.14 took it
+    for nothing there, which left a lone P.vault unseen or said a rename beside an interrupted protection (#1077
+    review)."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError as exc:
+        return exc.errno not in _NOT_THERE
+
+
 def _refused_state(path: Path) -> str | None:
     """What is there under a refused name: a "link" (never followed), an "interrupted" protection (its staging folder
     is there, with or without the folder itself), an "unreachable" folder (P cannot be looked at, as a protection's
     volume left at P with no daemon: ENOTCONN), a "folder", a protected profile's "vault" folder restored alone, with
     no folder to mount it at (round 3), or None (#1056 review, round 2)."""
     staging = path.with_name(path.name + _STAGING)
-    interrupted = staging.is_dir() and not staging.is_symlink()
+    interrupted = _folder_beside(staging)
     try:
         # os.lstat itself: Path.is_symlink() raises on Python 3.11 to 3.13 for an errno other than ENOENT, ENOTDIR,
         # EBADF or ELOOP, and on 3.14 it, is_dir() and lexists() return False, which made a dead volume at P look
@@ -594,8 +606,7 @@ def _refused_state(path: Path) -> str | None:
         return "interrupted"
     if mode is not None and stat.S_ISDIR(mode):
         return "folder"
-    vault = path.with_name(path.name + ".vault")
-    return "vault" if mode is None and vault.is_dir() and not vault.is_symlink() else None
+    return "vault" if mode is None and _folder_beside(path.with_name(path.name + ".vault")) else None
 
 
 def refused_folders() -> list[Path]:
