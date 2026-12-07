@@ -372,6 +372,12 @@ def cmd_extensions(args: argparse.Namespace) -> int:
     lock = extensions.load_lock()
     if args.ext_cmd == "list":
         prof = profile.get(args.profile)
+        if prof.path.exists() and not os.access(prof.path, os.X_OK):
+            # A folder of mode 0600 or 0400: nothing in it can be read, and every pin would be listed as absent (#1293).
+            # A locked protected profile (0500) can be entered, and is listed.
+            quoted = profile.shell_quoted(prof.path)
+            _err(f"{quoted}: this profile folder cannot be entered, so its extensions cannot be read; run `chmod 0700 {quoted}`")
+            return 1
         installed = {e["id"]: e for e in extensions.installed_in_profile(prof.path)} if prof.path.exists() else {}
         for entry in lock.values():
             state = installed.get(entry.id)

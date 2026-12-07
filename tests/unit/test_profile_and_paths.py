@@ -2707,6 +2707,70 @@ class MalformedInputTest(TempHome):
         self.prof.path.joinpath("extensions", f"{ublock.id}.xpi").write_bytes(b"")
         self.assertEqual(cli._filter_context(self.prof)["filter"], f"{ublock.name} {ublock.version}")  # not registered yet
 
+    @contextlib.contextmanager
+    def unenterable(self, value: int):
+        """The profile folder at mode `value`, which can be listed but not entered, with Path.exists() and
+        Path.is_dir() raising PermissionError for what is in it, as Python 3.12's do (#1293); 3.14 and later return
+        False. Reproduced from the mode, so that it holds on every Python and for root too, who enters every folder."""
+        folder = self.prof.path
+
+        def as_on_312(real):
+            def check(path, *args, **kwargs):
+                if folder in Path(path).parents and not os.stat(folder).st_mode & stat.S_IXUSR:
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return real(path, *args, **kwargs)
+
+            return check
+
+        folder.chmod(value)
+        try:
+            with (
+                mock.patch.object(Path, "exists", as_on_312(Path.exists)),
+                mock.patch.object(Path, "is_dir", as_on_312(Path.is_dir)),
+            ):
+                yield
+        finally:
+            folder.chmod(0o700)  # before the temporary folder is removed
+
+    def put_ublock(self) -> extensions.LockedExtension:
+        """uBlock Origin registered, and waiting in extensions/: what an unenterable folder hides."""
+        ublock = extensions.load_lock()["ublock-origin"]
+        registry = {"addons": [{"id": ublock.id, "type": "extension", "location": "app-profile", "version": "1", "active": True}]}
+        self.prof.path.joinpath("extensions.json").write_text(json.dumps(registry))
+        self.prof.path.joinpath("extensions").mkdir()
+        self.prof.path.joinpath("extensions", f"{ublock.id}.xpi").write_bytes(b"")
+        return ublock
+
+    def test_the_extensions_of_a_profile_folder_that_cannot_be_entered_are_read_as_unreadable(self):
+        # #1293: like a registry that is not JSON, and with nothing raised, whatever the Python.
+        self.put_ublock()
+        for value in (0o600, 0o400):
+            with self.subTest(mode=oct(value)), self.unenterable(value):
+                self.assertEqual(extensions.installed_in_profile(self.prof.path), [])
+        self.assertEqual(len(extensions.installed_in_profile(self.prof.path)), 1)  # entered again, it is read
+
+    def test_the_start_page_filter_of_a_profile_folder_that_cannot_be_entered_is_absent(self):
+        # #1293: `nulavio run` reads it before it prepares the profile.
+        self.put_ublock()
+        for value in (0o600, 0o400):
+            with self.subTest(mode=oct(value)), self.unenterable(value):
+                self.assertEqual(cli._filter_context(self.prof), {"filter": "", "filter_state": "absent"})
+
+    @unittest.skipIf(os.getuid() == 0, "root enters a folder of mode 0600")
+    def test_extensions_list_refuses_a_profile_folder_that_cannot_be_entered_and_gives_the_chmod(self):
+        # #1293: not a list of pins said to be absent from a folder it could not look into.
+        self.put_ublock()
+        quoted = profile.shell_quoted(self.prof.path)
+        for value in (0o600, 0o400):
+            with self.subTest(mode=oct(value)):
+                with self.unenterable(value):
+                    code, out, said = self.cli("extensions", "list", "--profile", "work")
+                self.assertEqual((code, out), (1, ""), said)
+                self.assertOneLineError(said, f"{quoted}: ", "cannot be entered", f"run `chmod 0700 {quoted}`")
+        code, out, said = self.cli("extensions", "list", "--profile", "work")  # after that chmod
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn("active", out.split())
+
 
 class OnePasswordDoctorTest(unittest.TestCase):
     """#81: doctor says how the 1Password desktop app learns the Nulavio build, and never writes its file."""
