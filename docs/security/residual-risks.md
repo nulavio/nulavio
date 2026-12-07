@@ -10,6 +10,8 @@ Plain-language list of what Nulavio does **not** protect against today. It is li
 
 ## Google services you sign in to
 
+Nulavio stays compatible with Google's services and does not try to hide you from one you signed in to: you accepted Google's terms for it (the maintainer's decision of 2026-11-13, [#220](https://github.com/nulavio/nulavio/issues/220)). Where Nulavio offers a choice of provider, Google is treated like any other: no preference, nothing preselected.
+
 When you sign in to a Google service such as Gmail, Docs or YouTube, Google sees which account you use and what you do there. It also sees the IP address your connection uses and details available to a website, such as your browser language and window size ([what a page reads](../research/fingerprinting.md#what-a-page-reads)). The [compatibility checklist](../research/compatibility-matrix.md) tracks what has been tried on a Nulavio build. Checks with a Google account are still pending ([#220](https://github.com/nulavio/nulavio/issues/220)).
 
 1. **Use a separate profile.** Each profile keeps its own cookies and sign-ins. If you use multiple profiles, signing in to Google can trigger a one-time offer to open Google sites in that profile. The rules take effect if you accept ([#350](https://github.com/nulavio/nulavio/pull/350), [routing rules](../adr/0003-nulavio-profiles-and-routing.md)). A sign-in pop-up stays with the site that opened it. To use “Sign in with Google” in another profile, you also need to be signed in there. Google learns which site you sign in to.
