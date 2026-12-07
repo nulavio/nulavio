@@ -7464,10 +7464,11 @@ class DisconnectTest(Home):
                 raise RuntimeError("no encoding")
 
         log = self.fresh_log()
-        with mock.patch.object(sys, "stderr", Odd()):
+        odd = Odd()
+        with mock.patch.object(sys, "stderr", odd):
             log.log("joão \udc80")  # no exception out of the log, which the end of a session relies on
         self.assertEqual(self.read_now(read_fd), b"jo\xc3\xa3o \\udc80\n")
-        self.assertEqual(self.lost(), 0)
+        self.assertEqual(self.lost(odd), 0)
 
     def test_a_log_to_a_unix_socket_with_little_room_does_not_wait(self):
         """A socket's POLLOUT does not promise room for a whole line: with the smallest send buffer and one short
