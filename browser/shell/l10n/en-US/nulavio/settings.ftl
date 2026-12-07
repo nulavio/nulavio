@@ -144,7 +144,10 @@ nulavio-profiles-group =
     .description = Each profile keeps its own logins, history and extensions. A protected profile stays encrypted on disk while it is locked.
 nulavio-routing-group =
     .label = Which site opens in which profile
-    .description = Links from other apps and typed addresses follow these rules and open straight in the right profile, before anything loads. Rules stay on this computer and only you create them. A sign-in pop-up stays with the site that opened it: with an account kept in one profile (Google, say), "Sign in with" that account on a site in another profile needs a sign-in there too, and a rule for a search engine's site also sends there the searches made with it in another profile.
+    .description = Links from other apps and typed addresses follow these rules before anything loads. Only you create the rules, and they stay on this computer. A rule for a search engine also routes searches made with it in another profile.
+nulavio-google-sign-in =
+    .label = Google services you sign in to
+    .description = Google sees your account, what you do in the service, your IP address and details such as your browser language. A profile just for Google keeps Google’s cookies apart from your other profiles. A sign-in pop-up stays with the site that opened it, so using “Sign in with Google” in another profile needs a sign-in there too. If your VPN carries this connection, Google sees the VPN’s IP address. Using another provider for a task, such as search, keeps it out of your Google account. These choices leave past account activity in place.
 
 ## Privacy and security
 
