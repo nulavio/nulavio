@@ -3149,7 +3149,7 @@ class AuditTest(Home):
 
         stack = contextlib.ExitStack()
         stack.enter_context(mock.patch.object(policy, "_resolves_locally", side_effect=resolves))
-        stack.enter_context(mock.patch.object(tools, "LOCAL_LOOKUP_TIMEOUT", 0.05))
+        stack.enter_context(mock.patch.object(tools, "LOCAL_LOOKUP_TIMEOUT", 0.3))
         stack.callback(released.set)
         return stack
 
@@ -3332,12 +3332,23 @@ class AuditTest(Home):
         # up to word the result. A call ended during that lookup gets its own refusal, and the result is not given.
         self.addCleanup(registry.set_stopped, False)
         typing = ("type", {"tab": "t1", "element": "e1", "text": "abc"})
-        for action in (self.CLICK, typing):
+        answer = ("dialog", {"tab": "t1", "accept": True})
+        for action in (self.CLICK, typing, answer):
             for how in self.CALLED_OFF:
                 with self.subTest(action=action[0], how=how):
                     registry.set_stopped(False)
                     bridge, page = self.page(registry.Approver())
                     page.click = lambda page=page: page.goes(self.ANOTHER_SITE, held=0)
+                    if action is answer:  # the page goes on from the dialog it had open
+                        page.dialog, command = {"type": "confirm", "message": "Go?"}, page.engine.command.side_effect
+
+                        def answered(method, *a, page=page, command=command, **k):
+                            if method == "browsingContext.handleUserPrompt":
+                                page.dialog = None
+                                page.click()
+                            return command(method, *a, **k)
+
+                        page.engine.command.side_effect = answered
                     cancel = threading.Event()
                     hosts: list[str] = []
                     with self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts):
@@ -3361,16 +3372,17 @@ class AuditTest(Home):
         self.assert_called_off(result, "paused")
 
     def test_a_call_ended_while_where_a_navigation_ended_is_looked_up_does_not_say_it(self):
-        # _landed, after navigate: the page moved on to another of the agent's sites after the address was checked,
-        # and that host is looked up to word the result. A call ended during that lookup gets its own refusal.
+        # _landed, after navigate and tab_new: the page moved on to another of the agent's sites after the address was
+        # checked, and that host is looked up to word the result. A call ended during that lookup gets its own refusal.
         self.addCleanup(registry.set_stopped, False)
-        for how in self.CALLED_OFF:
-            with self.subTest(how=how):
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        for (tool, arguments), how in itertools.product(calls, self.CALLED_OFF):
+            with self.subTest(tool=tool, how=how):
                 registry.set_stopped(False)
-                agent, _ = registry.add(f"landed-{how}", "other", "autonomous")
+                agent, _ = registry.add(f"landed-{tool}-{how}", "other", "autonomous")
                 bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
                 engine = mock.Mock()
-                engine.command.return_value = {}
+                engine.command.side_effect = lambda method, *_a, **_k: {"context": "t2"} if method.endswith("create") else {}
                 titled: list[bool] = []
                 cancel = threading.Event()
                 hosts: list[str] = []
@@ -3383,7 +3395,7 @@ class AuditTest(Home):
                     mock.patch.object(tools.Bridge, "_title", side_effect=lambda *_a, t=titled: t.append(True) or "t"),
                     self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
                 ):  # fmt: skip
-                    result = bridge.call("navigate", {"tab": "t1", "url": self.CART}, cancel)
+                    result = bridge.call(tool, arguments, cancel)
                 self.assertIn("other.example", hosts)
                 self.assert_called_off(result, how)
 
