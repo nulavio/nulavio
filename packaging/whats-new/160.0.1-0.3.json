@@ -20,7 +20,10 @@
     ],
     "fixed": [
       "A faixa de uma janela nova diz o perfil e o tipo da janela já no primeiro quadro e, numa janela comum larga com as abas na lateral, já está na linha de navegação nesse quadro.",
-      "Com o painel lateral aberto ao lado da página numa janela sem a barra de abas e a lateral, o painel tem a margem da moldura na borda da janela e um só espaço até a página."
+      "Com o painel lateral aberto ao lado da página numa janela sem a barra de abas e a lateral, o painel tem a margem da moldura na borda da janela e um só espaço até a página.",
+      "Esta versão corrige nove grupos de vulnerabilidades (seis de gravidade média e três de baixa). Envolvem permissões do AI Bridge, páginas do Shell, pareamento do celular, chaves do assistente, lista de espera, modo confinado, Cofre, aviso de login parecido e chaves de atualização do Fedora.",
+      "No commit 74edfea4, modelos de IA das famílias GPT e Claude revisaram 12 áreas, incluindo mudanças no motor, interface, inicializador, Companion, site, dependências e publicação. Cada área passou por um modelo diferente do que escreveu a maior parte dela. Um segundo modelo verificou cada achado.",
+      "A revisão gerou 90 registros públicos para acompanhar bugs, erros de documentação e melhorias de segurança. O relatório em docs/security/full-review-2026-11.md também identifica cinco riscos residuais relacionados às correções."
     ]
   },
   "en-US": {
@@ -40,7 +43,11 @@
     ],
     "fixed": [
       "A new window's band says its profile and kind of window in its first frame and, in an ordinary wide window with tabs down the side, is already in the navigation row in that frame.",
-      "With the side panel open beside the page in a window without the tab bar and sidebar, the panel has the frame margin at the window's edge and a single gap to the page."
+      "With the side panel open beside the page in a window without the tab bar and sidebar, the panel has the frame margin at the window's edge and a single gap to the page.",
+      "This release fixes nine groups of vulnerabilities (six medium, three low) in AI Bridge permissions, Shell pages, phone pairing, assistant keys, the waitlist, confined mode, the Vault, look-alike login warnings and Fedora update keys.",
+      "At commit 74edfea4, GPT and Claude AI models reviewed 12 areas, including engine changes, the browser interface, the launcher, Companion, the website, dependencies and releases. Each area went to a model other than its main author. A second model checked each finding.",
+      "The review led to 90 public issues tracking bugs, documentation errors and hardening. The report in docs/security/full-review-2026-11.md also identifies five residual risks related to the fixes."
     ]
-  }
+  },
+  "security": ["GHSA-7qcr-35cg-393g"]
 }
