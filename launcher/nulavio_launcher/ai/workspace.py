@@ -118,6 +118,9 @@ class Workspace:
         # under it: a stop on another thread (Bridge.end) ends an engine launched before it, or comes first and none is
         # launched (#864).
         self._engine_lock = threading.Lock()
+        # Held by stop_engine() from taking the engine until it has exited: a stop on another thread (Bridge.end) that
+        # finds the engine taken by a start that gives up waits for it to exit (review 2 of #864).
+        self._stop_lock = threading.Lock()
         self._closed = False  # stop() came: this workspace starts no engine any more, and a start in progress gives up
         if disposable:
             self.dir = Path(tempfile.mkdtemp(prefix="nulavio-ai-"))
@@ -269,7 +272,17 @@ class Workspace:
         it, and the start no longer uses it (#864).
 
         `connection`: one a start that gives up made to its engine and did not publish; the engine is asked to close
-        through it, or it only closes when there is no engine left to ask."""
+        through it, or it only closes when there is no engine left to ask.
+
+        A stop that finds the engine taken by another one still under way (a start that gave up stops it on the call's
+        thread while Bridge.end closes the workspace) returns only once that one is over, the engine exited: the end of
+        the session waits for it as long as the stop takes (up to 5 s for the answer to `browser.close`, 10 s, SIGTERM
+        and 5 s, SIGKILL), and one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
+        """
+        with self._stop_lock:
+            self._stop_engine(connection)
+
+    def _stop_engine(self, connection: Bidi | None) -> None:
         with self._engine_lock:
             bidi, process = self.bidi, self.process
             self.bidi, self.process = None, None
@@ -350,6 +363,7 @@ class ProfileTarget(Workspace):
         self.local_file = None
         self.called_off = None
         self._engine_lock = threading.Lock()
+        self._stop_lock = threading.Lock()
         self._closed = False
         self.dir = Path(path)
         self.profile_dir = Path(path)

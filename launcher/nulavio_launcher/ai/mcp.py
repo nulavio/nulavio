@@ -125,8 +125,9 @@ class Server:
         """End the session once: from serve() when the reader stops, or from the writer when stdout closed while the
         reader may wait in readline for a line that never comes. Every call is cancelled, so one waiting for the
         person's answer is denied at once and its request removed, and one still queued never starts. A call still
-        running after the wait starts no engine (Bridge.end), and one still starting an engine gives up and stops it; the
-        end waits a little longer for that call to finish (AFTER_END, #864). The server's own state comes first: the
+        running after the wait starts no engine (Bridge.end), and one still starting an engine gives up and stops it:
+        Bridge.end returns only once an engine such a start is stopping has exited (Workspace.stop_engine), and the end
+        then waits a little longer for that call to finish (AFTER_END, #864). The server's own state comes first: the
         worker may take the next job before the sweep reaches its event."""
         with self._end_lock:
             if self._ended:

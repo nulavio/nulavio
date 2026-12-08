@@ -8636,6 +8636,103 @@ class DisconnectTest(Home):
         self.assertFalse((folder / "user.js").exists())
         self.assertEqual(bridge.profiles, {})
 
+    def slow_to_close(self, cancel: threading.Event, launched: list, while_closing: Callable[[], None]) -> None:
+        """Connections (workspace.Bidi) to an engine that comes up: the call's cancel comes while the start subscribes,
+        after its connection is made and before it is published, and the engine asked to close (`browser.close`) runs
+        `while_closing` on the start's thread before it exits."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        def connect(_port):
+            def command(method, _params, **_kwargs):
+                if method == "session.subscribe":
+                    cancel.set()
+                elif method == "browser.close":
+                    while_closing()
+                    launched[-1].close()
+                return {}
+
+            return mock.Mock(**{"command.side_effect": command})
+
+        self.enterContext(mock.patch.object(workspace_mod, "Bidi", side_effect=connect))
+
+    def test_the_end_waits_for_the_engine_a_start_that_gave_up_is_stopping(self):
+        """A call cancelled once its start made the engine's connection: the start asks that engine to close and waits
+        for it, with the engine its own, while end() closes the workspace on the server's thread. end() returns only
+        once that engine has exited (before, it found no engine to stop and returned at once, and serve() could return
+        5 s later while the engine still ran; review 2 of #864)."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        cancel = threading.Event()
+        exited_at_end: list = []
+
+        def end():
+            bridge.end()
+            exited_at_end.append(launched[0].returncode)
+
+        ender = threading.Thread(target=end, daemon=True)
+
+        def while_closing():
+            ender.start()  # the session ends while the engine closes
+            ender.join(0.5)
+
+        self.slow_to_close(cancel, launched, while_closing)
+        worker, results = self.call_aside(bridge, "tab_new", {}, cancel)
+        worker.join(5)
+        ender.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(ender.is_alive())
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual(exited_at_end, [0], "end() returned while the engine was still being stopped")
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertIsNone(bridge.workspace)
+
+    def test_the_end_takes_out_a_profiles_lines_once_the_engine_a_start_that_gave_up_stops_has_exited(self):
+        """The same in one of the user's profiles: end()'s stop of the target waits for the engine the start is
+        stopping, then takes the temporary lines out (before, it found the engine still running, left the lines to it
+        and marked them taken out, so the start's own clean-up skipped them: they stayed in user.js and `nulavio run`
+        refused the profile until the next agent session there; review 2 of #864)."""
+        from nulavio_launcher import profile as profile_mod
+
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        self.enterContext(mock.patch.object(tools.Bridge, "require"))
+        # The profile is in use while an engine the start launched runs.
+        self.enterContext(mock.patch.object(profile_mod.Profile, "running_pid", lambda _self, strict=False: next(
+            (p.pid for p in launched if p.returncode is None), None)))  # fmt: skip
+        cancel = bridge._cancel = threading.Event()
+        ender = threading.Thread(target=bridge.end, daemon=True)
+
+        def while_closing():
+            self.assertEqual((folder / "user.js").read_text().count(TEMPORARY), 4)
+            ender.start()
+            ender.join(0.5)
+
+        self.slow_to_close(cancel, launched, while_closing)
+        results: list = []
+
+        def run():
+            try:
+                results.append(bridge._open_profile(registry.get(agent["id"]), "Trabalho", None, []))
+            except BaseException as exc:
+                results.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(5)
+        ender.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(ender.is_alive())
+        self.assertIsInstance(results[0], tools.Cancelled, results)
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertFalse((folder / "user.js").exists(), "the temporary lines stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
+
     # #1035: logs to a stderr pipe the client never reads.
 
     def full_stderr(self) -> tuple[int, int]:
