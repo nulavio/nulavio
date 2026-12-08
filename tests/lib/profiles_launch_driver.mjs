@@ -38,6 +38,9 @@ const service = {
   currentProfile: { id: "current" },
   isEnabled: true,
   getProfile: async id => {
+    if (state.lookupFails) {
+      throw new Error("the profiles database could not be read");
+    }
     if (!state.removed) {
       return { id, path: PROFILE };
     }
@@ -339,7 +342,7 @@ function prepare(conditions) {
   Object.assign(state, { failMs, stalls, stalling: false, blocked: [], deletes: conditions.deletes, removed: false });
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
-  Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0 });
+  Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
@@ -536,6 +539,12 @@ const cases = {
   switch_staged_deleted_refused: () => launch({ staged: true, settle: gone(refused) }, switchTo),
   switch_staged_heir_refused: () => launch({ staged: true, settle: gone(refused, "/profiles/new") }, switchTo),
   switch_staged_deleted_finished: () => launch({ staged: true, settle: gone(finished) }, switchTo),
+  // The group's list cannot be read after a refusal: nothing confirms the profile is gone, and the refusal stays.
+  switch_staged_refused_lookup_fails: () => launch({ staged: true, settle: () => ((state.lookupFails = true), refused()) }, switchTo),
+  // Its engine exits as it is reached, and `status` then finishes the protection: read again, the profile is locked,
+  // and the panel is told so, with no unlock page, on that second reading too.
+  switch_staged_open_exits_finished: () =>
+    launch({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }, switchTo),
   // #1093: "Move tab to profile" twice while the profile is closed: one engine, and the second tab waits for it.
   moved_twice: () => together({ running: false, answersAfter: 1 }, [moveTab, moveTab]),
   // Its engine never answers (it exited at start-up): the second waits until the deadline, then starts one itself.

@@ -225,6 +225,10 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], True, "invalid-profile"), case)
                 self.assert_nothing_sent(case)
+        # A list that cannot be read confirms nothing: the refusal stays "migrating".
+        case = self.cases["staged_refused_lookup_fails"]
+        self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], True, "migrating"), case)
+        self.assert_nothing_sent(case)
 
 
 @requires_node

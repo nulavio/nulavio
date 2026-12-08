@@ -391,6 +391,17 @@ class SwitchToTest(unittest.TestCase):
                 self.assertNotIn("answer", case)
                 self.assertEqual(case["helper"], ["status"], case)
                 self.assertEqual((case["launched"], case["sent"], case["started"], case["unlockPages"]), (0, [], [], 0), case)
+        # A list that cannot be read confirms nothing: the refusal stays what it was.
+        case = self.cases["switch_staged_refused_lookup_fails"]
+        self.assertEqual((case.get("error"), case["helper"], case["staged"]), ("migrating", ["status"], True), case)
+
+    def test_a_second_reading_after_an_engine_that_did_not_answer_still_answers_the_panel(self):
+        """#1062: an engine taken for open that does not answer is read again; `status` then finishes the protection and
+        the profile reads as locked. The panel is told "locked" on that reading too, and no unlock page opens for it."""
+        case = self.cases["switch_staged_open_exits_finished"]
+        self.assertEqual(case.get("error"), "locked", case)
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["launched"], case["started"], case["unlockPages"], case["unlockCalls"]), (0, [], 0, []), case)
 
 
 @requires_node

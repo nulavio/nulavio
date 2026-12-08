@@ -639,7 +639,7 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         """#1062: the profile locked after the page showed it as not locked, and "Open" was refused with "locked". The
         page kept the "not locked" headline and only its Open button, so the person had to reload it to reach the
         unlock methods. It reads itself again now, as on load: the locked state, its headline and its methods; the
-        refusal is said only while the profile still reads as not locked."""
+        refusal is said unless it was that button's and the profile now reads as locked."""
         unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
         self.assertIn('const isLocked = e => String(e?.message ?? e) === "locked";', unlock)
         failure = unlock[unlock.index('async function showFailure(e, state = "error")') :]
@@ -648,7 +648,10 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         branch = failure[start : failure.index("\n  }\n", start)]
         self.assertLess(start, failure.index("if (!isGone(e) && !isRefused(e))"), failure)
         self.assertIn("await render()", branch)
-        self.assertIn("if (!profile.encrypted || !profile.locked) {", branch)
+        # Quiet only for the Open button's refusal: an unlock whose open was refused as locked (attempt(), the phone,
+        # which end here too) is said.
+        self.assertLess(branch.index("const opening = !profile.encrypted || !profile.locked;"), branch.index("await render()"))
+        self.assertIn("} else if (!opening || !profile.encrypted || !profile.locked) {", branch)
         # The locked state sets its own headline: after the "not locked" one, a reading again must not keep it.
         body = unlock[unlock.index("async function render()") :]
         locked = body[body.index("if (!profile.encrypted || !profile.locked) {") :]

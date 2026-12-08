@@ -619,6 +619,8 @@ Object.assign(results, {
   // settledForLaunch() answers null, and that is no reason to say "migrating" for a profile that is gone.
   staged_deleted_refused: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), refused()) }),
   staged_id_reused_refused: await openIn(2, bank, { staged: true, settle: () => (profiles.set(2, { id: 2, path: "/profiles/new" }), refused()) }),
+  // The group's list cannot be read after that refusal: nothing confirms the profile is gone, and it stays "migrating".
+  staged_refused_lookup_fails: await openIn(2, bank, { staged: true, settle: () => ((state.lookupFails = true), refused()) }),
 });
 // The same through a rule (the address bar's navigation to bank.example): its launch, or the unlock page.
 results.rule = {

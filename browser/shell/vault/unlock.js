@@ -283,9 +283,12 @@ const isRefused = e => String(e?.message ?? e) === "invalid-profile";
     it says on load and leaves nothing to type into. A way is gone: the page now shows what is left (#547). A send
     the profile was refused for is read again the same way, so a profile that is gone leaves no "Open" to retry. A send
     refused as "locked" is read again too: the page shows the locked state with its unlock methods, as it does on load,
-    without a reload (#1062), and says the refusal only while the profile still reads as not locked. */
+    without a reload (#1062). The refusal is said unless it was the Open button's and the profile now reads as locked,
+    which the page then shows: after an unlock (the profile locked again before it opened), it is said. */
 async function showFailure(e, state = "error") {
   if (isLocked(e)) {
+    // Shown with its Open button: an unlock and its open (attempt(), the phone) end here too, and say it.
+    const opening = !profile.encrypted || !profile.locked;
     const failed = await render().then(
       () => null,
       again => again
@@ -296,7 +299,7 @@ async function showFailure(e, state = "error") {
       } else {
         setState(state, errorText(failed), "error", failed);
       }
-    } else if (!profile.encrypted || !profile.locked) {
+    } else if (!opening || !profile.encrypted || !profile.locked) {
       setState(state, errorText(e), "error", e);
     }
     return;
