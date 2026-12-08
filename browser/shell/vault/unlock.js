@@ -210,6 +210,7 @@ async function render() {
     byId("headline").textContent = t("vaultNotLockedHeadline", [profile.name]);
     byId("explain").textContent = t("vaultNotLocked");
     // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043),
+    // with the code of an entry refused at the staging path (#1186; the recovery guide is offered for it),
     // and with "locked" for a profile locked since this was shown, whose methods the page then shows (#1062).
     const open = () =>
       (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId)).then(

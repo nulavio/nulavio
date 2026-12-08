@@ -845,8 +845,9 @@ class RoutingTest(unittest.TestCase):
     def test_14c_link_menu_says_why_it_opened_nothing(self):
         """#1067: a refusal of "Open link in profile" other than `locked` was only logged, and the click did nothing.
         A file at a closed profile's staging path (`P.plaintext-migrating`, #1032) makes openIn refuse it, without the
-        Vault helper ("migrating"): the window says so, in a bar with the pages' own message, and nothing is started or
-        requested. The profile is made here (Bancos is gone since test_08) and removed afterwards."""
+        Vault helper ("staging-refused" since #1186, "migrating" before): the window says so, in a bar with the pages'
+        own message, and nothing is started or requested. The profile is made here (Bancos is gone since test_08) and
+        removed afterwards."""
         stopped = self.call("return P.create({templateId: 'work', name: 'Parado'});")
 
         def remove_profile() -> None:
@@ -875,7 +876,7 @@ class RoutingTest(unittest.TestCase):
         self.assertIsNone(self.m.chrome(f"return {bar};"))
         self.open_from_link_menu("Parado")
         expected = self.m.chrome(
-            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_migrating');"
+            "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.localizeMessage('err_staging_refused');"
         )
         self.assertTrue(expected)
         label = harness.wait_until(

@@ -829,7 +829,10 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         chooser = (SHELL / "chooser" / "chooser.mjs").read_text(encoding="utf-8")
         ids = chooser[chooser.index("const IDS = [") :]
         self.assertIn('"profile-folder-refused-headline"', ids[: ids.index("];")])
-        self.assertIn('e?.code === "profile-folder-refused"', chooser)
+        # #1132: one set of the three, which each of the chooser's helper handlers shows the notice for
+        # (tests/unit/test_profiles_launch.py runs them).
+        self.assertIn(f"const STAGING = new Set({guided});", chooser)
+        self.assertIn("STAGING.has(e?.code)", chooser)
 
     def test_the_unlock_page_says_why_its_open_button_was_refused(self):
         """#1043 review, round 3: the "Open" button of a profile that is not locked only followed a success, so a

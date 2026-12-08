@@ -54,6 +54,10 @@ export const PREF_START_CHOOSER = "nulavio.profiles.startChooserAdopted";
 export const PREF_START_PROFILE = "nulavio.profiles.startProfile";
 // On SelectableProfileService.launchInstance once Nulavio's lock check stands in front of it: the engine's own method.
 const GUARDED = Symbol.for("nulavio.profiles.launchGuard");
+// The Vault helper's refusals of what is at `P.plaintext-migrating` for what it is (the launcher's vault.cli
+// STAGING_CODES): each has words of its own (err_*, the chooser's notices) that say what to do, which no wait helps.
+// Passed on as they are by #settled (#1186); any other code of the helper's there is "migrating".
+const STAGING_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused"]);
 // The engine's flag that brings a running profile's window forward (SelectableProfileService's COMMAND_LINE_ACTIVATE):
 // what its launchInstance sends a running instance when there are no addresses, and starts the engine with otherwise.
 // The Shell sends it itself for a profile's window (#1334), so an engine update checks that launchInstance still does
@@ -925,9 +929,11 @@ class NulavioProfilesClass {
    * first and the menus' check read it again, so a profile that locked in between got the unlock page while this
    * answered "launched", and a staged profile whose lock names a live process was refused as "locked" (or with the lock
    * state's own error) where that check refuses it ("migrating"). Fails with "locked" where the menus would open the
-   * unlock page (the panel and Settings say it, and the unlock page shows its methods again), "migrating" or
-   * "staging-refused" for a protection it cannot settle (#1033, #1069), "not-found" when the profile was deleted, or
-   * its id given to another, while it was read; with the lock state's own error when that cannot be read.
+   * unlock page (the panel and Settings say it, and the unlock page shows its methods again), "migrating" for a
+   * protection it cannot settle (#1033), "staging-refused", "staging-unproven" or "profile-folder-refused" for an entry
+   * at the staging path that is refused for what it is, read here or by the helper (#1069, #1186; their words say what
+   * to do, as the chooser's do), "not-found" when the profile was deleted, or its id given to another, while it was
+   * read; with the lock state's own error when that cannot be read.
    */
   async switchTo(id) {
     const profile = await this.#profile(id);
@@ -947,7 +953,13 @@ class NulavioProfilesClass {
       fail("not-found");
     }
     if (done === "staging-refused") {
-      fail("staging-refused"); // a file or a link where a protection stages its files: said to be moved away (#1069)
+      fail("staging-refused"); // no protection's files where a protection stages them: said to be moved away (#1069)
+    }
+    if (done === "staging-unproven") {
+      fail("staging-unproven"); // this profile's set-aside files beside a protected copy not shown complete (#1181)
+    }
+    if (done === "profile-folder-refused") {
+      fail("profile-folder-refused"); // the profile's own folder is a file, a link or another user's (#1192)
     }
     fail("migrating"); // a protection it cannot settle now (#1033), or a lock that names a live process (#1043)
   }
@@ -1010,26 +1022,21 @@ class NulavioProfilesClass {
     return !link && file.isDirectory() ? "folder" : "other";
   }
 
-  /** Whether what is at `P.plaintext-migrating` is known not to be a protection's (#1069): a file or a link. */
-  #stagingRefused(profile) {
-    try {
-      return this.#staging(profile.path) === "other";
-    } catch {
-      return false;
-    }
-  }
-
   /**
    * Whether the profile may be started as its lock state reads, as the chooser decides it (beforeLaunch, #1028):
    * "start" with nothing staged beside it; "reuse" when an engine has it open already, which may only be reused as
    * it is, never started anew (the helper's undo would run under that engine, and the launcher refuses it then too;
    * #launchChecked settles it again if that engine is gone by the time it is asked, #1043 review). A staged folder
    * is settled first by the Vault helper's `status` (the launcher's recover_interrupted: undone, or finished), and
-   * the profile is read again after it. Refused (null), and logged ("migrating"), when the helper fails or refuses,
-   * when the staged files are still there afterwards (a protection is running now), or when anything but a folder is
-   * there, which is not handed to the helper: its undo took that entry for the profile's files, and the launcher
-   * refuses it now ("storage-failed", #1032). The engine's menus show no notice for it (the chooser does; switchTo()
-   * and routing fail with "migrating").
+   * the profile is read again after it. Refused, and logged, when the helper fails or refuses, when the staged files
+   * are still there afterwards (a protection is running now), or when anything but a folder is there, which is not
+   * handed to the helper: its undo took that entry for the profile's files, and the launcher refuses it now (#1032).
+   * A refusal is answered as its reason, from this reading alone (#1132): "staging-refused" for a file or a link it
+   * read there (#1069); the helper's own code when it refused the entry for what it is (STAGING_REFUSALS, #1186: a
+   * folder of another user's or a mount, one beside a P that holds files, an unproven protected copy, a profile folder
+   * that is a file, a link or another user's); "migrating" for anything else (an entry that cannot be looked up, which
+   * may be the protection's own folder, a helper that failed otherwise, staged files still there). The engine's menus
+   * show no notice for it (the chooser does); switchTo() and routing fail with that reason, whose words say what to do.
    */
   async #settled(profile) {
     let staged;
@@ -1037,7 +1044,7 @@ class NulavioProfilesClass {
       staged = this.#staging(profile.path);
     } catch (e) {
       console.error("Nulavio profiles: interrupted protection", e); // not started: it may be one
-      return null;
+      return "migrating";
     }
     if (!staged) {
       return "start";
@@ -1050,25 +1057,26 @@ class NulavioProfilesClass {
         await lazy.vaultHelper({ op: "status", path: profile.path });
       } catch (e) {
         console.error("Nulavio profiles: interrupted protection", e); // without the tools, or it could not be settled
-        return null;
+        return STAGING_REFUSALS.has(e?.code) ? e.code : "migrating"; // refused for what is there, or not settled now
       }
       try {
         staged = this.#staging(profile.path);
       } catch {
-        staged = "other";
+        staged = "unreadable";
       }
       if (!staged) {
         return "start"; // settled: read now, as any profile (undone, it is plain; finished, it is locked)
       }
     }
     console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
-    return null;
+    return staged === "other" ? "staging-refused" : "migrating"; // a file or a link there is no protection's (#1069)
   }
 
   /**
    * #settled for the Shell's other way of starting a profile, routing (NulavioRouting: "Open link in profile", the
    * ask and blocked pages, rules, the unlock page's held-back link; #1040), so that every launch reads an
-   * interrupted protection the same way: "start", "reuse" or null (refused, logged).
+   * interrupted protection the same way: "start", "reuse", or the reason it was refused (logged): "migrating", or one
+   * of STAGING_REFUSALS, which routing fails with as switchTo() does (#1186).
    */
   settledForLaunch(profile) {
     return this.#settled(profile);
@@ -1182,9 +1190,9 @@ class NulavioProfilesClass {
 
   /**
    * What was done (#1062): "launched" (the profile started or reached), "unlock" (its unlock page opened), or the code
-   * of the refusal ("migrating", "staging-refused", "not-found", and "locked" for the panel). `panel`: for switchTo(),
-   * which fails with "locked" where the menus open the unlock page, and with the lock state's error when it cannot be
-   * read. `again`: read anew after an engine taken for open did not answer.
+   * of the refusal ("migrating", one of STAGING_REFUSALS, "not-found", and "locked" for the panel). `panel`: for
+   * switchTo(), which fails with "locked" where the menus open the unlock page, and with the lock state's error when it
+   * cannot be read. `again`: read anew after an engine taken for open did not answer.
    */
   async #launchChecked(profile, urls, { again = false, panel = false } = {}) {
     // In an engine an agent drives, these menus start no other profile and open no unlock page for one, as
@@ -1192,9 +1200,9 @@ class NulavioProfilesClass {
     refuseInAgentEngine();
     // Before the lock state, as the chooser does: a protection that finishes while that is read is still seen.
     const settled = await this.#settled(profile);
-    if (!settled) {
-      // A file or a link there is no protection's: said as such, for the person to move it away (#1069).
-      return this.#refusal(profile, this.#stagingRefused(profile) ? "staging-refused" : "migrating");
+    if (settled !== "start" && settled !== "reuse") {
+      // Refused: for the reason #settled read, itself or from the helper (#1069, #1186), with no second look (#1132).
+      return this.#refusal(profile, settled);
     }
     if (again && settled === "reuse") {
       // Its engine did not answer and its lock still names a live process: nothing is started beside it.

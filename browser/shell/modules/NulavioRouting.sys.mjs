@@ -62,6 +62,10 @@ const GESTURE_PREF = "dom.user_activation.transient.timeout";
 // The bar that says why the link menu's "Open link in profile" opened nothing (#1067).
 const REFUSED_BAR = "nulavio-open-in-refused";
 const REFUSAL_WAIT_MS = 5000; // how long a link menu refusal waits for its tab's new window to adopt it (#1167)
+// What NulavioProfiles.settledForLaunch refuses a launch for, failed with as it is (#1186): an interrupted protection
+// it cannot settle now, or an entry at the staging path refused for what it is, whose words say what to do. Anything
+// else it might answer is "migrating", never "locked", which would offer the unlock page for a refused profile.
+const SETTLE_REFUSALS = new Set(["migrating", "staging-refused", "staging-unproven", "profile-folder-refused"]);
 
 function fail(code, message) {
   throw new RoutingError(code, message);
@@ -535,19 +539,24 @@ class NulavioRoutingClass {
    * at `P.plaintext-migrating` is settled by the Vault helper's `status`, an open profile is only reached, anything
    * else there is refused without the helper, #1032), then its lock state. "start" or "reuse" (open already: only
    * through the remote service), or "locked": no engine on it, the caller refuses or offers the unlock page. Fails
-   * with "migrating" when the protection cannot be settled now, and when a profile taken for open reads as locked: an
-   * engine runs only on a plain or unlocked one, so its lock names some other process, and no unlock page opens
-   * either, whose `status` would reach the undo #settled kept the staged entry from (#1043 review, round 3). Fails
+   * with the reason settledForLaunch refused it for: "migrating" when the protection cannot be settled now, or a code
+   * that says what is wrong at the staging path ("staging-refused", "staging-unproven", "profile-folder-refused"), read
+   * there or by the Vault helper, whose words (err_*) say what to do, as switchTo()'s do (#1186). It fails with
+   * "migrating" too when a profile taken for open reads as locked: an engine runs only on a plain or unlocked one, so
+   * its lock names some other process, and no unlock page opens either, whose `status` would reach the undo #settled
+   * kept the staged entry from (#1043 review, round 3). Fails
    * with "invalid-profile" when the profile was deleted while it was read (the helper's `status` can take a while),
    * or its id now names another profile: nothing is sent, started or offered for it (#1066 review, round 2). Also when
    * that `status` failed: a profile gone meanwhile is said to be gone, not "migrating", and a rule holds its link as
-   * "missing" (#1062); a look-up that fails confirms nothing, and the refusal stays "migrating".
+   * "missing" (#1062); a look-up that fails confirms nothing, and the refusal stays as it was.
    */
   async #reachable(profile) {
     const settled = await lazy.NulavioProfiles.settledForLaunch(profile);
-    if (!settled) {
+    if (settled !== "start" && settled !== "reuse") {
+      // Refused, never read as locked: no unlock page, whose `status` would reach the undo (#1040 review).
+      const reason = SETTLE_REFUSALS.has(settled) ? settled : "migrating";
       const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => profile);
-      fail(now?.path === profile.path ? "migrating" : "invalid-profile");
+      fail(now?.path === profile.path ? reason : "invalid-profile");
     }
     const locked = (await lazy.profileLockState(profile.path)) === "locked";
     // The last wait before the caller sends, starts or opens the unlock page: the profile is still the one resolved.

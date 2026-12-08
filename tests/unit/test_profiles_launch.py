@@ -362,6 +362,53 @@ class SwitchToTest(unittest.TestCase):
                 self.assertIn(".plaintext-migrating", words)
                 self.assertNotIn("nulavio vault", words)  # bare `vault status` would undo through a protection's folder
 
+    def test_a_folder_the_helper_refuses_at_the_staging_path_is_said_with_the_helper_s_code(self):
+        """#1186: a folder at `P.plaintext-migrating` that the helper refuses (another user's, a mount, one beside a P
+        that holds files; one whose protected copy is unproven; one beside a profile folder that is a file, a link or
+        another user's) was "migrating" in the panel and Settings: #settled dropped the helper's code, and the second
+        look found a folder. Each is said now with the helper's code, whose words (err_*) are the chooser's. Any other
+        code of the helper's stays "migrating"; nothing is started, and the menus log the helper's code as before."""
+        expected = {
+            "switch_staged_folder_refused": "staging-refused",
+            "switch_staged_folder_unproven": "staging-unproven",
+            "switch_staged_profile_folder_refused": "profile-folder-refused",
+            "switch_staged_locked_folder_refused": "staging-refused",
+            "switch_staged_other_code": "migrating",
+        }
+        for name, code in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("error"), code, case)
+                self.assertNotIn("answer", case)
+                self.assertEqual((case["helper"], case["launched"], case["started"], case["sent"]), (["status"], 0, [], []), case)
+                self.assertEqual((case["unlockPages"], case["staged"]), (0, True), case)
+                logged = "in-use" if name == "switch_staged_other_code" else code
+                self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {logged}"], case)
+        case = self.cases["staged_folder_refused"]  # the menus: nothing started, no unlock page, the code logged
+        self.assertEqual((case["helper"], case["launched"], case["started"], case["unlockPages"]), (["status"], 0, [], 0), case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection staging-refused"], case)
+        for locale in ("en", "pt_BR"):
+            with self.subTest(locale):
+                messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
+                words = json.loads(messages.read_text(encoding="utf-8"))
+                for code in ("staging-refused", "staging-unproven", "profile-folder-refused"):
+                    self.assertIn(f"err_{code.replace('-', '_')}", words)
+
+    def test_the_reading_of_settled_decides_the_refusal_not_a_second_look(self):
+        """#1132: #settled read the staging path, and #launchChecked looked again to choose between "staging-refused"
+        and "migrating". What #settled read, or the helper's code, decides now. A file there moved away while the
+        profile's lock was looked at was "migrating" (the second look found nothing): it is the file #settled refused.
+        A link left there by a `status` that failed for another reason was "staging-refused" (the second look found the
+        link): the helper's code decided, so it is "migrating", whose words do not ask to move what may be the
+        protection's own folder."""
+        case = self.cases["switch_staged_file_moved_meanwhile"]
+        self.assertEqual((case.get("error"), case["helper"]), ("staging-refused", []), case)
+        self.assertEqual((case["launched"], case["started"], case["staged"]), (0, [], False), case)
+        case = self.cases["switch_staged_refused_then_link"]
+        self.assertEqual((case.get("error"), case["helper"]), ("migrating", ["status"]), case)
+        self.assertEqual((case["launched"], case["started"]), (0, []), case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection storage-failed"], case)
+
     def test_what_it_answers_is_what_one_reading_decided(self):
         """#1062: switchTo() read the lock state, then handed the launch to the guard, which read it again. A profile
         that locked in between got the unlock page from the guard while switchTo() answered "launched", and the panel
@@ -908,6 +955,46 @@ class ChooserLaunchTest(unittest.TestCase):
         args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-profile-folder-refused"]
         written = "/home/me/data\\u202eatad/other"
         self.assertEqual(args, [{"entry": f"{written}.plaintext-migrating", "folder": written}], case)
+
+    def test_a_staging_refusal_met_by_the_locked_profile_s_status_gets_its_notice(self):
+        """#1132: an entry at the staging path that came after the chooser's own look (a restore writing it meanwhile)
+        is refused by the helper's `status` for the locked profile. That handler said "unexpected"; it shows the notice
+        of the helper's code now, as for one the chooser read itself, and nothing is unlocked or started."""
+        kinds = {
+            "locked_staging_refused": "staging-refused",
+            "locked_staging_unproven": "staging-unproven",
+            "locked_profile_folder_refused": "profile-folder-refused",
+        }
+        for name, kind in kinds.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"]), (False, ["status"]), case)
+                self.assertEqual(case["dialogs"], [{"headline": f"nulavio-chooser-{kind}-headline", "password": False}], case)
+                args = [f["args"] for f in case["formatted"] if f["id"] == f"nulavio-chooser-{kind}"]
+                self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+
+    def test_a_staging_refusal_met_by_the_unlock_step_replaces_the_step_with_its_notice(self):
+        """#1132: the unlock step's `unlock`, refused at the staging path while the step was up, said "unexpected" under
+        the password field. The step is closed now and the notice of the helper's code shown in its place: one dialog at
+        a time, nothing left up behind it, and the launch is not made. Any other refusal stays in the step, as before."""
+        unlock = {"headline": "nulavio-chooser-headline", "password": True}
+        kinds = {
+            "unlock_staging_refused": "staging-refused",
+            "unlock_staging_unproven": "staging-unproven",
+            "unlock_profile_folder_refused": "profile-folder-refused",
+        }
+        for name, kind in kinds.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"]), (False, ["status", "unlock"]), case)
+                notice = {"headline": f"nulavio-chooser-{kind}-headline", "password": False}
+                self.assertEqual(case["dialogs"], [unlock, notice], case)
+                self.assertEqual((case["beneath"], case["leftOpen"]), ([[], []], []), case)
+                args = [f["args"] for f in case["formatted"] if f["id"] == f"nulavio-chooser-{kind}"]
+                self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+        case = self.cases["unlock_refused_otherwise"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [unlock]), case)
+        self.assertEqual(case["leftOpen"], ["nulavio-chooser-headline"], case)
 
     def test_a_bidi_control_in_the_entry_s_path_is_shown_written_out_never_as_a_live_control(self):
         """#1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), drawn as it is,
