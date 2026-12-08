@@ -101,6 +101,12 @@ def workspaces_root() -> Path:
 
 
 class Workspace:
+    # Seconds a stopped engine whose connection had already closed gets before SIGTERM: an engine that quits by itself
+    # (its last window closed, #640) drops its connection first and may still be writing its profile. The AI Workspace's
+    # profile is the agent's, and its engine gets the 10 s of one asked to close; one of the user's profiles gets more
+    # (ProfileTarget, #1343).
+    QUITTING_WAIT = 10.0
+
     def __init__(self, agent_id: str, *, disposable: bool = False, headless: bool = False, engine=None,
                  uploads: bool = False):  # fmt: skip
         self.agent_id = agent_id
@@ -284,7 +290,8 @@ class Workspace:
         A stop that finds the engine taken by another one still under way (a start that gave up stops it on the call's
         thread while Bridge.end closes the workspace) returns only once that one is over, the engine exited: the end of
         the session waits for it as long as the stop takes (up to 5 s for the answer to `browser.close`, 10 s, SIGTERM
-        and 5 s, SIGKILL), and one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
+        and 5 s, SIGKILL; for an engine of one of the user's profiles that quits by itself, QUITTING_WAIT in place of the
+        10 s), and one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
         """
         with self._stop_lock:
             self._stop_engine(connection)
@@ -293,6 +300,10 @@ class Workspace:
         with self._engine_lock:
             bidi, process = self.bidi, self.process
             self.bidi, self.process = None, None
+        # Its published connection closed before this stop asked it anything: the engine is quitting by itself (#1343).
+        # Read before browser.close and ws.close below, which close it too; a start's own connection (`connection`) is
+        # to an engine still coming up.
+        quitting = bidi is not None and bidi.disconnected is True
         if connection is not None:
             if bidi is None and process is not None:
                 bidi = connection
@@ -307,9 +318,10 @@ class Workspace:
                 # An engine asked to close gets 10 s to. One nothing asked, because it has no connection yet (a start
                 # that gives up while the engine comes up, or a stop() that meets it then), would only wait them out:
                 # it ends at once, unless it has ended already (review of #864). One whose connection had closed gets
-                # them too, though browser.close could not be sent: an engine that quits by itself (its last window
-                # closed, #640) drops its connection first and may still be writing the profile (review 2 of #864).
-                process.wait(timeout=10 if bidi is not None else 0)
+                # QUITTING_WAIT, though browser.close could not be sent: an engine that quits by itself (its last window
+                # closed, #640) drops its connection first and may still be writing the profile (review 2 of #864,
+                # #1343).
+                process.wait(timeout=self.QUITTING_WAIT if quitting else 10 if bidi is not None else 0)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
@@ -358,6 +370,12 @@ class ProfileTarget(Workspace):
     that is killed leaves them in both until the next agent session in that
     profile, which removes them before it writes its own (R36).
     """
+
+    # An engine of the user's profile that quits by itself (its connection closed) may be writing prefs.js, the session
+    # store and the history: it gets the time Gecko gives a clean shutdown before SIGTERM. Gecko's terminator crashes the
+    # engine when one shutdown phase takes longer than toolkit.asyncshutdown.crash_timeout (60 s) and
+    # crash_timeout_additional_wait (10 s), and Marionette's client waits 70 s for a quit for that reason (#1343).
+    QUITTING_WAIT = 70.0
 
     def __init__(self, agent_id: str, label: str, path: Path, *, downloads_dir: Path, headless: bool = False, engine=None):
         self.agent_id = agent_id

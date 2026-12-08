@@ -533,12 +533,15 @@ class NulavioRoutingClass {
    * engine runs only on a plain or unlocked one, so its lock names some other process, and no unlock page opens
    * either, whose `status` would reach the undo #settled kept the staged entry from (#1043 review, round 3). Fails
    * with "invalid-profile" when the profile was deleted while it was read (the helper's `status` can take a while),
-   * or its id now names another profile: nothing is sent, started or offered for it (#1066 review, round 2).
+   * or its id now names another profile: nothing is sent, started or offered for it (#1066 review, round 2). Also when
+   * that `status` failed: a profile gone meanwhile is said to be gone, not "migrating", and a rule holds its link as
+   * "missing" (#1062); a look-up that fails confirms nothing, and the refusal stays "migrating".
    */
   async #reachable(profile) {
     const settled = await lazy.NulavioProfiles.settledForLaunch(profile);
     if (!settled) {
-      fail("migrating");
+      const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => profile);
+      fail(now?.path === profile.path ? "migrating" : "invalid-profile");
     }
     const locked = (await lazy.profileLockState(profile.path)) === "locked";
     // The last wait before the caller sends, starts or opens the unlock page: the profile is still the one resolved.
