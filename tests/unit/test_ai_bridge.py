@@ -6471,6 +6471,97 @@ class WorkspaceTest(Home):
         with box._state_lock(wait=0):
             pass  # released once the start has failed
 
+    def end_cleans_up_while_a_start_holds_the_lock(self, during_start: Callable[[ProfileTarget], None] = lambda _t: None):
+        """#1333: a start holds a protected profile's state lock on the call's thread (`_held`, from check() until it
+        gives up) when the end of the session stops the target on the server's thread, and the end's clean-up then
+        meets the start leaving: `during_start` runs on the start's thread once the clean-up is under way, as the start
+        that gave up would stop the target itself. The auto-lock watcher looks at the lock while the lines are removed;
+        returns what it found."""
+        from nulavio_launcher.vault.storage import StorageError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        holding, leave, left, cleaning = (threading.Event() for _ in range(4))
+        watcher: list[str] = []
+        remove_saved = ProfileTarget._remove_saved
+
+        def start():
+            with target._held():
+                holding.set()
+                leave.wait(5)
+                during_start(target)
+            left.set()
+
+        def watched(this):
+            cleaning.set()
+            left.wait(1)  # the start leaves while the lines are removed (at once, before #1333)
+            try:
+                with box._state_lock(wait=0):  # the watcher, which sees no engine and would lock the volume
+                    watcher.append("could lock")
+            except StorageError as exc:
+                watcher.append(exc.code)
+            remove_saved(this)
+
+        worker = threading.Thread(target=start, daemon=True)
+        ender = threading.Thread(target=target.stop, daemon=True)
+        with mock.patch.object(Workspace, "stop"), mock.patch.object(ProfileTarget, "_remove_saved", watched):
+            worker.start()
+            self.assertTrue(holding.wait(5))
+            ender.start()
+            self.assertTrue(cleaning.wait(5))
+            leave.set()
+            ender.join(5)
+            worker.join(5)
+        self.assertFalse(ender.is_alive() or worker.is_alive(), "the end and the start wait for each other")
+        self.assertFalse((folder / "user.js").exists())
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+        with box._state_lock(wait=0):
+            pass  # released once both are over
+        return watcher
+
+    def test_the_ends_clean_up_on_another_thread_keeps_the_lock_a_start_holds(self):
+        """#1333: the end's clean-up ran under the start's lock without taking it (`holding` was shared by the
+        threads), and the start could leave and let the lock go while the lines were still being removed, so the
+        auto-lock could lock the volume mid clean-up. The lock now goes only once that clean-up is over."""
+        self.assertEqual(self.end_cleans_up_while_a_start_holds_the_lock(), ["busy"])
+
+    def test_a_start_that_gave_up_stops_while_the_end_cleans_up_on_another_thread(self):
+        """#1333: the start that gave up stops the target itself under the lock it holds while the end cleans up on
+        the server's thread: it waits for that stop (one at a time), which already took the lines out, and neither
+        thread waits for the other to let go of the lock."""
+        self.assertEqual(self.end_cleans_up_while_a_start_holds_the_lock(lambda target: target.stop()), ["busy"])
+
+    def test_a_start_that_meets_the_ends_stop_on_another_thread_gives_up(self):
+        """#1333: the other way round, the end's stop holds the lock when a start comes on another thread. The start no
+        longer runs under that hold: it waits for the stop, and gives up once the stop has closed the target, without
+        waiting out the lock."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        stopping, done = threading.Event(), threading.Event()
+
+        def engine_stops():
+            target._closed = True  # as Workspace.stop marks it first
+            stopping.set()
+            done.wait(5)
+
+        ender = threading.Thread(target=target.stop, daemon=True)
+        with mock.patch.object(Workspace, "stop", side_effect=engine_stops):
+            ender.start()
+            self.assertTrue(stopping.wait(5))
+            began = time.monotonic()
+            with self.assertRaises(bidi_mod.Cancelled), target._held():
+                self.fail("the start ran under the stop's hold")
+            self.assertLess(time.monotonic() - began, 5)
+            done.set()
+            ender.join(5)
+        self.assertFalse(ender.is_alive())
+
     def test_a_protected_profile_reads_as_open_only_with_its_volume_at_its_folder(self):
         """#1041: check() asked only whether anything was mounted at the profile's folder P, so another file system there
         (SSHFS, say), alone or over the volume, read as an open profile and the agent's engine started on it. It goes by
