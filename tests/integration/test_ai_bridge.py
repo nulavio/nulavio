@@ -517,8 +517,9 @@ class AiBridgeTest(unittest.TestCase):
         refused(made if made["isError"] else click("Plain"), "The click" if made["isError"] else "An earlier action")
         self.assertFalse(click("Plain")["isError"])  # dropped: the page goes on without them
 
-        # A page that sends a form by itself when it loads: the navigation says so, and the form waits.
-        refused(c.call("tab_new", url=self.fx.url("/agent-autosubmit")), "The navigation")
+        # A page that sends a form by itself when it loads: the refusal says the tab was opened and the navigation
+        # done (#1329), and the form waits.
+        refused(c.call("tab_new", url=self.fx.url("/agent-autosubmit")), "The tab was opened and the navigation")
         time.sleep(1.0)
         self.assertEqual(sent(), [])
         tabs = {entry["tab"]: entry for entry in c.call("tabs_list")["structuredContent"]["tabs"]}
