@@ -171,11 +171,11 @@ class FilterPrivateWindowTest(unittest.TestCase):
         self.m.navigate(self.m.chrome(NEWTAB))
         said = self.m.execute("return browser.i18n.getMessage('firstrunFilterPrivate');")
         self.assertTrue(said)
-        # test_02 waited until uBlock Origin filters: this welcome is drawn with its row, and the line under it. A
-        # welcome drawn before uBlock Origin arrived says it in "Tudo pronto" instead (test_filter_status, LATE).
-        welcome = harness.wait_until(lambda: (lambda w: w if w and w["line"] == "ok" else None)(self.m.execute(WELCOME)), 20)
+        # Shown under the welcome's facts once the line says uBlock Origin is active, also when the welcome was drawn
+        # before that and does not list the filter's row (test_filter_status, LATE); it may still be loading (#898).
+        welcome = harness.wait_until(lambda: (lambda w: w if w and w["line"] == "ok" else None)(self.m.execute(WELCOME)), 120)
         self.assertTrue(welcome, self.m.execute(WELCOME))
-        self.assertEqual(welcome["row"] and welcome["row"]["level"], "ok", welcome)
+        self.assertTrue(welcome["row"] is None or welcome["row"]["level"] == "ok", welcome)
         self.assertEqual(welcome["note"], {"text": said, "shown": True}, welcome)
 
 

@@ -90,15 +90,16 @@ function showFilter(ublock, ready) {
    window at once (#1275). Shown only while the content filter's line says it is active and the engine says the build's
    policy grants it (`private`: "policy"), as read with that line: on a new profile the policy installs uBlock Origin
    seconds after the welcome is drawn, so the engine's word is the one of the line's latest reading, not of the first
-   frame. Under the welcome only when the welcome lists the filter's row (drawn active): not under a list that does
-   not name the filter. Under "Tudo pronto" once its summary is drawn, whose filter row follows the line (show()):
-   there it also arrives while the person reads it. firstRun() and fillSummary() call it once they have drawn. */
+   frame. Under the welcome's facts once they are drawn, also when uBlock Origin arrived after them and they do not
+   list it; under "Tudo pronto"'s summary once it is drawn. One that comes while its card is shown is said in that
+   card's status line (readFilter()). firstRun() and fillSummary() call it once they have drawn. */
 let filterPrivate = null;
+const PRIVATE_NOTES = { "firstrun-welcome-filter-now": "firstrun-filter-private", "firstrun-filter-now": "firstrun-done-filter-private" };
 function notePrivate() {
   const on = filterPrivate === "policy" && document.querySelector('[data-status="filter"]').dataset.level === "ok";
-  const under = { "firstrun-filter-private": '[data-fact="filter"]', "firstrun-done-filter-private": '[data-copy="filter"]' };
-  for (const [id, row] of Object.entries(under)) {
-    document.getElementById(id).hidden = !(on && document.querySelectorAll(row).length > 0);
+  const drawn = { "firstrun-filter-private": "#firstrun-facts li", "firstrun-done-filter-private": '[data-copy="filter"]' };
+  for (const [id, drawnBy] of Object.entries(drawn)) {
+    document.getElementById(id).hidden = !(on && document.querySelectorAll(drawnBy).length > 0);
   }
 }
 
@@ -128,21 +129,30 @@ async function readFilter(newer = false) {
   filterShown = read;
   const line = document.querySelector('[data-status="filter"]');
   const before = line.dataset.level ? line.textContent : null;
+  const note = id => document.getElementById(PRIVATE_NOTES[id]);
+  const hiddenBefore = Object.keys(PRIVATE_NOTES).filter(id => note(id).hidden);
   showFilter(ublock, filter.ready);
   filterPrivate = filter.private;
   notePrivate();
   lineShown();
+  // A private-window line that comes with this reading is said in its card's status line, after the line's change
+  // when that card lists the filter (#1275).
+  const came = hiddenBefore.filter(id => !note(id).hidden);
   if (line.textContent === before) {
+    for (const id of came) {
+      document.getElementById(id).textContent = note(id).textContent;
+    }
     return;
   }
   if (before !== null) {
     const said = `${line.previousElementSibling.textContent}: ${line.textContent}`;
     const welcomeRow = document.querySelectorAll('[data-fact="filter"]').length > 0;
-    // The first run's status lines also say the private-window line when it comes with this change (#1275).
-    const notes = { "firstrun-welcome-filter-now": "firstrun-filter-private", "firstrun-filter-now": "firstrun-done-filter-private" };
-    for (const id of ["filter-now", ...(welcomeRow ? ["firstrun-welcome-filter-now"] : []), "firstrun-filter-now"]) {
-      const note = notes[id] && document.getElementById(notes[id]);
-      document.getElementById(id).textContent = note && !note.hidden ? `${said}. ${note.textContent}` : said;
+    for (const id of ["filter-now", "firstrun-welcome-filter-now", "firstrun-filter-now"]) {
+      const words = [...(id !== "firstrun-welcome-filter-now" || welcomeRow ? [said] : []),
+        ...(came.includes(id) ? [note(id).textContent] : [])];
+      if (words.length) {
+        document.getElementById(id).textContent = words.join(". ");
+      }
     }
   }
   // Also the first line shown, when the page's first reading was dropped for an event's (#945).
@@ -854,8 +864,8 @@ async function firstRun() {
       .map(key => h("li", { "data-level": fact(key).dataset.level, "data-fact": key, text: factLine(key) })),
     h("li", { "data-level": "ok", text: t("firstrunNothingSent") })
   );
-  // Under the filter's row, when it is listed: uBlock Origin runs in private windows too (#1275, notePrivate()). Not a
-  // fact of the list: it has no mark of its own.
+  // Under the facts: uBlock Origin runs in private windows too (#1275, notePrivate()). Not a fact of the list: it has
+  // no mark of its own.
   notePrivate();
   // The band as it is in this window, drawn small: this profile, and its state in the band's own words.
   const band = (profile, state) => [chip(profile, "sm"), h("strong", { class: "miniwin__name", text: profile.name }), h("span", { class: "miniwin__state", text: state })];

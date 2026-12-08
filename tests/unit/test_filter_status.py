@@ -85,7 +85,9 @@ const doneNote = el("firstrunFilterPrivate");
 doneNote.hidden = true;
 byId["firstrun-filter-private"] = note;
 byId["firstrun-done-filter-private"] = doneNote;
-const lists = { "#status [data-status]": Object.values(rows), '[data-copy="filter"]': [copy], '[data-fact="filter"]': [welcome] };
+// The welcome's facts as drawn (its filter row among them), and "Tudo pronto"'s summary, drawn with its copy of the line.
+const lists = { "#status [data-status]": Object.values(rows), '[data-copy="filter"]': [copy], '[data-fact="filter"]': [welcome],
+  "#firstrun-facts li": [welcome] };
 const document = {
   getElementById: id => byId[id],
   querySelector: sel => rows[/data-status="(\w+)"/.exec(sel)[1]],
@@ -246,16 +248,18 @@ console.log(JSON.stringify(out));
 """
 )
 # #1275 on a new profile: the welcome is drawn before the policy has installed uBlock Origin, so it lists no filter
-# row; the person goes on to "Tudo pronto" (its summary keeps a copy of the line) while uBlock Origin arrives, loads
-# its lists and filters. The engine's word on private windows comes with each reading of the line.
+# row, and uBlock Origin arrives, loads its lists and filters while the welcome is shown ("Tudo pronto"'s summary is
+# drawn too here: its copy of the line). The engine's word on private windows comes with each reading of the line.
 LATE = (
     SETUP
     + r"""
 lists['[data-fact="filter"]'] = [];
+lists["#firstrun-facts li"] = [];
 let reading = page.readFilter();
 pending.shift()({ ublock: null, ready: null, private: false });
 await reading;
-page.notePrivate(); // firstRun() draws the welcome
+lists["#firstrun-facts li"] = [el("firstrunNothingSent")]; // firstRun() draws the welcome, with no filter row
+page.notePrivate();
 out.late_drawn = state();
 reading = page.readFilter(true); // management.onInstalled
 pending.shift()({ ublock, ready: false, private: "policy" });
@@ -280,15 +284,23 @@ out.late_disabled = state();
 console.log(JSON.stringify(out));
 """
 )
-# #1275: the welcome drawn once uBlock Origin filters lists its row, and the line under it.
+# #1275: uBlock Origin filters before the first run is drawn. The welcome, drawn then, lists its row and has the
+# line; "Tudo pronto", drawn later by fillSummary(), has it too once its summary is there.
 DRAWN = (
     SETUP
     + r"""
+lists["#firstrun-facts li"] = [];
+lists['[data-copy="filter"]'] = [];
 const reading = page.readFilter();
 pending.shift()({ ublock, ready: true, private: "policy" });
 await reading;
+out.drawn_before = state();
+lists["#firstrun-facts li"] = [welcome];
 page.notePrivate(); // firstRun() draws the welcome
 out.drawn = state();
+lists['[data-copy="filter"]'] = [copy];
+page.notePrivate(); // fillSummary() draws "Tudo pronto"
+out.drawn_summary = state();
 console.log(JSON.stringify(out));
 """
 )
@@ -429,28 +441,39 @@ class FilterLineBehaviourTest(unittest.TestCase):
         self.assertEqual(self.out["again"]["said_welcome"], "Content filter: filterActive 1.77.4. firstrunFilterPrivate")
         self.assertEqual(self.out["disabled"]["said_welcome"], "Content filter: filterDisabled")
 
-    def test_the_welcome_drawn_once_it_filters_says_it(self):
+    def test_the_first_run_drawn_once_it_filters_says_it(self):
+        before = self.out["drawn_before"]
+        self.assertTrue(before["note_hidden"] and before["done_note_hidden"], "nothing drawn yet: nothing shown")
         self.assertEqual((self.out["drawn"]["row_level"], self.out["drawn"]["note_hidden"]), ("ok", False))
+        self.assertTrue(self.out["drawn"]["done_note_hidden"], "'Tudo pronto' is not drawn yet")
+        self.assertFalse(self.out["drawn_summary"]["done_note_hidden"])
+        self.assertEqual(self.out["drawn_summary"]["said_firstrun"], "", "drawn with its card, not a change to say")
 
-    def test_a_filter_that_arrives_after_the_welcome_is_drawn_is_said_in_tudo_pronto(self):
+    def test_a_filter_that_arrives_after_the_welcome_is_drawn_is_said_there(self):
         # #1275 (independent review): on a new profile the welcome is drawn before the policy installs uBlock Origin.
         drawn = self.out["late_drawn"]
         self.assertEqual(drawn["line"], "filterMissing")
         self.assertTrue(drawn["note_hidden"] and drawn["done_note_hidden"], drawn)
-        self.assertTrue(self.out["late_loading"]["done_note_hidden"], "not while it loads its lists: it does not filter")
+        loading = self.out["late_loading"]
+        self.assertTrue(loading["note_hidden"] and loading["done_note_hidden"], "not while it loads its lists")
         active = self.out["late_active"]
         self.assertEqual(active["line"], "filterActive 1.77.4")
-        self.assertFalse(active["done_note_hidden"], "'Tudo pronto' says it once uBlock Origin is active")
+        self.assertFalse(active["note_hidden"], "the welcome says it once uBlock Origin is active")
+        self.assertFalse(active["done_note_hidden"], "and so does 'Tudo pronto'")
+        # The welcome lists no filter row: its status line says the private-window line alone, not the row's change.
+        self.assertEqual(active["said_welcome"], "firstrunFilterPrivate")
         self.assertEqual(active["said_firstrun"], "Content filter: filterActive 1.77.4. firstrunFilterPrivate")
-        # The welcome lists no filter row: no line under a list that does not name the filter, and nothing said there.
-        self.assertTrue(active["note_hidden"])
-        self.assertEqual(active["said_welcome"], "")
 
     def test_the_line_follows_the_engine_s_word_on_private_windows(self):
         for name, hidden in (("late_by_hand", True), ("late_not_allowed", True), ("late_unreadable", True),
                              ("late_policy_again", False), ("late_disabled", True)):  # fmt: skip
+            self.assertIs(self.out[name]["note_hidden"], hidden, name)
             self.assertIs(self.out[name]["done_note_hidden"], hidden, name)
+        # The engine's word changes and the line does not: the private-window line alone is said when it comes back.
+        self.assertEqual(self.out["late_policy_again"]["said_firstrun"], "firstrunFilterPrivate")
+        self.assertEqual(self.out["late_policy_again"]["said_welcome"], "firstrunFilterPrivate")
         self.assertEqual(self.out["late_disabled"]["said_firstrun"], "Content filter: filterDisabled")
+        self.assertEqual(self.out["late_disabled"]["said_welcome"], "firstrunFilterPrivate", "no row: nothing new said")
 
     def test_a_first_line_shown_by_an_event_s_reading_is_summarised(self):
         self.assertEqual(self.out["first_dropped"]["line"], "…", "the first reading started before the event")
