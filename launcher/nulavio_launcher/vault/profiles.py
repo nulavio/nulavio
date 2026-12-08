@@ -692,7 +692,8 @@ class _MountTable:
     mounted with no watcher left. Each look reads it strictly now, and one that cannot be read (an OSError) answers
     None, not known: neither nothing mounted nor a volume to unmount, and the watcher looks again after its poll.
     `vault.autolock-mount-unreadable` is logged at the first such look only, with the error's name: a table that stays
-    unreadable writes one line, not one per poll."""
+    unreadable writes one line, not one per poll. A link loop at P is no table that cannot be read: it raises
+    storage.UnresolvedFolder ("storage-failed"), not caught here, which ends the watcher (#1109)."""
 
     def __init__(self, prof: profile.Profile, box: Container):
         self.prof, self.box, self.logged = prof, box, False
@@ -802,7 +803,8 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             # profile as locked (#1059). Looked at again after `poll`, with what is left of the time for files still
             # held open. With P.vault refused, a table that cannot be read here still stops the watcher with
             # storage-failed, as the stack's looks do (#1129), and so does a link loop met at P by this look
-            # (RuntimeError, Python 3.11 and 3.12); met at the watcher's own looks, a loop ends it as on main.
+            # (UnresolvedFolder, on every Python: no os_error, #1109); met at the watcher's own looks, a loop raises
+            # UnresolvedFolder, storage-failed too, which _MountTable does not catch.
             if guard is not None or not exc.os_error:
                 raise
             table.unreadable(exc.errno)

@@ -8034,6 +8034,65 @@ class UnreadableMountTableWatcherTest(StorageCase):
         self.assertFalse(box.mounted())
         self.assertEqual(self.unreadable_events(), [{"profile": "vault-gone", "code": "ENOMEM"}])
 
+    def test_the_watcher_whose_unmount_meets_a_link_loop_stops_with_storage_failed(self):
+        # #1059 met #1071/#1109: the unmount's own look turns a failed look into MountCheckFailed, which the watcher
+        # looks at again after `poll` when it is an OSError, a table that could not be read. A link loop at P is no
+        # such failure: resolved_folder() raises UnresolvedFolder for it on every Python (faked here from the unmount
+        # on, as 3.11 and 3.12 raise it and as 3.13+ does strictly), and the watcher stops with storage-failed, once,
+        # never retried as an unreadable table nor read as nothing mounted.
+        for python, loop in (
+            ("py312", lambda path, strict: RuntimeError(f"Symlink loop from {str(path)!r}")),
+            ("py313", lambda path, strict: OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path)) if strict else None),
+        ):
+            with self.subTest(python=python):
+                self.events.clear()
+                prof, _lock = self.open_profile(f"loop-{python}")
+                error, entries = self.watch_through_link_loop(prof, loop)
+                self.assertIsInstance(error, storage.MountCheckFailed)
+                self.assertEqual(error.code, "storage-failed")
+                self.assertFalse(error.os_error)
+                self.assertEqual(entries, [True])
+                self.assertEqual(self.unreadable_events(), [])
+                self.assertNotIn("vault.autolock", [name for name, _ in self.events])
+                box = storage.Container(prof.path)
+                self.assertTrue(box.mounted())  # nothing said locked, nothing unmounted
+                profiles.lock(prof)
+                self.assertFalse(box.mounted())
+
+    def watch_through_link_loop(self, prof: profile.Profile, loop) -> tuple[BaseException | str, list]:
+        """The watcher with no engine to wait for, P resolved through `loop` (an error to raise, or None) from its first
+        unmount on: what it raised (or returned), and the `strict` of each unmount."""
+        real_unmount, real_resolve = storage.Container.unmount, Path.resolve
+        entries: list = []
+        outcome: list = []
+
+        def unmount(container, *args, **kwargs):
+            entries.append(kwargs.get("strict"))
+            return real_unmount(container, *args, **kwargs)
+
+        def resolve(path, strict=False):
+            error = loop(path, strict) if entries and path == prof.path else None
+            if error is not None:
+                raise error
+            return real_resolve(path, strict=strict)
+
+        def watch():
+            try:
+                outcome.append(profiles.autolock(prof, grace=0, poll=self.POLL))
+            except BaseException as exc:
+                outcome.append(exc)
+
+        with (
+            mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+        ):
+            thread = threading.Thread(target=watch, daemon=True)
+            thread.start()
+            thread.join(30)
+            self.assertFalse(thread.is_alive(), "the watcher looked again at a link loop")
+        [result] = outcome
+        return result, entries
+
 
 class SupervisedRunTest(StorageCase):
     def start(self, env):
