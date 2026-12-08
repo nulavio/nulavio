@@ -978,7 +978,7 @@ async function firstRun() {
     document.getElementById("firstrun-summary").replaceChildren(
       ...rows.map(([name, value, copy]) => h("div", {}, h("dt", { text: name }), h("dd", { text: value, "data-copy": copy })))
     );
-    notePrivate(); // under the filter's row: said here also when uBlock Origin arrived after the welcome (#1275)
+    notePrivate(); // under the summary: said here also when uBlock Origin arrived after the welcome (#1275)
   }
 
   document.getElementById("firstrun-start").addEventListener("click", () => advance("welcome"));
