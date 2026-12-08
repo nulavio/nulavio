@@ -1835,6 +1835,41 @@ class VaultFolderTest(StorageCase):
                 self.assertIn(b"fuse.sshfs", table[-1])  # the user's SSHFS still mounted
                 self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
 
+    def test_the_watcher_with_its_vault_folder_refused_stops_when_its_unmount_cannot_read_the_mount_table(self):
+        # #1059: the watcher's unmount read the table leniently, so with it unreadable at that look (ENOMEM) no unmount
+        # was tried and the watcher said it had locked the profile. That look is strict now. With P.vault refused, a
+        # table that cannot be read there stops the watcher with storage-failed, as its looks at the stack do (#1129):
+        # nothing is unmounted, and the volume stays as the error says.
+        prof = self._refused_vault_folder("unreadable-unmount")
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+        real_unmount, armed = storage.Container.unmount, []
+
+        def unmount(container, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(container, *args, **kwargs)
+
+        with self._mount_table(*table) as fusermount:
+            faked = storage.mountinfo_lines
+
+            def mountinfo_lines(*, strict=False):
+                if armed and len(armed) == 1:
+                    armed.append(True)  # the unmount's first look only
+                    if strict:
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                    return []  # as paths.mountinfo_lines reads a table it cannot read, leniently
+                return faked(strict=strict)
+
+            with (
+                mock.patch.object(storage, "mountinfo_lines", side_effect=mountinfo_lines),
+                mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.autolock(prof, grace=0, poll=0.01)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+            self.assertEqual(fusermount, [])
+            self.assertEqual(storage.mountinfo_lines(), table)
+
     def test_nulavio_vault_lock_names_the_file_system_it_leaves_at_a_folder_whose_vault_folder_is_refused(self):
         # `nulavio vault lock` says every storage-failed in one generic line; this refusal names what is mounted at P,
         # so that the user can unmount it themselves (#1111). A type the table holds is said in printable ASCII only.
@@ -7819,6 +7854,185 @@ class UnreadableEngineLockTest(StorageCase):
         with mock.patch.object(storage, "_engine_in_bare", engine_in_bare):
             box._lock_bare_mountpoint()
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o700)
+
+
+class UnreadableMountTableWatcherTest(StorageCase):
+    """#1059: the watcher (`nulavio vault autolock`, the helper's `unlock` with `autolock`, "lock on exit") read the
+    mount table leniently: a /proc/self/mountinfo that could not be read at one of its looks (ENOMEM) read as nothing
+    mounted, and it stopped as already locked, or said it had locked the profile, or took it for a plain one, while
+    the decrypted volume stayed mounted with nobody left to lock it. It reads the table strictly now, and a read that
+    fails is neither answer: it looks again after `poll` and locks once the table reads again (option 1), with
+    `vault.autolock-mount-unreadable` logged once. Only the watcher's thread fails its reads here: the test's own
+    looks read the real table."""
+
+    POLL = 0.05
+
+    def setUp(self):
+        super().setUp()
+        self.events: list = []
+        self.to_fail = 0.0  # reads of the watcher's thread still to fail (float("inf"): until told otherwise)
+        self.failed = 0
+        self.guard = threading.Lock()
+        real = Path.read_bytes
+
+        def read_bytes(path):
+            if path == Path("/proc/self/mountinfo") and threading.current_thread() is not threading.main_thread():
+                with self.guard:
+                    failing = self.to_fail > 0
+                    if failing:
+                        self.to_fail -= 1
+                        self.failed += 1
+                if failing:
+                    raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real(path)
+
+        for patcher in (
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+            mock.patch.object(log, "event", lambda name, **fields: self.events.append((name, fields))),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fail_reads(self, count: float) -> None:
+        with self.guard:
+            self.to_fail = count
+
+    def open_profile(self, name: str, *, engine: bool = False) -> tuple[profile.Profile, Path]:
+        """A protected profile, unlocked, with a live engine's lock in its volume when `engine` is true: this test's
+        own process (Profile.running_pid)."""
+        prof, _ = self.encrypted_profile(name)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        lock = prof.path / "lock"
+        if engine:
+            lock.symlink_to(f"127.0.1.1:+{os.getpid()}")
+        return prof, lock
+
+    def watcher(self, prof: profile.Profile, grace: float, *, arm: float = 0) -> tuple[list, threading.Thread]:
+        """The watcher in a thread of its own, returned once it has looked for an engine. `arm`: that many of its reads
+        of the mount table fail from that first look on, before it looks at the table in its loop."""
+        looked = threading.Event()
+        real_running_pid = prof.running_pid
+
+        def running_pid(**kwargs):
+            if not looked.is_set():
+                if arm:
+                    self.fail_reads(arm)
+                looked.set()
+            return real_running_pid(**kwargs)
+
+        prof.running_pid = running_pid
+        result: list = []
+        thread = threading.Thread(target=lambda: result.append(profiles.autolock(prof, grace=grace, poll=self.POLL)), daemon=True)
+        thread.start()
+        self.assertTrue(looked.wait(10), "the watcher never looked for an engine")
+        return result, thread
+
+    def assert_mounted_for(self, box: storage.Container, thread: threading.Thread, seconds: float) -> None:
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            self.assertTrue(box.mounted(), "the volume was unmounted while the mount table could not be read")
+            self.assertTrue(thread.is_alive(), "the watcher stopped while the mount table could not be read")
+            time.sleep(self.POLL)
+
+    def unreadable_events(self) -> list:
+        return [fields for name, fields in self.events if name == "vault.autolock-mount-unreadable"]
+
+    def test_the_watcher_waiting_for_an_engine_locks_once_the_mount_table_reads_again(self):
+        # The issue's case: nobody has opened the profile yet, and the table cannot be read for a few looks. The
+        # watcher returned already-locked at the first one, and the volume stayed mounted.
+        prof, _lock = self.open_profile("waiting")
+        box = storage.Container(prof.path)
+        result, thread = self.watcher(prof, 0.5, arm=5)
+        thread.join(30)
+        self.assertEqual(result, ["unused"])
+        self.assertEqual(self.failed, 5)
+        self.assertFalse(box.mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        self.assertEqual(self.unreadable_events(), [{"profile": "waiting", "code": "ENOMEM"}])
+
+    def test_the_watcher_following_an_engine_keeps_watching_while_the_mount_table_cannot_be_read(self):
+        # The table cannot be read while the engine runs and after it has gone, for as long as it lasts: the watcher
+        # neither stops nor spins (one read per `poll`), logs it once, and locks once the table reads again.
+        prof, lock = self.open_profile("following", engine=True)
+        box = storage.Container(prof.path)
+        result, thread = self.watcher(prof, 30.0)
+        started = time.monotonic()
+        self.fail_reads(float("inf"))
+        self.assert_mounted_for(box, thread, 0.5)  # the engine still there
+        lock.unlink()  # the engine is gone
+        self.assert_mounted_for(box, thread, 0.75)
+        with self.guard:
+            failed, elapsed = self.failed, time.monotonic() - started
+        self.assertGreater(failed, 0)
+        self.assertLessEqual(failed, 2 * elapsed / self.POLL + 5, "the watcher looked again without waiting `poll`")
+        self.fail_reads(0)
+        thread.join(30)
+        self.assertEqual(result, ["closed"])
+        self.assertFalse(box.mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        self.assertEqual(self.unreadable_events(), [{"profile": "following", "code": "ENOMEM"}])
+
+    def test_the_watcher_unmounted_by_hand_meanwhile_stops_as_already_locked_once_the_table_reads(self):
+        prof, _lock = self.open_profile("by-hand")
+        box = storage.Container(prof.path)
+        result, thread = self.watcher(prof, 30.0, arm=float("inf"))
+        self.assert_mounted_for(box, thread, 0.3)
+        until = time.monotonic() + 5  # the watcher's looks may hold P for a moment: EBUSY, tried again
+        while subprocess.run(["fusermount3", "-u", str(prof.path)], check=False, capture_output=True).returncode:
+            self.assertLess(time.monotonic(), until, "the volume could not be unmounted by hand")
+            time.sleep(0.1)
+        time.sleep(0.2)
+        self.assertTrue(thread.is_alive())  # not known yet: the table cannot be read
+        self.fail_reads(0)
+        thread.join(30)
+        self.assertEqual(result, ["already-locked"])
+
+    def test_the_watcher_whose_unmount_cannot_read_the_mount_table_does_not_say_it_locked(self):
+        # The unmount's own look read the table leniently too: unreadable there, no unmount was tried, and the watcher
+        # logged vault.autolock and returned as if it had locked the profile, its volume still mounted. That look is
+        # strict now, and the watcher tries again after `poll`.
+        prof, _lock = self.open_profile("unmounting")
+        box = storage.Container(prof.path)
+        real_unmount, entries = storage.Container.unmount, []
+
+        def unmount(container, *args, **kwargs):
+            entries.append(kwargs.get("strict"))
+            if len(entries) == 1:
+                self.fail_reads(1)  # the first look of the first unmount only
+            return real_unmount(container, *args, **kwargs)
+
+        with mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount):
+            result, thread = self.watcher(prof, 0)
+            thread.join(30)
+        self.assertEqual(result, ["unused"])
+        self.assertEqual(self.failed, 1)
+        self.assertEqual(len(entries), 2)
+        self.assertFalse(box.mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        self.assertEqual([name for name, _ in self.events].count("vault.autolock"), 1)
+        self.assertEqual(self.unreadable_events(), [{"profile": "unmounting", "code": "ENOMEM"}])
+
+    def test_the_watcher_on_an_open_profile_whose_vault_folder_is_gone_is_not_told_it_is_plain(self):
+        # P.vault renamed away while the profile is open: only the gocryptfs volume at P says it is protected (#970
+        # review). That look read the table leniently at the watcher's start, and unreadable it took the profile for
+        # a plain one: not-encrypted, and the volume stayed mounted.
+        prof, _lock = self.open_profile("vault-gone")
+        box = storage.Container(prof.path)
+        os.rename(box.root, box.root.with_name(box.root.name + ".aside"))
+        real_plain = profiles._plain
+
+        def plain(container, **kwargs):
+            if not self.failed:
+                self.fail_reads(3)
+            return real_plain(container, **kwargs)
+
+        with mock.patch.object(profiles, "_plain", plain):
+            result, thread = self.watcher(prof, 0)
+            thread.join(30)
+        self.assertEqual(result, ["unused"])
+        self.assertEqual(self.failed, 3)
+        self.assertFalse(box.mounted())
+        self.assertEqual(self.unreadable_events(), [{"profile": "vault-gone", "code": "ENOMEM"}])
 
 
 class SupervisedRunTest(StorageCase):

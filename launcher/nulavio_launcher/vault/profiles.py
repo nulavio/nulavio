@@ -376,9 +376,9 @@ def _plain(box: Container, *, strict: bool = False) -> bool:
     review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
     in P.vault is looked at. P.vault is looked up again after the mount table shows no volume: one put back while a
     watcher unmounted the volume meanwhile is a protected profile, now locked, not a plain one (#996 review).
-    `strict`, for a lock: a mount table that cannot be read raises its OSError instead of reading as no volume, which
-    called a profile whose P.vault is gone, its volume still open, not protected (#1050 review); the watcher reads it
-    leniently (#1059)."""
+    `strict`, for a lock and the watcher: a mount table that cannot be read raises its OSError instead of reading as
+    no volume, which called a profile whose P.vault is gone, its volume still open, not protected (#1050 review); the
+    watcher then looks again after its poll (#1059)."""
     try:
         os.lstat(box.root)
     except FileNotFoundError:
@@ -477,6 +477,8 @@ def _unmount_unless_taken(
         except storage.StorageError as exc:
             if exc.code == "in-use":
                 return ("unreadable" if engine.deferring else "taken"), time.monotonic() - started
+            if isinstance(exc, storage.MountCheckFailed):
+                exc.spent = time.monotonic() - started  # for the watcher, which looks again (#1059)
             raise
     return "locked", time.monotonic() - started
 
@@ -683,6 +685,40 @@ class _LockSeen:
             self.fd = -1
 
 
+class _MountTable:
+    """The watcher's looks at the mount table (#1059). It read the table leniently, and one that could not be read at
+    that moment (ENOMEM) read as nothing mounted: the watcher stopped as already locked, took a profile whose P.vault
+    is gone for a plain one, or skipped the unmount and logged the profile as locked, while its decrypted volume stayed
+    mounted with no watcher left. Each look reads it strictly now, and one that cannot be read (an OSError) answers
+    None, not known: neither nothing mounted nor a volume to unmount, and the watcher looks again after its poll.
+    `vault.autolock-mount-unreadable` is logged at the first such look only, with the error's name: a table that stays
+    unreadable writes one line, not one per poll."""
+
+    def __init__(self, prof: profile.Profile, box: Container):
+        self.prof, self.box, self.logged = prof, box, False
+
+    def unreadable(self, number: int | None) -> None:
+        """A look that could not read the table, with the OSError's errno: logged the first time only."""
+        if not self.logged:
+            self.logged = True
+            log.event("vault.autolock-mount-unreadable", profile=self.prof.name,
+                      code=errno.errorcode.get(number or 0, "OSError"))  # fmt: skip
+
+    def mounted(self) -> bool | None:
+        try:
+            return self.box.mounted(strict=True)
+        except OSError as exc:
+            self.unreadable(exc.errno)
+            return None
+
+    def plain(self) -> bool | None:
+        try:
+            return _plain(self.box, strict=True)
+        except OSError as exc:
+            self.unreadable(exc.errno)
+            return None
+
+
 def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: float = 0.5) -> str:
     """Lock the profile once its engine instance has come and gone (browser-group profiles, S6).
 
@@ -697,10 +733,17 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     that cannot be read and was already there when the watcher started waits as
     no lock does, until `grace` (for ever with `inf`, as on main, where such a
     lock read as none; #1076 review, round 3).
+    The mount table is read strictly at each look, the unmount's own too (_MountTable, #1059): one that cannot be read
+    is not taken for nothing mounted, nor for a volume still there; the watcher looks again after `poll`, for as long
+    as that lasts, and goes on from what the table says once it reads. With P.vault refused, the looks at the stack
+    at P before an unmount attempt still stop it with storage-failed, as the lock's (#1129).
     Returns what happened, for the log.
     """
     box = container(prof, closing=True)
-    if _plain(box):
+    table = _MountTable(prof, box)
+    while (plain := table.plain()) is None:
+        time.sleep(poll)
+    if plain:
         return "not-encrypted"  # nothing of this profile's to lock: another file system mounted at P stays (#970)
     guard = None
     if _refused(box):
@@ -722,7 +765,7 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
         # Only a lock read as a live engine ends this wait: one that cannot be read (a passing error, the engine not
         # there yet) keeps it, its deadline and the watch on the folder (#1076 review).
         while not (engine() and not engine.deferring):
-            if not box.mounted():
+            if table.mounted() is False:  # None: not known, and the wait goes on as for a volume there (#1059)
                 return "already-locked"
             if seen():
                 break  # an engine came and went between two looks: it is gone, so lock now
@@ -737,19 +780,35 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
         while engine():
             if not engine.deferring:
                 reason, budget = "closed", None  # an engine: the profile is closed when it is gone
-            if not box.mounted():
+            if table.mounted() is False:
                 return "already-locked"
             time.sleep(poll)
-        if not box.mounted():
+        mounted = table.mounted()
+        if mounted is None:
+            time.sleep(poll)  # not known: look again, with the engine first (#1059)
+            continue
+        if not mounted:
             return "already-locked"
         # The engine is gone; its helpers may still be closing files. An engine that takes the profile while it is
         # being locked is followed like the first one, and the profile is locked once that one is gone too.
         if budget is None:
             budget = 60.0 if reason == "closed" else 15.0
         try:
-            outcome, spent = _unmount_unless_taken(box, prof, engine, wait=budget, guard=guard)
+            outcome, spent = _unmount_unless_taken(box, prof, engine, wait=budget, strict=True, guard=guard)
         except OtherFileSystem:
             return "other-file-system"  # nothing unmounted: the user's file system and what is under it stay
+        except storage.MountCheckFailed as exc:
+            # The unmount's own look could not read the table: read leniently, that skipped the unmount and logged the
+            # profile as locked (#1059). Looked at again after `poll`, with what is left of the time for files still
+            # held open. With P.vault refused, a table that cannot be read here still stops the watcher with
+            # storage-failed, as the stack's looks do (#1129), and so does a link loop met at P by this look
+            # (RuntimeError, Python 3.11 and 3.12); met at the watcher's own looks, a loop ends it as on main.
+            if guard is not None or not exc.os_error:
+                raise
+            table.unreadable(exc.errno)
+            budget = max(0.0, budget - exc.spent)
+            time.sleep(poll)
+            continue
         if outcome == "locked":
             log.event("vault.autolock", profile=prof.name, reason=reason)
             return reason

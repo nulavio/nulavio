@@ -224,10 +224,25 @@ def mounted_paths(*, strict: bool = False) -> set[str]:
     return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in lines) if len(fields) > 4}
 
 
-def mount_check_failed(name: str, exc: OSError | RuntimeError) -> StorageError:
+class MountCheckFailed(StorageError):
+    """mount_check_failed()'s error, "storage-failed". By its type the watcher tells a look at the mount table that
+    could not be read, which it makes again after its poll, from any other failure (#1059). `os_error`: whether that
+    look met an OSError, and its errno (a link loop at P, UnresolvedFolder, is none: the watcher stops at it); `spent`:
+    how long the unmount it stopped had run (profiles._unmount_unless_taken sets it)."""
+
+    os_error = False
+    errno: int | None = None
+    spent = 0.0
+
+
+def mount_check_failed(name: str, exc: OSError | RuntimeError) -> MountCheckFailed:
     """The storage error of a lock that could not read the mount table, or resolve the profile's folder (a link loop:
-    UnresolvedFolder), at one of its looks: never read as nothing mounted (#1050)."""
-    return StorageError("storage-failed", f"could not check whether profile '{name}' is mounted ({check_detail(exc)})")
+    UnresolvedFolder), at one of its looks: never read as nothing mounted (#1050). `os_error` only for an OSError, the
+    table that could not be read: a link loop is no passing failure, and the watcher stops at it (#1059, #1109)."""
+    failed = MountCheckFailed("storage-failed", f"could not check whether profile '{name}' is mounted ({check_detail(exc)})")
+    if isinstance(exc, OSError):
+        failed.os_error, failed.errno = True, exc.errno
+    return failed
 
 
 def check_detail(exc: BaseException) -> str:
@@ -1104,12 +1119,13 @@ class Container:
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
 
-        `strict`, for a lock: every look at whether the volume is still mounted
-        reads the mount table strictly, and one that cannot be read raises
-        "storage-failed" (mount_check_failed), never read as unmounted, which
-        skipped the unmount and told the caller the profile was locked (#1050
-        review). The folder is still made 0500 before that error, as after a
-        lock. Everyone else reads it as before.
+        `strict`, for a lock and the watcher: every look at whether the volume
+        is still mounted reads the mount table strictly, and one that cannot be
+        read raises "storage-failed" (mount_check_failed), never read as
+        unmounted, which skipped the unmount and told the caller the profile was
+        locked (#1050 review; the watcher's, #1059). The folder is still made
+        0500 before that error, as after a lock. Everyone else reads it as
+        before.
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
