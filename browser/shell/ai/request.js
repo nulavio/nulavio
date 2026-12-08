@@ -97,7 +97,8 @@ async function answer(value) {
     setState("answered", t(value === "deny" ? "aiAnsweredDeny" : value === "session" ? "aiAnsweredSession" : "aiAnsweredOnce"));
     closeSoon();
   } catch (e) {
-    const expired = e?.message === "invalid"; // answered elsewhere or timed out: a warning, not a failure
+    // Answered elsewhere, timed out, or no bridge took the answer (#1328): a warning, not a failure.
+    const expired = e?.message === "invalid";
     setState(expired ? "expired" : "error", expired ? t("aiRequestExpired") : errorText(e), expired ? "warn" : "error");
   }
 }
