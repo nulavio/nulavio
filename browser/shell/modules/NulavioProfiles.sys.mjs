@@ -31,6 +31,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   ROUTED_FLAG: "resource://builtin-addons/nulavio-shell/modules/NulavioRouter.sys.mjs",
   ROUTE_BY_FLAG: "resource://builtin-addons/nulavio-shell/modules/NulavioRouter.sys.mjs",
   RULES_PREF: "resource://builtin-addons/nulavio-shell/modules/NulavioRouter.sys.mjs",
+  namesProfile: "resource://builtin-addons/nulavio-shell/modules/NulavioRouter.sys.mjs",
   normalizeHost: "resource://builtin-addons/nulavio-shell/modules/NulavioRouter.sys.mjs",
   parseRules: "resource://builtin-addons/nulavio-shell/modules/NulavioRouter.sys.mjs",
 });
@@ -746,9 +747,12 @@ class NulavioProfilesClass {
     }
     let routes = [];
     if (band.id !== null && Services.prefs.getBoolPref(lazy.ENABLED_PREF, true)) {
+      // By id and directory, as routing decides: a rule made for a deleted profile whose id this one got is not one of
+      // this profile's (#1128). The directory is the service's record, the one a rule stores and openIn checks.
+      const path = this.#service.currentProfile?.path ?? null;
       routes = lazy
         .parseRules(Services.prefs.getStringPref(lazy.RULES_PREF, "[]"))
-        .filter(rule => rule.profileId === band.id && rule.action === "open-in")
+        .filter(rule => rule.action === "open-in" && lazy.namesProfile(rule, band.id, path))
         .map(rule => {
           try {
             return lazy.normalizeHost(rule.value).display;

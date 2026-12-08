@@ -37,6 +37,7 @@ import {
   RULES_PREF,
   RoutingError,
   decide,
+  namesProfile,
   normalizeHost,
   pageNavigationRefusal,
   parseCommandLine,
@@ -249,7 +250,7 @@ class NulavioRoutingClass {
         // As for the default destination: the same id with another directory is a new profile, not the rule's (#1105).
         // A rule stored before its path was kept (profilePath null) names the profile with the id, as before.
         const found = byId.get(rule.profileId);
-        const target = found && (rule.profilePath === null || found.path === rule.profilePath) ? found : null;
+        const target = found && namesProfile(rule, found.id, found.path) ? found : null;
         let display = rule.value;
         try {
           display = normalizeHost(rule.value).display;
@@ -615,9 +616,11 @@ class NulavioRoutingClass {
       // A running instance has the group's current rules: decide now.
       try {
         const rules = this.rules();
-        const current = service.currentProfile.id;
+        const { id: current, path: currentProfilePath } = service.currentProfile;
         const fallbackProfileId = this.#appFallback(receiver); // M4a only: links from other apps
-        take = candidates.filter(c => decide({ url: c.url, rules, currentProfileId: current, fallbackProfileId }).action !== "stay");
+        take = candidates.filter(
+          c => decide({ url: c.url, rules, currentProfileId: current, currentProfilePath, fallbackProfileId }).action !== "stay",
+        );
       } catch (e) {
         console.error("Nulavio routing: decision failed; holding the links", e);
       }
@@ -682,11 +685,13 @@ class NulavioRoutingClass {
 
   /** The rule that sends this URL to this very profile, or null. */
   #ruleHere(url) {
-    const current = lazy.SelectableProfileService.currentProfile?.id ?? null;
-    if (current === null) {
+    const profile = lazy.SelectableProfileService.currentProfile;
+    if (!profile) {
       return null;
     }
-    return hereBy(decide({ url, rules: this.rules(), enabled: this.enabled(), currentProfileId: current }));
+    // By id and directory: a rule made for a deleted profile whose id this one got sent nothing here (#1128).
+    const rules = this.rules();
+    return hereBy(decide({ url, rules, enabled: this.enabled(), currentProfileId: profile.id, currentProfilePath: profile.path }));
   }
 
   /**
@@ -746,7 +751,8 @@ class NulavioRoutingClass {
     }
     let decision;
     try {
-      decision = decide({ url, rules: this.rules(), currentProfileId: service.currentProfile.id, isPrivate });
+      const { id, path } = service.currentProfile;
+      decision = decide({ url, rules: this.rules(), currentProfileId: id, currentProfilePath: path, isPrivate });
     } catch (e) {
       console.error("Nulavio routing: decision failed; holding the navigation", e);
       this.#openPage("routing/blocked.html", { u: url, why: "error", src: source }).catch(console.error);
@@ -862,7 +868,8 @@ class NulavioRoutingClass {
     if (refusal) {
       return;
     }
-    const decision = decide({ url, rules: this.rules(), currentProfileId: service.currentProfile.id });
+    const { id: current, path: currentPath } = service.currentProfile;
+    const decision = decide({ url, rules: this.rules(), currentProfileId: current, currentProfilePath: currentPath });
     if (decision.action === "stay") {
       return;
     }
@@ -932,6 +939,7 @@ class NulavioRoutingClass {
     const service = lazy.SelectableProfileService;
     let rules = [];
     let current = null;
+    let currentProfilePath = null;
     let enabled = true;
     let failed = false;
     let fallbackProfileId = null;
@@ -940,6 +948,7 @@ class NulavioRoutingClass {
       rules = this.rules();
       enabled = this.enabled();
       current = service.currentProfile?.id ?? null;
+      currentProfilePath = service.currentProfile?.path ?? null;
       fallbackProfileId = this.#appFallback(receiver); // M4a only: these are links from other apps
     } catch (e) {
       console.error("Nulavio routing: profile service unavailable", e);
@@ -961,7 +970,7 @@ class NulavioRoutingClass {
       let decision = null;
       if (!failed) {
         try {
-          decision = decide({ url, rules, enabled, currentProfileId: current, fallbackProfileId });
+          decision = decide({ url, rules, enabled, currentProfileId: current, currentProfilePath, fallbackProfileId });
         } catch (e) {
           console.error("Nulavio routing: could not route a link", e);
         }
