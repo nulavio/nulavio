@@ -500,14 +500,88 @@ def get(name: str) -> Profile:
     return Profile(name=name, path=paths.profiles_root() / name)
 
 
-def list_profiles() -> list[Profile]:
+# What Path.is_dir() takes for "no folder there" on Python 3.11 to 3.13 as well: nothing there, a link that leads
+# nowhere or in a loop. It raised any other error, and 3.14 returns False for every error (#1077).
+_NOT_THERE = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
+
+
+def _profile_entries() -> list[tuple[Path, OSError | None]]:
+    """Each entry of the profiles root under a name this launcher opens, in order: with None when it is a folder (or
+    a link to one, which is refused where it is used), with the error when it cannot be looked at. The name is checked
+    before the entry is looked at, and each look is its own: a link into a folder this user cannot enter (EACCES) or a
+    protected profile's volume whose daemon is gone (ENOTCONN) is that one entry, never the end of the listing (#1077).
+    """
     root = paths.profiles_root()
     if not root.is_dir():
         return []
-    return [get(p.name) for p in sorted(root.iterdir()) if p.is_dir() and NAME_RE.fullmatch(p.name)]
+    found: list[tuple[Path, OSError | None]] = []
+    for entry in sorted(root.iterdir()):
+        if not NAME_RE.fullmatch(entry.name):
+            continue
+        try:
+            mode = os.stat(entry).st_mode  # followed, as is_dir() did
+        except OSError as exc:
+            if exc.errno not in _NOT_THERE:
+                found.append((entry, exc))
+            continue
+        if stat.S_ISDIR(mode):
+            found.append((entry, None))
+    return found
+
+
+def list_profiles() -> list[Profile]:
+    return [get(entry.name) for entry, error in _profile_entries() if error is None]
+
+
+def unreadable_profiles() -> list[tuple[Path, OSError]]:
+    """The entries under a profile's name that cannot be looked at, with the error: `profile list`, doctor and
+    `vault status` say each one, as one line, beside the profiles they list (#1077)."""
+    return [(entry, error) for entry, error in _profile_entries() if error is not None]
+
+
+def unreadable_profile_message(path: Path, error: OSError) -> str:
+    """One line for an entry under a profile's name that cannot be looked at, with the path as bash reads it. "Skipped"
+    fits each command that says it: `profile list` does not list it, doctor checks nothing in it, and `vault status`
+    gives it this line as its row instead of a status (#1077 review)."""
+    quoted = shell_quoted(path)
+    reason = error.strerror or errno.errorcode.get(error.errno or 0, "error")
+    try:
+        link = stat.S_ISLNK(os.lstat(path).st_mode)
+    except OSError:
+        link = False
+    if link:
+        # Never followed further: doctor refuses a link at a profile's place (paths.check_private) once it can be listed.
+        return (
+            f"the profile entry {quoted} is a link, and what it leads to cannot be looked at ({reason}), so it is "
+            "skipped: remove the link itself if you no longer need it"
+        )
+    if error.errno == errno.ENOTCONN:
+        # A protection's volume left mounted with nothing serving it: unmounted first, as refused_folder_message says
+        # of one under a refused name.
+        return (
+            f"the profile folder {quoted} cannot be read ({reason}; a protected profile's volume left mounted?), so it "
+            f"is skipped: close Nulavio, unmount it with `fusermount -u {quoted}` (or `fusermount3 -u`), then run "
+            "this command again"
+        )
+    return (
+        f"the profile entry {quoted} cannot be looked at ({reason}), so it is skipped: check its permissions, "
+        "and what is mounted there"
+    )
 
 
 _STAGING = ".plaintext-migrating"  # vault/storage.py: where a protection keeps the profile's files while it copies them
+
+
+def _folder_beside(path: Path) -> bool:
+    """Whether the staging folder or the P.vault beside a refused name is there: a folder, never a link (nor followed
+    through one). One that cannot be looked at (a volume whose daemon is gone, ENOTCONN; EIO) is there too, in every
+    Python: Path.is_dir() raised that on 3.11 to 3.13, which ended the three listings in a traceback, and 3.14 took it
+    for nothing there, which left a lone P.vault unseen or said a rename beside an interrupted protection (#1077
+    review)."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError as exc:
+        return exc.errno not in _NOT_THERE
 
 
 def _refused_state(path: Path) -> str | None:
@@ -516,7 +590,7 @@ def _refused_state(path: Path) -> str | None:
     volume left at P with no daemon: ENOTCONN), a "folder", a protected profile's "vault" folder restored alone, with
     no folder to mount it at (round 3), or None (#1056 review, round 2)."""
     staging = path.with_name(path.name + _STAGING)
-    interrupted = staging.is_dir() and not staging.is_symlink()
+    interrupted = _folder_beside(staging)
     try:
         # os.lstat itself: Path.is_symlink() raises on Python 3.11 to 3.13 for an errno other than ENOENT, ENOTDIR,
         # EBADF or ELOOP, and on 3.14 it, is_dir() and lexists() return False, which made a dead volume at P look
@@ -534,8 +608,7 @@ def _refused_state(path: Path) -> str | None:
         return "interrupted"
     if mode is not None and stat.S_ISDIR(mode):
         return "folder"
-    vault = path.with_name(path.name + ".vault")
-    return "vault" if mode is None and vault.is_dir() and not vault.is_symlink() else None
+    return "vault" if mode is None and _folder_beside(path.with_name(path.name + ".vault")) else None
 
 
 def refused_folders() -> list[Path]:

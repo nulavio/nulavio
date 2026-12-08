@@ -385,6 +385,9 @@ def cmd_profile(args: argparse.Namespace) -> int:
             state = "running" if prof.running_pid() else "stopped"
             row = f"{prof.name:16} provider={settings.get('provider', '?'):12} {state:8} {prof.path}"
             _out(_profile_display(row))
+        for entry, error in profile.unreadable_profiles():  # one line each, and the others are listed above (#1077)
+            _err(profile.unreadable_profile_message(entry, error))
+            damaged = True
         for folder in profile.refused_folders():  # made by an older launcher; not listed above, but not hidden either
             _err(profile.refused_folder_message(folder))
             damaged = True
