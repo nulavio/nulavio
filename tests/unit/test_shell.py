@@ -1420,7 +1420,9 @@ class LastTabCloseTest(unittest.TestCase):
         closer = (SHELL / "lib" / "tab-closer.js").read_text(encoding="utf-8")
         self.assertNotRegex(closer, r"(?m)^import ", "the closer runs in the background and in node, with no imports")
         self.assertNotRegex(closer, r"\bbrowser\.\w+\.\w+\(", "the closer only uses the tabs it is given")
-        self.assertIn("tabs.query({ windowId, hidden: false })", closer)  # only visible tabs count (#720)
+        # Only visible tabs count (#720): the count, and the check before a new tab it opened is closed again (#774).
+        self.assertIn("all.some(other => other.id !== tabId && !other.hidden)", closer)
+        self.assertIn("(await tabs.query({ windowId })).filter(tab => !tab.hidden)", closer)
 
     def test_a_held_link_page_that_could_not_close_never_sends_the_link_twice(self):
         # "Open in …", "Try again" and "Unlock and open" send the link, then close the tab. When only the close
@@ -1467,7 +1469,7 @@ function world(windows) {
   const closed = [];
   const hold = new Map();
   const fail = new Set();
-  const w = { closed, hold, fail, beforeQuery: null, afterQuery: null };
+  const w = { closed, hold, fail, beforeQuery: null, afterQuery: null, asCounted: null, afterCreate: null };
   let next = 100;
   const find = id => {
     for (const [windowId, list] of state) {
@@ -1483,7 +1485,10 @@ function world(windows) {
       w.beforeQuery = null;
       first?.();
       await later();
-      const found = (state.get(windowId) ?? []).filter(t => Boolean(t.hidden) === hidden).map(t => ({ id: t.id, windowId }));
+      w.asCounted?.(); // not cleared: lands after a tabs.get issued with this query has read, before this reads
+      const found = (state.get(windowId) ?? [])
+        .filter(t => hidden === undefined || Boolean(t.hidden) === hidden)
+        .map(t => ({ id: t.id, windowId, url: t.url, hidden: Boolean(t.hidden) }));
       const then = w.afterQuery;
       w.afterQuery = null;
       then?.();
@@ -1495,6 +1500,7 @@ function world(windows) {
       if (!list) throw new Error(`no window ${windowId}`);
       const tab = { id: next++, url: "new", fresh: true };
       list.push(tab);
+      w.afterCreate?.(tab.id); // not cleared: the person acting right after the new tab opened
       return { id: tab.id, windowId };
     },
     async remove(id) {
@@ -1631,6 +1637,34 @@ const out = {};
   const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
   out.movedOutAlone = { answer, closed: w.closed, two: w.tabsOf(2) };
 }
+{ // #774: dragged after the tab was read and before its window was counted, to a window where it is the only
+  // visible tab. A count without it in the window it left, taken as still there, closed the window it went to.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }], 2: [{ id: 9, hidden: true }] });
+  let looks = 0;
+  w.asCounted = () => { if (++looks === 2) w.move(1, 2); };
+  const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
+  out.draggedAsCounted = { answer, closed: w.closed, one: w.tabsOf(1), two: w.tabsOf(2) };
+}
+{ // #774: navigated after the tab was read and before its window was counted: never removed.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  let looks = 0;
+  w.asCounted = () => { if (++looks === 2) w.navigate(1, "https://work.example/"); };
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.navigatedAsCounted = { left, closed: w.closed, one: w.tabsOf(1) };
+}
+{ // #774: navigated, alone in its window, right after the closer opened a new tab for it: that tab goes again.
+  const w = world({ 1: [{ id: 1 }] });
+  w.afterCreate = () => w.navigate(1, "https://work.example/");
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.navigatedAfterReplacement = { left, closed: w.closed, one: w.tabsOf(1) };
+}
+{ // #774: the person closes the first two new tabs as they open: the third is looked at, and the tab closes.
+  const w = world({ 1: [{ id: 1 }] });
+  let opened = 0;
+  w.afterCreate = id => { if (++opened <= 2) w.drop(id); };
+  const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
+  out.replacementsClosed = { answer, opened, closed: w.closed, one: w.tabsOf(1) };
+}
 console.log(JSON.stringify(out));
 """
 
@@ -1692,6 +1726,23 @@ class TabCloserTest(unittest.TestCase):
 
     def test_a_tab_that_left_the_page_is_never_removed(self):
         self.assertEqual(self.out["navigated"], {"left": "the page that asked left its tab", "closed": [], "one": [2, 3]})
+
+    def test_a_tab_dragged_between_its_read_and_the_count_does_not_close_the_window_it_went_to(self):
+        # #774: the tab and its window's tabs are read in one look, so the count includes where the tab is.
+        expected = {"answer": "true", "closed": [], "one": [3], "two": [9, "new"]}
+        self.assertEqual(self.out["draggedAsCounted"], expected)
+
+    def test_a_tab_navigated_between_its_read_and_the_count_is_never_removed(self):
+        left = "the page that asked left its tab"
+        self.assertEqual(self.out["navigatedAsCounted"], {"left": left, "closed": [], "one": [1, 3]})
+
+    def test_a_new_tab_opened_for_a_tab_that_then_left_the_page_is_closed_again(self):
+        left = "the page that asked left its tab"
+        self.assertEqual(self.out["navigatedAfterReplacement"], {"left": left, "closed": [], "one": [1]})
+
+    def test_new_tabs_the_person_closes_do_not_make_the_close_fail(self):
+        # #774: each new tab is looked at after it opens; the close ends on the third, with the window kept.
+        self.assertEqual(self.out["replacementsClosed"], {"answer": "true", "opened": 3, "closed": [], "one": ["new"]})
 
 
 class PasswordsTest(unittest.TestCase):
