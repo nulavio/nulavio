@@ -127,6 +127,12 @@ const stand = {
     clock.timers.delete(id);
   },
   engineOnProfile,
+  // The engine's windows as BrowserContentHandler picks one for a link from the remote service (#1377): none unless a
+  // case opens one (startingWindow below), so the other cases see the engine open their links at once, as before.
+  BrowserWindowTracker: {
+    getTopWindow: () => (state.topWindow && !state.topWindow.closed ? state.topWindow : null),
+    getPendingWindow: () => state.pendingWindow,
+  },
   NulavioAgentNetwork: { driven: () => state.driven },
   profileLockState: async () => state.lock,
   SelectableProfileService: service,
@@ -201,10 +207,23 @@ globalThis.Ci = {
   nsIFile: {},
   nsITimer: { TYPE_ONE_SHOT: 0 },
   nsICommandLine: { STATE_INITIAL_LAUNCH: 0, STATE_REMOTE_AUTO: 1 },
+  nsICommandLineHandler: {},
+  nsIBrowserDOMWindow: { OPEN_NEWTAB: 3, OPEN_EXTERNAL: 2 },
 };
 globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+// Cu.createCommandLine: the command line the module hands to the browser's own handler (#1377), as the engine makes it.
+globalThis.Cu = {
+  createCommandLine(args, _workingDir, commandState) {
+    state.engineLines.push([...args]);
+    const made = commandLine(args, { initial: commandState === Ci.nsICommandLine.STATE_INITIAL_LAUNCH });
+    made.QueryInterface = () => made;
+    return made;
+  },
+};
 globalThis.Cc = {
   "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {} }) },
+  // The browser's own command-line handler (BrowserContentHandler), handed a command line by the module alone (#1377).
+  "@mozilla.org/browser/clh;1": { getService: () => ({ handle: cmdLine => engineHandles(cmdLine.left, "handler") }) },
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
       initWithPath(path) {
@@ -305,6 +324,7 @@ globalThis.WebExtensionPolicy = { getByID: () => ({ getURL: page => `moz-extensi
 
 globalThis.Services = {
   io: { newURI: uri },
+  scriptSecurityManager: { getSystemPrincipal: () => ({ system: true }) },
   // This instance's profile folder, as the new tab's "Você está em" line reads its protection (NulavioProfiles.here).
   dirsvc: { get: () => ({ path: service.currentProfile.path }) },
   eTLD: { getBaseDomainFromHost: host => host.split(".").slice(-2).join(".") },
@@ -448,6 +468,7 @@ function reset(conditions = {}) {
   }
   PREFS["nulavio.routing.rules"] = rules;
   const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null, answersAfter: null };
+  Object.assign(state, { topWindow: null, pendingWindow: null, engineLines: [], newWindows: [] });
   Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false }, rest, {
     booting: new Map(),
     up: new Set(),
@@ -1037,6 +1058,175 @@ results.received = {
   // What a rule (no marker) and the default destination ("default") send: both are tracked, for their notices.
   rule: receive([`--${ROUTED_FLAG}`, ...link]),
   default: receive([`--${ROUTED_FLAG}`, `--${ROUTE_BY_FLAG}`, "default", ...link]),
+};
+
+// -- #1377: a routed link that reaches a window still starting -------------------------------------------------------
+
+/**
+ * The browser's own handler for the -new-tab pairs of a command line from the remote service (BrowserContentHandler's
+ * handURIToExistingBrowser): a new selected tab of the top window at once; for a window still opening, once its
+ * delayed start-up is done (getPendingWindow); otherwise a new window. `how`: "line" for what was left on a delivered
+ * command line, "handler" for a command line the module handed to that handler itself.
+ */
+function engineHandles(args, how) {
+  for (let i = 0; i + 1 < args.length; i++) {
+    if (args[i] !== "-new-tab") {
+      continue;
+    }
+    const url = args[++i];
+    const top = stand.BrowserWindowTracker.getTopWindow();
+    if (top) {
+      top.openTab(url, how);
+    } else if (state.pendingWindow) {
+      state.pendingWindow.then(win => win.openTab(url, how));
+    } else {
+      state.newWindows.push(url);
+    }
+  }
+}
+
+/**
+ * A browser window between its DOMContentLoaded (tracked: the top window) and the end of its delayed start-up, as
+ * browser-init.js plays it: one empty tab, and a delayed start-up (startUp) that loads its first page (the home page)
+ * into the selected tab, replacing what that tab shows, then resolves delayedStartupPromise. The first page is known
+ * by then ("known"), or waits for session restore's answer ("answer": uriToLoadPromise is a promise, which the case
+ * resolves with answer()). `log` is what happened to its tabs, in order; `how`, who opened each new tab (the module
+ * says how it asked); `noted`, whether the band's arrival tracking was on when it opened.
+ */
+function startingWindow({ firstLoad = "known" } = {}) {
+  let finish;
+  let answer = null;
+  const unload = new Set();
+  const win = {
+    closed: false,
+    tabs: ["about:blank"],
+    selected: 0,
+    log: [],
+    how: [],
+    noted: [],
+    delayedStartupPromise: new Promise(resolve => (finish = resolve)),
+    gBrowserInit: {
+      delayedStartupFinished: false,
+      uriToLoadPromise: firstLoad === "known" ? "about:home" : new Promise(resolve => (answer = resolve)),
+    },
+    addEventListener(type, listener) {
+      if (type === "unload") {
+        unload.add(listener);
+      }
+    },
+    removeEventListener(type, listener) {
+      unload.delete(listener);
+    },
+    browserDOMWindow: {
+      openURI(link, openWindowInfo, where, flags, principal) {
+        const asked = `module where=${where} flags=${flags} system=${principal?.system === true} info=${openWindowInfo}`;
+        win.openTab(link.spec, asked);
+      },
+    },
+    openTab(url, how) {
+      win.tabs.push(url);
+      win.selected = win.tabs.length - 1; // browser.tabs.loadDivertedInBackground is false: the new tab is selected
+      win.log.push(`tab ${url}`);
+      win.how.push(how);
+      win.noted.push(state.enumerated.length > 0);
+    },
+    // gBrowserInit._delayedStartup: _handleURIToLoad (now, or attached to the promise), then delayedStartupPromise.
+    startUp() {
+      const load = first => {
+        if (first) {
+          win.tabs[win.selected] = first; // gBrowser.loadTabs(..., {replace: true})
+          win.log.push(`first ${first}`);
+        }
+      };
+      const toLoad = win.gBrowserInit.uriToLoadPromise;
+      if (typeof toLoad?.then === "function") {
+        toLoad.then(load);
+      } else {
+        load(toLoad);
+      }
+      win.gBrowserInit.delayedStartupFinished = true;
+      finish();
+    },
+    answer: () => answer("about:home"),
+    close() {
+      win.closed = true;
+      for (const listener of [...unload]) {
+        listener();
+      }
+    },
+  };
+  return win;
+}
+
+const settle = async () => {
+  for (let turn = 0; turn < 50; turn++) {
+    await flush();
+  }
+};
+
+/**
+ * Routed command lines delivered while a window starts: each to the module's handler (handleCommandLine), then what
+ * it left to the browser's handler. `place`: where that window is when they come ("top": tracked, its delayed
+ * start-up not done; "pending": opening, not tracked yet; "started": done; "none": no window). Then (`then`) the window
+ * starts ("start") or is closed ("close"), or the case ends there ("none"). `late`: command lines delivered after its
+ * delayed start-up and before its first load, which waits for session restore's answer when `firstLoad` is "answer".
+ */
+async function whileStarting(lines, { firstLoad = "known", place = "top", initial = false, then = "start", late = [] } = {}) {
+  reset();
+  const win = startingWindow({ firstLoad });
+  if (place === "top") {
+    state.topWindow = win;
+  } else if (place === "pending") {
+    state.pendingWindow = win.delayedStartupPromise.then(() => win); // as BrowserWindowTracker.track resolves it
+  } else if (place === "started") {
+    state.topWindow = win;
+    win.startUp();
+    if (firstLoad === "answer") {
+      win.answer();
+    }
+    await settle();
+  }
+  const received = [];
+  const deliver = args => {
+    const cmdLine = commandLine(args, { initial });
+    NulavioRouting.handleCommandLine(cmdLine);
+    received.push({ left: [...cmdLine.left], preventDefault: cmdLine.preventDefault === true });
+    engineHandles(cmdLine.left, "line");
+  };
+  lines.forEach(deliver);
+  await settle();
+  if (place === "pending") {
+    state.topWindow = win; // tracked at its DOMContentLoaded, before its delayed start-up
+  }
+  if (then === "close") {
+    win.close();
+  } else if (then === "start" && place !== "started" && place !== "none") {
+    win.startUp();
+    await settle();
+    late.forEach(deliver);
+    await settle();
+    if (firstLoad === "answer") {
+      win.answer();
+    }
+  }
+  await settle();
+  const { log, tabs, how, noted } = win;
+  return { received, log, tabs, how, noted, engineLines: state.engineLines, newWindows: state.newWindows, logged: state.logged };
+}
+const routedLine = (...urls) => [`--${ROUTED_FLAG}`, ...urls.flatMap(url => ["-new-tab", url])];
+const [A, B, C, D] = ["a", "b", "c", "d"].map(name => `https://${name}.example/page`);
+results.starting = {
+  rule: await whileStarting([routedLine(A)]),
+  explicit: await whileStarting([[`--${ROUTED_FLAG}`, `--${ROUTE_BY_FLAG}`, "explicit", "-new-tab", A]]),
+  default: await whileStarting([[`--${ROUTED_FLAG}`, `--${ROUTE_BY_FLAG}`, "default", "-new-tab", A]]),
+  in_order: await whileStarting([routedLine(A, B), routedLine(C)], { firstLoad: "answer", late: [routedLine(D)] }),
+  after_start_up: await whileStarting([], { firstLoad: "answer", late: [routedLine(A)] }),
+  pending: await whileStarting([routedLine(A)], { place: "pending", firstLoad: "answer" }),
+  closed: await whileStarting([routedLine(A, B)], { then: "close" }),
+  started: await whileStarting([routedLine(A)], { place: "started" }),
+  no_window: await whileStarting([routedLine(A)], { place: "none" }),
+  initial: await whileStarting([routedLine(A)], { initial: true, then: "none" }),
+  not_only_new_tabs: await whileStarting([[...routedLine(A), "-new-window", B]], { then: "none" }),
 };
 // #1067: the link menu's refusal, shown in the window of the tab the menu was opened in (NulavioRouting.showRefusal).
 // A window's notification box as far as the module uses it; `localize` plays the extension's localizeMessage, which
