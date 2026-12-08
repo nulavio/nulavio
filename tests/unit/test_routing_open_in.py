@@ -622,6 +622,23 @@ class CommandLineDestinationsTest(unittest.TestCase):
     def test_blocked_pages_open_in_command_line_order_for_deleted_destinations(self):
         self.assert_order("order_missing", "routing/blocked.html", "missing")
 
+    def test_at_start_up_a_tab_here_waits_for_a_link_that_waits_for_its_profiles_start(self):
+        """#1093 review: since a second link to a profile being started waits for that engine, a site that stays here
+        after it opens once that link is sent (here, at the engine's next answer), or once the start's deadline passed
+        and the link started an engine of its own: 15 s for each such link before it, as a held `status` delays it."""
+        stays = "https://a.example/1"
+        case = self.cases["stays_behind_a_start"]
+        self.assertEqual(case["opened"], [[], [stays]], case)
+        self.assertEqual([s["args"][-1] for s in case["sent"]], ["https://bank.example/other"], case)
+        self.assertEqual((case["started_links"], case["logged"]), (["https://bank.example/page"], []), case)
+        case = self.cases["stays_behind_a_start_never_answers"]
+        self.assertEqual(case["opened"], [[], [], [stays]], case)  # not after 14 s; after the 15 s deadline
+        self.assertEqual(case["started_links"], ["https://bank.example/page", "https://bank.example/other"], case)
+        case = self.cases["stays_behind_two_starts_never_answer"]
+        self.assertEqual(case["opened"], [[], [], [], [], [stays]], case)  # after two deadlines, one after the other
+        self.assertEqual(len(case["started_links"]), 3, case)
+        self.assertEqual((case["sent"], case["logged"]), ([], []), case)
+
     def test_a_held_status_delays_later_tabs_here_but_not_another_destinations_send(self):
         case = self.cases["order_held"]
         self.assertEqual(case["while_held"], ["helper status", "send /profiles/third"], case)

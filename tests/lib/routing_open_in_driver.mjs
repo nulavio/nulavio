@@ -721,6 +721,41 @@ Object.assign(results.command_line, {
     { initial: true },
   ),
 });
+// #1093 review: the command line that starts this instance, with links for one closed profile before a site that stays.
+// The second link waits for the engine the first one started, and the tab here waits for it, as it waits for an earlier
+// link's `status`: opened[i] is what was open here after the i-th step of the Shell's clock (the first: before any).
+async function startedWithClock(urls, conditions, steps) {
+  reset(conditions);
+  NulavioRouting.handleCommandLine(commandLine(urls, { initial: true }));
+  for (let i = 0; i < 60; i++) {
+    await flush();
+  }
+  const opened = [[...state.opened]];
+  for (const ms of steps) {
+    await tick(ms);
+    for (let i = 0; i < 20; i++) {
+      await flush();
+    }
+    opened.push([...state.opened]);
+  }
+  return { opened, started_links: state.started.map(args => args.at(-1)), ...outcome() };
+}
+const STAYS = "https://a.example/1";
+Object.assign(results.command_line, {
+  stays_behind_a_start: await startedWithClock([bank, "https://bank.example/other", STAYS], { running: false, answersAfter: 1 }, [
+    250,
+  ]),
+  stays_behind_a_start_never_answers: await startedWithClock(
+    [bank, "https://bank.example/other", STAYS],
+    { running: false },
+    [14000, 2000],
+  ),
+  stays_behind_two_starts_never_answer: await startedWithClock(
+    [bank, "https://bank.example/other", "https://bank.example/third", STAYS],
+    { running: false },
+    [14000, 2000, 13000, 2000],
+  ),
+});
 // #1093: launches of one closed profile at once ("Open link in profile" twice, beside a rule's launch or the engine's
 // menus under the Shell's check). The first starts its engine; the others wait for it to answer the remote service
 // and send their links there, instead of each starting an engine. Other profiles do not wait, and a start that fails
