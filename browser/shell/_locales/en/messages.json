@@ -1134,6 +1134,7 @@
   "err_rekey_current": {"message": "A new key needs the profile closed: close its windows and make the key from another profile."},
   "methodsRekeyInterrupted": {"message": "Making the new key was interrupted. What holds is what this page shows now: the methods above and the key's date. If the key did not change, nothing was changed; if it did, make a new recovery code."},
   "methodRemovedKeeps": {"message": "A copy of the key file made before now still accepts it, outside Nulavio, until the profile gets a new key."},
+  "methodsKeyringLeft": {"message": "The computer login's key could not be removed from the system keyring; it opens nothing with the profile's key file as it is now. To delete it, look in the keyring for “Nulavio profile key” with nulavio-envelope $ENVELOPE$.", "placeholders": {"envelope": {"content": "$1"}}},
   "err_no_space": {"message": "Not enough free space: a new key needs room for a second copy of the profile while it is made."},
   "err_copy_mismatch": {"message": "The copy into the new volume did not match the original. Nothing was changed."},
   "bandRouted": {"message": "Opened by your rule · Change"},

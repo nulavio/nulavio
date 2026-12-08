@@ -1134,6 +1134,7 @@
   "err_rekey_current": {"message": "Para criar uma nova chave o perfil precisa estar fechado: feche as janelas dele e crie a chave a partir de outro perfil."},
   "methodsRekeyInterrupted": {"message": "A criação da nova chave foi interrompida. O que vale é o que esta página mostra agora: os métodos acima e a data da chave. Se a chave não mudou, nada foi alterado; se mudou, gere um novo código de recuperação."},
   "methodRemovedKeeps": {"message": "Uma cópia do arquivo de chaves feita antes de agora ainda o aceita, fora do Nulavio, até o perfil ganhar uma nova chave."},
+  "methodsKeyringLeft": {"message": "Não foi possível remover a chave do login do computador do chaveiro do sistema; ela não abre nada com o arquivo de chaves do perfil como ele está agora. Para apagá-la, procure no chaveiro por “Nulavio profile key” com nulavio-envelope $ENVELOPE$.", "placeholders": {"envelope": {"content": "$1"}}},
   "err_no_space": {"message": "Falta espaço livre: uma nova chave precisa de espaço para uma segunda cópia do perfil enquanto é criada."},
   "err_copy_mismatch": {"message": "A cópia para o novo volume não ficou igual ao original. Nada foi alterado."},
   "bandRouted": {"message": "Aberto pela sua regra · Mudar"},
