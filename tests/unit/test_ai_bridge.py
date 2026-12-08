@@ -1705,7 +1705,11 @@ class AuditTest(Home):
         result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/1"})
         self.assertEqual(len(page.sent), 4)
         self.assertTrue(result["isError"], result)
-        self.assertIn("is not described. The tab is t1.", result["content"][0]["text"])
+        # It says that the navigation was done and a form let go (#1338), as _done does.
+        self.assertTrue(result["content"][0]["text"].endswith(
+            " The navigation was done, and the form the page then tried to send was let go; where it ended is outside"
+            " this agent's sites and is not described. The tab is t1."
+        ), result)  # fmt: skip
         self.assertNotIn("bank.example", json.dumps(result))
         # A fifth form stays held (for the next action there), on a page the agent may see.
         bridge, page = self.page(Approve("session"))
@@ -1717,6 +1721,7 @@ class AuditTest(Home):
         bridge, page, _approver = self.moving("once", "https://other.example/x")
         result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
         self.assertIn("nothing was sent. Call page_snapshot again. The tab is t1.", result["content"][0]["text"])
+        self.assertEqual(result["content"][0]["text"].count("was done"), 1)  # _forms_settle's own words, once
 
     def test_a_form_the_engine_does_not_answer_for_is_not_said_to_be_sent_or_held(self):
         # "The document is gone" is one answer; a timeout is not that one, and is not asked twice:
@@ -1890,7 +1895,10 @@ class AuditTest(Home):
             mock.patch.object(tools.Bridge, "_title", side_effect=AssertionError("described")),
         ):
             result = scoped.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
-        self.assertIn("is not described. The tab is t1.", result["content"][0]["text"])
+        self.assertTrue(result["content"][0]["text"].endswith(
+            " The navigation was done, and the form the page then tried to send was let go; where it ended is outside"
+            " this agent's sites and is not described. The tab is t1."
+        ), result)  # fmt: skip
         self.assertNotIn("bank.example", json.dumps(result))
         # Reading says that the page holds a form; it asks nothing.
         approver = Approve("once")
@@ -3769,6 +3777,66 @@ class AuditTest(Home):
                 if reason:
                     self.assertEqual(entry["reason"], reason)
 
+    def test_a_refusal_outside_the_sites_or_at_an_address_not_acted_on_says_it_was_done(self):
+        # _arrived, after navigate and tab_new (#1338): a redirect, or a form the loaded page sent by itself, took the
+        # tab outside the agent's sites, or to an address agents do not act on. The first refusal said "The navigation
+        # was done" for tab_new too and nothing of a form let go before; the second, a tool error, said only the tab.
+        # The agent could take the tab for not opened, or the form for not sent, and do it again. Both now say what was
+        # done, in _done's words, and name no site.
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
+        went = ", and the form the page then tried to send was let go"
+        places = {"outside": "https://third.example/y", "not acted on": "data:text/html,<p>hi"}
+        why = {"outside": "; where it ended is outside this agent's sites and is not described.",
+               "not acted on": "; the tab is at an address agents do not act on: addresses with that scheme are not "
+                               "supported."}  # fmt: skip
+        for (tool, arguments), case, sent in itertools.product(calls, places, (False, True)):
+            with self.subTest(tool=tool, case=case, sent=sent):
+                # The site list keeps third.example out; with no list, data: is refused by its scheme alone.
+                domains = ["example.org"] if case == "outside" else None
+                agent, _ = registry.add(f"elsewhere-{tool}-{case[:3]}-{int(sent)}", "other", "autonomous", domains=domains)
+                approver = Approve("deny")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+                moved: list[bool] = []  # the tab is at that address from then on
+
+                def command(method, *_a, sent=sent, moved=moved, **_k):
+                    if method == "browsingContext.navigate" and not sent:
+                        moved.append(True)  # a redirect
+                    return {"context": "t2"} if method.endswith("create") else {}
+
+                def settle(*_a, moved=moved, **_k):
+                    moved.append(True)  # where the form the page sent as it loaded went
+                    return True
+
+                engine = mock.Mock()
+                engine.command.side_effect = command
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=settle) as settled,
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, m=moved, to=places[case], **_k: to if m else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=AssertionError("described: not _arrived")),
+                ):  # fmt: skip
+                    result = bridge.call(tool, arguments)
+                self.assertEqual(settled.call_count, 1 if sent else 0)
+                self.assertEqual(approver.asked, [])
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                done, tab = said[tool]
+                done += went if sent else ""
+                self.assertTrue(text.endswith(f"{done}{why[case]} The tab is {tab}."), text)
+                self.assertNotIn("third.example", json.dumps(result))
+                self.assertNotIn("data:", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                if case == "outside":
+                    self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                    self.assertEqual((entry["decision"], entry["reason"]), ("deny", "out-of-scope"))
+                else:
+                    self.assertTrue(text.startswith(done), text)  # a tool error: what was done comes first
+                    self.assertEqual(entry["outcome"], "error:tool")
+
     def test_a_tab_new_whose_page_sends_a_form_says_the_tab_was_opened(self):
         # _forms_settle, called from _arrived for tab_new (#1329), said "The navigation was done" where _landed and
         # _arrived's own refusals say "The tab was opened and the navigation was done".
@@ -3818,6 +3886,7 @@ class AuditTest(Home):
                     result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
                 self.assertTrue(result["isError"], result)
                 self.assertTrue(result["content"][0]["text"].endswith(f"{said} The tab is t1."), result)
+                self.assertEqual(result["content"][0]["text"].count("was done"), 1)  # said once, by _forms_settle
                 self.assertEqual(page.sent, [("realm-2", "https://example.org/pay")])
                 if case == "refused":
                     self.assertEqual(approver.asked, [("submit_forms", "https://example.org"),
