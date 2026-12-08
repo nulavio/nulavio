@@ -7191,7 +7191,9 @@ class WorkspaceTest(Home):
         "profile-locked": "the profile Trabalho is locked: only the user can unlock it; agents never get keys",
         "profile-other-mount": "another file system is mounted at the folder of the profile Trabalho; nothing was started",
         "profile-unchecked": "the folder of the profile Trabalho could not be checked; nothing was started",
-        "profile-unsafe-file": "the profile Trabalho has a user.js that is not a file of the user's; nothing was started",
+        "profile-unsafe-file": (
+            "the profile Trabalho has a user.js that is a link, a special file or not the user's; nothing was started"
+        ),
     }
 
     def test_an_agent_is_refused_a_protected_profile_with_another_file_system_at_its_folder(self):

@@ -2043,7 +2043,7 @@ class Bridge:
                 "profile-unchecked": f"the folder of the profile {label} could not be checked; nothing was started",
                 # #848: its user.js is a link, a FIFO or a file that is not the user's (or cannot be read); left as it is.
                 "profile-unsafe-file": (
-                    f"the profile {label} has a user.js that is not a file of the user's; nothing was started"
+                    f"the profile {label} has a user.js that is a link, a special file or not the user's; nothing was started"
                 ),
             }
             raise ToolError(messages.get(exc.code, f"the profile {label} could not be opened")) from None
