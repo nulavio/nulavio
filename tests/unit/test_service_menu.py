@@ -647,5 +647,165 @@ class ServiceMenuSourceTest(unittest.TestCase):
         self.assertNotIn("serviceDrawings", page)
 
 
+# parent.js (the experiment's bridge) under Node, with stand-ins for the engine: a tab whose address is `live` now, the
+# click's own data, and a module that answers as NulavioServices does in the part that matters here: `check` refuses an
+# address that is not a public web page (as `refusedAddress` does for "" and a private address) and an item in a
+# private window unless allowed, and `build` checks what it is given, as the module's own does, before it builds.
+PARENT_DRIVER = r"""
+const vm = await import("node:vm");
+const { readFileSync } = await import("node:fs");
+const source = readFileSync(process.argv[1], "utf8");
+const ITEMS = { "translate-page|google": "url", "translate-selection|google": "text" };
+const fail = code => { throw Object.assign(new Error(code), { code }); };
+function refused(spec) {
+  let url;
+  try { url = new URL(spec); } catch { return "not-web"; }
+  if (!/^https?:$/.test(url.protocol)) { return "not-web"; }
+  return url.hostname === "localhost" || url.hostname.startsWith("192.168.") ? "private-address" : null;
+}
+async function run({ live, clicked, item = "translate-page|google", isPrivate = false, allowPrivate = false, via = "open" }) {
+  const seen = { checked: [], built: [], opened: [], error: null, result: null };
+  const services = {
+    menu: () => Object.keys(ITEMS).map(id => ({ id, sends: ITEMS[id] })),
+    isPrivate: browser => browser.private,
+    check(itemId, { target = null, isPrivate = false } = {}) {
+      seen.checked.push({ itemId, target, isPrivate });
+      if (!(itemId in ITEMS)) { return { usable: false, reason: "not-found" }; }
+      if (isPrivate && !allowPrivate) { return { usable: false, reason: "off-in-private", hidden: true }; }
+      const reason = ITEMS[itemId] === "url" ? refused(String(target ?? "")) : null;
+      return reason ? { usable: false, reason } : { usable: true, reason: null };
+    },
+    build(itemId, { text = "", target = "", isPrivate = false } = {}) {
+      seen.built.push({ itemId, text, target, isPrivate });
+      const verdict = services.check(itemId, { target, isPrivate });
+      if (!verdict.usable) { fail(verdict.reason); }
+      const sent = ITEMS[itemId] === "url" ? `u=${encodeURIComponent(target.split("#")[0])}` : `t=${encodeURIComponent(text)}`;
+      return { open: `https://service.example/?${sent}` };
+    },
+  };
+  class ExtensionError extends Error {}
+  const sandbox = {
+    console: { error() {} },
+    ExtensionAPI: class {},
+    ExtensionUtils: { ExtensionError },
+    ExtensionCommon: { EventManager: class { api() { return {}; } } },
+    ChromeUtils: { importESModule: () => ({ NulavioServices: services }) },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  const nativeTab = { linkedBrowser: { currentURI: { spec: live }, private: isPrivate } };
+  const window = { openTrustedLinkIn: (...args) => seen.opened.push(args) };
+  const context = { extension: { tabManager: { get: id => (id === 7 ? { nativeTab, window } : fail("no tab")) } } };
+  const api = new sandbox.nulavioServices().getAPI(context).nulavioServices;
+  try {
+    seen.result = via === "open" ? await api.open(item, clicked, 7) : await api.check(item, clicked ?? "", 7);
+  } catch (e) {
+    seen.error = e.message;
+  }
+  return seen;
+}
+const page = "https://news.example/story?id=1";
+const out = {
+  same: await run({ live: page, clicked: { target: page } }),
+  fragment: await run({ live: `${page}#comments`, clicked: { target: `${page}#top` } }),
+  moved: await run({ live: "https://news.example/other?session=secret", clicked: { target: page } }),
+  movedToPrivate: await run({ live: "http://192.168.0.1/admin", clicked: { target: page } }),
+  privateHere: await run({ live: "http://192.168.0.1/admin", clicked: { target: "http://192.168.0.1/admin" } }),
+  privateWindow: await run({ live: page, clicked: { target: page }, isPrivate: true }),
+  privateAllowed: await run({ live: page, clicked: { target: page }, isPrivate: true, allowPrivate: true }),
+  noTarget: await run({ live: page, clicked: {} }),
+  selectionMoved: await run({
+    live: "https://news.example/other", clicked: { text: "Olá", target: page }, item: "translate-selection|google",
+  }),
+  checkNoTarget: await run({ via: "check", live: page, clicked: "" }),
+  checkSame: await run({ via: "check", live: `${page}#x`, clicked: page }),
+  checkMoved: await run({ via: "check", live: "https://news.example/other", clicked: page }),
+};
+console.log(JSON.stringify(out));
+"""
+
+
+@requires_node
+class ServiceOpenTest(unittest.TestCase):
+    """The experiment's `check` and `open` (parent.js) send the page the menu was opened on (#1176): the menu's
+    `pageUrl`, and only while the tab still shows it. Before, they read the tab's address when the click reached the
+    parent: a tab that had moved on since (a redirect, a script, a link) sent the new page's address, query included."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            ["node", "--input-type=module", "-e", PARENT_DRIVER, str(PARENT)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if done.returncode:
+            raise AssertionError(done.stderr)
+        cls.out = json.loads(done.stdout)
+
+    def test_the_clicked_page_is_the_one_sent(self):
+        same = self.out["same"]
+        self.assertEqual(same["result"], {"done": True}, same)
+        self.assertEqual([b["target"] for b in same["built"]], ["https://news.example/story?id=1"], same)
+        self.assertEqual(same["opened"][0][0], "https://service.example/?u=https%3A%2F%2Fnews.example%2Fstory%3Fid%3D1")
+        self.assertEqual(same["opened"][0][1:], ["tab", {"relatedToCurrent": True, "inBackground": False}])
+
+    def test_the_same_page_at_another_fragment_is_still_the_clicked_one(self):
+        fragment = self.out["fragment"]
+        self.assertEqual(fragment["result"], {"done": True}, fragment)
+        self.assertEqual([b["target"] for b in fragment["built"]], ["https://news.example/story?id=1#top"], fragment)
+
+    def test_a_tab_that_moved_after_the_click_sends_nothing(self):
+        moved = self.out["moved"]
+        self.assertEqual(moved["opened"], [], moved)
+        self.assertEqual(moved["error"], "not-web", moved)
+        # The check ran on what would be sent, and the address the tab moved to reached nothing.
+        self.assertEqual([c["target"] for c in moved["checked"]], [""], moved)
+        self.assertNotIn("secret", json.dumps(moved))
+
+    def test_a_tab_that_moved_to_a_private_address_sends_nothing(self):
+        moved = self.out["movedToPrivate"]
+        self.assertEqual(moved["opened"], [], moved)
+        self.assertNotIn("192.168", json.dumps(moved["built"]), moved)
+
+    def test_the_public_address_check_runs_on_the_address_sent(self):
+        here = self.out["privateHere"]
+        self.assertEqual(here["opened"], [], here)
+        self.assertEqual(here["error"], "private-address", here)
+        self.assertEqual([c["target"] for c in here["checked"]], ["http://192.168.0.1/admin"], here)
+
+    def test_the_private_window_check_still_runs(self):
+        private = self.out["privateWindow"]
+        self.assertEqual(private["opened"], [], private)
+        self.assertEqual(private["error"], "off-in-private", private)
+        self.assertEqual([c["isPrivate"] for c in private["checked"]], [True], private)
+        allowed = self.out["privateAllowed"]
+        self.assertEqual(allowed["result"], {"done": True}, allowed)
+        self.assertEqual([(b["target"], b["isPrivate"]) for b in allowed["built"]], [("https://news.example/story?id=1", True)])
+
+    def test_a_click_without_its_page_sends_no_page(self):
+        none = self.out["noTarget"]
+        self.assertEqual(none["opened"], [], none)
+        self.assertEqual([b["target"] for b in none["built"]], [""], none)
+
+    def test_a_selection_goes_as_it_was_and_carries_no_page(self):
+        # Deliberate: a selection's text is what was clicked on, whatever the tab shows now; it never sends a page.
+        moved = self.out["selectionMoved"]
+        self.assertEqual(moved["result"], {"done": True}, moved)
+        self.assertEqual([(b["text"], b["target"]) for b in moved["built"]], [("Olá", "")], moved)
+        self.assertEqual(moved["opened"][0][0], "https://service.example/?t=Ol%C3%A1")
+
+    def test_a_menu_is_checked_for_the_page_it_was_opened_on(self):
+        # A menu shown with no `pageUrl` (no host permission for the page): the tab's address now.
+        self.assertEqual([c["target"] for c in self.out["checkNoTarget"]["checked"]], ["https://news.example/story?id=1"])
+        self.assertEqual(self.out["checkNoTarget"]["result"], {"usable": True, "reason": None})
+        self.assertEqual([c["target"] for c in self.out["checkSame"]["checked"]], ["https://news.example/story?id=1"])
+        self.assertEqual(self.out["checkSame"]["result"], {"usable": True, "reason": None})
+        moved = self.out["checkMoved"]
+        self.assertEqual([c["target"] for c in moved["checked"]], [""], moved)
+        self.assertEqual(moved["result"], {"usable": False, "reason": "not-web"}, moved)
+
+
 if __name__ == "__main__":
     unittest.main()
