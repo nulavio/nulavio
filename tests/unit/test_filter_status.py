@@ -55,7 +55,8 @@ globalThis.Services = { policies: { getExtensionSettings: id => {
 const { NulavioPrivacy } = await import(process.argv[1]);
 for (const [name, state] of Object.entries(cases)) {
   now = state;
-  out[name] = NulavioPrivacy.filter().private;
+  const filter = NulavioPrivacy.filter();
+  out[name] = { private: filter.private, by_policy: filter.privateByPolicy };
 }
 console.log(JSON.stringify(out));
 """
@@ -99,7 +100,7 @@ let current;
 const answer = () => { let done; const promise = new Promise(r => (done = r)); pending.push(done); return promise; };
 const extension = () => { current = answer(); return current.then(a => a.ublock); };
 // NulavioPrivacy.filter() as the page reads it: whether it filters yet, and whether it runs in private windows (#1275).
-const filtering = () => current.then(a => ({ ready: a.ready, private: a.private ?? null }));
+const filtering = () => current.then(a => ({ ready: a.ready, private: a.private ?? null, privateByPolicy: a.byPolicy === true }));
 const page = new Function("document", "t", "extension", "filtering", "setTimeout", "UBLOCK_ID",
   `${code}\nreturn { show, readFilter, summarise, notePrivate, factsRead: () => { factsRead = true; } };`)(
   document, (key, args = []) => [key, ...args].join(" "), extension, filtering, () => 1, "uBlock0@raymondhill.net");
@@ -109,7 +110,8 @@ const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].t
   said_firstrun: byId["firstrun-filter-now"].textContent, said_welcome: byId["firstrun-welcome-filter-now"].textContent,
   open: byId["here-details"].open,
   summary: byId["here-summary"].textContent, row: welcome.textContent, row_level: welcome.dataset.level,
-  note_hidden: note.hidden, done_note_hidden: doneNote.hidden });
+  note_hidden: note.hidden, done_note_hidden: doneNote.hidden,
+  note_room: "keepRoom" in note.dataset, done_note_room: "keepRoom" in doneNote.dataset });
 const out = {};
 """
 PAGE = (
@@ -255,32 +257,54 @@ LATE = (
     + r"""
 lists['[data-fact="filter"]'] = [];
 lists["#firstrun-facts li"] = [];
+// The build's policy grants it private windows: its entry is read before uBlock Origin is installed (byPolicy).
 let reading = page.readFilter();
-pending.shift()({ ublock: null, ready: null, private: false });
+pending.shift()({ ublock: null, ready: null, private: false, byPolicy: true });
 await reading;
 lists["#firstrun-facts li"] = [el("firstrunNothingSent")]; // firstRun() draws the welcome, with no filter row
 page.notePrivate();
 out.late_drawn = state();
 reading = page.readFilter(true); // management.onInstalled
-pending.shift()({ ublock, ready: false, private: "policy" });
+pending.shift()({ ublock, ready: false, private: "policy", byPolicy: true });
 await reading;
 out.late_loading = state();
 reading = page.readFilter(); // the recheck while it loads its lists
-pending.shift()({ ublock, ready: true, private: "policy" });
+pending.shift()({ ublock, ready: true, private: "policy", byPolicy: true });
 await reading;
 out.late_active = state();
 // The same line, with another word on private windows: the line does not change, the note follows the engine's word.
-for (const [name, granted] of [["late_by_hand", "person"], ["late_not_allowed", false], ["late_unreadable", null],
-  ["late_policy_again", "policy"]]) {
+// The policy's entry could not be read with the unreadable one: the room it kept stays.
+for (const [name, granted, byPolicy] of [["late_by_hand", "person", true], ["late_not_allowed", false, true],
+  ["late_unreadable", null, null], ["late_policy_again", "policy", true]]) {
   reading = page.readFilter();
-  pending.shift()({ ublock, ready: true, private: granted });
+  pending.shift()({ ublock, ready: true, private: granted, byPolicy });
   await reading;
   out[name] = state();
 }
 reading = page.readFilter(true); // management.onDisabled
-pending.shift()({ ublock: { enabled: false, version: "1.77.4" }, ready: true, private: false });
+pending.shift()({ ublock: { enabled: false, version: "1.77.4" }, ready: true, private: false, byPolicy: true });
 await reading;
 out.late_disabled = state();
+console.log(JSON.stringify(out));
+"""
+)
+# #1275: a build whose policy does not grant uBlock Origin private windows (or a person who allowed it by hand): the
+# line never shows and keeps no room, so the welcome has no blank space where it would be.
+NO_POLICY = (
+    SETUP
+    + r"""
+lists['[data-fact="filter"]'] = [];
+lists["#firstrun-facts li"] = [];
+let reading = page.readFilter();
+pending.shift()({ ublock: null, ready: null, private: false, byPolicy: false });
+await reading;
+lists["#firstrun-facts li"] = [el("firstrunNothingSent")];
+page.notePrivate();
+out.no_policy_drawn = state();
+reading = page.readFilter(true);
+pending.shift()({ ublock, ready: true, private: "person", byPolicy: false });
+await reading;
+out.no_policy_active = state();
 console.log(JSON.stringify(out));
 """
 )
@@ -358,11 +382,15 @@ class FilterPrivateWindowsTest(unittest.TestCase):
             "by_hand_no_policies": {"policy": active, "settings": None},
             "not_allowed": {"policy": {"active": True, "privateBrowsingAllowed": False}, "settings": {"private_browsing": False}},
             "unreadable": {"policy": active, "settings": "throws"},
+            # The policy's entry is there before the policy has installed uBlock Origin.
+            "not_installed_policy": {"policy": None, "settings": {"private_browsing": True}},
         }
         module = (SHELL / "modules" / "NulavioPrivacy.sys.mjs").as_uri()
         done = subprocess.run(["node", "--input-type=module", "-e", PRIVATE, module, json.dumps(cases)],
                               capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
-        cls.private = json.loads(done.stdout)
+        read = json.loads(done.stdout)
+        cls.private = {name: value["private"] for name, value in read.items()}
+        cls.by_policy = {name: value.get("by_policy") for name, value in read.items()}
 
     def test_granted_by_the_policy_is_told_apart_from_allowed_by_hand(self):
         self.assertEqual(self.private["by_policy"], "policy")
@@ -374,6 +402,16 @@ class FilterPrivateWindowsTest(unittest.TestCase):
             self.assertIs(self.private[name], False, name)
         self.assertIsNone(self.private["unreadable"], "a reading that fails is not a 'no'")
 
+    def test_the_policy_s_grant_is_read_also_before_it_is_installed(self):
+        # #1275 (recheck): the first run keeps the line's room from its first frame, before uBlock Origin is there.
+        self.assertIs(self.by_policy["not_installed_policy"], True)
+        self.assertIs(self.private["not_installed_policy"], False, "nothing runs yet: 'private' stays false")
+        for name in ("by_policy", "off"):
+            self.assertIs(self.by_policy[name], True, name)
+        for name in ("not_installed", "by_hand", "by_hand_no_policies", "not_allowed"):
+            self.assertIs(self.by_policy[name], False, name)
+        self.assertIsNone(self.by_policy["unreadable"], "a reading that fails is not a 'no'")
+
 
 @requires_node
 class FilterLineBehaviourTest(unittest.TestCase):
@@ -381,7 +419,7 @@ class FilterLineBehaviourTest(unittest.TestCase):
     def setUpClass(cls):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         cls.out = {}
-        for script in (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN):
+        for script in (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY):
             done = subprocess.run(["node", "--input-type=module", "-e", script, newtab],
                                   capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
             cls.out.update(json.loads(done.stdout))
@@ -474,6 +512,20 @@ class FilterLineBehaviourTest(unittest.TestCase):
         self.assertEqual(self.out["late_policy_again"]["said_welcome"], "firstrunFilterPrivate")
         self.assertEqual(self.out["late_disabled"]["said_firstrun"], "Content filter: filterDisabled")
 
+    def test_the_private_windows_line_keeps_its_room_where_the_policy_grants_it(self):
+        # #1275 (recheck): the line comes in place, seconds after the welcome is drawn, so the facts and the hint under
+        # it do not move while they are read (ADR 0010 item 5): its room is kept from the card's first frame while
+        # it is hidden, and stays so when it hides again or a reading of the policy fails.
+        for name in ("late_drawn", "late_loading", "late_active", "late_by_hand", "late_unreadable", "late_disabled"):
+            self.assertIs(self.out[name]["note_room"], True, name)
+            self.assertIs(self.out[name]["done_note_room"], True, name)
+        self.assertIs(self.out["late_drawn"]["note_hidden"], True, "kept, not shown: uBlock Origin is not there yet")
+        # No policy grant: no room, and nothing shown.
+        for name in ("no_policy_drawn", "no_policy_active"):
+            self.assertIs(self.out[name]["note_room"], False, name)
+            self.assertIs(self.out[name]["done_note_room"], False, name)
+            self.assertIs(self.out[name]["note_hidden"], True, name)
+
     def test_a_private_windows_line_that_goes_is_no_longer_said(self):
         # #1275 (recheck): the status lines said the private-window line when it came. Once it is hidden, a status
         # line still saying it would be read as true by a screen reader, with uBlock Origin off or not granted
@@ -549,12 +601,27 @@ class FilterLineTest(unittest.TestCase):
             self.assertIn(f'<p class="hint" id="{note}" data-i18n="firstrunFilterPrivate" hidden></p>', here, section)
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         reading = newtab.split("async function readFilter(")[1].split("\n}\n")[0]
-        self.assertIn("filterPrivate = filter.private;\n  notePrivate();", reading)
+        read = "filterPrivate = filter.private;\n  filterPrivateRoom ||= filter.privateByPolicy;\n  notePrivate();"
+        self.assertIn(read, reading)
         drawn = newtab.split("async function firstRun()")[1]
         facts = drawn.split('getElementById("firstrun-facts").replaceChildren(')[1].split("const band")[0]
         self.assertIn("notePrivate();", facts)
         summary = drawn.split("async function fillSummary()")[1].split('getElementById("firstrun-start")')[0]
         self.assertIn("notePrivate();", summary.split('getElementById("firstrun-summary").replaceChildren(')[1])
+
+    def test_the_private_windows_line_keeps_its_room_while_hidden(self):
+        # #1275 (recheck): a hidden line with data-keep-room keeps its box and is not seen or read (visibility), as
+        # the stage's progress line and "Voltar" keep theirs; the shared [hidden] rule is !important, so this is too.
+        css = (SHELL / "shared" / "pages.css").read_text(encoding="utf-8")
+        rule = re.search(r"^\.firstrun \.hint\[data-keep-room\]\[hidden\] \{([^}]*)\}", css, re.M)
+        self.assertTrue(rule, "no rule keeps the line's room")
+        self.assertIn("display: block !important;", rule.group(1))
+        self.assertIn("visibility: hidden;", rule.group(1))
+        html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
+        for section, note in (("firstrun-welcome", "firstrun-filter-private"), ("firstrun-done", "firstrun-done-filter-private")):
+            # Inside a .firstrun card, where the rule applies.
+            self.assertIn('<section class="card firstrun"', html.split(f'id="{section}"')[0].rsplit("\n", 1)[-1], section)
+            self.assertIn(f'<p class="hint" id="{note}"', html.split(f'id="{section}"')[1].split("</section>")[0])
 
     def test_both_languages_say_where_it_is_turned_off(self):
         words = {

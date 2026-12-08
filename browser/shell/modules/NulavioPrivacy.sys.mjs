@@ -144,6 +144,20 @@ function ublockPrivate(policy) {
   }
 }
 
+/**
+ * Whether the build's policy sets `private_browsing` for uBlock Origin (#1275), read from its ExtensionSettings entry,
+ * which is there before the policy has installed it (the policy store, not the add-on: EnterprisePoliciesParent's
+ * getExtensionSettings, read in the Firefox 159.0 source). The first run keeps the room of the line that says it from
+ * its first frame, so that the line comes in place. null when the policies cannot be read.
+ */
+function ublockPrivateByPolicy() {
+  try {
+    return Services.policies?.getExtensionSettings(UBLOCK)?.private_browsing === true;
+  } catch {
+    return null;
+  }
+}
+
 export class PrivacyError extends Error {
   constructor(code, message = code) {
     super(message);
@@ -384,7 +398,8 @@ class Privacy {
   /**
    * uBlock Origin's own state, as the add-on manager reports it, and `ready`: whether it filters yet (filterReady),
    * or null when its toolbar button cannot be read (the engine's browserAction API is not there), and `private`:
-   * whether it runs in private windows too, and by whose choice (ublockPrivate).
+   * whether it runs in private windows too, and by whose choice (ublockPrivate), and `privateByPolicy`: whether the
+   * build's policy grants it that, also before it is installed (ublockPrivateByPolicy).
    */
   filter() {
     const policy = WebExtensionPolicy.getByID(UBLOCK);
@@ -394,6 +409,7 @@ class Privacy {
       active,
       ready: active ? ublockReady(policy) : false,
       private: active ? ublockPrivate(policy) : false,
+      privateByPolicy: ublockPrivateByPolicy(),
     };
   }
 

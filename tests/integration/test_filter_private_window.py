@@ -63,7 +63,8 @@ if (document.readyState !== "complete" || ![...document.images].every(image => i
 const width = id => document.getElementById(id)?.naturalWidth ?? null;
 return {control: width("control"), ad: width("ad")};
 """
-# The welcome: the content filter's row among its facts, and the line under them.
+# The welcome: the content filter's row among its facts, and the line under them. The line keeps its room while it is
+# hidden where the policy grants private windows (`visibility: hidden`, pages.css): shown is not hidden and visible.
 WELCOME = """
 const welcome = document.getElementById("firstrun-welcome");
 if (!welcome || welcome.hidden || welcome.hasAttribute("data-gated")) return null;
@@ -71,7 +72,7 @@ const row = document.querySelector("#firstrun-facts [data-fact=filter]");
 const note = document.getElementById("firstrun-filter-private");
 return {
   row: row ? {level: row.dataset.level, text: row.textContent} : null,
-  note: {text: note.textContent, shown: note.checkVisibility()},
+  note: {text: note.textContent, shown: !note.hidden && note.checkVisibility({visibilityProperty: true})},
   line: document.querySelector("#status [data-status=filter]").dataset.level ?? null,
 };
 """

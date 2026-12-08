@@ -676,6 +676,10 @@ html[data-page="newtab"][data-stage] .firstrun__progress[hidden] { display: bloc
 html[data-page="newtab"][data-stage] .firstrun__back { order: 2; align-self: center; }
 html[data-page="newtab"][data-stage] .firstrun__back[hidden] { display: inline-flex !important; visibility: hidden; }
 html:not([data-stage]) .firstrun__back { display: none; }
+/* The first run's line that uBlock Origin runs in private windows too (#1275) keeps its room while it is hidden where
+   the build's policy grants that (newtab.js, notePrivate()): it comes once uBlock Origin is active, seconds after the
+   card is drawn, and comes in place, so the facts and the hint under it do not move while they are read. */
+.firstrun .hint[data-keep-room][hidden] { display: block !important; visibility: hidden; }
 html[data-page="newtab"][data-stage] .layout-choice__title { font-size: var(--nv-font-size-2xl); text-wrap: balance; }
 html[data-page="newtab"][data-stage] .firstrun__say > :is(.firstrun__lead, .hint) { text-wrap: pretty; }
 html[data-page="newtab"][data-stage] .layout-options { grid-template-columns: minmax(0, 1fr); gap: var(--nv-space-3); }
