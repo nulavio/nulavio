@@ -46,6 +46,10 @@ const settled = answer => (SETTLED.has(answer?.recovery_code) ? answer.recovery_
 // to the result. Only these words pass; anything else the helper might write is dropped.
 const WARNINGS = new Set(["not-recorded"]);
 const warning = answer => (WARNINGS.has(answer?.warning) ? answer.warning : null);
+// Removing the computer login goes through when the system keyring keeps its key (#968): the helper's answer then
+// names the keyring's error, and the page says the key was left. Only these codes pass; anything else is dropped.
+const KEYRING_LEFT = new Set(["keyring-clear-failed", "keyring-unavailable"]);
+const keyringLeft = answer => (KEYRING_LEFT.has(answer?.keyring_left) ? answer.keyring_left : null);
 const MAX_SECRET = 1024;
 
 export class VaultError extends Error {
@@ -229,7 +233,7 @@ class Vault {
       request.envelope = String(envelope ?? "");
     }
     const answer = await helper(request);
-    return { done: true, recoveryCode: answer.recovery_code ?? null, warning: warning(answer) };
+    return { done: true, recoveryCode: answer.recovery_code ?? null, warning: warning(answer), keyringLeft: keyringLeft(answer) };
   }
 
   /** What a new key for the profile needs (its size, the free space), and whether it is closed (ADR 0015). */

@@ -51,28 +51,30 @@ async function failureText(e) {
   return t("methodsMethodGone");
 }
 
-/** A change's result; one saved but not recorded inside the profile says so, as a warning (#177); and when
-    the profile's state could not be read again afterwards, that too, after them, never instead (#258). */
-function announceDone(text, result, readFailed = null) {
+/** A change's result; what it left to look at is said after it, as a warning: `note` (a computer login removed
+    whose key the system keyring kept, #968), then a change saved but not recorded inside the profile (#177); and
+    when the profile's state could not be read again afterwards, that too, after them, never instead (#258). */
+function announceDone(text, result, readFailed = null, note = "") {
   const unrecorded = result?.warning === "not-recorded" ? t("err_not_recorded") : "";
+  const said = [text, note, unrecorded];
   if (readFailed) {
-    announce([text, unrecorded, readText(readFailed)].filter(Boolean).join(" "), "error");
-  } else if (unrecorded) {
-    announce(`${text} ${unrecorded}`, "warn");
+    announce([...said, readText(readFailed)].filter(Boolean).join(" "), "error");
+  } else if (note || unrecorded) {
+    announce(said.filter(Boolean).join(" "), "warn");
   } else {
     announce(text, "ok");
   }
 }
 
 /** After a change that went through: the list read again, then the result, with the read's failure if it failed. */
-async function settleChange(text, result) {
+async function settleChange(text, result, note = "") {
   let readFailed = null;
   await render().catch(e => {
     console.error(e);
     readFailed = e;
     setState(byId("code-step").hidden ? "idle" : "code");
   });
-  announceDone(text, result, readFailed);
+  announceDone(text, result, readFailed, note);
 }
 
 function setState(state) {
@@ -146,7 +148,10 @@ function methodRow(method, count, confirmers) {
     });
     const result = ok ? await change("remove-method", { envelope: method.id }) : null;
     if (result) {
-      await settleChange(`${t("methodRemoved", [name])} ${t("methodRemovedKeeps")}`, result);
+      // A key the system keyring kept does not keep the method (#968): the removal stands, and the key left is said
+      // with the entry that finds it, as `nulavio vault remove-method` says it.
+      const left = result.keyringLeft ? t("methodsKeyringLeft", [method.id]) : "";
+      await settleChange(`${t("methodRemoved", [name])} ${t("methodRemovedKeeps")}`, result, left);
       byId("methods").querySelector("button:not(:disabled)")?.focus() ?? byId("headline").focus();
     }
   });

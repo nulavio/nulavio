@@ -346,6 +346,72 @@ class VaultMethodsPageErrorsTest(unittest.TestCase):
         self.assertNotIn("refresh", locale("en")["methodsMethodGone"]["message"].lower())
 
 
+@requires_node
+class VaultKeyringLeftTest(unittest.TestCase):
+    """#968: removing the computer login goes through when the system keyring keeps its key; the helper's answer then
+    carries `keyring_left` with the error code, as `nulavio vault remove-method` says it on standard error. The module
+    passed only `done`, `recoveryCode` and `warning` to the page, which said a plain success: since then it passes
+    `keyringLeft`, a known code or null (tests/lib/vault_change_driver.mjs runs the real module), and the methods page
+    says the key was left, as a warning, with the entry to look for."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            ["node", str(ROOT / "tests" / "lib" / "vault_change_driver.mjs"), str(SHELL / "modules" / "NulavioVault.sys.mjs")],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.cases = json.loads(done.stdout)
+
+    def test_the_module_passes_a_key_the_keyring_kept(self):
+        for name, code in (("clear_failed", "keyring-clear-failed"), ("unavailable", "keyring-unavailable")):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["asked"], ["remove-method"], case)
+                self.assertEqual(case["result"], {"done": True, "recoveryCode": None, "warning": None, "keyringLeft": code})
+
+    def test_a_key_left_and_a_change_not_recorded_are_both_passed(self):
+        self.assertEqual(
+            self.cases["left_and_unrecorded"]["result"],
+            {"done": True, "recoveryCode": None, "warning": "not-recorded", "keyringLeft": "keyring-clear-failed"},
+        )
+
+    def test_only_a_known_code_reaches_the_page(self):
+        for name in ("removed", "unknown_code", "not_a_string", "empty", "added"):
+            with self.subTest(name):
+                self.assertEqual(self.cases[name]["result"]["keyringLeft"], None, self.cases[name])
+
+    def test_the_methods_page_says_the_key_left_as_a_warning_with_the_entry_to_look_for(self):
+        page = (SHELL / "vault" / "methods.js").read_text(encoding="utf-8")
+        start = page.index("function methodRow(")
+        handler = page[start : page.index("\n  return h(", start)]
+        self.assertIn('const left = result.keyringLeft ? t("methodsKeyringLeft", [method.id]) : "";', handler)
+        self.assertIn('await settleChange(`${t("methodRemoved", [name])} ${t("methodRemovedKeeps")}`, result, left);', handler)
+        self.assertIn('async function settleChange(text, result, note = "")', page)
+        self.assertIn("announceDone(text, result, readFailed, note);", page)
+        start = page.index("function announceDone(")
+        done = page[start : page.index("\n}\n", start)]
+        # Said after the removal and before a change not recorded or a failed read, never instead of them; a warning,
+        # never the "ok" of a plain success.
+        self.assertIn("const said = [text, note, unrecorded];", done)
+        self.assertIn('announce([...said, readText(readFailed)].filter(Boolean).join(" "), "error");', done)
+        self.assertIn('} else if (note || unrecorded) {\n    announce(said.filter(Boolean).join(" "), "warn");', done)
+
+    def test_the_words_name_the_entry_in_both_languages(self):
+        # The item's label is the keyring's own, in English in both: the words around it are translated.
+        providers = (ROOT / "launcher" / "nulavio_launcher" / "vault" / "providers.py").read_text(encoding="utf-8")
+        self.assertIn('keyring.store("Nulavio profile key", attributes, kek)', providers)
+        for name, entry_words in (("en", "with"), ("pt_BR", "com")):
+            with self.subTest(locale=name):
+                entry = locale(name)["methodsKeyringLeft"]
+                self.assertEqual(entry["placeholders"], {"envelope": {"content": "$1"}})
+                self.assertIn(f"“Nulavio profile key” {entry_words} nulavio-envelope $ENVELOPE$", entry["message"])
+        self.assertIn("system keyring", locale("en")["methodsKeyringLeft"]["message"])
+        self.assertIn("chaveiro do sistema", locale("pt_BR")["methodsKeyringLeft"]["message"])
+
+
 class DnsExclusionsTest(unittest.TestCase):
     """#626: under "Encrypted DNS only" the engine still asks the computer's resolver for the names excluded from
     encrypted lookups (TRRService::IsExcludedFromTRR, even in MODE_TRRONLY): localhost and .local by default, the

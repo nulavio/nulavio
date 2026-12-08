@@ -76,9 +76,31 @@ elif cmd == "lookup":
         sys.exit(1)
     sys.stdout.write(match[0]["secret"])
 elif cmd == "clear":
-    items = [i for i in items if i["attrs"] != attrs]
+    kept = [i for i in items if i["attrs"] != attrs]
+    removed, items = len(kept) < len(items), kept
 open(store, "w").write(json.dumps(items))
+if cmd == "clear" and not removed:
+    sys.exit(1)  # as libsecret's secret-tool (0.20.5 to 0.21.8.2): nothing removed, nothing said
 """
+
+
+def refusing_secret_tool(folder: Path) -> tuple[Path, Path]:
+    """FAKE_SECRET_TOOL, and a secret-tool in front of it whose every removal fails with an error from the Secret
+    Service, which secret-tool writes out (#968)."""
+    tool = folder / "secret-tool"
+    tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
+    tool.chmod(0o700)
+    refusing = folder / "secret-tool-refusing"
+    refusing.write_text(
+        f"#!{sys.executable} -I\n"
+        "import os, sys\n"
+        "if sys.argv[1] == 'clear':\n"
+        "    sys.stderr.write('secret-tool: Cannot delete the item\\n')\n"
+        "    sys.exit(1)\n"
+        f"os.execv({str(tool)!r}, [{str(tool)!r}, *sys.argv[1:]])\n"
+    )
+    refusing.chmod(0o700)
+    return tool, refusing
 
 
 def wait_for(predicate, timeout: float = 20.0) -> None:
@@ -1065,6 +1087,24 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(ctx.exception.code, "exists")
         self.assertEqual(keyring.items, {})
         self.assertTrue(box.vault_path.exists())
+
+    def test_a_protection_that_fails_logs_a_computer_login_entry_the_keyring_refuses_to_take_back(self):
+        # #968: secret-tool clear's exit status was not read, so a refused removal went unseen and the #964 clean-up
+        # logged nothing. It is now vault.keyring-left, and the protection's own error is the one raised.
+        prof = profile.create("work")
+        _tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        events: list = []
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(refusing))),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=OSError(errno.ENOSPC, "no space")),
+            mock.patch.object(vault_cli, "log_event", lambda name, **fields: events.append((name, fields))),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed"})])
+        self.assertEqual(len(json.loads(store.read_text())), 1)
 
     def test_nulavio_run_says_a_vault_folder_refused_at_its_second_look_as_at_its_first(self):
         # P.vault put back between is_encrypted() and the look at whether the profile is open.
@@ -6058,6 +6098,190 @@ class EncryptedProfileTest(StorageCase):
             self.assertIn("os_user_protected", profiles.status(prof)["protection"])
             profiles.unlock(prof, keyring=Keyring(str(tool))).lock()
             profiles.lock(prof)
+
+    def keyring_left_events(self) -> tuple[list, mock._patch]:
+        events: list = []
+        record = lambda name, **fields: events.append((name, fields)) if name == "vault.keyring-left" else None  # noqa: E731
+        return events, mock.patch.object(log, "event", record)
+
+    def test_the_computer_login_is_removed_when_the_keyring_will_not_let_its_key_go(self):
+        # #968: a keyring that refused to clear (the Secret Service gone for good) kept the computer login for good:
+        # only a new key could drop it. The key file is now saved without it first, and the key the keyring keeps then
+        # opens nothing Nulavio keeps (neither vault.json nor its .bak holds its envelope): the removal stands, and the
+        # key left is said (its own field, never `warning`) and logged with its code only.
+        tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            prof, _ = self.encrypted_profile(keyring=Keyring(str(tool)))
+            method = next(m for m in profiles.status(prof)["methods"] if m["method"] == "os-keyring")
+            request = {"op": "remove-method", "path": str(prof.path), "current": PASSWORD, "envelope": method["id"]}
+            events, logged = self.keyring_left_events()
+            with mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(refusing))), logged:
+                self.assertEqual(vault_cli.api_request(request), {"done": True, "keyring_left": "keyring-clear-failed"})
+            self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed"})])
+            self.assertNotIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
+            box = profiles.container(prof)
+            for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
+                self.assertNotIn(method["id"], saved.read_text())
+            self.assertEqual(len(json.loads(store.read_text())), 1)  # still in the keyring, and it opens nothing
+            with self.assertRaises(VaultError) as ctx:
+                profiles.unlock(prof, keyring=Keyring(str(tool)))
+            self.assertEqual(ctx.exception.code, "no-such-method")
+            profiles.unlock(prof, password=PASSWORD).lock()  # the profile still opens with what it has
+            profiles.lock(prof)
+
+    def test_removing_the_computer_login_whose_key_is_already_gone_says_nothing_of_the_keyring(self):
+        tool, _refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            prof, _ = self.encrypted_profile(keyring=Keyring(str(tool)))
+            method = next(m for m in profiles.status(prof)["methods"] if m["method"] == "os-keyring")
+            store.write_text("[]")  # removed from the keyring by hand: secret-tool clear finds nothing, which is no error
+            events, logged = self.keyring_left_events()
+            with mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(tool))), logged:
+                request = {"op": "remove-method", "path": str(prof.path), "current": PASSWORD, "envelope": method["id"]}
+                self.assertEqual(vault_cli.api_request(request), {"done": True})
+            self.assertEqual(events, [])
+            self.assertNotIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
+
+    def test_a_removal_that_cannot_be_saved_leaves_the_computer_login_and_its_key(self):
+        # The key goes only once the key file no longer holds the method: a save that fails changes nothing, and the
+        # keyring is not asked to remove anything (nor is anything logged as left).
+        tool, _refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            prof, _ = self.encrypted_profile(keyring=Keyring(str(tool)))
+            method = next(m for m in profiles.status(prof)["methods"] if m["method"] == "os-keyring")
+            events, logged = self.keyring_left_events()
+            request = {"op": "remove-method", "path": str(prof.path), "current": PASSWORD, "envelope": method["id"]}
+            with (
+                mock.patch.object(vault_cli, "keyring", side_effect=AssertionError("keyring asked")),
+                mock.patch.object(Vault, "save", side_effect=OSError(errno.ENOSPC, "no space")),
+                logged,
+                self.assertRaises(OSError),
+            ):
+                vault_cli.api_request(request)
+            self.assertEqual(events, [])
+            self.assertIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
+            self.assertEqual(len(json.loads(store.read_text())), 1)
+            profiles.unlock(prof, keyring=Keyring(str(tool))).lock()
+            profiles.lock(prof)
+
+    def removal_failing_at(self, where: str):
+        """Vault.save() failing once vault.json.bak and vault.json are replaced (where="sync": the folder's fsync), or
+        between them (where="vault.json": that replace)."""
+        save, replace = Vault.save, os.replace
+
+        def failing_save(vault, **kwargs):
+            save(vault, **kwargs)
+            raise OSError(errno.EIO, "input/output error")
+
+        def failing_replace(source, target, **kwargs):
+            if Path(target).name == "vault.json":
+                raise OSError(errno.EIO, "input/output error")
+            return replace(source, target, **kwargs)
+
+        if where == "sync":
+            return mock.patch.object(Vault, "save", failing_save)
+        return mock.patch.object(core.os, "replace", failing_replace)
+
+    def test_a_save_that_fails_once_no_key_file_holds_the_computer_login_takes_its_key_back(self):
+        # #968 review: Vault.save() replaces vault.json.bak and vault.json, then syncs their folder. A failure there
+        # leaves no file with the envelope, and its key opening nothing: it goes, or is logged as left, as after a save
+        # that went through. The error is still the one raised.
+        tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            for used, left in ((tool, []), (refusing, [("vault.keyring-left", {"code": "keyring-clear-failed"})])):
+                with self.subTest(keyring=used.name):
+                    store.unlink(missing_ok=True)
+                    prof, _ = self.encrypted_profile(name=f"work-{used.name}", keyring=Keyring(str(tool)))
+                    method = next(m for m in profiles.status(prof)["methods"] if m["method"] == "os-keyring")
+                    events, logged = self.keyring_left_events()
+                    request = {"op": "remove-method", "path": str(prof.path), "current": PASSWORD, "envelope": method["id"]}
+                    with (
+                        mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(used))),
+                        self.removal_failing_at("sync"),
+                        logged,
+                        self.assertRaises(OSError) as ctx,
+                    ):
+                        vault_cli.api_request(request)
+                    self.assertEqual(ctx.exception.errno, errno.EIO)
+                    self.assertEqual(events, left)
+                    box = profiles.container(prof)
+                    for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
+                        self.assertNotIn(method["id"], saved.read_text())
+                    self.assertEqual(len(json.loads(store.read_text())), len(left))
+
+    def test_the_command_line_says_the_key_left_by_a_save_that_failed_once_no_key_file_holds_it(self):
+        tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            prof, _ = self.encrypted_profile(keyring=Keyring(str(tool)))
+            method = next(m for m in profiles.status(prof)["methods"] if m["method"] == "os-keyring")
+            args = mock.Mock(vault_cmd="remove-method", password_stdin=True, path=str(prof.path), envelope=method["id"])
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(vault_cli, "read_secret", return_value=PASSWORD),
+                mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(refusing))),
+                self.removal_failing_at("sync"),
+                mock.patch.object(sys, "stderr", stderr),
+                self.assertRaises(OSError),
+            ):
+                vault_cli._change(args)
+            self.assertEqual(
+                stderr.getvalue(),
+                "nulavio: the computer login was removed, but its key could not be removed from the system keyring "
+                "(keyring-clear-failed); it opens nothing with the profile's key file as it is now. To delete it, look "
+                f'in the keyring for "Nulavio profile key" with nulavio-envelope {method["id"]}\n',
+            )
+            self.assertEqual(len(json.loads(store.read_text())), 1)
+
+    def test_a_save_that_fails_before_vault_json_is_replaced_keeps_the_computer_login_and_its_key(self):
+        # Its .bak is replaced first: vault.json still holds the envelope, and its key still opens the profile.
+        tool, _refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            prof, _ = self.encrypted_profile(keyring=Keyring(str(tool)))
+            method = next(m for m in profiles.status(prof)["methods"] if m["method"] == "os-keyring")
+            events, logged = self.keyring_left_events()
+            request = {"op": "remove-method", "path": str(prof.path), "current": PASSWORD, "envelope": method["id"]}
+            with (
+                mock.patch.object(vault_cli, "keyring", side_effect=AssertionError("keyring asked")),
+                self.removal_failing_at("vault.json"),
+                logged,
+                self.assertRaises(OSError),
+            ):
+                vault_cli.api_request(request)
+            box = profiles.container(prof)
+            self.assertNotIn(method["id"], box.vault_path.with_suffix(".json.bak").read_text())  # it got that far
+            self.assertEqual(events, [])
+            self.assertIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
+            self.assertEqual(len(json.loads(store.read_text())), 1)
+            profiles.unlock(prof, keyring=Keyring(str(tool))).lock()
+            profiles.lock(prof)
+
+    def test_the_command_line_removes_the_computer_login_and_says_the_key_the_keyring_kept(self):
+        tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            prof, _ = self.encrypted_profile(keyring=Keyring(str(tool)))
+            method = next(m for m in profiles.status(prof)["methods"] if m["method"] == "os-keyring")
+            env = {**os.environ, "NULAVIO_SECRET_TOOL": str(refusing)}
+            done = self.nulavio(
+                "vault", "remove-method", "--path", str(prof.path), method["id"], "--password-stdin",
+                env=env, stdin=PASSWORD + "\n",
+            )  # fmt: skip
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("remove method done.", done.stdout)
+            self.assertIn(
+                "nulavio: the computer login was removed, but its key could not be removed from the system keyring "
+                "(keyring-clear-failed); it opens nothing with the profile's key file as it is now. To delete it, look "
+                f'in the keyring for "Nulavio profile key" with nulavio-envelope {method["id"]}\n',
+                done.stderr,
+            )
+            self.assertNotIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
+            self.assertEqual(len(json.loads(store.read_text())), 1)
 
     def test_status_never_shows_a_copy_that_stood_in_for_a_key_file_cut_short(self):
         # #1048: a vault.json cut short fell back to any vault.json.bak, and `vault status` (the CLI and the helper's,
