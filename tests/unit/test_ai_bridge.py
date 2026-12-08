@@ -8534,7 +8534,7 @@ class DisconnectTest(Home):
         self.assertIsNone(bridge.workspace.bidi)
         bridge.end()
 
-    def test_stopping_an_engine_gives_time_only_to_one_asked_to_close(self):
+    def test_stopping_an_engine_gives_time_only_to_one_it_was_connected_to(self):
         """stop_engine(): an engine with a connection is asked to close and gets 10 s; one without (still coming up) is
         sent SIGTERM at once, and one that already ended is sent nothing (review of #864). One whose connection closed
         already, which `browser.close` cannot reach, still gets the 10 s: an engine that quits by itself (its last
