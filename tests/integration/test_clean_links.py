@@ -129,12 +129,13 @@ class CleanLinksTest(unittest.TestCase):
 
     def test_03_the_address_with_them_still_opens_the_same_page(self):
         self.strip_list_read()  # or the navigation could run before the engine strips anything
+        before = len(self.server.hits)  # test_02 asks for /highlight?id=7 itself: only this navigation's request counts
         self.m.navigate(self.page)
         self.assertEqual(self.m.title(), "highlight")
         self.assertIn("frase sem igual", self.m.execute("return document.getElementById('target').textContent;"))
         # What reached the server: the page's own parameter, and none of the added ones. Strict mode's query
         # stripping (qps) takes them off the navigation too, as docs/research/clean-links.md says.
-        asked = [hit for hit in self.server.hits if hit.startswith("/highlight?")][-1]
+        asked = [hit for hit in self.server.hits[before:] if hit.startswith("/highlight?")][-1]
         print(f"asked: {asked}", file=sys.stderr)
         self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(asked).query), {"id": ["7"]}, asked)
 

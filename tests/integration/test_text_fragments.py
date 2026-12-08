@@ -122,7 +122,7 @@ class TextFragmentsTest(unittest.TestCase):
             # The engine reads its clean-link lists a moment after start-up; a menu opened before that keeps the
             # clean item disabled for as long as it is open. The wait reads the address the tab loaded: one that
             # navigation stripping emptied of its tracking parameters would never be cleanable (test_clean_links,
-            # #1371). This page's utm_* are not among the parameters Nulavio strips from navigations, and test_01
+            # #1371). This page's utm_* are not among the parameters Nulavio adds to the navigation list, and test_01
             # checks that the copied link keeps the address as opened.
             can_clean = (
                 'const stripper = Cc["@mozilla.org/url-query-string-stripper;1"].getService(Ci.nsIURLQueryStringStripper);'
