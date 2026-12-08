@@ -7602,7 +7602,7 @@ class AssistantForgetKeyringTest(Home):
                 self.assertNotIn("\n", detail)
                 self.assertTrue(assistant.state()["configured"])
                 self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
-        # What secret-tool said goes with the words, so the person can tell which keyring problem it is.
+        # What secret-tool wrote goes with the words, so the person can tell which keyring problem it is.
         self.assertIn(self.NO_SERVICE, self.forget(no_service)["detail"])
 
 

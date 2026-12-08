@@ -393,8 +393,8 @@ def _assistant_error(exc: BaseException, op: object = None) -> dict:
         return result
     if isinstance(exc, VaultError):  # the system keyring
         if op == "forget" and exc.code in FORGET_KEYRING:
-            said = str(exc)  # what secret-tool wrote, already in one printable line (providers.Keyring), or our words
-            detail = FORGET_KEYRING[exc.code] + (f" (the keyring said: {said[:200]})" if said != exc.code else "")
+            said = str(exc)  # secret-tool's own words in one printable line (providers.Keyring), or how the call ended
+            detail = FORGET_KEYRING[exc.code] + (f" (details: {said[:200]})" if said != exc.code else "")
             return {"error": exc.code, "detail": detail}
         return {"error": exc.code}
     if isinstance(exc, registry.RegistryError):
