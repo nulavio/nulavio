@@ -1078,11 +1078,11 @@ function tabLookup(answers) {
 }
 // The bridge's showRefusal (experiments/routing/parent.js): the menu's tab and the code; the module looks the tab up.
 const refuse = (lookup, code, ask = localize) => NulavioRouting.showRefusal(lookup, code, ask);
-// The module's timers and clock (#1167): its time limit is read from ChromeUtils.now, and each of its timers fires at
-// once here and moves the clock by `step` ms, its own delay when unset, more for a main thread that stalled meanwhile.
-// `slept` sums the delays the module asked for.
-const clock = { now: 1e6 };
-ChromeUtils.now = () => clock.now;
+// The module's timers and clock (#1167): its time limit is read from ChromeUtils.now, the Shell's clock above (#1093),
+// which these cases, run last, move on themselves: each of the module's timers fires at once here and moves the clock by
+// `step` ms, its own delay when unset, more for a main thread that stalled meanwhile. `slept` sums the delays the
+// module asked for.
+clock.now = Math.max(clock.now, 1e6);
 async function withTimers(step, run) {
   const factory = Cc["@mozilla.org/timer;1"];
   const createInstance = factory.createInstance;
