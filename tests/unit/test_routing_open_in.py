@@ -1114,6 +1114,11 @@ console.log(JSON.stringify(Object.fromEntries([
   await run("stay_fails", { how: "track", call: () => NulavioRouting.setRuleAction("bank", "stay") }),
   await run("first_rule_fails", { rules: null, how: "track", call: add }),
   await run("edited_meanwhile", { how: "track", meanwhile: ELSEWHERE, call: remember }),
+  // Two changes at once (the ask page's "Remember" and a rule added in Settings, say), and the group takes neither.
+  await run("two_at_once", { how: "track", call: () => Promise.allSettled([remember(), add()]).then(both => {
+    const refused = both.filter(r => r.status === "rejected").map(r => r.reason.message);
+    if (refused.length) throw new Error(refused.join(" / "));
+  }) }),
 ])));
 """
 
@@ -1130,7 +1135,7 @@ class RuleWriteNotSharedTest(unittest.TestCase):
     failed, the call failed and the ask page said the choice was not saved (routingRememberNotSaved), but this profile
     already read the rule as "open in" and sent the next matching link there without asking, while the group's other
     profiles still asked. A rule write the group did not get is now undone here too, so what the page says is what this
-    profile does; an edit made while the sharing ran is not overwritten."""
+    profile does; an edit the group brought in while the sharing ran is not overwritten."""
 
     @classmethod
     def setUpClass(cls):
@@ -1164,6 +1169,14 @@ class RuleWriteNotSharedTest(unittest.TestCase):
         case = self.cases["first_rule_fails"]
         self.assertEqual(case["error"], "the group store could not be written", case)
         self.assertIsNone(case["stored"], case)
+
+    def test_two_changes_the_group_did_not_take_both_leave_the_rules_as_they_were(self):
+        """The second change read the rules the first had written: once the first was undone, the second's undo put
+        the first back, and "Remember" said not saved while this profile sent the next link unasked. Rule changes now
+        run one after the other."""
+        case = self.cases["two_at_once"]
+        self.assertEqual(case["error"], " / ".join(["the group store could not be written"] * 2), case)
+        self.assertEqual(case["stored"], ASK_RULES, case)
 
     def test_an_edit_made_while_it_was_shared_is_not_overwritten(self):
         case = self.cases["edited_meanwhile"]
