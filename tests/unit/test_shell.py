@@ -1665,6 +1665,13 @@ const out = {};
   const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
   out.replacementsClosed = { answer, opened, closed: w.closed, one: w.tabsOf(1) };
 }
+{ // #774: a removal sent and then refused (it may have waited for the person to answer a page's warning) leaves
+  // the new tab opened for it: by then it may hold what the person did there.
+  const w = world({ 1: [{ id: 1 }] });
+  w.fail.add(1);
+  const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
+  out.refusedAfterReplacement = { answer, closed: w.closed, one: w.tabsOf(1) };
+}
 console.log(JSON.stringify(out));
 """
 
@@ -1743,6 +1750,10 @@ class TabCloserTest(unittest.TestCase):
     def test_new_tabs_the_person_closes_do_not_make_the_close_fail(self):
         # #774: each new tab is looked at after it opens; the close ends on the third, with the window kept.
         self.assertEqual(self.out["replacementsClosed"], {"answer": "true", "opened": 3, "closed": [], "one": ["new"]})
+
+    def test_a_new_tab_stays_once_the_removal_was_sent(self):
+        expected = {"answer": "the engine refused", "closed": [], "one": [1, "new"]}
+        self.assertEqual(self.out["refusedAfterReplacement"], expected)
 
 
 class PasswordsTest(unittest.TestCase):

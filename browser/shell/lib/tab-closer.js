@@ -66,8 +66,8 @@ export function tabCloser(tabs) {
           return MOVED; // dragged to another window: counted there, after the closes queued there
         }
         if (others && look > 0) {
+          opened = null; // kept from here on: it keeps the window open, and a refused removal may come late
           await tabs.remove(tabId);
-          opened = null; // it keeps the window open
           return true;
         }
         if (!others) {
@@ -93,10 +93,10 @@ export function tabCloser(tabs) {
     }
   }
 
-  // The tab stays (it left the page, moved, or its removal failed): the new tab opened for it goes again, so the
-  // window is as it was, but only when this read finds another visible tab there, so it is not what closes the
-  // window (the same one-round-trip gap as above). It opened a look or two before, too soon to be the person's.
-  // Anything that fails here leaves it open, as before #774.
+  // The tab stays and its removal was never sent (it left the page, moved, or the close gave up): the new tab
+  // opened for it goes again, so the window is as it was, but only when this read finds another visible tab
+  // there, so it is not what closes the window (the same one-round-trip gap as above). It opened a look or two
+  // before, too soon to be the person's. Anything that fails here leaves it open, as before #774.
   async function takeBack(newTab, windowId) {
     try {
       const visible = (await tabs.query({ windowId })).filter(tab => !tab.hidden);
