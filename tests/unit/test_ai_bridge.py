@@ -7578,6 +7578,28 @@ class AutonomyControlsTest(Home):
         self.assertEqual([Path(name).suffix for name in at_told[0]], [".json"])
         self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
+    def test_a_published_request_is_as_young_as_its_publication(self):
+        """#838 review: the window's watcher leaves a request younger than PLACE_GRACE_MS (2 s) to the task's own
+        event, by the file's time. A last check that took a while must not publish a request that already looks old,
+        or a window could open it before the task's own panel."""
+        agent, _ = registry.add("p", "other", "restricted")
+        real_called_off = registry._called_off
+        ages: list[float] = []
+
+        def slow_check(*args, **kwargs):
+            for staged in registry.requests_dir().glob("*.tmp"):
+                os.utime(staged, (time.time() - 30, time.time() - 30))  # written 30 s before the last check ended
+            return real_called_off(*args, **kwargs)
+
+        def told(body):
+            ages.append(time.time() - (registry.requests_dir() / f"{body['id']}.json").stat().st_mtime)
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=0.1, timeout=30, poll=0.02, on_request=told)
+        with mock.patch.object(registry, "_called_off", slow_check):
+            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertEqual(len(ages), 1)
+        self.assertLess(ages[0], 2)
+
     def test_a_session_marker_says_who_is_connected_only_while_it_runs(self):
         """UX5-I2: the bridge writes <state>/ai/sessions/<id>.json (0600) with its pid, removed at the end."""
         agent, token = registry.add("Marcado", "claude-code", "restricted")

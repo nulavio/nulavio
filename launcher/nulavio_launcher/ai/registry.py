@@ -526,6 +526,9 @@ class BrowserApprover(Approver):
             if _called_off(agent["id"], cancel, key_sha256) or _off(cancel):
                 return "deny"  # called off while it was written, or cancelled or stopped as the registry was read
             try:
+                # Its time is the publication's, not the write's: the window's watcher leaves a request this young to
+                # the task's own event (PLACE_GRACE_MS), and the last check above may have taken a while.
+                os.utime(base.with_suffix(".tmp"))
                 os.replace(base.with_suffix(".tmp"), base.with_suffix(".json"))  # published: windows now see it
             except FileNotFoundError:
                 return "deny"  # removed by someone else meanwhile: no one is told of a request that is not there
