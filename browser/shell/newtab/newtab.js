@@ -31,10 +31,6 @@ function show(key, text, level = "ok") {
     row.textContent = `${el.previousElementSibling.textContent}: ${text}`;
     row.dataset.level = level;
   }
-  // A line said of the fact (the welcome's "also in private windows", #1275) shows only while the fact is "ok".
-  for (const line of document.querySelectorAll(`[data-follows="${key}"]`)) {
-    line.hidden = level !== "ok";
-  }
 }
 
 async function setting(api) {
@@ -60,13 +56,15 @@ async function extension(id) {
   }
 }
 
-/* Whether uBlock Origin filters yet (NulavioPrivacy.filter, #898): false while it loads its lists, null when the
-   Shell cannot tell (then the add-on manager's word stands, as before). */
+/* uBlock Origin as the Shell reads it (NulavioPrivacy.filter): `ready`, whether it filters yet (#898), false while it
+   loads its lists and null when the Shell cannot tell (then the add-on manager's word stands, as before); and
+   `private`, whether it runs in private windows too and by whose choice (#1275), null when that cannot be read. */
 async function filtering() {
   try {
-    return (await browser.nulavioPrivacy?.filter())?.ready ?? null;
+    const filter = await browser.nulavioPrivacy?.filter();
+    return { ready: filter?.ready ?? null, private: filter?.private ?? null };
   } catch {
-    return null;
+    return { ready: null, private: null };
   }
 }
 
@@ -85,6 +83,22 @@ function showFilter(ublock, ready) {
       filterAgain = 0;
       readFilter();
     }, 1000);
+  }
+}
+
+/* The first run's line that uBlock Origin runs in private windows too, which the person can only turn off in every
+   window at once (#1275). Shown only while the content filter's line says it is active and the engine says the build's
+   policy grants it (`private`: "policy"), as read with that line: on a new profile the policy installs uBlock Origin
+   seconds after the welcome is drawn, so the engine's word is the one of the line's latest reading, not of the first
+   frame. Under the welcome only when the welcome lists the filter's row (drawn active): not under a list that does
+   not name the filter. Under "Tudo pronto" once its summary is drawn, whose filter row follows the line (show()):
+   there it also arrives while the person reads it. firstRun() and fillSummary() call it once they have drawn. */
+let filterPrivate = null;
+function notePrivate() {
+  const on = filterPrivate === "policy" && document.querySelector('[data-status="filter"]').dataset.level === "ok";
+  const under = { "firstrun-filter-private": '[data-fact="filter"]', "firstrun-done-filter-private": '[data-copy="filter"]' };
+  for (const [id, row] of Object.entries(under)) {
+    document.getElementById(id).hidden = !(on && document.querySelectorAll(row).length > 0);
   }
 }
 
@@ -107,22 +121,28 @@ async function readFilter(newer = false) {
   if (newer) {
     filterShown = read;
   }
-  const [ublock, ready] = await Promise.all([extension(UBLOCK_ID), filtering()]);
+  const [ublock, filter] = await Promise.all([extension(UBLOCK_ID), filtering()]);
   if (read < filterShown) {
     return firstLine;
   }
   filterShown = read;
   const line = document.querySelector('[data-status="filter"]');
   const before = line.dataset.level ? line.textContent : null;
-  showFilter(ublock, ready);
+  showFilter(ublock, filter.ready);
+  filterPrivate = filter.private;
+  notePrivate();
   lineShown();
   if (line.textContent === before) {
     return;
   }
   if (before !== null) {
+    const said = `${line.previousElementSibling.textContent}: ${line.textContent}`;
     const welcomeRow = document.querySelectorAll('[data-fact="filter"]').length > 0;
+    // The first run's status lines also say the private-window line when it comes with this change (#1275).
+    const notes = { "firstrun-welcome-filter-now": "firstrun-filter-private", "firstrun-filter-now": "firstrun-done-filter-private" };
     for (const id of ["filter-now", ...(welcomeRow ? ["firstrun-welcome-filter-now"] : []), "firstrun-filter-now"]) {
-      document.getElementById(id).textContent = `${line.previousElementSibling.textContent}: ${line.textContent}`;
+      const note = notes[id] && document.getElementById(notes[id]);
+      document.getElementById(id).textContent = note && !note.hidden ? `${said}. ${note.textContent}` : said;
     }
   }
   // Also the first line shown, when the page's first reading was dropped for an event's (#945).
@@ -825,14 +845,6 @@ async function firstRun() {
     profile.protection === "unlocked" ? "bandProtectedShort" : profile.protection === "plain" ? "bandUnprotected" : "bandProtectionUnknown";
   const fact = key => document.querySelector(`#status [data-status="${key}"]`);
   const factLine = key => `${fact(key).previousElementSibling.textContent}: ${fact(key).textContent}`;
-  // uBlock Origin runs in private windows too when the engine says the build's policy grants it, and then it can
-  // only be turned off everywhere (#1275): said under the facts, and only while the content filter's line says it is
-  // active (show()). Not a fact of the list: it has no mark of its own.
-  if ((await privacy.filter?.().catch(() => null))?.private === "policy") {
-    const note = document.getElementById("firstrun-filter-private");
-    note.dataset.follows = "filter";
-    note.hidden = fact("filter").dataset.level !== "ok";
-  }
   document.getElementById("firstrun-facts").replaceChildren(
     // Tracking protection and HTTPS-Only are settings, read at once: listed as they are, also when one is off.
     // The content filter is installed in the first seconds of a new profile: listed here only once it is there,
@@ -842,6 +854,9 @@ async function firstRun() {
       .map(key => h("li", { "data-level": fact(key).dataset.level, "data-fact": key, text: factLine(key) })),
     h("li", { "data-level": "ok", text: t("firstrunNothingSent") })
   );
+  // Under the filter's row, when it is listed: uBlock Origin runs in private windows too (#1275, notePrivate()). Not a
+  // fact of the list: it has no mark of its own.
+  notePrivate();
   // The band as it is in this window, drawn small: this profile, and its state in the band's own words.
   const band = (profile, state) => [chip(profile, "sm"), h("strong", { class: "miniwin__name", text: profile.name }), h("span", { class: "miniwin__state", text: state })];
   if (here) {
@@ -937,6 +952,7 @@ async function firstRun() {
     document.getElementById("firstrun-summary").replaceChildren(
       ...rows.map(([name, value, copy]) => h("div", {}, h("dt", { text: name }), h("dd", { text: value, "data-copy": copy })))
     );
+    notePrivate(); // under the filter's row: said here also when uBlock Origin arrived after the welcome (#1275)
   }
 
   document.getElementById("firstrun-start").addEventListener("click", () => advance("welcome"));

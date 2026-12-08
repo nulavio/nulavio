@@ -70,7 +70,7 @@ const row = document.querySelector("#firstrun-facts [data-fact=filter]");
 const note = document.getElementById("firstrun-filter-private");
 return {
   row: row ? {level: row.dataset.level, text: row.textContent} : null,
-  note: {text: note.textContent, shown: note.checkVisibility(), follows: note.dataset.follows ?? null},
+  note: {text: note.textContent, shown: note.checkVisibility()},
   line: document.querySelector("#status [data-status=filter]").dataset.level ?? null,
 };
 """
@@ -171,14 +171,12 @@ class FilterPrivateWindowTest(unittest.TestCase):
         self.m.navigate(self.m.chrome(NEWTAB))
         said = self.m.execute("return browser.i18n.getMessage('firstrunFilterPrivate');")
         self.assertTrue(said)
-        # The welcome lists the filter once it is active; it may still be loading its lists (#898).
-        welcome = harness.wait_until(lambda: (lambda w: w if w and w["line"] == "ok" else None)(self.m.execute(WELCOME)), 120)
+        # test_02 waited until uBlock Origin filters: this welcome is drawn with its row, and the line under it. A
+        # welcome drawn before uBlock Origin arrived says it in "Tudo pronto" instead (test_filter_status, LATE).
+        welcome = harness.wait_until(lambda: (lambda w: w if w and w["line"] == "ok" else None)(self.m.execute(WELCOME)), 20)
         self.assertTrue(welcome, self.m.execute(WELCOME))
-        if welcome["row"] is None:  # drawn while the filter still loaded: a new tab draws it again, now with the row
-            self.m.navigate(self.m.chrome(NEWTAB))
-            welcome = harness.wait_until(lambda: self.m.execute(WELCOME), 20)
         self.assertEqual(welcome["row"] and welcome["row"]["level"], "ok", welcome)
-        self.assertEqual(welcome["note"], {"text": said, "shown": True, "follows": "filter"}, welcome)
+        self.assertEqual(welcome["note"], {"text": said, "shown": True}, welcome)
 
 
 if __name__ == "__main__":

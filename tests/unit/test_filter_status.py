@@ -77,11 +77,15 @@ const copy = el();
 // The welcome's row, as firstRun() draws it once the line says "active".
 const welcome = el("Content filter: filterActive 1.77.4");
 welcome.dataset.level = "ok";
-// The line under it that says uBlock Origin runs in private windows too (#1275), drawn shown with the row.
+// The lines that say uBlock Origin runs in private windows too (#1275): under the welcome's row and under "Tudo
+// pronto"'s summary (whose filter row is the copy above), hidden in the page.
 const note = el("firstrunFilterPrivate");
-note.hidden = false;
-const lists = { "#status [data-status]": Object.values(rows), '[data-copy="filter"]': [copy], '[data-fact="filter"]': [welcome],
-  '[data-follows="filter"]': [note] };
+note.hidden = true;
+const doneNote = el("firstrunFilterPrivate");
+doneNote.hidden = true;
+byId["firstrun-filter-private"] = note;
+byId["firstrun-done-filter-private"] = doneNote;
+const lists = { "#status [data-status]": Object.values(rows), '[data-copy="filter"]': [copy], '[data-fact="filter"]': [welcome] };
 const document = {
   getElementById: id => byId[id],
   querySelector: sel => rows[/data-status="(\w+)"/.exec(sel)[1]],
@@ -92,9 +96,10 @@ const pending = [];
 let current;
 const answer = () => { let done; const promise = new Promise(r => (done = r)); pending.push(done); return promise; };
 const extension = () => { current = answer(); return current.then(a => a.ublock); };
-const filtering = () => current.then(a => a.ready);
+// NulavioPrivacy.filter() as the page reads it: whether it filters yet, and whether it runs in private windows (#1275).
+const filtering = () => current.then(a => ({ ready: a.ready, private: a.private ?? null }));
 const page = new Function("document", "t", "extension", "filtering", "setTimeout", "UBLOCK_ID",
-  `${code}\nreturn { show, readFilter, summarise, factsRead: () => { factsRead = true; } };`)(
+  `${code}\nreturn { show, readFilter, summarise, notePrivate, factsRead: () => { factsRead = true; } };`)(
   document, (key, args = []) => [key, ...args].join(" "), extension, filtering, () => 1, "uBlock0@raymondhill.net");
 const ublock = { enabled: true, version: "1.77.4" };
 const settle = () => new Promise(r => setTimeout(r, 0));
@@ -102,7 +107,7 @@ const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].t
   said_firstrun: byId["firstrun-filter-now"].textContent, said_welcome: byId["firstrun-welcome-filter-now"].textContent,
   open: byId["here-details"].open,
   summary: byId["here-summary"].textContent, row: welcome.textContent, row_level: welcome.dataset.level,
-  note_hidden: note.hidden });
+  note_hidden: note.hidden, done_note_hidden: doneNote.hidden });
 const out = {};
 """
 PAGE = (
@@ -166,7 +171,7 @@ EVENT = (
     + r"""
 const off = { enabled: false, version: "1.77.4" };
 let reading = page.readFilter();
-pending.shift()({ ublock, ready: false });
+pending.shift()({ ublock, ready: false, private: "policy" });
 await reading;
 page.show("gpc", "on", "ok");
 page.show("tracking", "on", "ok");
@@ -177,11 +182,11 @@ out.loading = state();
 const poll = page.readFilter();
 const disabled = page.readFilter(true); // management.onDisabled
 const [answerPoll, answerDisabled] = pending.splice(0);
-answerPoll({ ublock, ready: true }); // sampled before the disable, ends first
+answerPoll({ ublock, ready: true, private: "policy" }); // sampled before the disable, ends first
 await poll;
 await settle();
 out.old_ended = state();
-answerDisabled({ ublock: off, ready: true });
+answerDisabled({ ublock: off, ready: true, private: false });
 await disabled;
 out.disabled = state();
 
@@ -191,7 +196,7 @@ await reading;
 out.uninstalled = state();
 
 reading = page.readFilter(true); // management.onInstalled, then it filters
-pending.shift()({ ublock, ready: true });
+pending.shift()({ ublock, ready: true, private: "policy" });
 await reading;
 out.again = state();
 console.log(JSON.stringify(out));
@@ -237,6 +242,53 @@ reading = page.readFilter();
 pending.shift()({ ublock, ready: true });
 await reading;
 out.no_row = state();
+console.log(JSON.stringify(out));
+"""
+)
+# #1275 on a new profile: the welcome is drawn before the policy has installed uBlock Origin, so it lists no filter
+# row; the person goes on to "Tudo pronto" (its summary keeps a copy of the line) while uBlock Origin arrives, loads
+# its lists and filters. The engine's word on private windows comes with each reading of the line.
+LATE = (
+    SETUP
+    + r"""
+lists['[data-fact="filter"]'] = [];
+let reading = page.readFilter();
+pending.shift()({ ublock: null, ready: null, private: false });
+await reading;
+page.notePrivate(); // firstRun() draws the welcome
+out.late_drawn = state();
+reading = page.readFilter(true); // management.onInstalled
+pending.shift()({ ublock, ready: false, private: "policy" });
+await reading;
+out.late_loading = state();
+reading = page.readFilter(); // the recheck while it loads its lists
+pending.shift()({ ublock, ready: true, private: "policy" });
+await reading;
+out.late_active = state();
+// The same line, with another word on private windows: the line does not change, the note follows the engine's word.
+for (const [name, granted] of [["late_by_hand", "person"], ["late_not_allowed", false], ["late_unreadable", null],
+  ["late_policy_again", "policy"]]) {
+  reading = page.readFilter();
+  pending.shift()({ ublock, ready: true, private: granted });
+  await reading;
+  out[name] = state();
+}
+reading = page.readFilter(true); // management.onDisabled
+pending.shift()({ ublock: { enabled: false, version: "1.77.4" }, ready: true, private: false });
+await reading;
+out.late_disabled = state();
+console.log(JSON.stringify(out));
+"""
+)
+# #1275: the welcome drawn once uBlock Origin filters lists its row, and the line under it.
+DRAWN = (
+    SETUP
+    + r"""
+const reading = page.readFilter();
+pending.shift()({ ublock, ready: true, private: "policy" });
+await reading;
+page.notePrivate(); // firstRun() draws the welcome
+out.drawn = state();
 console.log(JSON.stringify(out));
 """
 )
@@ -317,7 +369,7 @@ class FilterLineBehaviourTest(unittest.TestCase):
     def setUpClass(cls):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         cls.out = {}
-        for script in (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW):
+        for script in (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN):
             done = subprocess.run(["node", "--input-type=module", "-e", script, newtab],
                                   capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
             cls.out.update(json.loads(done.stdout))
@@ -369,9 +421,36 @@ class FilterLineBehaviourTest(unittest.TestCase):
             self.assertEqual((self.out[name]["row"], self.out[name]["row_level"]), (f"Content filter: {line}", level))
 
     def test_the_private_windows_line_shows_only_while_the_row_says_active(self):
-        # #1275: drawn with a row that says "active"; gone while uBlock Origin loads, is off or is missing.
+        # #1275: under the welcome's row only while it says "active"; gone while uBlock Origin loads, is off or is
+        # missing, and back with "active", which the welcome's status line then says together with it.
         for name, hidden in (("loading", True), ("disabled", True), ("uninstalled", True), ("again", False)):
             self.assertIs(self.out[name]["note_hidden"], hidden, name)
+            self.assertIs(self.out[name]["done_note_hidden"], hidden, name)
+        self.assertEqual(self.out["again"]["said_welcome"], "Content filter: filterActive 1.77.4. firstrunFilterPrivate")
+        self.assertEqual(self.out["disabled"]["said_welcome"], "Content filter: filterDisabled")
+
+    def test_the_welcome_drawn_once_it_filters_says_it(self):
+        self.assertEqual((self.out["drawn"]["row_level"], self.out["drawn"]["note_hidden"]), ("ok", False))
+
+    def test_a_filter_that_arrives_after_the_welcome_is_drawn_is_said_in_tudo_pronto(self):
+        # #1275 (independent review): on a new profile the welcome is drawn before the policy installs uBlock Origin.
+        drawn = self.out["late_drawn"]
+        self.assertEqual(drawn["line"], "filterMissing")
+        self.assertTrue(drawn["note_hidden"] and drawn["done_note_hidden"], drawn)
+        self.assertTrue(self.out["late_loading"]["done_note_hidden"], "not while it loads its lists: it does not filter")
+        active = self.out["late_active"]
+        self.assertEqual(active["line"], "filterActive 1.77.4")
+        self.assertFalse(active["done_note_hidden"], "'Tudo pronto' says it once uBlock Origin is active")
+        self.assertEqual(active["said_firstrun"], "Content filter: filterActive 1.77.4. firstrunFilterPrivate")
+        # The welcome lists no filter row: no line under a list that does not name the filter, and nothing said there.
+        self.assertTrue(active["note_hidden"])
+        self.assertEqual(active["said_welcome"], "")
+
+    def test_the_line_follows_the_engine_s_word_on_private_windows(self):
+        for name, hidden in (("late_by_hand", True), ("late_not_allowed", True), ("late_unreadable", True),
+                             ("late_policy_again", False), ("late_disabled", True)):  # fmt: skip
+            self.assertIs(self.out[name]["done_note_hidden"], hidden, name)
+        self.assertEqual(self.out["late_disabled"]["said_firstrun"], "Content filter: filterDisabled")
 
     def test_a_first_line_shown_by_an_event_s_reading_is_summarised(self):
         self.assertEqual(self.out["first_dropped"]["line"], "…", "the first reading started before the event")
@@ -428,18 +507,21 @@ class FilterLineTest(unittest.TestCase):
         facts = newtab.split('getElementById("firstrun-facts").replaceChildren(')[1].split("firstrunNothingSent")[0]
         self.assertIn('"data-fact": key', facts)
 
-    def test_the_private_windows_line_is_there_only_when_the_policy_grants_it(self):
-        # #1275: hidden in the page; the welcome shows it only when the engine says the build's policy grants uBlock
-        # Origin private windows, and then it follows the content filter's line (show()). Not one of the marked facts.
+    def test_the_private_windows_line_is_under_the_welcome_and_tudo_pronto(self):
+        # #1275: hidden in the page, under the welcome's facts and under "Tudo pronto"'s summary; notePrivate() decides
+        # (FilterLineBehaviourTest), with the engine's word read with every reading of the line, not once per draw.
         html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
-        welcome = html.split('id="firstrun-welcome"')[1].split("</section>")[0]
-        self.assertIn('<p class="hint" id="firstrun-filter-private" data-i18n="firstrunFilterPrivate" hidden></p>', welcome)
-        self.assertNotIn("data-follows", welcome, "it follows the line only once the engine said so")
+        for section, note in (("firstrun-welcome", "firstrun-filter-private"), ("firstrun-done", "firstrun-done-filter-private")):
+            here = html.split(f'id="{section}"')[1].split("</section>")[0]
+            self.assertIn(f'<p class="hint" id="{note}" data-i18n="firstrunFilterPrivate" hidden></p>', here, section)
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
-        said = newtab.split('?.private === "policy") {')[1].split("\n  }\n")[0]
-        self.assertIn('getElementById("firstrun-filter-private")', said)
-        self.assertIn('note.dataset.follows = "filter";', said)
-        self.assertIn('note.hidden = fact("filter").dataset.level !== "ok";', said)
+        reading = newtab.split("async function readFilter(")[1].split("\n}\n")[0]
+        self.assertIn("filterPrivate = filter.private;\n  notePrivate();", reading)
+        drawn = newtab.split("async function firstRun()")[1]
+        facts = drawn.split('getElementById("firstrun-facts").replaceChildren(')[1].split("const band")[0]
+        self.assertIn("notePrivate();", facts)
+        summary = drawn.split("async function fillSummary()")[1].split('getElementById("firstrun-start")')[0]
+        self.assertIn("notePrivate();", summary.split('getElementById("firstrun-summary").replaceChildren(')[1])
 
     def test_both_languages_say_where_it_is_turned_off(self):
         words = {
