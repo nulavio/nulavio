@@ -1042,9 +1042,11 @@ const MESSAGES = {
   err_not_found: "Not found.",
   err_unexpected: "Something went wrong.",
 };
+const localize = key => MESSAGES[key] ?? "";
 // pending: appendNotification waits before it inserts the bar, as the engine's does for a window's first bar (it
-// defines the bar's element then, toolkit/content/widgets/notificationbox.js).
-function fakeWindow({ pending = false } = {}) {
+// defines the bar's element then, toolkit/content/widgets/notificationbox.js). gate: it waits for that promise, which
+// the case resolves once it has changed what it needed meanwhile (#1167).
+function fakeWindow({ pending = false, gate = null } = {}) {
   const bars = [];
   const box = {
     PRIORITY_WARNING_MEDIUM: 6,
@@ -1053,20 +1055,60 @@ function fakeWindow({ pending = false } = {}) {
       if (pending) {
         await new Promise(resolve => setTimeout(resolve, 5));
       }
+      if (gate) {
+        await gate;
+      }
       bars.push({ value, label, priority, buttons: buttons ?? null, closed: false, close() { this.closed = true; } });
     },
   };
   return { closed: false, gNotificationBox: box, bars };
+}
+const barsOf = win => win.bars.map(({ label, closed }) => ({ label, closed }));
+// The bridge's lookup of the menu's tab (tabManager.get(tabId, null)), which the module asks when the bar is about to be
+// shown (#1167): `answers` plays it call by call, a window for a tab in it, undefined while a tab being moved to a new
+// window has no wrapper yet (that window has not adopted it, the engine's gBrowserInit.isAdoptingTab), null for a tab
+// closed meanwhile; the last answer repeats, and a case may change them while the refusal waits. `asked` counts calls.
+function tabLookup(answers) {
+  const lookup = () => {
+    const answer = answers[Math.min(lookup.asked++, answers.length - 1)];
+    return answer ? { window: answer } : answer;
+  };
+  lookup.asked = 0;
+  return lookup;
+}
+// The bridge's showRefusal (experiments/routing/parent.js): the menu's tab and the code; the module looks the tab up.
+const refuse = (lookup, code, ask = localize) => NulavioRouting.showRefusal(lookup, code, ask);
+// The module's timers and clock (#1167): its time limit is read from ChromeUtils.now, and each of its timers fires at
+// once here and moves the clock by `step` ms, its own delay when unset, more for a main thread that stalled meanwhile.
+// `slept` sums the delays the module asked for.
+const clock = { now: 1e6 };
+ChromeUtils.now = () => clock.now;
+async function withTimers(step, run) {
+  const factory = Cc["@mozilla.org/timer;1"];
+  const createInstance = factory.createInstance;
+  const timers = { slept: 0 };
+  factory.createInstance = () => ({
+    initWithCallback(callback, ms) {
+      timers.slept += ms;
+      clock.now += step ?? ms;
+      setTimeout(callback, 0);
+    },
+  });
+  try {
+    return await run(timers);
+  } finally {
+    factory.createInstance = createInstance;
+  }
 }
 async function shownRefusal(codes, win = fakeWindow()) {
   if (typeof NulavioRouting.showRefusal !== "function") {
     return { missing: true }; // before #1067: the other cases still run
   }
   const asked = [];
-  const localize = key => (asked.push(key), MESSAGES[key] ?? "");
+  const ask = key => (asked.push(key), localize(key));
   const answers = [];
   for (const code of codes) {
-    answers.push(await NulavioRouting.showRefusal(win, code, localize));
+    answers.push(await refuse(() => ({ window: win }), code, ask));
   }
   const bars = (win?.bars ?? []).map(({ value, label, priority, buttons, closed }) => ({ value, label, priority, buttons, closed }));
   return { answers, asked, bars };
@@ -1077,41 +1119,71 @@ async function overlappingRefusals(codes) {
     return { missing: true };
   }
   const win = fakeWindow({ pending: true });
-  const localize = key => MESSAGES[key] ?? "";
-  const answers = await Promise.all(codes.map(code => NulavioRouting.showRefusal(win, code, localize)));
-  const bars = win.bars.map(({ label, closed }) => ({ label, closed }));
-  return { answers, bars };
+  const answers = await Promise.all(codes.map(code => refuse(() => ({ window: win }), code)));
+  return { answers, bars: barsOf(win) };
 }
-// The bridge's lookup of the menu's tab (tabManager.get(tabId, null)), as NulavioRouting.tabWindow asks it (OCR review of
-// #1133, round 2): `answers` plays it call by call, undefined while a tab being moved to a new window has no wrapper
-// yet (that window has not adopted it), null for a tab closed meanwhile; the last answer repeats. The module's sleep
-// fires at once here, so a lookup that never settles still ends.
-async function refusalForTab(answers) {
-  if (typeof NulavioRouting.tabWindow !== "function") {
+// One refusal whose tab is looked up as `answers` plays it (OCR review of #1133, round 2), the clock moved by `step`
+// at each of the module's timers (#1167).
+async function refusalForTab(answers, step) {
+  if (typeof NulavioRouting.showRefusal !== "function") {
     return { missing: true };
   }
-  const factory = Cc["@mozilla.org/timer;1"];
-  const createInstance = factory.createInstance;
-  let slept = 0;
-  factory.createInstance = () => ({
-    initWithCallback(callback, ms) {
-      slept += ms;
-      setTimeout(callback, 0);
-    },
-  });
-  let lookups = 0;
-  try {
+  return withTimers(step, async timers => {
     const win = fakeWindow();
-    const lookup = () => {
-      const answer = answers[Math.min(lookups++, answers.length - 1)];
-      return answer === "tab" ? { window: win } : answer;
-    };
-    const localize = key => MESSAGES[key] ?? "";
-    const shown = await NulavioRouting.showRefusal(await NulavioRouting.tabWindow(lookup), "migrating", localize);
-    return { shown, lookups, slept, bars: win.bars.map(({ label, closed }) => ({ label, closed })) };
-  } finally {
-    factory.createInstance = createInstance;
+    const lookup = tabLookup(answers.map(answer => (answer === "tab" ? win : answer)));
+    const shown = await refuse(lookup, "migrating");
+    return { shown, lookups: lookup.asked, slept: timers.slept, bars: barsOf(win) };
+  });
+}
+// #1167: a second refusal from the same tab comes while the first one's bar is on its way (the engine's
+// appendNotification waits before a window's first bar), and the tab is closed or moved to another window meanwhile.
+async function queuedBehindAnother(change) {
+  let release;
+  const first = fakeWindow({ gate: new Promise(resolve => (release = resolve)) });
+  const second = fakeWindow();
+  const answers = [first];
+  const shown = Promise.all([refuse(tabLookup([first]), "migrating"), refuse(tabLookup(answers), "agent-route")]);
+  await flush(); // the first bar is being appended
+  answers[0] = change === "closed" ? null : second;
+  release();
+  return { shown: await shown, first: barsOf(first), second: barsOf(second) };
+}
+// #1167: two refusals from one tab, the older waiting for the tab's window (`older`, as tabLookup plays it) while the
+// newer one's lookup answers at once.
+async function olderLookupWaits(older) {
+  return withTimers(undefined, async () => {
+    const win = fakeWindow();
+    const shown = await Promise.all([
+      refuse(tabLookup(older.map(answer => (answer === "tab" ? win : answer))), "migrating"),
+      refuse(tabLookup([win]), "agent-route"),
+    ]);
+    return { shown, bars: barsOf(win) };
+  });
+}
+// What a refusal's promise has come to after `turns` turns of the event loop (no real time): "pending" if nothing yet.
+async function settledAfter(promise, turns) {
+  let state = "pending";
+  promise.then(
+    value => (state = value),
+    e => (state = `error: ${e?.message}`),
+  );
+  for (let turn = 0; turn < turns; turn++) {
+    await flush();
   }
+  return state;
+}
+// #1167: one queue for the refusals of every window. A bar whose append fails, or never ends (the engine waits for the
+// bar's element to be defined before a window's first bar, and a window that goes away meanwhile may never answer),
+// does not hold back a later refusal in another window.
+async function afterABrokenBar(append) {
+  return withTimers(undefined, async () => {
+    const broken = fakeWindow();
+    broken.gNotificationBox.appendNotification = append;
+    const other = fakeWindow();
+    const first = refuse(() => ({ window: broken }), "migrating");
+    const second = refuse(() => ({ window: other }), "agent-route");
+    return { first: await settledAfter(first, 5), second: await settledAfter(second, 5), bars: barsOf(other) };
+  });
 }
 results.refusal = {
   migrating: await shownRefusal(["migrating"]),
@@ -1130,6 +1202,17 @@ results.refusal = {
   tab_moving: await refusalForTab([undefined, undefined, "tab"]),
   tab_closed: await refusalForTab([null]),
   tab_never_settles: await refusalForTab([undefined]),
+  // #1167: the main thread stalls, so each timer fires a second or six after it was due.
+  tab_never_settles_slowly: await refusalForTab([undefined], 1000),
+  tab_settles_after_the_limit: await refusalForTab([undefined, "tab"], 6000),
+  queued_tab_closed: await queuedBehindAnother("closed"),
+  queued_tab_moved: await queuedBehindAnother("moved"),
+  older_lookup_waits: await olderLookupWaits([undefined, undefined, "tab"]),
+  older_lookup_never_settles: await olderLookupWaits([undefined]),
+  after_a_failed_bar: await afterABrokenBar(async () => {
+    throw new Error("the window went away");
+  }),
+  after_a_bar_that_never_ends: await afterABrokenBar(() => new Promise(() => {})),
 };
 
 process.stdout.write(JSON.stringify(results));
