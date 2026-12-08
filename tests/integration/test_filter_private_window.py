@@ -10,8 +10,9 @@ that, so that it fails if the policy drops `private_browsing`:
   Add-ons page, and the Shell's reading (`NulavioPrivacy.filter()`, `private`) says "policy";
 - `test_02`: once a normal window is filtered, a private window is filtered too: the image the default lists block
   by its address (`/adbanners/*`, as `test_engine_slice.py` 08) never reaches the local server, the control image does;
-- `test_03`: the first run's welcome lists the content filter among its facts and, under them, the line that says it
-  runs in private windows too and where it is turned off (`firstrunFilterPrivate`).
+- `test_03`: the first run's welcome shows, under its facts, the line that says uBlock Origin runs in private windows
+  too and where it is turned off (`firstrunFilterPrivate`), also when it was drawn before the filter was active and
+  does not list it; a welcome drawn once it is active lists the content filter among its facts, with the line.
 
 It needs the network, as a first start does: the policy downloads uBlock Origin from addons.mozilla.org. When it could
 not be installed the module is skipped and says so, or fails where the run requires the network
@@ -175,7 +176,11 @@ class FilterPrivateWindowTest(unittest.TestCase):
         # before that and does not list the filter's row (test_filter_status, LATE); it may still be loading (#898).
         welcome = harness.wait_until(lambda: (lambda w: w if w and w["line"] == "ok" else None)(self.m.execute(WELCOME)), 120)
         self.assertTrue(welcome, self.m.execute(WELCOME))
-        self.assertTrue(welcome["row"] is None or welcome["row"]["level"] == "ok", welcome)
+        self.assertEqual(welcome["note"], {"text": said, "shown": True}, welcome)
+        if welcome["row"] is None:  # drawn while the filter still loaded: a new tab draws it again, now with the row
+            self.m.navigate(self.m.chrome(NEWTAB))
+            welcome = harness.wait_until(lambda: self.m.execute(WELCOME), 20)
+        self.assertEqual(welcome["row"] and welcome["row"]["level"], "ok", welcome)
         self.assertEqual(welcome["note"], {"text": said, "shown": True}, welcome)
 
 
