@@ -610,18 +610,28 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         of its own ("staging-unproven"), whose words say to keep both folders. The pages word it in both languages, the
         unlock page offers the recovery guide for it as for "staging-refused", and a new key refused with it is said
         as refused before anything was made."""
+        # #1192: and a third, a folder there beside a profile folder that is a file, a link or another user's
+        # ("profile-folder-refused"), whose words name that folder: its own words, the guide, and a new key refused
+        # with it is refused before anything was made, as for the other two.
+        codes = ("staging-refused", "staging-unproven", "profile-folder-refused")
         for name in ("en", "pt_BR"):
             with self.subTest(locale=name):
                 messages = locale(name)
-                for key in ("err_staging_refused", "err_staging_unproven"):
-                    self.assertIn(key, messages)
+                for code in codes:
+                    self.assertIn(f"err_{code.replace('-', '_')}", messages)
         unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
-        self.assertIn('guide.hidden = !["staging-refused", "staging-unproven"].includes(error?.message ?? error);', unlock)
+        guided = '["staging-refused", "staging-unproven", "profile-folder-refused"]'
+        self.assertIn(f"guide.hidden = !{guided}.includes(error?.message ?? error);", unlock)
         methods = (SHELL / "vault" / "methods.js").read_text(encoding="utf-8")
         start = methods.index("const REFUSED_BEFORE")
         refused = methods[start : methods.index("]);", start)]
-        for code in ("staging-refused", "staging-unproven"):
+        for code in codes:
             self.assertIn(f'"{code}"', refused)
+        # The chooser's notice for it, and its headline among the words the chooser loads.
+        chooser = (SHELL / "chooser" / "chooser.mjs").read_text(encoding="utf-8")
+        ids = chooser[chooser.index("const IDS = [") :]
+        self.assertIn('"profile-folder-refused-headline"', ids[: ids.index("];")])
+        self.assertIn('e?.code === "profile-folder-refused"', chooser)
 
     def test_the_unlock_page_says_why_its_open_button_was_refused(self):
         """#1043 review, round 3: the "Open" button of a profile that is not locked only followed a success, so a
@@ -1735,9 +1745,10 @@ class RequestPageRemovedTest(unittest.TestCase):
 
 @requires_node
 class RequestWatcherTest(unittest.TestCase):
-    """#850 and #863: the Shell's request watcher (NulavioAI.sys.mjs, its poll) opens no page for a request whose
-    time has passed or that cannot be read, and removes its files; a request that ends between the watcher's listing
-    and its claim leaves no marker and no page. Run under Node against an in-memory request folder
+    """#850, #863 and #838: the Shell's request watcher (NulavioAI.sys.mjs, its poll) opens no page for a request
+    whose time has passed or that cannot be read, and removes its files; a request that ends between the watcher's
+    listing and its claim leaves no marker and no page; one that ends before the claim gets no marker at all; one the
+    bridge has not published yet is left alone. Run under Node against an in-memory request folder
     (tests/lib/ai_request_poll_driver.mjs)."""
 
     @classmethod
@@ -1760,6 +1771,12 @@ class RequestWatcherTest(unittest.TestCase):
 
     def test_a_request_removed_at_the_claim_leaves_no_marker_and_no_page(self):
         self.assertEqual(self.out["removed_at_claim"], {"opened": [], "left": []})
+
+    def test_a_request_removed_before_the_claim_gets_no_marker_and_no_page(self):
+        self.assertEqual(self.out["removed_after_read"], {"opened": [], "left": [], "claims": 0})
+
+    def test_a_request_not_published_yet_is_left_to_its_bridge(self):
+        self.assertEqual(self.out["unpublished"], {"opened": [], "left": ["1111111111111111.tmp"], "claims": 0})
 
     def test_a_file_that_is_not_a_request_is_left_alone(self):
         self.assertEqual(self.out["foreign"], {"opened": [], "left": ["notes.json"]})
