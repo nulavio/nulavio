@@ -2020,6 +2020,98 @@ class KeyringTest(VaultTestCase):
         self.assertIn(("vault.rekey-not-carried", {"method": "os-keyring", "code": "keyring-store-failed"}), events)
         self.assertEqual(len(self.items()), 1)  # the old item: it opens nothing with the new key file
 
+    def test_a_new_keys_keyring_left_line_names_the_item_it_left(self):
+        # #1339: vault.rekey-keyring-left logged the code only, so nothing said which "Nulavio profile key" item a new
+        # key left: the old one once the new key is in place (`after`), or the new one when the new key is undone
+        # (`undo`). It now names the item's nulavio-envelope, as vault.keyring-left does (#1323).
+        from nulavio_launcher.vault import profiles
+
+        old, _, _ = self.new_vault()
+        was = add_os_keyring(old, self.keyring_that(), label="computer login")
+        old = self.reopen(old)
+        old.unlock_password(PASSWORD)
+        new = Vault.create(self.dir / "new.json", old.profile_id)
+        stuck = self.keyring_that(clear="refuse")
+        _carried, _dropped, undo, after = profiles._carry(old, new, "password", PASSWORD, stuck)
+        made = new.envelopes("os-keyring")[0]
+        for steps, envelope in ((after, was.id), (undo, made.id)):
+            with self.subTest(envelope=envelope):
+                events, logged = self.events()
+                with logged:
+                    profiles._each(steps)
+                self.assertEqual(events, [("vault.rekey-keyring-left", {"code": "keyring-clear-failed", "envelope": envelope})])
+        self.assertEqual(len(self.items()), 2)  # both still there: what the lines name
+
+
+# #1339: a computer-login envelope that only vault.json.bak holds (a save of add-keyring that failed between its two
+# writes) is found before the next save, so its key can be taken back once that save has rewritten the copy. Only a
+# copy of this profile, newer than the key file, whose MAC checks under the profile's key, is read.
+class KeyringOnlyInBackupTest(VaultTestCase):
+    def half_saved(self, name: str = "vault.json") -> tuple[Vault, str]:
+        """A saved vault and the id of a computer-login envelope only its .bak holds; the vault is unlocked."""
+        vault, _, _ = self.new_vault(name)
+        vault.save()
+        before = vault.path.read_bytes()
+        env = vault._add("os-keyring", os.urandom(32), {"attributes": keyring_attributes(vault.profile_id, "x")})
+        vault.save()
+        vault.path.write_bytes(before)  # the save that failed at vault.json's replace
+        vault.lock()
+        vault = Vault.load(vault.path)
+        vault.unlock_password(PASSWORD)
+        return vault, env.id
+
+    def backup(self, vault: Vault) -> Path:
+        return vault.path.with_suffix(".json.bak")
+
+    def test_the_envelope_only_the_copy_holds_is_found(self):
+        vault, envelope = self.half_saved()
+        self.assertEqual(vault.keyring_only_in_backup(), [envelope])
+        vault.save()  # the copy rewritten: it holds it no more
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+
+    def test_a_copy_that_is_not_this_profiles_own_newer_one_gives_nothing(self):
+        # (the change, and whether the copy is signed again under the profile's key, so that only the change counts)
+        cases = {
+            "changed outside Nulavio": (lambda meta, vault: meta["envelopes"][-1].update(label="forged"), False),
+            "no MAC": (lambda meta, vault: meta.pop("mac"), False),
+            "another profile": (lambda meta, vault: meta.update(profile_id="other"), True),
+            "not newer": (lambda meta, vault: meta.update(generation=vault.meta["generation"]), True),
+            "damaged": (lambda meta, vault: meta.update(envelopes="none"), True),
+        }
+        for n, (name, (change, signed)) in enumerate(cases.items()):
+            with self.subTest(name=name):
+                vault, _ = self.half_saved(f"case-{n}.json")
+                meta = json.loads(self.backup(vault).read_text())
+                change(meta, vault)
+                if signed:
+                    copy = Vault(self.backup(vault), meta)
+                    copy.dek = vault.dek
+                    meta["mac"] = b64e(copy._mac())
+                self.backup(vault).write_text(json.dumps(meta))
+                self.assertEqual(vault.keyring_only_in_backup(), [])
+        self.backup(vault).write_text("{")
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+        self.backup(vault).unlink()
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+
+    def test_an_envelope_the_key_file_holds_or_of_another_method_is_not_given(self):
+        vault, envelope = self.half_saved()
+        vault.meta["envelopes"].append(next(e for e in json.loads(self.backup(vault).read_text())["envelopes"]
+                                            if e["id"] == envelope))  # fmt: skip
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+        vault.meta["envelopes"].pop()
+        meta = json.loads(self.backup(vault).read_text())
+        password = next(e["id"] for e in meta["envelopes"] if e["method"] == "password")
+        vault.meta["envelopes"] = [e for e in vault.meta["envelopes"] if e["id"] != password]  # in memory only
+        self.assertEqual(vault.keyring_only_in_backup(), [envelope])  # never the password's
+
+    def test_it_needs_the_profiles_key(self):
+        vault, _ = self.half_saved()
+        vault.lock()
+        with self.assertRaises(VaultError) as ctx:
+            vault.keyring_only_in_backup()
+        self.assertEqual(ctx.exception.code, "locked")
+
 
 # #1303: `nulavio vault` prints `code: detail` for a code with no MESSAGES entry; a detail read from the key file or
 # from secret-tool is said in one line of printable characters, as #1140 says a folder's name.
