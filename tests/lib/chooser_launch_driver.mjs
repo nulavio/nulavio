@@ -37,6 +37,9 @@ const state = {
   at: null,
   twin: [],
   unreadable: false,
+  unlock: null,
+  beneath: [],
+  leftOpen: [],
 };
 
 // -- a document just large enough for the chooser's dialogs ------------------------------------------------------
@@ -91,7 +94,10 @@ class Node {
     this.listeners.set(type, (this.listeners.get(type) ?? []).filter(l => l !== listener));
   }
   click() {
-    for (const listener of this.listeners.get("click") ?? []) {
+    this.dispatch("click");
+  }
+  dispatch(type) {
+    for (const listener of this.listeners.get(type) ?? []) {
       listener({ preventDefault() {} });
     }
   }
@@ -136,13 +142,17 @@ function makeDocument() {
   document.body = new Node("body");
   document.append(document.head, document.body);
   document.createElement = tag => new Node(tag);
-  // A dialog shown: recorded, then its cancel button pressed (the person goes back), so beforeLaunch can answer.
+  // A dialog shown: recorded, then its cancel button pressed (the person goes back), so beforeLaunch can answer. With
+  // `unlock` set for the case, the unlock step's password is sent instead (#1132): what the helper's `unlock` then
+  // does is that stand-in's; a step still up after it is recorded (leftOpen) and then cancelled. beneath: for each
+  // dialog shown, the headlines of the dialogs still in the document then.
   // described: its first status line's text, and its accessible description as aria-describedby gives it, each id
   // in it read from the document (#1146); ids that name no element, or more than one, are kept as they are.
   const append = document.body.append.bind(document.body);
   document.body.append = (...nodes) => {
     append(...nodes);
     for (const dialog of nodes) {
+      state.beneath.push(document.body.children.filter(node => node !== dialog).map(node => node.querySelector("h2")?.textContent ?? null));
       const password = Boolean(dialog.querySelector("#nulavio-unlock-password"));
       state.dialogs.push({ headline: dialog.querySelector("h2")?.textContent ?? null, password });
       const ids = (dialog.getAttribute("aria-describedby") ?? "").split(" ").filter(Boolean);
@@ -153,6 +163,19 @@ function makeDocument() {
         status: [...dialog.all()].find(node => node.getAttribute("role") === "status")?.textContent ?? null,
         description: ids.length ? found.map((nodes, i) => (nodes.length === 1 ? nodes[0].textContent : `<${ids[i]}: ${nodes.length}>`)).join(" ") : null,
       });
+      if (password && state.unlock) {
+        setTimeout(() => {
+          dialog.querySelector("#nulavio-unlock-password").value = "a password";
+          dialog.querySelector("#nulavio-unlock-password-form").dispatch("submit");
+          setTimeout(() => {
+            if (document.body.children.includes(dialog)) {
+              state.leftOpen.push(dialog.querySelector("h2")?.textContent ?? null);
+              dialog.querySelector("#nulavio-unlock-cancel")?.click();
+            }
+          }, 0);
+        }, 0);
+        continue;
+      }
       setTimeout(() => dialog.querySelector("#nulavio-unlock-cancel")?.click(), 0);
     }
   };
@@ -176,6 +199,9 @@ const modules = {
       }
       if (request.op === "status") {
         return { encrypted: true, locked: true, methods: [{ method: "password" }, { method: "recovery-code" }] };
+      }
+      if (request.op === "unlock" && state.unlock) {
+        return state.unlock();
       }
       throw Object.assign(new Error("not here"), { code: "helper-failed" });
     },
@@ -526,8 +552,10 @@ async function launch({
   path = PATH,
   twin = [],
   unreadable = false,
+  unlock = null,
 } = {}) {
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
+  Object.assign(state, { unlock, beneath: [], leftOpen: [] });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -576,6 +604,8 @@ async function launch({
     formatted: state.formatted,
     logged: state.logged,
     staged: state.files.has(staging()),
+    beneath: state.beneath,
+    leftOpen: state.leftOpen,
   };
 }
 
@@ -631,6 +661,17 @@ const cases = {
   locked: () => launch({ lock: "locked" }),
   // The helper's `status` finds no profile there any more (deleted after the window opened): "gone" (#1146).
   locked_gone: () => launch({ lock: "locked", settle: () => { throw Object.assign(new Error("gone"), { code: "not-found" }); } }),
+  // #1132: a locked profile whose `status` the helper refuses at the staging path, an entry that came after the
+  // chooser's own look (a restore writing it meanwhile): the notice of that code, as for one the chooser saw itself.
+  locked_staging_refused: () => launch({ lock: "locked", settle: notAProtections }),
+  locked_staging_unproven: () => launch({ lock: "locked", settle: unproven }),
+  locked_profile_folder_refused: () => launch({ lock: "locked", settle: profileFolderRefused }),
+  // ...and its unlock step's `unlock`, refused so while the step is up: the notice replaces the step.
+  unlock_staging_refused: () => launch({ lock: "locked", unlock: notAProtections }),
+  unlock_staging_unproven: () => launch({ lock: "locked", unlock: unproven }),
+  unlock_profile_folder_refused: () => launch({ lock: "locked", unlock: profileFolderRefused }),
+  // Any other refusal of the unlock stays in the step, under its field, as before.
+  unlock_refused_otherwise: () => launch({ lock: "locked", unlock: refused }),
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),
