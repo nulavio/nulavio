@@ -224,6 +224,8 @@ FORMS_FRAMES = 60  # documents of one tab asked directly; the others still carry
 # adds nothing, and the call is checked after its question, as before. A link's host is looked up within it too
 # (Bridge._lookup): a lookup the budget cuts short adds nothing, one cut short by LOCAL_LOOKUP_TIMEOUT counts as local.
 LOOK_SECONDS = 5.0
+# The refusals of a session held meanwhile (_held, decide()): stopped, revoked, re-keyed, paused.
+HELD = frozenset({"stopped", "revoked", "key-replaced", "paused"})
 READING = "while the page was read"  # still_at's `during` after a read of the page, as opposed to a question (#764)
 LOCAL_HOST_TTL = 60.0  # seconds a name's answer (local or not) is kept for the requests that follow
 LOCAL_HOSTS_KEPT = 2048  # names whose answer is kept; the older half goes when it is full
@@ -1903,8 +1905,9 @@ class Bridge:
         data = {"tab": tab, "profile": owner or "AI Workspace"}
         if url:
             bidi.command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"}, timeout=60, cancel=cancel)
-            checked_at, sent = self._arrived(tab, checked, cancel)
-            data.update(self._landed(tab, checked_at, cancel, _done("The tab was opened and the navigation", sent)))
+            what = "The tab was opened and the navigation"
+            checked_at, sent = self._arrived(tab, checked, cancel, what)
+            data.update(self._landed(tab, checked_at, cancel, _done(what, sent)))
         else:
             data.update(url=self._url_of(tab, cancel), title=self._title(tab, cancel))
         return self._ok(data, LANDED), url
@@ -1993,17 +1996,24 @@ class Bridge:
         self.elements.pop(tab, None)
         self.bidi(tab).command("browsingContext.navigate", {"context": tab, "url": url, "wait": "complete"},
                             timeout=60, cancel=cancel)  # fmt: skip
-        checked_at, sent = self._arrived(tab, checked, cancel)
-        landed = self._landed(tab, checked_at, cancel, _done("The navigation", sent))
+        what = "The navigation"
+        checked_at, sent = self._arrived(tab, checked, cancel, what)
+        landed = self._landed(tab, checked_at, cancel, _done(what, sent))
         return self._ok({"tab": tab, **landed}, LANDED), url
 
-    def _arrived(self, tab: str, checked: list[str], cancel) -> tuple[str, bool]:
+    def _arrived(self, tab: str, checked: list[str], cancel, what: str) -> tuple[str, bool]:
         """After a navigation: where a redirect took the tab is checked as if it had been asked for,
         and a form the new page sent by itself as it loaded is settled like any other. Where that
         form lands is checked the same way, a few times over (a chain of posted forms: four are
         sent, and where the fourth lands is checked like the others). Returns the address checked
         last, which is what the call may describe (_landed), and whether a form was let go, which a
-        refusal at that description says (_done)."""
+        refusal at that description says (_done).
+
+        Every refusal here names the tab (tab_new's result was the only place its id was given). A call stopped, paused,
+        revoked or re-keyed during these checks (the lookup of where the tab went, _go_on around it) gets its own
+        refusal, which then also says what was done, as _hidden_after's does (#1315): the navigation, and a form let go
+        on the way; an agent that read only the refusal would otherwise navigate again. `what`: the action, as _done
+        takes it ("The navigation", or "The tab was opened and the navigation")."""
         sent = False
         try:
             for more in (True, True, True, True, False):
@@ -2016,6 +2026,8 @@ class Bridge:
                     return final, sent
                 sent = True
         except Denied as denied:
+            if not denied.detail and denied.decision.reason in HELD:
+                denied.detail = f"{_done(what, sent)}; where it left the tab is not described."
             denied.detail = f"{denied.detail} The tab is {tab}.".strip()
             raise
         except ToolError as refused:
