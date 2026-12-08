@@ -5648,22 +5648,42 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertEqual(json.loads(out.getvalue()), listing)
 
     def test_nulavio_run_says_a_refused_profile_folder_in_its_own_words(self):
-        # #1192, end to end: a folder of the user's at P.plaintext-migrating beside a file at P, through `nulavio run`'s
-        # own look (profiles.is_encrypted, as in #1131's test) and `nulavio vault status --path`: the words name P.
-        prof = profile.create("filed")
-        staging = self.staging(prof.path)
-        os.rename(prof.path, staging)
-        prof.path.write_text(MARKER)
-        said = "nulavio: " + vault_cli.staging_refused(staging, "a file", "profile-folder-refused")
-        with self.assertRaises(storage.UnsafeStaging) as ctx:
-            profiles.is_encrypted(profile.Profile(name="filed", path=prof.path))
-        self.assertEqual((ctx.exception.code, ctx.exception.what), ("profile-folder-refused", "a file"))
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=str(prof.path), json=False))
-        self.assertEqual((code, stderr.getvalue()), (1, f"{said}\n"))
-        self.assertEqual(prof.path.read_text(), MARKER)
-        self.assertTrue(staging.is_dir())
+        # #1192, end to end: a folder of the user's at P.plaintext-migrating beside a file or a link at P, through
+        # `nulavio run` (which starts nothing) and `nulavio vault status --path`: the words name P and what it is.
+        from nulavio_launcher import cli as launcher_cli
+
+        for kind, what in (("file", "a file"), ("link", "a link")):
+            with self.subTest(kind):
+                name = f"odd{kind}"
+                prof = profile.create(name)
+                staging = self.staging(prof.path)
+                os.rename(prof.path, staging)
+                elsewhere = self.tmp / f"elsewhere-{kind}"
+                if kind == "file":
+                    prof.path.write_text(MARKER)
+                else:
+                    elsewhere.mkdir(mode=0o700)
+                    (elsewhere / "prefs.js").write_text(MARKER)
+                    prof.path.symlink_to(elsewhere)
+                said = "nulavio: " + vault_cli.staging_refused(staging, what, "profile-folder-refused")
+                stderr = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, self.fake_engine()),
+                    mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = launcher_cli.main(["run", "--profile", name])
+                self.assertEqual((code, run.call_count, stderr.getvalue()), (1, 0, f"{said}\n"))
+                if kind == "file":  # --path resolves a link to the folder it leads to, as on main
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=str(prof.path), json=False))
+                    self.assertEqual((code, stderr.getvalue()), (1, f"{said}\n"))
+                    self.assertEqual(prof.path.read_text(), MARKER)
+                else:
+                    self.assertTrue(prof.path.is_symlink())
+                    self.assertEqual(sorted(p.name for p in elsewhere.iterdir()), ["prefs.js"])
+                self.assertTrue(staging.is_dir())
 
     def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):
         # #1121 review: an entry put at P.plaintext-migrating between `nulavio run`'s first look and the keyring's
