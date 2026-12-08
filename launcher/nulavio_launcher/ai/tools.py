@@ -1772,7 +1772,7 @@ class Bridge:
                 denied.detail = elsewhere + "."
                 raise
             except ToolError as refused:
-                raise ToolError(f"{elsewhere} ({refused})") from None
+                raise ToolError(f"{elsewhere} ({refused}).") from None
         allowed = self._may_submit()
         waited = False
         # Not already allowed for this site in this call (a submit button, submit=true, an earlier form).
