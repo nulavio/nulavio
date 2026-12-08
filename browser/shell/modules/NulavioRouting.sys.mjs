@@ -236,8 +236,25 @@ class NulavioRoutingClass {
 
   async #writeRules(rules) {
     // A rule without a destination path (a "stay" rule, or one made before #1105) is stored as before: no field.
-    Services.prefs.setStringPref(RULES_PREF, JSON.stringify(rules.map(r => (r.profilePath ? r : withoutPath(r)))));
-    await this.#share(RULES_PREF);
+    const before = Services.prefs.prefHasUserValue(RULES_PREF) ? Services.prefs.getStringPref(RULES_PREF) : null;
+    const written = JSON.stringify(rules.map(r => (r.profilePath ? r : withoutPath(r))));
+    Services.prefs.setStringPref(RULES_PREF, written);
+    try {
+      await this.#share(RULES_PREF);
+    } catch (e) {
+      // #1170: rules the group did not get are not kept here either. The caller hears that nothing was saved (the ask
+      // page's "Remember", Settings), so this profile goes on with the rules it had, as the other profiles do. Only
+      // while the pref still holds what was written here: an edit made meanwhile (in this profile, or one the group
+      // brought in) is not overwritten.
+      if (Services.prefs.getStringPref(RULES_PREF, "") === written) {
+        if (before === null) {
+          Services.prefs.clearUserPref(RULES_PREF);
+        } else {
+          Services.prefs.setStringPref(RULES_PREF, before);
+        }
+      }
+      throw e;
+    }
   }
 
   #requireProfiles() {
