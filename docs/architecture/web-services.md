@@ -24,7 +24,7 @@ Nothing until the click on an item that names the service. Then:
 | Service | Receives | How |
 |---|---|---|
 | A translation service, on a selection | The selected text (cut at 5,000 characters) and the target language | In the address of a new tab. DeepL and LibreTranslate put the text in the fragment (after `#`), which the browser does not send in the request; their page reads it there |
-| A translation service, on a page | The page's address without its fragment (the part after `#`, which never goes to the page's own server and may hold a key or a token), and the target language | In the address of a new tab; the service then fetches the page itself |
+| A translation service, on a page | The address of the page the menu was opened on, without its fragment (the part after `#`, which never goes to the page's own server and may hold a key or a token), and the target language; nothing if the tab has moved to another page since (#1176) | In the address of a new tab; the service then fetches the page itself |
 
 A service that fetches an address is never offered one it should not fetch: not an address on this computer
 (`localhost`, loopback), a private, shared, link-local, site-local, multicast, documentation, benchmarking or
