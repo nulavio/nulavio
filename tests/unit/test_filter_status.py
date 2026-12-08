@@ -427,12 +427,19 @@ class FilterLineTest(unittest.TestCase):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         facts = newtab.split('getElementById("firstrun-facts").replaceChildren(')[1].split("firstrunNothingSent")[0]
         self.assertIn('"data-fact": key', facts)
-        # #1275: the private-window line is listed only under the filter's row, only when the engine says the policy
-        # grants it, and it follows that row (show()).
-        self.assertIn('key === "filter" && filterPrivate', facts)
-        self.assertIn('"data-follows": key', facts)
-        self.assertIn('t("firstrunFilterPrivate")', facts)
-        self.assertIn('?.private === "policy"', newtab.split("const filterPrivate =")[1].split("\n")[0])
+
+    def test_the_private_windows_line_is_there_only_when_the_policy_grants_it(self):
+        # #1275: hidden in the page; the welcome shows it only when the engine says the build's policy grants uBlock
+        # Origin private windows, and then it follows the content filter's line (show()). Not one of the marked facts.
+        html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
+        welcome = html.split('id="firstrun-welcome"')[1].split("</section>")[0]
+        self.assertIn('<p class="hint" id="firstrun-filter-private" data-i18n="firstrunFilterPrivate" hidden></p>', welcome)
+        self.assertNotIn("data-follows", welcome, "it follows the line only once the engine said so")
+        newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
+        said = newtab.split('?.private === "policy") {')[1].split("\n  }\n")[0]
+        self.assertIn('getElementById("firstrun-filter-private")', said)
+        self.assertIn('note.dataset.follows = "filter";', said)
+        self.assertIn('note.hidden = fact("filter").dataset.level !== "ok";', said)
 
     def test_both_languages_say_where_it_is_turned_off(self):
         words = {

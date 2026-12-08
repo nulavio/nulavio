@@ -10,8 +10,8 @@ that, so that it fails if the policy drops `private_browsing`:
   Add-ons page, and the Shell's reading (`NulavioPrivacy.filter()`, `private`) says "policy";
 - `test_02`: once a normal window is filtered, a private window is filtered too: the image the default lists block
   by its address (`/adbanners/*`, as `test_engine_slice.py` 08) never reaches the local server, the control image does;
-- `test_03`: the first run's welcome lists the content filter and, under it, the line that says it runs in private
-  windows too and where it is turned off (`firstrunFilterPrivate`).
+- `test_03`: the first run's welcome lists the content filter among its facts and, under them, the line that says it
+  runs in private windows too and where it is turned off (`firstrunFilterPrivate`).
 
 It needs the network, as a first start does: the policy downloads uBlock Origin from addons.mozilla.org. When it could
 not be installed the module is skipped and says so, or fails where the run requires the network
@@ -62,18 +62,15 @@ if (document.readyState !== "complete" || ![...document.images].every(image => i
 const width = id => document.getElementById(id)?.naturalWidth ?? null;
 return {control: width("control"), ad: width("ad")};
 """
-# The welcome's facts: the content filter's row and the line under it.
+# The welcome: the content filter's row among its facts, and the line under them.
 WELCOME = """
 const welcome = document.getElementById("firstrun-welcome");
 if (!welcome || welcome.hidden || welcome.hasAttribute("data-gated")) return null;
-const items = [...document.querySelectorAll("#firstrun-facts li")];
-const row = items.find(li => li.dataset.fact === "filter");
-const note = document.querySelector('#firstrun-facts [data-follows="filter"]');
+const row = document.querySelector("#firstrun-facts [data-fact=filter]");
+const note = document.getElementById("firstrun-filter-private");
 return {
   row: row ? {level: row.dataset.level, text: row.textContent} : null,
-  note: note && {
-    text: note.textContent, shown: note.checkVisibility(), after_row: items.indexOf(note) === items.indexOf(row) + 1,
-  },
+  note: {text: note.textContent, shown: note.checkVisibility(), follows: note.dataset.follows ?? null},
   line: document.querySelector("#status [data-status=filter]").dataset.level ?? null,
 };
 """
@@ -181,7 +178,7 @@ class FilterPrivateWindowTest(unittest.TestCase):
             self.m.navigate(self.m.chrome(NEWTAB))
             welcome = harness.wait_until(lambda: self.m.execute(WELCOME), 20)
         self.assertEqual(welcome["row"] and welcome["row"]["level"], "ok", welcome)
-        self.assertEqual(welcome["note"], {"text": said, "shown": True, "after_row": True}, welcome)
+        self.assertEqual(welcome["note"], {"text": said, "shown": True, "follows": "filter"}, welcome)
 
 
 if __name__ == "__main__":
