@@ -451,6 +451,8 @@ class KDialogApprover(Approver):
         text = (f"{agent['name']} ({agent['autonomy'].replace('_', ' ')}) wants to: {CAPABILITIES[capability]}"
                 + (f"\non {target}" if target else "") + f"\n{where}"
                 + "\n\nOnly allow this if you asked the agent to do it.")  # fmt: skip
+        if _off(cancel):
+            return "deny"  # cancelled or stopped while the registry was read above: no dialog starts (#838)
         try:
             dialog = subprocess.Popen(
                 [self.executable, "--title", "Nulavio AI Bridge", "--yes-label", "Allow once",
@@ -488,6 +490,8 @@ class BrowserApprover(Approver):
     The bridge writes a request file; a running Nulavio (never the AI Workspace
     itself) marks it seen, shows it, and writes the answer. If no browser
     picks it up quickly, the next approver is asked (the KDE dialog, or no).
+    The file is written as `<id>.tmp`, which no window and no overview picks up,
+    and published as `<id>.json` only after a last check (#838).
     """
 
     def __init__(self, fallback: Approver | None = None, notice: float = 4.0, timeout: float = 120.0, poll: float = 0.2,
@@ -500,7 +504,8 @@ class BrowserApprover(Approver):
             cancel: threading.Event | None = None, key_sha256: str | None = None) -> str | None:  # fmt: skip
         """Denies as soon as the emergency stop is on, the agent is paused or revoked, the calling session's key was
         replaced (#817), or the call was cancelled: the request page then closes as expired, and nothing waits for an
-        answer. One called off already is never written, so the person never sees a request that is moot (#764)."""
+        answer. One called off already is never written, so the person never sees a request that is moot (#764); one
+        called off while it is written is never published, and the assistant's stream is not told of it (#838)."""
         if _called_off(agent["id"], cancel, key_sha256):
             return "deny"
         folder = requests_dir()
@@ -514,10 +519,16 @@ class BrowserApprover(Approver):
                 "expires": (now() + _dt.timedelta(seconds=self.timeout)).isoformat(timespec="seconds")}  # fmt: skip
         if _off(cancel):
             return "deny"  # cancelled or stopped while the registry was read above: still never written (#764)
-        paths.write_private_file(base.with_suffix(".json"), json.dumps(body))
+        # Written where no window looks (#838): a call called off meanwhile (a cancel, the stop, a pause, a revocation,
+        # a new key) is never published, so no window takes it, and no one is told of it.
+        paths.write_private_file(base.with_suffix(".tmp"), json.dumps(body))
         try:
-            if _off(cancel):
-                return "deny"  # called off while it was written: removed below, and no one is told of it
+            if _called_off(agent["id"], cancel, key_sha256) or _off(cancel):
+                return "deny"  # called off while it was written, or cancelled or stopped as the registry was read
+            try:
+                os.replace(base.with_suffix(".tmp"), base.with_suffix(".json"))  # published: windows now see it
+            except FileNotFoundError:
+                return "deny"  # removed by someone else meanwhile: no one is told of a request that is not there
             if self.on_request:
                 self.on_request(body)
             deadline = time.monotonic() + self.notice
@@ -598,9 +609,10 @@ def _take(base: Path) -> str:
 
 
 def _remove_request(base: Path) -> None:
-    """A request's files. The answer first and once more at the end, for one written as the request ended; the
-    acknowledgement last, so an answer_request() that looks late, after the request's file went, still finds it."""
-    for suffix in (".answer", ".json", ".seen", ".answer", ".taken"):
+    """A request's files. One not published yet first (#838); the answer next and once more at the end, for one
+    written as the request ended; the acknowledgement last, so an answer_request() that looks late, after the
+    request's file went, still finds it."""
+    for suffix in (".tmp", ".answer", ".json", ".seen", ".answer", ".taken"):
         base.with_suffix(suffix).unlink(missing_ok=True)
 
 
@@ -665,24 +677,28 @@ def _request_expires(body: object) -> _dt.datetime | None:
 def pending_requests() -> list[dict]:
     """The requests waiting for the person's answer (Settings' overview). A bridge killed before its clean-up leaves
     its request's files (#850): one whose time has passed is left out, and its files are removed once no bridge can
-    be reading them; one that cannot be read, or says no time, is left out and removed at once."""
+    be reading them; one that cannot be read, or says no time, is left out and removed at once. A request its bridge
+    has not published yet (`<id>.tmp`, #838) is never listed, and is removed by the same rules: a bridge killed
+    before it published the request leaves that file."""
     out = []
     current = now()
-    for item in sorted(requests_dir().glob("*.json")):
+    folder = requests_dir()
+    for item in sorted(folder.glob("*.json")) + sorted(folder.glob("*.tmp")):
         if not REQUEST_ID_RE.fullmatch(item.stem):
             continue  # not a request's file: never removed from here
         try:
             body = json.loads(item.read_text())
         except FileNotFoundError:
-            continue  # its bridge removed it meanwhile
+            continue  # its bridge removed it, or published it, meanwhile
         except (OSError, ValueError):
             body = None
         expires = _request_expires(body)
         if expires is not None and current < expires:
-            out.append(body)
+            if item.suffix == ".json":
+                out.append(body)
         elif expires is None or current >= expires + STALE_REQUEST_GRACE:
             with contextlib.suppress(OSError):
-                _remove_request(requests_dir() / item.stem)
+                _remove_request(folder / item.stem)
     return out
 
 
