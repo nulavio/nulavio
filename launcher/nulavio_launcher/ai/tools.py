@@ -502,13 +502,13 @@ class Bridge:
 
     def _go_on(self, capability: str | None = None, checked: list[str] | None = None, *, at: str | None = None) -> None:
         """Before a question, before and after a host is looked up on this computer, after the tab's address is read
-        again before acting (still_at) (#764), and after _forms_settle reads whether a held form may go (#837): what may
-        have changed while the call read the page or the agent record, or waited on the lookup, which watches none of
-        it. A call cancelled meanwhile stops there, as an engine command does (Cancelled), so it asks, looks up and does
-        nothing more; a session stopped, revoked, paused or re-keyed meanwhile is refused there, as require() refuses
-        it. `capability`: what the refusal names, the one the call checks next (by default the tool's own); `checked`:
-        the call's list (by default its own); `at`: the address the next check would have been made at, which the
-        activity record then names."""
+        again before acting (still_at) (#764), and after _forms_settle or _forms_prepare reads whether a held form may
+        go (#837): what may have changed while the call read the page or the agent record, or waited on the lookup,
+        which watches none of it. A call cancelled meanwhile stops there, as an engine command does (Cancelled), so it
+        asks, looks up and does nothing more; a session stopped, revoked, paused or re-keyed meanwhile is refused there,
+        as require() refuses it. `capability`: what the refusal names, the one the call checks next (by default the
+        tool's own); `checked`: the call's list (by default its own); `at`: the address the next check would have been
+        made at, which the activity record then names."""
         try:
             if self._cancel is not None and self._cancel.is_set():
                 raise Cancelled()
@@ -1672,9 +1672,14 @@ class Bridge:
     def _forms_prepare(self, tab: str, cancel) -> None:
         """Before anything the page can observe (a scroll, a focus, a click): its documents hold the
         forms they send, or stop holding once this agent may submit. Documents get the guard when
-        they are created; this covers the ones that were open before."""
+        they are created; this covers the ones that were open before.
+
+        Opening them sends what they hold (a form the page sent after _earlier_forms counted none), so the read of the
+        agent record that allows it is followed by the call's own check (_go_on, #837): a call cancelled, stopped,
+        paused, revoked or re-keyed during it opens nothing and does nothing more."""
         if self._may_submit():
             if self._forms_ever:
+                self._go_on()
                 self._in_frames(tab, FORMS_OPEN_FN, cancel, must=True)
             return
         self._forms_ever = True

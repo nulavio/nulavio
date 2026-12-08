@@ -3147,6 +3147,43 @@ class AuditTest(Home):
                     self.assertIn(f"{what} was done; the form the page then tried to send was not sent.",
                                   result["content"][0]["text"])  # fmt: skip
 
+    def test_a_session_changed_while_the_permission_is_read_before_documents_are_opened_lets_nothing_go(self):
+        # _forms_prepare, with submit_forms allowed: its read of the agent record (_may_submit) is the last before the
+        # documents already open stop holding, and opening them sends what they hold (a form a timer sent after
+        # _earlier_forms counted none). A stop, a pause, a new key, a revocation or a cancel during that read opens
+        # nothing, and nothing else is done.
+        self.addCleanup(registry.set_stopped, False)
+        prepare = tools.Bridge._forms_prepare
+        for name, reason in (("stop", "stopped"), ("pause", "paused"), ("key", "key-replaced"), ("revoke", "revoked"),
+                             ("cancel", None)):  # fmt: skip
+            for tool, args in (self.CLICK, ("type", {"tab": "t1", "element": "e1", "text": "q"})):
+                with self.subTest(name=name, tool=tool):
+                    registry.set_stopped(False)
+                    bridge, steps = self.acting("assisted", registry.Approver(), held=[0, 0])
+                    registry.grant(bridge.agent_id, "submit_forms", "allow")
+                    bridge.key_sha256 = registry.get(bridge.agent_id)["token_sha256"]
+                    cancel, armed = threading.Event(), []
+
+                    def prepares(self_, *a, armed=armed, **k):
+                        armed.append(0)  # the next read of the agent record is the one in _forms_prepare
+                        return prepare(self_, *a, **k)
+
+                    with (
+                        self.changed_in_submit_read(bridge, name, cancel, armed),
+                        mock.patch.object(tools.Bridge, "_forms_prepare", prepares),
+                    ):
+                        result = bridge.call(tool, args, cancel)
+                    self.assertEqual(armed, [], steps)  # that read came, and changed the session
+                    self.assertTrue(result["isError"], result)
+                    # Typing reads its field before the forms are settled; a click reads its element after.
+                    after = {"open", "scroll", "focus", self.INPUT} | ({"inspect"} if tool == "click" else set())
+                    self.assertFalse(after & set(steps), steps)
+                    entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                    if reason is None:
+                        self.assertEqual(entry["outcome"], "error:cancelled")
+                    else:
+                        self.assertEqual((entry["decision"], entry["reason"]), ("deny", reason))
+
     def test_a_links_question_is_not_asked_for_a_tab_that_moved_while_its_host_was_looked_up(self):
         # A click's own check of its link (require_url): the tab went to another site while the link's host was looked
         # up on this computer (it is on it). The link is not asked about for the page the tab left, nothing is left "for
