@@ -6,7 +6,9 @@
 // without what the record and the module say is Nulavio's own. The `checked` cases run the Guard's own start-up check
 // (check(), then the look it asks for) on a fresh Guard, with the record and the engine's other parts stood in for,
 // and something done while that check is still at work (OpenCodeReview on #825). The `launcherSeed` cases run the same
-// check for a setting whose seed came after profiles were in use (#1319, SEEDS_ADDED_LATER). Used by
+// check for a setting whose seed came after profiles were in use (#1319, SEEDS_ADDED_LATER), over two starts: the
+// launcher's write, then the value the engine did not save because the default branch holds it
+// (withoutDefaultInEffect), each with the default branch and the locks of that case. Used by
 // tests/unit/test_fingerprinting_shell.py and tests/unit/test_prefs_and_guard.py; the real engine is exercised by
 // tests/integration/test_guard.py (07).
 //
@@ -19,6 +21,7 @@ const WRITTEN = "nulavio.fingerprinting.overridesWritten";
 const SHARE = "nulavio.fingerprinting.shareAccessibility";
 const TREAT = "security.ssl.treat_unsafe_negotiation_as_broken"; // seeded after profiles were in use (#1319)
 const HTTPS_ONLY = "dom.security.https_only_mode"; // watched and seeded from the start
+const NEW_TAB = "browser.newtabpage.enabled"; // the same, seeded false
 const ACCESSIBILITY = "+CSSPrefersReducedMotion,+CSSPrefersContrast,+CSSPrefersReducedTransparency";
 // The build's default of this start, and an earlier build's, which had one entry fewer.
 const DEFAULT = `+CanvasRandomization,+WebGLRenderInfo,${ACCESSIBILITY},+JSDateTimeUTC`;
@@ -28,8 +31,21 @@ const EARLIER = "+CanvasRandomization,+JSDateTimeUTC";
 // -- stand-ins for what the engine gives the modules ---------------------------------------------------
 
 let user = new Map(); // the profile's own values
-const defaults = new Map([[OVERRIDES, DEFAULT]]);
-const read = (name, fallback) => (user.has(name) ? user.get(name) : defaults.has(name) ? defaults.get(name) : fallback);
+const defaults = new Map([[OVERRIDES, DEFAULT]]); // the default branch
+const locked = new Set(); // settings locked (a policy or autoconfig): the engine gives their default-branch value
+const read = (name, fallback) =>
+  user.has(name) && !locked.has(name) ? user.get(name) : defaults.has(name) ? defaults.get(name) : fallback;
+const typeOf = value => ({ boolean: PREF.PREF_BOOL, number: PREF.PREF_INT, string: PREF.PREF_STRING })[typeof value] ?? PREF.PREF_INVALID;
+/** A default-branch getter: its value, else the fallback given, else the engine's error (a setting without a default). */
+const fromDefault = (name, fallback) => {
+  if (defaults.has(name)) {
+    return defaults.get(name);
+  }
+  if (fallback !== undefined) {
+    return fallback;
+  }
+  throw new Error("NS_ERROR_UNEXPECTED");
+};
 const PREF = { PREF_INVALID: 0, PREF_STRING: 32, PREF_INT: 64, PREF_BOOL: 128 };
 const observers = []; // [domain, observer]: who listens to which prefs
 /** A pref changed in the browser: its observers hear of it, as the engine tells them. */
@@ -79,12 +95,9 @@ globalThis.IOUtils = {
 };
 globalThis.Services = {
   prefs: {
-    prefIsLocked: () => false,
+    prefIsLocked: name => locked.has(name),
     prefHasUserValue: name => user.has(name),
-    getPrefType: name => {
-      const value = read(name, undefined);
-      return { boolean: PREF.PREF_BOOL, number: PREF.PREF_INT, string: PREF.PREF_STRING }[typeof value] ?? PREF.PREF_INVALID;
-    },
+    getPrefType: name => typeOf(read(name, undefined)),
     getChildList: prefix => [...new Set([...user.keys(), ...defaults.keys()])].filter(name => name.startsWith(prefix)),
     getBoolPref: read,
     getIntPref: read,
@@ -92,7 +105,8 @@ globalThis.Services = {
     setBoolPref: (name, value) => user.set(name, Boolean(value)),
     setStringPref: (name, value) => user.set(name, String(value)),
     clearUserPref: name => user.delete(name),
-    getDefaultBranch: () => ({ getStringPref: (name, fallback) => (defaults.has(name) ? defaults.get(name) : fallback) }),
+    // The type is the setting's, as the engine's (a setting with only a user value has one), the value the default's.
+    getDefaultBranch: () => ({ getPrefType: name => typeOf(read(name, undefined)), getBoolPref: fromDefault, getIntPref: fromDefault, getStringPref: fromDefault }),
     addObserver: (domain, observer) => observers.push([domain, observer]),
     removeObserver: (domain, observer) => {
       const at = observers.findIndex(([d, o]) => d === domain && o === observer);
@@ -230,10 +244,25 @@ async function runTimers() {
 }
 
 /** One start through the Guard's own check (OpenCodeReview on #825): the profile as the last session left it, the
-    record of that session (its prefs and the set it kept as Nulavio's own), and `during`, what happens while the check
-    is still at work, after it read the prefs. Gives the check's findings, the record it wrote then, and the record
-    after the look it asked for. */
-async function checked(profile, record, owned, during = null) {
+    record of that session (its prefs and the set it kept as Nulavio's own), `during`, what happens while the check
+    is still at work, after it read the prefs, and `engine`, the default-branch values (`defaults`, besides the
+    fingerprinting set's) and the settings locked (`locked`) for this start only (#1319). Gives the check's findings,
+    the record it wrote then, and the record after the look it asked for. */
+async function checked(profile, record, owned, during = null, engine = {}) {
+  const added = Object.entries(engine.defaults ?? {});
+  for (const [name, value] of added) {
+    defaults.set(name, value);
+  }
+  (engine.locked ?? []).forEach(name => locked.add(name));
+  try {
+    return await checkedOnce(profile, record, owned, during);
+  } finally {
+    added.forEach(([name]) => name !== OVERRIDES && defaults.delete(name));
+    locked.clear();
+  }
+}
+
+async function checkedOnce(profile, record, owned, during) {
   const fresh = new Guard();
   target = fresh;
   timers.length = 0;
@@ -317,13 +346,28 @@ out.filter = {
 };
 // #1319: the source launcher writes a seed the baseline added for a watched setting into a closed profile it ran
 // before, at the first start after the update, where the record has no value for it. Through the Guard's own check.
+const build = { defaults: { [TREAT]: true } }; // the build's distribution.ini
+const seeded = await checked({ [TREAT]: true }, {}, {}, null, build);
 out.launcherSeed = {
   seeds: guard.SEEDS_ADDED_LATER,
-  seeded: await checked({ [TREAT]: true }, {}, {}),
-  // Anything else about that setting is still reported: off where it had no value, turned on from off, taken out.
-  off: await checked({ [TREAT]: false }, {}, {}),
-  fromOff: await checked({ [TREAT]: true }, { [TREAT]: false }, {}),
+  seeded,
+  // The next start: the engine did not save the launcher's value, which equals the default (Preferences.cpp,
+  // UserValueToStringForSaving), so prefs.js has none, the launcher writes nothing ("default" in seed_states), and the
+  // record is the one the start before wrote.
+  dropped: await checked({}, seeded.after.prefs, {}, null, build),
+  // The same for the seeds of watched settings that came with the watch, on a profile the launcher made.
+  droppedFromTheStart: await checked({}, { [HTTPS_ONLY]: true, [NEW_TAB]: false }, {}, null, {
+    defaults: { [HTTPS_ONLY]: true, [NEW_TAB]: false },
+  }),
+  // Anything else about that setting is still reported: off where it had no value, turned on from off, taken out
+  // where the default branch has no value for it or holds off, off after the launcher's write, locked off.
+  off: await checked({ [TREAT]: false }, {}, {}, null, build),
+  fromOff: await checked({ [TREAT]: true }, { [TREAT]: false }, {}, null, build),
   removed: await checked({}, { [TREAT]: true }, {}),
+  removedDefaultOff: await checked({}, { [TREAT]: true }, {}, null, { defaults: { [TREAT]: false } }),
+  offAfterSeed: await checked({ [TREAT]: false }, seeded.after.prefs, {}, null, build),
+  lockedOff: await checked({}, seeded.after.prefs, {}, null, { defaults: { [TREAT]: false }, locked: [TREAT] }),
+  lockedOffFromNone: await checked({}, {}, {}, null, { defaults: { [TREAT]: false }, locked: [TREAT] }),
   // A watched setting that is not in the list, from none to its seed's value, as before.
   other: await checked({ [HTTPS_ONLY]: true }, {}, {}),
 };
@@ -338,6 +382,21 @@ out.launcherSeed.filter = {
   otherName: Guard.withoutLauncherSeeds([{ ...seedFinding, key: HTTPS_ONLY, id: `pref-changed:${HTTPS_ONLY}` }]).length,
   inherited: Guard.withoutLauncherSeeds([{ ...seedFinding, key: "constructor", id: "pref-changed:constructor" }]).length,
   otherKind: Guard.withoutLauncherSeeds([{ ...seedFinding, kind: "userjs-changed" }]).length,
+};
+// The other filter alone: only a setting change, from a value to none, where the default branch holds exactly that value.
+const goneFinding = { id: `pref-changed:${TREAT}`, kind: "pref-changed", key: TREAT, before: true, after: null };
+const held = { [TREAT]: true };
+out.launcherSeed.inEffect = {
+  same: Guard.withoutDefaultInEffect([goneFinding], held).length,
+  defaultOff: Guard.withoutDefaultInEffect([goneFinding], { [TREAT]: false }).length,
+  defaultOne: Guard.withoutDefaultInEffect([goneFinding], { [TREAT]: 1 }).length,
+  noDefault: Guard.withoutDefaultInEffect([goneFinding], {}).length,
+  noDefaults: Guard.withoutDefaultInEffect([goneFinding]).length,
+  toFalse: Guard.withoutDefaultInEffect([{ ...goneFinding, after: false }], held).length,
+  fromNone: Guard.withoutDefaultInEffect([{ ...goneFinding, before: null, after: true }], held).length,
+  otherName: Guard.withoutDefaultInEffect([{ ...goneFinding, key: HTTPS_ONLY, id: `pref-changed:${HTTPS_ONLY}` }], held).length,
+  inherited: Guard.withoutDefaultInEffect([{ ...goneFinding, key: "constructor", id: "pref-changed:constructor" }], held).length,
+  otherKind: Guard.withoutDefaultInEffect([{ ...goneFinding, kind: "userjs-changed" }], held).length,
 };
 // What the record's field may hold: plain values by name, nothing else (a record is read from the profile).
 out.ownedValues = [

@@ -325,8 +325,10 @@ class GuardLauncherSeedTest(unittest.TestCase):
     has no value for it, and at the first start after the update the source launcher writes the seed's value into its
     prefs.js, so the Guard took the launcher's write for a change made outside the browser. The Guard now leaves out a
     change of a setting in SEEDS_ADDED_LATER from no value to exactly the seed's (by the setting and the two values,
-    whoever wrote it); anything else about the setting is still reported (tests/lib/guard_own_writes_driver.mjs runs
-    the Guard's own check)."""
+    whoever wrote it). The engine does not save that value, equal to the build's default, so at the next start it is
+    gone: the Guard leaves out a change of a watched setting from a value to none where the default branch holds
+    exactly that value, as the value in effect did not change. Anything else about the setting is still reported
+    (tests/lib/guard_own_writes_driver.mjs runs the Guard's own check over both starts)."""
 
     TREAT = "security.ssl.treat_unsafe_negotiation_as_broken"
     # Seeds of watched settings that came in the same change as the watch (725d7924, 24e25136), before
@@ -362,12 +364,46 @@ class GuardLauncherSeedTest(unittest.TestCase):
         self.assertEqual(case["after"]["pending"], [])
         self.assertEqual(case["after"]["prefs"], {self.TREAT: True})  # the record holds it from now on
 
+    def test_the_value_the_engine_did_not_save_is_not_reported_at_the_next_start(self):
+        # The start after the launcher's write: prefs.js has no value (the engine saves none equal to the default),
+        # the record holds the seed's, and the default branch holds it too.
+        case = self.out["dropped"]
+        self.assertEqual(self.out["seeded"]["after"]["prefs"], {self.TREAT: True})
+        self.assertEqual(case["reported"], [])
+        self.assertEqual(case["after"]["pending"], [])
+        self.assertEqual(case["after"]["prefs"], {})  # the record follows: no value of the profile's own
+        # The same rule, by the value in effect, for the seeds that came with the watch on a profile the launcher made.
+        self.assertEqual(self.out["droppedFromTheStart"]["reported"], [])
+
     def test_anything_else_about_the_setting_is_reported(self):
         self.assertEqual(self.out["off"]["reported"], [[self.TREAT, None, False]])
         self.assertEqual(self.out["fromOff"]["reported"], [[self.TREAT, False, True]])
+        # Taken out where the default branch has no value for it, or holds off: what is in effect is not the seed's.
         self.assertEqual(self.out["removed"]["reported"], [[self.TREAT, True, None]])
+        self.assertEqual(self.out["removedDefaultOff"]["reported"], [[self.TREAT, True, None]])
+        # Turned off, or locked off, after the launcher's write; locked off where the record had no value.
+        self.assertEqual(self.out["offAfterSeed"]["reported"], [[self.TREAT, True, False]])
+        self.assertEqual(self.out["lockedOff"]["reported"], [[self.TREAT, True, False]])
+        self.assertEqual(self.out["lockedOffFromNone"]["reported"], [[self.TREAT, None, False]])
         # A watched setting that is not listed is reported as before, also from none to its seed's value.
         self.assertEqual(self.out["other"]["reported"], [["dom.security.https_only_mode", None, True]])
+
+    def test_the_value_in_effect_goes_by_kind_name_and_the_default(self):
+        self.assertEqual(
+            self.out["inEffect"],
+            {
+                "same": 0,
+                "defaultOff": 1,
+                "defaultOne": 1,
+                "noDefault": 1,
+                "noDefaults": 1,
+                "toFalse": 1,
+                "fromNone": 1,
+                "otherName": 1,
+                "inherited": 1,
+                "otherKind": 1,
+            },
+        )
 
     def test_the_filter_goes_by_kind_name_and_both_values(self):
         self.assertEqual(

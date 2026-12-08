@@ -81,9 +81,13 @@ export const WATCHED_PREFS = Object.freeze([
    took that for a change made outside. A change of a listed setting from no value to exactly that value is not
    reported. It goes by the setting and the two values alone, at every start and whoever wrote it, on every entry point:
    the value is also the build's default (distribution.ini), so a user value of it where there was none changes nothing
-   in effect. Any other change of these settings is reported. A seed added later to a watched setting goes here, or the
-   launcher's write is reported once in every profile it ran (tests/unit/test_prefs_and_guard.py checks the list
-   against the baseline). */
+   in effect. The record does not keep the build's default of the start before, so this direction cannot be judged by
+   the value in effect, and goes by this list. A seed added later to a watched setting goes here, or the launcher's
+   write is reported once in every profile it ran (tests/unit/test_prefs_and_guard.py checks the list against the
+   baseline). The engine does not save a user value equal to the default, so at the start after that one the value is
+   gone from prefs.js; that change, to no value, is left out by the value in effect (Guard.withoutDefaultInEffect), as
+   for every watched setting. Any other change of these settings is reported: off, from off to on, locked off, and taken
+   out where the build's default is not the seed's value. */
 export const SEEDS_ADDED_LATER = Object.freeze({
   "security.ssl.treat_unsafe_negotiation_as_broken": true,
 });
@@ -147,6 +151,26 @@ const OWN_POLICIES_URL = "resource://builtin-addons/nulavio-shell/shared/own-pol
 
 /* Bookkeeping the engine itself writes under a watched branch (update times of the Safe Browsing lists). */
 const ENGINE_BOOKKEEPING = /\.(lastupdatetime|nextupdatetime)$/;
+
+/** A setting's value on the default branch (the engine's, the build's distribution.ini, autoconfig's defaultPref), or
+    undefined when it has none or it cannot be read. */
+function defaultValue(name) {
+  const branch = Services.prefs.getDefaultBranch("");
+  try {
+    switch (branch.getPrefType(name)) {
+      case Ci.nsIPrefBranch.PREF_BOOL:
+        return branch.getBoolPref(name);
+      case Ci.nsIPrefBranch.PREF_INT:
+        return branch.getIntPref(name);
+      case Ci.nsIPrefBranch.PREF_STRING:
+        return branch.getStringPref(name);
+      default:
+        return undefined;
+    }
+  } catch {
+    return undefined; // a setting with only a user value has a type and no default
+  }
+}
 
 function watchedNames() {
   const names = new Set();
@@ -272,6 +296,19 @@ class Guard {
     for (const name of watchedNames()) {
       if (Services.prefs.prefHasUserValue(name) || Services.prefs.prefIsLocked(name)) {
         out[name] = prefValue(name);
+      }
+    }
+    return out;
+  }
+
+  /** The default-branch value of each watched setting that has one: what is in effect where the profile has no value
+      of its own and nothing locks it. Not kept in the record. */
+  #defaults() {
+    const out = {};
+    for (const name of watchedNames()) {
+      const value = defaultValue(name);
+      if (value !== undefined) {
+        out[name] = value;
       }
     }
     return out;
@@ -432,8 +469,8 @@ class Guard {
 
   /**
    * A snapshot, and the values Nulavio held as its own (ownPrefValue) when it read the settings, with the ones it found
-   * before it wrote them: all in one step, with no wait between them, so that each goes with the others
-   * (OpenCodeReview on #825). A change of any after that is the next look's.
+   * before it wrote them, and the settings' default-branch values (#1319): all in one step, with no wait between them,
+   * so that each goes with the others (OpenCodeReview on #825). A change of any after that is the next look's.
    */
   async #taken() {
     const build = Services.appinfo.appBuildID;
@@ -441,6 +478,7 @@ class Guard {
     const prefs = this.#prefs();
     const owned = { ...this.#owned };
     const from = { ...this.#ownedFrom };
+    const defaults = this.#defaults();
     const snapshot = {
       build,
       extensions,
@@ -452,7 +490,7 @@ class Guard {
       userJs: await this.#userJs(),
       search: await this.#search(),
     };
-    return { snapshot, owned, from };
+    return { snapshot, owned, from, defaults };
   }
 
   // -- comparing -------------------------------------------------------------
@@ -584,6 +622,19 @@ class Guard {
     return findings.filter(f => !seeded(f));
   }
 
+  /**
+   * Without a setting whose own value is gone (no user value, not locked) where the default branch now holds exactly
+   * the value the record kept (`defaults`, read with the settings): the value in effect did not change (#1319). The
+   * source launcher writes a seed's value into prefs.js, the engine keeps it for that session, and as it equals the
+   * build's default (distribution.ini) the engine does not save it, so at the next start the value is gone. Turned
+   * off, locked off, or gone where the default is another value or none, it is still reported.
+   */
+  static withoutDefaultInEffect(findings, defaults = {}) {
+    const same = f =>
+      f.kind === "pref-changed" && f.after === null && f.before !== null && Object.hasOwn(defaults, f.key) && defaults[f.key] === f.before;
+    return findings.filter(f => !same(f));
+  }
+
   static withoutHeldUpdates(findings, expected, installed = {}) {
     const held = f => {
       const kept = f.kind === "extension-changed" && Object.hasOwn(expected ?? {}, f.key) ? expected[f.key] : null;
@@ -649,7 +700,7 @@ class Guard {
       return { state: "skipped", reason: skipped, findings: [] };
     }
     this.#listen(); // changes made while the snapshot is taken are recorded right after it
-    const { snapshot: now, owned: ownedNow, from: ownedFrom } = await this.#taken();
+    const { snapshot: now, owned: ownedNow, from: ownedFrom, defaults } = await this.#taken();
     const saved = await this.#load();
     const expected = await this.#heldUpdates(); // what the engine holds now, for the start after this one
     if (!saved) {
@@ -667,11 +718,12 @@ class Guard {
     }
     // What the engine announced for an extension since this check began listening is not consumed here: the
     // look that follows (asked for by the same announcement) still counts it, and follows the result. A seed added
-    // later, from no value to exactly its value, is left out (SEEDS_ADDED_LATER, #1319).
-    const found = Guard.withoutLauncherSeeds(Guard.withoutOwnDoings(
+    // later, from no value to exactly its value, is left out (SEEDS_ADDED_LATER, #1319), and so is a setting whose
+    // own value is gone where the default now holds that very value (withoutDefaultInEffect, #1319).
+    const found = Guard.withoutDefaultInEffect(Guard.withoutLauncherSeeds(Guard.withoutOwnDoings(
       Guard.withoutHeldUpdates(Guard.compare(saved.snapshot, now), saved.expected, installed),
       this.#touched
-    )).filter(f => f.kind !== "pref-changed" || !own(f.key));
+    )), defaults).filter(f => f.kind !== "pref-changed" || !own(f.key));
     const fresh = Guard.withoutOwnValues(found, saved.owned, ownedNow, ownedFrom);
     const seen = new Set(fresh.map(f => f.id));
     const at = new Date().toISOString();
