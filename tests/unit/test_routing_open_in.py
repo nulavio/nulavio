@@ -480,6 +480,61 @@ class ListedProfileIdentityTest(unittest.TestCase):
         self.assertEqual((case["error"], case["answer"]["color"]), (None, None), case)
 
 
+@requires_node
+class HeirProfileTest(unittest.TestCase):
+    """#1128: in the profile that got a deleted rule destination's id (the heir), decide() compared the rule's id alone,
+    so a link the rule names stayed there as "already here", the band credited it to that rule ("Aberto pela sua
+    regra", NulavioRouting.arrivedBy), and the new tab's "Você está em" line (NulavioProfiles.here) counted the rule
+    as one of this profile's. The rule names its destination by id and directory there too, as routing does elsewhere
+    since #1105: its link is held as missing, the band credits nothing, and the line leaves it out. A rule made for
+    this profile, and one stored before #1105 with no directory, are this profile's as before."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["heir"]
+
+    def test_a_link_the_deleted_profiles_rule_names_is_held_as_missing_not_kept_here(self):
+        case = self.cases["typed_dead"]
+        self.assertTrue(case["taken"], case)
+        self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+        self.assertEqual((case["pages"], case["why"]), (["routing/blocked.html"], ["missing"]), case)
+
+    def test_a_link_from_another_app_is_held_the_same_way(self):
+        """mail.example's rule names this profile by its own directory: that link still opens here."""
+        case = self.cases["app_dead"]
+        self.assertEqual(case["opened"], ["routing/blocked.html", "https://mail.example/inbox"], case)
+        self.assertEqual(case["why"], ["missing", None], case)
+        self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
+    def test_a_running_instance_takes_that_link_from_the_command_line_and_holds_it(self):
+        """The running instance decides when the command line arrives: it takes the link off the command line, so the
+        engine does not open it here, and holds it as missing; this profile's own rule's link is left to the engine."""
+        case = self.cases["running_app_dead"]
+        self.assertEqual(case["left"], ["https://mail.example/inbox"], case)
+        self.assertEqual((case["opened"], case["why"]), (["routing/blocked.html"], ["missing"]), case)
+        self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
+    def test_an_ask_rule_for_the_deleted_profile_goes_to_its_page(self):
+        """As in any other profile: the page offers no profile for a rule state() reads as missing (#1130 review)."""
+        case = self.cases["typed_ask_dead"]
+        self.assertTrue(case["taken"], case)
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], ["routing/ask.html"]), case)
+
+    def test_this_profiles_own_rules_and_rules_without_a_directory_still_keep_the_link_here(self):
+        for name in ("typed_own", "typed_legacy"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertFalse(case["taken"], case)
+                self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+
+    def test_the_band_credits_no_rule_made_for_the_deleted_profile(self):
+        self.assertIsNone(self.cases["band_dead"])
+        self.assertEqual((self.cases["band_own"], self.cases["band_legacy"]), ("mail", "news"))
+
+    def test_the_new_tab_counts_only_this_profiles_rules(self):
+        self.assertEqual(self.cases["here"], {"routeCount": 2, "routes": ["mail.example", "news.example"]})
+
+
 REACH_OPEN_IN = ["openIn", 7, "https://bank.example/page", "/profiles/seven"]
 
 # lib/reach.js against a fake `browser`: openIn answers each case's way; what was asked is recorded. The module is

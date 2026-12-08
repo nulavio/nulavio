@@ -512,20 +512,33 @@ function noticeDialog(document, headline, text, { path = false, actions = [] } =
   });
 }
 
-// The bidi formatting controls: the marks (U+061C, U+200E, U+200F), the embeddings and overrides (U+202A-U+202E) and
-// the isolates (U+2066-U+2069), the set lib/names.js removes from a name and the launcher's shell_quoted() escapes.
-const BIDI_CONTROLS = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// What the launcher's printable() (vault/core.py) writes out, str.isprintable() being false: every character in the
+// Unicode categories Other (Cc, Cf, Cs, Co, Cn) and Separator (Zs, Zl, Zp) but the ASCII space. That is the C0 and C1
+// controls, the line feed, U+0085, U+2028 and U+2029, the bidi controls (#1164), zero-width and other format characters
+// (U+200B, U+00AD, U+FEFF, U+E0001), the other spaces (U+00A0, U+3000), surrogates, private-use and unassigned code
+// points; and a backslash, which is doubled. With the `u` flag a code point beyond U+FFFF is one match, and a lone
+// surrogate is matched as Cs. Unassigned (Cn) follows the Unicode version of the engine that runs it.
+const UNPRINTABLE = /\\|(?! )[\p{C}\p{Z}]/gu;
 
 /**
- * A path as a notice shows it, with each bidi formatting control in it written as `\u202e` and the like (#1164).
- * Drawn as it is, such a control in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME) draws the rest of the
- * path, the entry's own name too, in another order, and a person who looks for what they read looks for another name.
- * Written out, as the launcher's vault lines write one in a name (printable()), never removed: the path stays that
- * path. Done to the value, before Fluent puts it into the sentence: Fluent's own isolation of the placeable
- * (U+2068 ... U+2069) is kept, and only the path's controls are written out.
+ * A path as a notice shows it, on one line and in printable characters only (#1164, #1310): each character that is not
+ * printable written as `\u202e`, `\u000a` and the like, one beyond U+FFFF as `\u{e0001}`, and a backslash doubled, so
+ * that the text `\u202e` in a folder's name reads `\\u202e`, never as the control. Drawn as it is, a bidi control in
+ * the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME) draws the rest of the path, the entry's own name too, in
+ * another order; a line feed, U+0085, U+2028 or U+2029 breaks the line, and a paragraph separator (a line feed,
+ * U+0085, U+2029: lib/names.js) also ends Fluent's isolate early; a zero-width or other format character is not
+ * seen at all. A person who looks for what they read would look for another name. Written out, as the launcher's vault lines write one in a name (printable()), never
+ * removed: the path stays that path. Done to the value, before Fluent puts it into the sentence: Fluent's own
+ * isolation of the placeable (U+2068 ... U+2069) is kept, and only the path's characters are written out.
  */
 function visiblePath(path) {
-  return String(path).replace(BIDI_CONTROLS, control => `\\u${control.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return String(path).replace(UNPRINTABLE, char => {
+    if (char === "\\") {
+      return "\\\\";
+    }
+    const code = char.codePointAt(0).toString(16);
+    return code.length > 4 ? `\\u{${code}}` : `\\u${code.padStart(4, "0")}`;
+  });
 }
 
 /**

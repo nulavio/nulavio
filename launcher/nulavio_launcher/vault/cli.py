@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import getpass
 import json
 import os
@@ -395,6 +396,7 @@ def _lock(args) -> int:
 
 
 def _status(args) -> int:
+    unreadable: dict[str, str] = {}  # the line said of each entry that cannot be looked at, by name (#1077)
     if args.name or args.path:
         items = [profiles.status(target(args))]
     else:
@@ -410,6 +412,12 @@ def _status(args) -> int:
                     items[-1].update(entry=str(exc.entry), what=exc.what)
             except OSError:  # settling an interrupted protection or new key met the file system (#964 review, round 2)
                 items.append({"profile": prof.name, "error": "storage-failed"})
+        # An entry under a profile's name that cannot be looked at (a link into a folder this user cannot enter, a
+        # volume whose daemon is gone): an item of its own, in the JSON too, and the others are still listed (#1077).
+        for entry, error in profile.unreadable_profiles():
+            items.append({"profile": entry.name, "error": "entry-unreadable", "errno": errno.errorcode.get(error.errno or 0, "")})
+            unreadable[entry.name] = profile.unreadable_profile_message(entry, error)
+        items.sort(key=lambda item: item["profile"])  # in the order of the folders, as before
     # Folders an older launcher made under a name ending in a line feed: said on stderr, as one line each, so that the
     # listing (and its JSON) keeps its form (#1056 review).
     hidden = [] if args.name or args.path else profile.refused_folders()
@@ -425,7 +433,9 @@ def _status(args) -> int:
         return 1 if refused else 0
     for item in items:
         if "error" in item:
-            if "entry" in item:
+            if item["error"] == "entry-unreadable":
+                print(f"{printable(item['profile']):16} {unreadable[item['profile']]}")
+            elif "entry" in item:
                 print(f"{printable(item['profile']):16} {staging_refused(item['entry'], item['what'], item['error'])}")
             else:
                 print(f"{printable(item['profile']):16} {MESSAGES.get(item['error'], item['error'])}")

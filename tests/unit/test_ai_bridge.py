@@ -12,6 +12,7 @@ import datetime as _dt
 import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
 import queue
@@ -374,7 +375,7 @@ class Approve(registry.Approver):
         self.places = []
         self.meanwhile = meanwhile  # what the user does while the prompt is open
 
-    def ask(self, agent, capability, target, place="", cancel=None):
+    def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
         self.asked.append((capability, target))
         self.places.append(place)
         if self.meanwhile:
@@ -1080,6 +1081,57 @@ class AuditTest(Home):
         self.assertEqual(denied.exception.decision.reason, "key-replaced")
         self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
 
+    def test_a_request_open_when_the_key_is_replaced_closes_as_expired_at_once(self):
+        """#817: Settings replaces the key while the request page is shown. The request closes as expired now, not
+        when it expires two minutes later, the session is refused as re-keyed (and closed), and nothing is kept."""
+        agent, _ = registry.add("rekeyed", "other", "assisted")
+        shown: list[dict] = []
+
+        def rotate_once_seen():
+            for _ in range(100):
+                pending = list(registry.requests_dir().glob("*.json"))
+                if pending:
+                    pending[0].with_suffix(".seen").touch()
+                    time.sleep(0.3)
+                    registry.rotate_token(agent["id"])
+                    return
+                time.sleep(0.05)
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=10, poll=0.05,
+                                            on_request=shown.append)  # fmt: skip
+        bridge = tools.Bridge(agent["id"], "s-1", approver=approver, key_sha256=agent["token_sha256"])
+        thread = threading.Thread(target=rotate_once_seen)
+        thread.start()
+        started = time.monotonic()
+        with mock.patch.object(tools.Bridge, "close") as close, self.assertRaises(tools.Denied) as denied:
+            bridge.require("submit_forms", "https://example.org/", checked=[])
+        elapsed = time.monotonic() - started
+        thread.join()
+        self.assertEqual(denied.exception.decision.reason, "key-replaced")
+        self.assertLess(elapsed, 3)  # well before its expiry
+        close.assert_called()
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])  # the page closes as expired
+        with self.assertRaises(registry.RegistryError):
+            registry.answer_request(shown[0]["id"], "once")  # an answer now is for no one
+        self.assertFalse(registry.get(agent["id"]).get("session_grants"))
+
+    def test_a_key_replaced_as_the_person_answers_keeps_no_answer_for_the_old_session(self):
+        """#817: an answer read in the same look as the key was replaced, or given before it: "allow until the agent
+        disconnects" is not kept for a session whose key is gone, and decide() itself refuses it as re-keyed."""
+        agent, _ = registry.add("answered", "other", "assisted")
+        old = agent["token_sha256"]
+        approver = Approve("session", meanwhile=lambda: registry.rotate_token(agent["id"]))
+        decision = registry.decide(agent["id"], "submit_forms", host="example.org", target="https://example.org",
+                                   session_id="s-1", approver=approver, key_sha256=old)  # fmt: skip
+        self.assertEqual((decision.allowed, decision.reason), (False, "key-replaced"))
+        self.assertFalse(registry.get(agent["id"]).get("session_grants"))
+        # Replaced before the question: no one is asked.
+        approver = Approve("once")
+        decision = registry.decide(agent["id"], "submit_forms", host="example.org", target="https://example.org",
+                                   session_id="s-1", approver=approver, key_sha256=old)  # fmt: skip
+        self.assertEqual((decision.allowed, decision.reason, approver.asked), (False, "key-replaced", []))
+
     def test_a_site_list_also_bounds_addresses_without_a_host(self):
         # "Only these sites": a file: address has no site, so it is not one of them; local_resources alone does not
         # open it for such an agent. Without a site list it stays what local_resources allows.
@@ -1608,7 +1660,7 @@ class AuditTest(Home):
         self.assertEqual((entry["capability"], entry["target"]), ("interact,submit_forms", "https://pay.example"))
 
         class FormsOnly(Approve):  # yes to submitting, no to the local network
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "once" if capability == "submit_forms" else "deny"
 
@@ -1730,7 +1782,7 @@ class AuditTest(Home):
 
     def test_the_activity_names_the_site_that_was_refused(self):
         class Answers(Approve):  # one answer for each question, in order
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return self.answer.pop(0)
 
@@ -2465,7 +2517,7 @@ class AuditTest(Home):
         # A page on this computer, local_resources on ask (an earlier answer "once" was for that call): nothing is
         # read of it, nor its held form dropped, before that question; the call asks as before #736.
         class Answers(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "local_resources" else "once"
 
@@ -3128,6 +3180,376 @@ class AuditTest(Home):
         self.assertNotIn("TOPSECRET", text)
         self.assertNotIn("msg=42", text)
 
+    # #761: the lookups a call makes before its first question (the tab's own address, navigate's and tab_new's
+    # destination, a link the look reads, and require_url's lookup once navigate is allowed) waited as long as this
+    # computer's resolver took. They are made as a held request's are (Bridge._lookup): in a thread, with
+    # LOCAL_LOOKUP_TIMEOUT, and a name that does not answer in time counts as local (fail closed).
+    HANGS_FOR = 10.0  # how long the resolver below holds a name it does not answer, at most
+
+    def hanging_resolver(self, hosts: list[tuple[str, str]], hangs: tuple[str, ...]):
+        """A patch of this computer's lookup that lists (host, thread) and does not answer for `hangs` (released at the
+        end of the test); every other name is public. LOCAL_LOOKUP_TIMEOUT is short."""
+        released = threading.Event()
+        self.addCleanup(released.set)
+
+        def resolves(host):
+            hosts.append((host, threading.current_thread().name))
+            if host in hangs:
+                released.wait(self.HANGS_FOR)
+            return False  # public, had it answered
+
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(policy, "_resolves_locally", side_effect=resolves))
+        stack.enter_context(mock.patch.object(tools, "LOCAL_LOOKUP_TIMEOUT", 0.3))
+        stack.callback(released.set)
+        return stack
+
+    def assert_cut_short(self, started: float, hosts: list[tuple[str, str]], host: str):
+        self.assertLess(time.monotonic() - started, self.HANGS_FOR / 2)
+        self.assertIn(host, [name for name, _ in hosts])
+        self.assertEqual({thread for _, thread in hosts}, {"bridge-dns"}, hosts)  # never on the call's own thread
+
+    def test_a_destination_that_does_not_resolve_in_time_counts_as_local(self):
+        for tool in ("navigate", "tab_new"):
+            with self.subTest(tool=tool):
+                bridge = self.destination_bridge("restricted")
+                hosts: list[tuple[str, str]] = []
+                arguments = {"url": self.DESTINATION, **({"tab": "t1"} if tool == "navigate" else {})}
+                started = time.monotonic()
+                with (
+                    self.hanging_resolver(hosts, ("other.example",)),
+                    mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                    mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+                ):
+                    result = bridge.call(tool, arguments)
+                self.assert_cut_short(started, hosts, "other.example")
+                # Restricted blocks local_resources: refused for it before anything is asked, nothing opened.
+                self.assert_destination_refused(result, bridge, [h for h, _ in hosts], True, "local_resources",
+                                                "preset:restricted")  # fmt: skip
+
+    def test_a_destination_looked_up_once_navigate_is_allowed_that_does_not_resolve_in_time_counts_as_local(self):
+        # require_url's lookup after a block on navigate ended (#754) has the same deadline.
+        address = tools.Bridge._address
+
+        def unblocked_meanwhile(self_, url, **kwargs):
+            target, resolved = address(self_, url, **kwargs)
+            if not resolved:
+                registry.grant(self_.agent_id, "navigate", "allow")
+            return target, resolved
+
+        bridge = self.destination_bridge("restricted", (("navigate", "block"),))
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools.Bridge, "_address", unblocked_meanwhile),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("navigate", {"tab": "t1", "url": self.DESTINATION})
+        self.assert_cut_short(started, hosts, "other.example")
+        self.assert_destination_refused(result, bridge, [h for h, _ in hosts], True, "local_resources", "preset:restricted")
+
+    def test_a_tab_or_a_link_whose_host_does_not_resolve_in_time_counts_as_local(self):
+        # The tab's own address (_looked_at), and the link the look reads before interact is asked (#748): both
+        # refused for local_resources, which Restricted blocks, before any question.
+        for hangs in ("example.org", "other.example"):
+            with self.subTest(hangs=hangs):
+                approver = Approve("once")
+                bridge, done, _page = self.element_page("restricted", approver, self.LINK)
+                hosts: list[tuple[str, str]] = []
+                started = time.monotonic()
+                with self.hanging_resolver(hosts, (hangs,)):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assert_cut_short(started, hosts, hangs)
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(approver.asked, [])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]),
+                                 ("local_resources", "preset:restricted"))  # fmt: skip
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_link_lookup_cut_short_by_the_look_adds_nothing(self):
+        # The look's budget is shorter than the lookup's deadline: the lookup stops with it, and what the link needs is
+        # checked after the question, as before (#748), not refused before it as local.
+        approver = Approve("deny")
+        bridge, done, _page = self.element_page("restricted", approver, self.LINK)
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools, "LOOK_SECONDS", 0.05),
+            mock.patch.object(tools, "LOCAL_LOOKUP_TIMEOUT", 1.0),
+        ):
+            result = bridge.call("click", {"tab": "t1", "element": "e1"})
+        self.assertLess(time.monotonic() - started, 0.9)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(approver.asked, [("interact", "https://example.org")])
+        self.assertNotIn("input.performActions", done)
+
+    def test_a_name_counts_as_local_while_too_many_are_looked_up(self):
+        # As for a held request: no thread is started past LOOKUPS_AT_ONCE, and the name counts as local.
+        bridge = self.destination_bridge("restricted")
+        hosts: list[str] = []
+        with (
+            self.resolver(hosts),
+            mock.patch.object(tools, "LOOKUPS_AT_ONCE", 0),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("tab_new", {"url": "https://public.example/"})
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(hosts, [])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["capability"].split(",")[-1], entry["reason"]), ("local_resources", "preset:restricted"))
+
+    def test_a_calls_lookup_is_made_again_not_taken_from_an_earlier_answer(self):
+        # A held request keeps a name's answer for LOCAL_HOST_TTL; a call looks the name up again (after a question it
+        # may point to this computer now), and keeps that answer for the requests that follow.
+        bridge = self.destination_bridge("restricted")
+        bridge._local_hosts["other.example"] = (time.monotonic(), False)
+        hosts: list[str] = []
+        with (
+            self.resolver(hosts),
+            mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+            mock.patch.object(tools.Bridge, "bidi", side_effect=AssertionError("went there")),
+        ):
+            result = bridge.call("tab_new", {"url": self.DESTINATION})
+        self.assert_destination_refused(result, bridge, hosts, True, "local_resources", "preset:restricted")
+        self.assertTrue(bridge._local_hosts["other.example"][1])
+
+    # #843: a host looked up only to word a result (where a tab went: still_at's error, _landed, _where, tabs_list) was
+    # looked up with no check of the call after it, and for most of them none before it either.
+    ANOTHER_SITE = "https://other.example/x"
+
+    def called_off(self, how: str, bridge, cancel: threading.Event):
+        """What ends the call while a host is looked up: the refusal (or cancel) it then gets, and the change."""
+        changes = {
+            "paused": lambda: registry.pause(bridge.agent_id, True),
+            "stopped": lambda: registry.set_stopped(True),
+            "revoked": lambda: registry.revoke(bridge.agent_id),
+            "key-replaced": lambda: registry.rotate_token(bridge.agent_id),
+            "cancelled": cancel.set,
+        }
+        if how == "key-replaced":
+            bridge.key_sha256 = registry.get(bridge.agent_id)["token_sha256"]
+        return changes[how]
+
+    CALLED_OFF = ("paused", "stopped", "revoked", "key-replaced", "cancelled")
+
+    def assert_called_off(self, result, how: str, done: str | None = None, tab: str = "t1"):
+        """`done`: what a refusal after the action says was done, in `tab` (_hidden_after); None for one before it,
+        which says nothing was done. A cancel is not checked for either: the client no longer reads the result."""
+        self.assertTrue(result["isError"], result)
+        self.assertNotIn("other.example", json.dumps(result))
+        text = result["content"][0]["text"]
+        if how != "cancelled":
+            reason = tools._why(policy.Decision(False, "block", "x", how))
+            self.assertTrue(text.startswith("Denied by Nulavio: '"), text)  # the held refusal, in its own words
+            self.assertIn(f"' is {reason}. Only the user can change this", text)
+            if done is None:
+                self.assertNotIn(" was done", text)
+            else:
+                self.assertTrue(text.endswith(f" {done}; where it left the tab is not described. The tab is {tab}."), text)
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        if how == "cancelled":
+            self.assertEqual(entry["outcome"], "error:cancelled")
+        else:
+            self.assertEqual((entry["decision"], entry["reason"]), ("deny", how))
+
+    def during_lookup_of(self, host: str, change: Callable[[], None], hosts: list[str]):
+        """A patch of this computer's lookup that lists the hosts and makes `change` while `host` is looked up."""
+
+        def resolves(name):
+            hosts.append(name)
+            if name == host:
+                change()
+            return False
+
+        return mock.patch.object(policy, "_resolves_locally", side_effect=resolves)
+
+    def test_a_call_ended_while_the_site_a_tab_moved_to_is_looked_up_gets_its_own_refusal(self):
+        # still_at, after the question: the tab moved to another of the agent's sites, whose host is looked up to know
+        # whether the error may name it. A pause, a stop, a revocation, a new key or a cancel during that lookup ends
+        # the call with its own refusal, not "the tab moved to ...".
+        self.addCleanup(registry.set_stopped, False)
+        for how in self.CALLED_OFF:
+            with self.subTest(how=how):
+                registry.set_stopped(False)
+                where, moving = self.moving_tab()
+                approver = Approve("once", meanwhile=lambda where=where: where.update(url=self.ANOTHER_SITE))
+                bridge, done, _page = self.element_page("restricted", approver, {"connected": True})
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with moving, self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"}, cancel)
+                self.assertIn("other.example", hosts)
+                self.assertNotIn("the tab moved to", result["content"][0]["text"])
+                self.assert_called_off(result, how)
+                self.assertEqual(approver.asked, [("interact", "https://example.org")])
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_call_ended_while_where_an_action_left_the_tab_is_looked_up_does_not_say_it(self):
+        # _where, after a click or typing: the page took the tab to another of the agent's sites, whose host is looked
+        # up to word the result. A call ended during that lookup gets its own refusal, and the result is not given.
+        self.addCleanup(registry.set_stopped, False)
+        typing = ("type", {"tab": "t1", "element": "e1", "text": "abc"})
+        answer = ("dialog", {"tab": "t1", "accept": True})
+        # The refusal says the action was done (#761 review): an agent that took it for not done would do it again.
+        said = {"click": "The click was done", "type": "The typing was done", "dialog": "The answer was done"}
+        for action in (self.CLICK, typing, answer):
+            for how in self.CALLED_OFF:
+                with self.subTest(action=action[0], how=how):
+                    registry.set_stopped(False)
+                    bridge, page = self.page(registry.Approver())
+                    page.click = lambda page=page: page.goes(self.ANOTHER_SITE, held=0)
+                    if action is answer:  # the page goes on from the dialog it had open
+                        page.dialog, command = {"type": "confirm", "message": "Go?"}, page.engine.command.side_effect
+
+                        def answered(method, *a, page=page, command=command, **k):
+                            if method == "browsingContext.handleUserPrompt":
+                                page.dialog = None
+                                page.click()
+                            return command(method, *a, **k)
+
+                        page.engine.command.side_effect = answered
+                    cancel = threading.Event()
+                    hosts: list[str] = []
+                    with self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts):
+                        result = bridge.call(action[0], action[1], cancel)
+                    self.assertIn("other.example", hosts)
+                    self.assert_called_off(result, how, said[action[0]])
+
+    def test_a_call_ended_before_where_an_action_left_the_tab_is_looked_up_looks_nothing_up(self):
+        # Paused while the click was done: nothing is looked up to word the result.
+        bridge, page = self.page(registry.Approver())
+
+        def click():
+            page.goes(self.ANOTHER_SITE, held=0)
+            registry.pause(bridge.agent_id, True)
+
+        page.click = click
+        hosts: list[str] = []
+        with self.resolver(hosts):
+            result = bridge.call(*self.CLICK)
+        self.assertNotIn("other.example", hosts)
+        self.assert_called_off(result, "paused", "The click was done")
+
+    def test_a_call_ended_while_where_a_navigation_ended_is_looked_up_does_not_say_it(self):
+        # _landed, after navigate and tab_new: the page moved on to another of the agent's sites after the address was
+        # checked, and that host is looked up to word the result. A call ended during that lookup gets its own refusal.
+        self.addCleanup(registry.set_stopped, False)
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        # Said with the tab: tab_new's result was the only place its new tab's id was given.
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
+        # `sent`: the loaded page sent a form by itself, which _arrived let go before the tab moved on; the refusal says
+        # so too (#1316 review), so that the agent does not navigate again and have it sent twice.
+        went = ", and the form the page then tried to send was let go"
+        for (tool, arguments), how, sent in itertools.product(calls, self.CALLED_OFF, (False, True)):
+            with self.subTest(tool=tool, how=how, sent=sent):
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"landed-{tool}-{how}", "other", "autonomous")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                engine = mock.Mock()
+                engine.command.side_effect = lambda method, *_a, **_k: {"context": "t2"} if method.endswith("create") else {}
+                titled: list[bool] = []
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=[True, False] if sent else [False]) as settle,
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, t=titled, **_k: self.ANOTHER_SITE if t else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=lambda *_a, t=titled: t.append(True) or "t"),
+                    self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
+                ):  # fmt: skip
+                    result = bridge.call(tool, arguments, cancel)
+                self.assertEqual(settle.call_count, 2 if sent else 1)
+                self.assertIn("other.example", hosts)
+                done, tab = said[tool]
+                self.assert_called_off(result, how, done + (went if sent else ""), tab)
+
+    def test_a_call_ended_while_where_a_sent_form_left_the_tab_is_looked_up_says_the_form_went(self):
+        # _where after a form went out (#761 review): one the click or the answer to a dialog made the page send, or one
+        # held from an earlier action that this call let go before anything else. It landed on another of the agent's
+        # sites, and a pause during that host's lookup ends the call: the refusal says the form went, so that it is not
+        # sent twice.
+        answer = ("dialog", {"tab": "t1", "accept": True})
+        cases = {
+            "click": (self.CLICK, "The click was done, and the form the page then tried to send was let go"),
+            "dialog": (answer, "The answer was done, and the form the page then tried to send was let go"),
+            "earlier": (self.CLICK,
+                        "The form the page had tried to send after an earlier action was let go, and nothing else was done"),
+        }  # fmt: skip
+        for case, (call, done) in cases.items():
+            with self.subTest(case=case):
+                approver = Approve("once")  # asked: a grant would let the page send its forms without holding them
+                bridge, page = self.page(approver)
+                if case == "click":
+                    page.click = lambda page=page: setattr(page, "held", 1)  # a handler sends the form
+                elif case == "dialog":  # "if (confirm(…)) form.submit()"
+                    page.dialog, command = {"type": "confirm", "message": "Send?"}, page.engine.command.side_effect
+
+                    def answered(method, *a, page=page, command=command, **k):
+                        if method == "browsingContext.handleUserPrompt":
+                            page.dialog, page.held = None, 1
+                        return command(method, *a, **k)
+
+                    page.engine.command.side_effect = answered
+                else:
+                    page.held = 1
+                    page.click = lambda: self.fail("clicked: the earlier form comes first")
+                page.landed = lambda page=page: page.goes(self.ANOTHER_SITE, held=0)
+                hosts: list[str] = []
+                change = self.called_off("paused", bridge, threading.Event())
+                with self.during_lookup_of("other.example", change, hosts):
+                    result = bridge.call(*call)
+                self.assertEqual(approver.asked[-1], ("submit_forms", "https://example.org"))
+                self.assertEqual(page.sent, [("realm-1", self.CART)])
+                self.assertIn("other.example", hosts)
+                self.assert_called_off(result, "paused", done)
+
+    def test_a_call_ended_while_tabs_list_looks_a_tab_up_lists_nothing(self):
+        # Checked after each tab's lookup: ended during the last one, or during one before others (not looked up).
+        self.addCleanup(registry.set_stopped, False)
+        first = {"context": "t1", "profile": "AI Workspace", "url": "https://example.org/a"}
+        third = {"context": "t3", "profile": "AI Workspace", "url": "https://third.example/"}
+        for last, how in itertools.product((False, True), self.CALLED_OFF):
+            with self.subTest(last=last, how=how):
+                tabs = [first, *([third] if last else []), {"context": "t2", "profile": "AI Workspace", "url": self.ANOTHER_SITE},
+                        *([] if last else [third])]  # fmt: skip
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"listed-{how}", "other", "restricted")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with (
+                    mock.patch.object(tools.Bridge, "_tabs", return_value=tabs),
+                    mock.patch.object(tools.Bridge, "_title", return_value="t"),
+                    self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
+                ):
+                    result = bridge.call("tabs_list", {}, cancel)
+                self.assertEqual(hosts[-1], "other.example")  # nothing more looked up for it
+                self.assert_called_off(result, how)
+
+    def test_tabs_list_does_not_describe_a_tab_whose_host_does_not_resolve_in_time(self):
+        agent, _ = registry.add("listed-slow", "other", "restricted")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        tabs = [{"context": "t1", "profile": "AI Workspace", "url": self.ANOTHER_SITE}]
+        hosts: list[tuple[str, str]] = []
+        started = time.monotonic()
+        with (
+            self.hanging_resolver(hosts, ("other.example",)),
+            mock.patch.object(tools.Bridge, "_tabs", return_value=tabs),
+            mock.patch.object(tools.Bridge, "_title", return_value="t"),
+        ):
+            result = bridge.call("tabs_list", {})
+        self.assert_cut_short(started, hosts, "other.example")
+        entry = result["structuredContent"]["tabs"][0]
+        self.assertEqual((entry["url"], entry["needs_permission"]), (None, ["local_resources"]))
+
 
 def _s(value: str) -> dict:
     return {"type": "string", "value": value}
@@ -3657,7 +4079,7 @@ class OpenProfileTest(Home):
 
     def test_a_new_tab_in_an_open_profile_asks_once_in_that_call_and_again_in_the_next(self):
         _agent, bridge, approver, _target, _commands = self.opened(answer="once")
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             made = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/new"})
         self.assertFalse(made["isError"], made)
         self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example")])  # asked once, not per step
@@ -3700,7 +4122,7 @@ class OpenProfileTest(Home):
         asks (multiple_profiles, the test above)."""
         _agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="deny")
         self.assertFalse(bridge.call("page_read", {"tab": "w1"})["isError"])
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             made = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/new"})
         self.assertFalse(made["isError"], made)
         self.assertEqual(approver.asked, [])
@@ -3719,7 +4141,7 @@ class OpenProfileTest(Home):
 
     def test_navigating_a_profiles_tab_asks_for_the_site_it_goes_to(self):
         _agent, bridge, approver, _target, commands = self.opened(answer="session")
-        with mock.patch.object(tools.Bridge, "_arrived"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=(mock.MagicMock(), False)):
             self.assertFalse(bridge.call("navigate", {"tab": "w1", "url": "https://mail.example/sent"})["isError"])
             self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example")])
             later = Approve("deny")
@@ -3733,7 +4155,7 @@ class OpenProfileTest(Home):
         # A redirect, or a page after a click, can take a profile's tab to another of the agent's sites: the user's
         # signed-in session there is asked about for that site too (a navigation), or its address is not described.
         class PerSite(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if target == "https://bank.example" else "once"
 
@@ -3780,7 +4202,7 @@ class OpenProfileTest(Home):
                    "https://third.example": "https://bank.example/account"}  # fmt: skip
 
         class GoesOn(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 for tab, at in list(test.tabs.items()):
                     if target in goes_on and policy.origin(at) == target:
                         test.tabs[tab] = goes_on[target]
@@ -3964,7 +4386,7 @@ class OpenProfileTest(Home):
         self.assertEqual(approver.asked, [("multiple_profiles", None), ("local_resources", "http://localhost:8080")])
         agent, bridge, approver, _target, _commands = self.opened(level="assisted", answer="once")
         registry.grant(agent["id"], "local_resources", "ask")
-        with mock.patch.object(tools.Bridge, "_arrived", return_value="http://localhost:8080/"):
+        with mock.patch.object(tools.Bridge, "_arrived", return_value=("http://localhost:8080/", False)):
             result = bridge.call("navigate", {"tab": "w1", "url": "http://localhost:8080/"})
         self.assertFalse(result["isError"], result)
         self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
@@ -4000,7 +4422,7 @@ class OpenProfileTest(Home):
         registry.grant(agent["id"], "multiple_profiles", "ask")
 
         class SecondNo(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "multiple_profiles" else "once"
 
@@ -4209,7 +4631,7 @@ class OpenProfileTest(Home):
         registry.grant(agent["id"], "submit_forms", "ask")
 
         class NoToInteract(Approve):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 super().ask(agent, capability, target, place, cancel)
                 return "deny" if capability == "interact" else "session"
 
@@ -6570,11 +6992,13 @@ class AutonomyControlsTest(Home):
             ("cancel", lambda a: cancel.set()),
             ("stop", lambda a: registry.set_stopped(True)),
             ("pause", lambda a: registry.pause(a, True)),
+            ("rotate", registry.rotate_token),  # #817: the key the calling session holds was replaced
         )
         real_write = registry.paths.write_private_file
         for name, act in cases:
             with self.subTest(name):
                 agent, _ = registry.add("o", "other", "restricted")
+                key = agent["token_sha256"]
                 cancel.clear()
                 act(agent["id"])
                 written: list[str] = []
@@ -6587,7 +7011,8 @@ class AutonomyControlsTest(Home):
                 approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05,
                                                     on_request=shown.append)  # fmt: skip
                 with mock.patch.object(registry.paths, "write_private_file", write):
-                    self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
+                    self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel,
+                                                  key_sha256=key), "deny")  # fmt: skip
                 self.assertEqual((written, shown), ([], []))
                 registry.set_stopped(False)
 
