@@ -3190,21 +3190,27 @@ class AuditTest(Home):
         # A click's own check of its link (require_url): the tab went to another site while the link's host was looked
         # up on this computer (it is on it). The link is not asked about for the page the tab left, nothing is left "for
         # this session", nothing is clicked, and the move is said. Both lookups: the one before navigate is decided, and
-        # the one made once a navigate blocked when the link was classified is allowed.
+        # the one made once a navigate blocked when the link was classified is allowed, or asked about and answered
+        # (the move then came while waiting for approval, as far as the call can tell).
         address = tools.Bridge._address
 
-        def unblocked_meanwhile(self_, url, **kwargs):
-            target, resolved = address(self_, url, **kwargs)
-            if not resolved:
-                registry.grant(self_.agent_id, "navigate", "allow")
-            return target, resolved
+        def unblocked_meanwhile(mode: str):
+            def classify(self_, url, **kwargs):
+                target, resolved = address(self_, url, **kwargs)
+                if not resolved:
+                    registry.grant(self_.agent_id, "navigate", mode)
+                return target, resolved
 
-        for lookup, grants, patched in (
-            ("before navigate", (), contextlib.nullcontext()),
-            ("after navigate", (("navigate", "block"),), mock.patch.object(tools.Bridge, "_address", unblocked_meanwhile)),
-        ):
+            return mock.patch.object(tools.Bridge, "_address", classify)
+
+        for lookup, grants, patched, answer, during, asked in (
+            ("before navigate", (), contextlib.nullcontext(), "session", tools.READING, []),
+            ("after navigate", (("navigate", "block"),), unblocked_meanwhile("allow"), "session", tools.READING, []),
+            ("after navigate's question", (("navigate", "block"),), unblocked_meanwhile("ask"), "once",
+             "while waiting for approval", [("navigate", "https://other.example")]),
+        ):  # fmt: skip
             with self.subTest(lookup=lookup):
-                approver = Approve("session")
+                approver = Approve(answer)
                 bridge, done, _page = self.element_page(
                     "restricted", approver, self.LINK,
                     grants=(("interact", "allow"), ("local_resources", "ask"), *grants))  # fmt: skip
@@ -3213,7 +3219,7 @@ class AuditTest(Home):
 
                 # The look before the question looks the link's host up too, unless navigate is blocked then: the
                 # click's own lookup is the last one.
-                last = 1 if lookup == "after navigate" else 2
+                last = 2 if lookup == "before navigate" else 1
 
                 def resolves(name, where=where, hosts=hosts, last=last):
                     hosts.append(name)
@@ -3225,9 +3231,8 @@ class AuditTest(Home):
                     result = bridge.call("click", {"tab": "t1", "element": "e1"})
                 self.assertEqual(where["url"], self.ELSEWHERE, hosts)  # the move came at that lookup
                 self.assertTrue(result["isError"], result)
-                self.assertIn("the tab moved to", result["content"][0]["text"])
-                self.assertIn("while the page was read", result["content"][0]["text"])  # no question was open
-                self.assertEqual(approver.asked, [])
+                self.assertIn(f"the tab moved to https://elsewhere.example {during}", result["content"][0]["text"])
+                self.assertEqual(approver.asked, asked)  # the link's local_resources is not asked about
                 self.assertEqual(registry.get(bridge.agent_id).get("session_grants", {}), {})
                 self.assertNotIn("input.performActions", done)
 
