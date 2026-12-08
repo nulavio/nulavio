@@ -6517,21 +6517,25 @@ class EncryptedProfileTest(StorageCase):
     def test_the_next_change_takes_back_a_key_only_the_backup_held(self):
         # #1339: add-keyring's save failed once vault.json.bak held the envelope and before vault.json did. The key is
         # kept (the copy stands in for a damaged vault.json) and logged as vault.keyring-kept. The next change saved
-        # through `nulavio vault` or the helper rewrites the copy without it: its key then opens nothing, and is taken
-        # back, or logged as vault.keyring-left with its envelope when the keyring keeps it. The change itself goes
-        # through either way, and the profile's own methods keep their keys.
+        # through `nulavio vault` or the helper (here adding a password, or typing back a new recovery code) rewrites the
+        # copy without it: its key then opens nothing, and is taken back, or logged as vault.keyring-left with its
+        # envelope when the keyring keeps it. The change itself goes through either way, and the profile's own methods
+        # keep their keys.
         tool, refusing = refusing_secret_tool(self.tmp)
         store = self.tmp / "keyring.json"
         with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
-            for n, via in enumerate(("helper", "command line")):
+            for n, via in enumerate(("helper", "command line", "confirmation")):
                 for used, left in ((tool, 0), (refusing, 1)):
                     with self.subTest(via=via, keyring=used.name):
                         store.unlink(missing_ok=True)
                         prof, _ = self.encrypted_profile(name=f"work-{n}-{used.name}", keyring=Keyring(str(tool)))
                         own = json.loads(store.read_text())[0]  # the computer login the profile has
+                        if via == "confirmation":  # a new code, typed back once the copy alone holds the key
+                            request = {"op": "new-recovery-code", "path": str(prof.path), "current": PASSWORD}
+                            code = vault_cli.api_request(request)["recovery_code"]
                         with self.removal_failing_at("vault.json"), self.assertRaises(OSError), \
                                 contextlib.redirect_stdout(io.StringIO()):  # fmt: skip
-                            self.adding_the_computer_login(prof, tool, via)
+                            self.adding_the_computer_login(prof, tool, "helper" if via == "confirmation" else via)
                         orphan = next(i for i in json.loads(store.read_text()) if i != own)["attrs"]
                         events, logged = self.keyring_left_events()
                         with logged, mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(used))), \
@@ -6540,6 +6544,9 @@ class EncryptedProfileTest(StorageCase):
                                 request = {"op": "add-password", "path": str(prof.path), "current": PASSWORD,
                                            "password": "another password 1"}  # fmt: skip
                                 self.assertEqual(vault_cli.api_request(request), {"done": True})
+                            elif via == "confirmation":
+                                box = profiles.container(prof)
+                                self.assertTrue(vault_cli._confirm_recovery_code(box, code, code))
                             else:
                                 args = mock.Mock(vault_cmd="add-password", password_stdin=True, path=str(prof.path))
                                 with mock.patch.object(vault_cli, "read_secret", return_value=PASSWORD):
@@ -6553,8 +6560,9 @@ class EncryptedProfileTest(StorageCase):
                         box = profiles.container(prof)
                         for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
                             self.assertNotIn(orphan["nulavio-envelope"], saved.read_text())
+                        added = [] if via == "confirmation" else ["password"]
                         self.assertEqual(sorted(m["method"] for m in profiles.status(prof)["methods"]),
-                                         ["os-keyring", "password", "password", "recovery-code"])  # fmt: skip
+                                         sorted(["os-keyring", "password", "recovery-code", *added]))  # fmt: skip
                         profiles.unlock(prof, keyring=Keyring(str(tool))).lock()  # its own key still opens it
                         profiles.lock(prof)
 

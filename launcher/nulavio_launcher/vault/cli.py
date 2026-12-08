@@ -464,8 +464,9 @@ def _change(args) -> int:
                     removed = remove_os_keyring(vault, env.id)
                 else:
                     vault.remove(env.id)
+            only_in_backup = vault.keyring_only_in_backup()
             try:
-                _save(vault)
+                vault.save()
             except BaseException:
                 if removed is not None and (left := _taken_back(vault, removed, args.envelope)):
                     _err(MESSAGES["keyring-left"].format(code=printable(left), envelope=printable(args.envelope)))
@@ -476,6 +477,7 @@ def _change(args) -> int:
             if removed is not None:
                 # Once the key file no longer holds it: an item the keyring keeps opens nothing, and is said (#968).
                 left = take_back(keyring(), removed)
+            _backup_keys_taken_back(vault, only_in_backup)
     finally:
         vault.lock()
     replaced = bool(code and vault.pending_recovery_code())
@@ -559,8 +561,11 @@ def _confirm_recovery_code(box, typed: str, shown: str) -> bool | None:
             raise VaultError("metadata-tampered")
         with box.recording(vault) as record:
             vault.confirm_recovery_code()
-            _save(vault)
-            return not _record(record)
+            only_in_backup = vault.keyring_only_in_backup()
+            vault.save()
+            recorded = not _record(record)
+            _backup_keys_taken_back(vault, only_in_backup)
+            return recorded
     except VaultError as exc:
         log_event("vault.recovery-code-not-confirmed", code=exc.code)
         return None
@@ -569,7 +574,7 @@ def _confirm_recovery_code(box, typed: str, shown: str) -> bool | None:
 
 
 def _taken_back(vault: Vault, attributes: dict[str, str], envelope_id: str) -> str | None:
-    """After a Vault.save() that raised, or one that wrote the copy again without a key only it held (_save()), under
+    """After a Vault.save() that raised, or one that wrote the copy again without a key only it held (#1339), under
     the same state lock: the computer login's key taken back as after a save, when no key file holds its envelope
     (#968 review, #1323), and take_back()'s code returned.
 
@@ -581,7 +586,7 @@ def _taken_back(vault: Vault, attributes: dict[str, str], envelope_id: str) -> s
 
     A key kept for vault.json.bak alone (vault.json read, without the envelope) opens the profile only through that
     copy, which stands in for a damaged vault.json, and nothing else names it: vault.keyring-kept logs its envelope (a
-    random id, no secret). The next change saved here takes it back (_save(), #1339)."""
+    random id, no secret). The next change saved here takes it back (_backup_keys_taken_back(), #1339)."""
     for path in (vault.path, vault.path.with_suffix(vault.path.suffix + ".bak")):
         try:
             held = envelope_id in [e["id"] for e in json.loads(path.read_text(encoding="utf-8"))["envelopes"]]
@@ -594,16 +599,15 @@ def _taken_back(vault: Vault, attributes: dict[str, str], envelope_id: str) -> s
     return take_back(keyring(), attributes)
 
 
-def _save(vault: Vault) -> None:
-    """Vault.save() for a change to the unlock methods, under the profile's state lock (Container.recording). A
-    computer-login key that only vault.json.bak held (add-keyring's save failed between its two writes, logged then as
-    vault.keyring-kept) opens nothing once this save has written the copy again without it: it is taken back then, as
-    _taken_back() does, which reads both files again first, or logged as vault.keyring-left with its envelope when the
-    keyring keeps it (#1339). Vault.keyring_only_in_backup() says which, from the copy of this profile alone. A save
-    that raises takes nothing back."""
-    left = vault.keyring_only_in_backup()
-    vault.save()
-    for envelope_id in left:
+def _backup_keys_taken_back(vault: Vault, envelope_ids: list[str]) -> None:
+    """After a change to the unlock methods was saved and recorded, under the same state lock (Container.recording):
+    the computer-login keys that only vault.json.bak held before that save (Vault.keyring_only_in_backup(), asked
+    before it: add-keyring's save failed between its two writes, logged then as vault.keyring-kept) open nothing once
+    the save has written the copy again without them. Each is taken back through _taken_back(), which reads both files
+    again first, or logged as vault.keyring-left with its envelope when the keyring keeps it (#1339). After the record,
+    as a removed method's key is, so the keyring (which may prompt) never delays it; a save that raised never gets
+    here, and takes nothing back."""
+    for envelope_id in envelope_ids:
         _taken_back(vault, keyring_attributes(vault.profile_id, envelope_id), envelope_id)
 
 
@@ -800,8 +804,9 @@ def api_request(request: dict) -> dict:
                         removed = remove_os_keyring(vault, env.id)
                     else:
                         vault.remove(env.id)
+                only_in_backup = vault.keyring_only_in_backup()
                 try:
-                    _save(vault)
+                    vault.save()
                 except BaseException:
                     if removed is not None:
                         _taken_back(vault, removed, env.id)  # logged when left; the answer is the error
@@ -816,6 +821,7 @@ def api_request(request: dict) -> dict:
                     left = take_back(keyring(), removed)
                     if left:
                         result["keyring_left"] = left
+                _backup_keys_taken_back(vault, only_in_backup)
         finally:
             vault.lock()
         return result

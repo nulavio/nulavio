@@ -574,12 +574,12 @@ def _rekey_take_back(keyring: Keyring, attributes: dict[str, str]) -> None:
     """A new key's keyring item taken back: the old key's once the new one is in place, or the new key's when it is
     undone. One the keyring keeps is logged as vault.rekey-keyring-left with its code and the item's nulavio-envelope
     (a random id, no secret), which is what tells it from other "Nulavio profile key" items, as vault.keyring-left
-    does (#1339); never raised. Attributes that are not a dict, or an envelope in them that is not text, are logged
-    with no envelope (None), as take_back() does."""
+    does (#1339); never raised. The attributes are a dict (from keyring_attributes(), or from the key file under its
+    MAC); an envelope in them that is not text is logged as None, as take_back() does."""
     try:
         keyring.clear(attributes)
     except (VaultError, OSError) as exc:
-        envelope = attributes.get("nulavio-envelope") if isinstance(attributes, dict) else None
+        envelope = attributes.get("nulavio-envelope")
         code = getattr(exc, "code", type(exc).__name__)
         log.event("vault.rekey-keyring-left", code=code, envelope=envelope if isinstance(envelope, str) else None)
 
