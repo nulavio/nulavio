@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 from fake_avahi import FAKE_BUSCTL
+from fuse_cleanup import unmount_under
 from nulavio_launcher.vault import link, phone, phone_session, profiles, sodium, storage
 from nulavio_launcher.vault.core import b64e
 from phone_link_ref import LinkedPhone
@@ -157,6 +158,18 @@ class LinkTest(unittest.TestCase):
             self.assertIsNone(link.avahi_resolve("nv1-u-abc"))
 
 
+class MountCleanupTest(unittest.TestCase):
+    """#844: a test detaches only the mounts inside its own temporary folder (tests/lib/fuse_cleanup.py)."""
+
+    def test_a_mount_beside_the_tests_folder_is_left_alone(self):
+        root = Path("/tmp/nv-phone-api-xyz")
+        mounted = [str(root / "cofre"), str(root), "/tmp/nv-phone-api-xyz-other/cofre", "/tmp/nv-phone-api-xyzcofre", "/tmp/nv"]
+        with mock.patch("fuse_cleanup.subprocess.run") as run:
+            unmount_under(root, mounted, "fusermount")
+        detached = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(detached, [["fusermount", "-u", "-z", str(root)], ["fusermount", "-u", "-z", str(root / "cofre")]])
+
+
 @unittest.skipUnless(sodium.available() and storage.tools_available(), "needs gocryptfs, FUSE and libsodium")
 class PhoneSessionTest(unittest.TestCase):
     def setUp(self):
@@ -170,9 +183,7 @@ class PhoneSessionTest(unittest.TestCase):
         self.addCleanup(self.phone.close)
 
     def _cleanup(self):
-        for mountpoint in sorted(storage.mounted_paths()):
-            if mountpoint.startswith(str(self.tmp)):
-                subprocess.run(["fusermount3", "-u", "-z", mountpoint], check=False, capture_output=True)
+        unmount_under(self.tmp, storage.mounted_paths())
         for dirpath, _dirs, _files in os.walk(self.tmp):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -663,9 +674,7 @@ class PhoneApiTest(unittest.TestCase):
 
     def _cleanup(self):
         tool = shutil.which("fusermount3") or "fusermount"  # what storage.tools_available() accepts
-        for mountpoint in sorted(storage.mounted_paths()):
-            if mountpoint.startswith(str(self.tmp)):
-                subprocess.run([tool, "-u", "-z", mountpoint], check=False, capture_output=True)
+        unmount_under(self.tmp, storage.mounted_paths(), tool)
         for dirpath, _dirs, _files in os.walk(self.tmp):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)
