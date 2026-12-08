@@ -129,8 +129,9 @@ def take_back(keyring: Keyring, attributes: dict[str, str]) -> str | None:
 
     The envelope is a random id, no secret, and what finds the item in the keyring: on the paths that say nothing more
     (a failed protection or new profile, a failed add-keyring save) no file the user can read holds it any more, and
-    other "Nulavio profile key" items may still open profiles (#1323 review). A value that is not text is logged as
-    None: this runs while an error is being raised, and must not raise one of its own."""
+    other "Nulavio profile key" items may still open profiles (#1323 review). The attributes are a dict (from
+    keyring_attributes(), or from vault.json under its MAC); an envelope in them that is not text is logged as None, as
+    this runs while an error is being raised and must not raise one of its own from the log line."""
     try:
         keyring.clear(attributes)
     except (VaultError, OSError) as exc:

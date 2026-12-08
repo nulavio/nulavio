@@ -1977,12 +1977,12 @@ class KeyringTest(VaultTestCase):
                 self.assertEqual(ctx.exception.code, "no-such-method")
                 vault.lock()
 
-    def test_a_take_back_with_attributes_that_name_no_envelope_logs_none_and_raises_nothing_new(self):
+    def test_a_take_back_whose_attributes_name_no_envelope_logs_none_and_raises_nothing_new(self):
         # #1323 review: the envelope logged comes from the attributes (on the removal path, from vault.json). One that
-        # is not text, or attributes that are not a dict, must not raise while a first error is on its way.
+        # is missing or not text must not make the log line raise while a first error is on its way.
         refusing = mock.Mock(spec=Keyring)
         refusing.clear.side_effect = VaultError("keyring-clear-failed", "refused")
-        for attributes in ({"application": "nulavio"}, {"nulavio-envelope": 5}, ["nulavio-envelope"], None):
+        for attributes in ({"application": "nulavio"}, {"nulavio-envelope": 5}, {"nulavio-envelope": None}):
             with self.subTest(attributes=attributes):
                 events, logged = self.events()
                 with logged:
