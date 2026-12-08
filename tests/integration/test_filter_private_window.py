@@ -129,10 +129,12 @@ class FilterPrivateWindowTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = harness.FixtureServer().__enter__()
         cls.session = harness.GeckoProfileSession(name="Pessoal")
-        cls.m = cls.session.start(first_run=True)
-        cls.main = cls.m.window_handles()[0]
         cls.counter = 0
         try:
+            # Inside the guard: unittest does not call tearDownClass when setUpClass fails, and a start that times out
+            # has already started the engine and the session's private bus.
+            cls.m = cls.session.start(first_run=True)
+            cls.main = cls.m.window_handles()[0]
             # The welcome as the first window drew it, before the waits below: on a new profile the policy installs
             # uBlock Origin after it (test_01b), and the Shell's word on the policy then.
             cls.first = harness.wait_until(lambda: cls.m.execute(FIRST), timeout=30)
