@@ -3908,6 +3908,142 @@ class AuditTest(Home):
                 self.assertNotIn("other.example", json.dumps(result))
                 self.assertNotIn("third.example", json.dumps(result))
 
+    def test_unwatched_forms_or_a_tab_gone_after_a_navigation_say_it_was_done(self):
+        # _arrived, after navigate and tab_new (#1351): two tool errors of that check said only the tab, after a sentence
+        # with no full stop ("…was not sent The tab is t1."). One is _forms_where's, for a page whose forms cannot be
+        # watched (a count with no realm), reached through _forms_settle; the other _url_of's, for a tab that is gone,
+        # in _arrived's loop or in _forms_settle's read after the count. The agent could take the navigation for not
+        # done, the tab for not opened, or the form an earlier hop let go for not sent, and do it again. Each now says
+        # what was done, in _done's words and once, and names no site.
+        url = "https://example.org/pay"
+        calls = (("navigate", {"tab": "t1", "url": url}), ("tab_new", {"url": url}))
+        said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
+        went = ", and the form the page then tried to send was let go"
+        unwatched = "this page's forms could not be watched; the form it tried to send was not sent"
+        # With a form let go by an earlier hop, the forms that cannot be watched are those of the page it led to.
+        unwatched_led_to = ("the forms of the page it led to could not be watched, and the form that page tried to send "
+                            "was not sent")  # fmt: skip
+        why = {"unwatched": unwatched, "gone": "no tab t1; call tabs_list", "gone after the count": "no tab t1; call tabs_list"}
+        for (tool, arguments), case, sent in itertools.product(calls, why, (False, True)):
+            with self.subTest(tool=tool, case=case, sent=sent):
+                approver = Approve("once")
+                bridge, page = self.page(approver)
+                page.gone = False
+                # Where the check ends: the page the navigation loaded, or the one its form, let go, led to.
+                last = "https://example.org/done" if sent else url
+                if sent:
+                    page.landed = lambda page=page, case=case: (
+                        page.goes("https://example.org/done", held=0 if case == "gone" else 1),
+                        case == "gone" and setattr(page, "gone", True),
+                    )
+                command = page.engine.command.side_effect
+
+                def engine(method, params=None, page=page, command=command, case=case, sent=sent, last=last, **k):
+                    if method == "browsingContext.create":
+                        return {"context": "t1"}
+                    if method == "browsingContext.getTree" and page.gone and "root" not in params:
+                        return {"contexts": []}  # where the tab is: it is gone (its documents are read by root)
+                    out = command(method, params, **k)
+                    if method == "browsingContext.navigate" and case == "gone" and not sent:
+                        page.gone = True
+                    if method == "script.callFunction" and params["functionDeclaration"] == tools.FORMS_HELD_FN:
+                        if page.url == last and case == "unwatched":
+                            out = {**out, "realm": ""}  # a count that cannot be tied to its document
+                        if page.url == last and case == "gone after the count":
+                            page.gone = True
+                    return out
+
+                page.engine.command.side_effect = engine
+                result = bridge.call(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                done = said[tool] + (went if sent else "")
+                reason = unwatched_led_to if sent and case == "unwatched" else why[case]
+                self.assertEqual(text, f"{done}; {reason}. The tab is t1.")
+                self.assertEqual(text.count("was done"), 1)
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")] if sent else [])
+                self.assertEqual(page.sent, [("realm-2", url)] if sent else [])
+                self.assertNotIn("example.org", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "error:tool")
+        # _forms_settle says it the same way after the other actions it settles forms for: a click, here.
+        bridge, page = self.page(Approve("once"))
+        page.click = lambda: setattr(page, "held", 1)  # a handler sends the form
+        command = page.engine.command.side_effect
+
+        def engine(method, params=None, **k):
+            out = command(method, params, **k)
+            if method == "script.callFunction" and params["functionDeclaration"] == tools.FORMS_HELD_FN and page.held:
+                out = {**out, "realm": ""}
+            return out
+
+        page.engine.command.side_effect = engine
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(page.sent, [])
+        self.assertEqual(result["content"][0]["text"], f"The click was done; {unwatched}.")
+        # And for a form held from an earlier action, which the next call settles before it acts.
+        page.click = lambda: self.fail("clicked: the earlier form comes first")
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(result["content"][0]["text"], f"An earlier action was done; {unwatched}.")
+        self.assertEqual((page.sent, page.held), ([], 1))
+
+    def test_a_tool_error_where_a_page_took_the_tab_with_its_form_ends_its_sentence(self):
+        # _forms_settle (#1351 review): a page that tried to send a form took the tab, while its forms were counted, to
+        # an address agents do not act on. Its tool error put the reason in brackets after "…was not sent" and ended
+        # there, so after navigate or tab_new it read "…was not sent (reason) The tab is t1.". The sentence now ends
+        # before the tab, and says what was done once.
+        url = "https://example.org/pay"
+        calls = (("navigate", {"tab": "t1", "url": url}), ("tab_new", {"url": url}))
+        said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
+        went = ", and the form the page then tried to send was let go"
+        why = ("and took the tab elsewhere; the form that page then tried to send was not sent (the tab is at an "
+               "address agents do not act on: addresses with that scheme are not supported).")  # fmt: skip
+
+        def counted_then_moves(page, last):
+            command = page.engine.command.side_effect
+
+            def engine(method, params=None, **k):
+                if method == "browsingContext.create":
+                    return {"context": "t1"}
+                out = command(method, params, **k)
+                counted = method == "script.callFunction" and params["functionDeclaration"] == tools.FORMS_HELD_FN
+                if counted and page.held and page.url == last:
+                    page.goes("data:text/html,<p>hi", held=1)  # counted, then the page moves on
+                return out
+
+            page.engine.command.side_effect = engine
+
+        for (tool, arguments), sent in itertools.product(calls, (False, True)):
+            with self.subTest(tool=tool, sent=sent):
+                approver = Approve("once")
+                bridge, page = self.page(approver)
+                last = "https://example.org/done" if sent else url
+                if sent:
+                    page.landed = lambda page=page: page.goes("https://example.org/done", held=1)
+                counted_then_moves(page, last)
+                result = bridge.call(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                done = said[tool] + (went if sent else "")
+                self.assertEqual(text, f"{done} {why} The tab is t1.")
+                self.assertEqual(text.count("was done"), 1)
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")] if sent else [])
+                self.assertEqual((page.sent, page.held), ([("realm-2", url)] if sent else [], 1))
+                self.assertNotIn("data:", json.dumps(result))
+                self.assertNotIn("example.org", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "error:tool")
+        # After a click it ends the same way, with no tab to name.
+        bridge, page = self.page(Approve("once"))
+        page.click = lambda: setattr(page, "held", 1)  # a handler sends the form
+        counted_then_moves(page, page.url)
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(result["content"][0]["text"], f"The click was done {why}")
+        self.assertEqual((page.sent, page.held), ([], 1))
+
     def uploads_from(self, bridge) -> None:
         """An AI Workspace started with uploads, whose uploads folder holds report.txt."""
         folder = self.home / "uploads"
