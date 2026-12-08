@@ -1,8 +1,9 @@
 // Runs the Shell's check in front of the engine's own profile launches (NulavioProfiles.guardLaunches, in
 // browser/shell/modules/NulavioProfiles.sys.mjs) against stand-ins for the engine's profile service, the lock
 // state, the Vault helper and the agent's environment, and prints, as JSON, what each case did: whether the engine's
-// own launchInstance ran, which command lines went to a running instance or started a new one, whether the unlock
-// page opened, what the Vault helper was asked, and which error code was logged. The profile panel's switchTo() runs
+// own launchInstance ran (never under the check: since #1334 the Shell sends or starts a profile's window too), which
+// command lines went to a running instance or started a new one, whether the unlock page opened, what the Vault
+// helper was asked, and which error code was logged. The profile panel's switchTo() runs
 // against the same stand-ins: what it answered, or the code it failed with. A profile can have an interrupted
 // protection's staged files beside it (#1023, #1033), and the helper's `status` then settles it (the launcher's
 // recover_interrupted), leaves it (a protection still running), or refuses. Used by
@@ -46,8 +47,9 @@ const service = {
     }
     return state.deletes ? { id, path: state.deletes } : null;
   },
-  // The engine's own SelectableProfileService.launchInstance. With no instance answering, it starts an engine on the
-  // profile (#1093): in the cases that say when that engine answers (answersAfter), it does so as execProcess's.
+  // The engine's own SelectableProfileService.launchInstance, which the Shell's check replaces: it runs only if a launch
+  // gets through to it (`launched`). With no instance answering, it starts an engine on the profile (#1093): in the
+  // cases that say when that engine answers (answersAfter), it does so as execProcess's.
   launchInstance(profile, urls) {
     state.launched.push({ id: profile.id, urls });
     if (state.stalling) {
@@ -254,6 +256,7 @@ globalThis.Cc = {
         return state.files.has(this.path) && !["dangling", "unreadable"].includes(state.files.get(this.path));
       },
       isSymlink() {
+        state.onLook?.(this.path);
         if (!state.files.has(this.path)) {
           throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
         }
@@ -342,7 +345,7 @@ function prepare(conditions) {
   Object.assign(state, { failMs, stalls, stalling: false, blocked: [], deletes: conditions.deletes, removed: false });
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
-  Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false });
+  Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false, onLook: conditions.onLook ?? null });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
@@ -409,6 +412,25 @@ const finished = () => {
 const left = () => ({ encrypted: state.lock !== "plain", locked: state.lock === "locked", methods: [] });
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
+};
+// Refused by the helper as no protection's (#1069, #1186): another user's folder or a mount at the staging path, or a
+// folder there beside a P that holds files (#1131); a folder whose records match beside a protected copy that cannot be
+// shown to be complete (#1181); a folder there beside a profile folder that is a file, a link or another user's (#1192).
+const helperRefuses = code => () => {
+  throw Object.assign(new Error("refused at the staging path"), { code });
+};
+// The helper's `status` fails (another file system at P) and a link is left at the staging path when it returns: the
+// helper's code decides, not a second look at the entry afterwards (#1132).
+const refusedThenLink = () => {
+  state.files.set(STAGING, "link");
+  return refused();
+};
+// While the profile's lock is looked at (#settled asks whether an engine has it open), the file at the staging path is
+// moved away: what #settled read decides, not a second look after it (#1132).
+const movedAwayWhileLooked = path => {
+  if (path === `${PROFILE}/lock`) {
+    state.files.delete(STAGING);
+  }
 };
 // The person deleted the profile in Settings while `status` ran (#1062, as #1066 review, round 3 for routing), or
 // deleted it and made another that got its id (`heir`, its directory): `status` then refused, or finished.
@@ -485,6 +507,18 @@ const cases = {
   switch_staged_link: () => launch({ staged: "link" }, switchTo),
   switch_staged_dangling: () => launch({ staged: "dangling" }, switchTo),
   switch_staged_unreadable: () => launch({ staged: "unreadable" }, switchTo),
+  // #1186: a folder there that the helper refuses for what it is: said with that code, as the chooser says it, never
+  // "migrating" (try again in a moment), which no wait helps. Locked or plain, through the panel or the menus.
+  switch_staged_folder_refused: () => launch({ staged: true, settle: helperRefuses("staging-refused") }, switchTo),
+  switch_staged_folder_unproven: () => launch({ staged: true, settle: helperRefuses("staging-unproven") }, switchTo),
+  switch_staged_profile_folder_refused: () => launch({ staged: true, settle: helperRefuses("profile-folder-refused") }, switchTo),
+  switch_staged_locked_folder_refused: () => launch({ lock: "locked", staged: true, settle: helperRefuses("staging-refused") }, switchTo),
+  staged_folder_refused: () => launch({ staged: true, settle: helperRefuses("staging-refused") }),
+  // Any other code of the helper's is no word for the person to act on: "migrating", as before.
+  switch_staged_other_code: () => launch({ staged: true, settle: helperRefuses("in-use") }, switchTo),
+  // #1132: #settled's own reading, or the helper's code, decides; a second look-up after it does not.
+  switch_staged_refused_then_link: () => launch({ staged: true, settle: refusedThenLink }, switchTo),
+  switch_staged_file_moved_meanwhile: () => launch({ staged: "file", onLook: movedAwayWhileLooked }, switchTo),
   // Already open (an earlier launch from these menus, say): reused as on main, as the chooser does (#1028), so the
   // helper's undo never runs under its engine. A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
@@ -549,12 +583,12 @@ const cases = {
   moved_twice: () => together({ running: false, answersAfter: 1 }, [moveTab, moveTab]),
   // Its engine never answers (it exited at start-up): the second waits until the deadline, then starts one itself.
   moved_twice_never_answers: () => together({ running: false }, [moveTab, moveTab], { steps: [14000, 2000] }),
-  // Its window, from the menus or the profile panel (switchTo), while a moved tab is starting it: not started again
-  // through the engine's own launchInstance, but asked for once the engine answers.
+  // Its window, from the menus or the profile panel (switchTo), while a moved tab is starting it: not started again,
+  // but asked for once the engine answers.
   window_while_starting: () => together({ running: false, answersAfter: 1 }, [moveTab, profileWindow], { between: 0 }),
   switch_while_starting: () => together({ running: false, answersAfter: 1 }, [moveTab, switchTo], { between: 0 }),
-  // #1093 review: the other way round. Its window through the engine's own launchInstance starts the engine, and a
-  // moved tab, its window again or the profile panel's "Open" meanwhile waits for it instead of starting a second one.
+  // #1093 review: the other way round. Its window starts the engine (the Shell's own start since #1334), and a moved
+  // tab, its window again or the profile panel's "Open" meanwhile waits for it instead of starting a second one.
   moved_while_window_starts: () => together({ running: false, answersAfter: 1 }, [profileWindow, moveTab], { between: 0 }),
   window_twice: () => together({ running: false, answersAfter: 1 }, [profileWindow, profileWindow]),
   switch_twice: () => together({ running: false, answersAfter: 1 }, [switchTo, switchTo]),
@@ -563,6 +597,11 @@ const cases = {
     together({ running: false }, [profileWindow, moveTab], { between: 0, steps: [14000, 2000] }),
   // Its engine running already: the window is brought forward, and the moved tab is sent there at once.
   moved_after_window_running: () => together({ running: true }, [profileWindow, moveTab], { between: 0, steps: [] }),
+  // #1334: its window brought forward from the menus or the profile panel (its engine running), the profile then
+  // closed within the 15 s, and launched again: its window, a moved tab or the panel's "Open" starts it at once.
+  window_forward_then_closed: () => forwardThenClosed(profileWindow, profileWindow),
+  window_forward_then_moved: () => forwardThenClosed(profileWindow, moveTab),
+  switch_forward_then_closed: () => forwardThenClosed(switchTo, switchTo),
   // #1093 review: the engine it started has taken its bus name and never answers, so each send holds the Shell for
   // D-Bus's timeout. Three tabs moved there: the two that wait for the start do not each send to it again and again.
   moved_thrice_stalls: () => together({ running: false, stalls: true }, [moveTab, moveTab, moveTab], { steps: [200000] }),
@@ -587,8 +626,8 @@ const cases = {
       await tick(0);
       return [c, begin(["--d"])];
     }),
-  // That engine answers again, and its window from the menus (through the engine's own launchInstance, held as a start
-  // in flight) reaches it: a tab moved there meanwhile is sent there, not held until the deadline.
+  // That engine answers again, and its window from the menus reaches it (the Shell's own send since #1334, which holds
+  // nothing): a tab moved there meanwhile is sent there, not held until the deadline.
   stalled_then_window: () =>
     afterStall(async () => {
       Object.assign(state, { stalls: false, stalling: false, running: true });
@@ -596,8 +635,8 @@ const cases = {
       await tick(0);
       return [begin(["--moved"])];
     }),
-  // It still does not answer: its window's launchInstance blocks on its own send and starts another engine, and the
-  // tab moved there meanwhile sends nothing more to it.
+  // It still does not answer: its window's send blocks and the Shell starts another engine, held as a start in flight,
+  // and the tab moved there meanwhile sends nothing more to it.
   stalled_window_still_stalls: () =>
     afterStall(async () => {
       profileWindow();
@@ -605,6 +644,33 @@ const cases = {
       return [begin(["--moved"])];
     }),
 };
+
+/**
+ * #1334: `first` brings the running profile's window forward; its engine then exits (its last window closed) and,
+ * a second later, `next` launches the profile again. forward: what `first` sent and started; started_at: how many
+ * engines had been started once `next` began, and a second after that. The clock then moves on far past the 15 s, so
+ * nothing this case left waiting runs into the next one.
+ */
+async function forwardThenClosed(first, next) {
+  prepare({ running: true });
+  const answers = [null, null];
+  const answered = i => [a => (answers[i] = a ?? "launched"), e => (answers[i] = { error: e?.code ?? String(e) })];
+  Promise.resolve().then(first).then(...answered(0));
+  await tick(0);
+  const forward = { sent: structuredClone(state.sent), started: structuredClone(state.started) };
+  state.running = false; // closed: nothing answers for the profile now
+  await tick(1000);
+  Promise.resolve().then(next).then(...answered(1));
+  await tick(0);
+  const startedAt = [state.started.length];
+  await tick(1000);
+  startedAt.push(state.started.length);
+  const { launched, sent, started, logged } = state;
+  const result = { answers, forward, started_at: startedAt, launched: launched.length, sent, started, logged };
+  const recorded = structuredClone(result);
+  await tick(200000);
+  return recorded;
+}
 
 /** sendOrStart(PROFILE, args) begun now: what it answered, and how long after it began (the Shell's clock). */
 function begin(args) {
