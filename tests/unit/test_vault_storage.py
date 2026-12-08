@@ -3900,6 +3900,14 @@ class InterruptedMigrationTest(StorageCase):
         args = [sys.executable, str(script), str(ROOT / "launcher"), str(path), how, PASSWORD]
         return subprocess.run(args, capture_output=True, text=True, timeout=120)
 
+    def helper_status(self, path: Path) -> str:
+        """The helper's answer to `status` for `path` (the chooser, the Shell's pages), as it writes it."""
+        out = io.StringIO()
+        request = io.StringIO(json.dumps({"op": "status", "path": str(path)}))
+        with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+            vault_cli._api(argparse.Namespace())
+        return out.getvalue()
+
     def staging(self, path: Path) -> Path:
         return path.with_name(path.name + ".plaintext-migrating")
 
@@ -5224,28 +5232,31 @@ class InterruptedMigrationTest(StorageCase):
 
     def test_a_folder_of_the_users_beside_a_file_or_a_link_at_the_profiles_folder_is_refused(self):
         # Nor a file or a link at P: the undo's walk made the folder a link leads to 0700 throughout before its rmtree
-        # and rename failed. Refused as above, and what the link leads to is left as it is.
-        for kind in ("file", "link to a folder"):
+        # and rename failed. Refused, and what the link leads to is left as it is. #1192: with a code of its own
+        # ("profile-folder-refused"), whose `what` says what P is: moving the staging entry away is no fix for a P that
+        # is a file, and for a link it let `nulavio run` open the folder the link leads to.
+        for kind, what in (("file", "a file"), ("link to a folder", "a link"), ("link that leads nowhere", "a link")):
             with self.subTest(kind):
-                path = self.tmp / f"odd-{kind[:4]}"
-                elsewhere = self.tmp / f"elsewhere-{kind[:4]}"
+                path = self.tmp / f"odd-{kind[:4]}-{len(kind)}"
+                elsewhere = self.tmp / f"elsewhere-{kind[:4]}-{len(kind)}"
                 if kind == "file":
                     path.write_text(MARKER)
                 else:
-                    elsewhere.mkdir(mode=0o500)
+                    if kind == "link to a folder":
+                        elsewhere.mkdir(mode=0o500)
                     path.symlink_to(elsewhere)
                 staging = self.staging(path)
                 staging.mkdir(mode=0o700)
                 with self.assertRaises(storage.UnsafeStaging) as ctx:
                     storage.recover_interrupted(path)
                 self.assertEqual(
-                    (ctx.exception.code, ctx.exception.what),
-                    ("staging-refused", "a folder, while a file or a link is at the profile's own folder"),
+                    (ctx.exception.code, ctx.exception.entry, ctx.exception.what), ("profile-folder-refused", staging, what)
                 )
+                self.assertEqual(json.loads(self.helper_status(path)), {"error": "profile-folder-refused"})
                 self.assertEqual(path.is_symlink(), kind != "file")
                 if kind == "file":
                     self.assertEqual(path.read_text(), MARKER)
-                else:
+                elif kind == "link to a folder":
                     self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o500)
                 self.assertTrue(staging.is_dir())
 
@@ -5271,10 +5282,13 @@ class InterruptedMigrationTest(StorageCase):
 
         with mock.patch.object(os, "lstat", lstat), self.assertRaises(storage.UnsafeStaging) as ctx:
             storage.recover_interrupted(path)
+        # #1192: its own code, with what P is, as for a file or a link at P.
         self.assertEqual(
             (ctx.exception.code, ctx.exception.entry, ctx.exception.what),
-            ("staging-refused", self.staging(path), "a folder, while the profile's own folder is another user's"),
+            ("profile-folder-refused", self.staging(path), "a folder of another user's"),
         )
+        with mock.patch.object(os, "lstat", lstat):
+            self.assertEqual(json.loads(self.helper_status(path)), {"error": "profile-folder-refused"})
         self.assertEqual(list(path.iterdir()), [])
         self.assertEqual((root / "kept.txt").read_text(), MARKER)
         self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
@@ -5394,17 +5408,20 @@ class InterruptedMigrationTest(StorageCase):
         self.assertNotIn("\n", said)
         self.assertIn("is a folder, while the profile's own folder holds files, so it was not recognized as", said)
         self.assertTrue(said.startswith("nothing was deleted: "), said)
-        self.assertIn("Nulavio left both as they are", said)
-        # #1131 review, round 2: minimal and safe. The steps (unmount, move away and keep, try again) are given only for
-        # an entry no protection made; for an interrupted protection the words say to move nothing and point to the
-        # docs, with no recipe: retrying, comparing the folders or putting one in place of the other each opened a way
-        # to lose the profile's files or P.vault (a stale undo over an older copy, a key file with no volume, #1181).
+        # #1163: "both" promised a profile's folder that may not be there (a link that leads nowhere at the staging path,
+        # with no P and no P.vault): everything is left as it is, whatever is there.
+        self.assertIn("Nulavio left everything as it is", said)
+        self.assertNotIn("both", said)
+        # #1131 review, round 2: minimal and safe. The steps (move away and keep, try again) are given only for an entry
+        # no protection made; for an interrupted protection the words say to move nothing and point to the docs, with no
+        # recipe: retrying, comparing the folders or putting one in place of the other each opened a way to lose the
+        # profile's files or P.vault (a stale undo over an older copy, a key file with no volume, #1181). #1163: the
+        # launcher knows that nothing is mounted on this entry (a mount is "a mounted file system"), so no unmounting is
+        # said, least of all after the move, and "try again" promises no profile that opens.
         quoted = profile.shell_quoted(entry)
-        self.assertIn(
-            f"If no protection of this profile was interrupted, move {quoted} away, keep it, and try again (if "
-            "something is mounted there, unmount it first)",
-            said,
-        )
+        self.assertIn(f"If no protection of this profile was interrupted, move {quoted} away, keep it, and try again. ", said)
+        for words in ("mount", "unless", "can be used again", "opens again"):
+            self.assertNotIn(words, said)
         interrupted = said[said.index("If one was") :]
         self.assertEqual(
             interrupted,
@@ -5477,7 +5494,7 @@ class InterruptedMigrationTest(StorageCase):
                     staging.write_text("a file a sync tool left")
                 else:
                     staging.symlink_to(self.tmp / f"{name}-gone")
-                said = vault_cli.MESSAGES["staging-refused"].format(entry=profile.shell_quoted(staging), what=what)
+                said = vault_cli.staging_refused(staging, what)
                 self.assertNotIn("\n", said)
                 self.assertIn(f"{profile.shell_quoted(staging)} is {what}", said)
                 self.assertIn(f"move {profile.shell_quoted(staging)} away, keep it, and try again", said)
@@ -5569,11 +5586,84 @@ class InterruptedMigrationTest(StorageCase):
         # files: without the marker of a complete copy, the next use deleted P (and P.vault) and put that folder in its
         # place. The words say to unmount it first and then move the entry away and keep it. Nor do they say that nothing
         # was changed: Container.check_root() may have made P.vault 0700 first.
-        said = vault_cli.staging_refused(self.tmp / "work.plaintext-migrating", "a mounted file system")
+        entry = self.tmp / "work.plaintext-migrating"
+        said = vault_cli.staging_refused(entry, "a mounted file system")
         self.assertNotIn("\n", said)
-        self.assertIn("away, keep it, and try again (if something is mounted there, unmount it first)", said)
+        # #1163: a mount point cannot be renamed while it is mounted (EBUSY), so the words said a step that fails before
+        # the one that makes it work ("move it away ... (if something is mounted there, unmount it first)"). The launcher
+        # knows this entry is mounted: unmount it first, then move it away, in that order, still only when no protection
+        # of this profile was interrupted.
+        quoted = profile.shell_quoted(entry)
+        self.assertIn(
+            f"If no protection of this profile was interrupted, first unmount {quoted}; then move it away, keep it, and "
+            "try again. If one was",
+            said,
+        )
+        self.assertLess(said.index("unmount"), said.index("move it away"))
         self.assertNotIn("or unmount it", said)
         self.assertNotIn("nothing was changed", said)
+
+    def test_a_refused_profile_folder_is_named_with_no_step_to_move_the_entry(self):
+        # #1192: since #1184 a folder of the user's at P.plaintext-migrating is refused when P itself is a file, a link or
+        # an empty folder of another user's, with the words for an entry no protection made: move it away, keep it, and
+        # try again. That is no fix there: P still cannot be opened, and through a link at P `nulavio run` then opened
+        # the folder it leads to (another profile's). Its own code, whose words name P and what it is, say that moving
+        # the entry does not fix it, and say to move nothing and see the docs (leave everything, ask for help).
+        entry = self.tmp / "work.plaintext-migrating"
+        folder = self.tmp / "work"
+        quoted, named = profile.shell_quoted(entry), profile.shell_quoted(folder)
+        docs = (
+            'see "An interrupted protection" in Nulavio\'s Vault documentation '
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)"
+        )
+        for what in ("a file", "a link", "a folder of another user's"):
+            with self.subTest(what):
+                exc = storage.UnsafeStaging(what, entry, profile_folder=True)
+                self.assertEqual((exc.code, exc.what, exc.entry), ("profile-folder-refused", what, entry))
+                said = vault_cli.refusal(exc, "fallback")
+                self.assertEqual(said, vault_cli.staging_refused(entry, what, "profile-folder-refused"))
+                self.assertNotIn("\n", said)
+                self.assertTrue(said.startswith(f"nothing was deleted: the profile's own folder {named} is {what}, "), said)
+                self.assertIn(f"which no protection leaves there, so {quoted} beside it was not taken for", said)
+                self.assertIn("Nulavio left everything as it is", said)
+                self.assertIn(f"Moving {quoted} away does not fix {named}: move nothing, and {docs}", said)
+                self.assertTrue(said.endswith(docs), said)
+                for words in (f"move {quoted} away", "keep it", "try again", "If no protection", "unmount", "both"):
+                    self.assertNotIn(words, said)
+
+                out = io.StringIO()
+                listed = profile.Profile(name="work", path=folder)
+                with (
+                    mock.patch.object(vault_cli.profile, "list_profiles", return_value=[listed]),
+                    mock.patch.object(vault_cli.profile, "refused_folders", return_value=[]),
+                    mock.patch.object(vault_cli.profiles, "status", side_effect=exc),
+                    contextlib.redirect_stdout(out),
+                ):
+                    self.assertEqual(vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False)), 1)
+                    self.assertEqual(out.getvalue(), f"{'work':16} {said}\n")
+                    out.seek(0)
+                    out.truncate()
+                    vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+                listing = [{"profile": "work", "error": "profile-folder-refused", "entry": str(entry), "what": what}]
+                self.assertEqual(json.loads(out.getvalue()), listing)
+
+    def test_nulavio_run_says_a_refused_profile_folder_in_its_own_words(self):
+        # #1192, end to end: a folder of the user's at P.plaintext-migrating beside a file at P, through `nulavio run`'s
+        # own look (profiles.is_encrypted, as in #1131's test) and `nulavio vault status --path`: the words name P.
+        prof = profile.create("filed")
+        staging = self.staging(prof.path)
+        os.rename(prof.path, staging)
+        prof.path.write_text(MARKER)
+        said = "nulavio: " + vault_cli.staging_refused(staging, "a file", "profile-folder-refused")
+        with self.assertRaises(storage.UnsafeStaging) as ctx:
+            profiles.is_encrypted(profile.Profile(name="filed", path=prof.path))
+        self.assertEqual((ctx.exception.code, ctx.exception.what), ("profile-folder-refused", "a file"))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=str(prof.path), json=False))
+        self.assertEqual((code, stderr.getvalue()), (1, f"{said}\n"))
+        self.assertEqual(prof.path.read_text(), MARKER)
+        self.assertTrue(staging.is_dir())
 
     def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):
         # #1121 review: an entry put at P.plaintext-migrating between `nulavio run`'s first look and the keyring's
