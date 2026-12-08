@@ -321,11 +321,12 @@ class GuardTest(unittest.TestCase):
 
 @requires_node
 class GuardLauncherSeedTest(unittest.TestCase):
-    """#1319: a seed the baseline adds for a setting the runtime Guard already watched. At the first start after the
-    update, the source launcher writes the seed's value into the prefs.js of a profile it ran before, and the Guard's
-    record has no value for it, so the Guard took the launcher's write for a change made outside the browser. The Guard
-    now leaves out only that change, from no value to exactly the seed's, of a setting in SEEDS_AFTER_WATCH; anything
-    else about the setting is still reported (tests/lib/guard_own_writes_driver.mjs runs the Guard's own check)."""
+    """#1319: a seed the baseline adds for a watched setting after profiles were in use. Such a profile's Guard record
+    has no value for it, and at the first start after the update the source launcher writes the seed's value into its
+    prefs.js, so the Guard took the launcher's write for a change made outside the browser. The Guard now leaves out a
+    change of a setting in SEEDS_ADDED_LATER from no value to exactly the seed's (by the setting and the two values,
+    whoever wrote it); anything else about the setting is still reported (tests/lib/guard_own_writes_driver.mjs runs
+    the Guard's own check)."""
 
     TREAT = "security.ssl.treat_unsafe_negotiation_as_broken"
     # Seeds of watched settings that came in the same change as the watch (725d7924, 24e25136), before

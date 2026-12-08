@@ -75,14 +75,16 @@ export const WATCHED_PREFS = Object.freeze([
   "media.peerconnection.enabled",
 ]);
 
-/* Watched settings that became seeds of the baseline (browser/config/prefs/baseline.js) after the Guard watched
-   them, with the seed's value (#1319). At the first start after such an update, the source launcher (`nulavio run`)
-   writes that value into the prefs.js of a profile it ran before, while the browser is closed, and the Guard's record
-   has no value for it: from none to exactly that value is the launcher's seed, not a change made outside, and is not
-   reported. The build's default is the same value (distribution.ini), so it changes nothing in effect. Any other
-   change of these settings is reported. A seed added to a watched setting goes here, or is reported once in every
-   profile the launcher ran (tests/unit/test_prefs_and_guard.py checks the list against the baseline). */
-export const SEEDS_AFTER_WATCH = Object.freeze({
+/* Watched settings whose seed (browser/config/prefs/baseline.js) came after profiles were in use, with the seed's
+   value (#1319). Such a profile's Guard record has no value for the setting, and at the first start after the update
+   the source launcher (`nulavio run`) writes the seed's value into its prefs.js while the browser is closed: the Guard
+   took that for a change made outside. A change of a listed setting from no value to exactly that value is not
+   reported. It goes by the setting and the two values alone, at every start and whoever wrote it, on every entry point:
+   the value is also the build's default (distribution.ini), so a user value of it where there was none changes nothing
+   in effect. Any other change of these settings is reported. A seed added later to a watched setting goes here, or the
+   launcher's write is reported once in every profile it ran (tests/unit/test_prefs_and_guard.py checks the list
+   against the baseline). */
+export const SEEDS_ADDED_LATER = Object.freeze({
   "security.ssl.treat_unsafe_negotiation_as_broken": true,
 });
 
@@ -575,10 +577,10 @@ class Guard {
     return findings.filter(f => !f.kind.startsWith("extension-") || !touched.has(f.key) || placed(f));
   }
 
-  /** Without a setting of SEEDS_AFTER_WATCH that went from no value to exactly its seed's: the launcher's (#1319). */
+  /** Without a setting of SEEDS_ADDED_LATER that went from no value to exactly its seed's value (#1319). */
   static withoutLauncherSeeds(findings) {
     const seeded = f =>
-      f.kind === "pref-changed" && f.before === null && Object.hasOwn(SEEDS_AFTER_WATCH, f.key) && f.after === SEEDS_AFTER_WATCH[f.key];
+      f.kind === "pref-changed" && f.before === null && Object.hasOwn(SEEDS_ADDED_LATER, f.key) && f.after === SEEDS_ADDED_LATER[f.key];
     return findings.filter(f => !seeded(f));
   }
 
@@ -664,8 +666,8 @@ class Guard {
       installed[id] = await this.#installedDigest(id);
     }
     // What the engine announced for an extension since this check began listening is not consumed here: the
-    // look that follows (asked for by the same announcement) still counts it, and follows the result. A seed the
-    // source launcher wrote before this start for a setting the record had no value of is the launcher's (#1319).
+    // look that follows (asked for by the same announcement) still counts it, and follows the result. A seed added
+    // later, from no value to exactly its value, is left out (SEEDS_ADDED_LATER, #1319).
     const found = Guard.withoutLauncherSeeds(Guard.withoutOwnDoings(
       Guard.withoutHeldUpdates(Guard.compare(saved.snapshot, now), saved.expected, installed),
       this.#touched

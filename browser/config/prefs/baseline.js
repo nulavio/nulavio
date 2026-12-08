@@ -150,7 +150,7 @@ user_pref("dom.security.https_only_mode", true);
 // @seed protective
 // @category https
 // @why A TLS 1.2 connection to a server without secure renegotiation (RFC 5746) is shown as not secure instead of secure: "Not Secure" in the address bar, and the site's panel warns that the connection is not secure (its details say the encryption is weak); TLS 1.3 is not affected.
-// @tradeoff A very old server is shown as not secure: in the address bar and the site's panel, in Nulavio's band ("Not secure"), and in Immersive the toolbar stays shown on that site. Its page still loads (security.ssl.require_safe_negotiation, which would refuse it, stays at the engine's default, off).
+// @tradeoff A very old server is shown as not secure in the address bar and the site's panel, and in Immersive the toolbar stays shown on that site. Its page still loads (security.ssl.require_safe_negotiation, which would refuse it, stays at the engine's default, off).
 user_pref("security.ssl.treat_unsafe_negotiation_as_broken", true);
 
 // --- Fingerprinting (docs/research/fingerprinting.md) ---

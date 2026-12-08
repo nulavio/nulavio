@@ -6,7 +6,7 @@
 // without what the record and the module say is Nulavio's own. The `checked` cases run the Guard's own start-up check
 // (check(), then the look it asks for) on a fresh Guard, with the record and the engine's other parts stood in for,
 // and something done while that check is still at work (OpenCodeReview on #825). The `launcherSeed` cases run the same
-// check for a setting the source launcher seeded after the Guard watched it (#1319, SEEDS_AFTER_WATCH). Used by
+// check for a setting whose seed came after profiles were in use (#1319, SEEDS_ADDED_LATER). Used by
 // tests/unit/test_fingerprinting_shell.py and tests/unit/test_prefs_and_guard.py; the real engine is exercised by
 // tests/integration/test_guard.py (07).
 //
@@ -17,7 +17,7 @@ import { pathToFileURL } from "node:url";
 const OVERRIDES = "privacy.fingerprintingProtection.overrides";
 const WRITTEN = "nulavio.fingerprinting.overridesWritten";
 const SHARE = "nulavio.fingerprinting.shareAccessibility";
-const TREAT = "security.ssl.treat_unsafe_negotiation_as_broken"; // seeded after the Guard watched it (#1319)
+const TREAT = "security.ssl.treat_unsafe_negotiation_as_broken"; // seeded after profiles were in use (#1319)
 const HTTPS_ONLY = "dom.security.https_only_mode"; // watched and seeded from the start
 const ACCESSIBILITY = "+CSSPrefersReducedMotion,+CSSPrefersContrast,+CSSPrefersReducedTransparency";
 // The build's default of this start, and an earlier build's, which had one entry fewer.
@@ -315,10 +315,10 @@ out.filter = {
   otherKind: Guard.withoutOwnValues([{ ...finding, kind: "userjs-changed" }], was, ownCurrent, was).length,
   none: Guard.withoutOwnValues([finding]).length,
 };
-// #1319: the source launcher writes a seed the baseline added for a watched setting into the closed profile, at the
-// first start after the update, where the record has no value for it. Through the Guard's own check.
+// #1319: the source launcher writes a seed the baseline added for a watched setting into a closed profile it ran
+// before, at the first start after the update, where the record has no value for it. Through the Guard's own check.
 out.launcherSeed = {
-  seeds: guard.SEEDS_AFTER_WATCH,
+  seeds: guard.SEEDS_ADDED_LATER,
   seeded: await checked({ [TREAT]: true }, {}, {}),
   // Anything else about that setting is still reported: off where it had no value, turned on from off, taken out.
   off: await checked({ [TREAT]: false }, {}, {}),
