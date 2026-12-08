@@ -7658,13 +7658,24 @@ class DisconnectTest(Home):
         """#1328: the approver takes the answer at its first look (`<id>.taken`) and removes the request's files right
         after: the page is still told it was answered, since the approver waits a moment for that to be seen."""
         agent, _ = registry.add("t", "other", "restricted")
+        renamed: list[tuple[str, str]] = []
+        real_rename = os.rename
+
+        def rename(src, dst, *args, **kwargs):
+            if Path(src).parent == registry.requests_dir():
+                renamed.append((Path(src).suffix, Path(dst).suffix))
+            return real_rename(src, dst, *args, **kwargs)
+
+        self.enterContext(mock.patch.object(registry.os, "rename", rename))
         for answer in ("once", "session", "deny"):
             with self.subTest(answer):
                 said: list[str] = []
+                renamed.clear()
                 thread = AutonomyControlsTest.answer_when_seen(answer, delay=0.0, said=said)
                 approver = registry.BrowserApprover(fallback=Approve("deny"), notice=5, timeout=30, poll=0.01)
                 self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), answer)
                 thread.join(10)
+                self.assertEqual(renamed, [(".answer", ".taken")])  # the answer taken and acknowledged, once
                 self.assertEqual(said, ["answered"])
                 self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
