@@ -323,6 +323,161 @@ class PrivilegedApiTest(unittest.TestCase):
         self.assertEqual(self.SHARED_ERROR_CODES - set(shared), set(), "an allowed code is no longer shared")
 
 
+# experiments/profiles/parent.js under Node, with stand-ins for the engine: ExtensionAPIPersistent as Firefox 161 has it
+# (ExtensionCommon.sys.mjs: registerEventListener for a live page's listener, primeListener for a suspended page's, both
+# through PERSISTENT_EVENTS), an EventManager that keeps what it was built with, and a module whose subscribers a test
+# calls as the engine's profile notifications do.
+PROFILES_EVENT_DRIVER = r"""
+const vm = await import("node:vm");
+const { readFileSync } = await import("node:fs");
+const source = readFileSync(process.argv[1], "utf8");
+const subscribers = new Set();
+const NulavioProfiles = {
+  guardLaunches() {},
+  unguardLaunches() {},
+  subscribe(listener) {
+    subscribers.add(listener);
+    return () => subscribers.delete(listener);
+  },
+};
+const changed = () => [...subscribers].forEach(listener => listener());
+class ExtensionAPIPersistent {
+  constructor(extension) {
+    this.extension = extension;
+  }
+  getEventRegistrar(event) {
+    if (this.PERSISTENT_EVENTS && Object.hasOwn(this.PERSISTENT_EVENTS, event)) {
+      return this.PERSISTENT_EVENTS[event].bind(this);
+    }
+  }
+  registerEventListener(options, params) {
+    return this.getEventRegistrar(options.event)?.(options, params).unregister;
+  }
+  primeListener(event, fire, params, isInStartup) {
+    return this.getEventRegistrar(event)?.({ fire, isInStartup }, params);
+  }
+}
+const built = [];
+const sandbox = {
+  console: { error() {} },
+  ExtensionAPI: class {}, // what a plain API extends: it has neither registrar
+  ExtensionUtils: { ExtensionError: class extends Error {} },
+  ExtensionCommon: {
+    ExtensionAPIPersistent,
+    EventManager: class {
+      constructor(params) {
+        built.push(params);
+      }
+      api() {
+        return {};
+      }
+    },
+  },
+  ChromeUtils: { importESModule: () => ({ NulavioProfiles }) },
+};
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox);
+const fireOf = () => {
+  const fire = { calls: 0 };
+  fire.async = () => { fire.calls += 1; return Promise.resolve(); };
+  return fire;
+};
+const api = new sandbox.nulavioProfiles({ id: "shell@nulavio.net" });
+const context = { envType: "addon_parent" };
+api.getAPI(context);
+const made = built.find(params => params.event === "onChanged" || String(params.name).endsWith(".onChanged"));
+const out = {
+  persistentClass: api instanceof ExtensionAPIPersistent,
+  manager: {
+    module: made?.module ?? null,
+    event: made?.event ?? null,
+    extensionApiIsTheInstance: made?.extensionApi === api,
+    sameContext: made?.context === context,
+    ownRegister: typeof made?.register === "function",
+  },
+};
+// The live page's listener (the EventManager's register for an ExtensionAPIPersistent).
+const live = fireOf();
+const unregisterLive = api.registerEventListener?.({ context, event: "onChanged", fire: live }, []);
+changed();
+out.live = { delivered: live.calls, subscribed: subscribers.size };
+unregisterLive?.();
+out.live.afterUnregister = subscribers.size;
+// The suspended page's: primed, a change fired to the primed fire (which wakes the page), then the woken page's.
+const primed = fireOf();
+const woken = fireOf();
+const handler = api.primeListener?.("onChanged", primed, [], false);
+out.primed = { handler: Boolean(handler?.unregister && handler?.convert), subscribed: subscribers.size };
+changed();
+out.primed.delivered = primed.calls;
+handler?.convert(woken, context);
+changed();
+out.primed.afterConvert = { primed: primed.calls, woken: woken.calls };
+handler?.unregister();
+out.primed.afterUnregister = subscribers.size;
+out.unknownEvent = api.primeListener?.("onSomethingElse", fireOf(), [], false) ?? null;
+console.log(JSON.stringify(out));
+"""
+
+
+@requires_node
+class ProfilesPersistentEventTest(unittest.TestCase):
+    """#1376: the Shell's background is an event page, which the engine suspends when idle. nulavioProfiles.onChanged
+    was a plain EventManager (a name and a register, no module and event): its listener went with the page, and a
+    rename made while it was suspended never reached the toolbar's tooltip or the link menu. It is a persistent event
+    now: named by the module and event the manifest gives it, with a PERSISTENT_EVENTS registrar the engine primes
+    while the page is suspended (tests/integration/test_profiles.py test_09b checks it on the engine)."""
+
+    PARENT = SHELL / "experiments" / "profiles" / "parent.js"
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            ["node", "--input-type=module", "-e", PROFILES_EVENT_DRIVER, str(cls.PARENT)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.out = json.loads(done.stdout)
+
+    def test_the_event_is_named_by_module_and_event_for_the_engine_to_persist(self):
+        self.assertTrue(self.out["persistentClass"], "the API is not an ExtensionAPIPersistent")
+        manager = self.out["manager"]
+        self.assertEqual(manager["module"], "nulavioProfiles")
+        self.assertEqual(manager["event"], "onChanged")
+        self.assertTrue(manager["extensionApiIsTheInstance"], manager)
+        self.assertTrue(manager["sameContext"], manager)
+        # With a register of its own the EventManager would not go through PERSISTENT_EVENTS for a live page.
+        self.assertFalse(manager["ownRegister"], manager)
+
+    def test_the_module_and_event_names_resolve_in_the_manifest_and_schema(self):
+        # The engine looks the API up by the module name (extension.apiManager.getAPI) to find its primeListener: the
+        # name is the manifest's experiment_apis key, which the schema's namespace and the class's global repeat.
+        apis = make_shell.manifest()["experiment_apis"]
+        self.assertIn(self.out["manager"]["module"], apis)
+        api = apis[self.out["manager"]["module"]]
+        self.assertEqual(api["parent"]["scopes"], ["addon_parent"])
+        schema = json.loads((SHELL / api["schema"]).read_text(encoding="utf-8"))
+        self.assertEqual([ns["namespace"] for ns in schema], [self.out["manager"]["module"]])
+        self.assertIn(self.out["manager"]["event"], [event["name"] for event in schema[0]["events"]])
+        source = self.PARENT.read_text(encoding="utf-8")
+        self.assertIn(f"this.{self.out['manager']['module']} = class extends", source)
+
+    def test_a_live_pages_listener_hears_each_change_until_removed(self):
+        self.assertEqual(self.out["live"], {"delivered": 1, "subscribed": 1, "afterUnregister": 0})
+
+    def test_a_suspended_pages_primed_listener_wakes_it_then_hands_over(self):
+        primed = self.out["primed"]
+        self.assertTrue(primed["handler"], "primeListener gave no unregister and convert: the event is not primed")
+        self.assertEqual(primed["subscribed"], 1)
+        self.assertEqual(primed["delivered"], 1, "a change while suspended did not reach the primed listener")
+        # After the woken page added its listener again, changes go to it, not to the primed stand-in.
+        self.assertEqual(primed["afterConvert"], {"primed": 1, "woken": 1})
+        self.assertEqual(primed["afterUnregister"], 0)
+        self.assertIsNone(self.out["unknownEvent"])
+
+
 class VaultMethodsPageErrorsTest(unittest.TestCase):
     """#519: `not-found` is the Vault's code for a profile that is gone and for a method that is gone, and the shared
     message ("the list was refreshed") is true of neither on the methods page, which refreshes nothing."""

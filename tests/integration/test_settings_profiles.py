@@ -330,7 +330,9 @@ class SettingsProfilesTest(unittest.TestCase):
             "Sites sensíveis: cookies, dados de sites, histórico e cache são apagados sempre que ele fecha.",
         )
         self.assertEqual(self.row(now, "Bancos")["buttons"], ["unlock", "methods", "edit", "delete"])
-        self.assertEqual(self.row(now, "Bancos")["state"], "Protegido e bloqueado: criptografado no disco.")
+        self.assertEqual(
+            self.row(now, "Bancos")["state"], "Protegido e bloqueado: os arquivos dele estão criptografados no disco."
+        )
         self.assertEqual(self.row(now, "Bancos")["names"][0], "Bancos, bloqueado, desbloquear…")
         self.assertEqual(self.row(now, "Trabalho")["buttons"], ["open", "lock", "methods", "edit", "delete"])
         ids = self.m.chrome(P + "return P.list().then(list => Object.fromEntries(list.profiles.map(p => [p.name, p.id])));")
