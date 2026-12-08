@@ -377,6 +377,33 @@ class Vault:
         finally:
             os.close(dir_fd)
 
+    def keyring_only_in_backup(self) -> list[str]:
+        """The computer-login envelopes that vault.json.bak holds and this vault does not: what a save that failed
+        between its two writes left in the copy alone (add-keyring's, #1339). Asked before the next change and its save,
+        which writes the copy again without them; their keyring items open nothing after it, and the caller takes them
+        back. Asked after a removal in memory, the removed method (which vault.json holds too) would be one of them.
+
+        Only a copy of this profile, newer than this vault and whose MAC checks under its key, is read: one put there
+        by hand, another profile's, an older one or one that does not parse gives nothing. Read once, under the
+        profile's state lock, with the vault unlocked."""
+        self._require_unlocked()
+        backup = self.path.with_suffix(self.path.suffix + ".bak")
+        try:
+            meta = json.loads(backup.read_text(encoding="utf-8"))
+            if not (isinstance(meta, dict) and meta.get("format") == FORMAT and _well_formed(meta)):
+                return []
+            if meta["profile_id"] != self.profile_id or (_generation(meta) or 0) <= (_generation(self.meta) or 0):
+                return []
+            mac = meta.get("mac")
+            copy = Vault(backup, meta)
+            copy.dek = self.dek  # this vault's key, never wiped through the copy (it is not locked)
+            if not isinstance(mac, str) or not sodium.equal(copy._mac(), b64d(mac)):
+                return []
+        except (OSError, ValueError, TypeError, RecursionError):
+            return []
+        held = {e["id"] for e in self.meta["envelopes"]}
+        return [e.id for e in copy.envelopes("os-keyring") if e.id not in held]
+
     def _mac(self) -> bytearray:
         body = {k: v for k, v in self.meta.items() if k != "mac"}
         key = kdf(self.dek, "metadata-mac", self.meta["profile_id"])
