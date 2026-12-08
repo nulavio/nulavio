@@ -360,6 +360,19 @@ class HeldLinksTest(unittest.TestCase):
             self.assertEqual(self.m.execute(TARGETS), 0, page)
             self.assertFalse([b for b in page["buttons"] if "Bancos" in b[1]], page)
             self.assertEqual([b[0] for b in page["buttons"]], ["button button--secondary", "button button--quiet"], page)
+            # #1170: the rest of the page stops naming it too, as for a missing destination: no route card, "why" or
+            # "Remember" (unchecked, so "open here" saves nothing), and the explanation says the profile is gone.
+            missing = self.m.execute("return browser.i18n.getMessage('routingAskMissing', ['banco.example']);")
+            drawn = (
+                "const id = n => document.getElementById(n);"
+                " return {explain: id('explain').textContent, route: id('route').hidden, why: id('why').hidden,"
+                " remember: id('remember-field').hidden, checked: id('remember').checked,"
+                " names: document.querySelector('main').textContent.includes('Bancos')};"
+            )
+            self.assertEqual(
+                self.m.execute(drawn),
+                {"explain": missing, "route": True, "why": True, "remember": True, "checked": False, "names": False},
+            )
         finally:
             self.m.switch_to(self.home)
             self.call("await R.removeRule(args[0]);", rule)
