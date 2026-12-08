@@ -316,7 +316,8 @@ class Server:
                 return
             if request_id in self._cancels:
                 # Ids are unique among a client's requests in progress: a second one would take the first call's cancel
-                # away from notifications/cancelled and from the end of stdin (#646).
+                # away from notifications/cancelled and from the end of stdin (#646). A call is in progress here until
+                # it has its result: its id is free before that result is written (#887).
                 self._error(request_id, -32600, "a request with this id is still in progress")
                 return
             # The calls waiting behind the one in progress are bounded by count and by bytes; past either limit the call
@@ -329,7 +330,7 @@ class Server:
                 if not busy:
                     self._queued += 1
                     self._queued_bytes += size
-                    self._cancels[request_id] = cancel  # before the worker can see the call, whose end removes it
+                    self._cancels[request_id] = cancel  # before the worker can see the call, which frees the id
                     self._jobs.append((request_id, name, arguments, cancel, modern, size))
                     self._job_ready.notify()
             if busy:  # answered outside the lock: an answer may end the session (_went_away)
@@ -349,6 +350,7 @@ class Server:
                 request_id, name, arguments, cancel, modern, size = job
                 self._queued -= 1  # taken: no longer waiting, also when it was cancelled and never starts
                 self._queued_bytes -= size
+            freed = False
             try:
                 if cancel.is_set() or self._gone.is_set():
                     continue  # cancelled before it started, or its client went away: no response, as the spec requires
@@ -358,10 +360,17 @@ class Server:
                     log(f"nulavio-ai: tool {name} failed: {type(exc).__name__}")
                     result = {"content": [{"type": "text", "text": f"Internal error in {name}"}], "isError": True}
                 if not cancel.is_set() and not self._gone.is_set():
+                    # The id is free once the call has its result, before the result can reach the client: one that
+                    # sends a new call with the same id as soon as it has read the answer is not refused (#887). From
+                    # here a notifications/cancelled for this id no longer reaches the call, whose result is complete;
+                    # the end of the session still drops it while it waits for the writer (_gone).
+                    self._cancels.pop(request_id, None)
+                    freed = True
                     written = self._result(request_id, result, modern, cancel)
                     # The next call starts once this result is written, as when the worker wrote it itself: a client
                     # that does not read gets no more results piling up in memory. The end of stdin stops the wait.
                     while written is not None and not written.wait(0.1) and not self._gone.is_set():
                         pass
             finally:
-                self._cancels.pop(request_id, None)
+                if not freed:  # once freed, the id may already be a new call's: its cancel stays
+                    self._cancels.pop(request_id, None)
