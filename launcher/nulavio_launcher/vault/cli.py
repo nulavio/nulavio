@@ -312,7 +312,7 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
     """Protect an existing profile (`nulavio vault encrypt`, the helper's `encrypt`); returns the recovery code.
     The caller has asked is_encrypted() first, which refuses a P.vault that is a link or not a folder before any
     keyring entry is made (#954). A computer-login entry made here is taken back when the profile did not end up
-    protected (_entry_unused())."""
+    protected (profiles.entry_unused())."""
     box = Container(prof.path)
     vault = Vault.create(box.vault_path)
     made = None
@@ -327,7 +327,7 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
         code = vault.add_recovery_code()
         encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
     except BaseException:
-        if made is not None and _entry_unused(box, vault):
+        if made is not None and profiles.entry_unused(box, vault):
             try:
                 store.clear(made.data["attributes"])
             except (VaultError, OSError) as exc:
@@ -336,30 +336,6 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
     finally:
         vault.lock()
     return code
-
-
-def _entry_unused(box: Container, vault: Vault) -> bool:
-    """Whether a protection that failed left nothing its computer-login entry opens (#964 review, rounds 1 and 2).
-    Its key file never saved (refused, another request's key file there, no method): nothing, and nothing on disk is
-    looked at. Saved: encrypt_existing() removes it when it undoes, so the entry goes only when neither vault.json nor
-    its .bak is there, looked for without reading them and only once P.vault itself is checked. A refused P.vault, or
-    a key file there in any form, keeps the entry: the profile may be protected and open with it. So does a look-up
-    that fails for any other reason than "not there" (EIO, say): os.path.lexists() read that as absent (round 3)."""
-    if "generation" not in vault.meta:  # set by save() before its first write
-        return True
-    try:
-        box.check_root()
-    except StorageError:
-        return False
-    for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
-        try:
-            os.lstat(saved)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-        return False
-    return True
 
 
 def _unlock(args) -> int:
@@ -465,7 +441,7 @@ def _change(args) -> int:
         _err("no way to ask for the current password; use --password-stdin")
         return 1
     _reauth(vault, current)
-    code = left = removed = None
+    code = left = removed = made = None
     try:
         # Every question first: nothing waits for an answer while the volume is mounted.
         new = (
@@ -481,7 +457,7 @@ def _change(args) -> int:
             elif args.vault_cmd == "new-recovery-code":
                 code = vault.replace_recovery_code()
             elif args.vault_cmd == "add-keyring":
-                add_os_keyring(vault, keyring(), label="computer login")
+                made = add_os_keyring(vault, keyring(), label="computer login")
             elif args.vault_cmd == "remove-method":
                 env = next((e for e in vault.envelopes() if e.id == args.envelope), None)
                 if env is None:
@@ -496,6 +472,8 @@ def _change(args) -> int:
             except BaseException:
                 if removed is not None and (left := _taken_back(vault, removed, args.envelope)):
                     _err(MESSAGES["keyring-left"].format(code=printable(left), envelope=printable(args.envelope)))
+                if made is not None:
+                    _taken_back(vault, made.data["attributes"], made.id)  # logged when left; the error is the answer
                 raise
             unrecorded = _record(record)
             if removed is not None:
@@ -595,11 +573,13 @@ def _confirm_recovery_code(box, typed: str, shown: str) -> bool | None:
 
 def _taken_back(vault: Vault, attributes: dict[str, str], envelope_id: str) -> str | None:
     """After a Vault.save() that raised, under the same state lock: the computer login's key taken back as after a
-    save, when no key file holds its envelope any more (#968 review), and take_back()'s code returned.
+    save, when no key file holds its envelope (#968 review, #1323), and take_back()'s code returned.
 
-    save() replaces vault.json.bak, then vault.json, then syncs their folder: a failure at that last step leaves both
-    without the envelope, and its key opens nothing there. One earlier leaves it in vault.json, and its key is kept
-    (the keyring is not asked). A file that does not read as a key file may hold it."""
+    save() replaces vault.json.bak, then vault.json, then syncs their folder. Removing the method: a failure at that
+    last step leaves both without the envelope, and its key opens nothing there; one earlier leaves it in vault.json,
+    and its key is kept (the keyring is not asked). Adding it: a failure before vault.json.bak is replaced leaves both
+    without the envelope, and the key just stored goes; one after leaves it in vault.json.bak or in both, and the key
+    stays, as the method may open the profile. A file that does not read as a key file may hold it."""
     for path in (vault.path, vault.path.with_suffix(vault.path.suffix + ".bak")):
         try:
             held = envelope_id in [e["id"] for e in json.loads(path.read_text(encoding="utf-8"))["envelopes"]]
@@ -785,7 +765,7 @@ def api_request(request: dict) -> dict:
         _reauth(vault, str(request.get("current") or ""))
         try:
             result: dict = {"done": True}
-            removed = None
+            removed = made = None
             with box.recording(vault) as record:  # as in _change: the volume first, locked or not
                 if op == "new-recovery-code":
                     result["recovery_code"] = vault.replace_recovery_code()
@@ -794,7 +774,7 @@ def api_request(request: dict) -> dict:
                 elif op == "add-password":
                     vault.add_password(str(request.get("password") or ""))
                 elif op == "add-keyring":
-                    add_os_keyring(vault, keyring(), label="computer login")
+                    made = add_os_keyring(vault, keyring(), label="computer login")
                 else:
                     env = next((e for e in vault.envelopes() if e.id == request.get("envelope")), None)
                     if env is None:
@@ -808,6 +788,8 @@ def api_request(request: dict) -> dict:
                 except BaseException:
                     if removed is not None:
                         _taken_back(vault, removed, env.id)  # logged when left; the answer is the error
+                    if made is not None:
+                        _taken_back(vault, made.data["attributes"], made.id)  # as in _change (#1323)
                     raise
                 if _record(record):
                     result["warning"] = "not-recorded"

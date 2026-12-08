@@ -1555,9 +1555,9 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
                 _mark_complete(container.root, operation)
             except BaseException:
                 # Until the receipt is in place (the sync, its temporary file), a stop or a failure is undone at once,
-                # as before (#1206 review), which also clears a new computer-login entry (vault.cli._entry_unused). Once
-                # it can be visible, only recovery may decide the outcome; one that cannot be looked up is not taken for
-                # none.
+                # as before (#1206 review), which also clears a new computer-login entry
+                # (vault.profiles.entry_unused). Once it can be visible, only recovery may decide the outcome; one that
+                # cannot be looked up is not taken for none.
                 try:
                     published = _present(container.root / MIGRATED)
                 except StorageError:

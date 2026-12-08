@@ -1188,8 +1188,8 @@ class VaultFolderTest(StorageCase):
 
     def test_a_protection_stopped_before_its_receipt_takes_back_its_computer_login_entry(self):
         # #1206 review: a SIGTERM during the sync before the receipt left the key file for a later undo, so the entry
-        # was kept (_entry_unused), and that undo deleted the key file: an entry left that opens nothing. Undone at
-        # once again, the key file goes before the entry is looked at.
+        # was kept (profiles.entry_unused), and that undo deleted the key file: an entry left that opens nothing. Undone
+        # at once again, the key file goes before the entry is looked at.
         keyring = MemoryKeyring()
         prof = profile.create("work")
         (prof.path / "prefs.js").write_text(MARKER)
@@ -4970,7 +4970,7 @@ class InterruptedMigrationTest(StorageCase):
     def test_a_stop_or_a_failure_before_the_receipt_is_in_place_is_undone_at_once(self):
         # #1206 review: the receipt was written outside the undo, so a SIGTERM or Ctrl-C during the sync after a long
         # copy, or a full disk writing the receipt, left the plain profile in staging until the next use, and the new
-        # computer-login entry kept (vault.cli._entry_unused) for a key file the deferred undo then deleted.
+        # computer-login entry kept (vault.profiles.entry_unused) for a key file the deferred undo then deleted.
         real_write = paths.write_private_file
 
         def fail_writing(target, *args, **kwargs):
@@ -6282,6 +6282,123 @@ class EncryptedProfileTest(StorageCase):
             )
             self.assertNotIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
             self.assertEqual(len(json.loads(store.read_text())), 1)
+
+    # #1323: a computer-login key stored by add_os_keyring() before a failure outside it (a new protected profile that
+    # is not made, a save of add-keyring that does not happen) is taken back once no key file holds its envelope, or
+    # logged as vault.keyring-left when the keyring keeps it; the first error is still the one raised.
+
+    def test_a_new_protected_profile_that_fails_takes_back_its_computer_login_key(self):
+        tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        failures = {
+            "before the save": (Vault, "save", errno.ENOSPC),
+            "after the save": (storage.Container, "init", errno.EIO),
+        }
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            for n, (where, (owner, method, error)) in enumerate(failures.items()):
+                for used, left in ((tool, []), (refusing, [("vault.keyring-left", {"code": "keyring-clear-failed"})])):
+                    with self.subTest(where=where, keyring=used.name):
+                        store.unlink(missing_ok=True)
+                        name = f"work-{n}-{used.name}"
+                        events, logged = self.keyring_left_events()
+                        failing = mock.patch.object(owner, method, side_effect=OSError(error, os.strerror(error)))
+                        with failing, logged, self.assertRaises(OSError) as ctx:
+                            self.encrypted_profile(name=name, keyring=Keyring(str(used)))
+                        self.assertEqual(ctx.exception.errno, error)  # the first error, whatever the keyring did
+                        self.assertEqual(events, left)
+                        self.assertEqual(len(json.loads(store.read_text())), len(left))
+                        self.assertFalse(storage.Container(profile.get(name).path).root.exists())
+
+    def test_a_new_protected_profile_whose_clean_up_leaves_its_key_file_keeps_the_computer_login_key(self):
+        # The folder could not be removed: the key file there holds the envelope, and the key is not cleared under it.
+        tool, _refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        events, logged = self.keyring_left_events()
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(storage.Container, "init", side_effect=OSError(errno.EIO, "i/o error")),
+            mock.patch.object(storage.Container, "destroy", side_effect=storage.StorageError("storage-failed", "kept")),
+            logged,
+            self.assertRaises(storage.StorageError),
+        ):
+            self.encrypted_profile(keyring=Keyring(str(tool)))
+        self.assertEqual(events, [])
+        items = json.loads(store.read_text())
+        self.assertEqual(len(items), 1)
+        envelope = items[0]["attrs"]["nulavio-envelope"]
+        self.assertIn(envelope, storage.Container(profile.get("work").path).vault_path.read_text())
+
+    def adding_the_computer_login(self, prof: profile.Profile, used: Path, via: str) -> None:
+        """add-keyring through the helper or through `nulavio vault add-keyring`, with secret-tool `used`."""
+        with mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(used))):
+            if via == "helper":
+                vault_cli.api_request({"op": "add-keyring", "path": str(prof.path), "current": PASSWORD})
+                return
+            args = mock.Mock(vault_cmd="add-keyring", password_stdin=True, path=str(prof.path))
+            with mock.patch.object(vault_cli, "read_secret", return_value=PASSWORD):
+                vault_cli._change(args)
+
+    def test_adding_the_computer_login_whose_save_fails_takes_its_key_back(self):
+        # The save fails before vault.json.bak or vault.json is replaced: no key file holds the envelope.
+        tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            prof, _ = self.encrypted_profile()
+            for via in ("helper", "command line"):
+                for used, left in ((tool, []), (refusing, [("vault.keyring-left", {"code": "keyring-clear-failed"})])):
+                    with self.subTest(via=via, keyring=used.name):
+                        store.unlink(missing_ok=True)
+                        events, logged = self.keyring_left_events()
+                        with (
+                            mock.patch.object(Vault, "save", side_effect=OSError(errno.ENOSPC, "no space")),
+                            logged,
+                            self.assertRaises(OSError) as ctx,
+                        ):
+                            self.adding_the_computer_login(prof, used, via)
+                        self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+                        self.assertEqual(events, left)
+                        self.assertEqual(len(json.loads(store.read_text())), len(left))
+                        self.assertEqual(sorted(m["method"] for m in profiles.status(prof)["methods"]),
+                                         ["password", "recovery-code"])  # fmt: skip
+
+    def test_adding_the_computer_login_keeps_its_key_once_a_key_file_holds_it(self):
+        # A save that fails once vault.json.bak (where="vault.json") or both files (where="sync") hold the envelope,
+        # and a record inside the volume that fails after a save that went through: the key is not cleared.
+        tool, _refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        check_state = storage.Container._check_state
+
+        def record_fails(box, vault, *args, **kwargs):
+            calls.append(None)
+            if len(calls) > 1:  # the first is the check before anything changes
+                raise OSError(errno.EIO, "i/o error")
+            return check_state(box, vault, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            for n, where in enumerate(("vault.json", "sync", "record")):
+                for via in ("helper", "command line"):
+                    with self.subTest(where=where, via=via):
+                        store.unlink(missing_ok=True)
+                        prof, _ = self.encrypted_profile(name=f"work-{n}-{via.replace(' ', '-')}")
+                        events, logged = self.keyring_left_events()
+                        calls: list = []
+                        if where == "record":
+                            failing = mock.patch.object(storage.Container, "_check_state", record_fails)
+                            raised = contextlib.nullcontext()
+                        else:
+                            failing, raised = self.removal_failing_at(where), self.assertRaises(OSError)
+                        with failing, logged, raised, contextlib.redirect_stdout(io.StringIO()), \
+                                contextlib.redirect_stderr(io.StringIO()):  # fmt: skip
+                            self.adding_the_computer_login(prof, tool, via)
+                        self.assertEqual(events, [])
+                        items = json.loads(store.read_text())
+                        self.assertEqual(len(items), 1)
+                        box = profiles.container(prof)
+                        backup = box.vault_path.with_suffix(".json.bak").read_text()
+                        self.assertIn(items[0]["attrs"]["nulavio-envelope"], backup)
+                        if where != "vault.json":  # saved: it opens the profile
+                            profiles.unlock(prof, keyring=Keyring(str(tool))).lock()
+                            profiles.lock(prof)
 
     def test_status_never_shows_a_copy_that_stood_in_for_a_key_file_cut_short(self):
         # #1048: a vault.json cut short fell back to any vault.json.bak, and `vault status` (the CLI and the helper's,
