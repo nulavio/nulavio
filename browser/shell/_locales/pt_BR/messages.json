@@ -1296,6 +1296,7 @@
   "firstrunWelcomeTitle": {"message": "Boas-vindas ao Nulavio"},
   "firstrunWelcomeLead": {"message": "O Nulavio separa a sua navegação em perfis e mostra, na faixa do topo, em qual você está e como ele está protegido."},
   "firstrunNothingSent": {"message": "Nada é enviado ao Nulavio"},
+  "firstrunFilterPrivate": {"message": "O uBlock Origin também funciona nas janelas privativas. Só dá para desligá-lo em todas as janelas de uma vez: menu ☰ → Extensões e temas."},
   "firstrunStart": {"message": "Configurar em 1 minuto"},
   "firstrunSkipAll": {"message": "Usar os padrões"},
   "firstrunDefaultsNote": {"message": "Com os padrões, nada muda agora: as abas, o DNS, as senhas e o navegador padrão ficam como estão. Tudo pode ser mudado depois em Configurações."},

@@ -321,7 +321,14 @@ class ProfilesTest(unittest.TestCase):
                     "return [...Services.wm.getEnumerator('navigator:browser')]"
                     ".flatMap(w => w.gBrowser.tabs.map(t => t.linkedBrowser.currentURI.spec));"
                 )
-                self.assertTrue(harness.wait_until(lambda: url in other.chrome(tabs), timeout=30), other.chrome(tabs))
+                # #1377: which launch started the engine, whether the other one reached it within the hold, and when.
+                starter = next(argv for _, argv in record["started"] if str(path) in argv)
+                started_by = "the link's launch" if url in starter else "the window's launch"
+                self.assertTrue(
+                    harness.wait_until(lambda: url in other.chrome(tabs), timeout=30),
+                    f"tabs {other.chrome(tabs)}; engine started by {started_by}; the other launch reached it within the "
+                    f"hold: {answered}; record (ms on this engine's clock): {record}",
+                )
                 self.assertEqual(len(self.session.processes_for(path)), 1)
         finally:
             self.profiles("delete SPS.execProcess; delete SPS.sendCommandLine; delete SPS.nulavioTest1093;")

@@ -2669,8 +2669,8 @@ class VaultFolderTest(StorageCase):
         # #1050 review, round 3: unmount() makes the folder 0500 before a strict look's storage-failed goes out. That
         # repair, outside the state lock, takes the lock, and the lock's release looks at the table again with a
         # lenient resolve of P: a link loop there (RuntimeError, Python 3.11 and 3.12) must still end in
-        # storage-failed, not in that RuntimeError. P loops from unmount() on. The end of a supervised run is not
-        # here: it holds the state lock around unmount(), and that lock's release raised the RuntimeError before
+        # storage-failed, not in that RuntimeError. P loops from unmount() on. The end of a supervised run is in the
+        # next test: it holds the state lock around unmount(), and that lock's release raised the RuntimeError before
         # this repair too (#1071).
         prof, _ = self.encrypted_profile()
         armed: list[bool] = []
@@ -2702,6 +2702,119 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
         profiles.lock(prof)
         self.assertFalse(profiles.container(prof).mounted())
+
+    def test_the_end_of_a_supervised_run_keeps_its_error_when_the_lock_release_meets_a_link_loop(self):
+        # #1071 (comment): the end of a supervised run holds the state lock around unmount(). The lock's release
+        # (_lock_bare_if_locked) looked at P again with a lenient resolve, and a link loop there (RuntimeError on Python
+        # 3.11 and 3.12, faked here from unmount() on) got past its suppress(OSError) and replaced unmount()'s
+        # storage-failed with a traceback. A repair never replaces the holder's outcome: storage-failed, as for the
+        # two other lock requests (the test above).
+        prof, _ = self.encrypted_profile()
+        armed: list[bool] = []
+        real_unmount, real_resolve = storage.Container.unmount, Path.resolve
+
+        def unmount(box, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(box, *args, **kwargs)
+
+        def resolve(path, strict=False):
+            if armed and path == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, strict=strict)
+
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        with (
+            mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+            self.assertRaises(VaultError) as ctx,
+        ):
+            profiles.lock(prof, after_exit=True)
+        armed.clear()
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertIn(f"could not check whether profile '{prof.name}' is mounted (Symlink loop from", str(ctx.exception))
+        self.assertEqual(profiles.container(prof).mount_kinds(), (True, False))  # still open, as said
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
+    def test_a_lock_of_a_profile_whose_folder_is_a_link_loop_is_storage_failed_on_every_python(self):
+        # #1109: from Python 3.13 a lenient Path.resolve() of a link loop returns the path as given (3.11 and 3.12 raise
+        # RuntimeError). The lock's looks resolved P leniently, so with P a real link to itself and a P.vault there a
+        # lock found nothing mounted at the unresolved path and said the profile was locked, where 3.11 and 3.12 said
+        # storage-failed. So did a lock beside a file at P.plaintext-migrating: _staged()'s refusal read nothing at P,
+        # stayed UnsafeStaging, and the lock went on past it. Each is storage-failed now, on every Python; the file
+        # stays, and nothing is unmounted (nothing can be mounted at a link loop).
+        prof, _ = self.encrypted_profile()
+        os.chmod(prof.path, 0o700)
+        prof.path.rmdir()
+        prof.path.symlink_to(prof.path.name)  # P -> P
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        requests = {
+            **self._lock_requests(),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        for beside in ("nothing", "a file"):
+            if beside == "a file":
+                staging.write_text("not a protection's")
+            for name, request in requests.items():
+                with self.subTest(beside=beside, caller=name):
+                    with self.assertRaises(VaultError) as ctx:
+                        request(prof)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertEqual(os.path.lexists(staging), beside == "a file")
+                    self.assertTrue(storage.Container(prof.path).vault_path.exists())
+            # The command line's own words: one line, and a failure, not "locked" (by name and by --path).
+            for how in ("work", "--path"):
+                with self.subTest(beside=beside, caller=f"nulavio vault lock {how}"):
+                    done = self.nulavio("vault", "lock", *([how, str(prof.path)] if how == "--path" else [how]))
+                    self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1, done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
+            with self.subTest(beside=beside, caller="the helper's answer"):
+                done = self.nulavio("vault", "api", stdin=json.dumps({"op": "lock", "path": str(prof.path)}))
+                self.assertEqual(json.loads(done.stdout), {"error": "storage-failed"}, done.stderr)
+            self.assertEqual(os.path.lexists(staging), beside == "a file")
+
+    def test_a_lock_still_unmounts_a_volume_whose_daemon_is_gone(self):
+        # #1109: P is resolved strictly enough for a link loop to be refused, but not every failed resolve is: the
+        # profile's volume with its gocryptfs daemon gone (ENOTCONN at P) is still unmounted by a lock, as before.
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        cipher = os.fsencode(storage.Container(prof.path).cipher)
+
+        def daemons() -> list[int]:  # the gocryptfs serving this test's own volume
+            found = []
+            for entry in Path("/proc").iterdir():
+                try:
+                    argv = (entry / "cmdline").read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                if entry.name.isdigit() and Path(os.fsdecode(argv[0])).name == "gocryptfs" and cipher in argv:
+                    found.append(int(entry.name))
+            return found
+
+        found = daemons()
+        self.assertEqual(len(found), 1, found)
+        handle = os.pidfd_open(found[0])  # never a PID another process got since (as test_a_volume_whose_daemon_died...)
+        try:
+            self.assertEqual(daemons(), found)
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+        finally:
+            os.close(handle)
+
+        def disconnected() -> bool:
+            try:
+                os.stat(prof.path)
+            except OSError as exc:
+                return exc.errno == errno.ENOTCONN
+            return False
+
+        wait_for(disconnected)  # the mount stays in the table, and nothing serves it
+        with self.assertRaises(OSError) as ctx:
+            prof.path.resolve(strict=True)
+        self.assertEqual(ctx.exception.errno, errno.ENOTCONN)
+        profiles.lock(prof)
+        self.assertEqual(storage.Container(prof.path).mount_kinds(), (False, False))
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), storage.LOCKED_MODE)
 
     def test_a_lock_of_an_open_profile_whose_vault_folder_is_gone_says_when_it_cannot_read_the_mount_table(self):
         # #1050 review, round 1: with P.vault renamed away while the profile is open, a lock looks for a gocryptfs
@@ -6164,6 +6277,80 @@ class RekeyTest(StorageCase):
         self.assertEqual(storage.recover_rekey(self.prof.path), "finished")
         self.assertEqual(self.files(self.prof, password=PASSWORD), self.before)
 
+    def test_a_new_key_at_its_marker_is_left_while_the_profiles_folder_is_a_link_loop(self):
+        # #1071: every launcher path on a protected profile settles an interrupted new key first (container() ->
+        # recover_rekey()). At its last stage it asks whether the volume is in use, which resolved P leniently: with P
+        # a link loop, Python 3.11 and 3.12 raised RuntimeError through every caller (a traceback for `nulavio vault
+        # lock`, the end of a supervised run, the helper's lock and `nulavio run`), and from 3.13 the new key was put
+        # in place through the loop. It is left for the next time now, on every Python: each caller gives its own one
+        # line (storage-failed, or the run's "could not check the folder"), P.vault and the marker stay as they are,
+        # and once P is put right the next use finishes it.
+        from nulavio_launcher import cli as launcher_cli
+
+        box = storage.Container(self.prof.path)
+        self.assertEqual(self.interrupt("kill-before-switch").returncode, -signal.SIGKILL)
+        os.chmod(self.prof.path, 0o700)
+        self.prof.path.rmdir()
+        self.prof.path.symlink_to(self.prof.path.name)  # P -> P
+        staging = box.root / storage.REKEY
+
+        def left() -> tuple:
+            names = sorted(p.name for p in box.root.iterdir()), sorted(p.name for p in staging.iterdir())
+            return *names, box.vault_path.read_bytes()
+
+        was = left()
+        self.assertIn(storage.REKEY_COMPLETE, was[1])
+        real_resolve = Path.resolve
+
+        def resolve(path, *args, **kwargs):  # as Python 3.11 and 3.12 resolve a link loop, strictly or not
+            if path == self.prof.path:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        def python(which: str):
+            if which == "this one":
+                return contextlib.nullcontext()
+            return mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve)
+
+        requests = {
+            "nulavio vault lock": lambda: profiles.lock(self.prof),
+            "the end of a supervised run": lambda: profiles.lock(self.prof, after_exit=True),
+            "the helper's lock": lambda: vault_cli.api_request({"op": "lock", "path": str(self.prof.path)}),
+        }
+        for which in ("this one", "3.11 and 3.12"):
+            for name, request in requests.items():
+                with self.subTest(python=which, caller=name):
+                    with python(which), self.assertRaises(VaultError) as ctx:
+                        request()
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertIn(f"could not check whether profile '{self.prof.name}' is mounted", str(ctx.exception))
+                    self.assertEqual(left(), was)
+            with self.subTest(python=which, caller="nulavio run"):
+                stderr, stdout = io.StringIO(), io.StringIO()
+                with (
+                    python(which),
+                    mock.patch.dict(os.environ, self.fake_engine()),
+                    mock.patch.object(sys, "stdin", io.StringIO(PASSWORD + "\n")),
+                    contextlib.redirect_stderr(stderr),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    code = launcher_cli.main(["run", "--profile", self.prof.name, "--password-stdin", "--engine-output"])
+                self.assertEqual((code, stdout.getvalue()), (1, ""))
+                message = stderr.getvalue().strip().splitlines()
+                self.assertEqual(len(message), 1, message)
+                self.assertIn("could not check the folder", message[0])
+                self.assertEqual(left(), was)
+        done = self.nulavio("vault", "lock", self.prof.name)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(len(done.stderr.strip().splitlines()), 1, done.stderr)
+        self.assertEqual(left(), was)
+        # P put right (the empty folder of a locked profile): the next use finishes the new key.
+        self.prof.path.unlink()
+        self.prof.path.mkdir(mode=storage.LOCKED_MODE)
+        self.assertEqual(storage.recover_rekey(self.prof.path), "finished")
+        self.assertFalse(staging.exists())
+        self.assertEqual(self.files(self.prof, password=PASSWORD), self.before)
+
     def test_a_switch_that_fails_says_the_new_key_was_made_and_is_finished_next_time(self):
         # After the copy is marked whole nothing is undone: the answer is not "nothing was changed".
         box = profiles.container(self.prof)
@@ -7846,6 +8033,65 @@ class UnreadableMountTableWatcherTest(StorageCase):
         self.assertEqual(self.failed, 3)
         self.assertFalse(box.mounted())
         self.assertEqual(self.unreadable_events(), [{"profile": "vault-gone", "code": "ENOMEM"}])
+
+    def test_the_watcher_whose_unmount_meets_a_link_loop_stops_with_storage_failed(self):
+        # #1059 met #1071/#1109: the unmount's own look turns a failed look into MountCheckFailed, which the watcher
+        # looks at again after `poll` when it is an OSError, a table that could not be read. A link loop at P is no
+        # such failure: resolved_folder() raises UnresolvedFolder for it on every Python (faked here from the unmount
+        # on, as 3.11 and 3.12 raise it and as 3.13+ does strictly), and the watcher stops with storage-failed, once,
+        # never retried as an unreadable table nor read as nothing mounted.
+        for python, loop in (
+            ("py312", lambda path, strict: RuntimeError(f"Symlink loop from {str(path)!r}")),
+            ("py313", lambda path, strict: OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path)) if strict else None),
+        ):
+            with self.subTest(python=python):
+                self.events.clear()
+                prof, _lock = self.open_profile(f"loop-{python}")
+                error, entries = self.watch_through_link_loop(prof, loop)
+                self.assertIsInstance(error, storage.MountCheckFailed)
+                self.assertEqual(error.code, "storage-failed")
+                self.assertFalse(error.os_error)
+                self.assertEqual(entries, [True])
+                self.assertEqual(self.unreadable_events(), [])
+                self.assertNotIn("vault.autolock", [name for name, _ in self.events])
+                box = storage.Container(prof.path)
+                self.assertTrue(box.mounted())  # nothing said locked, nothing unmounted
+                profiles.lock(prof)
+                self.assertFalse(box.mounted())
+
+    def watch_through_link_loop(self, prof: profile.Profile, loop) -> tuple[BaseException | str, list]:
+        """The watcher with no engine to wait for, P resolved through `loop` (an error to raise, or None) from its first
+        unmount on: what it raised (or returned), and the `strict` of each unmount."""
+        real_unmount, real_resolve = storage.Container.unmount, Path.resolve
+        entries: list = []
+        outcome: list = []
+
+        def unmount(container, *args, **kwargs):
+            entries.append(kwargs.get("strict"))
+            return real_unmount(container, *args, **kwargs)
+
+        def resolve(path, strict=False):
+            error = loop(path, strict) if entries and path == prof.path else None
+            if error is not None:
+                raise error
+            return real_resolve(path, strict=strict)
+
+        def watch():
+            try:
+                outcome.append(profiles.autolock(prof, grace=0, poll=self.POLL))
+            except BaseException as exc:
+                outcome.append(exc)
+
+        with (
+            mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+        ):
+            thread = threading.Thread(target=watch, daemon=True)
+            thread.start()
+            thread.join(30)
+            self.assertFalse(thread.is_alive(), "the watcher looked again at a link loop")
+        [result] = outcome
+        return result, entries
 
 
 class SupervisedRunTest(StorageCase):
