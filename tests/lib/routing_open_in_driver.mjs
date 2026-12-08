@@ -850,7 +850,9 @@ function fakeWindow({ pending = false, gate = null } = {}) {
       if (pending) {
         await new Promise(resolve => setTimeout(resolve, 5));
       }
-      await gate;
+      if (gate) {
+        await gate;
+      }
       bars.push({ value, label, priority, buttons: buttons ?? null, closed: false, close() { this.closed = true; } });
     },
   };
@@ -953,6 +955,31 @@ async function olderLookupWaits(older) {
     return { shown, bars: barsOf(win) };
   });
 }
+// What a refusal's promise has come to after `turns` turns of the event loop (no real time): "pending" if nothing yet.
+async function settledAfter(promise, turns) {
+  let state = "pending";
+  promise.then(
+    value => (state = value),
+    e => (state = `error: ${e?.message}`),
+  );
+  for (let turn = 0; turn < turns; turn++) {
+    await flush();
+  }
+  return state;
+}
+// #1167: one queue for the refusals of every window. A bar whose append fails, or never ends (the engine waits for the
+// bar's element to be defined before a window's first bar, and a window that goes away meanwhile may never answer),
+// does not hold back a later refusal in another window.
+async function afterABrokenBar(append) {
+  return withTimers(undefined, async () => {
+    const broken = fakeWindow();
+    broken.gNotificationBox.appendNotification = append;
+    const other = fakeWindow();
+    const first = refuse(() => ({ window: broken }), "migrating");
+    const second = refuse(() => ({ window: other }), "agent-route");
+    return { first: await settledAfter(first, 5), second: await settledAfter(second, 5), bars: barsOf(other) };
+  });
+}
 results.refusal = {
   migrating: await shownRefusal(["migrating"]),
   agent_route: await shownRefusal(["agent-route"]),
@@ -977,6 +1004,10 @@ results.refusal = {
   queued_tab_moved: await queuedBehindAnother("moved"),
   older_lookup_waits: await olderLookupWaits([undefined, undefined, "tab"]),
   older_lookup_never_settles: await olderLookupWaits([undefined]),
+  after_a_failed_bar: await afterABrokenBar(async () => {
+    throw new Error("the window went away");
+  }),
+  after_a_bar_that_never_ends: await afterABrokenBar(() => new Promise(() => {})),
 };
 
 process.stdout.write(JSON.stringify(results));

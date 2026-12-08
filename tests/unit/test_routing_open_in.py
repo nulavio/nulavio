@@ -1199,6 +1199,17 @@ class RefusalBarTest(unittest.TestCase):
         self.assertEqual(never["shown"], [False, True], never)
         self.assertEqual(never["bars"], [{"label": "An agent uses this window", "closed": False}], never)
 
+    def test_a_broken_bar_does_not_hold_back_the_next_refusal(self):
+        """#1167: the refusals of every window share one queue. A bar whose append fails, or never ends (a window
+        that goes away while the engine defines the bar's element), is not waited for past the time limit: a later
+        refusal in another window is still shown."""
+        for name, first in (("after_a_failed_bar", "error: the window went away"), ("after_a_bar_that_never_ends", "pending")):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["first"], first, case)
+                self.assertEqual(case["second"], True, case)
+                self.assertEqual(case["bars"], [{"label": "An agent uses this window", "closed": False}], case)
+
 
 class LinkMenuRefusalSourceTest(unittest.TestCase):
     """background.js and the bridge run only in the engine (tests/integration/test_routing.py, test_14c): what they

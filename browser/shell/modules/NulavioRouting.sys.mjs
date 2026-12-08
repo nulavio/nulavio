@@ -84,6 +84,18 @@ function sleep(ms) {
   });
 }
 
+/** Waits for `promise` to settle, for up to `ms`: a timer only when it has not settled already. Never rejects. */
+async function settledWithin(promise, ms) {
+  const waiting = {};
+  try {
+    if ((await Promise.race([promise, waiting])) === waiting) {
+      await Promise.race([promise, sleep(ms)]);
+    }
+  } catch {
+    // settled
+  }
+}
+
 function webUrl(url) {
   let uri;
   try {
@@ -477,32 +489,38 @@ class NulavioRoutingClass {
    * while it waited gets nothing (the refusal is only logged, by the caller), a tab moved gets the bar in its window then
    * (#1167). A tab being moved is asked again every 100 ms until REFUSAL_WAIT_MS from when the refusal came, a time
    * read before each new lookup (a stalled main thread does not make it longer), and then given up as a closed one. The
-   * first lookup is always made, so a refusal that waited behind another one's adoption still shows its bar.
+   * first lookup is always made, so a refusal that waited behind another one's adoption still shows its bar. The
+   * queue is every window's: the next refusal waits for a bar's append for up to REFUSAL_WAIT_MS, not for one that
+   * fails or never ends (a window that goes away while the engine defines the bar's element).
    */
   async showRefusal(lookup, code, localize) {
     const deadline = ChromeUtils.now() + REFUSAL_WAIT_MS;
-    const shown = this.#refusals.then(async () => {
+    const turn = this.#refusals.then(async () => {
       let tab = lookup();
       while (tab === undefined) {
         await sleep(100);
         if (ChromeUtils.now() >= deadline) {
-          return false;
+          return null;
         }
         tab = lookup();
       }
       const win = tab?.window;
       const box = win && !win.closed ? win.gNotificationBox : null;
       if (!box) {
-        return false;
+        return null;
       }
       const key = /^[a-z][a-z-]{0,63}$/.test(String(code)) ? `err_${code.replaceAll("-", "_")}` : null;
       const label = (key && localize(key)) || localize("err_unexpected");
       box.getNotificationWithValue(REFUSED_BAR)?.close();
-      await box.appendNotification(REFUSED_BAR, { label: String(label), priority: box.PRIORITY_WARNING_MEDIUM }, []);
-      return true;
+      return { appended: box.appendNotification(REFUSED_BAR, { label: String(label), priority: box.PRIORITY_WARNING_MEDIUM }, []) };
     });
-    this.#refusals = shown.catch(() => {});
-    return shown;
+    this.#refusals = turn.then(shown => shown && settledWithin(shown.appended, REFUSAL_WAIT_MS)).catch(() => {});
+    const shown = await turn;
+    if (!shown) {
+      return false;
+    }
+    await shown.appended;
+    return true;
   }
 
   /**
