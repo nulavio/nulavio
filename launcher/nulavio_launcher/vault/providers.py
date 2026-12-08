@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 
+from .. import log
 from . import sodium
 from .core import Envelope, Vault, VaultError, new_id, printable
 
@@ -51,9 +52,7 @@ class Keyring:
         encoded = base64.b64encode(bytes(secret))
         result = self._run(["store", f"--label={label}", *self._attrs(attributes)], encoded)
         if result.returncode != 0:
-            # What secret-tool wrote, as `nulavio vault` prints it after the code: in one line of printable characters,
-            # without the line feed it ends with (#1303).
-            raise VaultError("keyring-store-failed", printable(result.stderr.decode(errors="replace").strip()[:200]))
+            raise self._refused("keyring-store-failed", result)
 
     def lookup(self, attributes: dict[str, str]) -> bytearray | None:
         result = self._run(["lookup", *self._attrs(attributes)])
@@ -64,8 +63,34 @@ class Keyring:
         except ValueError:
             return None
 
+    def _refused(self, code: str, result: subprocess.CompletedProcess) -> VaultError:
+        # What secret-tool wrote, as `nulavio vault` prints it after the code: in one line of printable characters,
+        # without the line feed it ends with (#1303).
+        return VaultError(code, printable(result.stderr.decode(errors="replace").strip()[:200]))
+
     def clear(self, attributes: dict[str, str]) -> None:
-        self._run(["clear", *self._attrs(attributes)])
+        """Remove the item with these attributes; one already gone is no error, one left in the keyring raises
+        "keyring-clear-failed" (#968).
+
+        What secret-tool clear says does not tell them apart (libsecret 0.20.5 to 0.21.8.2, tool/secret-tool.c and
+        libsecret/secret-methods.c): it exits 1 with secret-tool's words on an error from the Secret Service, and 1
+        without a word when it removed nothing, which is also what an item in a locked collection gets (only unlocked
+        items are removed); a delete prompt that was dismissed exits 0. So unless it wrote an error, the item is
+        looked up again: a lookup unlocks a locked collection with the keyring's own prompt, and an item it finds is
+        still there. secret-tool lookup also exits 1 both without a word (nothing found) and with its words (an error,
+        which is no answer: tool/secret-tool.c), so it is read here, not through lookup(), which reads both as None;
+        only that silent exit 1 is "gone", and a look-up killed by a signal is no answer either.
+        What it cannot see is an item whose unlock prompt is dismissed: that reads as gone."""
+        result = self._run(["clear", *self._attrs(attributes)])
+        if result.returncode != 0 and result.stderr.strip():
+            raise self._refused("keyring-clear-failed", result)
+        result = self._run(["lookup", *self._attrs(attributes)])
+        if result.returncode != 0 and result.stderr.strip():
+            raise self._refused("keyring-clear-failed", result)
+        if result.returncode == 0:
+            raise VaultError("keyring-clear-failed", "still in the keyring")
+        if result.returncode != 1:  # killed by a signal, or an exit secret-tool lookup never gives: no answer (#968 review)
+            raise VaultError("keyring-clear-failed", f"the look-up ended with {result.returncode}")
 
 
 def keyring_attributes(profile_id: str, envelope_id: str) -> dict[str, str]:
@@ -79,14 +104,35 @@ def add_os_keyring(vault: Vault, keyring: Keyring, label: str = "") -> Envelope:
     kek = sodium.random_bytes(sodium.KEY_BYTES)
     try:
         keyring.store("Nulavio profile key", attributes, kek)
-        stored = keyring.lookup(attributes)
-        if stored is None or not sodium.equal(stored, kek):
-            keyring.clear(attributes)
-            raise VaultError("keyring-store-failed", "read-back mismatch")
-        sodium.memzero(stored)
-        return vault.add_kek("os-keyring", kek, {"service": SERVICE, "attributes": attributes}, label, envelope_id)
+        try:
+            stored = keyring.lookup(attributes)
+            try:
+                if stored is None or not sodium.equal(stored, kek):
+                    raise VaultError("keyring-store-failed", "read-back mismatch")
+            finally:
+                if stored is not None:
+                    sodium.memzero(stored)
+            return vault.add_kek("os-keyring", kek, {"service": SERVICE, "attributes": attributes}, label, envelope_id)
+        except BaseException:
+            # Stored, and in no envelope: a read-back that failed or did not match, or no envelope written. The
+            # caller has nothing to clear it by, so it goes here, and the error raised stays the first one (#968).
+            take_back(keyring, attributes)
+            raise
     finally:
         sodium.memzero(kek)
+
+
+def take_back(keyring: Keyring, attributes: dict[str, str]) -> str | None:
+    """Clear an item that opens nothing, as well as it can. One not confirmed gone (an error from secret-tool, still
+    there, no secret-tool or no answer) is logged as vault.keyring-left, with its code only, and that code is returned
+    for the caller to say; None when it is gone, or was not there."""
+    try:
+        keyring.clear(attributes)
+    except (VaultError, OSError) as exc:
+        code = getattr(exc, "code", type(exc).__name__)
+        log.event("vault.keyring-left", code=code)
+        return code
+    return None
 
 
 def unlock_os_keyring(vault: Vault, keyring: Keyring) -> None:
@@ -110,9 +156,19 @@ def unlock_os_keyring(vault: Vault, keyring: Keyring) -> None:
     raise VaultError("keyring-missing")
 
 
-def remove_os_keyring(vault: Vault, keyring: Keyring, envelope_id: str) -> None:
+def remove_os_keyring(vault: Vault, envelope_id: str) -> dict[str, str]:
+    """Remove the method from `vault` (in memory) and return its keyring item's attributes, for take_back() once the
+    caller has saved `vault` (#968).
+
+    The item goes after the save, never before, and a keyring that will not let it go does not keep the method: once
+    vault.json and its .bak (written first, with the same content: Vault.save) no longer hold the envelope, the item
+    opens nothing Nulavio keeps. A new key's staged key file (P.vault/rekey/, settled before any change under the same
+    lock: Container.recording) has its own envelopes and items, and the record inside the volume holds a generation,
+    no key. What it still opens is what any removed method's secret opens: a copy of the key file from before (R70).
+    A save that fails before vault.json is replaced leaves the method and its item as they were; one that fails
+    after it takes the item back all the same (vault.cli._taken_back)."""
     env = next((e for e in vault.envelopes("os-keyring") if e.id == envelope_id), None)
     if env is None:
         raise VaultError("not-found")
     vault.remove(envelope_id)
-    keyring.clear(env.data["attributes"])
+    return env.data["attributes"]
