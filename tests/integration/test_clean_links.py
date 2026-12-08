@@ -95,11 +95,13 @@ class CleanLinksTest(unittest.TestCase):
 
     def test_02_a_clean_link_drops_each_added_parameter_and_keeps_the_pages_own(self):
         self.strip_list_read()
-        # Opened directly, the address loses the added parameters once the lists are in (test_03), and the clean item
-        # then stays disabled with nothing to clean: the state a 160.0-0.6 release run and the #1371 rehearsal ended
-        # in. #381's wait for the lists checked the address asked for, not the one loaded, so it could not tell. The
-        # page's own address goes through the stripper untouched; the full one is then put on it within the site,
-        # where no stripping applies.
+        # Opened directly, the address loses the added parameters once the lists are in (test_03 shows the stripping
+        # later in the run), and the clean item then stays disabled with nothing to clean. That is most likely how a
+        # 160.0-0.6 release run and the #1371 rehearsal ended with the item disabled, though not shown: their logs
+        # would read the same if no text directive had been built, which leaves both copy items disabled. MENU now
+        # reports the copy item and the loaded address, which tell the two apart. #381's wait for the lists checked
+        # the address asked for, not the one loaded, so it could not tell. The page's own address goes through the
+        # stripper untouched; the full one is then put on it within the site, where no stripping applies.
         self.m.navigate(self.server.url("/highlight?id=7"))
         self.m.execute("history.replaceState(null, '', arguments[0]);", [self.page])
         harness.wait_until(lambda: self.m.chrome(LOADED) == self.page, 10)
