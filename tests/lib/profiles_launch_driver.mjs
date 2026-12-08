@@ -32,12 +32,15 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // it is deleted meanwhile (its engine exited without answering, so its lock no longer kept it), or the directory of a
 // new profile that got its id; undefined, it stays. removed: true from then on.
 const STALL_MS = 25000;
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false, failMs: 0, stalls: false, stalling: false, blocked: [] };
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false, failMs: 0, stalls: false, stalling: false, blocked: [], locks: [], lockReads: 0 };
 
 const service = {
   currentProfile: { id: "current" },
   isEnabled: true,
   getProfile: async id => {
+    if (state.lookupFails) {
+      throw new Error("the profiles database could not be read");
+    }
     if (!state.removed) {
       return { id, path: PROFILE };
     }
@@ -137,7 +140,13 @@ const stand = {
   },
   engineOnProfile,
   NulavioAgentNetwork: { driven: () => state.driven },
+  // locks (#1062): what the reads of the lock state find, one after the other, before state.lock again (the profile
+  // locked between two reads). lockReads: how many reads there were.
   profileLockState: async () => {
+    state.lockReads += 1;
+    if (state.locks.length) {
+      state.lock = state.locks.shift();
+    }
     if (state.lock === "unreadable") {
       throw new Error("unreadable");
     }
@@ -333,6 +342,7 @@ function prepare(conditions) {
   Object.assign(state, { failMs, stalls, stalling: false, blocked: [], deletes: conditions.deletes, removed: false });
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
+  Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
@@ -379,6 +389,7 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
     logged: state.logged,
     helper: state.helper,
     staged: state.files.has(STAGING),
+    ...(conditions.locks ? { lockReads: state.lockReads } : {}),
   };
 }
 
@@ -398,6 +409,12 @@ const finished = () => {
 const left = () => ({ encrypted: state.lock !== "plain", locked: state.lock === "locked", methods: [] });
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
+};
+// The person deleted the profile in Settings while `status` ran (#1062, as #1066 review, round 3 for routing), or
+// deleted it and made another that got its id (`heir`, its directory): `status` then refused, or finished.
+const gone = (then, heir = null) => () => {
+  Object.assign(state, { removed: true, deletes: heir });
+  return then();
 };
 
 // #1093: launches of the closed profile at once through the menus. `launches` are begun one after the other (with
@@ -509,6 +526,25 @@ const cases = {
   switch_staged_open_silent: () => launch({ staged: true, settle: undone, engine: "running", running: false }, switchTo),
   switch_staged_reused_pid: () => launch({ staged: true, settle: undone, engine: "reused", running: false }, switchTo),
   switch_staged_zombie: () => launch({ staged: true, settle: undone, engine: "zombie", running: false }, switchTo),
+  // #1062: what switchTo() answers is what was done. The profile locked between its look and the launch: one reading
+  // decides, and the panel is told "locked" rather than "launched" beside an unlock page it did not ask for.
+  switch_locks_meanwhile: () => launch({ locks: ["plain", "locked"] }, switchTo),
+  switch_unreadable: () => launch({ lock: "unreadable" }, switchTo),
+  // A staged profile whose lock names a live process and that reads as locked or cannot be read: the guard's refusal
+  // ("migrating", no unlock page), not "locked" or the lock state's own error (#1043 review, round 3).
+  switch_staged_open_locked: () => launch({ lock: "locked", staged: true, settle: undone, engine: "running" }, switchTo),
+  switch_staged_open_unreadable: () => launch({ lock: "unreadable", staged: true, settle: undone, engine: "running" }, switchTo),
+  // Deleted (or its id given to a new profile) while the helper's `status` ran: "not-found", not "migrating" or
+  // "locked" (#1062, comments).
+  switch_staged_deleted_refused: () => launch({ staged: true, settle: gone(refused) }, switchTo),
+  switch_staged_heir_refused: () => launch({ staged: true, settle: gone(refused, "/profiles/new") }, switchTo),
+  switch_staged_deleted_finished: () => launch({ staged: true, settle: gone(finished) }, switchTo),
+  // The group's list cannot be read after a refusal: nothing confirms the profile is gone, and the refusal stays.
+  switch_staged_refused_lookup_fails: () => launch({ staged: true, settle: () => ((state.lookupFails = true), refused()) }, switchTo),
+  // Its engine exits as it is reached, and `status` then finishes the protection: read again, the profile is locked,
+  // and the panel is told so, with no unlock page, on that second reading too.
+  switch_staged_open_exits_finished: () =>
+    launch({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }, switchTo),
   // #1093: "Move tab to profile" twice while the profile is closed: one engine, and the second tab waits for it.
   moved_twice: () => together({ running: false, answersAfter: 1 }, [moveTab, moveTab]),
   // Its engine never answers (it exited at start-up): the second waits until the deadline, then starts one itself.

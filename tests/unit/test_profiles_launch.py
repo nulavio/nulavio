@@ -348,6 +348,61 @@ class SwitchToTest(unittest.TestCase):
                 self.assertIn(".plaintext-migrating", words)
                 self.assertNotIn("nulavio vault", words)  # bare `vault status` would undo through a protection's folder
 
+    def test_what_it_answers_is_what_one_reading_decided(self):
+        """#1062: switchTo() read the lock state, then handed the launch to the guard, which read it again. A profile
+        that locked in between got the unlock page from the guard while switchTo() answered "launched", and the panel
+        and Settings said it was opening. One reading decides now, and the answer is what was done with it."""
+        case = self.cases["switch_locks_meanwhile"]
+        self.assertEqual(
+            (case.get("answer"), case["launched"], case["unlockPages"], case["lockReads"]),
+            ({"action": "launched"}, 1, 0, 1),
+            case,
+        )
+        # Never an unlock page the panel did not ask for: a locked profile is said ("locked"), and one whose state
+        # cannot be read is a failure, not taken for locked.
+        for name in ("switch_locked", "switch_unreadable"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertNotIn("answer", case)
+                self.assertEqual((case["launched"], case["unlockPages"], case["unlockCalls"]), (0, 0, []), case)
+        self.assertNotEqual(self.cases["switch_unreadable"]["error"], "locked")
+
+    def test_a_staged_profile_beside_a_live_lock_is_refused_as_the_guard_refuses_it(self):
+        """#1062, #1043 review round 3: a staged profile whose lock names a live process and that reads as locked or
+        cannot be read is no engine on it, and the guard refuses it ("migrating", no unlock page). switchTo() read the
+        lock state itself first and failed with "locked", or with the lock state's own error, before the guard ran."""
+        for name in ("switch_staged_open_locked", "switch_staged_open_unreadable"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("error"), "migrating", case)
+                self.assertNotIn("answer", case)
+                self.assertEqual((case["helper"], case["staged"]), ([], True), case)
+                self.assertEqual((case["launched"], case["sent"], case["started"], case["unlockPages"]), (0, [], [], 0), case)
+
+    def test_a_profile_deleted_while_it_is_settled_is_said_to_be_gone(self):
+        """#1062 (comments; routing's #1066 review): the helper's `status` can take a while, and the person can delete
+        the profile in Settings meanwhile, or delete it and make another that gets its id. switchTo() then failed with
+        "migrating" (`status` failed) or "locked" (it finished) for a profile that is no longer there: "not-found" now,
+        and nothing is sent, started or opened for it."""
+        for name in ("switch_staged_deleted_refused", "switch_staged_heir_refused", "switch_staged_deleted_finished"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("error"), "not-found", case)
+                self.assertNotIn("answer", case)
+                self.assertEqual(case["helper"], ["status"], case)
+                self.assertEqual((case["launched"], case["sent"], case["started"], case["unlockPages"]), (0, [], [], 0), case)
+        # A list that cannot be read confirms nothing: the refusal stays what it was.
+        case = self.cases["switch_staged_refused_lookup_fails"]
+        self.assertEqual((case.get("error"), case["helper"], case["staged"]), ("migrating", ["status"], True), case)
+
+    def test_a_second_reading_after_an_engine_that_did_not_answer_still_answers_the_panel(self):
+        """#1062: an engine taken for open that does not answer is read again; `status` then finishes the protection and
+        the profile reads as locked. The panel is told "locked" on that reading too, and no unlock page opens for it."""
+        case = self.cases["switch_staged_open_exits_finished"]
+        self.assertEqual(case.get("error"), "locked", case)
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["launched"], case["started"], case["unlockPages"], case["unlockCalls"]), (0, [], 0, []), case)
+
 
 @requires_node
 class OneStartInFlightTest(unittest.TestCase):
