@@ -3471,6 +3471,76 @@ class AuditTest(Home):
                 done, tab = said[tool]
                 self.assert_called_off(result, how, done + (went if sent else ""), tab)
 
+    def test_a_call_ended_while_where_a_navigation_went_is_checked_says_it_was_done(self):
+        # _arrived, after navigate and tab_new (#1315): a redirect, or a form the loaded page sent by itself, took the
+        # tab to another of the agent's sites, whose host is looked up to check what that address needs. A call ended
+        # during that lookup gets its own refusal, which said only the tab: the agent could take the navigation for not
+        # done and navigate again, and have the form sent twice. It now says what was done, as _landed's does.
+        self.addCleanup(registry.set_stopped, False)
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
+        went = ", and the form the page then tried to send was let go"
+        for (tool, arguments), how, sent in itertools.product(calls, self.CALLED_OFF, (False, True)):
+            with self.subTest(tool=tool, how=how, sent=sent):
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"arrived-{tool}-{how}-{int(sent)}", "other", "autonomous")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                moved: list[bool] = []  # the tab is at the other site from then on
+
+                def command(method, *_a, sent=sent, moved=moved, **_k):
+                    if method == "browsingContext.navigate" and not sent:
+                        moved.append(True)  # a redirect
+                    return {"context": "t2"} if method.endswith("create") else {}
+
+                def settle(*_a, moved=moved, **_k):
+                    moved.append(True)  # where the form the page sent as it loaded went
+                    return True
+
+                engine = mock.Mock()
+                engine.command.side_effect = command
+                cancel = threading.Event()
+                hosts: list[str] = []
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=settle) as settled,
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, m=moved, **_k: self.ANOTHER_SITE if m else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=AssertionError("described: not _arrived")),
+                    self.during_lookup_of("other.example", self.called_off(how, bridge, cancel), hosts),
+                ):  # fmt: skip
+                    result = bridge.call(tool, arguments, cancel)
+                self.assertEqual(settled.call_count, 1 if sent else 0)
+                self.assertIn("other.example", hosts)
+                done, tab = said[tool]
+                self.assert_called_off(result, how, done + (went if sent else ""), tab)
+
+    def test_a_call_ended_where_the_form_a_loaded_page_sent_went_says_it_went(self):
+        # The same, on a page real down to the engine's commands (#1315): the page sends a form as it loads, the person
+        # lets it go, it lands on another of the agent's sites, and the call is paused during that host's lookup.
+        approver = Approve("once")
+        bridge, page = self.page(approver)
+        page.landed = lambda: page.goes(self.ANOTHER_SITE, held=0)
+        hosts: list[str] = []
+        with self.during_lookup_of("other.example", self.called_off("paused", bridge, threading.Event()), hosts):
+            result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual(page.sent, [("realm-2", "https://example.org/pay")])
+        self.assertIn("other.example", hosts)
+        self.assert_called_off(result, "paused", "The navigation was done, and the form the page then tried to send was let go")
+
+    def uploads_from(self, bridge) -> None:
+        """An AI Workspace started with uploads, whose uploads folder holds report.txt."""
+        folder = self.home / "uploads"
+        folder.mkdir(exist_ok=True)
+        (folder / "report.txt").write_text("artificial")
+        bridge.workspace = mock.Mock(uploads=True, bidi=None)  # no engine of its own: the page is the stand-in
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(tools, "_uploads", return_value=folder))
+        stack.enter_context(mock.patch.object(tools.Bridge, "_owner", return_value=""))
+
     def test_a_call_ended_while_where_a_sent_form_left_the_tab_is_looked_up_says_the_form_went(self):
         # _where after a form went out (#761 review): one the click or the answer to a dialog made the page send, or one
         # held from an earlier action that this call let go before anything else. It landed on another of the agent's
@@ -3482,6 +3552,9 @@ class AuditTest(Home):
             "dialog": (answer, "The answer was done, and the form the page then tried to send was let go"),
             "earlier": (self.CLICK,
                         "The form the page had tried to send after an earlier action was let go, and nothing else was done"),
+            # onchange="this.form.submit()" on the file field (#1315: no test covered the upload's wording).
+            "upload": (("upload", {"tab": "t1", "element": "e1", "file": "report.txt"}),
+                       "The upload was done, and the form the page then tried to send was let go"),
         }  # fmt: skip
         for case, (call, done) in cases.items():
             with self.subTest(case=case):
@@ -3498,6 +3571,16 @@ class AuditTest(Home):
                         return command(method, *a, **k)
 
                     page.engine.command.side_effect = answered
+                elif case == "upload":
+                    self.uploads_from(bridge)
+                    command = page.engine.command.side_effect
+
+                    def chosen(method, *a, page=page, command=command, **k):
+                        if method == "input.setFiles":
+                            page.held = 1  # its change handler sends the form
+                        return command(method, *a, **k)
+
+                    page.engine.command.side_effect = chosen
                 else:
                     page.held = 1
                     page.click = lambda: self.fail("clicked: the earlier form comes first")
