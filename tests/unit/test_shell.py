@@ -635,6 +635,29 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         refused = r"e => showFailure\(e\)"
         self.assertRegex(handler, r"\.then\(\s*closeSoon,\s*" + refused + r"\s*\)")
 
+    def test_a_locked_refusal_of_its_open_button_shows_the_unlock_methods(self):
+        """#1062: the profile locked after the page showed it as not locked, and "Open" was refused with "locked". The
+        page kept the "not locked" headline and only its Open button, so the person had to reload it to reach the
+        unlock methods. It reads itself again now, as on load: the locked state, its headline and its methods; the
+        refusal is said unless it was that button's and the profile now reads as locked."""
+        unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
+        self.assertIn('const isLocked = e => String(e?.message ?? e) === "locked";', unlock)
+        failure = unlock[unlock.index('async function showFailure(e, state = "error")') :]
+        failure = failure[: failure.index("\n}\n")]
+        start = failure.index("if (isLocked(e)) {")
+        branch = failure[start : failure.index("\n  }\n", start)]
+        self.assertLess(start, failure.index("if (!isGone(e) && !isRefused(e))"), failure)
+        self.assertIn("await render()", branch)
+        # Quiet only for the Open button's refusal: an unlock whose open was refused as locked (attempt(), the phone,
+        # which end here too) is said.
+        self.assertLess(branch.index("const opening = !profile.encrypted || !profile.locked;"), branch.index("await render()"))
+        self.assertIn("} else if (!opening || !profile.encrypted || !profile.locked) {", branch)
+        # The locked state sets its own headline: after the "not locked" one, a reading again must not keep it.
+        body = unlock[unlock.index("async function render()") :]
+        locked = body[body.index("if (!profile.encrypted || !profile.locked) {") :]
+        locked = locked[locked.index("\n  }\n") :]
+        self.assertIn('byId("headline").textContent = t("vaultLockedHeadline");', locked[: locked.index('byId("explain")')])
+
     def test_the_words_exist_in_both_languages_and_say_nothing_about_a_refreshed_list(self):
         for name in ("en", "pt_BR"):
             with self.subTest(locale=name):
@@ -1712,9 +1735,10 @@ class RequestPageRemovedTest(unittest.TestCase):
 
 @requires_node
 class RequestWatcherTest(unittest.TestCase):
-    """#850 and #863: the Shell's request watcher (NulavioAI.sys.mjs, its poll) opens no page for a request whose
-    time has passed or that cannot be read, and removes its files; a request that ends between the watcher's listing
-    and its claim leaves no marker and no page. Run under Node against an in-memory request folder
+    """#850, #863 and #838: the Shell's request watcher (NulavioAI.sys.mjs, its poll) opens no page for a request
+    whose time has passed or that cannot be read, and removes its files; a request that ends between the watcher's
+    listing and its claim leaves no marker and no page; one that ends before the claim gets no marker at all; one the
+    bridge has not published yet is left alone. Run under Node against an in-memory request folder
     (tests/lib/ai_request_poll_driver.mjs)."""
 
     @classmethod
@@ -1737,6 +1761,12 @@ class RequestWatcherTest(unittest.TestCase):
 
     def test_a_request_removed_at_the_claim_leaves_no_marker_and_no_page(self):
         self.assertEqual(self.out["removed_at_claim"], {"opened": [], "left": []})
+
+    def test_a_request_removed_before_the_claim_gets_no_marker_and_no_page(self):
+        self.assertEqual(self.out["removed_after_read"], {"opened": [], "left": [], "claims": 0})
+
+    def test_a_request_not_published_yet_is_left_to_its_bridge(self):
+        self.assertEqual(self.out["unpublished"], {"opened": [], "left": ["1111111111111111.tmp"], "claims": 0})
 
     def test_a_file_that_is_not_a_request_is_left_alone(self):
         self.assertEqual(self.out["foreign"], {"opened": [], "left": ["notes.json"]})

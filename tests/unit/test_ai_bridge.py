@@ -5955,6 +5955,41 @@ class WorkspaceTest(Home):
         box.vault_path.write_text("{}", encoding="utf-8")
         return box
 
+    @staticmethod
+    def mount_row(folder: Path, mount_id: bytes, parent: bytes, kind: bytes, source: bytes) -> bytes:
+        """A row of /proc/self/mountinfo mounted at `folder`: its resolved path escaped as the kernel writes it, so a
+        TMPDIR with a space in it does not cut the field (#959, #996 review)."""
+        field = os.fsencode(str(folder.resolve()))
+        for byte, escape in ((b"\\", b"\\134"), (b" ", b"\\040"), (b"\t", b"\\011"), (b"\n", b"\\012")):
+            field = field.replace(byte, escape)
+        return b" ".join((mount_id, parent, b"0:" + mount_id, b"/", field, b"rw,nosuid,nodev", b"-", kind, source, b"rw"))
+
+    def volume_row(self, folder: Path, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+        """The profile's own gocryptfs volume mounted at its folder."""
+        cipher = os.fsencode(str(folder.with_name(folder.name + ".vault") / "cipher")).replace(b" ", b"\\040")
+        return self.mount_row(folder, mount_id, parent, b"fuse.gocryptfs", cipher)
+
+    def sshfs_row(self, folder: Path, mount_id: bytes = b"41", parent: bytes = b"35") -> bytes:
+        """Another file system of the user's (SSHFS) mounted at the profile's folder; `parent` 40 puts it over the volume."""
+        return self.mount_row(folder, mount_id, parent, b"fuse.sshfs", b"host:/home")
+
+    @staticmethod
+    def faked_mounts(table: list):
+        """storage.mountinfo_lines reading `table` as it is at each call, so a test can change what is mounted while the
+        target starts. An OSError in it is a mount table that cannot be read (ENOMEM): a strict read raises it, a
+        lenient one reads nothing mounted, as paths.mountinfo_lines does."""
+        from nulavio_launcher.vault import storage
+
+        def lines(*, strict: bool = False) -> list[bytes]:
+            failure = next((row for row in table if isinstance(row, OSError)), None)
+            if failure is None:
+                return list(table)
+            if strict:
+                raise failure
+            return []
+
+        return mock.patch.object(storage, "mountinfo_lines", side_effect=lines)
+
     def test_a_protected_profile_is_not_locked_before_its_prefs_are_gone(self):
         """The auto-lock watcher sees the agent's engine exit and unmounts the volume under the profile's state lock.
         stop() holds that lock from before the engine exits until the temporary prefs are out of prefs.js, so the
@@ -6415,7 +6450,7 @@ class WorkspaceTest(Home):
 
         with (
             mock.patch.object(engine, "require_nulavio"),
-            mock.patch.object(Container, "mounted", return_value=True),
+            self.faked_mounts([self.volume_row(folder)]),  # open: its volume alone at its folder (#1041)
             mock.patch.object(Container, "_state_lock", counted),
             mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
             mock.patch.object(ProfileTarget, "_remove_saved", watched),
@@ -6428,6 +6463,142 @@ class WorkspaceTest(Home):
         self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
         with box._state_lock(wait=0):
             pass  # released once the start has failed
+
+    def test_a_protected_profile_reads_as_open_only_with_its_volume_at_its_folder(self):
+        """#1041: check() asked only whether anything was mounted at the profile's folder P, so another file system there
+        (SSHFS, say), alone or over the volume, read as an open profile and the agent's engine started on it. It goes by
+        the mount table's type field now, as `nulavio run` does (#984): no gocryptfs volume at P is a locked profile,
+        another file system there, alone, over or under the volume, is refused with its own code, and a mount table
+        that cannot be read is refused too, never read as nothing mounted. Nothing is written into the folder."""
+        from nulavio_launcher.ai.workspace import TargetError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        cases = {
+            "nothing mounted": ([], "profile-locked"),
+            "another file system alone": ([self.sshfs_row(folder)], "profile-other-mount"),
+            "another file system over the volume": ([self.volume_row(folder), self.sshfs_row(folder, parent=b"40")],
+                                                    "profile-other-mount"),
+            "the volume over another file system": ([self.sshfs_row(folder), self.volume_row(folder, b"42", b"41")],
+                                                    "profile-other-mount"),
+            "a mount table that cannot be read": ([enomem], "profile-unchecked"),
+        }  # fmt: skip
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        for case, (table, code) in cases.items():
+            with self.subTest(case), self.faked_mounts(table), self.assertRaises(TargetError) as refused:
+                target.check()
+            self.assertEqual(refused.exception.code, code, case)
+            self.assertEqual(list(folder.iterdir()), [], case)
+        with self.faked_mounts([self.volume_row(folder)]):
+            target.check()  # its volume alone: open
+        plain = self.home / "profiles" / "plain"
+        plain.mkdir()
+        with self.faked_mounts([self.sshfs_row(plain)]):
+            # A profile with no Vault beside it is not one the Vault protects: a file system of the user's there is
+            # the user's choice, as for `nulavio run`.
+            ProfileTarget("ag-1", "Plain", plain, downloads_dir=self.home / "dl").check()
+
+    def protected_bridge(self, folder: Path):
+        """A Bridge whose agent may use the protected profile "Trabalho" at `folder` without asking."""
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "allow")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        return bridge
+
+    BRIDGE_REFUSALS: ClassVar[dict[str, str]] = {
+        "profile-locked": "the profile Trabalho is locked: only the user can unlock it; agents never get keys",
+        "profile-other-mount": "another file system is mounted at the folder of the profile Trabalho; nothing was started",
+        "profile-unchecked": "the folder of the profile Trabalho could not be checked; nothing was started",
+    }
+
+    def test_an_agent_is_refused_a_protected_profile_with_another_file_system_at_its_folder(self):
+        """#1041: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        cases = {
+            "profile-other-mount": [self.sshfs_row(folder)],
+            "profile-locked": [],
+            "profile-unchecked": [enomem],
+        }
+        for code, table in cases.items():
+            with (
+                self.subTest(code),
+                self.faked_mounts(table),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS[code], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(list(folder.iterdir()), [])
+
+    def test_a_protected_profile_is_looked_at_again_right_before_its_engine_starts(self):
+        """#1041, as #1013 for `nulavio run`: check() looks at P before the temporary prefs are written, and the engine
+        is handed P as a path. Another file system mounted over the volume in between (SSHFS, say), the volume gone
+        (unmounted by hand, say: the watcher locks under the state lock the start holds), or a mount table that cannot be read at
+        that moment: the start is refused as check() refuses it, right before the engine would have started, and lets
+        go of the profile's state lock. Its clean-up goes by path, as for any failed start: with a cover at P it is the
+        cover's user.js it reads, and the lines left in the volume under it go at the next agent session (R36)."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        volume = self.volume_row(folder)
+        cases = {
+            "profile-other-mount": [volume, self.sshfs_row(folder, parent=b"40")],
+            "profile-locked": [],
+            "profile-unchecked": [enomem],
+        }
+        write_prefs = ProfileTarget._write_prefs
+        for code, meanwhile in cases.items():
+            table = [volume]
+
+            def written(this, meanwhile=meanwhile, table=table):
+                write_prefs(this)
+                table[:] = meanwhile  # mounted, unmounted or unreadable once the profile is prepared
+
+            with (
+                self.subTest(code),
+                self.faked_mounts(table),
+                mock.patch.object(ProfileTarget, "_write_prefs", written),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS[code], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertFalse((folder / "user.js").exists())  # the failed start's clean-up, by path
+            with box._state_lock(wait=0):
+                pass  # let go once the start was refused
 
     def test_a_profile_engine_whose_endpoint_refuses_the_connection_is_not_left_open(self):
         """#640: the engine wrote its endpoint but the connection to it failed (refused, or a broken handshake). The call
@@ -6559,6 +6730,98 @@ class WorkspaceTest(Home):
         self.assertNotIn("work-1", bridge.owner)
         self.assertEqual((folder / "user.js").read_text(), user_pref)
         self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def quitting(self, target: ProfileTarget, shutdown: float, gate: threading.Event | None = None):
+        """The target's engine quits by itself, slowly (#1343): its connection has closed, and its process exits once a
+        wait gives it `shutdown` seconds; a shorter wait times out at once, and nothing sleeps. With `gate`, the long
+        enough wait returns only once the gate is set. Returns the engine (its waits and the signals sent to its group
+        are kept; a signal ends it) and an event set when the long enough wait starts. The profile counts as in use
+        while the engine runs, as its lock file says."""
+        from nulavio_launcher import profile
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        engine = SimpleNamespace(pid=4_000_000, returncode=None, waits=[], signals=[])
+        waiting = threading.Event()
+
+        def wait(timeout=None):
+            engine.waits.append(timeout)
+            if engine.returncode is None:
+                if timeout is not None and timeout < shutdown:
+                    raise subprocess.TimeoutExpired("nulavio", timeout)
+                waiting.set()
+                if gate is not None:
+                    gate.wait(10)
+                engine.returncode = 0
+            return engine.returncode
+
+        def killpg(pid, sig):
+            self.assertEqual(pid, engine.pid)
+            engine.signals.append(sig)
+            engine.returncode = -sig
+
+        engine.wait, engine.poll = wait, lambda: engine.returncode
+        self.enterContext(mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg))
+        self.enterContext(mock.patch.object(profile.Profile, "running_pid", lambda _self, strict=False: (
+            engine.pid if engine.returncode is None else None)))  # fmt: skip
+        target.process = engine
+        target.bidi.disconnected = True
+        return engine, waiting
+
+    def test_a_profile_engine_that_quits_by_itself_gets_the_time_a_clean_shutdown_takes(self):
+        """#1343: the profile's last window closed, and its engine takes 40 s to quit, as a clean Gecko shutdown may (up
+        to 60 s and 10 s per phase). The Bridge's reap at the next call waits for it, then takes the temporary prefs out.
+        Before, it sent SIGTERM after 10 s and SIGKILL 5 s later, while the engine may still have been writing the
+        profile."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        engine, _ = self.quitting(targets[0], shutdown=40)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_the_end_waits_for_a_profile_engine_that_quits_by_itself(self):
+        """#1343 with #864: the session ends while the reap at the start of a call waits for a profile's engine that
+        quits by itself. end() returns only once that engine has exited by itself and its temporary prefs are out."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        engine, waiting = self.quitting(targets[0], shutdown=40, gate=gate)
+        worker, _ = DisconnectTest.call_aside(bridge, "tabs_list", {})
+        self.assertTrue(waiting.wait(5), "the reap did not wait for the engine to quit")
+        ender = threading.Thread(target=bridge.end, daemon=True)
+        ender.start()
+        ender.join(0.5)
+        self.assertTrue(ender.is_alive(), "end() returned while the engine was still quitting")
+        self.assertIn(TEMPORARY, (folder / "user.js").read_text())
+        gate.set()
+        ender.join(5)
+        worker.join(5)
+        self.assertFalse(ender.is_alive())
+        self.assertFalse(worker.is_alive())
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertFalse((folder / "user.js").exists(), "the temporary prefs stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
+
+    def test_closing_the_session_gives_a_profile_engine_that_quits_by_itself_its_time(self):
+        """#1343: the session closes before a call saw that the profile's engine quits by itself. close() gives it the
+        same time as the reap, then takes the temporary prefs out."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        engine, _ = self.quitting(targets[0], shutdown=40)
+        bridge.close()
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertFalse((folder / "user.js").exists(), "the temporary prefs stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
 
     def test_a_profile_another_engine_took_over_is_left_to_it(self):
         """#640: the agent's engine ended and another one started in the profile before the Bridge saw it (`nulavio run
@@ -7553,6 +7816,122 @@ class AutonomyControlsTest(Home):
                 self.assertEqual(len(written), 0 if when == "read" else 1)  # a stop during the read writes nothing
                 self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
+    def test_a_request_called_off_while_it_is_written_is_never_published(self):
+        """#838: a pause, a revocation, a new key, a cancel or the stop while the request is written. It is written
+        under a name the window's watcher does not pick up (`<id>.tmp`) and published (`<id>.json`) only after a last
+        check, so no window can take it meanwhile, the assistant's stream is not told of it, and it is removed."""
+        self.addCleanup(registry.set_stopped, False)
+        cancel = threading.Event()
+        real_write = registry.paths.write_private_file
+        cases = (
+            ("pause", lambda a: registry.pause(a, True)),
+            ("revoke", registry.revoke),
+            ("rotate", registry.rotate_token),
+            ("cancel", lambda a: cancel.set()),
+            ("stop", lambda a: registry.set_stopped(True)),
+        )
+        for name, act in cases:
+            with self.subTest(name):
+                registry.set_stopped(False)
+                cancel.clear()
+                agent, _ = registry.add(f"w {name}", "other", "restricted")
+                calling, key = registry.get(agent["id"]), agent["token_sha256"]
+                published: list[list[str]] = []
+
+                def write(path, *args, act=act, agent_id=agent["id"], published=published, **kwargs):
+                    real_write(path, *args, **kwargs)
+                    if Path(path).parent == registry.requests_dir():
+                        published.append(sorted(p.name for p in registry.requests_dir().glob("*.json")))
+                        act(agent_id)  # while the request was written
+
+                shown: list[dict] = []
+                approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05,
+                                                    on_request=shown.append)  # fmt: skip
+                with mock.patch.object(registry.paths, "write_private_file", write):
+                    self.assertEqual(approver.ask(calling, "interact", None, cancel=cancel, key_sha256=key), "deny")
+                self.assertEqual(published, [[]])  # written once, and never where a window looks
+                self.assertEqual(shown, [])
+                self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_request_cancelled_during_the_last_check_is_never_published(self):
+        """#838: a cancel that comes while the last check before publishing reads the registry (after it looked at the
+        cancel) is still seen before the request is renamed into place: nothing is published and no one is told."""
+        agent, _ = registry.add("l", "other", "restricted")
+        calling = registry.get(agent["id"])
+        cancel = threading.Event()
+        real_load, real_write = registry.load, registry.paths.write_private_file
+        written: list[str] = []
+        published: list[list[str]] = []
+
+        def load(*args, **kwargs):
+            if written:
+                cancel.set()  # only during a registry read after the request was written
+            return real_load(*args, **kwargs)
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            if Path(path).parent == registry.requests_dir():
+                written.append(Path(path).name)
+
+        def told(body):
+            published.append(sorted(p.name for p in registry.requests_dir().iterdir()))
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05, on_request=told)
+        with mock.patch.object(registry, "load", load), mock.patch.object(registry.paths, "write_private_file", write):
+            self.assertEqual(approver.ask(calling, "interact", None, cancel=cancel), "deny")
+        self.assertEqual(len(written), 1)
+        self.assertEqual(published, [])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_request_is_published_whole_and_only_then_told(self):
+        """#838: the request is written as `<id>.tmp`, which no window and no overview picks up, and renamed to
+        `<id>.json` before the assistant's stream is told of it; a request no window takes still goes to the next
+        approver, and its files go."""
+        agent, _ = registry.add("p", "other", "restricted")
+        real_write = registry.paths.write_private_file
+        at_write: list[list[str]] = []
+        at_told: list[list[str]] = []
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            if Path(path).parent == registry.requests_dir():
+                at_write.append(sorted(p.suffix for p in registry.requests_dir().iterdir()))
+                self.assertEqual(registry.pending_requests(), [])  # not listed by Settings' overview yet
+
+        def told(body):
+            at_told.append(sorted(p.name for p in registry.requests_dir().iterdir()))
+            self.assertEqual([r["id"] for r in registry.pending_requests()], [body["id"]])
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=0.1, timeout=30, poll=0.02, on_request=told)
+        with mock.patch.object(registry.paths, "write_private_file", write):
+            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertEqual(at_write, [[".tmp"]])
+        self.assertEqual(len(at_told), 1)
+        self.assertEqual([Path(name).suffix for name in at_told[0]], [".json"])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_published_request_is_as_young_as_its_publication(self):
+        """#838 review: the window's watcher leaves a request younger than PLACE_GRACE_MS (2 s) to the task's own
+        event, by the file's time. A last check that took a while must not publish a request that already looks old,
+        or a window could open it before the task's own panel."""
+        agent, _ = registry.add("p", "other", "restricted")
+        real_called_off = registry._called_off
+        ages: list[float] = []
+
+        def slow_check(*args, **kwargs):
+            for staged in registry.requests_dir().glob("*.tmp"):
+                os.utime(staged, (time.time() - 30, time.time() - 30))  # written 30 s before the last check ended
+            return real_called_off(*args, **kwargs)
+
+        def told(body):
+            ages.append(time.time() - (registry.requests_dir() / f"{body['id']}.json").stat().st_mtime)
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=0.1, timeout=30, poll=0.02, on_request=told)
+        with mock.patch.object(registry, "_called_off", slow_check):
+            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertEqual(len(ages), 1)
+        self.assertLess(ages[0], 2)
+
     def test_a_session_marker_says_who_is_connected_only_while_it_runs(self):
         """UX5-I2: the bridge writes <state>/ai/sessions/<id>.json (0600) with its pid, removed at the end."""
         agent, token = registry.add("Marcado", "claude-code", "restricted")
@@ -7763,7 +8142,7 @@ class DisconnectTest(Home):
 
         def write(path, *args, **kwargs):
             real_write(path, *args, **kwargs)
-            for suffix in (".answer", ".json", ".seen", ".answer", ".taken"):  # BrowserApprover.ask's finally
+            for suffix in (".tmp", ".answer", ".json", ".seen", ".answer", ".taken"):  # BrowserApprover.ask's finally
                 base.with_suffix(suffix).unlink(missing_ok=True)
 
         with mock.patch.object(registry.paths, "write_private_file", write), self.assertRaises(registry.RegistryError):
@@ -7882,6 +8261,39 @@ class DisconnectTest(Home):
         )
         self.assertEqual([r["id"] for r in ai_cli.api_request({"op": "overview"})["requests"]], ["3333333333333333"])
 
+    def test_a_request_a_killed_bridge_never_published_is_not_listed_and_is_removed(self):
+        """#838: a bridge killed between writing its request (`<id>.tmp`) and publishing it leaves that file. Settings'
+        overview never lists it, and removes it as it does a published one: one that cannot be read or says no time at
+        once, one whose time has passed 30 s after it; one still in its time stays for its bridge to publish."""
+        folder = registry.requests_dir()
+        at = registry.now()
+
+        def write(request_id: str, seconds: int | None, body: str | None = None) -> None:
+            data = {"id": request_id, "agent": "Codex", "capability": "interact"}
+            if seconds is not None:
+                data["expires"] = (at + _dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+            (folder / f"{request_id}.tmp").write_text(body if body is not None else json.dumps(data))
+
+        write("1111111111111111", -600)  # long gone
+        write("2222222222222222", -1)  # just ended
+        write("3333333333333333", 110)  # its bridge is about to publish it or remove it
+        write("4444444444444444", None, body="{not json")
+        write("5555555555555555", None)
+        (folder / "notes.tmp").write_text("{}")  # not a request's name
+        with mock.patch.object(registry, "now", return_value=at):
+            self.assertEqual(registry.pending_requests(), [])
+        self.assertEqual(
+            sorted(path.name for path in folder.iterdir()), ["2222222222222222.tmp", "3333333333333333.tmp", "notes.tmp"]
+        )
+
+    def test_a_requests_clean_up_removes_an_unpublished_request(self):
+        """#838: the request's clean-up (BrowserApprover.ask's, and the overview's) removes `<id>.tmp` too."""
+        base = registry.requests_dir() / "0123456789abcdef"
+        for suffix in (".tmp", ".json", ".seen", ".answer", ".taken"):
+            base.with_suffix(suffix).write_text("")
+        registry._remove_request(base)
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
     def test_a_page_open_when_its_bridge_is_killed_is_not_told_answered_and_nothing_is_granted(self):
         """#850, #1328: a bridge killed while its request's page was open leaves the request taken and still on disk.
         An answer there finds no bridge to take it: after a short wait it is withdrawn and the page is told the request
@@ -7929,6 +8341,35 @@ class DisconnectTest(Home):
         self.assertLess(time.monotonic() - started, 5)
         pid = int(pid_file.read_text())
         self.assertFalse(Path(f"/proc/{pid}").exists() and "zombie" not in Path(f"/proc/{pid}/status").read_text().lower())
+
+    def test_the_desktop_dialog_is_not_started_for_a_call_cancelled_during_its_first_check(self):
+        """#838 (OpenCodeReview on #853): a cancel, or the stop, that comes while the first check reads the registry
+        (after it looked at the cancel and the stop) is seen right before the dialog would start: no dialog starts."""
+        self.addCleanup(registry.set_stopped, False)
+        fake = self.home / "kdialog"
+        fake.write_text("#!/bin/sh\nexec sleep 30\n")
+        fake.chmod(0o700)
+        real_load, real_popen = registry.load, subprocess.Popen
+        for name in ("cancel", "stop"):
+            with self.subTest(name):
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"k {name}", "other", "restricted")
+                calling = registry.get(agent["id"])
+                cancel = threading.Event()
+                started: list[str] = []
+
+                def load(*args, name=name, cancel=cancel, **kwargs):
+                    cancel.set() if name == "cancel" else registry.set_stopped(True)
+                    return real_load(*args, **kwargs)
+
+                def popen(argv, *args, started=started, **kwargs):
+                    started.append(argv[0])
+                    return real_popen(argv, *args, **kwargs)
+
+                with mock.patch.dict(os.environ, {"DISPLAY": ":0"}), mock.patch.object(registry, "load", load), \
+                        mock.patch.object(registry.subprocess, "Popen", popen):  # fmt: skip
+                    answer = registry.KDialogApprover(str(fake)).ask(calling, "interact", None, cancel=cancel)
+                self.assertEqual((answer, started), ("deny", []))
 
     def ended_bridge(self, agent_id: str, made: list, *, end_while_made: bool = False) -> tools.Bridge:
         bridge: tools.Bridge
@@ -9170,6 +9611,42 @@ class DisconnectTest(Home):
                 self.assertIsNone(ws.process)
                 if connected is not None:
                     connected.ws.close.assert_called_once_with()
+
+    def test_an_engine_of_the_users_profile_that_quits_by_itself_gets_the_time_a_clean_shutdown_takes(self):
+        """stop_engine() in one of the user's profiles: an engine whose connection closed before the stop (it quits by
+        itself, its last window closed, #640) gets 70 s, Gecko's own bound on a shutdown phase, before SIGTERM; before,
+        it got 10 s and SIGKILL 5 s later, while it may still have been writing the profile (#1343). The other stops keep
+        their bounds: an engine asked to close gets 10 s, one still coming up is sent SIGTERM at once, and one that
+        already ended is sent nothing."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        for case, connection, returncode, expected in (
+            ("quitting", "closed", None, ([signal.SIGTERM], [70, 5])),
+            ("asked", "open", None, ([], [10])),
+            ("coming-up", None, None, ([signal.SIGTERM], [0, 5])),
+            ("ended", None, 1, ([], [0])),
+            ("quit", "closed", 0, ([], [70])),
+        ):
+            with self.subTest(case):
+                folder = self.home / "profiles" / case
+                folder.mkdir(parents=True)
+                target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl", engine=mock.Mock())
+                engine = target.process = self.FakeEngine(4_000_000)
+                engine.returncode = returncode
+                if connection == "open":
+                    target.bidi = mock.Mock(**{"command.side_effect": lambda *_a, engine=engine, **_k: engine.close()})
+                elif connection == "closed":  # as Bidi.command does then: it raises before it sends anything
+                    target.bidi = mock.Mock(disconnected=True, **{"command.side_effect": bidi_mod.BidiError("disconnected")})
+
+                def killpg(pid, sig, engine=engine):
+                    self.assertEqual(pid, engine.pid)
+                    engine.signals.append(sig)
+                    engine.returncode = -sig
+
+                with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
+                    target.stop_engine()
+                self.assertEqual((engine.signals, engine.waits), expected)
+                self.assertIsNone(target.process)
 
     def test_serve_waits_for_a_call_that_cleans_up_after_the_end(self):
         """A call still running after the server's wait sees the end (Bridge.end) and cleans up what it started: serve()

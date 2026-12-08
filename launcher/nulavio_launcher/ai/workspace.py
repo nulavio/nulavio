@@ -101,6 +101,12 @@ def workspaces_root() -> Path:
 
 
 class Workspace:
+    # Seconds a stopped engine whose connection had already closed gets before SIGTERM: an engine that quits by itself
+    # (its last window closed, #640) drops its connection first and may still be writing its profile. The AI Workspace's
+    # profile is the agent's, and its engine gets the 10 s of one asked to close; one of the user's profiles gets more
+    # (ProfileTarget, #1343).
+    QUITTING_WAIT = 10.0
+
     def __init__(self, agent_id: str, *, disposable: bool = False, headless: bool = False, engine=None,
                  uploads: bool = False):  # fmt: skip
         self.agent_id = agent_id
@@ -200,6 +206,9 @@ class Workspace:
             env[WORKSPACE_ENV] = self.marker()
             if self.local_file is not None:
                 env[LOCAL_ENV] = str(self.local_file)
+            # Outside the engine's lock: a look at a folder that cannot be answered (a stalled cover) never holds up a
+            # stop() on another thread (#864).
+            self._before_launch()
             with self._engine_lock:  # a stop() either comes before and no engine is launched, or sees this one (#864)
                 self._give_up_if_called_off()
                 process = self.process = subprocess.Popen(
@@ -242,6 +251,10 @@ class Workspace:
                 raise Cancelled() from exc  # what the stop or the end did to the start (a folder removed under it)
             raise
 
+    def _before_launch(self) -> None:
+        """The last look before the engine is launched, once its profile is prepared. Nothing for an AI Workspace; one
+        of the user's protected profiles looks at its folder again (ProfileTarget)."""
+
     def _gone(self) -> bool:
         """stop() came, or the Bridge's session ended or its call was cancelled (called_off)."""
         return self._closed or (self.called_off is not None and self.called_off())
@@ -277,7 +290,8 @@ class Workspace:
         A stop that finds the engine taken by another one still under way (a start that gave up stops it on the call's
         thread while Bridge.end closes the workspace) returns only once that one is over, the engine exited: the end of
         the session waits for it as long as the stop takes (up to 5 s for the answer to `browser.close`, 10 s, SIGTERM
-        and 5 s, SIGKILL), and one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
+        and 5 s, SIGKILL; for an engine of one of the user's profiles that quits by itself, QUITTING_WAIT in place of the
+        10 s), and one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
         """
         with self._stop_lock:
             self._stop_engine(connection)
@@ -286,6 +300,10 @@ class Workspace:
         with self._engine_lock:
             bidi, process = self.bidi, self.process
             self.bidi, self.process = None, None
+        # Its published connection closed before this stop asked it anything: the engine is quitting by itself (#1343).
+        # Read before browser.close and ws.close below, which close it too; a start's own connection (`connection`) is
+        # to an engine still coming up.
+        quitting = bidi is not None and bidi.disconnected is True
         if connection is not None:
             if bidi is None and process is not None:
                 bidi = connection
@@ -300,9 +318,10 @@ class Workspace:
                 # An engine asked to close gets 10 s to. One nothing asked, because it has no connection yet (a start
                 # that gives up while the engine comes up, or a stop() that meets it then), would only wait them out:
                 # it ends at once, unless it has ended already (review of #864). One whose connection had closed gets
-                # them too, though browser.close could not be sent: an engine that quits by itself (its last window
-                # closed, #640) drops its connection first and may still be writing the profile (review 2 of #864).
-                process.wait(timeout=10 if bidi is not None else 0)
+                # QUITTING_WAIT, though browser.close could not be sent: an engine that quits by itself (its last window
+                # closed, #640) drops its connection first and may still be writing the profile (review 2 of #864,
+                # #1343).
+                process.wait(timeout=self.QUITTING_WAIT if quitting else 10 if bidi is not None else 0)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
@@ -352,6 +371,12 @@ class ProfileTarget(Workspace):
     profile, which removes them before it writes its own (R36).
     """
 
+    # An engine of the user's profile that quits by itself (its connection closed) may be writing prefs.js, the session
+    # store and the history: it gets the time Gecko gives a clean shutdown before SIGTERM. Gecko's terminator crashes the
+    # engine when one shutdown phase takes longer than toolkit.asyncshutdown.crash_timeout (60 s) and
+    # crash_timeout_additional_wait (10 s), and Marionette's client waits 70 s for a quit for that reason (#1343).
+    QUITTING_WAIT = 70.0
+
     def __init__(self, agent_id: str, label: str, path: Path, *, downloads_dir: Path, headless: bool = False, engine=None):
         self.agent_id = agent_id
         self.label = label
@@ -373,6 +398,7 @@ class ProfileTarget(Workspace):
         self.uploads_dir = None
         self.wrote_prefs = False  # this target put its lines in the profile: stop() takes them out of prefs.js too
         self.holding = False  # this target holds its protected profile's state lock (_held)
+        self.vault_box = None  # check() found a Vault beside the profile: _before_launch() looks at its folder again
         self._stopping = threading.Lock()  # a failed start and the Bridge's shutdown can both try to stop this target
 
     def check(self) -> None:
@@ -382,10 +408,36 @@ class ProfileTarget(Workspace):
         if not self.profile_dir.is_dir():
             raise TargetError("profile-missing", self.label)
         box = Container(self.profile_dir)
-        if box.vault_path.exists() and not box.mounted():
-            raise TargetError("profile-locked", self.label)
+        self.vault_box = box if box.vault_path.exists() else None
+        if self.vault_box is not None:
+            self._check_volume(self.vault_box)
         if Profile(name=self.label, path=self.profile_dir).running_pid():
             raise TargetError("profile-in-use", self.label)
+
+    def _check_volume(self, box) -> None:
+        """A protected profile is open only with its gocryptfs volume at its folder P, by the mount table's type field
+        from one read of it, as `nulavio run` goes by it (#984, #1041): no volume there is a locked profile, and another
+        file system there (SSHFS, say), alone or over or under the volume, is refused with its own code, never read as
+        the open profile. The read is strict, as `nulavio run`'s: a mount table that cannot be read, or a P that cannot
+        be resolved (a link loop is a RuntimeError on Python 3.11 and 3.12), is refused, never taken for an answer
+        (#1050). Only that look is in the `try`: a TargetError is a RuntimeError too."""
+        try:
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError):
+            raise TargetError("profile-unchecked", self.label) from None
+        if other:
+            raise TargetError("profile-other-mount", self.label)
+        if not gocryptfs:
+            raise TargetError("profile-locked", self.label)
+
+    def _before_launch(self) -> None:
+        """check() looked at P before the temporary prefs were written, and the engine is handed P as a path: a file
+        system mounted over the volume in between, the volume unmounted meanwhile (by hand, say: the watcher locks
+        under the state lock this start holds) or a mount table that cannot be read now is refused as check() refuses
+        it, as the last step before the engine starts (as #1013 for `nulavio run`). This narrows the gap to the
+        engine's own start, it does not close it (vault-and-unlock.md)."""
+        if self.vault_box is not None:
+            self._check_volume(self.vault_box)
 
     def marker(self) -> str:
         return f"{self.agent_id}:{os.getpid()}"  # counts only while this bridge process lives
