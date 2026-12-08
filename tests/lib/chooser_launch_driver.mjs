@@ -22,6 +22,7 @@ const state = {
   driven: false,
   lock: "plain",
   reads: 0,
+  tables: 0,
   helper: [],
   dialogs: [],
   described: [],
@@ -38,6 +39,8 @@ const state = {
   twin: [],
   unreadable: false,
   unlock: null,
+  reopen: null,
+  reopened: [],
   beneath: [],
   leftOpen: [],
 };
@@ -136,6 +139,24 @@ class Node {
   focus() {}
 }
 
+/** What an unlock step shows: its headline, its status line and which of its parts are not hidden. */
+function shown(dialog) {
+  const status = dialog.querySelector("#nulavio-unlock-status");
+  const visible = id => {
+    const node = dialog.querySelector(`#${id}`);
+    return Boolean(node) && !node.hidden;
+  };
+  return {
+    headline: dialog.querySelector("h2")?.textContent ?? null,
+    status: status?.textContent ?? null,
+    level: status?.dataset.level ?? null,
+    password: visible("nulavio-unlock-password-form"),
+    recovery: visible("nulavio-unlock-recovery-form"),
+    submit: visible("nulavio-unlock-submit"),
+    back: visible("nulavio-unlock-cancel"),
+  };
+}
+
 function makeDocument() {
   const document = new Node("#document");
   document.head = new Node("head");
@@ -144,8 +165,10 @@ function makeDocument() {
   document.createElement = tag => new Node(tag);
   // A dialog shown: recorded, then its cancel button pressed (the person goes back), so beforeLaunch can answer. With
   // `unlock` set for the case, the unlock step's password is sent instead (#1132): what the helper's `unlock` then
-  // does is that stand-in's; a step still up after it is recorded (leftOpen) and then cancelled. beneath: for each
-  // dialog shown, the headlines of the dialogs still in the document then.
+  // does is that stand-in's; a step still up after it is recorded (leftOpen) and then cancelled. With `reopen` set too,
+  // a step still up after the unlock (the note of a settled recovery code replacement, #187) has its "Open" pressed
+  // after `reopen` ran (the profile as it is by then), and what the step shows then is recorded (reopened, #1099).
+  // beneath: for each dialog shown, the headlines of the dialogs still in the document then.
   // described: its first status line's text, and its accessible description as aria-describedby gives it, each id
   // in it read from the document (#1146); ids that name no element, or more than one, are kept as they are.
   const append = document.body.append.bind(document.body);
@@ -167,7 +190,17 @@ function makeDocument() {
         setTimeout(() => {
           dialog.querySelector("#nulavio-unlock-password").value = "a password";
           dialog.querySelector("#nulavio-unlock-password-form").dispatch("submit");
-          setTimeout(() => {
+          setTimeout(async () => {
+            if (state.reopen && document.body.children.includes(dialog)) {
+              const { reopen, reopened } = state; // this case's, even once its launch has answered
+              state.reopen = null;
+              reopen();
+              dialog.querySelector("#nulavio-unlock-submit").click();
+              await new Promise(resolve => setTimeout(resolve, 0));
+              if (document.body.children.includes(dialog)) {
+                reopened.push(shown(dialog)); // still up: what it shows now (opened, it is gone)
+              }
+            }
             if (document.body.children.includes(dialog)) {
               state.leftOpen.push(dialog.querySelector("h2")?.textContent ?? null);
               dialog.querySelector("#nulavio-unlock-cancel")?.click();
@@ -294,6 +327,7 @@ globalThis.IOUtils = {
     if (path !== "/proc/self/mountinfo") {
       return procFile(path, maxBytes);
     }
+    state.tables += 1;
     if (state.unreadable) {
       throw new Error("Could not open the file at /proc/self/mountinfo"); // as the engine's rejection, with no flag
     }
@@ -401,12 +435,12 @@ const staging = () => `${profile.path}.plaintext-migrating`;
 
 /** The cards of a group whose one profile is this one (lockStates), and what the chooser says of its checkbox. */
 async function cards({ lock = "plain", filler = 0, at = null, unreadable = false } = {}) {
-  Object.assign(state, { driven: false, lock, reads: 0, helper: [], dialogs: [], formatted: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
+  Object.assign(state, { driven: false, lock, reads: 0, tables: 0, helper: [], dialogs: [], formatted: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
   profile.path = PATH;
   state.files = new Map();
   state.targets = new Map();
   const states = await lockStates([profile]);
-  return { states: Object.fromEntries(states), mustChoose: mustChoose([profile], states), reads: state.reads, logged: state.logged };
+  return { states: Object.fromEntries(states), mustChoose: mustChoose([profile], states), reads: state.reads, tables: state.tables, logged: state.logged };
 }
 
 // What can hold the PID the profile's lock names (#1052). age: how long ago it started, in ms (the lock was made
@@ -553,9 +587,10 @@ async function launch({
   twin = [],
   unreadable = false,
   unlock = null,
+  reopen = null,
 } = {}) {
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
-  Object.assign(state, { unlock, beneath: [], leftOpen: [] });
+  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [] });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -606,6 +641,8 @@ async function launch({
     staged: state.files.has(staging()),
     beneath: state.beneath,
     leftOpen: state.leftOpen,
+    reopened: state.reopened,
+    tables: state.tables,
   };
 }
 
@@ -656,6 +693,16 @@ const unproven = () => {
   throw Object.assign(new Error("a folder without a matching completion record"), { code: "staging-unproven" });
 };
 
+// An unlock that settled a recovery code replacement left unfinished (#187): the step shows its note, and its "Open"
+// reads the lock state again. The volume is mounted now, so the profile's files read as unlocked.
+const settledReplacement = () => {
+  state.lock = "unlocked";
+  return { recovery_code: "finished" };
+};
+// What the helper's `status` answers for a profile with another file system at its folder (#984): locked with nothing
+// else there, or unlocked with the volume under it; `other_mount` either way.
+const otherMount = locked => () => ({ encrypted: true, locked, other_mount: true, methods: [{ method: "password" }] });
+
 const cases = {
   plain: () => launch(),
   locked: () => launch({ lock: "locked" }),
@@ -672,6 +719,22 @@ const cases = {
   unlock_profile_folder_refused: () => launch({ lock: "locked", unlock: profileFolderRefused }),
   // Any other refusal of the unlock stays in the step, under its field, as before.
   unlock_refused_otherwise: () => launch({ lock: "locked", unlock: refused }),
+  // #1099: the note's "Open" after an unlock that settled a recovery code replacement. Still unlocked: opened. Locked
+  // again meanwhile (the auto-lock): the step is offered again. A lock state that cannot be read (a mount table that
+  // cannot be read, fills its bound, or has another file system at the folder): an error, never the step again.
+  note_open: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => {} }),
+  note_locked_again: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.lock = "locked") }),
+  note_table_unreadable: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.unreadable = true) }),
+  note_table_past_bound: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.filler = 4 * 1024 * 1024) }),
+  note_foreign: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = ["fuse.sshfs"]) }),
+  // #1107: `status` says another file system is at the folder of a profile whose files read as locked: refused before
+  // any secret is asked, alone at P or over the volume.
+  locked_other_mount: () => launch({ lock: "locked", settle: otherMount(true) }),
+  locked_other_mount_over_volume: () => launch({ lock: "locked", settle: otherMount(false) }),
+  // A profile whose files read as locked never has the mount table read for it: one that cannot be read does not keep
+  // it from being asked for (#1107).
+  locked_table_unreadable: () => launch({ lock: "locked", unreadable: true }),
+  cards_locked_table_unreadable: () => cards({ lock: "locked", unreadable: true }),
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),

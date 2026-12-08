@@ -996,6 +996,72 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [unlock]), case)
         self.assertEqual(case["leftOpen"], ["nulavio-chooser-headline"], case)
 
+    def test_open_after_an_unlock_note_says_an_unread_lock_state_and_never_asks_again(self):
+        """#1099: after an unlock that settled a recovery code replacement (#187), the note's "Open" reads the lock
+        state again, and took any error of that reading for "locked": the step said "locked again" and asked for the
+        secret a second time, for a profile not known to be locked (a mount table that cannot be read, fills its bound,
+        or has another file system at the folder). That is an error now, said as one: "could not be read" in the step,
+        no field to type a secret in, only "Back", and nothing is started. Still unlocked, it opens; locked again
+        meanwhile, the step is offered again, as before."""
+        note = {"headline": "nulavio-chooser-headline", "password": True}
+        case = self.cases["note_open"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, ["status", "unlock"], [note]), case)
+        self.assertEqual((case["reopened"], case["leftOpen"]), ([], []), case)  # opened at once, nothing left up
+        case = self.cases["note_locked_again"]
+        self.assertEqual((case["answer"], case["helper"]), (False, ["status", "unlock"]), case)
+        again = {
+            "headline": "nulavio-chooser-headline",
+            "status": "nulavio-chooser-locked-again",
+            "level": "warn",
+            "password": True,
+            "recovery": False,
+            "submit": True,
+            "back": True,
+        }
+        self.assertEqual(case["reopened"], [again], case)
+        unread = {
+            "headline": "nulavio-chooser-unread-headline",
+            "status": "nulavio-chooser-unexpected",
+            "level": "error",
+            "password": False,
+            "recovery": False,
+            "submit": False,
+            "back": True,
+        }
+        for name in ("note_table_unreadable", "note_table_past_bound", "note_foreign"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
+                self.assertEqual(case["reopened"], [unread], case)
+                self.assertEqual(case["leftOpen"], ["nulavio-chooser-unread-headline"], case)  # closed by "Back" alone
+                self.assertIn("Nulavio chooser: lock state Error: its folder could not be checked", case["logged"], case)
+
+    def test_another_file_system_at_a_locked_profile_s_folder_is_refused_before_its_secret_is_asked(self):
+        """#1107: a profile whose files read as locked, with another file system at its folder (SSHFS, a bind mount),
+        is answered by the helper's `status` with `other_mount`. The chooser ignored it and asked for the secret, which
+        the helper's `unlock` checked and then refused to mount on with words that did not say why. It is refused with
+        a notice of its own now, before any secret is asked, alone at the folder or over the volume, naming the folder
+        as the other notices name a path."""
+        notice = [{"headline": "nulavio-chooser-other-mount-headline", "password": False}]
+        for name in ("locked_other_mount", "locked_other_mount_over_volume"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status"], notice), case)
+                args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-other-mount"]
+                self.assertEqual(args, [{"folder": "/profiles/other"}], case)
+                self.assertEqual(case["logged"], ["Nulavio chooser: launch other-mount"], case)
+
+    def test_a_locked_profile_is_never_held_back_by_the_mount_table(self):
+        """#1107: the mount table is read only for a profile whose files say unlocked. One whose files say locked is
+        asked for its secret, and its card shows it locked, without reading the table: a table that cannot be read does
+        not make a locked profile unopenable, and the helper's `status` is what says what is at its folder."""
+        case = self.cases["locked_table_unreadable"]
+        asked = [{"headline": "nulavio-chooser-headline", "password": True}]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["tables"]), (False, ["status"], asked, 0), case)
+        case = self.cases["cards_locked_table_unreadable"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": True, "label": "nulavio-chooser-locked"}}, case)
+        self.assertEqual((case["tables"], case["logged"]), (0, []), case)
+
     def test_a_bidi_control_in_the_entry_s_path_is_shown_written_out_never_as_a_live_control(self):
         """#1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), drawn as it is,
         draws the rest of the path, `.plaintext-migrating` too, reversed, and a person looks for another name. Both
@@ -1068,6 +1134,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "staging-refused-headline": "staging-refused",
             "staging-unproven-headline": "staging-unproven",
             "profile-folder-refused-headline": "profile-folder-refused",
+            "other-mount-headline": "other-mount",
         }
         shown = set()
         for name, case in self.cases.items():

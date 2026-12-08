@@ -65,7 +65,7 @@ const IDS = [
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
   "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
-  "staging-unproven-headline", "profile-folder-refused-headline",
+  "staging-unproven-headline", "profile-folder-refused-headline", "other-mount-headline",
 ];
 let l10n = null;
 const words = new Map();
@@ -384,15 +384,32 @@ function unlockDialog(document, profile, state, texts) {
       submit.type = "button";
       submit.textContent = texts.open;
       // The note can be read for as long as it takes, and the profile locks itself again when nothing opens
-      // it for two minutes: it is opened only if it is still unlocked, and unlocked again otherwise.
+      // it for two minutes: it is opened only if it is still unlocked, and unlocked again only if it is locked. A lock
+      // state that cannot be read (a mount table that cannot be read or fills its bound, another file system at the
+      // folder: lockState) is not "locked" (#1099): said as an error, as beforeLaunch says it, with no step to unlock
+      // it again, and not started.
       const open = async () => {
-        if ((await lockState(profile.path).catch(() => LOCKED)) === UNLOCKED) {
+        let now;
+        try {
+          now = await lockState(profile.path);
+        } catch (e) {
+          console.error("Nulavio chooser: lock state", e);
+        }
+        if (now === UNLOCKED) {
           finish(true);
           return;
         }
         submit.removeEventListener("click", open);
-        submit.type = "submit";
         back.hidden = false;
+        if (now !== LOCKED) {
+          submit.hidden = true;
+          back.textContent = t("back");
+          dialog.querySelector("#nulavio-unlock-headline").textContent = t("unread-headline");
+          say(t("unexpected"), "error");
+          back.focus();
+          return;
+        }
+        submit.type = "submit";
         firstStep();
         say(t("locked-again"), "warn");
       };
@@ -677,6 +694,13 @@ export async function beforeLaunch(document, profile) {
         return await stagingRefused(document, profile, code);
       }
       return await noticeDialog(document, t(code === "not-found" ? "gone-headline" : "unread-headline"), t(code === "not-found" ? "gone" : "unexpected"));
+    }
+    if (answer.other_mount) {
+      // Another file system at its folder (SSHFS, a bind mount), alone or over the volume (#984): the helper's `unlock`
+      // would check the secret and then refuse to mount, so none is asked for, and nothing is started (#1107).
+      console.error("Nulavio chooser: launch other-mount");
+      const text = await l10n.formatValue("nulavio-chooser-other-mount", { folder: visiblePath(profile.path) });
+      return await noticeDialog(document, t("other-mount-headline"), text, { path: true });
     }
     if (!answer.encrypted || !answer.locked) {
       // The tools see it otherwise than its files did a moment ago (it was unlocked meanwhile, or asking
