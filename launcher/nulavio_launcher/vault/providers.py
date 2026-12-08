@@ -124,13 +124,20 @@ def add_os_keyring(vault: Vault, keyring: Keyring, label: str = "") -> Envelope:
 
 def take_back(keyring: Keyring, attributes: dict[str, str]) -> str | None:
     """Clear an item that opens nothing, as well as it can. One not confirmed gone (an error from secret-tool, still
-    there, no secret-tool or no answer) is logged as vault.keyring-left, with its code only, and that code is returned
-    for the caller to say; None when it is gone, or was not there."""
+    there, no secret-tool or no answer) is logged as vault.keyring-left, with its code and the item's nulavio-envelope,
+    and that code is returned for the caller to say; None when it is gone, or was not there.
+
+    The envelope is a random id, no secret, and what finds the item in the keyring: on the paths that say nothing more
+    (a failed protection or new profile, a failed add-keyring save) no file the user can read holds it any more, and
+    other "Nulavio profile key" items may still open profiles (#1323 review). The attributes are a dict (from
+    keyring_attributes(), or from vault.json under its MAC); an envelope in them that is not text is logged as None, as
+    this runs while an error is being raised and must not raise one of its own from the log line."""
     try:
         keyring.clear(attributes)
     except (VaultError, OSError) as exc:
         code = getattr(exc, "code", type(exc).__name__)
-        log.event("vault.keyring-left", code=code)
+        envelope = attributes.get("nulavio-envelope") if isinstance(attributes, dict) else None
+        log.event("vault.keyring-left", code=code, envelope=envelope if isinstance(envelope, str) else None)
         return code
     return None
 

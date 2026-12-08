@@ -3532,6 +3532,123 @@ class AuditTest(Home):
         self.assertIn("other.example", hosts)
         self.assert_called_off(result, "paused", "The navigation was done, and the form the page then tried to send was let go")
 
+    def test_a_refusal_where_a_navigation_went_says_it_was_done(self):
+        # _arrived, after navigate and tab_new (#1329): a redirect, or a form the loaded page sent by itself, took the
+        # tab to the local network with local_resources blocked or refused by the person, or to an internal page. The
+        # refusal said only the tab, as the held one did before #1315: the agent could take the navigation for not done
+        # and navigate again. It now says what was done, in _done's words, and names no site.
+        calls = (("navigate", {"tab": "t1", "url": self.CART}), ("tab_new", {"url": self.CART}))
+        said = {"navigate": ("The navigation was done", "t1"),
+                "tab_new": ("The tab was opened and the navigation was done", "t2")}  # fmt: skip
+        went = ", and the form the page then tried to send was let go"
+        places = {"blocked": "http://192.168.1.1/admin", "refused": "http://192.168.1.1/admin", "internal": "about:config"}
+        for (tool, arguments), case, sent in itertools.product(calls, places, (False, True)):
+            with self.subTest(tool=tool, case=case, sent=sent):
+                agent, _ = registry.add(f"refused-{tool}-{case}-{int(sent)}", "other", "autonomous")
+                registry.grant(agent["id"], "local_resources", "block" if case == "blocked" else "ask")
+                approver = Approve("deny")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
+                moved: list[bool] = []  # the tab is at that address from then on
+
+                def command(method, *_a, sent=sent, moved=moved, **_k):
+                    if method == "browsingContext.navigate" and not sent:
+                        moved.append(True)  # a redirect
+                    return {"context": "t2"} if method.endswith("create") else {}
+
+                def settle(*_a, moved=moved, **_k):
+                    moved.append(True)  # where the form the page sent as it loaded went
+                    return True
+
+                engine = mock.Mock()
+                engine.command.side_effect = command
+                with (
+                    mock.patch.object(tools.Bridge, "bidi", return_value=engine),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", side_effect=settle) as settled,
+                    mock.patch.object(tools.Bridge, "_url_of",
+                                      side_effect=lambda *_a, m=moved, to=places[case], **_k: to if m else self.CART),
+                    mock.patch.object(tools.Bridge, "_title", side_effect=AssertionError("described: not _arrived")),
+                ):  # fmt: skip
+                    result = bridge.call(tool, arguments)
+                self.assertEqual(settled.call_count, 1 if sent else 0)
+                self.assertEqual(approver.asked, [("local_resources", "http://192.168.1.1")] if case == "refused" else [])
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                done, tab = said[tool]
+                done += went if sent else ""
+                self.assertTrue(text.endswith(f" {done}; where it left the tab is not described. The tab is {tab}."), text)
+                self.assertNotIn("192.168.1.1", json.dumps(result))
+                self.assertNotIn("about:config", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                reason = {"refused": "denied", "internal": "internal-pages-off"}.get(case)
+                self.assertEqual(entry["decision"], "deny")
+                if reason:
+                    self.assertEqual(entry["reason"], reason)
+
+    def test_a_tab_new_whose_page_sends_a_form_says_the_tab_was_opened(self):
+        # _forms_settle, called from _arrived for tab_new (#1329), said "The navigation was done" where _landed and
+        # _arrived's own refusals say "The tab was opened and the navigation was done".
+        bridge, page = self.page(Approve("deny"))
+        command = page.engine.command.side_effect
+        page.engine.command.side_effect = lambda method, *a, **k: (
+            {"context": "t1"} if method == "browsingContext.create" else command(method, *a, **k)
+        )
+        result = bridge.call("tab_new", {"url": "https://example.org/pay"})
+        self.assertTrue(result["isError"], result)
+        self.assertTrue(result["content"][0]["text"].endswith(
+            " The tab was opened and the navigation was done; the form the page then tried to send was not sent. The tab is t1."
+        ), result)  # fmt: skip
+        self.assertEqual((page.sent, page.dropped), ([], [("realm-2", "https://example.org/pay")]))
+
+    def test_a_refusal_at_a_later_form_says_the_earlier_one_went(self):
+        # _forms_settle on a later hop of _arrived (#1329): the page sent a form as it loaded, the person let it go, and
+        # the page it led to sent one too. A refusal there said only "The navigation was done": the agent could take
+        # the first form for not sent and send it again. It now says that form was let go, in _done's words, and the
+        # form it refuses is the one of the page that form led to. Neither names a site.
+        went = "The navigation was done, and the form the page then tried to send was let go"
+        cases = {
+            # The person refuses the second form: it is dropped.
+            "refused": f"{went}; the form the page it led to then tried to send was not sent.",
+            # The page that form led to moves on, outside the agent's sites, while its forms are counted: it stays held.
+            "elsewhere": f"{went} and took the tab elsewhere; the form that page then tried to send was not sent.",
+            # The person lets the second form go too, but the page it led to moved on while asked: nothing more went.
+            "moved on": f"{went}; while the question about its form was open the page it led to moved on or took the "
+            "form back, and nothing more was sent. Call page_snapshot again.",
+        }
+        for case, said in cases.items():
+            with self.subTest(case=case):
+                approver = Approve("once")
+                bridge, page = self.page(approver, domains=["example.org", "other.example"])
+
+                def landed(page=page, approver=approver, case=case):
+                    if page.url != "https://example.org/pay":
+                        return  # the second form, let go
+                    page.goes(self.ANOTHER_SITE, held=1)  # and the page it led to sends one as it loads
+                    approver.answer = "once" if case == "moved on" else "deny"
+
+                page.landed = landed
+                if case == "moved on":  # while the second question is open
+                    approver.meanwhile = lambda a=approver, p=page: len(a.asked) == 2 and p.goes(self.ANOTHER_SITE, held=1)
+                moves = [lambda page=page: page.goes("https://third.example/y", held=1)] if case == "elsewhere" else []
+                with self.during_lookup_of("other.example", lambda moves=moves: moves and moves.pop()(), []):
+                    result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
+                self.assertTrue(result["isError"], result)
+                self.assertTrue(result["content"][0]["text"].endswith(f"{said} The tab is t1."), result)
+                self.assertEqual(page.sent, [("realm-2", "https://example.org/pay")])
+                if case == "refused":
+                    self.assertEqual(approver.asked, [("submit_forms", "https://example.org"),
+                                                      ("submit_forms", "https://other.example")])  # fmt: skip
+                    self.assertEqual(page.dropped, [("realm-3", self.ANOTHER_SITE)])
+                elif case == "moved on":
+                    self.assertEqual(len(approver.asked), 2)
+                    self.assertEqual((page.dropped, page.held, page.realm), ([], 1, "realm-4"))  # the new page's: held
+                else:
+                    self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                    self.assertEqual((page.dropped, page.held, page.url), ([], 1, "https://third.example/y"))
+                self.assertNotIn("other.example", json.dumps(result))
+                self.assertNotIn("third.example", json.dumps(result))
+
     def uploads_from(self, bridge) -> None:
         """An AI Workspace started with uploads, whose uploads folder holds report.txt."""
         folder = self.home / "uploads"
