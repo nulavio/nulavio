@@ -1673,6 +1673,14 @@ class LookalikeContinueFocusTest(unittest.TestCase):
         self.assertEqual(case["again"], {"calls": 2, "aria": "true"}, case)
         self.assertEqual(case["went"], "https://paypa1.example/login", case)
 
+    def test_a_late_failure_of_a_press_dropped_by_the_cache_leaves_the_new_press_pending(self):
+        """The first press's save fails (`no-way-back`) after the page came back and Continue was pressed again: the
+        failure neither ends the new press, hides Continue nor speaks; the new press's answer goes on."""
+        case = self.out["failed_after_restore"]
+        late = {"calls": 2, "aria": "true", "hidden": False, "level": None, "went": None}
+        self.assertEqual(case["late"], late, "the late failure ended the press in flight")
+        self.assertEqual(case["went"], "https://paypa1.example/login", case)
+
 
 class PendingButtonLookTest(unittest.TestCase):
     """#1281: a button that is aria-disabled while its press is handled (the look-alike warning's Continue, the new

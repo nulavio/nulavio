@@ -272,6 +272,37 @@ async function shownWhileSaving() {
   return { fresh, restoredAria, late, again, went: log.went };
 }
 
+/** The page is shown again from the back/forward cache while a press is pending, "Continue" is pressed there, and
+    then the first press's save fails (`no-way-back`, which would hide "Continue"): the late failure must not end the
+    press now in flight, hide the button or speak. The second press's answer then goes on to the site. */
+async function failedAfterRestore() {
+  const saves = [];
+  const { byId, log, show } = await open(() => {
+    const save = held();
+    saves.push(save);
+    return save.promise;
+  });
+  const button = byId["continue"];
+  button.focus();
+  button.click();
+  await flush();
+  await show(true);
+  button.click(); // a new press, pending while the first one's save is still out
+  await flush();
+  saves[0].reject(new Error("no-way-back")); // the first press's save fails late
+  await flush();
+  const late = {
+    calls: log.calls,
+    aria: button.getAttribute("aria-disabled"),
+    hidden: button.hidden,
+    level: byId["status"].dataset.level ?? null,
+    went: log.went,
+  };
+  saves.at(-1).resolve({ dismissed: true });
+  await flush();
+  return { late, went: log.went };
+}
+
 const out = {};
 out.thrown = await failed(save => save.reject(new Error("disk full")));
 out.refused = await failed(save => save.resolve({ dismissed: false }));
@@ -280,4 +311,5 @@ out.tabbed_away = await failed(save => save.reject(new Error("disk full")), { ta
 out.restored = await restored();
 out.restored_frame = await restored({ frame: true });
 out.shown_while_saving = await shownWhileSaving();
+out.failed_after_restore = await failedAfterRestore();
 console.log(JSON.stringify(out));
