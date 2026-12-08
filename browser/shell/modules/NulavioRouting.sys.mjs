@@ -48,6 +48,7 @@ import {
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   NulavioAgentNetwork: "resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs",
   NulavioProfiles: "resource://builtin-addons/nulavio-shell/modules/NulavioProfiles.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
@@ -150,6 +151,11 @@ class NulavioRoutingClass {
   #arrived = new WeakMap(); // a tab's <browser> -> the rule that sent its site here
   #held = new Map(); // id -> a link held back for a Nulavio page, with what that page shows and may do
   #refusals = Promise.resolve(); // the link menu's refusals, shown one at a time in the order they came (#1067, #1167)
+  // #1377: routed links held until their window has started (#holdUntilStarted), opened one command line after the
+  // other in the order they came; how many command lines wait there; the windows seen with their first load done.
+  #startQueue = Promise.resolve();
+  #startQueued = 0;
+  #started = new WeakSet();
 
   // -- rules (shared by every profile of the group) -------------------------
 
@@ -605,6 +611,9 @@ class NulavioRoutingClass {
       try {
         by = cmdLine.handleFlagWithParam(ROUTE_BY_FLAG, false);
       } catch {}
+      if (this.#holdUntilStarted(cmdLine, by)) {
+        return; // #1377: opened here once the window that gets it has started (its arrivals noted then)
+      }
       if (by !== "explicit") {
         // UX6: a link the default destination sent says so in the target's band ("Aberto pelo destino padrão").
         this.#expectArrivals(cmdLine, by === "default" ? "default" : null);
@@ -671,7 +680,15 @@ class NulavioRoutingClass {
   #expectArrivals(cmdLine, by = null) {
     try {
       const args = Array.from({ length: cmdLine.length }, (_, i) => cmdLine.getArgument(i));
-      const urls = parseCommandLine(args).items.map(item => this.#resolve(cmdLine, item.value)).filter(Boolean);
+      this.#expectLinks(parseCommandLine(args).items.map(item => this.#resolve(cmdLine, item.value)).filter(Boolean), by);
+    } catch (e) {
+      console.error("Nulavio routing: arrival notice", e);
+    }
+  }
+
+  /** #expectArrivals for these links, about to be opened as new tabs of an open window or the first window. */
+  #expectLinks(urls, by = null) {
+    try {
       if (!urls.length) {
         return;
       }
@@ -703,6 +720,178 @@ class NulavioRoutingClass {
       sleep(10000).then(stop); // the tabs open at once; a later tab is the person's own
     } catch (e) {
       console.error("Nulavio routing: arrival notice", e);
+    }
+  }
+
+  // -- a routed link for a window that is still starting (#1377) ----------------------------------
+
+  /**
+   * A routed command line that the remote service delivers while the window the engine would open its links in has
+   * not finished starting. The engine opens such a link at once, as a new selected tab of its top window
+   * (BrowserContentHandler's handURIToExistingBrowser), and that window's delayed start-up then loads its first page
+   * (the home page) into the selected tab, replacing it (browser-init.js, _handleURIToLoad): the link was lost, the
+   * window left with an empty tab and the home page. Here its -new-tab pairs are taken off the command line and opened
+   * in that window once its start-up and its first load are done, after the links of command lines held before it.
+   * Only a command line of -new-tab pairs is held (what routing and the engine's menus send); one with anything else
+   * (another option, an address with no -new-tab) is left to the engine as before. Its values may be other than web
+   * addresses: the engine's "Move tab to profile" sends each moved tab's address, an about: or file: page among them.
+   * Such a command line is held as well, and handed to the browser's own handler after the wait, with its values as
+   * they came and its working directory, so that the engine resolves and checks them as it does (its shouldLoadURI);
+   * only web addresses are opened here. A command line that starts this instance is never held: its links are the
+   * first window's own. Synchronous, like handleCommandLine. True when the links were taken.
+   */
+  #holdUntilStarted(cmdLine, by) {
+    try {
+      if (cmdLine.state === Ci.nsICommandLine.STATE_INITIAL_LAUNCH) {
+        return false;
+      }
+      const args = Array.from({ length: cmdLine.length }, (_, i) => cmdLine.getArgument(i));
+      const plan = parseCommandLine(args);
+      if (!plan.supported || !plan.items.length) {
+        return false;
+      }
+      // urls: its web addresses, resolved; values: every -new-tab value as it came, for the browser's own handler.
+      const held = { urls: [], values: [], web: true, dir: null };
+      for (const item of plan.items) {
+        if (!(item.start < item.end && /^--?new-tab$/i.test(args[item.start]))) {
+          return false; // all or nothing: the engine opens the whole command line, in its order
+        }
+        const url = this.#resolve(cmdLine, item.value);
+        if (url) {
+          held.urls.push(url);
+        } else {
+          held.web = false; // a moved about: or file: tab: the engine's handler opens the whole line, in its order
+        }
+        held.values.push(item.value);
+      }
+      try {
+        held.dir = cmdLine.workingDirectory; // a relative value resolves against it, as the engine would have
+      } catch {} // none given (the engine's getter throws then)
+      const target = this.#startingTarget();
+      if (!target) {
+        return false;
+      }
+      for (const item of [...plan.items].reverse()) {
+        cmdLine.removeArguments(item.start, item.end);
+      }
+      if (cmdLine.length === 0) {
+        cmdLine.preventDefault = true; // no extra window: the links open in the starting one
+      }
+      this.#startQueued++;
+      this.#startQueue = this.#startQueue
+        .then(() => this.#openWhenStarted(target, held, by))
+        .catch(e => {
+          // Before any of them opened (each open has its own fallback): the engine's way, so none is dropped.
+          console.error("Nulavio routing: a link held for a starting window", e);
+          this.#openAsTheEngine(held.values, held.dir);
+        })
+        .finally(() => this.#startQueued--);
+      return true;
+    } catch (e) {
+      console.error("Nulavio routing: could not hold a link for a starting window", e);
+      return false;
+    }
+  }
+
+  /**
+   * The window the engine would open a remote command line's links in, as handURIToExistingBrowser picks it, when
+   * they must wait: { win } for a window whose delayed start-up or first load is not done, and for any window while
+   * links held before wait (they open first); { pending } for a window still opening, not yet tracked (the engine
+   * waits for its delayed start-up only, not for its first load); null when the engine may open them now.
+   */
+  #startingTarget() {
+    const tracker = lazy.BrowserWindowTracker;
+    const options = { private: lazy.PrivateBrowsingUtils.permanentPrivateBrowsing };
+    const win = tracker.getTopWindow(options);
+    if (win) {
+      const init = win.gBrowserInit;
+      // The first load waits for session restore's answer when it is not known yet (uriToLoadPromise is a promise
+      // then), and may come after the delayed start-up: a window not seen here since is held until that answer.
+      const starting =
+        init && (!init.delayedStartupFinished || (!this.#started.has(win) && typeof init.uriToLoadPromise?.then === "function"));
+      return starting || this.#startQueued > 0 ? { win } : null;
+    }
+    const pending = tracker.getPendingWindow(options);
+    if (pending) {
+      return { pending };
+    }
+    return this.#startQueued > 0 ? { win: null } : null;
+  }
+
+  /**
+   * Opens held links in their window once it has started; in the engine's way if it closed or never came, and for a
+   * command line with other than web addresses in it (the engine's handler opens those, and the line stays in order).
+   */
+  async #openWhenStarted({ win, pending }, { urls, values, web, dir }, by) {
+    if (pending) {
+      // Resolved after the window's delayed start-up. A window closed before it never resolves it: the links then go
+      // the engine's way after a while, so the links held after them are not held for good.
+      const timeout = sleep(ARRIVAL_MS).then(() => null);
+      win = await Promise.race([pending, timeout]);
+    }
+    const ready = win ? await this.#untilStarted(win) : false;
+    if (by !== "explicit") {
+      this.#expectLinks(urls, by === "default" ? "default" : null); // their tabs open now, in this turn
+    }
+    if (!ready || !web) {
+      this.#openAsTheEngine(values, dir);
+      return;
+    }
+    // As the engine opens a -new-tab link from the remote service: an external load with the system principal.
+    const principal = Services.scriptSecurityManager.getSystemPrincipal();
+    for (const url of urls) {
+      try {
+        const where = Ci.nsIBrowserDOMWindow.OPEN_NEWTAB;
+        win.browserDOMWindow.openURI(Services.io.newURI(url), null, where, Ci.nsIBrowserDOMWindow.OPEN_EXTERNAL, principal);
+      } catch (e) {
+        console.error("Nulavio routing: could not open a held link in its window", e);
+        this.#openAsTheEngine([url], dir);
+      }
+    }
+  }
+
+  /**
+   * Whether `win` has finished its delayed start-up and its first load (true), or was closed first (false). A window
+   * closed before its delayed start-up never resolves delayedStartupPromise, so its unload ends the wait.
+   */
+  async #untilStarted(win) {
+    if (win.closed) {
+      return false;
+    }
+    let onUnload = null;
+    const closed = new Promise(resolve => {
+      onUnload = () => resolve(false);
+      win.addEventListener("unload", onUnload, { once: true });
+    });
+    try {
+      if (!(await Promise.race([win.delayedStartupPromise.then(() => true), closed]))) {
+        return false;
+      }
+      // The delayed start-up attached the first load to this promise (or ran it, when it was known). Read only now, so
+      // this waits after that load: a promise's callbacks run in the order they were attached.
+      const toLoad = win.gBrowserInit.uriToLoadPromise;
+      if (!(await Promise.race([Promise.resolve(toLoad).then(() => true), closed]))) {
+        return false;
+      }
+      this.#started.add(win);
+      return !win.closed;
+    } finally {
+      win.removeEventListener("unload", onUnload);
+    }
+  }
+
+  /**
+   * The engine's own way for -new-tab links that the remote service delivers (the browser's command-line handler: its
+   * top window, the window being opened, or a new one). Handed to that handler alone, never to this module's again,
+   * so they are not routed a second time. `dir`: the delivered command line's working directory, or null.
+   */
+  #openAsTheEngine(values, dir = null) {
+    try {
+      const args = values.flatMap(value => ["-new-tab", value]);
+      const cmdLine = Cu.createCommandLine(args, dir, Ci.nsICommandLine.STATE_REMOTE_AUTO).QueryInterface(Ci.nsICommandLine);
+      Cc["@mozilla.org/browser/clh;1"].getService(Ci.nsICommandLineHandler).handle(cmdLine);
+    } catch (e) {
+      console.error("Nulavio routing: could not open a held link", e);
     }
   }
 
