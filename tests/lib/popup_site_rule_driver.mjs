@@ -186,8 +186,11 @@ async function run({ url, rules }) {
     await always.click();
   }
   const stored = NulavioRouting.rules().map(({ id: _id, ...rule }) => rule);
+  // As routing asks it: by this profile's id and directory (#1128).
   const where = currentProfileId => {
-    const { action, profileId, reason, profilePath = null } = decide({ url, rules: NulavioRouting.rules(), currentProfileId });
+    const currentProfilePath = GROUP.find(p => p.id === currentProfileId).path;
+    const rules = NulavioRouting.rules();
+    const { action, profileId, reason, profilePath = null } = decide({ url, rules, currentProfileId, currentProfilePath });
     return { action, profileId, reason, profilePath };
   };
   return { shown, clicked: Boolean(always), said, rules: stored, here: where(1), fromOther: where(2) };
