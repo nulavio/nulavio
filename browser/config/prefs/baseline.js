@@ -149,7 +149,7 @@ user_pref("dom.security.https_only_mode", true);
 // @mode seed
 // @seed protective
 // @category https
-// @why The padlock shows a TLS 1.2 connection as not secure when the server lacks secure renegotiation (RFC 5746), instead of as secure; TLS 1.3 is not affected.
+// @why The padlock shows a TLS 1.2 connection to a server without secure renegotiation (RFC 5746) as broken (the warning padlock; the site panel calls its encryption weak) instead of secure; TLS 1.3 is not affected.
 // @tradeoff A very old server gets a broken padlock; its page still loads (security.ssl.require_safe_negotiation, which would refuse it, stays at the engine's default, off).
 user_pref("security.ssl.treat_unsafe_negotiation_as_broken", true);
 
