@@ -473,7 +473,17 @@ class FilterLineBehaviourTest(unittest.TestCase):
         self.assertEqual(self.out["late_policy_again"]["said_firstrun"], "firstrunFilterPrivate")
         self.assertEqual(self.out["late_policy_again"]["said_welcome"], "firstrunFilterPrivate")
         self.assertEqual(self.out["late_disabled"]["said_firstrun"], "Content filter: filterDisabled")
-        self.assertEqual(self.out["late_disabled"]["said_welcome"], "firstrunFilterPrivate", "no row: nothing new said")
+
+    def test_a_private_windows_line_that_goes_is_no_longer_said(self):
+        # #1275 (recheck): the status lines said the private-window line when it came. Once it is hidden, a status
+        # line still saying it would be read as true by a screen reader, with uBlock Origin off or not granted
+        # private windows (#945): the engine's word changes with the line unchanged, and uBlock Origin is disabled.
+        for name in ("late_by_hand", "late_not_allowed", "late_unreadable"):
+            self.assertEqual(self.out[name]["said_welcome"], "", name)
+            self.assertEqual(self.out[name]["said_firstrun"], "", name)
+        # Disabled: "Tudo pronto" lists the filter and says its change; the welcome has no row, so it says nothing.
+        self.assertEqual(self.out["late_disabled"]["said_firstrun"], "Content filter: filterDisabled")
+        self.assertEqual(self.out["late_disabled"]["said_welcome"], "", "no row and the line gone: nothing left said")
 
     def test_a_first_line_shown_by_an_event_s_reading_is_summarised(self):
         self.assertEqual(self.out["first_dropped"]["line"], "…", "the first reading started before the event")

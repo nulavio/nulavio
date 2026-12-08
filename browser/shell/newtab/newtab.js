@@ -136,11 +136,16 @@ async function readFilter(newer = false) {
   notePrivate();
   lineShown();
   // A private-window line that comes with this reading is said in its card's status line, after the line's change
-  // when that card lists the filter (#1275).
+  // when that card lists the filter (#1275). One that goes is no longer said there: a status line left saying it
+  // would still be read as true, with uBlock Origin off or no longer granted private windows (#945).
   const came = hiddenBefore.filter(id => !note(id).hidden);
+  const went = Object.keys(PRIVATE_NOTES).filter(id => !hiddenBefore.includes(id) && note(id).hidden);
   if (line.textContent === before) {
     for (const id of came) {
       document.getElementById(id).textContent = note(id).textContent;
+    }
+    for (const id of went) {
+      document.getElementById(id).textContent = "";
     }
     return;
   }
@@ -150,7 +155,7 @@ async function readFilter(newer = false) {
     for (const id of ["filter-now", "firstrun-welcome-filter-now", "firstrun-filter-now"]) {
       const words = [...(id !== "firstrun-welcome-filter-now" || welcomeRow ? [said] : []),
         ...(came.includes(id) ? [note(id).textContent] : [])];
-      if (words.length) {
+      if (words.length || went.includes(id)) {
         document.getElementById(id).textContent = words.join(". ");
       }
     }
