@@ -622,10 +622,12 @@ class CommandLineDestinationsTest(unittest.TestCase):
     def test_blocked_pages_open_in_command_line_order_for_deleted_destinations(self):
         self.assert_order("order_missing", "routing/blocked.html", "missing")
 
-    def test_at_start_up_a_tab_here_waits_for_a_link_that_waits_for_its_profiles_start(self):
-        """#1093 review: since a second link to a profile being started waits for that engine, a site that stays here
-        after it opens once that link is sent (here, at the engine's next answer), or once the start's deadline passed
-        and the link started an engine of its own: 15 s for each such link before it, as a held `status` delays it."""
+    def test_a_tab_here_waits_for_a_link_that_waits_for_its_profiles_start(self):
+        """#1093 review: since a second link to a profile being started waits for that engine, a tab this command
+        line opens here after it (at start-up a site that stays, also in a running instance a page that holds a link)
+        opens once that link is sent (here, at the engine's next answer), or once the start's deadline passed and the
+        link started an engine of its own: 15 s for each link to that profile after the first, as a held `status`
+        delays it."""
         stays = "https://a.example/1"
         case = self.cases["stays_behind_a_start"]
         self.assertEqual(case["opened"], [[], [stays]], case)
@@ -638,6 +640,10 @@ class CommandLineDestinationsTest(unittest.TestCase):
         self.assertEqual(case["opened"], [[], [], [], [], [stays]], case)  # after two deadlines, one after the other
         self.assertEqual(len(case["started_links"]), 3, case)
         self.assertEqual((case["sent"], case["logged"]), ([], []), case)
+        # In a running instance, a page that holds a link after them (a rule whose destination is gone) waits the same.
+        case = self.cases["page_behind_a_start_never_answers"]
+        self.assertEqual(case["opened"], [[], [], ["routing/blocked.html"]], case)
+        self.assertEqual((case["why"], case["logged"]), (["missing"], []), case)
 
     def test_a_held_status_delays_later_tabs_here_but_not_another_destinations_send(self):
         case = self.cases["order_held"]

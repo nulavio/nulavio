@@ -724,9 +724,9 @@ Object.assign(results.command_line, {
 // #1093 review: the command line that starts this instance, with links for one closed profile before a site that stays.
 // The second link waits for the engine the first one started, and the tab here waits for it, as it waits for an earlier
 // link's `status`: opened[i] is what was open here after the i-th step of the Shell's clock (the first: before any).
-async function startedWithClock(urls, conditions, steps) {
+async function startedWithClock(urls, conditions, steps, { initial = true } = {}) {
   reset(conditions);
-  NulavioRouting.handleCommandLine(commandLine(urls, { initial: true }));
+  NulavioRouting.handleCommandLine(commandLine(urls, { initial }));
   for (let i = 0; i < 60; i++) {
     await flush();
   }
@@ -741,6 +741,10 @@ async function startedWithClock(urls, conditions, steps) {
   return { opened, started_links: state.started.map(args => args.at(-1)), ...outcome() };
 }
 const STAYS = "https://a.example/1";
+const GONE_RULES = JSON.stringify([
+  ...JSON.parse(RULES),
+  { id: "gone", match: "host", value: "gone.example", action: "open-in", profileId: 99 },
+]);
 Object.assign(results.command_line, {
   stays_behind_a_start: await startedWithClock([bank, "https://bank.example/other", STAYS], { running: false, answersAfter: 1 }, [
     250,
@@ -749,6 +753,13 @@ Object.assign(results.command_line, {
     [bank, "https://bank.example/other", STAYS],
     { running: false },
     [14000, 2000],
+  ),
+  // In a running instance, the page that holds a link (here, for a rule whose destination is gone) waits the same way.
+  page_behind_a_start_never_answers: await startedWithClock(
+    [bank, "https://bank.example/other", "https://gone.example/1"],
+    { running: false, rules: GONE_RULES },
+    [14000, 2000],
+    { initial: false },
   ),
   stays_behind_two_starts_never_answer: await startedWithClock(
     [bank, "https://bank.example/other", "https://bank.example/third", STAYS],
