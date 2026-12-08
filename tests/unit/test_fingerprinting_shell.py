@@ -473,7 +473,7 @@ class GuardAndTheShellsOwnSetTest(unittest.TestCase):
         self.assertIn("const fresh = Guard.withoutOwnValues(found, saved.owned, ownedNow, ownedFrom);", check)
         # The record then keeps only what was declared at this start, as it was when the prefs were read: nothing is
         # carried over from the last one.
-        self.assertIn("const { snapshot: now, owned: ownedNow, from: ownedFrom } = await this.#taken();", check)
+        self.assertIn("const { snapshot: now, owned: ownedNow, from: ownedFrom, defaults } = await this.#taken();", check)
         self.assertEqual(check.count("expected, owned: ownedNow };"), 2)
         self.assertNotIn("this.#owned", check)  # #ownedFrom too
         taken = guard[guard.index("  async #taken() {") : guard.index("  // -- comparing")]
