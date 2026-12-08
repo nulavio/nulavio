@@ -173,8 +173,8 @@ class SettingsAssistantTest(unittest.TestCase):
         gone = self.seen(lambda n: "Nenhum provedor ainda." in (n["assistant"] or "") and not n["forget"])
         self.assertFalse(self.state()["configured"])
         self.assertEqual((gone["model"], gone["url"]), ("", ""))
-        # The removal went through the keyring (the stand-in writes its file on every call, and nothing before the
-        # removal calls it here) and left no item there.
+        # The removal went through the keyring and left no item there. The stand-in writes its file only on a store
+        # or a clear, and nothing before the removal stores or clears anything here.
         self.assertTrue(self.keyring.exists(), "removing the assistant never asked the keyring to clear its key")
         self.assertEqual(json.loads(self.keyring.read_text()), [])
 
