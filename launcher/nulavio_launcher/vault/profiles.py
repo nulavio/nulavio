@@ -554,8 +554,8 @@ def _carry(old: Vault, new: Vault, method: str, current: str, keyring: Keyring |
             elif env.method == "os-keyring" and keyring is not None:
                 made = add_os_keyring(new, keyring, label=env.label)
                 was = env.data.get("attributes")
-                undo.append(lambda attributes=made.data["attributes"]: keyring.clear(attributes))
-                after.append(lambda attributes=was: keyring.clear(attributes) if attributes else None)
+                undo.append(lambda attributes=made.data["attributes"]: _rekey_take_back(keyring, attributes))
+                after.append(lambda attributes=was: _rekey_take_back(keyring, attributes) if attributes else None)
             elif env.method == "phone":
                 made = phones.add_phone(new, phones.PairedPhone.from_fields(env.data), env.label)
         except (VaultError, KeyError, TypeError, ValueError) as exc:
@@ -570,13 +570,25 @@ def _carry(old: Vault, new: Vault, method: str, current: str, keyring: Keyring |
     return carried, dropped, undo, after
 
 
+def _rekey_take_back(keyring: Keyring, attributes: dict[str, str]) -> None:
+    """A new key's keyring item taken back: the old key's once the new one is in place, or the new key's when it is
+    undone. One the keyring keeps is logged as vault.rekey-keyring-left with its code and the item's nulavio-envelope
+    (a random id, no secret), which is what tells it from other "Nulavio profile key" items, as vault.keyring-left
+    does (#1339); never raised. Attributes that are not a dict, or an envelope in them that is not text, are logged
+    with no envelope (None), as take_back() does."""
+    try:
+        keyring.clear(attributes)
+    except (VaultError, OSError) as exc:
+        envelope = attributes.get("nulavio-envelope") if isinstance(attributes, dict) else None
+        code = getattr(exc, "code", type(exc).__name__)
+        log.event("vault.rekey-keyring-left", code=code, envelope=envelope if isinstance(envelope, str) else None)
+
+
 def _each(steps: list) -> None:
-    """Run every step; one that fails does not stop the others (keyring entries to take back)."""
+    """Run every step (keyring entries to take back): one that fails does not stop the others, as each logs what it
+    leaves and raises nothing (_rekey_take_back())."""
     for step in steps:
-        try:
-            step()
-        except (VaultError, OSError) as exc:
-            log.event("vault.rekey-keyring-left", code=getattr(exc, "code", type(exc).__name__))
+        step()
 
 
 def rekey(prof: profile.Profile, *, current: str, keyring: Keyring | None = None) -> dict:
