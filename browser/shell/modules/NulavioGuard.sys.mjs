@@ -43,6 +43,7 @@ export const WATCHED_PREFS = Object.freeze([
   "security.enterprise_roots.enabled",
   "security.tls.version.min",
   "security.ssl.require_safe_negotiation",
+  "security.ssl.treat_unsafe_negotiation_as_broken",
   "security.cert_pinning.enforcement_level",
   "security.OCSP.enabled",
   "security.mixed_content.block_active_content",

@@ -68,6 +68,22 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(names["browser.contentblocking.category"], "strict")
         self.assertEqual(names["browser.startup.homepage"], "@STARTPAGE_URL@")
 
+    def test_unsafe_renegotiation_is_shown_as_broken_and_watched(self):
+        # #1319: a TLS 1.2 server without secure renegotiation (RFC 5746) gets a broken padlock, not a secure one.
+        # Only the indicator: refusing the connection (require_safe_negotiation) stays the engine's default.
+        baseline = {p.name: p for p in self.baseline}
+        pref = baseline["security.ssl.treat_unsafe_negotiation_as_broken"]
+        self.assertIs(pref.value, True)
+        self.assertEqual((pref.mode, pref.meta.get("seed"), pref.category), ("seed", "protective", "https"))
+        self.assertGreater(len(pref.tradeoff), 20, "missing or too short @tradeoff")
+        self.assertNotIn("security.ssl.require_safe_negotiation", baseline)
+        guard_module = (ROOT / "browser" / "shell" / "modules" / "NulavioGuard.sys.mjs").read_text(encoding="utf-8")
+        start = guard_module.index("WATCHED_PREFS = Object.freeze([")
+        watched = guard_module[start : guard_module.index("]);", start)]
+        for name in ("security.ssl.treat_unsafe_negotiation_as_broken", "security.ssl.require_safe_negotiation"):
+            with self.subTest(watched=name):
+                self.assertIn(f'"{name}",', watched, "a change made outside the browser must be reported at the next start")
+
     def test_parser_rejects_garbage_and_duplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
             bad = Path(tmp) / "bad.js"
@@ -290,6 +306,13 @@ class GuardTest(unittest.TestCase):
     def test_user_choices_are_info_only(self):
         findings = self.audit(prefs_js='user_pref("dom.security.https_only_mode", false);\n')
         self.assertEqual([(f.pref, f.severity) for f in findings], [("dom.security.https_only_mode", "info")])
+
+    def test_unsafe_renegotiation_shown_as_secure_is_reported(self):
+        # #1319: the seeded default turned off is a user choice, reported as info like HTTPS-Only.
+        name = "security.ssl.treat_unsafe_negotiation_as_broken"
+        findings = self.audit(prefs_js=f'user_pref("{name}", false);\n')
+        self.assertEqual([(f.pref, f.severity) for f in findings], [(name, "info")])
+        self.assertEqual(self.audit(prefs_js=f'user_pref("{name}", true);\n'), [])
 
 
 class ConfigFilesTest(unittest.TestCase):
