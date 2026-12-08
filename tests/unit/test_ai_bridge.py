@@ -7747,6 +7747,122 @@ class AutonomyControlsTest(Home):
                 self.assertEqual(len(written), 0 if when == "read" else 1)  # a stop during the read writes nothing
                 self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
+    def test_a_request_called_off_while_it_is_written_is_never_published(self):
+        """#838: a pause, a revocation, a new key, a cancel or the stop while the request is written. It is written
+        under a name the window's watcher does not pick up (`<id>.tmp`) and published (`<id>.json`) only after a last
+        check, so no window can take it meanwhile, the assistant's stream is not told of it, and it is removed."""
+        self.addCleanup(registry.set_stopped, False)
+        cancel = threading.Event()
+        real_write = registry.paths.write_private_file
+        cases = (
+            ("pause", lambda a: registry.pause(a, True)),
+            ("revoke", registry.revoke),
+            ("rotate", registry.rotate_token),
+            ("cancel", lambda a: cancel.set()),
+            ("stop", lambda a: registry.set_stopped(True)),
+        )
+        for name, act in cases:
+            with self.subTest(name):
+                registry.set_stopped(False)
+                cancel.clear()
+                agent, _ = registry.add(f"w {name}", "other", "restricted")
+                calling, key = registry.get(agent["id"]), agent["token_sha256"]
+                published: list[list[str]] = []
+
+                def write(path, *args, act=act, agent_id=agent["id"], published=published, **kwargs):
+                    real_write(path, *args, **kwargs)
+                    if Path(path).parent == registry.requests_dir():
+                        published.append(sorted(p.name for p in registry.requests_dir().glob("*.json")))
+                        act(agent_id)  # while the request was written
+
+                shown: list[dict] = []
+                approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05,
+                                                    on_request=shown.append)  # fmt: skip
+                with mock.patch.object(registry.paths, "write_private_file", write):
+                    self.assertEqual(approver.ask(calling, "interact", None, cancel=cancel, key_sha256=key), "deny")
+                self.assertEqual(published, [[]])  # written once, and never where a window looks
+                self.assertEqual(shown, [])
+                self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_request_cancelled_during_the_last_check_is_never_published(self):
+        """#838: a cancel that comes while the last check before publishing reads the registry (after it looked at the
+        cancel) is still seen before the request is renamed into place: nothing is published and no one is told."""
+        agent, _ = registry.add("l", "other", "restricted")
+        calling = registry.get(agent["id"])
+        cancel = threading.Event()
+        real_load, real_write = registry.load, registry.paths.write_private_file
+        written: list[str] = []
+        published: list[list[str]] = []
+
+        def load(*args, **kwargs):
+            if written:
+                cancel.set()  # only during a registry read after the request was written
+            return real_load(*args, **kwargs)
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            if Path(path).parent == registry.requests_dir():
+                written.append(Path(path).name)
+
+        def told(body):
+            published.append(sorted(p.name for p in registry.requests_dir().iterdir()))
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=3, timeout=30, poll=0.05, on_request=told)
+        with mock.patch.object(registry, "load", load), mock.patch.object(registry.paths, "write_private_file", write):
+            self.assertEqual(approver.ask(calling, "interact", None, cancel=cancel), "deny")
+        self.assertEqual(len(written), 1)
+        self.assertEqual(published, [])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_request_is_published_whole_and_only_then_told(self):
+        """#838: the request is written as `<id>.tmp`, which no window and no overview picks up, and renamed to
+        `<id>.json` before the assistant's stream is told of it; a request no window takes still goes to the next
+        approver, and its files go."""
+        agent, _ = registry.add("p", "other", "restricted")
+        real_write = registry.paths.write_private_file
+        at_write: list[list[str]] = []
+        at_told: list[list[str]] = []
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            if Path(path).parent == registry.requests_dir():
+                at_write.append(sorted(p.suffix for p in registry.requests_dir().iterdir()))
+                self.assertEqual(registry.pending_requests(), [])  # not listed by Settings' overview yet
+
+        def told(body):
+            at_told.append(sorted(p.name for p in registry.requests_dir().iterdir()))
+            self.assertEqual([r["id"] for r in registry.pending_requests()], [body["id"]])
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=0.1, timeout=30, poll=0.02, on_request=told)
+        with mock.patch.object(registry.paths, "write_private_file", write):
+            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertEqual(at_write, [[".tmp"]])
+        self.assertEqual(len(at_told), 1)
+        self.assertEqual([Path(name).suffix for name in at_told[0]], [".json"])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_a_published_request_is_as_young_as_its_publication(self):
+        """#838 review: the window's watcher leaves a request younger than PLACE_GRACE_MS (2 s) to the task's own
+        event, by the file's time. A last check that took a while must not publish a request that already looks old,
+        or a window could open it before the task's own panel."""
+        agent, _ = registry.add("p", "other", "restricted")
+        real_called_off = registry._called_off
+        ages: list[float] = []
+
+        def slow_check(*args, **kwargs):
+            for staged in registry.requests_dir().glob("*.tmp"):
+                os.utime(staged, (time.time() - 30, time.time() - 30))  # written 30 s before the last check ended
+            return real_called_off(*args, **kwargs)
+
+        def told(body):
+            ages.append(time.time() - (registry.requests_dir() / f"{body['id']}.json").stat().st_mtime)
+
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=0.1, timeout=30, poll=0.02, on_request=told)
+        with mock.patch.object(registry, "_called_off", slow_check):
+            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertEqual(len(ages), 1)
+        self.assertLess(ages[0], 2)
+
     def test_a_session_marker_says_who_is_connected_only_while_it_runs(self):
         """UX5-I2: the bridge writes <state>/ai/sessions/<id>.json (0600) with its pid, removed at the end."""
         agent, token = registry.add("Marcado", "claude-code", "restricted")
@@ -7957,7 +8073,7 @@ class DisconnectTest(Home):
 
         def write(path, *args, **kwargs):
             real_write(path, *args, **kwargs)
-            for suffix in (".answer", ".json", ".seen", ".answer", ".taken"):  # BrowserApprover.ask's finally
+            for suffix in (".tmp", ".answer", ".json", ".seen", ".answer", ".taken"):  # BrowserApprover.ask's finally
                 base.with_suffix(suffix).unlink(missing_ok=True)
 
         with mock.patch.object(registry.paths, "write_private_file", write), self.assertRaises(registry.RegistryError):
@@ -8076,6 +8192,39 @@ class DisconnectTest(Home):
         )
         self.assertEqual([r["id"] for r in ai_cli.api_request({"op": "overview"})["requests"]], ["3333333333333333"])
 
+    def test_a_request_a_killed_bridge_never_published_is_not_listed_and_is_removed(self):
+        """#838: a bridge killed between writing its request (`<id>.tmp`) and publishing it leaves that file. Settings'
+        overview never lists it, and removes it as it does a published one: one that cannot be read or says no time at
+        once, one whose time has passed 30 s after it; one still in its time stays for its bridge to publish."""
+        folder = registry.requests_dir()
+        at = registry.now()
+
+        def write(request_id: str, seconds: int | None, body: str | None = None) -> None:
+            data = {"id": request_id, "agent": "Codex", "capability": "interact"}
+            if seconds is not None:
+                data["expires"] = (at + _dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+            (folder / f"{request_id}.tmp").write_text(body if body is not None else json.dumps(data))
+
+        write("1111111111111111", -600)  # long gone
+        write("2222222222222222", -1)  # just ended
+        write("3333333333333333", 110)  # its bridge is about to publish it or remove it
+        write("4444444444444444", None, body="{not json")
+        write("5555555555555555", None)
+        (folder / "notes.tmp").write_text("{}")  # not a request's name
+        with mock.patch.object(registry, "now", return_value=at):
+            self.assertEqual(registry.pending_requests(), [])
+        self.assertEqual(
+            sorted(path.name for path in folder.iterdir()), ["2222222222222222.tmp", "3333333333333333.tmp", "notes.tmp"]
+        )
+
+    def test_a_requests_clean_up_removes_an_unpublished_request(self):
+        """#838: the request's clean-up (BrowserApprover.ask's, and the overview's) removes `<id>.tmp` too."""
+        base = registry.requests_dir() / "0123456789abcdef"
+        for suffix in (".tmp", ".json", ".seen", ".answer", ".taken"):
+            base.with_suffix(suffix).write_text("")
+        registry._remove_request(base)
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
     def test_a_page_open_when_its_bridge_is_killed_is_not_told_answered_and_nothing_is_granted(self):
         """#850, #1328: a bridge killed while its request's page was open leaves the request taken and still on disk.
         An answer there finds no bridge to take it: after a short wait it is withdrawn and the page is told the request
@@ -8123,6 +8272,35 @@ class DisconnectTest(Home):
         self.assertLess(time.monotonic() - started, 5)
         pid = int(pid_file.read_text())
         self.assertFalse(Path(f"/proc/{pid}").exists() and "zombie" not in Path(f"/proc/{pid}/status").read_text().lower())
+
+    def test_the_desktop_dialog_is_not_started_for_a_call_cancelled_during_its_first_check(self):
+        """#838 (OpenCodeReview on #853): a cancel, or the stop, that comes while the first check reads the registry
+        (after it looked at the cancel and the stop) is seen right before the dialog would start: no dialog starts."""
+        self.addCleanup(registry.set_stopped, False)
+        fake = self.home / "kdialog"
+        fake.write_text("#!/bin/sh\nexec sleep 30\n")
+        fake.chmod(0o700)
+        real_load, real_popen = registry.load, subprocess.Popen
+        for name in ("cancel", "stop"):
+            with self.subTest(name):
+                registry.set_stopped(False)
+                agent, _ = registry.add(f"k {name}", "other", "restricted")
+                calling = registry.get(agent["id"])
+                cancel = threading.Event()
+                started: list[str] = []
+
+                def load(*args, name=name, cancel=cancel, **kwargs):
+                    cancel.set() if name == "cancel" else registry.set_stopped(True)
+                    return real_load(*args, **kwargs)
+
+                def popen(argv, *args, started=started, **kwargs):
+                    started.append(argv[0])
+                    return real_popen(argv, *args, **kwargs)
+
+                with mock.patch.dict(os.environ, {"DISPLAY": ":0"}), mock.patch.object(registry, "load", load), \
+                        mock.patch.object(registry.subprocess, "Popen", popen):  # fmt: skip
+                    answer = registry.KDialogApprover(str(fake)).ask(calling, "interact", None, cancel=cancel)
+                self.assertEqual((answer, started), ("deny", []))
 
     def ended_bridge(self, agent_id: str, made: list, *, end_while_made: bool = False) -> tools.Bridge:
         bridge: tools.Bridge
