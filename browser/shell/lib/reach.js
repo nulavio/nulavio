@@ -1,11 +1,12 @@
 /* How a held-link page (ask, blocked) sends its link to the profile the person chose: "Open in …", "Try again"
    and "Unlock and open" alike (#1040 review). Always through routing's openIn first, which settles an interrupted
    protection beside that profile (NulavioProfiles.settledForLaunch) and refuses one it cannot settle
-   ("migrating"). Only a profile openIn has just read as locked gets its unlock page, which opens the link once
-   unlocked: that page's `status` reaches the launcher's undo, which takes a file or a link at the staging path for
-   the profile's files (#1032), so it never opens for a profile routing refused. Any other failure is the caller's
-   to show. In lib/ since #1067, so that the background page imports it too: the variant for a distribution Firefox
-   (scripts/build/make_shell.py) leaves routing/ out, and calls neither function there (no nulavioRouting).
+   ("migrating", or the code of an entry refused at the staging path, #1186). Only a profile openIn has just read
+   as locked gets its unlock page, which opens the link once unlocked: that page's `status` reaches the launcher's
+   undo, which takes a file or a link at the staging path for the profile's files (#1032), so it never opens for a
+   profile routing refused. Any other failure is the caller's to show. In lib/ since #1067, so that the background
+   page imports it too: the variant for a distribution Firefox (scripts/build/make_shell.py) leaves routing/ out,
+   and calls neither function there (no nulavioRouting).
 
    `path`: the directory of the profile the page or the menu's item named, or null (#1105, #1075). Both calls carry
    it, so a new profile that got that profile's id since is refused as gone ("invalid-profile" from openIn,

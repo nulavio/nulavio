@@ -582,6 +582,12 @@ const reused = () => {
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
 };
+// Refused by the helper for what is at the staging path (#1186): a folder of another user's or a mount there
+// ("staging-refused"), a protected copy that cannot be shown complete ("staging-unproven"), a profile folder that is a
+// file, a link or another user's ("profile-folder-refused").
+const helperRefuses = code => () => {
+  throw Object.assign(new Error("refused at the staging path"), { code });
+};
 
 /** A call to the Vault module in the given conditions: what it answered, asked its helper, sent, started or opened. */
 async function vault(conditions, call) {
@@ -635,6 +641,13 @@ Object.assign(results, {
   // lock is read, so the pages never take it for locked and open its unlock page, whose `status` reaches the undo.
   staged_file_locked: await openIn(2, bank, { staged: "file", lock: "locked" }),
   staged_link_locked: await openIn(2, bank, { staged: "link", lock: "locked" }),
+  // #1186: a folder there that the helper refuses, said with its code (err_*), never "migrating"; locked or not, no
+  // unlock page is offered for it.
+  staged_folder_refused: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-refused") }),
+  staged_folder_unproven: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-unproven") }),
+  staged_profile_folder_refused: await openIn(2, bank, { staged: true, settle: helperRefuses("profile-folder-refused") }),
+  staged_folder_refused_locked: await openIn(2, bank, { staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
+  staged_folder_refused_deleted: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), helperRefuses("staging-refused")()) }),
   staged_open: await openIn(2, bank, { lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_plain_stale_lock: await openIn(2, bank, { running: false, staged: true, settle: undone, engine: "gone" }),
   staged_open_silent: await openIn(2, bank, { staged: true, settle: undone, engine: "running", running: false }),
@@ -667,6 +680,8 @@ results.rule = {
   staged_link: await routed({ staged: "link", lock: "unlocked" }),
   staged_file_locked: await routed({ staged: "file", lock: "locked" }),
   staged_link_locked: await routed({ staged: "link", lock: "locked" }),
+  staged_folder_refused: await routed({ staged: true, settle: helperRefuses("staging-refused") }),
+  staged_folder_refused_locked: await routed({ staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
   staged_open: await routed({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_open_silent: await routed({ staged: true, settle: undone, engine: "running", running: false }),
   staged_open_exits_finished: await routed({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }),

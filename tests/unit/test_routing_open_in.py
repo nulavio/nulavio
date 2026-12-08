@@ -288,20 +288,41 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
                 self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {code}"], case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
-        """#1032: the helper's undo would take a file or a link there for the profile's files."""
+        """#1032: the helper's undo would take a file or a link there for the profile's files. #1186: refused as
+        "staging-refused" (err_staging_refused: move it away and keep it), as the panel and the chooser say it, not
+        "migrating" (try again in a moment), which no wait helps."""
         for name in ("staged_file", "staged_link"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "staging-refused"), case)
                 self.assert_nothing_sent(case)
 
     def test_a_locked_profile_with_a_file_or_link_staged_is_refused_before_its_lock_is_read(self):
-        """No engine: settledForLaunch refuses it before #reachable reads the lock, so openIn answers "migrating", not
-        "locked", and the pages offer no unlock page, whose `status` would take that entry for the profile's files."""
+        """No engine: settledForLaunch refuses it before #reachable reads the lock, so openIn answers its refusal
+        ("staging-refused" since #1186), not "locked", and the pages offer no unlock page, whose `status` would take
+        that entry for the profile's files."""
         for name in ("staged_file_locked", "staged_link_locked"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "staging-refused"), case)
+                self.assert_nothing_sent(case)
+
+    def test_a_folder_the_helper_refuses_at_the_staging_path_is_said_with_the_helper_s_code(self):
+        """#1186: a folder there that the helper's `status` refuses for what it is was "migrating": routing dropped the
+        helper's code. openIn fails with that code now, which the link menu's bar and the ask, blocked and unlock pages
+        word with its err_* message; a locked profile is refused so too, never offered the unlock page. A profile
+        deleted while `status` ran is still "invalid-profile"."""
+        expected = {
+            "staged_folder_refused": "staging-refused",
+            "staged_folder_unproven": "staging-unproven",
+            "staged_profile_folder_refused": "profile-folder-refused",
+            "staged_folder_refused_locked": "staging-refused",
+            "staged_folder_refused_deleted": "invalid-profile",
+        }
+        for name, code in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], True, code), case)
                 self.assert_nothing_sent(case)
 
     def test_a_profile_that_is_open_already_is_reused_without_the_helper(self):
@@ -411,6 +432,12 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), ([], True), case)
+                self.assert_held(case)
+        # #1186: a folder the helper refuses there, locked or not: held too, never the unlock page.
+        for name in ("staged_folder_refused", "staged_folder_refused_locked"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["why"]), (["status"], True, ["launch"]), case)
                 self.assert_held(case)
 
     def test_a_profile_that_is_open_already_gets_the_link_without_the_helper(self):
