@@ -52,7 +52,14 @@ from nulavio_launcher.vault.phone import (
 )
 from nulavio_launcher import log
 from nulavio_launcher.vault import providers
-from nulavio_launcher.vault.providers import Keyring, add_os_keyring, keyring_attributes, remove_os_keyring
+from nulavio_launcher.vault.providers import (
+    Keyring,
+    add_os_keyring,
+    keyring_attributes,
+    remove_os_keyring,
+    take_back,
+    unlock_os_keyring,
+)
 from phone_reference import PhoneRejected, ReferencePhone, pair
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1794,7 +1801,7 @@ class KeyringTest(VaultTestCase):
         c = Coordinator(vault, keyring=keyring)
         self.assertEqual(c.unlock_keyring(), State.UNLOCKED)
         self.assertEqual(bytes(vault.dek), dek)
-        remove_os_keyring(vault, keyring, env.id)
+        self.assertIsNone(take_back(keyring, remove_os_keyring(vault, env.id)))
         self.assertEqual(json.loads(self.keyring_store.read_text()), [])
 
     def test_secret_never_on_the_command_line(self):
@@ -1814,7 +1821,8 @@ class KeyringTest(VaultTestCase):
         self.assertEqual(ctx.exception.code, "keyring-unavailable")
 
     # #968: an item stored by add_os_keyring() that ends up in no envelope is taken back; a removal secret-tool
-    # refuses is an error, an item already gone is not.
+    # refuses is an error, an item already gone is not. Removing the method goes through either way: its item is taken
+    # back once the key file is saved, and one the keyring keeps is logged and returned to be said.
 
     def keyring_that(self, **modes: str) -> Keyring:
         """The fake secret-tool, where each command named in `modes` fails that way ("hang", "refuse", "other")."""
@@ -1899,24 +1907,53 @@ class KeyringTest(VaultTestCase):
                 self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed"})])
                 self.assertEqual(vault.envelopes("os-keyring"), [])
 
-    def test_removing_the_method_is_refused_while_the_keyring_refuses_to_remove_its_item(self):
-        vault, _, _ = self.new_vault()
-        env = add_os_keyring(vault, self.keyring_that())
-        with self.assertRaises(VaultError) as ctx:
-            remove_os_keyring(vault, self.keyring_that(clear="refuse"), env.id)
-        self.assertEqual(ctx.exception.code, "keyring-clear-failed")
-        self.assertEqual(len(self.items()), 1)
+    def test_removing_the_method_goes_through_when_the_keyring_keeps_its_item(self):
+        # A keyring that will not let the item go (an error, an item kept without a word, no secret-tool, no answer)
+        # does not keep the method: saved without its envelope, in vault.json and its .bak, the item opens nothing.
+        cases = (
+            ({"clear": "refuse"}, "keyring-clear-failed"),
+            ({"clear": "locked"}, "keyring-clear-failed"),
+            ({"clear": "keep"}, "keyring-clear-failed"),
+            ({"clear": "hang"}, "keyring-unavailable"),
+            (None, "keyring-unavailable"),  # secret-tool no longer there
+        )
+        self.keyring_that()  # the fake secret-tool and its store
+        for n, (modes, code) in enumerate(cases):
+            with self.subTest(modes=modes):
+                self.keyring_store.unlink(missing_ok=True)
+                vault, _, _ = self.new_vault(f"vault-{n}.json")
+                env = add_os_keyring(vault, self.keyring_that())
+                vault.save()
+                attributes = remove_os_keyring(vault, env.id)
+                self.assertEqual(attributes, env.data["attributes"])
+                self.assertEqual(vault.envelopes("os-keyring"), [])
+                vault.save()
+                keyring = self.keyring_that(**modes) if modes else Keyring(str(self.dir / "absent"))
+                events, logged = self.events()
+                with mock.patch.object(providers, "TIMEOUT", 1), logged:
+                    self.assertEqual(take_back(keyring, attributes), code)
+                self.assertEqual(events, [("vault.keyring-left", {"code": code})])
+                self.assertEqual(len(self.items()), 1)
+                for saved in (vault.path, vault.path.with_suffix(".json.bak")):
+                    self.assertNotIn(env.id, saved.read_text())
+                with self.assertRaises(VaultError) as ctx:
+                    unlock_os_keyring(Vault.load(vault.path), self.keyring_that())
+                self.assertEqual(ctx.exception.code, "no-such-method")
+                vault.lock()
 
     def test_removing_the_method_whose_item_is_already_gone_goes_through(self):
         vault, _, _ = self.new_vault()
         env = add_os_keyring(vault, self.keyring_that())
         self.keyring_store.unlink()  # removed from the keyring by hand
-        remove_os_keyring(vault, self.keyring_that(), env.id)
+        events, logged = self.events()
+        with logged:
+            self.assertIsNone(take_back(self.keyring_that(), remove_os_keyring(vault, env.id)))
+        self.assertEqual(events, [])
         self.assertEqual(vault.envelopes("os-keyring"), [])
 
     def test_a_new_key_drops_the_computer_login_when_the_keyring_refuses_everything(self):
-        # A keyring gone for good (no Secret Service answers) refuses the removal every time; a new key typed with
-        # the password is the way out: the method is dropped, and its old item is left where it is.
+        # A keyring gone for good (no Secret Service answers) cannot hold the computer login again: a new key typed
+        # with the password drops the method, and its old item is left where it is.
         from nulavio_launcher.vault import profiles
 
         old, _, _ = self.new_vault()

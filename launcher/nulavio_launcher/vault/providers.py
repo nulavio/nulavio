@@ -110,18 +110,23 @@ def add_os_keyring(vault: Vault, keyring: Keyring, label: str = "") -> Envelope:
         except BaseException:
             # Stored, and in no envelope: a read-back that failed or did not match, or no envelope written. The
             # caller has nothing to clear it by, so it goes here, and the error raised stays the first one (#968).
-            _take_back(keyring, attributes)
+            take_back(keyring, attributes)
             raise
     finally:
         sodium.memzero(kek)
 
 
-def _take_back(keyring: Keyring, attributes: dict[str, str]) -> None:
-    """Clear an item that opens nothing, as well as it can: one not confirmed gone is logged (its code only)."""
+def take_back(keyring: Keyring, attributes: dict[str, str]) -> str | None:
+    """Clear an item that opens nothing, as well as it can. One not confirmed gone (an error from secret-tool, still
+    there, no secret-tool or no answer) is logged as vault.keyring-left, with its code only, and that code is returned
+    for the caller to say; None when it is gone, or was not there."""
     try:
         keyring.clear(attributes)
     except (VaultError, OSError) as exc:
-        log.event("vault.keyring-left", code=getattr(exc, "code", type(exc).__name__))
+        code = getattr(exc, "code", type(exc).__name__)
+        log.event("vault.keyring-left", code=code)
+        return code
+    return None
 
 
 def unlock_os_keyring(vault: Vault, keyring: Keyring) -> None:
@@ -145,11 +150,18 @@ def unlock_os_keyring(vault: Vault, keyring: Keyring) -> None:
     raise VaultError("keyring-missing")
 
 
-def remove_os_keyring(vault: Vault, keyring: Keyring, envelope_id: str) -> None:
-    """Remove the method from `vault` (in memory), then its item from the keyring. A removal the keyring refuses
-    raises before the caller saves `vault`: the method stays, and is not reported as removed (#968)."""
+def remove_os_keyring(vault: Vault, envelope_id: str) -> dict[str, str]:
+    """Remove the method from `vault` (in memory) and return its keyring item's attributes, for take_back() once the
+    caller has saved `vault` (#968).
+
+    The item goes after the save, never before, and a keyring that will not let it go does not keep the method: once
+    vault.json and its .bak (written first, with the same content: Vault.save) no longer hold the envelope, the item
+    opens nothing Nulavio keeps. A new key's staged key file (P.vault/rekey/, settled before any change under the same
+    lock: Container.recording) has its own envelopes and items, and the record inside the volume holds a generation,
+    no key. What it still opens is what any removed method's secret opens: a copy of the key file from before (R70).
+    A save that fails leaves the method and its item as they were."""
     env = next((e for e in vault.envelopes("os-keyring") if e.id == envelope_id), None)
     if env is None:
         raise VaultError("not-found")
     vault.remove(envelope_id)
-    keyring.clear(env.data["attributes"])
+    return env.data["attributes"]

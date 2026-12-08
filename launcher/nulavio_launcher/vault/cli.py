@@ -19,7 +19,7 @@ from .. import profile
 from ..log import event as log_event
 from . import profiles, sodium
 from .core import Vault, VaultError, normalize_recovery_code, printable
-from .providers import Keyring, add_os_keyring, remove_os_keyring
+from .providers import Keyring, add_os_keyring, remove_os_keyring, take_back
 from .storage import REKEY, Container, StorageError, UnsafeStaging, encrypt_existing, rekey_space, tools_available
 
 PR_SET_DUMPABLE = 4
@@ -67,6 +67,11 @@ MESSAGES = {
     'that opens. See "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
     "not-recorded": "the change was saved, but could not be recorded inside the profile; "
     "lock the profile if it is open, then unlock it once to record it",
+    # The computer login removed and saved, its item still in the system keyring (#968): it opens nothing with the key
+    # file as it is now, so the removal stands; said with what finds the item, for whoever wants it gone.
+    "keyring-left": "the computer login was removed, but its key could not be removed from the system keyring "
+    "({code}); it opens nothing with the profile's key file as it is now. To delete it, look in the keyring for "
+    '"Nulavio profile key" with nulavio-envelope {envelope}',
     "mountpoint-not-empty": "unexpected files appeared in the locked profile directory; nothing was opened",
     "recovery-code-malformed": "a recovery code has 28 letters and digits (7 groups of 4)",
     "password-too-short": "use at least 8 characters",
@@ -450,7 +455,7 @@ def _change(args) -> int:
         _err("no way to ask for the current password; use --password-stdin")
         return 1
     _reauth(vault, current)
-    code = None
+    code = left = removed = None
     try:
         # Every question first: nothing waits for an answer while the volume is mounted.
         new = (
@@ -473,11 +478,14 @@ def _change(args) -> int:
                     _err("no such method; see `nulavio vault status`")
                     return 1
                 if env.method == "os-keyring":
-                    remove_os_keyring(vault, keyring(), env.id)
+                    removed = remove_os_keyring(vault, env.id)
                 else:
                     vault.remove(env.id)
             vault.save()
             unrecorded = _record(record)
+            if removed is not None:
+                # Once the key file no longer holds it: an item the keyring keeps opens nothing, and is said (#968).
+                left = take_back(keyring(), removed)
     finally:
         vault.lock()
     replaced = bool(code and vault.pending_recovery_code())
@@ -488,6 +496,8 @@ def _change(args) -> int:
             print("Until you type it back, the previous code still opens this profile.")
     if unrecorded:
         _err(MESSAGES["not-recorded"])
+    if left:
+        _err(MESSAGES["keyring-left"].format(code=printable(left), envelope=printable(args.envelope)))
     if code:
         sys.stdout.flush()  # the code reaches the person before anything waits for an answer
         typed = read_secret("Type the new recovery code to confirm it", from_stdin=args.password_stdin)
@@ -743,6 +753,7 @@ def api_request(request: dict) -> dict:
         _reauth(vault, str(request.get("current") or ""))
         try:
             result: dict = {"done": True}
+            removed = None
             with box.recording(vault) as record:  # as in _change: the volume first, locked or not
                 if op == "new-recovery-code":
                     result["recovery_code"] = vault.replace_recovery_code()
@@ -757,12 +768,18 @@ def api_request(request: dict) -> dict:
                     if env is None:
                         raise VaultError("not-found")
                     if env.method == "os-keyring":
-                        remove_os_keyring(vault, keyring(), env.id)
+                        removed = remove_os_keyring(vault, env.id)
                     else:
                         vault.remove(env.id)
                 vault.save()
                 if _record(record):
                     result["warning"] = "not-recorded"
+                if removed is not None:
+                    # As in _change: after the save, and a key the keyring keeps is no failure (#968). Its own field,
+                    # never `warning`, which the pages read as "not recorded".
+                    left = take_back(keyring(), removed)
+                    if left:
+                        result["keyring_left"] = left
         finally:
             vault.lock()
         return result
