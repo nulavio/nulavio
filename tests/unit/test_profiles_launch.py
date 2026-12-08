@@ -3,8 +3,10 @@
 The engine's app menu and menu bar Profiles lists and "Move tab to profile" start another profile through
 SelectableProfileService.launchInstance, which NulavioProfiles.guardLaunches wraps: a locked protected profile gets
 the unlock page instead, an engine an agent drives starts no other profile at all, and the addresses a tab is moved
-with carry the routed flag, so the other profile's rules do not send them back (#715). The real engine runs the
-same menus in tests/integration/test_vault_profiles.py and tests/integration/test_routing.py.
+with carry the routed flag, so the other profile's rules do not send them back (#715). A profile's window alone is
+sent or started by the Shell with the command line Firefox 161.0.1's launchInstance uses (#1334): the engine's own
+launchInstance never runs under the guard. The real engine runs the same menus in
+tests/integration/test_vault_profiles.py and tests/integration/test_routing.py.
 
 In an engine an agent drives, the engine's other ways of starting a profile are closed too: the chooser opened from
 such a window (patch 0011 asks chooser.mjs before every launch) refuses before it reads or unlocks anything
@@ -36,6 +38,11 @@ ROUTED_FLAG = re.search(r'export const ROUTED_FLAG = "([^"]+)";', ROUTER.read_te
 # With it, who sent the command line: "explicit" means the person chose the profile, so its band credits no rule.
 ROUTE_BY_FLAG = re.search(r'export const ROUTE_BY_FLAG = "([^"]+)";', ROUTER.read_text(encoding="utf-8")).group(1)
 EXPLICIT = [f"--{ROUTED_FLAG}", f"--{ROUTE_BY_FLAG}", "explicit"]
+# A profile's window alone, as SelectableProfileService.launchInstance(profile, []) does it in Firefox 161.0.1: the
+# activation flag to a running instance (sendCommandLine(path, args, true)), or an engine started on the folder.
+ACTIVATE = ["--profiles-activate"]
+WINDOW_SENT = [{"path": "/profiles/other", "args": ACTIVATE, "activate": True}]
+WINDOW_STARTED = ["--profile", "/profiles/other", *ACTIVATE]
 
 
 def drive(driver: str, module: Path, *extra: str) -> dict:
@@ -56,11 +63,13 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         cls.cases = drive("profiles_launch_driver.mjs", MODULE, ROUTED_FLAG, ROUTE_BY_FLAG)
 
     def test_a_profile_without_a_password_starts_as_the_engine_meant(self):
+        """Its window alone: the engine's activation flag to its running instance, as the engine's launchInstance
+        sends it, by the Shell itself (#1334)."""
         self.assertEqual(
             self.cases["plain"],
             {
-                "launched": 1,
-                "sent": [],
+                "launched": 0,
+                "sent": WINDOW_SENT,
                 "started": [],
                 "unlockPages": 0,
                 "unlockCalls": [],
@@ -146,7 +155,8 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
-                self.assertEqual((case["launched"], case["unlockPages"], case["logged"]), (1, 0, []), case)
+                outcome = (case["launched"], case["sent"], case["unlockPages"], case["logged"])
+                self.assertEqual(outcome, (0, WINDOW_SENT, 0, []), case)
         case = self.cases["staged_unlocked_finished"]
         self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
         self.assert_nothing_started(case)
@@ -189,20 +199,20 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
 
     def test_a_staged_profile_that_is_already_open_is_reused_from_the_menus_without_the_helper(self):
         """An engine has the profile open (its lock names a live process): reused, as the chooser does, and the helper
-        is not asked, whose undo would run under that engine. Only reached through the remote service, as the
-        engine's launchInstance tries first (its window alone: the engine's activation flag), never through the
-        engine's own launch, which starts a new engine when that fails (#1043 review). A lock left by a crash is no
-        engine."""
+        is not asked, whose undo would run under that engine. Only reached through the remote service (its window
+        alone: the engine's activation flag), never started anew when that fails, as the engine's own launchInstance
+        would (#1043 review). A lock left by a crash is no engine."""
         for name in ("staged_plain_open", "staged_file_open", "staged_unreadable_open"):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"], case["launched"], case["started"]), ([], True, 0, []), case)
-                self.assertEqual(case["sent"], [{"path": "/profiles/other", "args": ["--profiles-activate"], "activate": True}])
+                self.assertEqual(case["sent"], WINDOW_SENT, case)
         case = self.cases["staged_moved_open"]
         self.assertEqual((case["helper"], case["staged"], case["started"]), ([], True, []), case)
         self.assertEqual([s["args"][:3] for s in case["sent"]], [EXPLICIT], case)
         case = self.cases["staged_plain_stale_lock"]
-        self.assertEqual((case["helper"], case["staged"], case["launched"]), (["status"], False, 1), case)
+        self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+        self.assertEqual((case["launched"], case["sent"]), (0, WINDOW_SENT), case)
 
     def test_a_staged_profile_whose_engine_does_not_answer_is_not_started_beside_it(self):
         """#1043 review: open when it was looked at, its engine did not answer when it was reached (it exited meanwhile,
@@ -216,7 +226,8 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
                 self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
         case = self.cases["staged_plain_open_exits"]  # undone once its engine is gone, then started as the engine meant
-        self.assertEqual((case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 1, []), case)
+        self.assertEqual((case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case)
+        self.assertEqual((case["sent"], case["started"]), ([], [WINDOW_STARTED]), case)
         case = self.cases["staged_moved_open_exits_left"]  # gone, and the protection still not settled: not started
         self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
         self.assert_nothing_started(case)
@@ -250,8 +261,9 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual(
-                    (case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 1, []), case
+                    (case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case
                 )
+                self.assertEqual(case["started"], [WINDOW_STARTED], case)
         case = self.cases["staged_moved_reused_pid"]
         self.assertEqual((case["helper"], case["staged"], case["logged"]), (["status"], False, []), case)
         self.assertEqual([args[:2] + args[2:5] for args in case["started"]], [["--profile", "/profiles/other", *EXPLICIT]], case)
@@ -281,7 +293,8 @@ class SwitchToTest(unittest.TestCase):
 
     def test_a_plain_profile_is_launched_and_a_locked_one_refused_as_before(self):
         case = self.cases["switch_plain"]
-        self.assertEqual((case.get("answer"), case["launched"], case["helper"]), ({"action": "launched"}, 1, []), case)
+        self.assertEqual((case.get("answer"), case["launched"], case["helper"]), ({"action": "launched"}, 0, []), case)
+        self.assertEqual((case["sent"], case["started"]), (WINDOW_SENT, []), case)
         case = self.cases["switch_locked"]
         self.assertEqual((case.get("error"), case["launched"], case["unlockPages"]), ("locked", 0, 0), case)
 
@@ -291,7 +304,7 @@ class SwitchToTest(unittest.TestCase):
         profile, plain again, starts."""
         case = self.cases["switch_staged_locked_undone"]
         self.assertEqual((case.get("answer"), case["helper"], case["staged"]), ({"action": "launched"}, ["status"], False), case)
-        self.assertEqual(case["launched"], 1, case)
+        self.assertEqual((case["launched"], case["sent"]), (0, WINDOW_SENT), case)
 
     def test_a_lock_whose_pid_another_process_got_does_not_refuse_the_profile(self):
         """#1052: a staged profile whose lock names a process that got its crashed engine's PID, or an engine not reaped
@@ -301,9 +314,10 @@ class SwitchToTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual(
                     (case.get("answer"), case["helper"], case["staged"], case["launched"]),
-                    ({"action": "launched"}, ["status"], False, 1),
+                    ({"action": "launched"}, ["status"], False, 0),
                     case,
                 )
+                self.assertEqual(case["started"], [WINDOW_STARTED], case)
 
     def test_a_refused_launch_is_an_error_the_panel_shows_not_launched(self):
         """#1043 review: when the guard refused a staged profile (a protection running, the helper failing, a file at
@@ -348,14 +362,61 @@ class SwitchToTest(unittest.TestCase):
                 self.assertIn(".plaintext-migrating", words)
                 self.assertNotIn("nulavio vault", words)  # bare `vault status` would undo through a protection's folder
 
+    def test_a_folder_the_helper_refuses_at_the_staging_path_is_said_with_the_helper_s_code(self):
+        """#1186: a folder at `P.plaintext-migrating` that the helper refuses (another user's, a mount, one beside a P
+        that holds files; one whose protected copy is unproven; one beside a profile folder that is a file, a link or
+        another user's) was "migrating" in the panel and Settings: #settled dropped the helper's code, and the second
+        look found a folder. Each is said now with the helper's code, whose words (err_*) are the chooser's. Any other
+        code of the helper's stays "migrating"; nothing is started, and the menus log the helper's code as before."""
+        expected = {
+            "switch_staged_folder_refused": "staging-refused",
+            "switch_staged_folder_unproven": "staging-unproven",
+            "switch_staged_profile_folder_refused": "profile-folder-refused",
+            "switch_staged_locked_folder_refused": "staging-refused",
+            "switch_staged_other_code": "migrating",
+        }
+        for name, code in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("error"), code, case)
+                self.assertNotIn("answer", case)
+                self.assertEqual((case["helper"], case["launched"], case["started"], case["sent"]), (["status"], 0, [], []), case)
+                self.assertEqual((case["unlockPages"], case["staged"]), (0, True), case)
+                logged = "in-use" if name == "switch_staged_other_code" else code
+                self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {logged}"], case)
+        case = self.cases["staged_folder_refused"]  # the menus: nothing started, no unlock page, the code logged
+        self.assertEqual((case["helper"], case["launched"], case["started"], case["unlockPages"]), (["status"], 0, [], 0), case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection staging-refused"], case)
+        for locale in ("en", "pt_BR"):
+            with self.subTest(locale):
+                messages = ROOT / "browser" / "shell" / "_locales" / locale / "messages.json"
+                words = json.loads(messages.read_text(encoding="utf-8"))
+                for code in ("staging-refused", "staging-unproven", "profile-folder-refused"):
+                    self.assertIn(f"err_{code.replace('-', '_')}", words)
+
+    def test_the_reading_of_settled_decides_the_refusal_not_a_second_look(self):
+        """#1132: #settled read the staging path, and #launchChecked looked again to choose between "staging-refused"
+        and "migrating". What #settled read, or the helper's code, decides now. A file there moved away while the
+        profile's lock was looked at was "migrating" (the second look found nothing): it is the file #settled refused.
+        A link left there by a `status` that failed for another reason was "staging-refused" (the second look found the
+        link): the helper's code decided, so it is "migrating", whose words do not ask to move what may be the
+        protection's own folder."""
+        case = self.cases["switch_staged_file_moved_meanwhile"]
+        self.assertEqual((case.get("error"), case["helper"]), ("staging-refused", []), case)
+        self.assertEqual((case["launched"], case["started"], case["staged"]), (0, [], False), case)
+        case = self.cases["switch_staged_refused_then_link"]
+        self.assertEqual((case.get("error"), case["helper"]), ("migrating", ["status"]), case)
+        self.assertEqual((case["launched"], case["started"]), (0, []), case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection storage-failed"], case)
+
     def test_what_it_answers_is_what_one_reading_decided(self):
         """#1062: switchTo() read the lock state, then handed the launch to the guard, which read it again. A profile
         that locked in between got the unlock page from the guard while switchTo() answered "launched", and the panel
         and Settings said it was opening. One reading decides now, and the answer is what was done with it."""
         case = self.cases["switch_locks_meanwhile"]
         self.assertEqual(
-            (case.get("answer"), case["launched"], case["unlockPages"], case["lockReads"]),
-            ({"action": "launched"}, 1, 0, 1),
+            (case.get("answer"), case["launched"], case["sent"], case["unlockPages"], case["lockReads"]),
+            ({"action": "launched"}, 0, WINDOW_SENT, 0, 1),
             case,
         )
         # Never an unlock page the panel did not ask for: a locked profile is said ("locked"), and one whose state
@@ -424,8 +485,8 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
 
     def test_its_window_while_it_starts_is_not_a_second_start(self):
-        """Its window alone (the menus' Profiles lists, the profile panel's "Open") goes through the engine's own
-        launchInstance, which would start a second engine: while a start is in flight it waits for that engine."""
+        """Its window alone (the menus' Profiles lists, the profile panel's "Open") through the engine's own
+        launchInstance would start a second engine: while a start is in flight it waits for that engine."""
         for name in ("window_while_starting", "switch_while_starting"):
             with self.subTest(name):
                 case = self.cases[name]
@@ -443,23 +504,23 @@ class OneStartInFlightTest(unittest.TestCase):
     def test_a_launch_while_its_window_starts_it_is_not_a_second_start(self):
         """#1093 review: its window alone (the menus' Profiles lists, the profile panel's "Open") went through the
         engine's own launchInstance, which starts the engine, and nothing held it as a start in flight: a moved tab,
-        its window again or a second "Open" meanwhile found no engine answering and started a second one."""
-        activate = [["--profiles-activate"]]
-        cases = (("moved_while_window_starts", [list(self.MOVED)]), ("window_twice", activate), ("switch_twice", activate))
+        its window again or a second "Open" meanwhile found no engine answering and started a second one. Since #1334
+        the Shell starts it itself, held as any start of its own."""
+        cases = (("moved_while_window_starts", [list(self.MOVED)]), ("window_twice", [ACTIVATE]), ("switch_twice", [ACTIVATE]))
         for name, sent in cases:
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual(case["launched"], 1, case)  # the engine's launchInstance, once
-                self.assertEqual((case["started"], case["started_at"]), ([], [0, 0]), case)
+                self.assertEqual(case["launched"], 0, case)  # never the engine's own launchInstance
+                self.assertEqual((case["started"], case["started_at"]), ([WINDOW_STARTED], [1, 1]), case)
                 self.assertEqual([s["args"] for s in case["sent"]], sent, case)
                 self.assertEqual(case["logged"], [], case)
         self.assertEqual(self.cases["switch_twice"]["answers"], [{"action": "launched"}] * 2)
 
     def test_a_window_whose_engine_never_answers_holds_the_next_launch_until_the_deadline_only(self):
         case = self.cases["moved_while_window_never_answers"]
-        self.assertEqual(case["started_at"], [0, 0, 1], case)  # after 14 s nothing more; after the 15 s deadline, one
-        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
-        self.assertEqual((case["sent"], case["launched"], case["logged"]), ([], 1, []), case)
+        self.assertEqual(case["started_at"], [1, 1, 2], case)  # after 14 s still one; after the 15 s deadline, two
+        self.assertEqual(case["started"], [WINDOW_STARTED, ["--profile", "/profiles/other", *self.MOVED]], case)
+        self.assertEqual((case["sent"], case["launched"], case["logged"]), ([], 0, []), case)
 
     def test_waiting_for_an_engine_that_never_answers_adds_one_blocked_send_at_most(self):
         """#1093 review: a send through the remote service is synchronous, and to an engine that has taken its bus name
@@ -508,23 +569,45 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assertEqual((len(case["blocked"]), case["logged"]), (1, []), case)
 
     def test_a_window_that_reaches_its_engine_ends_the_mark_and_one_that_blocks_keeps_it(self):
-        """The same mark, that engine answering again: its window from the menus goes through the engine's own
-        launchInstance, which sends to it first, and is held as a start in flight. A tab moved there meanwhile was held
-        until the deadline. That launchInstance returning at once met nothing that does not answer, so the tab is sent
-        now; when it blocked on its own send, the mark stays and the tab sends nothing more to that engine."""
+        """The same mark, that engine answering again: its window from the menus went through the engine's own
+        launchInstance, which sends to it first, and was held as a start in flight, so a tab moved there meanwhile was
+        held until the deadline (#1093 review, round 2). Since #1334 the window is the Shell's own send, which reaches
+        the engine, ends the mark and holds nothing: the tab is sent now. When the window's send blocks, the mark
+        stays, the engine it then starts is a start in flight, and the tab sends nothing more to that directory."""
         case = self.cases["stalled_then_window"]
         self.assertEqual([(r["answer"], r["after"]) for r in case["looked"]], [("delivered", 0)], case)
-        self.assertEqual([s["args"] for s in case["sent"]], [["--moved"]], case)
-        self.assertEqual((case["launched"], case["started"], len(case["blocked"])), (1, 1, 1), case)
+        self.assertEqual([s["args"] for s in case["sent"]], [ACTIVATE, ["--moved"]], case)
+        self.assertEqual((case["launched"], case["started"], len(case["blocked"])), (0, 1, 1), case)
         case = self.cases["stalled_window_still_stalls"]
         self.assertEqual([(r["answer"], r["after"]) for r in case["looked"]], [("waited", 15000)], case)
         self.assertEqual(case["sent"], [], case)
-        self.assertEqual((case["launched"], len(case["blocked"])), (1, 2), case)  # the second send, and the window's own
+        # The second send, and the window's own; the window's start beside the first one's.
+        self.assertEqual((case["launched"], case["started"], len(case["blocked"])), (0, 2, 2), case)
 
     def test_a_window_of_a_running_profile_holds_nothing_once_it_answers(self):
         case = self.cases["moved_after_window_running"]
-        self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
-        self.assertEqual((case["started"], case["launched"], case["started_at"]), ([], 1, [0]), case)
+        self.assertEqual([s["args"] for s in case["sent"]], [ACTIVATE, list(self.MOVED)], case)
+        self.assertEqual((case["started"], case["launched"], case["started_at"]), ([], 0, [0]), case)
+
+    def test_a_window_brought_forward_and_then_closed_holds_nothing(self):
+        """#1334: its window from the menus' Profiles lists or the panel's "Open" went through the engine's own
+        launchInstance, which does not say whether it reached a running engine or started one, so the Shell held a
+        start in flight either way. A profile whose window was only brought forward, then closed within 15 s, made
+        its next launch (its window, a moved tab, "Open") wait for the deadline before anything started. The window is
+        the Shell's own send now: reaching the running engine, it holds nothing, and the next launch starts it."""
+        moved = ["--profile", "/profiles/other", *self.MOVED]
+        expected = {
+            "window_forward_then_closed": (WINDOW_STARTED, "launched"),
+            "window_forward_then_moved": (moved, "launched"),
+            "switch_forward_then_closed": (WINDOW_STARTED, {"action": "launched"}),
+        }
+        for name, (started, answer) in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["started_at"], [1, 1], case)  # at once, not after the 15 s
+                self.assertEqual(case["forward"], {"sent": WINDOW_SENT, "started": []}, case)  # brought forward
+                self.assertEqual((case["started"], case["sent"]), ([started], WINDOW_SENT), case)
+                self.assertEqual((case["answers"][1], case["launched"], case["logged"]), (answer, 0, []), case)
 
 
 @requires_node
@@ -872,6 +955,46 @@ class ChooserLaunchTest(unittest.TestCase):
         args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-profile-folder-refused"]
         written = "/home/me/data\\u202eatad/other"
         self.assertEqual(args, [{"entry": f"{written}.plaintext-migrating", "folder": written}], case)
+
+    def test_a_staging_refusal_met_by_the_locked_profile_s_status_gets_its_notice(self):
+        """#1132: an entry at the staging path that came after the chooser's own look (a restore writing it meanwhile)
+        is refused by the helper's `status` for the locked profile. That handler said "unexpected"; it shows the notice
+        of the helper's code now, as for one the chooser read itself, and nothing is unlocked or started."""
+        kinds = {
+            "locked_staging_refused": "staging-refused",
+            "locked_staging_unproven": "staging-unproven",
+            "locked_profile_folder_refused": "profile-folder-refused",
+        }
+        for name, kind in kinds.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"]), (False, ["status"]), case)
+                self.assertEqual(case["dialogs"], [{"headline": f"nulavio-chooser-{kind}-headline", "password": False}], case)
+                args = [f["args"] for f in case["formatted"] if f["id"] == f"nulavio-chooser-{kind}"]
+                self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+
+    def test_a_staging_refusal_met_by_the_unlock_step_replaces_the_step_with_its_notice(self):
+        """#1132: the unlock step's `unlock`, refused at the staging path while the step was up, said "unexpected" under
+        the password field. The step is closed now and the notice of the helper's code shown in its place: one dialog at
+        a time, nothing left up behind it, and the launch is not made. Any other refusal stays in the step, as before."""
+        unlock = {"headline": "nulavio-chooser-headline", "password": True}
+        kinds = {
+            "unlock_staging_refused": "staging-refused",
+            "unlock_staging_unproven": "staging-unproven",
+            "unlock_profile_folder_refused": "profile-folder-refused",
+        }
+        for name, kind in kinds.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"]), (False, ["status", "unlock"]), case)
+                notice = {"headline": f"nulavio-chooser-{kind}-headline", "password": False}
+                self.assertEqual(case["dialogs"], [unlock, notice], case)
+                self.assertEqual((case["beneath"], case["leftOpen"]), ([[], []], []), case)
+                args = [f["args"] for f in case["formatted"] if f["id"] == f"nulavio-chooser-{kind}"]
+                self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+        case = self.cases["unlock_refused_otherwise"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [unlock]), case)
+        self.assertEqual(case["leftOpen"], ["nulavio-chooser-headline"], case)
 
     def test_a_bidi_control_in_the_entry_s_path_is_shown_written_out_never_as_a_live_control(self):
         """#1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), drawn as it is,

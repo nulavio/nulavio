@@ -7956,7 +7956,18 @@ class BidiDropTest(unittest.TestCase):
     """#1350: why the engine's connection dropped, with the real reader and framing against a tiny local server. The
     engine closed it (a close frame, or its end of the socket), or the reader refused what it read (a message over the
     64 MiB limit, a masked frame, an unknown opcode, text that is not JSON or not UTF-8) while the engine may still run.
-    Only the first is an engine quitting by itself, which the Bridge then gives the time a clean shutdown takes."""
+    Only the first is an engine quitting by itself, which the Bridge then gives the time a clean shutdown takes. A text
+    that is JSON but not an object, an event whose method is not a string, or JSON nested deeper than the parser goes
+    (RecursionError, not a ValueError) is refused the same way (#1358)."""
+
+    # Balanced, so only its depth is wrong; a million levels, far past the limit of any Python the tests run on.
+    DEEP = b"[" * 1_000_000 + b"]" * 1_000_000
+
+    def test_the_deep_text_is_past_the_parser_s_limit(self):
+        # The refusal it stands for is a RecursionError: a depth this Python parses, or one that ends as a ValueError,
+        # would test something else.
+        with self.assertRaises(RecursionError):
+            json.loads(self.DEEP)
 
     def connect(self, frames: list[bytes], *, close: bool) -> bidi_mod.Bidi:
         """A Bidi to a server that answers session.new, then sends `frames`, then closes its end (`close`) or keeps it
@@ -8010,6 +8021,14 @@ class BidiDropTest(unittest.TestCase):
             ("unknown opcode", [frame(0x3, b"x")], False, True),
             ("not JSON", [frame(0x1, b"not json")], False, True),
             ("not UTF-8", [frame(0x1, b'"\xff"')], False, True),
+            # JSON that is not an object (#1358): before, the reader ended on a TypeError or an AttributeError without
+            # marking the connection dropped, and a command waited for its own timeout.
+            ("a list", [frame(0x1, b"[]")], False, True),
+            ("a number", [frame(0x1, b"1")], False, True),
+            ("a string", [frame(0x1, b'"x"')], False, True),
+            ("null", [frame(0x1, b"null")], False, True),
+            ("an event whose method is not a string", [frame(0x1, b'{"type": "event", "method": []}')], False, True),
+            ("nested past the parser's limit", [frame(0x1, self.DEEP)], False, True),
         ):
             with self.subTest(case):
                 connection = self.connect(frames, close=close)

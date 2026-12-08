@@ -96,7 +96,8 @@ const service = {
     }
   },
   // The engine's own launchInstance, under the Shell's check in front of it (NulavioProfiles.guardLaunches) once a
-  // case turns it on: the menus' way of starting a profile, beside routing's (#1093).
+  // case turns it on: the menus' way of starting a profile, beside routing's (#1093). Under the check, the Shell sends
+  // or starts every launch itself (a profile's window too since #1334), so this runs only if the check lets it through.
   // With no instance answering, it starts an engine on the profile: in the cases that say when that engine answers
   // (answersAfter), it does so as execProcess's.
   launchInstance(profile, urls) {
@@ -581,6 +582,12 @@ const reused = () => {
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
 };
+// Refused by the helper for what is at the staging path (#1186): a folder of another user's or a mount there
+// ("staging-refused"), a protected copy that cannot be shown complete ("staging-unproven"), a profile folder that is a
+// file, a link or another user's ("profile-folder-refused").
+const helperRefuses = code => () => {
+  throw Object.assign(new Error("refused at the staging path"), { code });
+};
 
 /** A call to the Vault module in the given conditions: what it answered, asked its helper, sent, started or opened. */
 async function vault(conditions, call) {
@@ -634,6 +641,13 @@ Object.assign(results, {
   // lock is read, so the pages never take it for locked and open its unlock page, whose `status` reaches the undo.
   staged_file_locked: await openIn(2, bank, { staged: "file", lock: "locked" }),
   staged_link_locked: await openIn(2, bank, { staged: "link", lock: "locked" }),
+  // #1186: a folder there that the helper refuses, said with its code (err_*), never "migrating"; locked or not, no
+  // unlock page is offered for it.
+  staged_folder_refused: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-refused") }),
+  staged_folder_unproven: await openIn(2, bank, { staged: true, settle: helperRefuses("staging-unproven") }),
+  staged_profile_folder_refused: await openIn(2, bank, { staged: true, settle: helperRefuses("profile-folder-refused") }),
+  staged_folder_refused_locked: await openIn(2, bank, { staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
+  staged_folder_refused_deleted: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), helperRefuses("staging-refused")()) }),
   staged_open: await openIn(2, bank, { lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_plain_stale_lock: await openIn(2, bank, { running: false, staged: true, settle: undone, engine: "gone" }),
   staged_open_silent: await openIn(2, bank, { staged: true, settle: undone, engine: "running", running: false }),
@@ -646,7 +660,8 @@ Object.assign(results, {
   staged_deleted_finished: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), finished()) }),
   staged_open_exits_deleted: await openIn(2, bank, { staged: true, settle: deleted, engine: "running", running: false, exitOnSend: true }),
   // #1062 (#1066 review, round 3): deleted, or its id given to a new profile, while `status` ran, and `status` failed:
-  // settledForLaunch() answers null, and that is no reason to say "migrating" for a profile that is gone.
+  // settledForLaunch() answers a refusal ("migrating", or since #1186 the helper's staging code), and that is no reason
+  // to say it for a profile that is gone.
   staged_deleted_refused: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), refused()) }),
   staged_id_reused_refused: await openIn(2, bank, { staged: true, settle: () => (profiles.set(2, { id: 2, path: "/profiles/new" }), refused()) }),
   // The group's list cannot be read after that refusal: nothing confirms the profile is gone, and it stays "migrating".
@@ -666,6 +681,8 @@ results.rule = {
   staged_link: await routed({ staged: "link", lock: "unlocked" }),
   staged_file_locked: await routed({ staged: "file", lock: "locked" }),
   staged_link_locked: await routed({ staged: "link", lock: "locked" }),
+  staged_folder_refused: await routed({ staged: true, settle: helperRefuses("staging-refused") }),
+  staged_folder_refused_locked: await routed({ staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
   staged_open: await routed({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_open_silent: await routed({ staged: true, settle: undone, engine: "running", running: false }),
   staged_open_exits_finished: await routed({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }),
@@ -864,10 +881,10 @@ results.in_flight = {
   }),
   rule_and_open_in: await together({ running: false, answersAfter: 1 }, [ruleBank, openBank]),
   menu_and_open_in: await together({ running: false, answersAfter: 1 }, [moveTab, openBank]),
-  // The menus' "open its window" while "Open link in profile" is starting it: no second start through the engine's
-  // own launchInstance, the window is asked for once the engine answers.
+  // The menus' "open its window" while "Open link in profile" is starting it: no second start, the window is asked for
+  // once the engine answers.
   window_while_starting: await together({ running: false, answersAfter: 1 }, [openBank, profileWindow], { between: 0 }),
-  // #1093 review: the other way round. The menus' window starts the engine through its own launchInstance, and
+  // #1093 review: the other way round. The menus' window starts the engine (the Shell's own start since #1334), and
   // "Open link in profile" meanwhile waits for it; when that engine never answers, until the deadline only.
   open_in_while_window_starts: await together({ running: false, answersAfter: 1 }, [profileWindow, openBank], { between: 0 }),
   open_in_while_window_never_answers: await together({ running: false }, [profileWindow, openBank], {

@@ -44,6 +44,8 @@ ROUTE_BY_FLAG = re.search(r'export const ROUTE_BY_FLAG = "([^"]+)";', ROUTER.rea
 EXPLICIT = [f"--{ROUTED_FLAG}", f"--{ROUTE_BY_FLAG}", "explicit"]
 LINK = ["-new-tab", "https://bank.example/page"]
 STARTED_EXPLICIT = ["--profile", "/profiles/other", *EXPLICIT, *LINK]
+# The menus' window alone, started by the Shell as Firefox 161.0.1's launchInstance starts it (#1334).
+STARTED_WINDOW = ["--profile", "/profiles/other", "--profiles-activate"]
 STARTED_BY_RULE = ["--profile", "/profiles/other", f"--{ROUTED_FLAG}", *LINK]
 HEIR = "/profiles/new"  # the new profile that got profile 2's id after it was deleted (#1105)
 
@@ -286,20 +288,41 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
                 self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {code}"], case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
-        """#1032: the helper's undo would take a file or a link there for the profile's files."""
+        """#1032: the helper's undo would take a file or a link there for the profile's files. #1186: refused as
+        "staging-refused" (err_staging_refused: move it away and keep it), as the panel and the chooser say it, not
+        "migrating" (try again in a moment), which no wait helps."""
         for name in ("staged_file", "staged_link"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "staging-refused"), case)
                 self.assert_nothing_sent(case)
 
     def test_a_locked_profile_with_a_file_or_link_staged_is_refused_before_its_lock_is_read(self):
-        """No engine: settledForLaunch refuses it before #reachable reads the lock, so openIn answers "migrating", not
-        "locked", and the pages offer no unlock page, whose `status` would take that entry for the profile's files."""
+        """No engine: settledForLaunch refuses it before #reachable reads the lock, so openIn answers its refusal
+        ("staging-refused" since #1186), not "locked", and the pages offer no unlock page, whose `status` would take
+        that entry for the profile's files."""
         for name in ("staged_file_locked", "staged_link_locked"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "staging-refused"), case)
+                self.assert_nothing_sent(case)
+
+    def test_a_folder_the_helper_refuses_at_the_staging_path_is_said_with_the_helper_s_code(self):
+        """#1186: a folder there that the helper's `status` refuses for what it is was "migrating": routing dropped the
+        helper's code. openIn fails with that code now, which the link menu's bar and the ask, blocked and unlock pages
+        word with its err_* message; a locked profile is refused so too, never offered the unlock page. A profile
+        deleted while `status` ran is still "invalid-profile"."""
+        expected = {
+            "staged_folder_refused": "staging-refused",
+            "staged_folder_unproven": "staging-unproven",
+            "staged_profile_folder_refused": "profile-folder-refused",
+            "staged_folder_refused_locked": "staging-refused",
+            "staged_folder_refused_deleted": "invalid-profile",
+        }
+        for name, code in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], True, code), case)
                 self.assert_nothing_sent(case)
 
     def test_a_profile_that_is_open_already_is_reused_without_the_helper(self):
@@ -345,8 +368,9 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
 
     def test_a_profile_deleted_while_a_failed_settle_ran_is_gone_not_migrating(self):
         """#1062 (#1066 review, round 3): deleted, or its id given to a new profile, while the helper's `status` ran, and
-        `status` failed: settledForLaunch() answers null, and openIn failed with "migrating" (the protection could not
-        be settled) for a profile that is gone. The profile is read again on that refusal too: "invalid-profile"."""
+        `status` failed: settledForLaunch() refused it (it answered null then, and "migrating" or the helper's staging
+        code since #1186), and openIn failed with "migrating" (the protection could not be settled) for a profile that
+        is gone. The profile is read again on that refusal too: "invalid-profile"."""
         for name in ("staged_deleted_refused", "staged_id_reused_refused"):
             with self.subTest(name):
                 case = self.cases[name]
@@ -409,6 +433,12 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), ([], True), case)
+                self.assert_held(case)
+        # #1186: a folder the helper refuses there, locked or not: held too, never the unlock page.
+        for name in ("staged_folder_refused", "staged_folder_refused_locked"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["why"]), (["status"], True, ["launch"]), case)
                 self.assert_held(case)
 
     def test_a_profile_that_is_open_already_gets_the_link_without_the_helper(self):
@@ -841,23 +871,25 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assert_one_start("menu_and_open_in", started, [("/profiles/other", [*EXPLICIT, *LINK])])
 
     def test_the_menus_window_waits_for_the_engine_being_started(self):
-        """Its window alone goes through the engine's own launchInstance, which would start a second engine: while
-        a start is in flight it is asked for through the remote service once that engine answers."""
+        """Its window alone, through the engine's own launchInstance, would start a second engine: while a start is in
+        flight it is asked for through the remote service once that engine answers."""
         self.assert_one_start("window_while_starting", [STARTED_EXPLICIT], [("/profiles/other", ["--profiles-activate"])])
 
     def test_open_link_in_profile_waits_for_the_engine_the_menus_window_starts(self):
-        """#1093 review: the menus' window alone starts the engine through its own launchInstance, which nothing
-        held as a start in flight, so "Open link in profile" meanwhile started a second engine."""
+        """#1093 review: the menus' window alone started the engine through its own launchInstance, which nothing
+        held as a start in flight, so "Open link in profile" meanwhile started a second engine. Since #1334 the Shell
+        starts it itself (the engine's activation flag), held as any start of its own."""
         case = self.cases["open_in_while_window_starts"]
-        self.assertEqual(case["launched"], [{"path": "/profiles/other", "urls": []}], case)
-        self.assertEqual((case["started"], case["started_at"]), ([], [0, 0]), case)
+        self.assertEqual(case["launched"], [], case)  # never the engine's own launchInstance
+        self.assertEqual((case["started"], case["started_at"]), ([STARTED_WINDOW], [1, 1]), case)
         self.assertEqual([(s["path"], s["args"]) for s in case["sent"]], [("/profiles/other", [*EXPLICIT, *LINK])], case)
         self.assertEqual((case["answers"][1], case["pages"], case["logged"]), ({"action": "delivered"}, [], []), case)
 
     def test_a_window_whose_engine_never_answers_holds_open_link_in_profile_until_the_deadline_only(self):
         case = self.cases["open_in_while_window_never_answers"]
-        self.assertEqual(case["started_at"], [0, 0, 1], case)  # after 14 s nothing more; after the 15 s deadline, one
-        self.assertEqual((case["started"], case["answers"][1]), ([STARTED_EXPLICIT], {"action": "started"}), case)
+        self.assertEqual(case["started_at"], [1, 1, 2], case)  # after 14 s still one; after the 15 s deadline, two
+        started = [STARTED_WINDOW, STARTED_EXPLICIT]
+        self.assertEqual((case["started"], case["answers"][1], case["launched"]), (started, {"action": "started"}, []), case)
         self.assertEqual((case["sent"], case["pages"], case["logged"]), ([], [], []), case)
 
     def test_an_engine_that_never_answers_holds_the_next_launch_until_the_deadline_only(self):
