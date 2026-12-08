@@ -33,7 +33,12 @@ still appear (UX7). Critical/warning/refusal signals, destructive confirmations
 (`.dialog--danger`), warning and error toasts, the temporary chip and every band
 cue are opaque and non-animated even when motion is allowed. Invalid fields have a 2 px critical border and an associated
 text error with an octagon; colour is supplemental. Buttons preserve native
-disabled semantics, and pressed controls retain a check mark and outline.
+disabled semantics, and pressed controls retain a check mark and outline. A
+button whose press is being handled (the look-alike warning's Continue, the new
+tab's layout card) is `aria-disabled="true"`, never disabled, so it keeps the
+keyboard focus; it is dimmed like a disabled one, with a busy cursor and no
+hover overlay, and `GrayText` in forced colours (#836, #1281). The dimming
+also fades its focus ring while the press is handled.
 
 The rendered Track B gallery suite measures 1280/390 px in both themes, asserts
 focus outline, invalid border, equal primary/secondary radius, and no horizontal

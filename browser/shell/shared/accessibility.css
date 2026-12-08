@@ -49,7 +49,7 @@ input:is([type="radio"], [type="checkbox"]):focus-visible { outline-width: max(3
   .callout--info, .badge--warning, .badge--outline,
   .assistant__chip, .assistant__drift, .assistant__off, .chip { border: 1px solid CanvasText; box-shadow: none; }
   .button { color: ButtonText; background: ButtonFace; }
-  .button:disabled, .input:disabled, .select:disabled, .check input:disabled { color: GrayText; opacity: 1; }
+  .button:disabled, .button[aria-disabled="true"], .input:disabled, .select:disabled, .check input:disabled { color: GrayText; opacity: 1; }
   .button[aria-pressed="true"] { outline: 2px solid Highlight; outline-offset: 1px; }
   .button[aria-pressed="true"]::before { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   :is(.why, .more) > summary::before { background-color: CanvasText; forced-color-adjust: none; }

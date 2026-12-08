@@ -1652,6 +1652,61 @@ class LookalikeContinueFocusTest(unittest.TestCase):
         case = self.out["tabbed_away"]["after"]
         self.assertEqual((case["focused"], case["level"]), ("go-real", "error"), case)
 
+    def test_continue_works_on_a_page_shown_again_from_the_back_forward_cache(self):
+        """#1281: after a saved choice the page goes on with Continue still pending. Shown again from the
+        back/forward cache (Back, or Forward after going back to the tab's page), Continue is offered again and a
+        press saves the choice again."""
+        for name, went in (("restored", "https://paypa1.example/login"), ("restored_frame", "back")):
+            with self.subTest(name):
+                case = self.out[name]
+                self.assertEqual(case["gone"], {"calls": 1, "aria": "true", "went": went}, case)
+                self.assertEqual(case["goingOn"], {"calls": 1}, "a press while the page goes on does nothing")
+                self.assertEqual(case["shown"], {"aria": None, "hidden": False}, "pending after the page came back")
+                self.assertEqual(case["pressed"], {"calls": 2, "aria": "true"}, case)
+                self.assertEqual(case["went"], went, case)
+
+    def test_only_a_show_from_the_cache_ends_a_pending_press_and_its_late_answer_is_dropped(self):
+        case = self.out["shown_while_saving"]
+        self.assertEqual(case["fresh"], {"calls": 1, "aria": "true"}, "a pageshow that is not from the cache")
+        self.assertIsNone(case["restoredAria"], case)
+        self.assertEqual(case["late"], {"went": None, "aria": None, "level": None}, "the late answer went on or spoke")
+        self.assertEqual(case["again"], {"calls": 2, "aria": "true"}, case)
+        self.assertEqual(case["went"], "https://paypa1.example/login", case)
+
+
+class PendingButtonLookTest(unittest.TestCase):
+    """#1281: a button that is aria-disabled while its press is handled (the look-alike warning's Continue, the new
+    tab's layout card) is never disabled (#836: the focus stays on it), so `:disabled` does not draw it: it has a
+    pending look of its own, without the hover and pressed overlays, and GrayText in forced colours."""
+
+    @classmethod
+    def setUpClass(cls):
+        shared = SHELL / "shared"
+        cls.components = (shared / "components.css").read_text(encoding="utf-8")
+        cls.accessibility = (shared / "accessibility.css").read_text(encoding="utf-8")
+
+    def test_a_pending_button_is_dimmed_with_a_busy_cursor(self):
+        rule = re.search(r'^\.button\[aria-disabled="true"\] \{([^}]*)\}', self.components, re.M)
+        self.assertIsNotNone(rule, "no pending look in components.css")
+        body = rule.group(1)
+        self.assertIn("opacity: var(--nv-state-disabledOpacity);", body)
+        self.assertIn("cursor: progress;", body)
+        self.assertIn("box-shadow: none;", body)
+
+    def test_hover_and_press_overlays_skip_a_pending_button(self):
+        for state in ("hover", "active"):
+            with self.subTest(state):
+                self.assertIn(f'.button:{state}:not(:disabled, [aria-disabled="true"]) {{', self.components)
+                self.assertNotIn(f".button:{state}:not(:disabled) {{", self.components)
+        self.assertIn('.button--link:hover:not(:disabled, [aria-disabled="true"]) {', self.components)
+
+    def test_forced_colours_draw_a_pending_button_as_disabled(self):
+        forced = self.accessibility[self.accessibility.index("@media (forced-colors: active) {") :]
+        rule = re.search(r'^\s*([^{}]*\.button\[aria-disabled="true"\][^{}]*)\{([^}]*)\}', forced, re.M)
+        self.assertIsNotNone(rule, "no forced-colours rule for a pending button")
+        self.assertIn("color: GrayText;", rule.group(2))
+        self.assertIn("opacity: 1;", rule.group(2))
+
 
 @requires_node
 class RequestPageRemovedTest(unittest.TestCase):
