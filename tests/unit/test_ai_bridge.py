@@ -7300,6 +7300,29 @@ class DisconnectTest(Home):
         )
         self.assertEqual([r["id"] for r in ai_cli.api_request({"op": "overview"})["requests"]], ["3333333333333333"])
 
+    def test_a_page_open_when_its_bridge_is_killed_can_answer_and_nothing_is_granted(self):
+        """#850, AI-T19's residual: a bridge killed while its request's page was open leaves the request taken and
+        still on disk. An answer there is written and reported as given, with no bridge to read it: it grants nothing,
+        and Settings' overview removes the files 30 s after the request's time, not before."""
+        folder = registry.requests_dir()
+        at = registry.now()
+        request_id = "8888888888888888"
+        body = {"id": request_id, "agent": "Codex", "capability": "interact",
+                "expires": (at + _dt.timedelta(seconds=110)).isoformat(timespec="seconds")}  # fmt: skip
+        (folder / f"{request_id}.json").write_text(json.dumps(body))
+        (folder / f"{request_id}.seen").touch()  # the page was open when the bridge died
+        before = json.dumps(registry.load(), sort_keys=True)
+        with mock.patch.object(registry, "grant_session", wraps=registry.grant_session) as grant:
+            ai_cli.api_request({"op": "answer", "id": request_id, "answer": "session"})
+        grant.assert_not_called()
+        self.assertEqual(json.dumps(registry.load(), sort_keys=True), before)
+        self.assertEqual((folder / f"{request_id}.answer").read_text(), "session")
+        names = [f"{request_id}.answer", f"{request_id}.json", f"{request_id}.seen"]
+        for seconds, listed, left in ((60, [request_id], names), (139, [], names), (141, [], [])):
+            with mock.patch.object(registry, "now", return_value=at + _dt.timedelta(seconds=seconds)):
+                self.assertEqual([r.get("id") for r in registry.pending_requests()], listed, seconds)
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), left, seconds)
+
     def test_the_desktop_dialog_closes_when_the_call_is_cancelled(self):
         fake = self.home / "kdialog"
         pid_file = self.home / "kdialog.pid"
