@@ -766,6 +766,10 @@ results.in_flight = {
   // Its engine never answers (it exited at start-up): the second waits until the deadline, then starts one itself.
   open_in_twice_never_answers: await together({ running: false }, [openBank, openBank], { steps: [14000, 2000] }),
   open_in_three: await together({ running: false, answersAfter: 2 }, [openBank, openBank, openBank]),
+  // Three, and it never answers: after each deadline one waiter starts an engine, and the next waits for that one.
+  open_in_three_never_answers: await together({ running: false }, [openBank, openBank, openBank], {
+    steps: [14000, 2000, 15000],
+  }),
   rule_and_open_in: await together({ running: false, answersAfter: 1 }, [ruleBank, openBank]),
   menu_and_open_in: await together({ running: false, answersAfter: 1 }, [moveTab, openBank]),
   // The menus' "open its window" while "Open link in profile" is starting it: no second start through the engine's

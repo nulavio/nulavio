@@ -678,6 +678,12 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assertEqual(case["answers"], [{"action": "started"}, {"action": "started"}], case)
         self.assertEqual((case["sent"], case["logged"]), ([], []), case)
 
+    def test_after_a_deadline_one_waiter_starts_and_the_others_wait_for_it(self):
+        case = self.cases["open_in_three_never_answers"]
+        self.assertEqual(case["started_at"], [1, 1, 2, 3], case)
+        self.assertEqual(case["started"], [STARTED_EXPLICIT] * 3, case)
+        self.assertEqual(case["answers"], [{"action": "started"}] * 3, case)
+
     def test_other_profiles_do_not_wait(self):
         case = self.cases["other_profiles"]
         self.assertEqual(case["started_at"], [2], case)  # both started before the Shell's clock moved
