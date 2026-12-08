@@ -499,13 +499,14 @@ class Bridge:
         raise Denied(policy.Decision(False, "block", capability, held))
 
     def _go_on(self, capability: str | None = None, checked: list[str] | None = None, *, at: str | None = None) -> None:
-        """Before a question, before and after a host is looked up on this computer, and after the tab's address is read
-        again before acting (still_at) (#764): what may have changed while the call read the page or waited on the
-        lookup, which watches neither. A call cancelled meanwhile stops there, as an engine command does (Cancelled), so
-        it asks, looks up and does nothing more; a session stopped, revoked, paused or re-keyed meanwhile is refused
-        there, as require() refuses it. `capability`: what the refusal names, the one the call checks next (by default
-        the tool's own); `checked`: the call's list (by default its own); `at`: the address the next check would have
-        been made at, which the activity record then names."""
+        """Before a question, before and after a host is looked up on this computer, after the tab's address is read
+        again before acting (still_at) (#764), and after _forms_settle or _forms_prepare reads whether a held form may
+        go (#837): what may have changed while the call read the page or the agent record, or waited on the lookup,
+        which watches none of it. A call cancelled meanwhile stops there, as an engine command does (Cancelled), so it
+        asks, looks up and does nothing more; a session stopped, revoked, paused or re-keyed meanwhile is refused there,
+        as require() refuses it. `capability`: what the refusal names, the one the call checks next (by default the
+        tool's own); `checked`: the call's list (by default its own); `at`: the address the next check would have been
+        made at, which the activity record then names."""
         try:
             if self._cancel is not None and self._cancel.is_set():
                 raise Cancelled()
@@ -671,12 +672,16 @@ class Bridge:
         return needs
 
     def require_url(self, url: str, *, checked: list[str], target: policy.Target | None = None,
-                    resolved: bool = False) -> policy.Target:  # fmt: skip
+                    resolved: bool = False, stay: Callable[[], object] | None = None) -> policy.Target:  # fmt: skip
         """`target`: the address as the caller classified it before its own checks (classified once); `resolved`:
         whether its host was looked up then (_address). Left out, it is not known to be: looked up again once navigate
-        is allowed (at worst a second lookup, never none)."""
+        is allowed (at worst a second lookup, never none). `stay`: for a link in a tab (a click), the tab looked at
+        again after each lookup of the link's host on this computer, before what it decides is asked or refused
+        (still_at, #837): the tab may have moved during the lookup, and the link is of the page it left."""
         if target is None:
             target, resolved = self._address(url)
+            if resolved and stay is not None:
+                stay()
             self._refuse_internal(target, url, checked)
             self._refuse_blocked(self._url_needs(target, url), checked=checked)
         self.require("navigate", url, checked=checked)
@@ -685,6 +690,8 @@ class Bridge:
             # navigate is allowed now (a block that ended meanwhile): what it needs on this computer is known only
             # from the lookup, made now, and checked as before.
             target, _ = self._address(url, always=True)
+            if stay is not None:
+                stay()
             self._refuse_blocked(self._url_needs(target, url), checked=checked)
         for capability in target.needs:
             self.require(capability, url, checked=checked)
@@ -1663,9 +1670,14 @@ class Bridge:
     def _forms_prepare(self, tab: str, cancel) -> None:
         """Before anything the page can observe (a scroll, a focus, a click): its documents hold the
         forms they send, or stop holding once this agent may submit. Documents get the guard when
-        they are created; this covers the ones that were open before."""
+        they are created; this covers the ones that were open before.
+
+        Opening them sends what they hold (a form the page sent after _earlier_forms counted none), so the read of the
+        agent record that allows it is followed by the call's own check (_go_on, #837): a call cancelled, stopped,
+        paused, revoked or re-keyed during it opens nothing and does nothing more."""
         if self._may_submit():
             if self._forms_ever:
+                self._go_on()
                 self._in_frames(tab, FORMS_OPEN_FN, cancel, must=True)
             return
         self._forms_ever = True
@@ -1719,6 +1731,11 @@ class Bridge:
         And the answer can take minutes, in which the page can move on: only the documents counted
         are sent, and when they are gone by then the call stops there.
 
+        The last read of the agent record before the documents counted are opened or sent (_may_submit) is followed by
+        the call's own check (_go_on, #837): a session stopped, paused, revoked or re-keyed during it lets nothing go and
+        is refused, saying what was done; a call cancelled during it ends there. A pause or a cancel leaves the forms
+        held in the page; a stop, a revocation or a new key ends the session's engines, the page with them (close).
+
         `earlier`: forms held from an earlier action, before this call acts (_earlier_forms). Nothing of this call took
         the tab elsewhere then, so forms counted in a page it moved to meanwhile are neither asked about, sent nor
         dropped: they stay held, and the move is said (still_at, #764).
@@ -1763,6 +1780,14 @@ class Bridge:
                 denied.detail = f"{done}; the form {page} then tried to send was not sent."
                 raise
             allowed = self._may_submit()  # "for this session": these documents stop holding, too
+        try:
+            # That read of the agent record is the last before the documents counted are opened or sent (#837): a stop,
+            # a pause, a revocation or a new key that came during it lets nothing go (a pause leaves the forms held; the
+            # others end the session's engines). A call cancelled meanwhile sends nothing more to the page either.
+            self._go_on("submit_forms", checked, at=here)
+        except Denied as denied:
+            denied.detail = f"{done}; the form {page} then tried to send was not sent."
+            raise
         if "submit_forms" not in checked:
             checked.append("submit_forms")  # a form went out under the permission: the activity says so
         mark = self.bidi(tab).mark()
@@ -2170,10 +2195,10 @@ class Bridge:
         What only the action shows (a form the page sends from its own handler) is settled after it (_forms_settle).
         A look that fails (the element gone, a frame that went away, the tab or its documents not answering within
         LOOK_SECONDS for all its reads, a link's lookup answering after it, the tab gone to another site or to a page
-        agents never act on while it was read, #764) adds nothing: the call reports it after its question, where it did
-        before; nothing more is read of a page the tab moved to. A call cancelled or held meanwhile looks nothing up
-        and asks nothing (_go_on). Nothing is read of a page whose own address still waits on a question
-        (require_here)."""
+        agents never act on while it was read, #764, or while a link's host was looked up, #837) adds nothing: the call
+        reports it after its question, where it did before; nothing more is read of a page the tab moved to. A call
+        cancelled or held meanwhile looks nothing up and asks nothing (_go_on). Nothing is read of a page whose own
+        address still waits on a question (require_here)."""
         tab = self._args["tab"]
         held: list[str] = []  # the documents of a held form this call refuses submit_forms for
 
@@ -2265,6 +2290,10 @@ class Bridge:
             return needs, self._fails(str(exc), at=href)
         if resolve:
             self._go_on(checked=checked, at=here)  # cancelled or held during the lookup: nothing is asked after it
+            # Of the page the call is judged at, or dropped as an element gone (#837): the tab may have moved during the
+            # lookup, and the move is said after the question.
+            if self._moved(here, self._url_of(tab, cancel, timeout=_left(deadline))):
+                return None
         _left(deadline)  # a lookup that answered after the budget adds nothing: checked after the question, as before
         if policy.INTERNAL_CAPABILITY in target.needs:
             return needs, lambda: self._refuse_internal(target, href, checked)
@@ -2331,7 +2360,14 @@ class Bridge:
             if self._questions != asked:  # the link is not asked about for a page the tab left meanwhile
                 url = self._recheck(tab, url, checked)
             asked = self._questions
-            self.require_url(info["href"], checked=checked)
+
+            def stay(asked: int = asked) -> None:
+                # The link is asked about only for the page the call was judged at: the tab is looked at again after
+                # its host is looked up (#837), which may come after the person answered for navigate.
+                during = READING if self._questions == asked else "while waiting for approval"
+                self.still_at(tab, url, cancel, during=during)
+
+            self.require_url(info["href"], checked=checked, stay=stay)
         if self._questions != asked:  # nor clicked there
             url = self._recheck(tab, url, checked)
         self.still_at(tab, url, cancel)
