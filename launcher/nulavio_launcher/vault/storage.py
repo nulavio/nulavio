@@ -1062,12 +1062,13 @@ class Container:
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
 
-        `strict`, for a lock: every look at whether the volume is still mounted
-        reads the mount table strictly, and one that cannot be read raises
-        "storage-failed" (mount_check_failed), never read as unmounted, which
-        skipped the unmount and told the caller the profile was locked (#1050
-        review). The folder is still made 0500 before that error, as after a
-        lock. Everyone else reads it as before.
+        `strict`, for a lock and the watcher: every look at whether the volume
+        is still mounted reads the mount table strictly, and one that cannot be
+        read raises "storage-failed" (mount_check_failed), never read as
+        unmounted, which skipped the unmount and told the caller the profile was
+        locked (#1050 review; the watcher's, #1059). The folder is still made
+        0500 before that error, as after a lock. Everyone else reads it as
+        before.
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait

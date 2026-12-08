@@ -1835,6 +1835,41 @@ class VaultFolderTest(StorageCase):
                 self.assertIn(b"fuse.sshfs", table[-1])  # the user's SSHFS still mounted
                 self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
 
+    def test_the_watcher_with_its_vault_folder_refused_stops_when_its_unmount_cannot_read_the_mount_table(self):
+        # #1059: the watcher's unmount read the table leniently, so with it unreadable at that look (ENOMEM) no unmount
+        # was tried and the watcher said it had locked the profile. That look is strict now. With P.vault refused, a
+        # table that cannot be read there stops the watcher with storage-failed, as its looks at the stack do (#1129):
+        # nothing is unmounted, and the volume stays as the error says.
+        prof = self._refused_vault_folder("unreadable-unmount")
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+        real_unmount, armed = storage.Container.unmount, []
+
+        def unmount(container, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(container, *args, **kwargs)
+
+        with self._mount_table(*table) as fusermount:
+            faked = storage.mountinfo_lines
+
+            def mountinfo_lines(*, strict=False):
+                if armed and len(armed) == 1:
+                    armed.append(True)  # the unmount's first look only
+                    if strict:
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                    return []  # as paths.mountinfo_lines reads a table it cannot read, leniently
+                return faked(strict=strict)
+
+            with (
+                mock.patch.object(storage, "mountinfo_lines", side_effect=mountinfo_lines),
+                mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.autolock(prof, grace=0, poll=0.01)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+            self.assertEqual(fusermount, [])
+            self.assertEqual(storage.mountinfo_lines(), table)
+
     def test_nulavio_vault_lock_names_the_file_system_it_leaves_at_a_folder_whose_vault_folder_is_refused(self):
         # `nulavio vault lock` says every storage-failed in one generic line; this refusal names what is mounted at P,
         # so that the user can unmount it themselves (#1111). A type the table holds is said in printable ASCII only.
@@ -7755,7 +7790,10 @@ class UnreadableMountTableWatcherTest(StorageCase):
         box = storage.Container(prof.path)
         result, thread = self.watcher(prof, 30.0, arm=float("inf"))
         self.assert_mounted_for(box, thread, 0.3)
-        subprocess.run(["fusermount3", "-u", str(prof.path)], check=True, capture_output=True)
+        until = time.monotonic() + 5  # the watcher's looks may hold P for a moment: EBUSY, tried again
+        while subprocess.run(["fusermount3", "-u", str(prof.path)], check=False, capture_output=True).returncode:
+            self.assertLess(time.monotonic(), until, "the volume could not be unmounted by hand")
+            time.sleep(0.1)
         time.sleep(0.2)
         self.assertTrue(thread.is_alive())  # not known yet: the table cannot be read
         self.fail_reads(0)

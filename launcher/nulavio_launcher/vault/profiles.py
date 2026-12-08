@@ -800,8 +800,9 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
         except storage.MountCheckFailed as exc:
             # The unmount's own look could not read the table: read leniently, that skipped the unmount and logged the
             # profile as locked (#1059). Looked at again after `poll`, with what is left of the time for files still
-            # held open. A link loop at P (RuntimeError, Python 3.11 and 3.12) and, with P.vault refused, a stack that
-            # cannot be read still stop the watcher with storage-failed (#1129).
+            # held open. With P.vault refused, a table that cannot be read here still stops the watcher with
+            # storage-failed, as the stack's looks do (#1129), and so does a link loop met at P by this look
+            # (RuntimeError, Python 3.11 and 3.12); met at the watcher's own looks, a loop ends it as on main.
             if guard is not None or not exc.os_error:
                 raise
             table.unreadable(exc.errno)
