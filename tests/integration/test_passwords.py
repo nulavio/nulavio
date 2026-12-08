@@ -411,12 +411,12 @@ class PasswordsTest(unittest.TestCase):
             " token: Number.parseFloat(style.getPropertyValue('--nv-state-disabledOpacity')) };"
         )
         self.assertEqual(self.m.execute("return document.activeElement.id;"), "go-real")
-        press("")  # Tab: from the real site's button to Continue, which shows the focus ring
+        press("\ue004")  # Tab: from the real site's button to Continue, which shows the focus ring
         before = self.m.execute(look)
         self.assertEqual((before["focused"], before["ring"], before["pending"]), (True, True, False), before)
         self.assertEqual(before["outline"][0], "solid", before)
         self.assertNotEqual(before["outline"][2], "0px", before)
-        press("")  # Enter: the press, held while its choice is saved
+        press("\ue007")  # Enter: the press, held while its choice is saved
         pending = "return document.getElementById('continue').getAttribute('aria-disabled') === 'true';"
         self.assertTrue(harness.wait_until(lambda: self.m.execute(pending), 10), "Continue is not pending")
         ringed = self.m.execute(look)
