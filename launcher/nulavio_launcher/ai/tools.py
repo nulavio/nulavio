@@ -1690,10 +1690,12 @@ class Bridge:
             return 0
         return sum(int(n or 0) for n in self._in_frames(tab, FORMS_HELD_FN, cancel, must=False))
 
-    def _forms_where(self, tab: str, cancel, *, deadline: float | None = None) -> list[str]:
+    def _forms_where(self, tab: str, cancel, *, deadline: float | None = None, led_to: str = "") -> list[str]:
         """The documents of the tab that hold a form, each by the realm of its sandbox. What is
         sent or dropped afterwards is what was counted here, in the document it was counted in.
-        `deadline` (time.monotonic()): for all of them together; past it the count is a BidiError."""
+        `deadline` (time.monotonic()): for all of them together; past it the count is a BidiError.
+        `led_to`: the page a form let go led to, as _forms_settle names it: forms that cannot be watched are said to be
+        that page's, not those of the page that sent the form before (#1351)."""
         if not self._forms_ever:
             return []
         realms = []
@@ -1711,6 +1713,9 @@ class Bridge:
                 continue  # a frame that went away took its forms with it
             if int(held or 0):
                 if not realm:
+                    if led_to:
+                        raise ToolError(f"the forms of {led_to} could not be watched, and the form that page tried to "
+                                        "send was not sent")  # fmt: skip
                     raise ToolError("this page's forms could not be watched; the form it tried to send was not sent")
                 realms.append(realm)
         return realms
@@ -1744,13 +1749,14 @@ class Bridge:
         A refusal here comes once the action was done and says so, with _done's words: that form included, or an agent
         that read only the refusal could take it for not sent and send it again (#1329). The form refused is then the
         one of the page that form led to, and what was not sent is "nothing more". So do, in the same words (#1351),
-        the tool errors of the count (forms that cannot be watched, _forms_where) and of the read of the tab's address
+        the tool errors of the count (forms that cannot be watched, _forms_where: then those of the page it led to,
+        `led_to`) and of the read of the tab's address
         after it (a tab that is gone, _url_of), which name no site. For `earlier` that address is still_at's, whose
         errors stay as they were (a move, or a tab that is gone: nothing of this call was done)."""
         done = _done(what, let_go)
         page, nothing = ("the page it led to", "nothing more") if let_go else ("the page", "nothing")
         try:
-            realms = self._forms_where(tab, cancel)
+            realms = self._forms_where(tab, cancel, led_to=page if let_go else "")
         except ToolError as refused:  # forms that cannot be watched (#1351)
             raise ToolError(f"{done}; {refused}.") from None
         if not realms:

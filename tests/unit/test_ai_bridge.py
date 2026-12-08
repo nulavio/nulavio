@@ -3913,6 +3913,9 @@ class AuditTest(Home):
         said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
         went = ", and the form the page then tried to send was let go"
         unwatched = "this page's forms could not be watched; the form it tried to send was not sent"
+        # With a form let go by an earlier hop, the forms that cannot be watched are those of the page it led to.
+        unwatched_led_to = ("the forms of the page it led to could not be watched, and the form that page tried to send "
+                            "was not sent")  # fmt: skip
         why = {"unwatched": unwatched, "gone": "no tab t1; call tabs_list", "gone after the count": "no tab t1; call tabs_list"}
         for (tool, arguments), case, sent in itertools.product(calls, why, (False, True)):
             with self.subTest(tool=tool, case=case, sent=sent):
@@ -3948,7 +3951,8 @@ class AuditTest(Home):
                 self.assertTrue(result["isError"], result)
                 text = result["content"][0]["text"]
                 done = said[tool] + (went if sent else "")
-                self.assertEqual(text, f"{done}; {why[case]}. The tab is t1.")
+                reason = unwatched_led_to if sent and case == "unwatched" else why[case]
+                self.assertEqual(text, f"{done}; {reason}. The tab is t1.")
                 self.assertEqual(text.count("was done"), 1)
                 self.assertEqual(approver.asked, [("submit_forms", "https://example.org")] if sent else [])
                 self.assertEqual(page.sent, [("realm-2", url)] if sent else [])
