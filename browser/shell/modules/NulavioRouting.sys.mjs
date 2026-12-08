@@ -559,36 +559,34 @@ class NulavioRoutingClass {
    * `by`: null for a rule, "default" for the default destination (UX6), "explicit" for the person's choice. `reach`:
    * what #reachable answered for the profile just before. Fails with "locked" for a profile that reads as locked when
    * it is read again.
+   *
+   * Sent to the running instance, or a new one started (argument list, no shell), through NulavioProfiles.sendOrStart,
+   * which the engine's menus use too: while a start of this profile is in flight, from here or from them, the link
+   * waits for that engine to answer instead of starting a second one (#1093).
    */
   async #launchRouted(profile, url, by, reach) {
     refuseInAgentEngine();
     if (reach !== "start" && reach !== "reuse") {
       fail("migrating"); // not read through #reachable: nothing is started
     }
-    const service = lazy.SelectableProfileService;
     const marker = by === "default" || by === "explicit" ? [`--${ROUTE_BY_FLAG}`, by] : [];
     const args = [`--${ROUTED_FLAG}`, ...marker, "-new-tab", url];
-    try {
-      service.sendCommandLine(profile.path, args, true);
-      return "delivered";
-    } catch {
-      // No running instance of that profile: start one (argument list, no shell).
+    const done = await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start");
+    if (done === "delivered" || done === "started") {
+      return done;
     }
-    if (reach === "reuse") {
-      // Open when it was read, with a protection's files staged beside it, and its engine did not answer (it exited,
-      // or its remote service is not there): read again before anything starts. Nothing starts beside a lock that
-      // still names a live process; once that process is gone, it is settled as any profile (#1043 review).
-      const again = await this.#reachable(profile);
-      if (again === "locked") {
-        fail("locked");
-      }
-      if (again !== "start") {
-        fail("migrating");
-      }
-      return this.#launchRouted(profile, url, by, again);
+    // Nothing answered: an engine taken for open, with a protection's files staged beside it, did not (it exited, or
+    // its remote service is not there), or a start in flight ended without its engine answering. Read again before
+    // anything starts. Nothing starts beside a lock that still names a live process; once that process is gone, it is
+    // settled as any profile (#1043 review).
+    const again = await this.#reachable(profile);
+    if (again === "locked") {
+      fail("locked");
     }
-    service.execProcess(["--profile", profile.path, ...args]);
-    return "started";
+    if (reach === "reuse" && again !== "start") {
+      fail("migrating");
+    }
+    return this.#launchRouted(profile, url, by, again);
   }
 
   // -- command lines ----------------------------------------------------------
@@ -983,9 +981,13 @@ class NulavioRoutingClass {
     // (#1093). Each link ends in an outcome (sent elsewhere, or what opens here: the site that stays, or the unlock,
     // ask or blocked page that holds it), and one pass then opens these tabs in command-line order, as on main, each
     // after the outcomes of the links before it. So a tab here may wait for an earlier link's status, which main never
-    // asked (bounded by the helper's timeout, and only after a link whose destination has an interrupted protection);
-    // a send to another profile never does. (In a running instance the sites that stay are left to the engine, which
-    // opens them at once: only at start-up are they in this pass.)
+    // asked (bounded by the helper's timeout, and only after a link whose destination has an interrupted protection).
+    // It may also wait for an earlier link to a profile with a start in flight (#1093 review): one an earlier link here
+    // began, or one begun outside this command line ("Open link in profile", another command line, the menus' window).
+    // Each such link waits until that engine answers or NulavioProfiles' 15 s deadline for the start, and one
+    // destination's links go one after the other, so the waits add up. A send to another profile never waits for
+    // either. (In a running instance the sites that stay are left to the engine, which opens them at once:
+    // only at start-up are they in this pass; the pages that hold a link are in it in both.)
     const chains = new Map();
     const outcomes = [];
     for (const url of urls) {
