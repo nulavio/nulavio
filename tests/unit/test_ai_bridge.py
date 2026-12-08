@@ -5886,6 +5886,41 @@ class WorkspaceTest(Home):
         box.vault_path.write_text("{}", encoding="utf-8")
         return box
 
+    @staticmethod
+    def mount_row(folder: Path, mount_id: bytes, parent: bytes, kind: bytes, source: bytes) -> bytes:
+        """A row of /proc/self/mountinfo mounted at `folder`: its resolved path escaped as the kernel writes it, so a
+        TMPDIR with a space in it does not cut the field (#959, #996 review)."""
+        field = os.fsencode(str(folder.resolve()))
+        for byte, escape in ((b"\\", b"\\134"), (b" ", b"\\040"), (b"\t", b"\\011"), (b"\n", b"\\012")):
+            field = field.replace(byte, escape)
+        return b" ".join((mount_id, parent, b"0:" + mount_id, b"/", field, b"rw,nosuid,nodev", b"-", kind, source, b"rw"))
+
+    def volume_row(self, folder: Path, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+        """The profile's own gocryptfs volume mounted at its folder."""
+        cipher = os.fsencode(str(folder.with_name(folder.name + ".vault") / "cipher")).replace(b" ", b"\\040")
+        return self.mount_row(folder, mount_id, parent, b"fuse.gocryptfs", cipher)
+
+    def sshfs_row(self, folder: Path, mount_id: bytes = b"41", parent: bytes = b"35") -> bytes:
+        """Another file system of the user's (SSHFS) mounted at the profile's folder; `parent` 40 puts it over the volume."""
+        return self.mount_row(folder, mount_id, parent, b"fuse.sshfs", b"host:/home")
+
+    @staticmethod
+    def faked_mounts(table: list):
+        """storage.mountinfo_lines reading `table` as it is at each call, so a test can change what is mounted while the
+        target starts. An OSError in it is a mount table that cannot be read (ENOMEM): a strict read raises it, a
+        lenient one reads nothing mounted, as paths.mountinfo_lines does."""
+        from nulavio_launcher.vault import storage
+
+        def lines(*, strict: bool = False) -> list[bytes]:
+            failure = next((row for row in table if isinstance(row, OSError)), None)
+            if failure is None:
+                return list(table)
+            if strict:
+                raise failure
+            return []
+
+        return mock.patch.object(storage, "mountinfo_lines", side_effect=lines)
+
     def test_a_protected_profile_is_not_locked_before_its_prefs_are_gone(self):
         """The auto-lock watcher sees the agent's engine exit and unmounts the volume under the profile's state lock.
         stop() holds that lock from before the engine exits until the temporary prefs are out of prefs.js, so the
@@ -6346,7 +6381,7 @@ class WorkspaceTest(Home):
 
         with (
             mock.patch.object(engine, "require_nulavio"),
-            mock.patch.object(Container, "mounted", return_value=True),
+            self.faked_mounts([self.volume_row(folder)]),  # open: its volume alone at its folder (#1041)
             mock.patch.object(Container, "_state_lock", counted),
             mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
             mock.patch.object(ProfileTarget, "_remove_saved", watched),
@@ -6359,6 +6394,142 @@ class WorkspaceTest(Home):
         self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
         with box._state_lock(wait=0):
             pass  # released once the start has failed
+
+    def test_a_protected_profile_reads_as_open_only_with_its_volume_at_its_folder(self):
+        """#1041: check() asked only whether anything was mounted at the profile's folder P, so another file system there
+        (SSHFS, say), alone or over the volume, read as an open profile and the agent's engine started on it. It goes by
+        the mount table's type field now, as `nulavio run` does (#984): no gocryptfs volume at P is a locked profile,
+        another file system there, alone, over or under the volume, is refused with its own code, and a mount table
+        that cannot be read is refused too, never read as nothing mounted. Nothing is written into the folder."""
+        from nulavio_launcher.ai.workspace import TargetError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        cases = {
+            "nothing mounted": ([], "profile-locked"),
+            "another file system alone": ([self.sshfs_row(folder)], "profile-other-mount"),
+            "another file system over the volume": ([self.volume_row(folder), self.sshfs_row(folder, parent=b"40")],
+                                                    "profile-other-mount"),
+            "the volume over another file system": ([self.sshfs_row(folder), self.volume_row(folder, b"42", b"41")],
+                                                    "profile-other-mount"),
+            "a mount table that cannot be read": ([enomem], "profile-unchecked"),
+        }  # fmt: skip
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        for case, (table, code) in cases.items():
+            with self.subTest(case), self.faked_mounts(table), self.assertRaises(TargetError) as refused:
+                target.check()
+            self.assertEqual(refused.exception.code, code, case)
+            self.assertEqual(list(folder.iterdir()), [], case)
+        with self.faked_mounts([self.volume_row(folder)]):
+            target.check()  # its volume alone: open
+        plain = self.home / "profiles" / "plain"
+        plain.mkdir()
+        with self.faked_mounts([self.sshfs_row(plain)]):
+            # A profile with no Vault beside it is not one the Vault protects: a file system of the user's there is
+            # the user's choice, as for `nulavio run`.
+            ProfileTarget("ag-1", "Plain", plain, downloads_dir=self.home / "dl").check()
+
+    def protected_bridge(self, folder: Path):
+        """A Bridge whose agent may use the protected profile "Trabalho" at `folder` without asking."""
+        agent, _ = registry.add("profiles", "other", "autonomous")
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        registry.grant(agent["id"], "multiple_profiles", "allow")
+        registry.grant(agent["id"], "authenticated_sessions", "allow")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        self.addCleanup(bridge.close)
+        return bridge
+
+    BRIDGE_REFUSALS: ClassVar[dict[str, str]] = {
+        "profile-locked": "the profile Trabalho is locked: only the user can unlock it; agents never get keys",
+        "profile-other-mount": "another file system is mounted at the folder of the profile Trabalho; nothing was started",
+        "profile-unchecked": "the folder of the profile Trabalho could not be checked; nothing was started",
+    }
+
+    def test_an_agent_is_refused_a_protected_profile_with_another_file_system_at_its_folder(self):
+        """#1041: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        cases = {
+            "profile-other-mount": [self.sshfs_row(folder)],
+            "profile-locked": [],
+            "profile-unchecked": [enomem],
+        }
+        for code, table in cases.items():
+            with (
+                self.subTest(code),
+                self.faked_mounts(table),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS[code], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(list(folder.iterdir()), [])
+
+    def test_a_protected_profile_is_looked_at_again_right_before_its_engine_starts(self):
+        """#1041, as #1013 for `nulavio run`: check() looks at P before the temporary prefs are written, and the engine
+        is handed P as a path. Another file system mounted over the volume in between (SSHFS, say), the volume gone
+        (unmounted by hand, say: the watcher locks under the state lock the start holds), or a mount table that cannot be read at
+        that moment: the start is refused as check() refuses it, right before the engine would have started, and lets
+        go of the profile's state lock. Its clean-up goes by path, as for any failed start: with a cover at P it is the
+        cover's user.js it reads, and the lines left in the volume under it go at the next agent session (R36)."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        enomem = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+        volume = self.volume_row(folder)
+        cases = {
+            "profile-other-mount": [volume, self.sshfs_row(folder, parent=b"40")],
+            "profile-locked": [],
+            "profile-unchecked": [enomem],
+        }
+        write_prefs = ProfileTarget._write_prefs
+        for code, meanwhile in cases.items():
+            table = [volume]
+
+            def written(this, meanwhile=meanwhile, table=table):
+                write_prefs(this)
+                table[:] = meanwhile  # mounted, unmounted or unreadable once the profile is prepared
+
+            with (
+                self.subTest(code),
+                self.faked_mounts(table),
+                mock.patch.object(ProfileTarget, "_write_prefs", written),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS[code], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertFalse((folder / "user.js").exists())  # the failed start's clean-up, by path
+            with box._state_lock(wait=0):
+                pass  # let go once the start was refused
 
     def test_a_profile_engine_whose_endpoint_refuses_the_connection_is_not_left_open(self):
         """#640: the engine wrote its endpoint but the connection to it failed (refused, or a broken handshake). The call

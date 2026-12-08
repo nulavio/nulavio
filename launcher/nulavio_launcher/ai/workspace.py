@@ -200,6 +200,9 @@ class Workspace:
             env[WORKSPACE_ENV] = self.marker()
             if self.local_file is not None:
                 env[LOCAL_ENV] = str(self.local_file)
+            # Outside the engine's lock: a look at a folder that cannot be answered (a stalled cover) never holds up a
+            # stop() on another thread (#864).
+            self._before_launch()
             with self._engine_lock:  # a stop() either comes before and no engine is launched, or sees this one (#864)
                 self._give_up_if_called_off()
                 process = self.process = subprocess.Popen(
@@ -241,6 +244,10 @@ class Workspace:
             if not isinstance(exc, Cancelled) and self._gone():
                 raise Cancelled() from exc  # what the stop or the end did to the start (a folder removed under it)
             raise
+
+    def _before_launch(self) -> None:
+        """The last look before the engine is launched, once its profile is prepared. Nothing for an AI Workspace; one
+        of the user's protected profiles looks at its folder again (ProfileTarget)."""
 
     def _gone(self) -> bool:
         """stop() came, or the Bridge's session ended or its call was cancelled (called_off)."""
@@ -373,6 +380,7 @@ class ProfileTarget(Workspace):
         self.uploads_dir = None
         self.wrote_prefs = False  # this target put its lines in the profile: stop() takes them out of prefs.js too
         self.holding = False  # this target holds its protected profile's state lock (_held)
+        self.vault_box = None  # check() found a Vault beside the profile: _before_launch() looks at its folder again
         self._stopping = threading.Lock()  # a failed start and the Bridge's shutdown can both try to stop this target
 
     def check(self) -> None:
@@ -382,10 +390,36 @@ class ProfileTarget(Workspace):
         if not self.profile_dir.is_dir():
             raise TargetError("profile-missing", self.label)
         box = Container(self.profile_dir)
-        if box.vault_path.exists() and not box.mounted():
-            raise TargetError("profile-locked", self.label)
+        self.vault_box = box if box.vault_path.exists() else None
+        if self.vault_box is not None:
+            self._check_volume(self.vault_box)
         if Profile(name=self.label, path=self.profile_dir).running_pid():
             raise TargetError("profile-in-use", self.label)
+
+    def _check_volume(self, box) -> None:
+        """A protected profile is open only with its gocryptfs volume at its folder P, by the mount table's type field
+        from one read of it, as `nulavio run` goes by it (#984, #1041): no volume there is a locked profile, and another
+        file system there (SSHFS, say), alone or over or under the volume, is refused with its own code, never read as
+        the open profile. The read is strict, as `nulavio run`'s: a mount table that cannot be read, or a P that cannot
+        be resolved (a link loop is a RuntimeError on Python 3.11 and 3.12), is refused, never taken for an answer
+        (#1050). Only that look is in the `try`: a TargetError is a RuntimeError too."""
+        try:
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError):
+            raise TargetError("profile-unchecked", self.label) from None
+        if other:
+            raise TargetError("profile-other-mount", self.label)
+        if not gocryptfs:
+            raise TargetError("profile-locked", self.label)
+
+    def _before_launch(self) -> None:
+        """check() looked at P before the temporary prefs were written, and the engine is handed P as a path: a file
+        system mounted over the volume in between, the volume unmounted meanwhile (by hand, say: the watcher locks
+        under the state lock this start holds) or a mount table that cannot be read now is refused as check() refuses
+        it, as the last step before the engine starts (as #1013 for `nulavio run`). This narrows the gap to the
+        engine's own start, it does not close it (vault-and-unlock.md)."""
+        if self.vault_box is not None:
+            self._check_volume(self.vault_box)
 
     def marker(self) -> str:
         return f"{self.agent_id}:{os.getpid()}"  # counts only while this bridge process lives
