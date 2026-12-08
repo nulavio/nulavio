@@ -1835,6 +1835,41 @@ class VaultFolderTest(StorageCase):
                 self.assertIn(b"fuse.sshfs", table[-1])  # the user's SSHFS still mounted
                 self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
 
+    def test_the_watcher_with_its_vault_folder_refused_stops_when_its_unmount_cannot_read_the_mount_table(self):
+        # #1059: the watcher's unmount read the table leniently, so with it unreadable at that look (ENOMEM) no unmount
+        # was tried and the watcher said it had locked the profile. That look is strict now. With P.vault refused, a
+        # table that cannot be read there stops the watcher with storage-failed, as its looks at the stack do (#1129):
+        # nothing is unmounted, and the volume stays as the error says.
+        prof = self._refused_vault_folder("unreadable-unmount")
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+        real_unmount, armed = storage.Container.unmount, []
+
+        def unmount(container, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(container, *args, **kwargs)
+
+        with self._mount_table(*table) as fusermount:
+            faked = storage.mountinfo_lines
+
+            def mountinfo_lines(*, strict=False):
+                if armed and len(armed) == 1:
+                    armed.append(True)  # the unmount's first look only
+                    if strict:
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                    return []  # as paths.mountinfo_lines reads a table it cannot read, leniently
+                return faked(strict=strict)
+
+            with (
+                mock.patch.object(storage, "mountinfo_lines", side_effect=mountinfo_lines),
+                mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.autolock(prof, grace=0, poll=0.01)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+            self.assertEqual(fusermount, [])
+            self.assertEqual(storage.mountinfo_lines(), table)
+
     def test_nulavio_vault_lock_names_the_file_system_it_leaves_at_a_folder_whose_vault_folder_is_refused(self):
         # `nulavio vault lock` says every storage-failed in one generic line; this refusal names what is mounted at P,
         # so that the user can unmount it themselves (#1111). A type the table holds is said in printable ASCII only.
@@ -3900,6 +3935,14 @@ class InterruptedMigrationTest(StorageCase):
         args = [sys.executable, str(script), str(ROOT / "launcher"), str(path), how, PASSWORD]
         return subprocess.run(args, capture_output=True, text=True, timeout=120)
 
+    def helper_status(self, path: Path) -> str:
+        """The helper's answer to `status` for `path` (the chooser, the Shell's pages), as it writes it."""
+        out = io.StringIO()
+        request = io.StringIO(json.dumps({"op": "status", "path": str(path)}))
+        with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+            vault_cli._api(argparse.Namespace())
+        return out.getvalue()
+
     def staging(self, path: Path) -> Path:
         return path.with_name(path.name + ".plaintext-migrating")
 
@@ -5224,28 +5267,31 @@ class InterruptedMigrationTest(StorageCase):
 
     def test_a_folder_of_the_users_beside_a_file_or_a_link_at_the_profiles_folder_is_refused(self):
         # Nor a file or a link at P: the undo's walk made the folder a link leads to 0700 throughout before its rmtree
-        # and rename failed. Refused as above, and what the link leads to is left as it is.
-        for kind in ("file", "link to a folder"):
+        # and rename failed. Refused, and what the link leads to is left as it is. #1192: with a code of its own
+        # ("profile-folder-refused"), whose `what` says what P is: moving the staging entry away is no fix for a P that
+        # is a file, and for a link it let `nulavio run` open the folder the link leads to.
+        for kind, what in (("file", "a file"), ("link to a folder", "a link"), ("link that leads nowhere", "a link")):
             with self.subTest(kind):
-                path = self.tmp / f"odd-{kind[:4]}"
-                elsewhere = self.tmp / f"elsewhere-{kind[:4]}"
+                path = self.tmp / f"odd-{kind[:4]}-{len(kind)}"
+                elsewhere = self.tmp / f"elsewhere-{kind[:4]}-{len(kind)}"
                 if kind == "file":
                     path.write_text(MARKER)
                 else:
-                    elsewhere.mkdir(mode=0o500)
+                    if kind == "link to a folder":
+                        elsewhere.mkdir(mode=0o500)
                     path.symlink_to(elsewhere)
                 staging = self.staging(path)
                 staging.mkdir(mode=0o700)
                 with self.assertRaises(storage.UnsafeStaging) as ctx:
                     storage.recover_interrupted(path)
                 self.assertEqual(
-                    (ctx.exception.code, ctx.exception.what),
-                    ("staging-refused", "a folder, while a file or a link is at the profile's own folder"),
+                    (ctx.exception.code, ctx.exception.entry, ctx.exception.what), ("profile-folder-refused", staging, what)
                 )
+                self.assertEqual(json.loads(self.helper_status(path)), {"error": "profile-folder-refused"})
                 self.assertEqual(path.is_symlink(), kind != "file")
                 if kind == "file":
                     self.assertEqual(path.read_text(), MARKER)
-                else:
+                elif kind == "link to a folder":
                     self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o500)
                 self.assertTrue(staging.is_dir())
 
@@ -5271,10 +5317,13 @@ class InterruptedMigrationTest(StorageCase):
 
         with mock.patch.object(os, "lstat", lstat), self.assertRaises(storage.UnsafeStaging) as ctx:
             storage.recover_interrupted(path)
+        # #1192: its own code, with what P is, as for a file or a link at P.
         self.assertEqual(
             (ctx.exception.code, ctx.exception.entry, ctx.exception.what),
-            ("staging-refused", self.staging(path), "a folder, while the profile's own folder is another user's"),
+            ("profile-folder-refused", self.staging(path), "a folder of another user's"),
         )
+        with mock.patch.object(os, "lstat", lstat):
+            self.assertEqual(json.loads(self.helper_status(path)), {"error": "profile-folder-refused"})
         self.assertEqual(list(path.iterdir()), [])
         self.assertEqual((root / "kept.txt").read_text(), MARKER)
         self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
@@ -5394,17 +5443,20 @@ class InterruptedMigrationTest(StorageCase):
         self.assertNotIn("\n", said)
         self.assertIn("is a folder, while the profile's own folder holds files, so it was not recognized as", said)
         self.assertTrue(said.startswith("nothing was deleted: "), said)
-        self.assertIn("Nulavio left both as they are", said)
-        # #1131 review, round 2: minimal and safe. The steps (unmount, move away and keep, try again) are given only for
-        # an entry no protection made; for an interrupted protection the words say to move nothing and point to the
-        # docs, with no recipe: retrying, comparing the folders or putting one in place of the other each opened a way
-        # to lose the profile's files or P.vault (a stale undo over an older copy, a key file with no volume, #1181).
+        # #1163: "both" promised a profile's folder that may not be there (a link that leads nowhere at the staging path,
+        # with no P and no P.vault): everything is left as it is, whatever is there.
+        self.assertIn("Nulavio left everything as it is", said)
+        self.assertNotIn("both", said)
+        # #1131 review, round 2: minimal and safe. The steps (move away and keep, try again) are given only for an entry
+        # no protection made; for an interrupted protection the words say to move nothing and point to the docs, with no
+        # recipe: retrying, comparing the folders or putting one in place of the other each opened a way to lose the
+        # profile's files or P.vault (a stale undo over an older copy, a key file with no volume, #1181). #1163: the
+        # launcher knows that nothing is mounted on this entry (a mount is "a mounted file system"), so no unmounting is
+        # said, least of all after the move, and "try again" promises no profile that opens.
         quoted = profile.shell_quoted(entry)
-        self.assertIn(
-            f"If no protection of this profile was interrupted, move {quoted} away, keep it, and try again (if "
-            "something is mounted there, unmount it first)",
-            said,
-        )
+        self.assertIn(f"If no protection of this profile was interrupted, move {quoted} away, keep it, and try again. ", said)
+        for words in ("mount", "unless", "can be used again", "opens again"):
+            self.assertNotIn(words, said)
         interrupted = said[said.index("If one was") :]
         self.assertEqual(
             interrupted,
@@ -5477,7 +5529,7 @@ class InterruptedMigrationTest(StorageCase):
                     staging.write_text("a file a sync tool left")
                 else:
                     staging.symlink_to(self.tmp / f"{name}-gone")
-                said = vault_cli.MESSAGES["staging-refused"].format(entry=profile.shell_quoted(staging), what=what)
+                said = vault_cli.staging_refused(staging, what)
                 self.assertNotIn("\n", said)
                 self.assertIn(f"{profile.shell_quoted(staging)} is {what}", said)
                 self.assertIn(f"move {profile.shell_quoted(staging)} away, keep it, and try again", said)
@@ -5569,11 +5621,104 @@ class InterruptedMigrationTest(StorageCase):
         # files: without the marker of a complete copy, the next use deleted P (and P.vault) and put that folder in its
         # place. The words say to unmount it first and then move the entry away and keep it. Nor do they say that nothing
         # was changed: Container.check_root() may have made P.vault 0700 first.
-        said = vault_cli.staging_refused(self.tmp / "work.plaintext-migrating", "a mounted file system")
+        entry = self.tmp / "work.plaintext-migrating"
+        said = vault_cli.staging_refused(entry, "a mounted file system")
         self.assertNotIn("\n", said)
-        self.assertIn("away, keep it, and try again (if something is mounted there, unmount it first)", said)
+        # #1163: a mount point cannot be renamed while it is mounted (EBUSY), so the words said a step that fails before
+        # the one that makes it work ("move it away ... (if something is mounted there, unmount it first)"). The launcher
+        # knows this entry is mounted: unmount it first, then move it away, in that order, still only when no protection
+        # of this profile was interrupted.
+        quoted = profile.shell_quoted(entry)
+        self.assertIn(
+            f"If no protection of this profile was interrupted, first unmount {quoted}; then move it away, keep it, and "
+            "try again. If one was",
+            said,
+        )
+        self.assertLess(said.index("unmount"), said.index("move it away"))
         self.assertNotIn("or unmount it", said)
         self.assertNotIn("nothing was changed", said)
+
+    def test_a_refused_profile_folder_is_named_with_no_step_to_move_the_entry(self):
+        # #1192: since #1184 a folder of the user's at P.plaintext-migrating is refused when P itself is a file, a link or
+        # an empty folder of another user's, with the words for an entry no protection made: move it away, keep it, and
+        # try again. That is no fix there: P still cannot be opened, and through a link at P `nulavio run` then opened
+        # the folder it leads to (another profile's). Its own code, whose words name P and what it is, say that moving
+        # the entry does not fix it, and say to move nothing and see the docs (leave everything, ask for help).
+        entry = self.tmp / "work.plaintext-migrating"
+        folder = self.tmp / "work"
+        quoted, named = profile.shell_quoted(entry), profile.shell_quoted(folder)
+        docs = (
+            'see "An interrupted protection" in Nulavio\'s Vault documentation '
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)"
+        )
+        for what in ("a file", "a link", "a folder of another user's"):
+            with self.subTest(what):
+                exc = storage.UnsafeStaging(what, entry, profile_folder=True)
+                self.assertEqual((exc.code, exc.what, exc.entry), ("profile-folder-refused", what, entry))
+                said = vault_cli.refusal(exc, "fallback")
+                self.assertEqual(said, vault_cli.staging_refused(entry, what, "profile-folder-refused"))
+                self.assertNotIn("\n", said)
+                self.assertTrue(said.startswith(f"nothing was deleted: the profile's own folder {named} is {what}, "), said)
+                self.assertIn(f"which no protection leaves there, so {quoted} beside it was not taken for", said)
+                self.assertIn("Nulavio left everything as it is", said)
+                self.assertIn(f"Moving {quoted} away does not fix {named}: move nothing, and {docs}", said)
+                self.assertTrue(said.endswith(docs), said)
+                for words in (f"move {quoted} away", "keep it", "try again", "If no protection", "unmount", "both"):
+                    self.assertNotIn(words, said)
+
+                out = io.StringIO()
+                listed = profile.Profile(name="work", path=folder)
+                with (
+                    mock.patch.object(vault_cli.profile, "list_profiles", return_value=[listed]),
+                    mock.patch.object(vault_cli.profile, "refused_folders", return_value=[]),
+                    mock.patch.object(vault_cli.profiles, "status", side_effect=exc),
+                    contextlib.redirect_stdout(out),
+                ):
+                    self.assertEqual(vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=False)), 1)
+                    self.assertEqual(out.getvalue(), f"{'work':16} {said}\n")
+                    out.seek(0)
+                    out.truncate()
+                    vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=None, json=True))
+                listing = [{"profile": "work", "error": "profile-folder-refused", "entry": str(entry), "what": what}]
+                self.assertEqual(json.loads(out.getvalue()), listing)
+
+    def test_nulavio_run_says_a_refused_profile_folder_in_its_own_words(self):
+        # #1192, end to end: a folder of the user's at P.plaintext-migrating beside a file or a link at P, through
+        # `nulavio run` (which starts nothing) and `nulavio vault status --path`: the words name P and what it is.
+        from nulavio_launcher import cli as launcher_cli
+
+        for kind, what in (("file", "a file"), ("link", "a link")):
+            with self.subTest(kind):
+                name = f"odd{kind}"
+                prof = profile.create(name)
+                staging = self.staging(prof.path)
+                os.rename(prof.path, staging)
+                elsewhere = self.tmp / f"elsewhere-{kind}"
+                if kind == "file":
+                    prof.path.write_text(MARKER)
+                else:
+                    elsewhere.mkdir(mode=0o700)
+                    (elsewhere / "prefs.js").write_text(MARKER)
+                    prof.path.symlink_to(elsewhere)
+                said = "nulavio: " + vault_cli.staging_refused(staging, what, "profile-folder-refused")
+                stderr = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, self.fake_engine()),
+                    mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = launcher_cli.main(["run", "--profile", name])
+                self.assertEqual((code, run.call_count, stderr.getvalue()), (1, 0, f"{said}\n"))
+                if kind == "file":  # --path resolves a link to the folder it leads to, as on main
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        code = vault_cli.cmd(argparse.Namespace(vault_cmd="status", name=None, path=str(prof.path), json=False))
+                    self.assertEqual((code, stderr.getvalue()), (1, f"{said}\n"))
+                    self.assertEqual(prof.path.read_text(), MARKER)
+                else:
+                    self.assertTrue(prof.path.is_symlink())
+                    self.assertEqual(sorted(p.name for p in elsewhere.iterdir()), ["prefs.js"])
+                self.assertTrue(staging.is_dir())
 
     def test_nulavio_run_does_not_ask_for_the_password_past_an_entry_refused_beside_the_profile(self):
         # #1121 review: an entry put at P.plaintext-migrating between `nulavio run`'s first look and the keyring's
@@ -7522,6 +7667,185 @@ class UnreadableEngineLockTest(StorageCase):
         with mock.patch.object(storage, "_engine_in_bare", engine_in_bare):
             box._lock_bare_mountpoint()
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o700)
+
+
+class UnreadableMountTableWatcherTest(StorageCase):
+    """#1059: the watcher (`nulavio vault autolock`, the helper's `unlock` with `autolock`, "lock on exit") read the
+    mount table leniently: a /proc/self/mountinfo that could not be read at one of its looks (ENOMEM) read as nothing
+    mounted, and it stopped as already locked, or said it had locked the profile, or took it for a plain one, while
+    the decrypted volume stayed mounted with nobody left to lock it. It reads the table strictly now, and a read that
+    fails is neither answer: it looks again after `poll` and locks once the table reads again (option 1), with
+    `vault.autolock-mount-unreadable` logged once. Only the watcher's thread fails its reads here: the test's own
+    looks read the real table."""
+
+    POLL = 0.05
+
+    def setUp(self):
+        super().setUp()
+        self.events: list = []
+        self.to_fail = 0.0  # reads of the watcher's thread still to fail (float("inf"): until told otherwise)
+        self.failed = 0
+        self.guard = threading.Lock()
+        real = Path.read_bytes
+
+        def read_bytes(path):
+            if path == Path("/proc/self/mountinfo") and threading.current_thread() is not threading.main_thread():
+                with self.guard:
+                    failing = self.to_fail > 0
+                    if failing:
+                        self.to_fail -= 1
+                        self.failed += 1
+                if failing:
+                    raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), str(path))
+            return real(path)
+
+        for patcher in (
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes),
+            mock.patch.object(log, "event", lambda name, **fields: self.events.append((name, fields))),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fail_reads(self, count: float) -> None:
+        with self.guard:
+            self.to_fail = count
+
+    def open_profile(self, name: str, *, engine: bool = False) -> tuple[profile.Profile, Path]:
+        """A protected profile, unlocked, with a live engine's lock in its volume when `engine` is true: this test's
+        own process (Profile.running_pid)."""
+        prof, _ = self.encrypted_profile(name)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        lock = prof.path / "lock"
+        if engine:
+            lock.symlink_to(f"127.0.1.1:+{os.getpid()}")
+        return prof, lock
+
+    def watcher(self, prof: profile.Profile, grace: float, *, arm: float = 0) -> tuple[list, threading.Thread]:
+        """The watcher in a thread of its own, returned once it has looked for an engine. `arm`: that many of its reads
+        of the mount table fail from that first look on, before it looks at the table in its loop."""
+        looked = threading.Event()
+        real_running_pid = prof.running_pid
+
+        def running_pid(**kwargs):
+            if not looked.is_set():
+                if arm:
+                    self.fail_reads(arm)
+                looked.set()
+            return real_running_pid(**kwargs)
+
+        prof.running_pid = running_pid
+        result: list = []
+        thread = threading.Thread(target=lambda: result.append(profiles.autolock(prof, grace=grace, poll=self.POLL)), daemon=True)
+        thread.start()
+        self.assertTrue(looked.wait(10), "the watcher never looked for an engine")
+        return result, thread
+
+    def assert_mounted_for(self, box: storage.Container, thread: threading.Thread, seconds: float) -> None:
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            self.assertTrue(box.mounted(), "the volume was unmounted while the mount table could not be read")
+            self.assertTrue(thread.is_alive(), "the watcher stopped while the mount table could not be read")
+            time.sleep(self.POLL)
+
+    def unreadable_events(self) -> list:
+        return [fields for name, fields in self.events if name == "vault.autolock-mount-unreadable"]
+
+    def test_the_watcher_waiting_for_an_engine_locks_once_the_mount_table_reads_again(self):
+        # The issue's case: nobody has opened the profile yet, and the table cannot be read for a few looks. The
+        # watcher returned already-locked at the first one, and the volume stayed mounted.
+        prof, _lock = self.open_profile("waiting")
+        box = storage.Container(prof.path)
+        result, thread = self.watcher(prof, 0.5, arm=5)
+        thread.join(30)
+        self.assertEqual(result, ["unused"])
+        self.assertEqual(self.failed, 5)
+        self.assertFalse(box.mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        self.assertEqual(self.unreadable_events(), [{"profile": "waiting", "code": "ENOMEM"}])
+
+    def test_the_watcher_following_an_engine_keeps_watching_while_the_mount_table_cannot_be_read(self):
+        # The table cannot be read while the engine runs and after it has gone, for as long as it lasts: the watcher
+        # neither stops nor spins (one read per `poll`), logs it once, and locks once the table reads again.
+        prof, lock = self.open_profile("following", engine=True)
+        box = storage.Container(prof.path)
+        result, thread = self.watcher(prof, 30.0)
+        started = time.monotonic()
+        self.fail_reads(float("inf"))
+        self.assert_mounted_for(box, thread, 0.5)  # the engine still there
+        lock.unlink()  # the engine is gone
+        self.assert_mounted_for(box, thread, 0.75)
+        with self.guard:
+            failed, elapsed = self.failed, time.monotonic() - started
+        self.assertGreater(failed, 0)
+        self.assertLessEqual(failed, 2 * elapsed / self.POLL + 5, "the watcher looked again without waiting `poll`")
+        self.fail_reads(0)
+        thread.join(30)
+        self.assertEqual(result, ["closed"])
+        self.assertFalse(box.mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        self.assertEqual(self.unreadable_events(), [{"profile": "following", "code": "ENOMEM"}])
+
+    def test_the_watcher_unmounted_by_hand_meanwhile_stops_as_already_locked_once_the_table_reads(self):
+        prof, _lock = self.open_profile("by-hand")
+        box = storage.Container(prof.path)
+        result, thread = self.watcher(prof, 30.0, arm=float("inf"))
+        self.assert_mounted_for(box, thread, 0.3)
+        until = time.monotonic() + 5  # the watcher's looks may hold P for a moment: EBUSY, tried again
+        while subprocess.run(["fusermount3", "-u", str(prof.path)], check=False, capture_output=True).returncode:
+            self.assertLess(time.monotonic(), until, "the volume could not be unmounted by hand")
+            time.sleep(0.1)
+        time.sleep(0.2)
+        self.assertTrue(thread.is_alive())  # not known yet: the table cannot be read
+        self.fail_reads(0)
+        thread.join(30)
+        self.assertEqual(result, ["already-locked"])
+
+    def test_the_watcher_whose_unmount_cannot_read_the_mount_table_does_not_say_it_locked(self):
+        # The unmount's own look read the table leniently too: unreadable there, no unmount was tried, and the watcher
+        # logged vault.autolock and returned as if it had locked the profile, its volume still mounted. That look is
+        # strict now, and the watcher tries again after `poll`.
+        prof, _lock = self.open_profile("unmounting")
+        box = storage.Container(prof.path)
+        real_unmount, entries = storage.Container.unmount, []
+
+        def unmount(container, *args, **kwargs):
+            entries.append(kwargs.get("strict"))
+            if len(entries) == 1:
+                self.fail_reads(1)  # the first look of the first unmount only
+            return real_unmount(container, *args, **kwargs)
+
+        with mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount):
+            result, thread = self.watcher(prof, 0)
+            thread.join(30)
+        self.assertEqual(result, ["unused"])
+        self.assertEqual(self.failed, 1)
+        self.assertEqual(len(entries), 2)
+        self.assertFalse(box.mounted())
+        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        self.assertEqual([name for name, _ in self.events].count("vault.autolock"), 1)
+        self.assertEqual(self.unreadable_events(), [{"profile": "unmounting", "code": "ENOMEM"}])
+
+    def test_the_watcher_on_an_open_profile_whose_vault_folder_is_gone_is_not_told_it_is_plain(self):
+        # P.vault renamed away while the profile is open: only the gocryptfs volume at P says it is protected (#970
+        # review). That look read the table leniently at the watcher's start, and unreadable it took the profile for
+        # a plain one: not-encrypted, and the volume stayed mounted.
+        prof, _lock = self.open_profile("vault-gone")
+        box = storage.Container(prof.path)
+        os.rename(box.root, box.root.with_name(box.root.name + ".aside"))
+        real_plain = profiles._plain
+
+        def plain(container, **kwargs):
+            if not self.failed:
+                self.fail_reads(3)
+            return real_plain(container, **kwargs)
+
+        with mock.patch.object(profiles, "_plain", plain):
+            result, thread = self.watcher(prof, 0)
+            thread.join(30)
+        self.assertEqual(result, ["unused"])
+        self.assertEqual(self.failed, 3)
+        self.assertFalse(box.mounted())
+        self.assertEqual(self.unreadable_events(), [{"profile": "vault-gone", "code": "ENOMEM"}])
 
 
 class SupervisedRunTest(StorageCase):

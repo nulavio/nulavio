@@ -113,6 +113,133 @@ class OpenInTest(unittest.TestCase):
                 self.assertEqual(received["listened"], ["TabOpen"], received)
 
 
+HELD_LINE = [{"left": [], "preventDefault": True}]  # a command line whose links the receiving side took (#1377)
+
+
+@requires_node
+class StartingWindowTest(unittest.TestCase):
+    """#1377: a routed link that the remote service delivers to an engine whose window has not finished starting (a
+    profile's engine that another launch started, #1093). The engine opened it at once as a new selected tab, and the
+    window's delayed start-up then loaded the home page into that tab: the window was left with ['about:blank',
+    'about:home'] and the link was lost (test_profiles.py test_07b, rehearsal of #1371). Now the receiving side takes
+    the link off the command line and opens it there once the window's start-up and its first load are done; a command
+    line with other than web addresses in it (moved tabs) goes to the browser's own handler then. The driver plays
+    browser-init.js and the browser's command-line handler; the real engine runs this in
+    tests/integration/test_routing.py (test_06d)."""
+
+    A, B, C, D = (f"https://{name}.example/page" for name in "abcd")
+    OPENED = "module where=3 flags=2 system=true info=null"  # OPEN_NEWTAB, OPEN_EXTERNAL, the system principal
+    WORKING_DIR = "/home/person/Downloads"  # the delivered command lines' working directory (the driver's)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["starting"]
+
+    def test_a_link_before_the_delayed_start_up_opens_after_the_home_page(self):
+        for name in ("rule", "explicit", "default"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["received"], HELD_LINE, case)
+                self.assertEqual(case["tabs"], ["about:home", self.A], case)
+                self.assertEqual(case["log"], ["first about:home", f"tab {self.A}"], case)
+                # As the engine opens a link from the remote service: a new tab, external, the system principal.
+                self.assertEqual(case["how"], [self.OPENED], case)
+                self.assertEqual((case["engineLines"], case["newWindows"], case["logged"]), ([], [], []), case)
+
+    def test_the_bands_arrival_tracking_is_on_when_the_held_tab_opens(self):
+        # D-UX19 and UX6 for a rule's and the default destination's links; none for the person's own choice (#791).
+        self.assertEqual(self.cases["rule"]["noted"], [True], self.cases["rule"])
+        self.assertEqual(self.cases["default"]["noted"], [True], self.cases["default"])
+        self.assertEqual(self.cases["explicit"]["noted"], [False], self.cases["explicit"])
+
+    def test_held_links_open_in_the_order_they_came(self):
+        """Two command lines before the delayed start-up (the first with two links), and one after it while the first
+        load still waits for session restore's answer: all after that load, in order."""
+        case = self.cases["in_order"]
+        self.assertEqual(case["received"], HELD_LINE * 3, case)
+        self.assertEqual(case["log"], ["first about:home", *(f"tab {url}" for url in (self.A, self.B, self.C, self.D))], case)
+        self.assertEqual(case["tabs"], ["about:home", self.A, self.B, self.C, self.D], case)
+
+    def test_a_link_after_the_delayed_start_up_waits_for_a_first_load_still_to_come(self):
+        case = self.cases["after_start_up"]
+        self.assertEqual(case["received"], HELD_LINE, case)
+        self.assertEqual(case["tabs"], ["about:home", self.A], case)
+
+    def test_a_window_still_opening_gets_the_link_after_its_first_load(self):
+        """Not tracked yet: the engine would wait for its delayed start-up only, not for a first load that waits for
+        session restore's answer."""
+        case = self.cases["pending"]
+        self.assertEqual(case["received"], HELD_LINE, case)
+        self.assertEqual(case["tabs"], ["about:home", self.A], case)
+
+    def test_a_window_closed_before_its_start_up_leaves_the_links_to_the_engine(self):
+        """Its delayed start-up never comes: the links go to the browser's own handler, in order, and never to Nulavio's
+        again (they are not routed a second time)."""
+        case = self.cases["closed"]
+        self.assertEqual(case["received"], HELD_LINE, case)
+        self.assertEqual(case["engineLines"], [["-new-tab", self.A, "-new-tab", self.B]], case)
+        self.assertEqual(case["engineDirs"], [self.WORKING_DIR], case)
+        self.assertEqual(case["newWindows"], [self.A, self.B], case)
+        self.assertEqual(case["log"], [], case)
+
+    def test_held_links_that_cannot_be_opened_in_their_window_are_not_dropped(self):
+        """The wait for the window fails (here its listener throws): the links go to the browser's own handler."""
+        case = self.cases["broken"]
+        self.assertEqual(case["received"], HELD_LINE, case)
+        self.assertEqual(case["engineLines"], [["-new-tab", self.A, "-new-tab", self.B]], case)
+        self.assertEqual(case["logged"], ["Nulavio routing: a link held for a starting window Error: the window went away"], case)
+
+    def test_moved_tabs_that_are_not_all_web_pages_open_after_the_home_page_through_the_engine(self):
+        """The engine's "Move tab to profile" sends each moved tab's address as it is (an about: or file: page among
+        them). Such a command line is held as well, and then handed whole to the browser's own handler, in its order and
+        with its working directory: the engine resolves and checks those values (its shouldLoadURI), never this module
+        with the system principal (#1377 review). Before, it was left to the engine at once, and the home page replaced
+        the last of its tabs."""
+        newtab = "about:newtab"
+        for name, values in (("moved_mixed", [self.A, newtab, self.B]), ("moved_not_web", [newtab])):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["received"], HELD_LINE, case)
+                self.assertEqual(case["engineLines"], [[arg for value in values for arg in ("-new-tab", value)]], case)
+                self.assertEqual(case["engineDirs"], [self.WORKING_DIR], case)
+                self.assertEqual(case["log"], ["first about:home", *(f"tab {value}" for value in values)], case)
+                self.assertEqual(case["tabs"], ["about:home", *values], case)
+                self.assertEqual(case["how"], ["handler"] * len(values), case)
+                self.assertEqual(case["noted"], [False] * len(values), case)  # the person's own choice (#791)
+                self.assertEqual((case["newWindows"], case["logged"]), ([], []), case)
+
+    def test_moved_tabs_with_other_than_web_pages_keep_their_place_among_held_links(self):
+        case = self.cases["mixed_in_order"]
+        self.assertEqual(case["received"], HELD_LINE * 3, case)
+        opened = [self.A, "about:newtab", self.B, self.C]
+        self.assertEqual(case["log"], ["first about:home", *(f"tab {url}" for url in opened)], case)
+        self.assertEqual(case["how"], [self.OPENED, "handler", "handler", self.OPENED], case)
+        self.assertEqual(case["engineLines"], [["-new-tab", "about:newtab", "-new-tab", self.B]], case)
+
+    def test_moved_tabs_for_a_window_closed_before_its_start_up_go_the_engines_way(self):
+        case = self.cases["moved_mixed_closed"]
+        self.assertEqual(case["received"], HELD_LINE, case)
+        self.assertEqual(case["engineLines"], [["-new-tab", self.A, "-new-tab", "about:newtab"]], case)
+        self.assertEqual(case["engineDirs"], [self.WORKING_DIR], case)
+        self.assertEqual(case["newWindows"], [self.A, "about:newtab"], case)
+
+    def test_other_command_lines_are_left_to_the_engine(self):
+        """A window that has started, no window at all, the command line that starts this instance (its links are the
+        first window's own), and one with anything but -new-tab pairs: left as they came."""
+        for name, left in (
+            ("started", ["-new-tab", self.A]),
+            ("no_window", ["-new-tab", self.A]),
+            ("initial", ["-new-tab", self.A]),
+            ("not_only_new_tabs", ["-new-tab", self.A, "-new-window", self.B]),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["received"], [{"left": left, "preventDefault": False}], case)
+                self.assertEqual(case["engineLines"], [], case)
+        self.assertEqual(self.cases["started"]["tabs"], ["about:home", self.A], self.cases["started"])
+        self.assertEqual(self.cases["no_window"]["newWindows"], [self.A], self.cases["no_window"])
+
+
 @requires_node
 class OpenInInterruptedProtectionTest(unittest.TestCase):
     """#1040: openIn read only the lock state and refused only "locked". With a protection's files staged at

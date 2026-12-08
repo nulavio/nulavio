@@ -94,12 +94,23 @@ class UnsafeStaging(StorageError):
     could not be read): that may be the protection's own folder, never one to move away on a guess, so
     "storage-failed". And except a folder whose records match this profile's protection while the protected copy
     cannot be shown to be complete (`recognized`, #1181): it may hold the only copy that opens, so "staging-unproven",
-    whose words say to keep both folders and move neither."""
+    whose words say to keep both folders and move neither. And except a folder of the user's there refused because the
+    profile's own folder P is a file, a link or another user's empty folder (`profile_folder`, #1192: _left_by_protection):
+    moving the entry away is no fix there (P still cannot be opened, and through a link at P `nulavio run` opened the
+    folder it leads to), so "profile-folder-refused", with `what` saying what P is, whose words name P and say to move
+    nothing."""
 
-    def __init__(self, what: str, entry: Path, *, known: bool = True, recognized: bool = False):
+    def __init__(self, what: str, entry: Path, *, known: bool = True, recognized: bool = False, profile_folder: bool = False):
+        if not known:
+            code = "storage-failed"
+        elif recognized:
+            code = "staging-unproven"
+        else:
+            code = "profile-folder-refused" if profile_folder else "staging-refused"
+        said = f"the profile's own folder is {what}, and a folder" if profile_folder else what
         super().__init__(
-            "storage-failed" if not known else "staging-unproven" if recognized else "staging-refused",
-            f"protecting this profile was interrupted, and {what} is where its files were set aside: it is not taken "
+            code,
+            f"protecting this profile was interrupted, and {said} is where its files were set aside: it is not taken "
             "for them, and nothing was changed",
         )
         self.entry = entry
@@ -212,11 +223,25 @@ def mounted_paths(*, strict: bool = False) -> set[str]:
     return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in lines) if len(fields) > 4}
 
 
-def mount_check_failed(name: str, exc: OSError | RuntimeError) -> StorageError:
+class MountCheckFailed(StorageError):
+    """mount_check_failed()'s error, "storage-failed". By its type the watcher tells a look at the mount table that
+    could not be read, which it makes again after its poll, from any other failure (#1059). `os_error`: whether that
+    look met an OSError (a RuntimeError is a link loop at P), and its errno; `spent`: how long the unmount it stopped
+    had run (profiles._unmount_unless_taken sets it)."""
+
+    os_error = False
+    errno: int | None = None
+    spent = 0.0
+
+
+def mount_check_failed(name: str, exc: OSError | RuntimeError) -> MountCheckFailed:
     """The storage error of a lock that could not read the mount table, or resolve the profile's folder (RuntimeError:
     a link loop, on Python 3.11 and 3.12), at one of its looks: never read as nothing mounted (#1050)."""
     detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
-    return StorageError("storage-failed", f"could not check whether profile '{name}' is mounted ({detail})")
+    failed = MountCheckFailed("storage-failed", f"could not check whether profile '{name}' is mounted ({detail})")
+    if isinstance(exc, OSError):
+        failed.os_error, failed.errno = True, exc.errno
+    return failed
 
 
 def _engine_in_bare(folder: int) -> bool:
@@ -1037,12 +1062,13 @@ class Container:
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
 
-        `strict`, for a lock: every look at whether the volume is still mounted
-        reads the mount table strictly, and one that cannot be read raises
-        "storage-failed" (mount_check_failed), never read as unmounted, which
-        skipped the unmount and told the caller the profile was locked (#1050
-        review). The folder is still made 0500 before that error, as after a
-        lock. Everyone else reads it as before.
+        `strict`, for a lock and the watcher: every look at whether the volume
+        is still mounted reads the mount table strictly, and one that cannot be
+        read raises "storage-failed" (mount_check_failed), never read as
+        unmounted, which skipped the unmount and told the caller the profile was
+        locked (#1050 review; the watcher's, #1059). The folder is still made
+        0500 before that error, as after a lock. Everyone else reads it as
+        before.
         """
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         deadline = time.monotonic() + wait
@@ -1346,10 +1372,12 @@ def _left_by_protection(path: Path, staging: Path) -> None:
     the folder at the staging path is not a protection's (left under a file system once it was unmounted, made by a
     restore, a sync tool or a script), or it is an older one beside a plain profile restored from a newer backup, and
     the undo would delete P and put that folder in its place. Nor is an empty P of another user's (round 2): the mount
-    point is the launcher user's, and the undo deleted P.vault before it failed on that P. UnsafeStaging
-    ("staging-refused"), for the person to move
-    the entry away and keep it; P and the entry are left as they are. Also a session that an engine wrote into a P the
-    stop left absent or empty (#1033): no longer deleted once that engine is gone, refused as the rest.
+    point is the launcher user's, and the undo deleted P.vault before it failed on that P. UnsafeStaging, and P and the
+    entry are left as they are: "staging-refused" for a P that holds files, for the person to move the entry away and
+    keep it; "profile-folder-refused" (#1192), with what P is ("a file", "a link", "a folder of another user's"), for a
+    P that is itself what is wrong, where moving the entry away fixes nothing: through a link at P, `nulavio run` would
+    then open the folder it leads to. Also a session that an engine wrote into a P the stop left absent or empty
+    (#1033): no longer deleted once that engine is gone, refused as the rest.
 
     A P that cannot be looked up or listed is "storage-failed", never taken for an empty one. Read with lstat, so a
     link is seen as one (the undo's walk made the folder it leads to 0700 throughout, before its rename failed).
@@ -1362,9 +1390,9 @@ def _left_by_protection(path: Path, staging: Path) -> None:
     except OSError as exc:
         raise StorageError("storage-failed", f"{path.name} cannot be looked up ({type(exc).__name__})") from None
     if not stat.S_ISDIR(st.st_mode):  # a link too: lstat
-        raise UnsafeStaging("a folder, while a file or a link is at the profile's own folder", staging)
+        raise UnsafeStaging("a link" if stat.S_ISLNK(st.st_mode) else "a file", staging, profile_folder=True)
     if st.st_uid != os.getuid():  # the mount point is the launcher user's: Container.init() makes it (round 2)
-        raise UnsafeStaging("a folder, while the profile's own folder is another user's", staging)
+        raise UnsafeStaging("a folder of another user's", staging, profile_folder=True)
     try:
         with os.scandir(path) as entries:
             empty = next(entries, None) is None
@@ -1402,8 +1430,9 @@ def recover_interrupted(path: Path) -> str | None:
     look-up that fails for another reason than "not there" (EIO) is refused too, never taken for nothing there.
 
     Nor is it undone over a P that no interrupted protection can have left (#1131, _left_by_protection): with no volume
-    of the protection's at P, a P that holds files, or a file or a link there, is refused ("staging-refused") once the
-    mount table and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
+    of the protection's at P, a P that holds files is refused ("staging-refused"), and a file, a link or an empty folder
+    of another user's there is refused with words that name P ("profile-folder-refused", #1192), once the mount table
+    and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
     is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review), once the
     engine's lock is read: an engine on P is "in-use" first, as on main (round 3).
     """

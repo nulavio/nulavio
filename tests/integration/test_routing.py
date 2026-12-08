@@ -569,6 +569,58 @@ class RoutingTest(unittest.TestCase):
         self.assertFalse(shown, "a tab the person moved was credited to the rule")
         self.assertEqual(self.hits("/page/moved-to-rule"), 1, "the moved tab was requested more than once")
 
+    def test_06d_a_routed_link_before_the_windows_start_up_is_not_replaced_by_its_first_page(self):
+        """#1377: a routed link that the remote service delivers while the window that gets it has not finished its
+        delayed start-up (a profile's engine that another launch started, test_profiles.py test_07b). The engine opened
+        it at once as a new selected tab, and that start-up then loaded the window's first page into that tab: the
+        window was left with ['about:blank', <first page>] and the link was lost. Delivered here at a fixed point: the
+        new window's "browser-window-before-show", when the engine already tracks it as its top window and its delayed
+        start-up has not begun. The command line goes through Nulavio's handler and then the browser's, in the order
+        the engine's command-line runner calls them."""
+        url = self.local("/page/before-start-up")
+        deliver = (
+            "const tracker = ChromeUtils.importESModule('resource:///modules/BrowserWindowTracker.sys.mjs')"
+            ".BrowserWindowTracker;"
+            "let win = null;"
+            "const seen = {};"
+            "const delivered = new Promise((resolve, reject) => {"
+            "  const onShow = subject => {"
+            "    if (subject !== win) { return; }"
+            "    Services.obs.removeObserver(onShow, 'browser-window-before-show');"
+            "    try {"
+            "      seen.top = tracker.getTopWindow({private: false}) === subject;"
+            "      seen.started = subject.gBrowserInit.delayedStartupFinished;"
+            "      const cmdLine = Cu.createCommandLine(args[0], null, Ci.nsICommandLine.STATE_REMOTE_AUTO);"
+            "      for (const contract of ['@nulavio.net/routing-command-line-handler;1', '@mozilla.org/browser/clh;1',"
+            "                              '@mozilla.org/browser/final-clh;1']) {"
+            "        Cc[contract].getService(Ci.nsICommandLineHandler).handle(cmdLine);"
+            "      }"
+            "      resolve();"
+            "    } catch (e) { reject(e); }"
+            "  };"
+            "  Services.obs.addObserver(onShow, 'browser-window-before-show');"
+            "});"
+            "win = OpenBrowserWindow();"
+            "window.nulavioTest1377 = win;"
+            "await delivered;"
+            "await win.delayedStartupPromise;"
+            "return seen;"
+        )
+        tabs = "return window.nulavioTest1377.gBrowser.browsers.map(b => b.currentURI.spec);"
+        try:
+            seen = self.call(deliver, ["--nulavio-routed", "--nulavio-route-by", "explicit", "-new-tab", url])
+            # The order this test is about: the window is the engine's top window, its delayed start-up not done.
+            self.assertEqual(seen, {"top": True, "started": False}, "not delivered before the window's delayed start-up")
+
+            def settled() -> bool:  # the window's first page in its first tab, the link in a tab of its own
+                now = self.m.chrome(tabs)
+                return len(now) == 2 and now[0] not in ("about:blank", url) and now[1] == url
+
+            self.assertTrue(harness.wait_until(settled, timeout=30), self.m.chrome(tabs))
+            self.assertEqual(self.hits("/page/before-start-up"), 1, "the link was requested more than once")
+        finally:
+            self.m.chrome("window.nulavioTest1377?.close(); delete window.nulavioTest1377;")
+
     def test_07_routing_off_opens_links_where_they_arrive(self):
         self.call("await R.setEnabled(false);")
         try:

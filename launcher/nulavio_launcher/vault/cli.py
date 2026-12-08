@@ -55,10 +55,21 @@ MESSAGES = {
     # never unmounting alone: #1121 review), and for an interrupted protection, or when the person does not know (round
     # 3), say to move nothing and point to the docs, which say to leave everything in place and ask for help. "Not
     # recognized as", never "is not": a folder refused beside a P that holds files may hold this profile's files.
+    # #1163: {steps} (STAGING_STEPS) puts unmounting before the move for an entry the launcher read as mounted (a mount
+    # point cannot be renamed while mounted, EBUSY), and says nothing of mounts for one it read as not mounted; "try
+    # again" promises no profile that opens, and "everything", never "both", presumes no profile's folder beside it (a
+    # link that leads nowhere there, with no P).
     "staging-refused": "nothing was deleted: {entry} is {what}, so it was not recognized as this profile's files set "
-    "aside by a protection, and Nulavio left both as they are. If no protection of this profile was interrupted, move "
-    "{entry} away, keep it, and try again (if something is mounted there, unmount it first). If one was, or you do not "
-    'know, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
+    "aside by a protection, and Nulavio left everything as it is. If no protection of this profile was interrupted, "
+    '{steps}. If one was, or you do not know, move nothing and see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
+    # A folder there refused because the profile's own folder is a file, a link or another user's empty folder, which no
+    # protection leaves (storage.UnsafeStaging `profile_folder`, #1192): moving the entry away fixes nothing there (P
+    # still cannot be opened; through a link `nulavio run` then opened the folder it leads to), so these words name P
+    # and what it is, and give no step but to move nothing and see the docs, which say to ask for help.
+    "profile-folder-refused": "nothing was deleted: the profile's own folder {folder} is {what}, which no protection "
+    "leaves there, so {entry} beside it was not taken for this profile's files set aside by a protection, and Nulavio "
+    "left everything as it is. Moving {entry} away does not fix {folder}: move nothing, and "
+    'see "An interrupted protection" in Nulavio\'s Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection)',
     # A folder there whose records match this profile's protection, beside a protected copy that cannot be shown to be
     # complete (storage.UnsafeStaging `recognized`, #1181): it may hold the only copy that opens, so these words never
     # say it was not recognized, nor to move it away.
@@ -144,12 +155,24 @@ def _err(message: str) -> None:
 
 
 # The codes of an entry refused at P.plaintext-migrating, said with that entry (storage.UnsafeStaging).
-STAGING_CODES = frozenset({"staging-refused", "staging-unproven"})
+STAGING_CODES = frozenset({"staging-refused", "staging-unproven", "profile-folder-refused"})
+
+# The steps of "staging-refused" for an entry no interrupted protection left (#1163): unmounting first for an entry the
+# launcher read as mounted, never after the move nor alone (#1121 review); nothing about mounts for any other.
+STAGING_STEPS = {
+    "a mounted file system": "first unmount {entry}; then move it away, keep it, and try again",
+    None: "move {entry} away, keep it, and try again",
+}
 
 
 def staging_refused(entry: str | Path, what: str, code: str = "staging-refused") -> str:
-    """MESSAGES[code] for that entry, as bash reads it back, in one line (#1069, #1140)."""
-    return MESSAGES[code].format(entry=_pasted(entry), what=what)
+    """MESSAGES[code] for that entry, as bash reads it back, in one line (#1069, #1140). The profile's own folder is
+    named beside it as the entry's name without .plaintext-migrating, as storage makes the entry's name (#1192)."""
+    entry = Path(entry)
+    pasted = _pasted(entry)
+    folder = _pasted(entry.with_name(entry.name.removesuffix(".plaintext-migrating")))
+    steps = STAGING_STEPS.get(what, STAGING_STEPS[None]).format(entry=pasted)
+    return MESSAGES[code].format(entry=pasted, what=what, folder=folder, steps=steps)
 
 
 def _as_text(path: str) -> str:

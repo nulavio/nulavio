@@ -677,7 +677,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     report = _err
     if getattr(args, "ai_cmd", None) == "serve":
-        from .ai.log import log
+        from .ai.log import capture_uncaught, log
+
+        capture_uncaught()  # a traceback or a warning never waits for that pipe either, until the process ends (#1045)
 
         def report(message: str) -> None:  # a stderr pipe its client leaves unread: the line never waits for it (#1035)
             log(f"nulavio: {message}")
