@@ -615,6 +615,12 @@ Object.assign(results, {
   staged_id_reused: await openIn(2, bank, { running: false, staged: true, settle: reused }),
   staged_deleted_finished: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), finished()) }),
   staged_open_exits_deleted: await openIn(2, bank, { staged: true, settle: deleted, engine: "running", running: false, exitOnSend: true }),
+  // #1062 (#1066 review, round 3): deleted, or its id given to a new profile, while `status` ran, and `status` failed:
+  // settledForLaunch() answers null, and that is no reason to say "migrating" for a profile that is gone.
+  staged_deleted_refused: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), refused()) }),
+  staged_id_reused_refused: await openIn(2, bank, { staged: true, settle: () => (profiles.set(2, { id: 2, path: "/profiles/new" }), refused()) }),
+  // The group's list cannot be read after that refusal: nothing confirms the profile is gone, and it stays "migrating".
+  staged_refused_lookup_fails: await openIn(2, bank, { staged: true, settle: () => ((state.lookupFails = true), refused()) }),
 });
 // The same through a rule (the address bar's navigation to bank.example): its launch, or the unlock page.
 results.rule = {
@@ -637,6 +643,8 @@ results.rule = {
   staged_deleted: await routed({ running: false, staged: true, settle: deleted }),
   staged_id_reused: await routed({ running: false, staged: true, settle: reused }),
   staged_deleted_finished: await routed({ staged: true, settle: () => (profiles.delete(2), finished()) }),
+  staged_deleted_refused: await routed({ staged: true, settle: () => (profiles.delete(2), refused()) }),
+  staged_id_reused_refused: await routed({ staged: true, settle: () => (profiles.set(2, { id: 2, path: "/profiles/new" }), refused()) }),
 };
 /**
  * A command line from another app with these links, received by this running instance (handleCommandLine), while the

@@ -6498,6 +6498,98 @@ class WorkspaceTest(Home):
         self.assertEqual((folder / "user.js").read_text(), user_pref)
         self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
 
+    def quitting(self, target: ProfileTarget, shutdown: float, gate: threading.Event | None = None):
+        """The target's engine quits by itself, slowly (#1343): its connection has closed, and its process exits once a
+        wait gives it `shutdown` seconds; a shorter wait times out at once, and nothing sleeps. With `gate`, the long
+        enough wait returns only once the gate is set. Returns the engine (its waits and the signals sent to its group
+        are kept; a signal ends it) and an event set when the long enough wait starts. The profile counts as in use
+        while the engine runs, as its lock file says."""
+        from nulavio_launcher import profile
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        engine = SimpleNamespace(pid=4_000_000, returncode=None, waits=[], signals=[])
+        waiting = threading.Event()
+
+        def wait(timeout=None):
+            engine.waits.append(timeout)
+            if engine.returncode is None:
+                if timeout is not None and timeout < shutdown:
+                    raise subprocess.TimeoutExpired("nulavio", timeout)
+                waiting.set()
+                if gate is not None:
+                    gate.wait(10)
+                engine.returncode = 0
+            return engine.returncode
+
+        def killpg(pid, sig):
+            self.assertEqual(pid, engine.pid)
+            engine.signals.append(sig)
+            engine.returncode = -sig
+
+        engine.wait, engine.poll = wait, lambda: engine.returncode
+        self.enterContext(mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg))
+        self.enterContext(mock.patch.object(profile.Profile, "running_pid", lambda _self, strict=False: (
+            engine.pid if engine.returncode is None else None)))  # fmt: skip
+        target.process = engine
+        target.bidi.disconnected = True
+        return engine, waiting
+
+    def test_a_profile_engine_that_quits_by_itself_gets_the_time_a_clean_shutdown_takes(self):
+        """#1343: the profile's last window closed, and its engine takes 40 s to quit, as a clean Gecko shutdown may (up
+        to 60 s and 10 s per phase). The Bridge's reap at the next call waits for it, then takes the temporary prefs out.
+        Before, it sent SIGTERM after 10 s and SIGKILL 5 s later, while the engine may still have been writing the
+        profile."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        engine, _ = self.quitting(targets[0], shutdown=40)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
+    def test_the_end_waits_for_a_profile_engine_that_quits_by_itself(self):
+        """#1343 with #864: the session ends while the reap at the start of a call waits for a profile's engine that
+        quits by itself. end() returns only once that engine has exited by itself and its temporary prefs are out."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        engine, waiting = self.quitting(targets[0], shutdown=40, gate=gate)
+        worker, _ = DisconnectTest.call_aside(bridge, "tabs_list", {})
+        self.assertTrue(waiting.wait(5), "the reap did not wait for the engine to quit")
+        ender = threading.Thread(target=bridge.end, daemon=True)
+        ender.start()
+        ender.join(0.5)
+        self.assertTrue(ender.is_alive(), "end() returned while the engine was still quitting")
+        self.assertIn(TEMPORARY, (folder / "user.js").read_text())
+        gate.set()
+        ender.join(5)
+        worker.join(5)
+        self.assertFalse(ender.is_alive())
+        self.assertFalse(worker.is_alive())
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertFalse((folder / "user.js").exists(), "the temporary prefs stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
+
+    def test_closing_the_session_gives_a_profile_engine_that_quits_by_itself_its_time(self):
+        """#1343: the session closes before a call saw that the profile's engine quits by itself. close() gives it the
+        same time as the reap, then takes the temporary prefs out."""
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        engine, _ = self.quitting(targets[0], shutdown=40)
+        bridge.close()
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([], [70], 0))
+        self.assertFalse((folder / "user.js").exists(), "the temporary prefs stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
+
     def test_a_profile_another_engine_took_over_is_left_to_it(self):
         """#640: the agent's engine ended and another one started in the profile before the Bridge saw it (`nulavio run
         --allow-weakened`, another Firefox). stop() leaves that engine's files as they are, user.js too: the next agent
@@ -9108,6 +9200,42 @@ class DisconnectTest(Home):
                 self.assertIsNone(ws.process)
                 if connected is not None:
                     connected.ws.close.assert_called_once_with()
+
+    def test_an_engine_of_the_users_profile_that_quits_by_itself_gets_the_time_a_clean_shutdown_takes(self):
+        """stop_engine() in one of the user's profiles: an engine whose connection closed before the stop (it quits by
+        itself, its last window closed, #640) gets 70 s, Gecko's own bound on a shutdown phase, before SIGTERM; before,
+        it got 10 s and SIGKILL 5 s later, while it may still have been writing the profile (#1343). The other stops keep
+        their bounds: an engine asked to close gets 10 s, one still coming up is sent SIGTERM at once, and one that
+        already ended is sent nothing."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        for case, connection, returncode, expected in (
+            ("quitting", "closed", None, ([signal.SIGTERM], [70, 5])),
+            ("asked", "open", None, ([], [10])),
+            ("coming-up", None, None, ([signal.SIGTERM], [0, 5])),
+            ("ended", None, 1, ([], [0])),
+            ("quit", "closed", 0, ([], [70])),
+        ):
+            with self.subTest(case):
+                folder = self.home / "profiles" / case
+                folder.mkdir(parents=True)
+                target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl", engine=mock.Mock())
+                engine = target.process = self.FakeEngine(4_000_000)
+                engine.returncode = returncode
+                if connection == "open":
+                    target.bidi = mock.Mock(**{"command.side_effect": lambda *_a, engine=engine, **_k: engine.close()})
+                elif connection == "closed":  # as Bidi.command does then: it raises before it sends anything
+                    target.bidi = mock.Mock(disconnected=True, **{"command.side_effect": bidi_mod.BidiError("disconnected")})
+
+                def killpg(pid, sig, engine=engine):
+                    self.assertEqual(pid, engine.pid)
+                    engine.signals.append(sig)
+                    engine.returncode = -sig
+
+                with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
+                    target.stop_engine()
+                self.assertEqual((engine.signals, engine.waits), expected)
+                self.assertIsNone(target.process)
 
     def test_serve_waits_for_a_call_that_cleans_up_after_the_end(self):
         """A call still running after the server's wait sees the end (Bridge.end) and cleans up what it started: serve()
