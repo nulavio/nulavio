@@ -47,6 +47,12 @@ const service = {
   // profile (#1093): in the cases that say when that engine answers (answersAfter), it does so as execProcess's.
   launchInstance(profile, urls) {
     state.launched.push({ id: profile.id, urls });
+    if (state.stalling) {
+      // Its own send first (Firefox 161's launchInstance asks a running instance through the remote service before
+      // it starts one): an engine that holds the bus name and does not answer holds the Shell until D-Bus gives up.
+      state.blocked.push(clock.now);
+      clock.now += STALL_MS;
+    }
     if (state.answersAfter !== null && !state.running && !state.up && state.booting === null) {
       state.booting = state.answersAfter;
     }
@@ -534,7 +540,60 @@ const cases = {
   switch_while_starting_deleted: () =>
     together({ running: false, deletes: null }, [moveTab, switchTo], { between: 0, steps: [16000] }),
   moved_twice_slow_bus: () => together({ running: false, answersAfter: 2, failMs: 300 }, [moveTab, moveTab], { steps: [5000] }),
+  // #1093 review, round 2: the mark a slow send leaves (STALL_FACTOR) outlived the engine that did not answer. Kept
+  // last: the module's marks are not reset between cases, and each of these ends past any it left.
+  // That engine went away; a launch found nothing at the name at once and started a healthy one; a second launch
+  // stayed quiet for the old mark and was told "waited" at the 15 s deadline, its engine having answered long before.
+  stalled_then_healthy: () =>
+    afterStall(async () => {
+      Object.assign(state, { stalls: false, stalling: false, answersAfter: 2, booting: null, up: false });
+      const c = begin(["--c"]);
+      await tick(0);
+      return [c, begin(["--d"])];
+    }),
+  // That engine answers again, and its window from the menus (through the engine's own launchInstance, held as a start
+  // in flight) reaches it: a tab moved there meanwhile is sent there, not held until the deadline.
+  stalled_then_window: () =>
+    afterStall(async () => {
+      Object.assign(state, { stalls: false, stalling: false, running: true });
+      profileWindow();
+      await tick(0);
+      return [begin(["--moved"])];
+    }),
+  // It still does not answer: its window's launchInstance blocks on its own send and starts another engine, and the
+  // tab moved there meanwhile sends nothing more to it.
+  stalled_window_still_stalls: () =>
+    afterStall(async () => {
+      profileWindow();
+      await tick(0);
+      return [begin(["--moved"])];
+    }),
 };
+
+/** sendOrStart(PROFILE, args) begun now: what it answered, and how long after it began (the Shell's clock). */
+function begin(args) {
+  const began = clock.now;
+  const record = { args, answer: null, after: null };
+  NulavioProfiles.sendOrStart(PROFILE, args).then(answer => Object.assign(record, { answer, after: clock.now - began }));
+  return record;
+}
+
+// An engine started on the profile that holds its bus name and never answers: a launch starts it, a second one's send
+// blocks for D-Bus's timeout (the mark) and it waits until the deadline. Then `then` changes the engine and begins the
+// launches the case looks at; the clock moves on 20 s, then far past any mark.
+async function afterStall(then) {
+  prepare({ running: false, stalls: true });
+  const a = begin(["--a"]);
+  await tick(0);
+  const stalled = [a, begin(["--b"])];
+  await tick(1000);
+  const looked = await then();
+  await tick(20000);
+  const { sent, started, launched, blocked, logged } = state;
+  const result = { stalled, looked, sent, started: started.length, launched: launched.length, blocked, logged };
+  await tick(200000);
+  return structuredClone(result);
+}
 
 const results = {};
 const wallClock = Date.now;

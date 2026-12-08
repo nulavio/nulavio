@@ -441,6 +441,31 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assertEqual((case["started_at"], len(case["started"]), case["blocked"]), ([1, 1], 1, []), case)
         self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
 
+    def test_the_mark_of_an_engine_that_did_not_answer_does_not_outlive_it(self):
+        """#1093 review, round 2: a send that failed slowly (an engine holding the bus name and not answering) kept every
+        launch quiet while a start was in flight for four times as long, also once that engine was gone: a launch that
+        then found nothing at the name started a healthy engine, and a second one sent nothing to it and was told
+        "waited" at the 15 s deadline. A send that fails at once (nothing at the name) ends the mark."""
+        case = self.cases["stalled_then_healthy"]
+        self.assertEqual([(r["answer"], r["after"]) for r in case["stalled"]], [("started", 0), ("waited", 25000)], case)
+        self.assertEqual([(r["answer"], r["after"]) for r in case["looked"]], [("started", 0), ("delivered", 500)], case)
+        self.assertEqual(([s["args"] for s in case["sent"]], case["started"]), ([["--d"]], 2), case)
+        self.assertEqual((len(case["blocked"]), case["logged"]), (1, []), case)
+
+    def test_a_window_that_reaches_its_engine_ends_the_mark_and_one_that_blocks_keeps_it(self):
+        """The same mark, that engine answering again: its window from the menus goes through the engine's own
+        launchInstance, which sends to it first, and is held as a start in flight. A tab moved there meanwhile was held
+        until the deadline. That launchInstance returning at once met nothing that does not answer, so the tab is sent
+        now; when it blocked on its own send, the mark stays and the tab sends nothing more to that engine."""
+        case = self.cases["stalled_then_window"]
+        self.assertEqual([(r["answer"], r["after"]) for r in case["looked"]], [("delivered", 0)], case)
+        self.assertEqual([s["args"] for s in case["sent"]], [["--moved"]], case)
+        self.assertEqual((case["launched"], case["started"], len(case["blocked"])), (1, 1, 1), case)
+        case = self.cases["stalled_window_still_stalls"]
+        self.assertEqual([(r["answer"], r["after"]) for r in case["looked"]], [("waited", 15000)], case)
+        self.assertEqual(case["sent"], [], case)
+        self.assertEqual((case["launched"], len(case["blocked"])), (1, 2), case)  # the second send, and the window's own
+
     def test_a_window_of_a_running_profile_holds_nothing_once_it_answers(self):
         case = self.cases["moved_after_window_running"]
         self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
