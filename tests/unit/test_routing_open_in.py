@@ -216,6 +216,16 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
                 self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], False, "invalid-profile"), case)
                 self.assert_nothing_sent(case)
 
+    def test_a_profile_deleted_while_a_failed_settle_ran_is_gone_not_migrating(self):
+        """#1062 (#1066 review, round 3): deleted, or its id given to a new profile, while the helper's `status` ran, and
+        `status` failed: settledForLaunch() answers null, and openIn failed with "migrating" (the protection could not
+        be settled) for a profile that is gone. The profile is read again on that refusal too: "invalid-profile"."""
+        for name in ("staged_deleted_refused", "staged_id_reused_refused"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], True, "invalid-profile"), case)
+                self.assert_nothing_sent(case)
+
 
 @requires_node
 class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
@@ -282,6 +292,16 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), (["status"], False), case)
+                self.assert_held(case)
+                self.assertEqual(case["why"], ["missing"], case)
+
+    def test_a_profile_deleted_while_a_failed_settle_ran_holds_the_link_as_missing(self):
+        """#1062 (#1066 review, round 3): held as "launch" (could not be opened) when `status` failed for a profile
+        deleted meanwhile; as "missing" now, as when `status` settled it."""
+        for name in ("staged_deleted_refused", "staged_id_reused_refused"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
                 self.assert_held(case)
                 self.assertEqual(case["why"], ["missing"], case)
 

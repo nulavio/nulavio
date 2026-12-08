@@ -209,7 +209,8 @@ async function render() {
   if (!profile.encrypted || !profile.locked) {
     byId("headline").textContent = t("vaultNotLockedHeadline", [profile.name]);
     byId("explain").textContent = t("vaultNotLocked");
-    // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043).
+    // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043),
+    // and with "locked" for a profile locked since this was shown, whose methods the page then shows (#1062).
     const open = () =>
       (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId)).then(
         closeSoon,
@@ -221,6 +222,8 @@ async function render() {
     setState("not-locked");
     return;
   }
+  // Its own headline: read again after "Open" was refused as locked (#1062), the "not locked" one is no longer true.
+  byId("headline").textContent = t("vaultLockedHeadline");
   byId("explain").textContent = url ? t("vaultExplainLink", [profile.name, url.host]) : t("vaultExplain", [profile.name]);
   const kinds = new Set(profile.methods.map(m => m.method));
   byId("password-form").hidden = !kinds.has("password");
@@ -270,14 +273,34 @@ byId("phone-cancel").addEventListener("click", () => {
 const UNAVAILABLE = new Set(["tools-missing", "storage-unavailable", "helper-failed"]);
 
 const isGone = e => String(e?.message ?? e) === "not-found";
+// "Open" was refused because the profile was locked after the page showed it as not locked (#1062).
+const isLocked = e => String(e?.message ?? e) === "locked";
 // The held link's send refused its profile: deleted, or its id now names a new one (#1105).
 const isRefused = e => String(e?.message ?? e) === "invalid-profile";
 
 /** The words for a failure after the page loaded. `not-found` is the profile or one of its ways to unlock, and the
     code does not say which: the page is read again, and what it finds says. The profile is gone: the page says what
     it says on load and leaves nothing to type into. A way is gone: the page now shows what is left (#547). A send
-    the profile was refused for is read again the same way, so a profile that is gone leaves no "Open" to retry. */
+    the profile was refused for is read again the same way, so a profile that is gone leaves no "Open" to retry. A send
+    refused as "locked" is read again too: the page shows the locked state with its unlock methods, as it does on load,
+    without a reload (#1062), and says the refusal only while the profile still reads as not locked. */
 async function showFailure(e, state = "error") {
+  if (isLocked(e)) {
+    const failed = await render().then(
+      () => null,
+      again => again
+    );
+    if (failed) {
+      if (isGone(failed)) {
+        unreadable(failed);
+      } else {
+        setState(state, errorText(failed), "error", failed);
+      }
+    } else if (!profile.encrypted || !profile.locked) {
+      setState(state, errorText(e), "error", e);
+    }
+    return;
+  }
   if (!isGone(e) && !isRefused(e)) {
     setState(state, errorText(e), "error", e);
     return;
