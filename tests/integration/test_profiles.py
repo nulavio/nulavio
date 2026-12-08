@@ -12,6 +12,7 @@ be deleted.
 from __future__ import annotations
 
 import json
+import signal
 import sys
 import time
 import unittest
@@ -260,7 +261,9 @@ class ProfilesTest(unittest.TestCase):
         second is certain to find the first one's engine still starting. One engine is started, and the second
         launch's command line reaches it once it answers (before, each found no engine answering and each started
         one). The Shell holds a start for 15 s at most: an engine slower than that to answer may still get a second
-        one beside it (ADR 0003), so then only that the second start waited for the hold is checked."""
+        one beside it, the profile lock deciding between them and what becomes of the second launch's command line
+        unobserved (ADR 0003). So then only what ADR 0003 says is checked: no more than that second start, and not
+        before the hold has passed."""
         path = self.path_of(self.work)
         self.assertEqual(self.session.processes_for(path), [])
         url = self.server.url("/page/one-start")
@@ -285,6 +288,7 @@ class ProfilesTest(unittest.TestCase):
             url,
         )
         other = None
+        answered = False
 
         def seen() -> dict:
             return self.profiles("return SPS.nulavioTest1093;")
@@ -302,24 +306,33 @@ class ProfilesTest(unittest.TestCase):
             starts = [at for at, argv in record["started"] if str(path) in argv]
             delivered = [at for at, to, argv in record["delivered"] if to == str(path) and mine(argv)]
             self.assertTrue(starts, record)
+            self.assertLessEqual(len(starts), 2, record)  # the hold's, and one after it at most
             self.assertTrue(all(at - starts[0] >= 14000 for at in starts[1:]), f"a second start within the hold: {record}")
-            if delivered and delivered[0] - starts[0] < 14000:
+            # The engine answered within the hold: one start, and the second launch reached it.
+            answered = bool(delivered) and delivered[0] - starts[0] < 14000
+            if answered:
                 self.assertEqual(len(starts), 1, record)
                 self.assertEqual(len(delivered), 1, record)
             other = harness.GeckoProfileSession.connect(path, timeout=90)
-            tabs = (
-                "return [...Services.wm.getEnumerator('navigator:browser')]"
-                ".flatMap(w => w.gBrowser.tabs.map(t => t.linkedBrowser.currentURI.spec));"
-            )
-            self.assertTrue(harness.wait_until(lambda: url in other.chrome(tabs), timeout=30), other.chrome(tabs))
-            if len(starts) == 1:
+            if answered:
+                tabs = (
+                    "return [...Services.wm.getEnumerator('navigator:browser')]"
+                    ".flatMap(w => w.gBrowser.tabs.map(t => t.linkedBrowser.currentURI.spec));"
+                )
+                self.assertTrue(harness.wait_until(lambda: url in other.chrome(tabs), timeout=30), other.chrome(tabs))
                 self.assertEqual(len(self.session.processes_for(path)), 1)
         finally:
             self.profiles("delete SPS.execProcess; delete SPS.sendCommandLine; delete SPS.nulavioTest1093;")
-            if other is not None:
+            if other is not None and answered:
                 self.close_instance(other, path)
             else:
-                harness.wait_until(lambda: not self.session.processes_for(path), timeout=30)
+                # Slower than the hold, or not reached: a second engine may be left on the profile's lock, which the
+                # limit allows; it is stopped here so the tests after this one find the profile closed.
+                if other is not None:
+                    other.quit()
+                if not harness.wait_until(lambda: not self.session.processes_for(path), timeout=30):
+                    harness.signal_checked(self.session.processes_for(path), signal.SIGKILL, self.session.is_session_process)
+                    harness.wait_until(lambda: not self.session.processes_for(path), timeout=30)
 
     def test_08_settings_page_edits_and_deletes_with_confirmation(self):
         research = self.profiles("return P.create({templateId: 'research', name: 'Pesquisa'});")
