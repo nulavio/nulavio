@@ -1036,7 +1036,7 @@ class AiBridgeTest(unittest.TestCase):
         url = f"http://127.0.0.4:{self.serve('127.0.0.4', Local)}/asked"
 
         class Once(registry.Approver):
-            def ask(self, agent, capability, target, place="", cancel=None):
+            def ask(self, agent, capability, target, place="", cancel=None, key_sha256=None):
                 return "once"
 
         agent, _ = self.agent("autonomous", local=False)
