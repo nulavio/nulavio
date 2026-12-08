@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+import settings_page
 
 MODULE = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioWhatsNew.sys.mjs").NulavioWhatsNew'
 TEXT = {"summary": "An update of the alpha.", "new": ["One new thing."], "fixed": ["One fix.", "Another fix."]}
@@ -274,9 +275,12 @@ class WhatsNewBrowserTest(unittest.TestCase):
             self.assertEqual(page["scripts"], 0)
             self.assertTrue(page["notice"])
             self.assertRegex(page["history"], r"^https://nulavio\.net/(novidades|en/whats-new)/$")
+            # For the review: the page in the light and the dark theme, then with the switch off (NULAVIO_TEST_ARTIFACTS).
+            settings_page.shoot(self.m, self.shots, "reader")
             # The switch here is the setting.
             self.m.execute("document.getElementById('notice').click();")
             self.assertTrue(harness.wait_until(lambda: not self.notice_on(), 10))
+            settings_page.shoot(self.m, self.shots, "reader-switch-off")
             self.assertEqual(self.w("return window.__nvRequests;"), [], "reading and deciding fetch nothing")
         finally:
             self.w("Services.obs.removeObserver(window.__nvObserver, 'http-on-modify-request');")
