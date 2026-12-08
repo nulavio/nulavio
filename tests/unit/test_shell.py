@@ -1648,6 +1648,95 @@ class LookalikeContinueFocusTest(unittest.TestCase):
         self.assertEqual((case["focused"], case["level"]), ("go-real", "error"), case)
 
 
+@requires_node
+class RequestPageRemovedTest(unittest.TestCase):
+    """#863: an open permission request page notices that the bridge removed its request (the call that asked
+    ended) and shows it as expired, with no answer left to press. Run under Node against a stand-in document on a
+    clock the driver moves (tests/lib/ai_request_page_driver.mjs); the real engine runs the page in
+    tests/integration/test_ai_ui.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        driver = ROOT / "tests" / "lib" / "ai_request_page_driver.mjs"
+        with tempfile.TemporaryDirectory() as tmp:
+            # A copy in a package that says its files are ES modules, as LookalikeFocusTest's is.
+            root = Path(tmp)
+            (root / "package.json").write_text('{"type": "module"}\n')
+            for part in ("ai", "lib"):
+                shutil.copytree(SHELL / part, root / part)
+            (root / "modules").mkdir()
+            shutil.copy2(SHELL / "modules" / "NulavioAvatars.sys.mjs", root / "modules")  # ui.js imports it
+            page = root / "ai" / "request.js"
+            done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
+        cls.out = json.loads(done.stdout)
+
+    def test_a_removed_request_turns_the_page_to_expired_without_a_click(self):
+        case = self.out["removed"]
+        self.assertEqual(case["asking"]["state"], "asking")
+        for when in ("soon", "later"):
+            with self.subTest(when):
+                seen = case[when]
+                self.assertEqual((seen["state"], seen["level"], seen["status"]), ("expired", "warn", "aiRequestExpired"), seen)
+                self.assertEqual(seen["answers"], 0)
+                self.assertTrue(seen["expiresHidden"] and seen["onlyIfHidden"], seen)
+                for name, button in seen["buttons"].items():
+                    self.assertEqual(button, {"hidden": True, "disabled": True}, name)
+
+    def test_allow_is_not_armed_again_after_the_request_went(self):
+        """Noticed before Allow's arming moment: the arming timer does not enable Allow afterwards."""
+        later = self.out["removed"]["later"]
+        self.assertTrue(later["buttons"]["once"]["disabled"] and later["buttons"]["session"]["disabled"], later)
+
+    def test_a_request_that_stays_keeps_its_page_asking(self):
+        case = self.out["kept"]
+        self.assertEqual((case["state"], case["everExpired"]), ("asking", False), case)
+        self.assertGreater(case["lookups"], 1, "the page looks again while it asks")
+        self.assertEqual(case["buttons"]["once"], {"hidden": False, "disabled": False}, "Allow is armed after its moment")
+
+    def test_an_answer_the_bridge_took_is_never_shown_as_expired(self):
+        case = self.out["answered"]
+        self.assertFalse(case["pending"]["everExpired"], case["pending"])
+        self.assertEqual(case["after"]["state"], "answered")
+        self.assertEqual(case["after"]["states"], ["asking", "answered"])
+
+    def test_another_failure_of_the_look_keeps_the_page_asking(self):
+        case = self.out["other_error"]
+        self.assertEqual((case["failing"]["state"], case["failing"]["everExpired"]), ("asking", False), case)
+        self.assertEqual(case["after"]["state"], "expired")
+
+
+@requires_node
+class RequestWatcherTest(unittest.TestCase):
+    """#850 and #863: the Shell's request watcher (NulavioAI.sys.mjs, its poll) opens no page for a request whose
+    time has passed or that cannot be read, and removes its files; a request that ends between the watcher's listing
+    and its claim leaves no marker and no page. Run under Node against an in-memory request folder
+    (tests/lib/ai_request_poll_driver.mjs)."""
+
+    @classmethod
+    def setUpClass(cls):
+        driver = ROOT / "tests" / "lib" / "ai_request_poll_driver.mjs"
+        module = (SHELL / "modules" / "NulavioAI.sys.mjs").as_uri()
+        done = subprocess.run(["node", str(driver), module], capture_output=True, text=True, timeout=60, check=True)
+        cls.out = json.loads(done.stdout)
+
+    def test_an_expired_request_left_behind_opens_no_page_and_is_removed(self):
+        self.assertEqual(self.out["expired"], {"opened": [], "left": []})
+
+    def test_an_unreadable_request_opens_no_page_and_is_removed(self):
+        self.assertEqual(self.out["unreadable"], {"opened": [], "left": []})
+
+    def test_a_waiting_request_is_opened_once_and_kept(self):
+        self.assertEqual(
+            self.out["live"], {"opened": ["dddddddddddddddd"], "left": ["dddddddddddddddd.json", "dddddddddddddddd.seen"]}
+        )
+
+    def test_a_request_removed_at_the_claim_leaves_no_marker_and_no_page(self):
+        self.assertEqual(self.out["removed_at_claim"], {"opened": [], "left": []})
+
+    def test_a_file_that_is_not_a_request_is_left_alone(self):
+        self.assertEqual(self.out["foreign"], {"opened": [], "left": ["notes.json"]})
+
+
 class LayoutModuleTest(unittest.TestCase):
     """D-UX2 and UX3E: safe new-profile Lateral adoption, P3-1 listener safety and P3-2 window swap."""
 

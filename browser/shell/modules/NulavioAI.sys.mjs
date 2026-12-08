@@ -395,27 +395,51 @@ class AI {
       if (!ID_RE.test(id) || this.#shown.has(id) || (await IOUtils.exists(PathUtils.join(dir, `${id}.seen`)))) {
         continue;
       }
-      if (await this.#placedByARun(path)) {
+      // A bridge gives up on a request no window took within a few seconds and removes it. One still here
+      // after its time was left by a bridge killed before its clean-up (#850), and one that cannot be read or
+      // says no time is no request either: neither gets a page, and their files go.
+      const body = await IOUtils.readJSON(path).catch(() => null);
+      const expires = Date.parse(body?.expires);
+      if (!Number.isFinite(expires) || expires <= Date.now()) {
+        await this.#forget(id);
+        continue;
+      }
+      if (await this.#placedByARun(path, body)) {
         continue; // the assistant's own task shows it, in its panel or its window (#onRunEvent)
       }
       // First Nulavio window to see it takes it; the bridge then waits for the answer.
       if (!(await this.#claim(id))) {
         continue; // another Nulavio instance took it
       }
+      if (!(await IOUtils.exists(path))) {
+        // The call that asked ended between the listing and the claim, and its bridge removed the request:
+        // the marker would stay for no one, and its page would only say it expired (#863).
+        await IOUtils.remove(PathUtils.join(dir, `${id}.seen`), { ignoreAbsent: true }).catch(console.error);
+        continue;
+      }
       this.#shown.add(id);
       this.#open(`ai/request.html?id=${id}`);
+    }
+  }
+
+  /** Remove a request's files, in the bridge's own order (registry._remove_request): the answer first and
+      once more at the end, so the tools' answer_request tells an answer that was taken from one left behind. */
+  async #forget(id) {
+    const dir = this.#requestsDir();
+    for (const suffix of [".answer", ".json", ".seen", ".answer"]) {
+      await IOUtils.remove(PathUtils.join(dir, `${id}${suffix}`), { ignoreAbsent: true }).catch(console.error);
     }
   }
 
   /** A request the assistant's running task is about to place itself (its event follows within moments).
       Only for a task of this browser, the assistant's own agent, and for a short while: after that the
       watcher shows it like any other, so a request is never left without a page. */
-  async #placedByARun(path) {
+  async #placedByARun(path, body) {
     const tasks = [...this.#runs.values()].filter(run => run.kind === "task" && run.state === "running");
     if (!tasks.length) {
       return false;
     }
-    const [body, info] = await Promise.all([IOUtils.readJSON(path).catch(() => null), IOUtils.stat(path).catch(() => null)]);
+    const info = await IOUtils.stat(path).catch(() => null);
     const young = info && Date.now() - info.lastModified < PLACE_GRACE_MS;
     return Boolean(young && body?.client === "nulavio-assistant" && tasks.some(run => run.agentId === body.agent_id));
   }
