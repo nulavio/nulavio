@@ -16,11 +16,11 @@ import sys
 
 from pathlib import Path
 
-from .. import profile
+from .. import log, profile
 from ..log import event as log_event
 from . import profiles, sodium
 from .core import Vault, VaultError, normalize_recovery_code, printable
-from .providers import Keyring, add_os_keyring, remove_os_keyring, take_back
+from .providers import Keyring, add_os_keyring, keyring_attributes, remove_os_keyring, take_back
 from .storage import REKEY, Container, StorageError, UnsafeStaging, encrypt_existing, rekey_space, tools_available
 
 PR_SET_DUMPABLE = 4
@@ -449,6 +449,9 @@ def _change(args) -> int:
         # Before anything changes: the volume must be there to record the change in (a locked
         # profile is mounted for that alone), or the old key file would open it again.
         with box.recording(vault) as record:
+            # Before the change: a computer login removed here has left the vault in memory, and is no key of the copy
+            # alone (vault.json holds it too); its key goes once, below (#1339 review).
+            only_in_backup = vault.keyring_only_in_backup()
             if args.vault_cmd == "add-password":
                 vault.add_password(new or "")
             elif args.vault_cmd == "new-recovery-code":
@@ -476,6 +479,7 @@ def _change(args) -> int:
             if removed is not None:
                 # Once the key file no longer holds it: an item the keyring keeps opens nothing, and is said (#968).
                 left = take_back(keyring(), removed)
+            _backup_keys_taken_back(vault, only_in_backup)
     finally:
         vault.lock()
     replaced = bool(code and vault.pending_recovery_code())
@@ -558,9 +562,12 @@ def _confirm_recovery_code(box, typed: str, shown: str) -> bool | None:
         if vault.tampered:
             raise VaultError("metadata-tampered")
         with box.recording(vault) as record:
+            only_in_backup = vault.keyring_only_in_backup()  # as in _change: before the change
             vault.confirm_recovery_code()
             vault.save()
-            return not _record(record)
+            recorded = not _record(record)
+            _backup_keys_taken_back(vault, only_in_backup)
+            return recorded
     except VaultError as exc:
         log_event("vault.recovery-code-not-confirmed", code=exc.code)
         return None
@@ -569,22 +576,42 @@ def _confirm_recovery_code(box, typed: str, shown: str) -> bool | None:
 
 
 def _taken_back(vault: Vault, attributes: dict[str, str], envelope_id: str) -> str | None:
-    """After a Vault.save() that raised, under the same state lock: the computer login's key taken back as after a
-    save, when no key file holds its envelope (#968 review, #1323), and take_back()'s code returned.
+    """After a Vault.save() that raised, or one that wrote the copy again without a key only it held (#1339), under
+    the same state lock: the computer login's key taken back as after a save, when no key file holds its envelope
+    (#968 review, #1323), and take_back()'s code returned.
 
     save() replaces vault.json.bak, then vault.json, then syncs their folder. Removing the method: a failure at that
     last step leaves both without the envelope, and its key opens nothing there; one earlier leaves it in vault.json,
     and its key is kept (the keyring is not asked). Adding it: a failure before vault.json.bak is replaced leaves both
     without the envelope, and the key just stored goes; one after leaves it in vault.json.bak or in both, and the key
-    stays, as the method may open the profile. A file that does not read as a key file may hold it."""
+    stays, as the method may open the profile. A file that does not read as a key file may hold it.
+
+    A key kept for vault.json.bak alone (vault.json read, without the envelope) opens the profile only through that
+    copy, which stands in for a damaged vault.json, and nothing else names it: vault.keyring-kept logs its envelope (a
+    random id, no secret). The next change saved here takes it back (_backup_keys_taken_back(), #1339)."""
     for path in (vault.path, vault.path.with_suffix(vault.path.suffix + ".bak")):
         try:
             held = envelope_id in [e["id"] for e in json.loads(path.read_text(encoding="utf-8"))["envelopes"]]
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             held = True
         if held:
+            if path != vault.path:
+                log.event("vault.keyring-kept", envelope=envelope_id)
             return None
     return take_back(keyring(), attributes)
+
+
+def _backup_keys_taken_back(vault: Vault, envelope_ids: list[str]) -> None:
+    """After a change to the unlock methods was saved and recorded, under the same state lock (Container.recording):
+    the computer-login keys that only vault.json.bak held before that save (Vault.keyring_only_in_backup(), asked
+    before the change, so a method it removes, which vault.json held too, is not one of them and its key goes once:
+    add-keyring's save failed between its two writes, logged then as vault.keyring-kept) open nothing once
+    the save has written the copy again without them. Each is taken back through _taken_back(), which reads both files
+    again first, or logged as vault.keyring-left with its envelope when the keyring keeps it (#1339). After the record,
+    as a removed method's key is, so the keyring (which may prompt) never delays it; a save that raised never gets
+    here, and takes nothing back."""
+    for envelope_id in envelope_ids:
+        _taken_back(vault, keyring_attributes(vault.profile_id, envelope_id), envelope_id)
 
 
 def _record(record) -> bool:
@@ -764,6 +791,7 @@ def api_request(request: dict) -> dict:
             result: dict = {"done": True}
             removed = made = None
             with box.recording(vault) as record:  # as in _change: the volume first, locked or not
+                only_in_backup = vault.keyring_only_in_backup()  # as in _change: before the change
                 if op == "new-recovery-code":
                     result["recovery_code"] = vault.replace_recovery_code()
                 elif op == "confirm-recovery-code":
@@ -796,6 +824,7 @@ def api_request(request: dict) -> dict:
                     left = take_back(keyring(), removed)
                     if left:
                         result["keyring_left"] = left
+                _backup_keys_taken_back(vault, only_in_backup)
         finally:
             vault.lock()
         return result
