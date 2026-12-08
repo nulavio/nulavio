@@ -610,18 +610,28 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         of its own ("staging-unproven"), whose words say to keep both folders. The pages word it in both languages, the
         unlock page offers the recovery guide for it as for "staging-refused", and a new key refused with it is said
         as refused before anything was made."""
+        # #1192: and a third, a folder there beside a profile folder that is a file, a link or another user's
+        # ("profile-folder-refused"), whose words name that folder: its own words, the guide, and a new key refused
+        # with it is refused before anything was made, as for the other two.
+        codes = ("staging-refused", "staging-unproven", "profile-folder-refused")
         for name in ("en", "pt_BR"):
             with self.subTest(locale=name):
                 messages = locale(name)
-                for key in ("err_staging_refused", "err_staging_unproven"):
-                    self.assertIn(key, messages)
+                for code in codes:
+                    self.assertIn(f"err_{code.replace('-', '_')}", messages)
         unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
-        self.assertIn('guide.hidden = !["staging-refused", "staging-unproven"].includes(error?.message ?? error);', unlock)
+        guided = '["staging-refused", "staging-unproven", "profile-folder-refused"]'
+        self.assertIn(f"guide.hidden = !{guided}.includes(error?.message ?? error);", unlock)
         methods = (SHELL / "vault" / "methods.js").read_text(encoding="utf-8")
         start = methods.index("const REFUSED_BEFORE")
         refused = methods[start : methods.index("]);", start)]
-        for code in ("staging-refused", "staging-unproven"):
+        for code in codes:
             self.assertIn(f'"{code}"', refused)
+        # The chooser's notice for it, and its headline among the words the chooser loads.
+        chooser = (SHELL / "chooser" / "chooser.mjs").read_text(encoding="utf-8")
+        ids = chooser[chooser.index("const IDS = [") :]
+        self.assertIn('"profile-folder-refused-headline"', ids[: ids.index("];")])
+        self.assertIn('e?.code === "profile-folder-refused"', chooser)
 
     def test_the_unlock_page_says_why_its_open_button_was_refused(self):
         """#1043 review, round 3: the "Open" button of a profile that is not locked only followed a success, so a
