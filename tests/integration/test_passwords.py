@@ -561,14 +561,53 @@ class PasswordsTest(unittest.TestCase):
         self.assertTrue(url.startswith(self.base + "passwords/lookalike.html"), f"the warning did not come back: {url}")
 
     def open_private_window(self) -> str:
-        """A new private window, ready on its start page: the handle of its tab, which Marionette is now in."""
-        before = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - before, 20), "no private window")
-        private = (set(self.m.window_handles()) - before).pop()
+        """A new private window, ready on its start page: the handle of its tab, which Marionette is now in.
+        #873: the handle is that of the window OpenBrowserWindow returned, found by its browsing context, not any new
+        one (another tab can open meanwhile); and the window has finished its delayed start-up and the load of its
+        first page, which could otherwise replace the navigation that follows."""
+        target = chrome_async(
+            self.m,
+            "const topic = 'browser-delayed-startup-finished'; let seen; let timer;"
+            "const win = OpenBrowserWindow({private: true});"
+            "try {"
+            " if (!win.gBrowserInit?.delayedStartupFinished) {"
+            "  const started = await Promise.race(["
+            "   new Promise(resolve => {"
+            "    seen = subject => { if (subject === win) resolve(true); }; Services.obs.addObserver(seen, topic); }),"
+            "   new Promise(resolve => { timer = setTimeout(() => resolve(false), 20000); })]);"
+            "  if (!started) throw new Error('the private window never finished starting');"
+            " }"
+            " return String(win.browsingContext.id);"
+            "} finally { if (seen) Services.obs.removeObserver(seen, topic); clearTimeout(timer); }",
+        )
+
+        def find_window():
+            for handle in self.m.window_handles():
+                try:
+                    self.m.switch_to(handle)
+                    if self.m.chrome("return String(window.browsingContext.id) === arguments[0];", [target]):
+                        return handle
+                except MarionetteError as error:
+                    if "no such window" not in str(error):
+                        raise
+            return None
+
+        private = harness.wait_until(find_window, 20)
+        self.assertTrue(private, f"no handle for the private window {target}")
         self.m.switch_to(private)
-        ready = harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", 20)
-        self.assertTrue(ready, f"the private window did not start: {self.m.current_url()}")
+        ready = (
+            "return Boolean(window.gBrowserInit && gBrowserInit.delayedStartupFinished)"
+            " && gBrowser.selectedBrowser.currentURI?.spec === 'about:privatebrowsing'"
+            " && !gBrowser.selectedBrowser.webProgress.isLoadingDocument;"
+        )
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(ready), 20), "the private window never started")
+        is_private = (
+            "return ChromeUtils.importESModule('resource://gre/modules/PrivateBrowsingUtils.sys.mjs')"
+            ".PrivateBrowsingUtils.isWindowPrivate(window);"
+        )
+        self.assertTrue(self.m.chrome(is_private), "the window opened is not private")
+        # The handle is the window's tab on its start page, not another tab in it.
+        self.assertEqual(self.m.current_url(), "about:privatebrowsing")
         return private
 
     def end_private_browsing(self) -> bool | None:
