@@ -58,6 +58,33 @@ def engine_processes(marker: str) -> list[int]:
     return pids
 
 
+def shutdown_state(pid: int, bidi: Bidi, profile: Path, since: float) -> str:
+    """What an engine asked to close was still doing (#1314): its processes (the engine leads its own process group),
+    the main one's threads by name, the BiDi connection and the profile's lock and prefs.js."""
+    lines = [f"{time.monotonic() - since:.1f} s after browser.close, BiDi connection closed: {bidi.disconnected}"]
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+            state, _, group = stat[stat.rindex(")") + 2 :].split()[:3]
+            if int(group) != pid:
+                continue
+            args = (entry / "cmdline").read_bytes().split(b"\0")
+            kind = "main" if int(entry.name) == pid else (args[-2] if len(args) > 1 else b"?").decode(errors="replace")
+            line = f"pid {entry.name} ({kind}): state {state}, wchan {(entry / 'wchan').read_text() or '-'}"
+            if kind == "main":
+                threads = sorted({(task / "comm").read_text().strip() for task in (entry / "task").iterdir()})
+                line += f", threads {', '.join(threads)}"
+            lines.append(line)
+        except (OSError, ValueError):
+            continue
+    prefs_js = profile / "prefs.js"
+    written = f"{time.time() - prefs_js.stat().st_mtime:.1f} s ago" if prefs_js.exists() else "missing"
+    lines.append(f"profile: lock {(profile / 'lock').is_symlink()}, prefs.js written {written}")
+    return "\n".join(lines)
+
+
 @unittest.skipUnless(harness.engine_available(), "needs a Gecko engine")
 class AiBridgeTest(unittest.TestCase):
     def setUp(self):
@@ -1567,7 +1594,21 @@ class AiBridgeTest(unittest.TestCase):
         process, bidi = target.process, target.bidi
         # A clean Gecko shutdown while the MCP session stays up. The Bridge's stop() is not involved yet.
         bidi.command("browser.close", {}, timeout=10)
-        self.assertEqual(process.wait(timeout=15), 0)
+        closed = time.monotonic()
+        # The engine has exited, cleanly (0): the checks of prefs.js below read what it wrote as it closed. Gecko bounds
+        # that itself: a shutdown phase that makes no progress for toolkit.asyncshutdown.crash_timeout (60 s) and its
+        # additional wait (10 s) is crashed by its terminator, a non-zero exit; Marionette's client waits 70 s for a
+        # quit for that reason (DEFAULT_SHUTDOWN_TIMEOUT). 15 s here was once too short on a loaded runner (#1314).
+        # Nothing on this side holds the shutdown up (the remote agent stops without waiting for this connection), and
+        # the engine's output goes nowhere, so a slow exit says how long it took and one that does not end says what
+        # was still running.
+        try:
+            code = process.wait(timeout=70)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the engine did not exit after browser.close: {shutdown_state(process.pid, bidi, work, closed)}")
+        if time.monotonic() - closed > 15:
+            print(f"\ntest_36: the profile's engine took {time.monotonic() - closed:.1f} s to exit", file=sys.stderr)
+        self.assertEqual(code, 0)
 
         listed = bridge.call("tabs_list", {})
         self.assertFalse(listed["isError"], listed)
