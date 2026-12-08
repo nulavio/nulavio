@@ -18,6 +18,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   NulavioAgentNetwork: "resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs",
   callTool: "resource://builtin-addons/nulavio-shell/modules/NulavioTools.sys.mjs",
+  clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   engineOnProfile: "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
   PENDING_FILE: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
@@ -56,6 +57,22 @@ const GUARDED = Symbol.for("nulavio.profiles.launchGuard");
 // The engine's flag that brings a running profile's window forward (SelectableProfileService's COMMAND_LINE_ACTIVATE):
 // what its launchInstance sends a running instance when there are no addresses.
 const ACTIVATE_FLAG = "profiles-activate";
+// A start of a profile is in flight from the moment its engine is started until a command line reaches that
+// directory's engine, or for this long at most (#1093): another launch of the same profile meanwhile does not start a
+// second engine, it sends its own command line again every START_POLL_MS until the first one answers.
+const START_WAIT_MS = 15000;
+const START_POLL_MS = 250;
+// The remote service's send is synchronous (on Linux a D-Bus call this window waits on): an engine that has taken its
+// bus name but does not answer holds this window until D-Bus gives up (#1093 review). A send that failed after taking
+// longer than START_POLL_MS met such an engine (when nothing owns the name, the send fails at once): nothing is sent to
+// that directory again while a start there is in flight until STALL_FACTOR times as long has passed, so that the sends
+// a launch repeats while it waits for a start keep this window blocked a fifth of the time at most. Not counted there:
+// the send that finds such an engine (each launch's first one, as before #1093), and the sends made when no start is
+// in flight (a launch's caller reading the profile again after a wait that ended at the deadline), which go out
+// whatever the mark says: for an engine that never answers, three tabs moved there at once make three such sends, the
+// first two back to back. A send that fails at once or reaches the engine, or the engine's own launchInstance returning
+// at once, finds nothing there that does not answer, and ends the mark.
+const STALL_FACTOR = 4;
 // The band's profile summary is rebuilt at least this often, even without a change notice.
 const BAND_CACHE_MS = 30000;
 const PREF_COLOR_MIGRATION = "nulavio.profiles.colors.farol";
@@ -214,6 +231,12 @@ class NulavioProfilesClass {
   #bandAt = 0;
   #storeSetup = null;
   #startKept = false;
+  // Profile directory -> the start in flight there (#1093): { over: a promise that settles when it ends, end, timer,
+  // answered: true when it ended because its engine answered }.
+  #starts = new Map();
+  // Profile directory -> the time before which nothing is sent there while a start is in flight (STALL_FACTOR); gone once
+  // something shows that no engine there holds the name without answering.
+  #stalled = new Map();
 
   get #service() {
     return lazy.SelectableProfileService;
@@ -1040,6 +1063,112 @@ class NulavioProfilesClass {
     return this.#settled(profile);
   }
 
+  /**
+   * Hand `args` to the engine on the profile at `path`, as every launch of the Shell does (#1093): through the remote
+   * service; when nothing answers there and `start` is true, by starting an engine on that directory with an argument
+   * list ("--profile <path>", no shell). Answers "delivered" or "started". Two launches of one profile at once (two
+   * command lines, "Open link in profile" beside a rule's launch, the menus) used to each find no engine answering
+   * while the first one was still starting, and each start one. Now a start stays in flight for its directory until a
+   * command line reaches that engine or START_WAIT_MS pass: a launch that finds nothing answering meanwhile starts
+   * nothing, and sends its own command line again every START_POLL_MS. Answers "waited" when that start ended
+   * without its engine answering, and null when nothing answered and `start` is false (an engine was taken for open,
+   * and did not answer): the caller reads the profile again before it starts anything, since its state may have
+   * changed meanwhile. A start that fails leaves nothing in flight; other profiles never wait for this one.
+   *
+   * Each send blocks this window until the engine answers or the remote service gives up (#1093 review): an engine that
+   * has taken its bus name and does not answer holds it for D-Bus's timeout. The first send of a launch is the one it
+   * made before #1093 as well; the waits add no more of them than this: after a send that failed slowly (STALL_FACTOR),
+   * no launch sends to that directory while a start is in flight there until that much time has passed, unless a send
+   * there fails at once or reaches the engine meanwhile (nothing there holds the name without answering), and a launch
+   * whose wait ended at the deadline sends nothing more itself (its caller reads the profile again, and that send is
+   * the next one).
+   */
+  async sendOrStart(path, args, start = true) {
+    const service = this.#service;
+    const quiet = () => ChromeUtils.now() < (this.#stalled.get(path) ?? 0);
+    const send = () => {
+      const began = ChromeUtils.now();
+      try {
+        service.sendCommandLine(path, args, true);
+      } catch {
+        // No running instance of that profile answers (yet). One that took this long met an engine that has its bus
+        // name and does not answer: no launch sends there again for a while while a start is in flight.
+        const took = ChromeUtils.now() - began;
+        if (took > START_POLL_MS) {
+          this.#stalled.set(path, ChromeUtils.now() + STALL_FACTOR * took);
+        } else {
+          // Failed at once: nothing holds the name now, so an earlier mark was left by an engine that is gone (#1093
+          // review, round 2), and launches waiting for the start in flight send to the one that comes up.
+          this.#stalled.delete(path);
+        }
+        return false;
+      }
+      this.#stalled.delete(path);
+      const held = this.#starts.get(path);
+      if (held) {
+        held.answered = true; // its engine answers: that start is over, and the launches waiting for it send now
+      }
+      this.#endStart(path, held);
+      return true;
+    };
+    if (!(this.#starts.has(path) && quiet()) && send()) {
+      return "delivered";
+    }
+    const pending = this.#starts.get(path);
+    if (pending) {
+      for (;;) {
+        const wait = Math.max(START_POLL_MS, (this.#stalled.get(path) ?? 0) - ChromeUtils.now());
+        await Promise.race([pending.over, new Promise(resolve => lazy.setTimeout(resolve, wait))]);
+        if (this.#starts.get(path) !== pending) {
+          // Over: an engine answered another launch, and this one is sent there too; or the deadline passed, and the
+          // caller reads the profile again before it sends or starts anything.
+          return pending.answered && send() ? "delivered" : "waited";
+        }
+        if (!quiet() && send()) {
+          return "delivered";
+        }
+      }
+    }
+    if (!start) {
+      return null;
+    }
+    // In flight from here, in the same turn as the failed send above: no other launch runs in between.
+    this.#startHeld(path, () => service.execProcess(["--profile", path, ...args]));
+    return "started";
+  }
+
+  /**
+   * Run `start`, which may start an engine on the profile at `path`, as the start in flight there (#1093): until a
+   * command line reaches that directory's engine, or START_WAIT_MS pass. Called in the same turn as the check that
+   * found none in flight. A `start` that throws started nothing, and holds nothing.
+   */
+  #startHeld(path, start) {
+    const record = {};
+    record.over = new Promise(resolve => (record.end = resolve));
+    this.#starts.set(path, record);
+    try {
+      start();
+    } catch (e) {
+      this.#endStart(path, record); // nothing started: nothing is held
+      throw e;
+    }
+    record.timer = lazy.setTimeout(() => this.#endStart(path, record), START_WAIT_MS);
+  }
+
+  /** The start in flight at `path` is over (its engine answered, it failed, or START_WAIT_MS passed). */
+  #endStart(path, record) {
+    if (!record) {
+      return;
+    }
+    if (this.#starts.get(path) === record) {
+      this.#starts.delete(path);
+    }
+    if (record.timer !== undefined) {
+      lazy.clearTimeout(record.timer);
+    }
+    record.end();
+  }
+
   /** Whether something was done: a profile started or reached, or its unlock page opened; false when refused. */
   async #launchChecked(engines, profile, urls, again = false) {
     // In an engine an agent drives, these menus start no other profile and open no unlock page for one, as
@@ -1062,8 +1191,29 @@ class NulavioProfilesClass {
       console.error("Nulavio profiles: lock state", e); // not started: it may be a locked one
     }
     if (state === "plain" || state === "unlocked") {
-      if (!urls?.length && settled === "start") {
-        engines.call(this.#service, profile, urls); // only its window: nothing for routing to look at
+      // The last wait before anything is sent or started: the profile is still the one this launch began with. Deleted
+      // meanwhile (as a launch that waited for a start in flight may find it, #1093 review), or its id given to a new
+      // profile elsewhere, nothing goes to its old directory, where the engine's --profile would make a new, empty
+      // profile outside the group. As routing reads it again (NulavioRouting, #reachable).
+      const now = await this.#service.getProfile(profile.id).catch(() => null);
+      if (now?.path !== profile.path) {
+        fail("not-found");
+      }
+      if (!urls?.length && settled === "start" && !this.#starts.has(profile.path)) {
+        // Only its window: nothing for routing to look at. The engine's launchInstance asks a running instance first
+        // and starts the engine otherwise; the Shell cannot tell which it did, so this is held as a start in flight
+        // either way (#1093 review): a launch of the profile meanwhile waits for an engine to answer rather than start
+        // a second one. Its engine running already, the next launch is sent there at once, and that ends the hold.
+        // Its launchInstance sends to a running instance before it starts one, and that send blocks as the Shell's own
+        // do: one that returned at once met no engine that holds the name without answering, so a mark a slow send
+        // left there is over (#1093 review, round 2) and a launch meanwhile is sent to the engine at once.
+        this.#startHeld(profile.path, () => {
+          const began = ChromeUtils.now();
+          engines.call(this.#service, profile, urls);
+          if (ChromeUtils.now() - began <= START_POLL_MS) {
+            this.#stalled.delete(profile.path);
+          }
+        });
         return true;
       }
       // The engine's launchInstance with the routed flag in front of its "-new-tab <address>" pairs, as Nulavio's
@@ -1073,20 +1223,19 @@ class NulavioProfilesClass {
       // An open profile with a protection's files staged beside it is only reached through the remote service, as
       // the engine's launchInstance tries first (its window alone: the engine's activation flag); if its engine is
       // gone by then, it is settled again before anything starts (#1043 review).
+      // Its window alone goes this way too while a start of the profile is in flight, from here, from routing or
+      // through the engine's own launchInstance above: it waits for that engine to answer rather than start a second
+      // one (#1093).
       const args = urls?.length
         ? [`--${lazy.ROUTED_FLAG}`, `--${lazy.ROUTE_BY_FLAG}`, "explicit", ...urls.flatMap(url => ["-new-tab", url])]
         : [`--${ACTIVATE_FLAG}`];
-      try {
-        this.#service.sendCommandLine(profile.path, args, true);
+      const done = await this.sendOrStart(profile.path, args, settled === "start");
+      if (done === "delivered" || done === "started") {
         return true;
-      } catch {
-        // No running instance of that profile: start one.
       }
-      if (settled === "reuse") {
-        return this.#launchChecked(engines, profile, urls, true);
-      }
-      this.#service.execProcess(["--profile", profile.path, ...args]);
-      return true;
+      // Nothing answered: an engine taken for open did not (it exited, or its remote service is not there), or a start
+      // in flight ended without its engine answering. Read again before anything starts.
+      return this.#launchChecked(engines, profile, urls, settled === "reuse");
     }
     if (settled === "reuse") {
       // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,
