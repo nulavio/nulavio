@@ -3971,6 +3971,12 @@ class AuditTest(Home):
         self.assertTrue(result["isError"], result)
         self.assertEqual(page.sent, [])
         self.assertEqual(result["content"][0]["text"], f"The click was done; {unwatched}.")
+        # And for a form held from an earlier action, which the next call settles before it acts.
+        page.click = lambda: self.fail("clicked: the earlier form comes first")
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(result["content"][0]["text"], f"An earlier action was done; {unwatched}.")
+        self.assertEqual((page.sent, page.held), ([], 1))
 
     def uploads_from(self, bridge) -> None:
         """An AI Workspace started with uploads, whose uploads folder holds report.txt."""

@@ -1745,7 +1745,8 @@ class Bridge:
         that read only the refusal could take it for not sent and send it again (#1329). The form refused is then the
         one of the page that form led to, and what was not sent is "nothing more". So do, in the same words (#1351),
         the tool errors of the count (forms that cannot be watched, _forms_where) and of the read of the tab's address
-        after it (a tab that is gone, _url_of), which name no site; still_at's, for `earlier`, say where the tab went."""
+        after it (a tab that is gone, _url_of), which name no site. For `earlier` that address is still_at's, whose
+        errors stay as they were (a move, or a tab that is gone: nothing of this call was done)."""
         done = _done(what, let_go)
         page, nothing = ("the page it led to", "nothing more") if let_go else ("the page", "nothing")
         try:
