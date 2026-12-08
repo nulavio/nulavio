@@ -266,6 +266,14 @@ class ToolError(Exception):
     """A tool failed in a way the agent can act on (bad id, stale element, page error)."""
 
 
+class _GoneMidway(ToolError):
+    """_in_realms met a tab that is gone (bidi(tab)) after the documents before it answered: `answers` (#1367)."""
+
+    def __init__(self, gone: ToolError, answers: list) -> None:
+        super().__init__(str(gone))
+        self.answers = answers
+
+
 # page_read and page_snapshot run their helper in the page's own realm, where the page can redefine what it
 # calls (document.title, document.body, querySelectorAll, getComputedStyle) and so return values of any type
 # (#674). A result of another shape is this tool error, which names neither the page's values nor their types.
@@ -1653,13 +1661,17 @@ class Bridge:
         """Run `fn` in these sandboxes and no other. A document that went away took its sandbox
         along: the one that replaced it has another, which this does not reach. Returns the answers
         and, when the engine did not answer for a document that is not gone, its error: nothing is
-        asked twice, since what `fn` did by then is not known. Stops at a dialog (`until`)."""
+        asked twice, since what `fn` did by then is not known. Stops at a dialog (`until`).
+        A tab that is gone (bidi(tab), before anything is asked of that document) is a tool error that carries the
+        answers of the documents before it (_GoneMidway, #1367)."""
         results = []
         for realm in realms:
             try:
                 results.append(self._in_sandbox(tab, {"realm": realm}, fn, cancel, until=until)[0])
             except Cancelled:
                 raise
+            except ToolError as gone:
+                raise _GoneMidway(gone, results) from None
             except BidiError as exc:
                 if exc.error != "no such frame":
                     return results, exc.error
@@ -1752,7 +1764,12 @@ class Bridge:
         the tool errors of the count (forms that cannot be watched, _forms_where: then those of the page it led to,
         `led_to`) and of the read of the tab's address
         after it (a tab that is gone, _url_of), which name no site. For `earlier` that address is still_at's, whose
-        errors stay as they were (a move, or a tab that is gone: nothing of this call was done)."""
+        errors stay as they were (a move, or a tab that is gone: nothing of this call was done). A tab that goes after
+        that read, when its engine is looked up again (bidi(tab): to send the documents counted, between two of them,
+        or to wait for where a form sent led, _settle), says it the same way for every `what`, and whether a form of
+        this settle went first: then with _done's words for it, or, after a form let go before, as one of the page it
+        led to that was let go too (#1367). A refusal of the form keeps its own words then: dropping the forms of a tab
+        that is gone has nothing left to drop."""
         done = _done(what, let_go)
         page, nothing = ("the page it led to", "nothing more") if let_go else ("the page", "nothing")
         try:
@@ -1794,7 +1811,10 @@ class Bridge:
                 # cancelled) still drops the forms, in every document counted. With the cancel, Bidi.command would no
                 # longer send it (#831); each document's drop still has its own time limit.
                 if not self._held():
-                    self._in_realms(tab, realms, FORMS_DROP_FN, None)  # one that cannot be dropped stays held
+                    # One that cannot be dropped stays held. A tab that is gone (bidi(tab)) took its forms with it,
+                    # and its "no tab" does not take the place of the refusal (#1367).
+                    with contextlib.suppress(ToolError):
+                        self._in_realms(tab, realms, FORMS_DROP_FN, None)
                 denied.detail = f"{done}; the form {page} then tried to send was not sent."
                 raise
             allowed = self._may_submit()  # "for this session": these documents stop holding, too
@@ -1808,10 +1828,24 @@ class Bridge:
             raise
         if "submit_forms" not in checked:
             checked.append("submit_forms")  # a form went out under the permission: the activity says so
-        mark = self.bidi(tab).mark()
-        # Sending runs the page's own submit handlers now, and one of them may ask ("Send?").
-        answers, failed = self._in_realms(tab, realms, FORMS_OPEN_FN if allowed else FORMS_SEND_FN, cancel,
-                                          until=("browsingContext.userPromptOpened", tab, mark))  # fmt: skip
+
+        def gone_after(gone: ToolError, went: bool) -> ToolError:
+            # The tab went after the count and the read of its address: its engine no longer holds it (bidi(tab),
+            # _owner). What was done is said, and whether a form of this settle went before it did (#1367).
+            if not went:
+                return ToolError(f"{done}; {gone}.")
+            if let_go:  # a second form went: the one of the page the first led to
+                return ToolError(f"{done}; the form {page} then tried to send was let go too; {gone}.")
+            return ToolError(f"{_done(what, True)}; {gone}.")
+
+        try:
+            mark = self.bidi(tab).mark()
+            # Sending runs the page's own submit handlers now, and one of them may ask ("Send?").
+            answers, failed = self._in_realms(tab, realms, FORMS_OPEN_FN if allowed else FORMS_SEND_FN, cancel,
+                                              until=("browsingContext.userPromptOpened", tab, mark))  # fmt: skip
+        except ToolError as gone:  # gone before the first document counted, or between two of them
+            before = gone.answers if isinstance(gone, _GoneMidway) else []
+            raise gone_after(gone, any(int(n or 0) for n in before if n != DIALOG)) from None
         asks = DIALOG in answers
         sent = sum(int(n or 0) for n in answers if n != DIALOG)
         if sent or asks:
@@ -1828,7 +1862,10 @@ class Bridge:
                 raise ToolError(f"{done}; while the question about its form was open {page} moved on or took "
                                 f"the form back, and {nothing} was sent. Call page_snapshot again.")  # fmt: skip
             return False  # the page took its form away meanwhile
-        self._settle(tab, mark, expected=True, cancel=cancel)
+        try:
+            self._settle(tab, mark, expected=True, cancel=cancel)
+        except ToolError as gone:  # a form went: the tab went after it
+            raise gone_after(gone, True) from None
         return True
 
     def _in_scope_now(self, url: str, done: str) -> None:
@@ -2072,8 +2109,8 @@ class Bridge:
         _forms_settle say it in theirs, from the same `what` and the form let go before. So do, in the same words
         (#1338), _in_scope_now's for an address outside the agent's sites, and the tool error for an address agents do
         not act on, whose reason names no site either; and (#1351) the tool errors for a tab that is gone (_url_of, here
-        or in _forms_settle) and for forms that cannot be watched (_forms_where, in _forms_settle). Each says it once,
-        and ends its sentence before the tab.
+        or in _forms_settle; bidi(tab) later in _forms_settle, #1367) and for forms that cannot be watched
+        (_forms_where, in _forms_settle). Each says it once, and ends its sentence before the tab.
         `what`: the action, as _done takes it ("The navigation", or "The tab was opened and the navigation")."""
         sent = False
         try:
