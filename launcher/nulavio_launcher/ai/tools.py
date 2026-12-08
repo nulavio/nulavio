@@ -1754,7 +1754,7 @@ class Bridge:
         if policy.origin(here) != policy.origin(url):
             elsewhere = f"{done} and took the tab elsewhere; the form that page then tried to send was not sent"
             try:
-                self._in_scope_now(here)
+                self._in_scope_now(here, done)
                 self.require_needs(here, checked=checked)
             except Denied as denied:
                 denied.detail = elsewhere + "."
@@ -1813,12 +1813,13 @@ class Bridge:
         self._settle(tab, mark, expected=True, cancel=cancel)
         return True
 
-    def _in_scope_now(self, url: str) -> None:
+    def _in_scope_now(self, url: str, done: str) -> None:
         """Where a redirect or the page itself took the tab is still one of the agent's sites, or
-        the call says so and describes nothing of it (the tab stays; reading it is refused too)."""
+        the call says so and describes nothing of it (the tab stays; reading it is refused too).
+        `done`: what was done, as _done says it (#1338): for tab_new the tab opened too, and a form let go before."""
         if not policy.in_scope(self._agent() or {}, policy.host_of(url)):
             self._target = url
-            detail = "The navigation was done; where it ended is outside this agent's sites and is not described."
+            detail = f"{done}; where it ended is outside this agent's sites and is not described."
             raise Denied(policy.Decision(False, "block", "navigate", "out-of-scope"), detail)
 
     # -- tools -----------------------------------------------------------------------
@@ -2045,15 +2046,19 @@ class Bridge:
         redirect or a sent form led to needs, blocked or refused, or an internal page, #1329) also says what was done,
         in _done's words, as _hidden_after's does, and names no site: the navigation (for tab_new, the tab opened too),
         and a form let go on the way; an agent that read only the refusal would otherwise navigate again. Those of
-        _forms_settle say it in theirs, from the same `what` and the form let go before. Not yet: _in_scope_now's
-        detail ("The navigation was done", whatever `what` and the forms), and a tool error of the address itself.
+        _forms_settle say it in theirs, from the same `what` and the form let go before. So do, in the same words
+        (#1338), _in_scope_now's for an address outside the agent's sites, and the tool error for an address agents do
+        not act on, whose reason names no site either.
         `what`: the action, as _done takes it ("The navigation", or "The tab was opened and the navigation")."""
         sent = False
         try:
             for more in (True, True, True, True, False):
                 final = self._url_of(tab, cancel)
-                self._in_scope_now(final)
-                self.require_needs(final, checked=checked)
+                self._in_scope_now(final, _done(what, sent))
+                try:
+                    self.require_needs(final, checked=checked)
+                except ToolError as refused:  # an address agents do not act on (_here)
+                    raise ToolError(f"{_done(what, sent)}; {refused}.") from None
                 if not more or self._open_dialog(tab) is not None:
                     return final, sent
                 if not self._forms_settle(tab, final, what, checked, cancel, let_go=sent):
