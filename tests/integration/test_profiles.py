@@ -374,6 +374,28 @@ class ProfilesTest(unittest.TestCase):
         tooltip = lambda: self.m.chrome(f"return document.getElementById('{ACTION_BUTTON}').getAttribute('tooltiptext');")  # noqa: E731
         self.assertTrue(harness.wait_until(lambda: "Casa" in tooltip(), timeout=10), tooltip())
 
+    def test_09b_toolbar_follows_a_rename_while_the_shell_page_is_suspended(self):
+        """#1376: the Shell's background is an event page, which the engine suspends after 30 s idle. Its toolbar title
+        and link menu follow nulavioProfiles.onChanged, whose listener went with the page: a rename made while it was
+        suspended reached nothing, and the tooltip kept the old name until something else woke the page (the nightly
+        #1371, where 09 ran after a quiet failure of 07b). Here the engine's own suspension is called first."""
+        state = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
+        stop = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
+        )
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        self.assertTrue(harness.wait_until(lambda: self.profiles(stop) == "stopped", timeout=20), self.profiles(stop))
+        current = self.profiles("return (await P.current()).id;")
+        was = self.profiles("return (await P.current()).name;")
+        self.addCleanup(self.profiles, "await P.update(args[0], {name: args[1]});", current, was)
+        tooltip = lambda: self.m.chrome(f"return document.getElementById('{ACTION_BUTTON}').getAttribute('tooltiptext');")  # noqa: E731
+        self.assertNotIn("Morada", tooltip())
+        # Otherwise something else woke the page, and this test would check nothing.
+        self.assertEqual(self.profiles(state), "stopped", "the Shell's page was woken before the rename")
+        self.profiles("await P.update(args[0], {name: 'Morada'});", current)
+        self.assertTrue(harness.wait_until(lambda: "Morada" in tooltip(), timeout=10), tooltip())
+
     def test_10_delete_after_close(self):
         path = self.path_of(self.work)
         self.assertEqual(self.session.processes_for(path), [])
