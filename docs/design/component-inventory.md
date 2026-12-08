@@ -48,7 +48,7 @@ primitives as the Shell. All states are artificial, labelled and inert.
 
 | Family | Enumerated states | Production owner |
 |---|---|---|
-| Buttons | Primary / secondary / quiet, native hover / focus / active, disabled, pressed, busy, pending (`aria-disabled`) | `shared/components.css` |
+| Buttons | Primary / secondary / quiet, native hover / focus / active, disabled, pressed, busy | `shared/components.css` |
 | Fields | Default, invalid with associated error, readonly, disabled select | `shared/components.css` |
 | Switches | Off, on, disabled on; native checkbox fallback in forced colours | `shared/components.css` |
 | Rows / identity | Named initial, temporary named initial with reserved dashed ring, disabled action, narrow stacking | `shared/components.css`, responsive composition in `pages.css` |
