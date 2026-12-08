@@ -8536,31 +8536,39 @@ class DisconnectTest(Home):
 
     def test_stopping_an_engine_gives_time_only_to_one_asked_to_close(self):
         """stop_engine(): an engine with a connection is asked to close and gets 10 s; one without (still coming up) is
-        sent SIGTERM at once, and one that already ended is sent nothing (review of #864)."""
+        sent SIGTERM at once, and one that already ended is sent nothing (review of #864). A connection that closed
+        already (the engine's BiDi dropped while it runs) cannot carry `browser.close`: that engine is asked nothing
+        either, and is sent SIGTERM at once (review 2 of #864)."""
         from nulavio_launcher.ai import workspace as workspace_mod
 
-        for case, connected, returncode, expected in (
-            ("asked", True, None, ([], [10])),
-            ("coming-up", False, None, ([signal.SIGTERM], [0, 5])),
-            ("ended", False, 1, ([], [0])),
+        for case, connection, returncode, expected in (
+            ("asked", "open", None, ([], [10])),
+            ("coming-up", None, None, ([signal.SIGTERM], [0, 5])),
+            ("ended", None, 1, ([], [0])),
+            ("disconnected", "closed", None, ([signal.SIGTERM], [0, 5])),
         ):
             with self.subTest(case):
                 ws = Workspace(f"ag-{case}", disposable=True, engine=mock.Mock())
                 self.addCleanup(shutil.rmtree, ws.dir, True)
                 engine = ws.process = self.FakeEngine(4_000_000)
                 engine.returncode = returncode
-                if connected:
+                if connection == "open":
                     ws.bidi = mock.Mock(**{"command.side_effect": lambda *_a, engine=engine, **_k: engine.close()})
+                elif connection == "closed":  # as Bidi.command does then: it raises before it sends anything
+                    ws.bidi = mock.Mock(disconnected=True, **{"command.side_effect": bidi_mod.BidiError("disconnected")})
 
                 def killpg(pid, sig, engine=engine):
                     self.assertEqual(pid, engine.pid)
                     engine.signals.append(sig)
                     engine.returncode = -sig
 
+                connected = ws.bidi
                 with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
                     ws.stop_engine()
                 self.assertEqual((engine.signals, engine.waits), expected)
                 self.assertIsNone(ws.process)
+                if connected is not None:
+                    connected.ws.close.assert_called_once_with()
 
     def test_serve_waits_for_a_call_that_cleans_up_after_the_end(self):
         """A call still running after the server's wait sees the end (Bridge.end) and cleans up what it started: serve()
