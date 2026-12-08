@@ -320,6 +320,7 @@ class ProfilesTest(unittest.TestCase):
                     ".flatMap(w => w.gBrowser.tabs.map(t => t.linkedBrowser.currentURI.spec));"
                 )
                 self.assertTrue(harness.wait_until(lambda: url in other.chrome(tabs), timeout=30), other.chrome(tabs))
+            if len(starts) == 1:
                 self.assertEqual(len(self.session.processes_for(path)), 1)
         finally:
             self.profiles("delete SPS.execProcess; delete SPS.sendCommandLine; delete SPS.nulavioTest1093;")
@@ -329,10 +330,14 @@ class ProfilesTest(unittest.TestCase):
                 # Slower than the hold, or not reached: a second engine may be left on the profile's lock, which the
                 # limit allows; it is stopped here so the tests after this one find the profile closed.
                 if other is not None:
-                    other.quit()
+                    try:
+                        other.quit()
+                    except (MarionetteError, OSError):
+                        pass  # stopped below
                 if not harness.wait_until(lambda: not self.session.processes_for(path), timeout=30):
                     harness.signal_checked(self.session.processes_for(path), signal.SIGKILL, self.session.is_session_process)
                     harness.wait_until(lambda: not self.session.processes_for(path), timeout=30)
+                (path / "MarionetteActivePort").unlink(missing_ok=True)
 
     def test_08_settings_page_edits_and_deletes_with_confirmation(self):
         research = self.profiles("return P.create({templateId: 'research', name: 'Pesquisa'});")
