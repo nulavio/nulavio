@@ -224,7 +224,7 @@ FORMS_FRAMES = 60  # documents of one tab asked directly; the others still carry
 # adds nothing, and the call is checked after its question, as before. A link's host is looked up within it too
 # (Bridge._lookup): a lookup the budget cuts short adds nothing, one cut short by LOCAL_LOOKUP_TIMEOUT counts as local.
 LOOK_SECONDS = 5.0
-# The refusals of a session held meanwhile (_held, and decide() for the first three): stopped, revoked, re-keyed, paused.
+# The refusals of a session held meanwhile (_held, decide()): stopped, revoked, re-keyed, paused.
 HELD = frozenset({"stopped", "revoked", "key-replaced", "paused"})
 READING = "while the page was read"  # still_at's `during` after a read of the page, as opposed to a question (#764)
 LOCAL_HOST_TTL = 60.0  # seconds a name's answer (local or not) is kept for the requests that follow
