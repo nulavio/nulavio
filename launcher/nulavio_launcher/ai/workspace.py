@@ -30,11 +30,12 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .. import engine as engine_mod
 from .. import paths, prefs, profile
-from .bidi import Bidi
+from .bidi import Bidi, Cancelled
 from .websocket import WebSocketError
 
 APP_ID = "nulavio-ai-workspace"
@@ -111,6 +112,13 @@ class Workspace:
         self.port: int | None = None  # the engine's WebDriver BiDi port (loopback)
         self.bidi: Bidi | None = None
         self.local_file: Path | None = None  # LOCAL_ENV: set by the Bridge before start()
+        # Set by the Bridge: its session ended or the current call was cancelled. A start in progress gives up then (#864).
+        self.called_off: Callable[[], bool] | None = None
+        # start() launches the engine and stop_engine() takes it under this lock, and stop() marks the workspace closed
+        # under it: a stop on another thread (Bridge.end) ends an engine launched before it, or comes first and none is
+        # launched (#864).
+        self._engine_lock = threading.Lock()
+        self._closed = False  # stop() came: this workspace starts no engine any more, and a start in progress gives up
         if disposable:
             self.dir = Path(tempfile.mkdtemp(prefix="nulavio-ai-"))
         else:
@@ -160,33 +168,48 @@ class Workspace:
         return command
 
     def start(self, timeout: float = 60.0) -> Bidi:
+        """Launches the engine and waits for its automation endpoint and the Shell's check of local addresses.
+
+        A start in progress follows the end of the session (#864): a stop() on another thread (Bridge.end, once the
+        server's wait for the call is over) or `called_off` (the call's cancel, the client gone) is looked at before
+        the profile is written, under the lock the engine is launched under, at each wait for the engine to come up and
+        once its connection is made. The start then gives up: it launches nothing, or stops the engine it launched, and
+        in a disposable workspace that stop() removed it removes again what it wrote there."""
         if self.bidi is not None:
             return self.bidi
+        self._give_up_if_called_off()
         if self.engine is None:
             self.engine = engine_mod.find_engine()
             engine_mod.check_supported(self.engine)
         # Before anything is written to the profile: the band, the lock and the guards an agent's window relies on
         # are in the Nulavio build, so another browser is never driven in its place (engine.BRIDGE_NEEDS_NULAVIO).
         engine_mod.require_nulavio(self.engine, refusal=engine_mod.BRIDGE_NEEDS_NULAVIO)
-        self._write_prefs()
-        port_file = self.profile_dir / "WebDriverBiDiServer.json"
-        port_file.unlink(missing_ok=True)
-        ready_file = self.profile_dir / GUARD_READY
-        ready_file.unlink(missing_ok=True)
-        env = engine_mod.launch_env()  # sandboxes stay on; no MOZ_* debugging knobs
-        env["MOZ_APP_REMOTINGNAME"] = APP_ID
-        env[WORKSPACE_ENV] = self.marker()
-        if self.local_file is not None:
-            env[LOCAL_ENV] = str(self.local_file)
-        self.process = subprocess.Popen(
-            [*die_with_parent(), *self.command()], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=lambda: os.umask(0o077),
-        )  # fmt: skip
-        deadline = time.monotonic() + timeout
+        bidi: Bidi | None = None
         try:
+            self._give_up_if_called_off()  # nothing is written to a folder a stop() removed meanwhile
+            self._write_prefs()
+            port_file = self.profile_dir / "WebDriverBiDiServer.json"
+            port_file.unlink(missing_ok=True)
+            ready_file = self.profile_dir / GUARD_READY
+            ready_file.unlink(missing_ok=True)
+            env = engine_mod.launch_env()  # sandboxes stay on; no MOZ_* debugging knobs
+            env["MOZ_APP_REMOTINGNAME"] = APP_ID
+            env[WORKSPACE_ENV] = self.marker()
+            if self.local_file is not None:
+                env[LOCAL_ENV] = str(self.local_file)
+            with self._engine_lock:  # a stop() either comes before and no engine is launched, or sees this one (#864)
+                self._give_up_if_called_off()
+                process = self.process = subprocess.Popen(
+                    [*die_with_parent(), *self.command()], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=lambda: os.umask(0o077),
+                )  # fmt: skip
+            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                if self.process.poll() is not None:
-                    raise WorkspaceError(f"engine exited with {self.process.returncode}")
+                self._give_up_if_called_off()
+                # The process as launched: a stop() on another thread may have taken self.process meanwhile.
+                if process.poll() is not None:
+                    self._give_up_if_called_off()  # the stop ended it
+                    raise WorkspaceError(f"engine exited with {process.returncode}")
                 try:
                     port = int(json.loads(port_file.read_text())["ws_port"])
                 except (OSError, ValueError, KeyError):
@@ -195,16 +218,36 @@ class Workspace:
                 if self.guarded() and not ready_file.exists():
                     time.sleep(0.2)  # the Shell's check of local addresses is not on yet: nothing is opened before it
                     continue
-                self.port = port
-                self.bidi = Bidi(port)
-                self.bidi.command("session.subscribe", {"events": EVENTS})
-                return self.bidi
+                bidi = Bidi(port)
+                bidi.command("session.subscribe", {"events": EVENTS})
+                with self._engine_lock:  # published only to a session that still lasts, and while the engine is ours
+                    self._give_up_if_called_off()
+                    if self.process is not process:
+                        raise WorkspaceError("the engine was stopped while it started")
+                    self.port, self.bidi = port, bidi
+                return bidi
             raise WorkspaceError("the engine's automation endpoint, or its check of local addresses, did not start")
-        except Exception:
+        except Exception as exc:
             # Only the engine: the folders stay while the Bridge holds this workspace, and a later start() can use
-            # them; stop() at the end of the session removes a disposable one (#640).
+            # them; stop() at the end of the session removes a disposable one (#640). A connection the start made but
+            # did not publish closes; the engine it reaches is stopped here, unless a stop() took it already.
+            if bidi is not None and self.bidi is not bidi:
+                with contextlib.suppress(Exception):
+                    bidi.ws.close()
             self.stop_engine()
+            if self._closed and self.disposable:
+                shutil.rmtree(self.dir, ignore_errors=True)  # what this start wrote after stop() removed the folder
+            if not isinstance(exc, Cancelled) and self._gone():
+                raise Cancelled() from exc  # what the stop or the end did to the start (a folder removed under it)
             raise
+
+    def _gone(self) -> bool:
+        """stop() came, or the Bridge's session ended or its call was cancelled (called_off)."""
+        return self._closed or (self.called_off is not None and self.called_off())
+
+    def _give_up_if_called_off(self) -> None:
+        if self._gone():
+            raise Cancelled()
 
     def guarded(self) -> bool:
         """The engine carries the Shell, which checks local addresses (GUARD_READY). start() drives only the Nulavio
@@ -214,28 +257,35 @@ class Workspace:
         return getattr(self.engine, "vendor", None) == "Nulavio"
 
     def stop(self) -> None:
+        """The end of this workspace: its engine stops, a start in progress gives up (#864), and a disposable
+        workspace's folder goes. It starts no engine afterwards."""
+        with self._engine_lock:
+            self._closed = True
         self.stop_engine()
         if self.disposable:
             shutil.rmtree(self.dir, ignore_errors=True)
 
     def stop_engine(self) -> None:
-        """The engine ends; the folders stay, and start() can start a new engine in them (#640)."""
-        if self.bidi is not None:
+        """The engine ends; the folders stay, and start() can start a new engine in them (#640). The engine is taken
+        under the lock it was launched under, so a start in progress on another thread and this stop never both end
+        it, and the start no longer uses it (#864)."""
+        with self._engine_lock:
+            bidi, process = self.bidi, self.process
+            self.bidi, self.process = None, None
+        if bidi is not None:
             with contextlib.suppress(Exception):  # shutting down anyway
-                self.bidi.command("browser.close", {}, timeout=5)
-            self.bidi.ws.close()
-            self.bidi = None
-        if self.process is not None:
+                bidi.command("browser.close", {}, timeout=5)
+            bidi.ws.close()
+        if process is not None:
             try:
-                self.process.wait(timeout=10)
+                process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                os.killpg(self.process.pid, signal.SIGTERM)
+                os.killpg(process.pid, signal.SIGTERM)
                 try:
-                    self.process.wait(timeout=5)
+                    process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                    self.process.wait()
-            self.process = None
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
 
 
 def die_with_parent() -> list[str]:
@@ -289,6 +339,9 @@ class ProfileTarget(Workspace):
         self.port = None
         self.bidi = None
         self.local_file = None
+        self.called_off = None
+        self._engine_lock = threading.Lock()
+        self._closed = False
         self.dir = Path(path)
         self.profile_dir = Path(path)
         self.downloads_dir = downloads_dir
@@ -315,7 +368,6 @@ class ProfileTarget(Workspace):
     def _write_prefs(self) -> None:
         user_js = self.profile_dir / "user.js"
         self._remove_temporary()  # after check(): the profile is not open, so what a killed session left goes too
-        self.wrote_prefs = True
         lines = [
             f'user_pref("remote.prefs.recommended", false); {TEMPORARY}',
             f'user_pref("nulavio.ai.workspace", "{self.marker()}"); {TEMPORARY}',
@@ -327,6 +379,9 @@ class ProfileTarget(Workspace):
         if existing and not existing.endswith("\n"):
             existing += "\n"
         paths.write_private_file(user_js, existing + "\n".join(lines) + "\n")
+        # Once they are in: a stop() on another thread while this start runs (Bridge.end, #864) either finds them and
+        # takes them out, or finds none and the start, which then gives up, stops this target itself (start()).
+        self.wrote_prefs = True
 
     def _remove_temporary(self) -> None:
         """The temporary lines out of user.js and the values the engine saved from them out of prefs.js.

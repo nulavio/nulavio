@@ -1009,6 +1009,7 @@ class Bridge:
                          Workspace(self.agent_id, disposable=agent.get("workspace") == "disposable",
                                    headless=self.headless, uploads=uploads))  # fmt: skip
             workspace.local_file = self._local_path()
+            workspace.called_off = self._called_off  # an engine start in progress gives up when the call or session ends (#864)
             with self._closing:  # end() closes it once it is kept, or this call sees end() and keeps none
                 if not self._called_off():
                     self.workspace = workspace
@@ -1025,8 +1026,11 @@ class Bridge:
 
     def _start(self, target: Workspace) -> Bidi:
         """Starts an engine (or returns the running one), never for a call that was cancelled or a session whose client
-        went away (#646): one that ended while the engine started is closed again at once. A cancelled call still gets
-        an engine that runs already (what it does with it then stops at the cancel, as an engine command does)."""
+        went away (#646). A start in progress gives up at the cancel or the end itself (Workspace.start, target.called_off,
+        #864): it launches nothing more, or stops the engine it launched, and end()'s close() stops one launched before
+        it under the same lock, also while the start still waits for the engine to come up. One that ended just as the
+        start returned is closed again here. A cancelled call still gets an engine that runs already (what it does with
+        it then stops at the cancel, as an engine command does)."""
         if self._ended or (target.bidi is None and self._called_off()):
             raise Cancelled()
         engine = target.start()
@@ -1929,6 +1933,7 @@ class Bridge:
             target = ProfileTarget(self.agent_id, label, Path(entry["path"]), downloads_dir=self._workspace().downloads_dir,
                                    headless=self.headless)  # fmt: skip
             target.local_file = self._local_path()
+            target.called_off = self._called_off  # (#864)
             self.profiles[label] = target
         try:
             bidi = self._start(target)
