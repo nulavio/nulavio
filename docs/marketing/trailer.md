@@ -48,14 +48,14 @@ Times are for the English cut. The Portuguese cut keeps the same scenes and stre
 - **Claims:** C06, C07.
 - **Note:** the picture shows a typed address, which is what the pipeline records. A link from another app starts outside the browser window and is not recorded; the line names it because C07 covers it (`test_04`). The line does not say "every link": a link clicked inside a page stays where it is unless in-page routing is turned on (C07). The rule in the picture is an "open there" rule for a profile that is not locked. The line says where the rules send an address, not that the site loads at once: an "ask first" rule for another profile asks, and a locked profile asks to be unlocked, before anything loads (C07). The profile short says the locked case aloud.
 
-### T5 · 0:35–0:44 · Encrypted while locked
+### T5 · 0:35–0:44 · Its files encrypted while locked
 
 - **Picture:** R06 `protected-unlocks`: Settings › Profiles with Banking locked; Unlock; the profile's password (an artificial one, typed on the unlock page) opens it, and its window comes up with the band "Banking · Protected". If #173 adds R06b `locked-folder`, a motion card, marked as a card, shows first the encrypted names that R06b reads from the profile's Vault folder (while the profile is locked its own folder is empty); without it the title carries the point.
-- **On screen:** "Encrypted on disk while locked" / "Criptografado no disco enquanto bloqueado"
-- **VO en:** "Protect a profile and its folder stays encrypted on disk while it's locked. There's no master key, not even ours."
-- **VO pt-BR:** "Proteja um perfil e a pasta dele fica criptografada no disco enquanto ele está bloqueado. Não existe chave mestra, nem a nossa."
+- **On screen:** "Its files encrypted on disk while locked" / "Arquivos criptografados no disco enquanto bloqueado"
+- **VO en:** "Protect a profile and its files stay encrypted on disk while it's locked. There's no master key, not even ours."
+- **VO pt-BR:** "Proteja um perfil e os arquivos dele ficam criptografados no disco enquanto ele está bloqueado. Não existe chave mestra, nem a nossa."
 - **Claims:** C09, C10.
-- **Note:** the line says that the folder's contents stay encrypted on disk while the profile is locked, which holds for every way of opening it. It does not say who can open it. With the system login, a program running as the person, or someone with the login password, can (C09): the encrypted-profiles short says so, and the trailer does not name the system login.
+- **Note:** the line and the title say that the profile's files stay encrypted on disk while it is locked, which holds for every way of opening it. They claim the files, not the whole profile: its name, picture and colour, and the sites the rules send to it, are kept outside its encrypted folder and stay readable while it is locked (C09, [R89](../security/residual-risks.md)), so neither says the profile is encrypted. It does not say who can open it. With the system login, a program running as the person, or someone with the login password, can (C09): the encrypted-profiles short says so, and the trailer does not name the system login.
 - **Not shown:** phone unlock (C11, "coming soon" until #227 closes) and a FIDO2 key (C12, planned). The trailer names neither; the encrypted-profiles short carries the "coming soon" card.
 
 ### T6 · 0:44–0:55 · Guard
