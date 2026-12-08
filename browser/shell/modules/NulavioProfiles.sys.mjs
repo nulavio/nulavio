@@ -62,6 +62,12 @@ const ACTIVATE_FLAG = "profiles-activate";
 // second engine, it sends its own command line again every START_POLL_MS until the first one answers.
 const START_WAIT_MS = 15000;
 const START_POLL_MS = 250;
+// The remote service's send is synchronous (on Linux a D-Bus call this window waits on): an engine that has taken its
+// bus name but does not answer holds this window until D-Bus gives up (#1093 review). A send that failed after taking
+// longer than START_POLL_MS met such an engine (when nothing owns the name, the send fails at once): nothing is sent to
+// that directory again while a start there is in flight until STALL_FACTOR times as long has passed, so that waiting
+// for a start keeps this window blocked a fifth of the time at most.
+const STALL_FACTOR = 4;
 // The band's profile summary is rebuilt at least this often, even without a change notice.
 const BAND_CACHE_MS = 30000;
 const PREF_COLOR_MIGRATION = "nulavio.profiles.colors.farol";
@@ -220,8 +226,11 @@ class NulavioProfilesClass {
   #bandAt = 0;
   #storeSetup = null;
   #startKept = false;
-  // Profile directory -> the start in flight there (#1093): { over: a promise that settles when it ends, end, timer }.
+  // Profile directory -> the start in flight there (#1093): { over: a promise that settles when it ends, end, timer,
+  // answered: true when it ended because its engine answered }.
   #starts = new Map();
+  // Profile directory -> the time before which nothing is sent there while a start is in flight (STALL_FACTOR).
+  #stalled = new Map();
 
   get #service() {
     return lazy.SelectableProfileService;
@@ -1059,30 +1068,55 @@ class NulavioProfilesClass {
    * without its engine answering, and null when nothing answered and `start` is false (an engine was taken for open,
    * and did not answer): the caller reads the profile again before it starts anything, since its state may have
    * changed meanwhile. A start that fails leaves nothing in flight; other profiles never wait for this one.
+   *
+   * Each send blocks this window until the engine answers or the remote service gives up (#1093 review): an engine that
+   * has taken its bus name and does not answer holds it for D-Bus's timeout. The first send of a launch is the one it
+   * made before #1093 as well; the waits add no more of them than this: after a send that failed slowly (STALL_FACTOR),
+   * no launch sends to that directory while a start is in flight there until that much time has passed, and a launch
+   * whose wait ended at the deadline sends nothing more itself (its caller reads the profile again, and that send is
+   * the next one).
    */
   async sendOrStart(path, args, start = true) {
     const service = this.#service;
+    const quiet = () => ChromeUtils.now() < (this.#stalled.get(path) ?? 0);
     const send = () => {
+      const began = ChromeUtils.now();
       try {
         service.sendCommandLine(path, args, true);
       } catch {
-        return false; // no running instance of that profile answers (yet)
+        // No running instance of that profile answers (yet). One that took this long met an engine that has its bus
+        // name and does not answer: no launch sends there again for a while while a start is in flight.
+        const took = ChromeUtils.now() - began;
+        if (took > START_POLL_MS) {
+          this.#stalled.set(path, ChromeUtils.now() + STALL_FACTOR * took);
+        }
+        return false;
       }
-      this.#endStart(path, this.#starts.get(path)); // its engine answers: that start is over
+      this.#stalled.delete(path);
+      const held = this.#starts.get(path);
+      if (held) {
+        held.answered = true; // its engine answers: that start is over, and the launches waiting for it send now
+      }
+      this.#endStart(path, held);
       return true;
     };
-    if (send()) {
+    if (!(this.#starts.has(path) && quiet()) && send()) {
       return "delivered";
     }
     const pending = this.#starts.get(path);
     if (pending) {
-      while (this.#starts.get(path) === pending) {
-        await Promise.race([pending.over, new Promise(resolve => lazy.setTimeout(resolve, START_POLL_MS))]);
-        if (send()) {
+      for (;;) {
+        const wait = Math.max(START_POLL_MS, (this.#stalled.get(path) ?? 0) - ChromeUtils.now());
+        await Promise.race([pending.over, new Promise(resolve => lazy.setTimeout(resolve, wait))]);
+        if (this.#starts.get(path) !== pending) {
+          // Over: an engine answered another launch, and this one is sent there too; or the deadline passed, and the
+          // caller reads the profile again before it sends or starts anything.
+          return pending.answered && send() ? "delivered" : "waited";
+        }
+        if (!quiet() && send()) {
           return "delivered";
         }
       }
-      return "waited";
     }
     if (!start) {
       return null;

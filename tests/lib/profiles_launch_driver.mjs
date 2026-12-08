@@ -24,7 +24,12 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // processes: pid -> what /proc says of it (see PROCESSES), read by the real NulavioEngineLock.
 // answersAfter (#1093): an engine started on the profile answers the remote service once this many more command lines
 // sent to it have failed (its start-up); null, it never does. booting: the sends it still fails; up: it answers now.
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false };
+// failMs: how long each of those failed sends takes on the Shell's clock (a loaded bus), 0 by default.
+// stalls (#1093 review): the engine started on the profile has taken its bus name and never answers, so every command
+// line sent to it holds the Shell until D-Bus's timeout (STALL_MS on the Shell's clock) and then fails; stalling: it
+// is up. blocked: the Shell's clock at each such send.
+const STALL_MS = 25000;
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false, failMs: 0, stalls: false, stalling: false, blocked: [] };
 
 const service = {
   currentProfile: { id: "current" },
@@ -37,12 +42,19 @@ const service = {
     if (state.answersAfter !== null && !state.running && !state.up && state.booting === null) {
       state.booting = state.answersAfter;
     }
+    state.stalling ||= state.stalls && !state.running;
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
+    if (state.stalling) {
+      state.blocked.push(clock.now);
+      clock.now += STALL_MS; // the call is synchronous: nothing else runs meanwhile
+      throw new Error("no reply"); // D-Bus's timeout
+    }
     if (state.booting !== null) {
       if (state.booting > 0) {
         state.booting -= 1;
+        clock.now += state.failMs;
         throw new Error("no running instance yet"); // started, its remote service not answering yet
       }
       state.booting = null;
@@ -66,6 +78,7 @@ const service = {
     if (state.answersAfter !== null) {
       state.booting = state.answersAfter;
     }
+    state.stalling ||= state.stalls;
   },
 };
 
@@ -90,10 +103,10 @@ async function tick(ms) {
       break;
     }
     clock.timers.delete(due.id);
-    clock.now = due.at;
+    clock.now = Math.max(clock.now, due.at); // a send that blocked moved it on already
     due.callback();
   }
-  clock.now = end;
+  clock.now = Math.max(clock.now, end);
 }
 
 // The menus' reading of the engine's lock is the Shell's own module (#1052), run as it is against /proc below.
@@ -155,6 +168,7 @@ globalThis.ChromeUtils = {
     }
   },
   generateQI: () => () => {},
+  now: () => clock.now,
 };
 
 globalThis.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 0 } };
@@ -300,8 +314,9 @@ function prepare(conditions) {
     clock.timers.delete(id);
     timer.callback();
   }
-  const answersAfter = conditions.answersAfter ?? null;
+  const { answersAfter = null, failMs = 0, stalls = false } = conditions;
   Object.assign(state, { driven, lock, running, exitOnSend, settle, unlockGone, answersAfter, booting: null, up: false });
+  Object.assign(state, { failMs, stalls, stalling: false, blocked: [] });
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
@@ -396,7 +411,8 @@ async function together(conditions, launches, { steps = [1000], between = null }
     await tick(ms);
     startedAt.push(state.started.length);
   }
-  return { answers, started_at: startedAt, launched: state.launched.length, sent: state.sent, started: state.started, logged: state.logged };
+  const { launched, sent, started, logged, blocked } = state;
+  return { answers, started_at: startedAt, launched: launched.length, sent, started, logged, blocked, now: clock.now };
 }
 
 const cases = {
@@ -496,6 +512,12 @@ const cases = {
     together({ running: false }, [profileWindow, moveTab], { between: 0, steps: [14000, 2000] }),
   // Its engine running already: the window is brought forward, and the moved tab is sent there at once.
   moved_after_window_running: () => together({ running: true }, [profileWindow, moveTab], { between: 0, steps: [] }),
+  // #1093 review: the engine it started has taken its bus name and never answers, so each send holds the Shell for
+  // D-Bus's timeout. Three tabs moved there: the two that wait for the start do not each send to it again and again.
+  moved_thrice_stalls: () => together({ running: false, stalls: true }, [moveTab, moveTab, moveTab], { steps: [200000] }),
+  // A send that failed slowly on a loaded bus (300 ms, twice) while the engine starts: the second tab still waits for
+  // that engine, and is sent there once it answers.
+  moved_twice_slow_bus: () => together({ running: false, answersAfter: 2, failMs: 300 }, [moveTab, moveTab], { steps: [5000] }),
 };
 
 const results = {};

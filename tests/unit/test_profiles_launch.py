@@ -406,6 +406,23 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
         self.assertEqual((case["sent"], case["launched"], case["logged"]), ([], 1, []), case)
 
+    def test_waiting_for_an_engine_that_never_answers_adds_one_blocked_send_at_most(self):
+        """#1093 review: a send through the remote service is synchronous, and to an engine that has taken its bus name
+        but does not answer it holds the window until D-Bus's timeout (25 s in the driver). The launches that waited
+        sent to it every 250 ms, once more when the wait ended and again when read anew: eight such sends for three
+        moved tabs. Before #1093 each of the two later tabs made one; now one more for the start in flight, no more."""
+        case = self.cases["moved_thrice_stalls"]
+        self.assertEqual(len(case["blocked"]), 3, case)
+        self.assertEqual(case["answers"], ["launched"] * 3, case)
+        self.assertEqual((len(case["started"]), case["sent"], case["logged"]), (3, [], []), case)
+
+    def test_a_send_that_fails_slowly_does_not_end_the_wait(self):
+        """A loaded bus: the sends fail after 300 ms while the engine starts. The second tab sends less often, still
+        waits for that engine and is sent there once it answers; no second engine."""
+        case = self.cases["moved_twice_slow_bus"]
+        self.assertEqual((case["started_at"], len(case["started"]), case["blocked"]), ([1, 1], 1, []), case)
+        self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
+
     def test_a_window_of_a_running_profile_holds_nothing_once_it_answers(self):
         case = self.cases["moved_after_window_running"]
         self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)

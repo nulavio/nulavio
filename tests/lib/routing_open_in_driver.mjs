@@ -163,6 +163,7 @@ globalThis.ChromeUtils = {
     }
   },
   generateQI: () => () => {},
+  now: () => clock.now, // the Shell's clock (NulavioProfiles times its sends to a profile's engine, #1093 review)
 };
 
 // What the receiving engine shows of its windows: one open window whose tab strip the arrival tracking listens to.
