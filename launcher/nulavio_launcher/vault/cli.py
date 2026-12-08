@@ -21,7 +21,16 @@ from ..log import event as log_event
 from . import profiles, sodium
 from .core import Vault, VaultError, normalize_recovery_code, printable
 from .providers import Keyring, add_os_keyring, keyring_attributes, remove_os_keyring, take_back
-from .storage import REKEY, Container, StorageError, UnsafeStaging, encrypt_existing, rekey_space, tools_available
+from .storage import (
+    REKEY,
+    Container,
+    StorageError,
+    UnsafeStaging,
+    encrypt_existing,
+    rekey_space,
+    resolved_folder,
+    tools_available,
+)
 
 PR_SET_DUMPABLE = 4
 
@@ -230,7 +239,8 @@ def _again(args, prof: profile.Profile) -> str:
 def target(args) -> profile.Profile:
     """A launcher profile by name, or any engine profile directory by --path (e.g. one the browser created)."""
     if getattr(args, "path", None):
-        path = Path(args.path).expanduser().resolve()
+        # A link loop there is "storage-failed" on every Python, not a traceback (3.11, 3.12) (#1071, #1109).
+        path = resolved_folder(Path(args.path).expanduser())
         return profile.Profile(name=path.name, path=path)
     if not args.name:
         raise profile.ProfileError("give a profile name or --path")

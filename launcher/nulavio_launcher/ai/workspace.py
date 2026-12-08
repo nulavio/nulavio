@@ -419,7 +419,7 @@ class ProfileTarget(Workspace):
         from one read of it, as `nulavio run` goes by it (#984, #1041): no volume there is a locked profile, and another
         file system there (SSHFS, say), alone or over or under the volume, is refused with its own code, never read as
         the open profile. The read is strict, as `nulavio run`'s: a mount table that cannot be read, or a P that cannot
-        be resolved (a link loop is a RuntimeError on Python 3.11 and 3.12), is refused, never taken for an answer
+        be resolved (a link loop is storage.UnresolvedFolder, a RuntimeError), is refused, never taken for an answer
         (#1050). Only that look is in the `try`: a TargetError is a RuntimeError too."""
         try:
             gocryptfs, other = box.mount_kinds(strict=True)

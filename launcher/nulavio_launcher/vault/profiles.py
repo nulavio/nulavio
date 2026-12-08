@@ -210,7 +210,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         # (#1050 review).
         plain = _plain(box, strict=True)
         mounted = not plain and not refused and box.mounted(strict=True)
-    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
         raise storage.mount_check_failed(printable(prof.name), exc) from None
     if plain:
         raise VaultError("not-encrypted", f"profile '{printable(prof.name)}' is not protected: there is nothing to lock")
@@ -312,7 +312,7 @@ def _volume_visible_or_refuse(box: Container, prof: profile.Profile) -> bool:
     raises mount_check_failed."""
     try:
         rows = box._mounts_at_mountpoint(strict_table=True)
-    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop, on Python 3.11 and 3.12
+    except (OSError, RuntimeError) as exc:  # RuntimeError: P a link loop (storage.UnresolvedFolder, #1109)
         raise storage.mount_check_failed(printable(prof.name), exc) from None
     if not rows:
         return False
