@@ -2681,6 +2681,98 @@ older("page-changed");
 await idle();
 out.olderError = { announcements: announced.length - announcementsBefore, checks: pageReads - readsBeforeOldError };
 
+// #799 (OpenCodeReview on #773, round 3): after a pause the composer shows nothing from before it until a ready render
+// has read the conversation and the items again: no line above Send, no "Resumir", Send off. Each case resumes with
+// another recipient while the conversation's reply is held, and comes once plainly and once with a ready render begun
+// before the pause whose item-list reply arrives only after the resume.
+const ready = async () => {
+  blocked = null;
+  recipient = "Provedor";
+  selected = tab;
+  kept = [];
+  threadReply = { historyTurns: 1, historyChars: 23, recipient: "Provedor" };
+  $("allow-profile").fire("click");
+  await idle();
+};
+const holdRender = async () => {
+  hold = true;
+  $("allow-profile").fire("click");
+  await idle();
+  return held.length; // the render's item-list reply is on its way
+};
+const pause = async () => {
+  blocked = "assistant-paused";
+  $("allow-profile").fire("click");
+  await idle();
+};
+const resumeHeld = async to => {
+  blocked = null;
+  recipient = to;
+  holdThread = true;
+  $("allow-profile").fire("click");
+  await idle();
+};
+const releaseThread = async () => {
+  holdThread = false;
+  threadHeld.splice(0).forEach(answer => answer());
+  await idle();
+};
+const composer = () => ({ line: $("send-line").textContent, summarize: !$("summarize").hidden, send: !$("send").disabled });
+const lineAfter = () => $("send-line").textContent.split("|").slice(0, 2);
+// A Send the tools refuse because the assistant was paused: the panel shows the pause, then reads the conversation.
+out.pauseRefused = {};
+for (const [late, to] of [[false, "Quarto"], [true, "Quarto bis"]]) {
+  await ready();
+  const before = lineAfter();
+  const heldReplies = late ? await holdRender() : 0;
+  blocked = "assistant-paused";
+  refuse = "assistant-paused";
+  await send("Pergunta 50");
+  refuse = null;
+  const state = document.body.dataset.state;
+  await resumeHeld(to);
+  if (late) {
+    await release();
+  }
+  const resumed = composer();
+  await releaseThread();
+  out.pauseRefused[late ? "late" : "plain"] = { before, heldReplies, state, ...resumed, after: lineAfter() };
+}
+// A ready render whose item-list reply arrives while the assistant is paused, or only after the resume.
+out.spanPaused = {};
+for (const [late, to] of [[false, "Quinto"], [true, "Sexto"]]) {
+  await ready();
+  const heldReplies = await holdRender();
+  await pause();
+  if (!late) {
+    await release();
+  }
+  await resumeHeld(to);
+  if (late) {
+    await release();
+  }
+  const resumed = composer();
+  await releaseThread();
+  out.spanPaused[late ? "late" : "plain"] = { heldReplies, ...resumed, after: lineAfter() };
+}
+// "Resumir" offered for the selected tab, a pause, then a resume: it waits for the reads like the offer to include.
+out.summarizePaused = {};
+for (const late of [false, true]) {
+  await ready();
+  const before = !$("summarize").hidden;
+  const heldReplies = late ? await holdRender() : 0;
+  await pause();
+  await resumeHeld("Sétimo");
+  if (late) {
+    await release();
+  }
+  const resumed = { summarize: !$("summarize").hidden, include: !$("include-page").hidden };
+  await releaseThread();
+  out.summarizePaused[late ? "late" : "plain"] = { before, heldReplies, ...resumed, after: !$("summarize").hidden };
+}
+threadReply = null;
+recipient = "Provedor";
+
 console.log(JSON.stringify(out));
 """
 )
@@ -2928,6 +3020,37 @@ class PanelChipsTest(unittest.TestCase):
         self.assertTrue(out["resumedIncludeHidden"])
         self.assertTrue(out["resumedNoPageHidden"])
         self.assertEqual(out["resumedAfter"], ["assistantSendLine", "Terceiro"])
+
+    def test_after_a_send_refused_for_a_pause_the_line_waits_for_the_reads(self):
+        out = self._run()  # #799: neither the reads after the refusal nor a render from before draw into the composer
+        for case, to in (("plain", "Quarto"), ("late", "Quarto bis")):
+            got = out["pauseRefused"][case]
+            self.assertEqual(got["before"], ["assistantSendLine", "Provedor"], case)
+            self.assertEqual(got["heldReplies"], 1 if case == "late" else 0, case)
+            self.assertEqual(got["state"], "blocked", case)
+            self.assertEqual(got["line"], "", case)  # not the recipient or the size from before the pause
+            self.assertFalse(got["send"], case)
+            self.assertEqual(got["after"], ["assistantSendLine", to], case)
+
+    def test_a_render_whose_list_reply_spans_a_pause_draws_no_line(self):
+        out = self._run()  # #799: the reply arrives during the pause, or after the resume
+        for case, to in (("plain", "Quinto"), ("late", "Sexto")):
+            got = out["spanPaused"][case]
+            self.assertEqual(got["heldReplies"], 1, case)
+            self.assertEqual(got["line"], "", case)  # the render from before the pause does not draw for the resumed one
+            self.assertFalse(got["summarize"], case)
+            self.assertFalse(got["send"], case)  # nor turn Send on before the resumed render's reads
+            self.assertEqual(got["after"], ["assistantSendLine", to], case)
+
+    def test_after_a_pause_summarise_waits_for_the_reads(self):
+        out = self._run()  # #799
+        for case in ("plain", "late"):
+            got = out["summarizePaused"][case]
+            self.assertTrue(got["before"], case)
+            self.assertEqual(got["heldReplies"], 1 if case == "late" else 0, case)
+            self.assertFalse(got["summarize"], case)
+            self.assertFalse(got["include"], case)
+            self.assertTrue(got["after"], case)  # offered again once the selected tab is read
 
     def test_a_render_does_not_cancel_a_tab_event_check_on_its_way(self):
         out = self._run()  # #773 (OpenCodeReview, round 3): the tab event's reply drops the item it does not hold
