@@ -21,7 +21,7 @@ import time
 from .. import log, profile
 from . import storage
 from .core import RECOVERY_KDF, Vault, VaultError, printable
-from .providers import Keyring, add_os_keyring, unlock_os_keyring
+from .providers import Keyring, add_os_keyring, take_back, unlock_os_keyring
 from .storage import Container, recover_interrupted, recover_rekey
 
 
@@ -49,7 +49,8 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
     # 0700. A link (one that leads nowhere too), not a folder or another user's is refused ("storage-failed"): a
     # broken restore, never a profile that is not protected, whose files `nulavio run` would write (#954). A missing
     # one is a plain profile. Only `closing` (a lock request, the watcher) goes on past a refusal, so that an open
-    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then. A lock
+    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then, also when
+    # it is refused only at recover_interrupted()'s own look, after this one passed (#973). A lock
     # request and the watcher then unmount only a gocryptfs volume visible at P, its top mount (#1111, #1129).
     try:
         Container(prof.path).check_root()
@@ -76,6 +77,13 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         if not closing:
             raise
         log.event("vault.migration-not-settled", profile=prof.name, code=exc.code)
+        if isinstance(exc, storage.UnsafeVaultPath):
+            # P.vault refused at this second look (replaced after the first one passed; its check_root() is the only
+            # UnsafeVaultPath that reaches here): from here on as at the first refusal. No new key is settled and no
+            # bare folder repaired through it; on Python 3.11 to 3.13 that look raised and stopped the lock before
+            # the unmount (#973). A copy or an engine refused (UnsafeStaging, EngineOnProfile) leaves P.vault as
+            # checked, and the new key is still settled.
+            return Container(prof.path)
         outcome = None
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
@@ -107,11 +115,12 @@ def create(name: str, *, password: str | None, keyring: Keyring | None = None, p
     paths.ensure_private_dir(paths.profiles_root())
     box.root.mkdir(mode=0o700)
     vault = Vault.create(box.vault_path)
+    made = None
     try:
         if password:
             vault.add_password(password, kdf)
         if keyring is not None:
-            add_os_keyring(vault, keyring, label="computer login")
+            made = add_os_keyring(vault, keyring, label="computer login")
         code = vault.add_recovery_code(recovery_kdf or RECOVERY_KDF)
         vault.save()
         box.init(vault)
@@ -119,12 +128,43 @@ def create(name: str, *, password: str | None, keyring: Keyring | None = None, p
         profile.create(name, provider=provider, inside_container=True)
         box.unmount()
     except BaseException:
-        box.destroy()
+        try:
+            box.destroy()
+        finally:
+            # The computer login's key, stored before the failure, opens nothing once no key file holds its envelope:
+            # taken back then, or logged as vault.keyring-left (#1323). A clean-up that left the key file keeps it.
+            if made is not None and entry_unused(box, vault):
+                take_back(keyring, made.data["attributes"])
         raise
     finally:
         vault.lock()
     log.event("vault.create", profile=name, methods=[e.method for e in vault.envelopes()])
     return prof, code
+
+
+def entry_unused(box: Container, vault: Vault) -> bool:
+    """Whether a new protected profile or a protection that failed left nothing its computer-login entry opens (#964
+    review, rounds 1 and 2; #1323). Its key file never saved (refused, another request's key file there, no method):
+    nothing, and nothing on disk is looked at. Saved: create()'s clean-up and encrypt_existing()'s undo remove it, so
+    the entry goes only when neither vault.json nor its .bak is there, looked for without reading them and only once
+    P.vault itself is checked. A refused P.vault, or a key file there in any form, keeps the entry: the profile may be
+    protected and open with it. So does a look-up that fails for any other reason than "not there" (EIO, say):
+    os.path.lexists() read that as absent (round 3)."""
+    if "generation" not in vault.meta:  # set by save() before its first write
+        return True
+    try:
+        box.check_root()
+    except storage.StorageError:
+        return False
+    for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
+        try:
+            os.lstat(saved)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    return True
 
 
 def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code: str | None = None,
