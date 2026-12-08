@@ -530,12 +530,12 @@ class BrowserApprover(Approver):
                 time.sleep(self.poll)
             deadline = time.monotonic() + self.timeout
             while time.monotonic() < deadline:
-                answer = base.with_suffix(".answer")
-                if answer.exists():
-                    value = answer.read_text().strip()
+                if base.with_suffix(".answer").exists():
                     if _off(cancel):
-                        return "deny"  # cancelled as the person answered (the agent's client went away, #646)
-                    return value if value in ("once", "session", "deny") else "deny"
+                        # Cancelled as the person answered (the agent's client went away, #646): not taken, so the page
+                        # is told the request is no longer waiting (#1328).
+                        return "deny"
+                    return _take(base)
                 if _called_off(agent["id"], cancel, key_sha256):
                     return "deny"
                 time.sleep(self.poll)
@@ -544,10 +544,63 @@ class BrowserApprover(Approver):
             _remove_request(base)
 
 
+# The person's answer is acknowledged (#1328): the approver takes it by renaming `<id>.answer` to `<id>.taken`, and
+# answer_request() tells the page "answered" only when it finds, and removes, that acknowledgement. A rename is one
+# step, so an answer is either taken by the approver or withdrawn by answer_request(), never both.
+# How long answer_request() waits for it: the approver looks every `poll` (0.2 s) after reading the registry, and
+# a bridge that was killed never does.
+ANSWER_WAIT = 5.0
+# How long the approver waits for answer_request() to see the acknowledgement before it removes the request's files.
+TAKEN_WAIT = 2.0
+ACK_POLL = 0.02
+
+
+def _take(base: Path) -> str:
+    """Take the person's answer for the call that asked, and acknowledge it (`<id>.taken`): the answer returned is
+    the one taken. Gone meanwhile (answer_request() withdrew it), it is a denial the page already says is over.
+
+    The answer is opened before the rename and read through that descriptor (#1340 review): answer_request() may see
+    the acknowledgement and remove it as soon as it exists, so `<id>.taken` cannot be read by its name after the
+    rename. If `<id>.taken` is still there and is another file (another answer replaced it in between), nothing is
+    acknowledged and the call is denied. An answer that cannot be opened (a link, too many open files) is denied
+    without the rename, so answer_request() withdraws it and the page says the request expired."""
+    answer, taken = base.with_suffix(".answer"), base.with_suffix(".taken")
+    try:
+        fd = os.open(answer, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return "deny"
+    try:
+        before = os.fstat(fd)
+        try:
+            os.rename(answer, taken)
+        except FileNotFoundError:
+            return "deny"
+        try:
+            now = os.stat(taken, follow_symlinks=False)
+        except FileNotFoundError:
+            now = None  # answer_request() saw it and removed it already: the one the descriptor holds
+        if now is not None and (now.st_dev, now.st_ino) != (before.st_dev, before.st_ino):
+            value = ""
+        else:
+            try:
+                value = os.read(fd, 64).decode("ascii").strip()
+            except (OSError, UnicodeDecodeError):
+                value = ""
+    finally:
+        os.close(fd)
+    if value not in ("once", "session", "deny"):
+        taken.unlink(missing_ok=True)  # not an answer answer_request() writes: nothing is acknowledged
+        return "deny"
+    deadline = time.monotonic() + TAKEN_WAIT
+    while taken.exists() and time.monotonic() < deadline:
+        time.sleep(ACK_POLL)  # answer_request() removes it when it sees it; the request's files stay until then
+    return value
+
+
 def _remove_request(base: Path) -> None:
-    """A request's files. The answer first and once more at the end: answer_request() then tells an answer that was
-    taken (its file gone before the request's) from one written as the request ended (still there once it is gone)."""
-    for suffix in (".answer", ".json", ".seen", ".answer"):
+    """A request's files. The answer first and once more at the end, for one written as the request ended; the
+    acknowledgement last, so an answer_request() that looks late, after the request's file went, still finds it."""
+    for suffix in (".answer", ".json", ".seen", ".answer", ".taken"):
         base.with_suffix(suffix).unlink(missing_ok=True)
 
 
@@ -634,18 +687,52 @@ def pending_requests() -> list[dict]:
 
 
 def answer_request(request_id: str, answer: str) -> None:
+    """The person's answer to a request. Returns once the call that asked took it (#1328); raises when the request
+    is no longer waiting: it ended, it ends now, or no bridge took the answer in time (one killed while its page was
+    open). The answer is then withdrawn, so no call uses it later, and the page shows the request as expired."""
     if not REQUEST_ID_RE.fullmatch(request_id) or answer not in ("once", "session", "deny"):
         raise RegistryError("bad answer")
     base = requests_dir() / request_id
-    if not base.with_suffix(".json").exists():
-        raise RegistryError("no such request (expired?)")
+    request = base.with_suffix(".json")
+    try:
+        body = json.loads(request.read_text())
+    except FileNotFoundError:
+        raise RegistryError("no such request (expired?)") from None
+    except (OSError, ValueError):
+        body = None
+    wait = ANSWER_WAIT
+    expires = _request_expires(body)
+    if expires is not None:
+        # Within the request's time: its bridge waits a little past `expires` (from when a window took it), never past
+        # the margin after which Settings' overview removes its files.
+        wait = min(wait, (expires + STALE_REQUEST_GRACE - now()).total_seconds())
+        if wait <= 0:
+            raise RegistryError("no such request (expired?)")
     paths.write_private_file(base.with_suffix(".answer"), answer)
-    if not base.with_suffix(".json").exists() and base.with_suffix(".answer").exists():
-        # The call that asked ended while the answer was written (BrowserApprover.ask removed its files) and no one
-        # took it: the answer goes too, rather than stay on disk for no one (#646). One the approver read and removed
-        # (before the request's file) was answered.
-        base.with_suffix(".answer").unlink(missing_ok=True)
-        raise RegistryError("no such request (expired?)")
+    deadline = time.monotonic() + wait
+    while True:
+        if _acknowledged(base):
+            return
+        if not request.exists() or time.monotonic() >= deadline:
+            break
+        time.sleep(ACK_POLL)
+    # The call that asked ended (BrowserApprover.ask removed its files), or no bridge took the answer in time: the
+    # answer is withdrawn, rather than stay on disk for no one (#646) or be taken after the page was told otherwise.
+    try:
+        base.with_suffix(".answer").unlink()
+    except FileNotFoundError:
+        if _acknowledged(base):
+            return  # taken just now
+    raise RegistryError("no such request (expired?)")
+
+
+def _acknowledged(base: Path) -> bool:
+    """The approver took the answer (`<id>.taken`, which it waits for this to remove)."""
+    try:
+        base.with_suffix(".taken").unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def default_approver() -> Approver:

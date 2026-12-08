@@ -423,10 +423,10 @@ class AI {
   }
 
   /** Remove a request's files, in the bridge's own order (registry._remove_request): the answer first and
-      once more at the end, so the tools' answer_request tells an answer that was taken from one left behind. */
+      once more at the end, then the bridge's acknowledgement of an answer it took (#1328). */
   async #forget(id) {
     const dir = this.#requestsDir();
-    for (const suffix of [".answer", ".json", ".seen", ".answer"]) {
+    for (const suffix of [".answer", ".json", ".seen", ".answer", ".taken"]) {
       await IOUtils.remove(PathUtils.join(dir, `${id}${suffix}`), { ignoreAbsent: true }).catch(console.error);
     }
   }
