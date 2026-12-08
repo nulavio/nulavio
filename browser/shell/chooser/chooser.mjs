@@ -47,6 +47,10 @@ const BASE = "resource://builtin-addons/nulavio-shell/";
 const METHODS = ["password", "os-keyring", "recovery-code"];
 const SETTLED = { finished: "recovery-finished", undone: "recovery-undone", unsettled: "recovery-unsettled", unknown: "recovery-unknown" };
 const UNAVAILABLE = new Set(["tools-missing", "storage-unavailable", "helper-failed"]);
+// The helper's refusals of what is at `P.plaintext-migrating` for what it is, each with a notice of its own
+// (stagingRefused): wherever the chooser meets one, its `status` before the lock state, its `status` for a locked
+// profile, or the unlock step's `unlock`, an entry that came after the chooser's own look included (#1132).
+const STAGING = new Set(["staging-refused", "staging-unproven", "profile-folder-refused"]);
 
 // -- words ----------------------------------------------------------------------------------------
 
@@ -256,7 +260,11 @@ function stylesheet(document) {
   }
 }
 
-/** The dialog for one locked profile; resolves true once it is unlocked, false when the person goes back. */
+/**
+ * The dialog for one locked profile; resolves true once it is unlocked, false when the person goes back, or the
+ * helper's code when `unlock` was refused at the staging path (STAGING): the dialog is closed then, and its caller
+ * shows that refusal's notice in its place (#1132).
+ */
 function unlockDialog(document, profile, state, texts) {
   stylesheet(document);
   const kinds = new Set((state.methods ?? []).map(m => m.method).filter(m => METHODS.includes(m)));
@@ -420,6 +428,11 @@ function unlockDialog(document, profile, state, texts) {
           input.focus();
         } else if (UNAVAILABLE.has(code)) {
           say(t("storage-missing"), "error");
+        } else if (STAGING.has(code)) {
+          // Refused for what is at the staging path (written there while this step was up): no secret helps, so the
+          // step closes and the notice that says what to do replaces it (#1132).
+          console.error("Nulavio chooser: unlock", e);
+          finish(code);
         } else {
           console.error("Nulavio chooser: unlock", e);
           say(t("unexpected"), "error");
@@ -613,14 +626,11 @@ export async function beforeLaunch(document, profile) {
         if (UNAVAILABLE.has(e?.code ?? "")) {
           return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
         }
-        if (e?.code === "staging-refused") {
-          return await stagingRefused(document, profile); // a folder of another user's, a mount (#1069), or beside a P with files (#1131)
-        }
-        if (e?.code === "staging-unproven") {
-          return await stagingRefused(document, profile, e.code); // this profile's, beside an unproven protected copy (#1181)
-        }
-        if (e?.code === "profile-folder-refused") {
-          return await stagingRefused(document, profile, e.code); // P is a file, a link or another user's: named (#1192)
+        if (STAGING.has(e?.code)) {
+          // "staging-refused": a folder of another user's, a mount (#1069), or one beside a P with files (#1131);
+          // "staging-unproven": this profile's, beside an unproven protected copy (#1181); "profile-folder-refused": P
+          // is a file, a link or another user's, and is named (#1192).
+          return await stagingRefused(document, profile, e.code);
         }
         // It could not be settled (another file system at P, say).
         return await noticeDialog(document, t("migrating-headline"), t("migrating"));
@@ -661,6 +671,11 @@ export async function beforeLaunch(document, profile) {
       if (UNAVAILABLE.has(code)) {
         return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
       }
+      if (STAGING.has(code)) {
+        // An entry at the staging path that came after the chooser's look above (a restore writing it meanwhile): the
+        // same notice as for one it saw itself, never "unexpected" (#1132).
+        return await stagingRefused(document, profile, code);
+      }
       return await noticeDialog(document, t(code === "not-found" ? "gone-headline" : "unread-headline"), t(code === "not-found" ? "gone" : "unexpected"));
     }
     if (!answer.encrypted || !answer.locked) {
@@ -673,7 +688,9 @@ export async function beforeLaunch(document, profile) {
     }
     const { methods } = answer;
     const texts = { explain: await named("explain", profile), open: await named("open", profile) };
-    return await unlockDialog(document, profile, { methods }, texts);
+    const unlocked = await unlockDialog(document, profile, { methods }, texts);
+    // The unlock was refused at the staging path: its dialog is closed, and the notice takes its place (#1132).
+    return STAGING.has(unlocked) ? await stagingRefused(document, profile, unlocked) : unlocked;
   } finally {
     asking.delete(document);
   }
