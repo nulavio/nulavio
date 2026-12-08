@@ -125,6 +125,25 @@ function ublockReady(policy) {
   }
 }
 
+/**
+ * Whether the running uBlock Origin runs in private windows too (#1275): "policy" when the engine granted it from the
+ * build's policy (`private_browsing` in its ExtensionSettings entry, scripts/build/make_distribution.py), which the
+ * Add-ons page then offers no switch for, so it can only be turned off everywhere (read in the Firefox 161.0 source:
+ * XPIDatabase.sys.mjs, permissions()); "person" when it was allowed there by hand; false when it does not.
+ */
+function ublockPrivate(policy) {
+  try {
+    if (!policy.privateBrowsingAllowed) {
+      return false;
+    }
+    const settings = Services.policies?.getExtensionSettings(UBLOCK) ?? {};
+    return "private_browsing" in settings ? "policy" : "person";
+  } catch (e) {
+    console.error("Nulavio Privacy: uBlock Origin's private-window permission could not be read", e);
+    return null;
+  }
+}
+
 export class PrivacyError extends Error {
   constructor(code, message = code) {
     super(message);
@@ -364,12 +383,18 @@ class Privacy {
 
   /**
    * uBlock Origin's own state, as the add-on manager reports it, and `ready`: whether it filters yet (filterReady),
-   * or null when its toolbar button cannot be read (the engine's browserAction API is not there).
+   * or null when its toolbar button cannot be read (the engine's browserAction API is not there), and `private`:
+   * whether it runs in private windows too, and by whose choice (ublockPrivate).
    */
   filter() {
     const policy = WebExtensionPolicy.getByID(UBLOCK);
     const active = Boolean(policy?.active);
-    return { installed: Boolean(policy), active, ready: active ? ublockReady(policy) : false };
+    return {
+      installed: Boolean(policy),
+      active,
+      ready: active ? ublockReady(policy) : false,
+      private: active ? ublockPrivate(policy) : false,
+    };
   }
 
   /**

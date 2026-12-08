@@ -371,6 +371,10 @@ html[data-page="newtab"]:not([data-painted]) .page {
 /* "Seguro" is neutral (no green); what needs attention says so with its own mark. */
 .firstrun__facts li::before { color: var(--nv-color-text-secondary); }
 .firstrun__facts li[data-level="warn"]::before { background-color: var(--nv-color-status-warning); }
+/* A line said of the row above it (the content filter in private windows, #1275): no mark of its own, under the
+   row's words, and gone while that row does not say "ok". */
+.firstrun__facts .firstrun__fact-note { padding-inline-start: calc(1em + var(--nv-space-2)); font-size: var(--nv-type-caption-size); color: var(--nv-color-text-secondary); }
+.firstrun__facts .firstrun__fact-note[hidden] { display: none; }
 .firstrun__summary { gap: var(--nv-space-3); }
 .firstrun__summary div { grid-template-columns: minmax(6rem, 9rem) minmax(0, 1fr); align-items: baseline; gap: var(--nv-space-4); }
 .firstrun__summary dt { font-size: var(--nv-type-label-size); color: var(--nv-color-text-secondary); }

@@ -31,6 +31,10 @@ function show(key, text, level = "ok") {
     row.textContent = `${el.previousElementSibling.textContent}: ${text}`;
     row.dataset.level = level;
   }
+  // A line said of the fact under its row (the welcome's "also in private windows", #1275) shows only while it is "ok".
+  for (const line of document.querySelectorAll(`[data-follows="${key}"]`)) {
+    line.hidden = level !== "ok";
+  }
 }
 
 async function setting(api) {
@@ -821,13 +825,21 @@ async function firstRun() {
     profile.protection === "unlocked" ? "bandProtectedShort" : profile.protection === "plain" ? "bandUnprotected" : "bandProtectionUnknown";
   const fact = key => document.querySelector(`#status [data-status="${key}"]`);
   const factLine = key => `${fact(key).previousElementSibling.textContent}: ${fact(key).textContent}`;
+  // uBlock Origin runs in private windows too when the engine says the build's policy grants it, and then it can
+  // only be turned off everywhere (#1275): said under its row, which it follows (show()).
+  const filterPrivate = (await privacy.filter?.().catch(() => null))?.private === "policy";
   document.getElementById("firstrun-facts").replaceChildren(
     // Tracking protection and HTTPS-Only are settings, read at once: listed as they are, also when one is off.
     // The content filter is installed in the first seconds of a new profile: listed here only once it is there,
     // and reported where it is checked again ("Tudo pronto" and the new tab) while it is not. A listed row follows
     // its fact (show()): a filter disabled or removed while the welcome is shown is not left "active" (#945).
     ...["tracking", "https", "filter"].filter(key => key !== "filter" || fact(key).dataset.level === "ok")
-      .map(key => h("li", { "data-level": fact(key).dataset.level, "data-fact": key, text: factLine(key) })),
+      .flatMap(key => [
+        h("li", { "data-level": fact(key).dataset.level, "data-fact": key, text: factLine(key) }),
+        ...(key === "filter" && filterPrivate
+          ? [h("li", { class: "firstrun__fact-note", "data-follows": key, text: t("firstrunFilterPrivate") })]
+          : []),
+      ]),
     h("li", { "data-level": "ok", text: t("firstrunNothingSent") })
   );
   // The band as it is in this window, drawn small: this profile, and its state in the band's own words.

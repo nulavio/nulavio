@@ -38,6 +38,28 @@ console.log(JSON.stringify(Object.fromEntries(Object.entries(cases).map(([name, 
 
 BASE = "moz-extension://5d1c2a9e/img/"
 
+# NulavioPrivacy.filter()'s `private` (#1275) on stand-ins for the engine: uBlock Origin's WebExtensionPolicy and the
+# enterprise policies' ExtensionSettings entry for it (Services.policies.getExtensionSettings).
+PRIVATE = """
+globalThis.ChromeUtils = { defineESModuleGetters() {}, generateQI() { return () => {}; } };
+globalThis.Ci = { nsIDNSService: {} };
+console.error = () => {}; // the toolbar button is not there in these stand-ins (ublockReady says why on the console)
+const cases = JSON.parse(process.argv[2]);
+const out = {};
+let now;
+globalThis.WebExtensionPolicy = { getByID: id => (id === "uBlock0@raymondhill.net" ? now.policy : null) };
+globalThis.Services = { policies: { getExtensionSettings: id => {
+  if (now.settings === "throws") throw new Error("no policies");
+  return id === "uBlock0@raymondhill.net" ? now.settings : null;
+} } };
+const { NulavioPrivacy } = await import(process.argv[1]);
+for (const [name, state] of Object.entries(cases)) {
+  now = state;
+  out[name] = NulavioPrivacy.filter().private;
+}
+console.log(JSON.stringify(out));
+"""
+
 # The new tab's own functions for the line (show, showFilter, readFilter, summarise), cut from newtab.js and run on a
 # small stand-in for its page: readings that end out of order, a person who closed the details, the first run's copy
 # of the line, its welcome row, and what the polite status line says (OpenCodeReview on #939, #945).
@@ -55,7 +77,11 @@ const copy = el();
 // The welcome's row, as firstRun() draws it once the line says "active".
 const welcome = el("Content filter: filterActive 1.77.4");
 welcome.dataset.level = "ok";
-const lists = { "#status [data-status]": Object.values(rows), '[data-copy="filter"]': [copy], '[data-fact="filter"]': [welcome] };
+// The line under it that says uBlock Origin runs in private windows too (#1275), drawn shown with the row.
+const note = el("firstrunFilterPrivate");
+note.hidden = false;
+const lists = { "#status [data-status]": Object.values(rows), '[data-copy="filter"]': [copy], '[data-fact="filter"]': [welcome],
+  '[data-follows="filter"]': [note] };
 const document = {
   getElementById: id => byId[id],
   querySelector: sel => rows[/data-status="(\w+)"/.exec(sel)[1]],
@@ -75,7 +101,8 @@ const settle = () => new Promise(r => setTimeout(r, 0));
 const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].textContent, copy: copy.textContent,
   said_firstrun: byId["firstrun-filter-now"].textContent, said_welcome: byId["firstrun-welcome-filter-now"].textContent,
   open: byId["here-details"].open,
-  summary: byId["here-summary"].textContent, row: welcome.textContent, row_level: welcome.dataset.level });
+  summary: byId["here-summary"].textContent, row: welcome.textContent, row_level: welcome.dataset.level,
+  note_hidden: note.hidden });
 const out = {};
 """
 PAGE = (
@@ -253,6 +280,38 @@ class FilterReadyTest(unittest.TestCase):
 
 
 @requires_node
+class FilterPrivateWindowsTest(unittest.TestCase):
+    """#1275: the welcome says uBlock Origin runs in private windows only when the engine says the policy grants it."""
+
+    @classmethod
+    def setUpClass(cls):
+        active = {"active": True, "privateBrowsingAllowed": True}
+        cases = {
+            "not_installed": {"policy": None, "settings": None},
+            "off": {"policy": {"active": False, "privateBrowsingAllowed": True}, "settings": {"private_browsing": True}},
+            "by_policy": {"policy": active, "settings": {"installation_mode": "normal_installed", "private_browsing": True}},
+            "by_hand": {"policy": active, "settings": {"installation_mode": "normal_installed"}},
+            "by_hand_no_policies": {"policy": active, "settings": None},
+            "not_allowed": {"policy": {"active": True, "privateBrowsingAllowed": False}, "settings": {"private_browsing": False}},
+            "unreadable": {"policy": active, "settings": "throws"},
+        }
+        module = (SHELL / "modules" / "NulavioPrivacy.sys.mjs").as_uri()
+        done = subprocess.run(["node", "--input-type=module", "-e", PRIVATE, module, json.dumps(cases)],
+                              capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
+        cls.private = json.loads(done.stdout)
+
+    def test_granted_by_the_policy_is_told_apart_from_allowed_by_hand(self):
+        self.assertEqual(self.private["by_policy"], "policy")
+        self.assertEqual(self.private["by_hand"], "person")
+        self.assertEqual(self.private["by_hand_no_policies"], "person")
+
+    def test_nothing_is_said_where_it_does_not_run_there(self):
+        for name in ("not_installed", "off", "not_allowed"):
+            self.assertIs(self.private[name], False, name)
+        self.assertIsNone(self.private["unreadable"], "a reading that fails is not a 'no'")
+
+
+@requires_node
 class FilterLineBehaviourTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -309,6 +368,11 @@ class FilterLineBehaviourTest(unittest.TestCase):
         ):
             self.assertEqual((self.out[name]["row"], self.out[name]["row_level"]), (f"Content filter: {line}", level))
 
+    def test_the_private_windows_line_shows_only_while_the_row_says_active(self):
+        # #1275: drawn with a row that says "active"; gone while uBlock Origin loads, is off or is missing.
+        for name, hidden in (("loading", True), ("disabled", True), ("uninstalled", True), ("again", False)):
+            self.assertIs(self.out[name]["note_hidden"], hidden, name)
+
     def test_a_first_line_shown_by_an_event_s_reading_is_summarised(self):
         self.assertEqual(self.out["first_dropped"]["line"], "…", "the first reading started before the event")
         self.assertEqual(self.out["first_dropped"]["summary"], "", "a fact not shown yet keeps the summary pending")
@@ -363,6 +427,24 @@ class FilterLineTest(unittest.TestCase):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         facts = newtab.split('getElementById("firstrun-facts").replaceChildren(')[1].split("firstrunNothingSent")[0]
         self.assertIn('"data-fact": key', facts)
+        # #1275: the private-window line is listed only under the filter's row, only when the engine says the policy
+        # grants it, and it follows that row (show()).
+        self.assertIn('key === "filter" && filterPrivate', facts)
+        self.assertIn('"data-follows": key', facts)
+        self.assertIn('t("firstrunFilterPrivate")', facts)
+        self.assertIn('?.private === "policy"', newtab.split("const filterPrivate =")[1].split("\n")[0])
+
+    def test_both_languages_say_where_it_is_turned_off(self):
+        words = {
+            "en": ("private windows", "every window", "☰ menu → Add-ons and themes"),
+            "pt_BR": ("janelas privativas", "todas as janelas", "menu ☰ → Extensões e temas"),
+        }
+        for language, said in words.items():
+            messages = json.loads((SHELL / "_locales" / language / "messages.json").read_text(encoding="utf-8"))
+            for part in said:
+                self.assertIn(part, messages["firstrunFilterPrivate"]["message"], language)
+            # The same path as the line that says it is off (filterDisabled).
+            self.assertIn(said[2], messages["filterDisabled"]["message"], language)
 
     def test_the_polite_status_line_is_outside_the_details(self):
         html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
