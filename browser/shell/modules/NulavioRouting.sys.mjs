@@ -768,7 +768,11 @@ class NulavioRoutingClass {
       this.#startQueued++;
       this.#startQueue = this.#startQueue
         .then(() => this.#openWhenStarted(target, urls, by))
-        .catch(e => console.error("Nulavio routing: a link held for a starting window", e))
+        .catch(e => {
+          // Before any of them opened (each open has its own fallback): the engine's way, so none is dropped.
+          console.error("Nulavio routing: a link held for a starting window", e);
+          this.#openAsTheEngine(urls);
+        })
         .finally(() => this.#startQueued--);
       return true;
     } catch (e) {

@@ -179,6 +179,13 @@ class StartingWindowTest(unittest.TestCase):
         self.assertEqual(case["newWindows"], [self.A, self.B], case)
         self.assertEqual(case["log"], [], case)
 
+    def test_held_links_that_cannot_be_opened_in_their_window_are_not_dropped(self):
+        """The wait for the window fails (here its listener throws): the links go to the browser's own handler."""
+        case = self.cases["broken"]
+        self.assertEqual(case["received"], HELD_LINE, case)
+        self.assertEqual(case["engineLines"], [["-new-tab", self.A, "-new-tab", self.B]], case)
+        self.assertEqual(case["logged"], ["Nulavio routing: a link held for a starting window Error: the window went away"], case)
+
     def test_other_command_lines_are_left_to_the_engine(self):
         """A window that has started, no window at all, the command line that starts this instance (its links are the
         first window's own), and one with anything but -new-tab pairs: left as they came."""

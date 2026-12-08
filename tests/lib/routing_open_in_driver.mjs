@@ -1093,7 +1093,7 @@ function engineHandles(args, how) {
  * resolves with answer()). `log` is what happened to its tabs, in order; `how`, who opened each new tab (the module
  * says how it asked); `noted`, whether the band's arrival tracking was on when it opened.
  */
-function startingWindow({ firstLoad = "known" } = {}) {
+function startingWindow({ firstLoad = "known", broken = false } = {}) {
   let finish;
   let answer = null;
   const unload = new Set();
@@ -1110,6 +1110,9 @@ function startingWindow({ firstLoad = "known" } = {}) {
       uriToLoadPromise: firstLoad === "known" ? "about:home" : new Promise(resolve => (answer = resolve)),
     },
     addEventListener(type, listener) {
+      if (broken) {
+        throw new Error("the window went away"); // a window torn down meanwhile
+      }
       if (type === "unload") {
         unload.add(listener);
       }
@@ -1171,9 +1174,9 @@ const settle = async () => {
  * starts ("start") or is closed ("close"), or the case ends there ("none"). `late`: command lines delivered after its
  * delayed start-up and before its first load, which waits for session restore's answer when `firstLoad` is "answer".
  */
-async function whileStarting(lines, { firstLoad = "known", place = "top", initial = false, then = "start", late = [] } = {}) {
+async function whileStarting(lines, { firstLoad = "known", place = "top", initial = false, then = "start", late = [], broken = false } = {}) {
   reset();
-  const win = startingWindow({ firstLoad });
+  const win = startingWindow({ firstLoad, broken });
   if (place === "top") {
     state.topWindow = win;
   } else if (place === "pending") {
@@ -1223,6 +1226,7 @@ results.starting = {
   after_start_up: await whileStarting([], { firstLoad: "answer", late: [routedLine(A)] }),
   pending: await whileStarting([routedLine(A)], { place: "pending", firstLoad: "answer" }),
   closed: await whileStarting([routedLine(A, B)], { then: "close" }),
+  broken: await whileStarting([routedLine(A, B)], { broken: true, then: "none" }),
   started: await whileStarting([routedLine(A)], { place: "started" }),
   no_window: await whileStarting([routedLine(A)], { place: "none" }),
   initial: await whileStarting([routedLine(A)], { initial: true, then: "none" }),
