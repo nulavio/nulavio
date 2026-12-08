@@ -7307,7 +7307,9 @@ class DisconnectTest(Home):
         folder = registry.requests_dir()
         at = registry.now()
         request_id = "8888888888888888"
-        body = {"id": request_id, "agent": "Codex", "capability": "interact",
+        agent, _ = registry.add("Codex", "codex", "restricted")  # the body names a registered agent, as the bridge writes it
+        body = {"id": request_id, "agent_id": agent["id"], "agent": agent["name"], "capability": "interact",
+                "target": "example.org", "place": {"kind": "workspace"},
                 "expires": (at + _dt.timedelta(seconds=110)).isoformat(timespec="seconds")}  # fmt: skip
         (folder / f"{request_id}.json").write_text(json.dumps(body))
         (folder / f"{request_id}.seen").touch()  # the page was open when the bridge died
@@ -7315,7 +7317,8 @@ class DisconnectTest(Home):
         with mock.patch.object(registry, "grant_session", wraps=registry.grant_session) as grant:
             ai_cli.api_request({"op": "answer", "id": request_id, "answer": "session"})
         grant.assert_not_called()
-        self.assertEqual(json.dumps(registry.load(), sort_keys=True), before)
+        self.assertEqual(json.dumps(registry.load(), sort_keys=True), before)  # no grant for that agent, by any path
+        self.assertFalse(registry.get(agent["id"]).get("session_grants"))
         self.assertEqual((folder / f"{request_id}.answer").read_text(), "session")
         names = [f"{request_id}.answer", f"{request_id}.json", f"{request_id}.seen"]
         for seconds, listed, left in ((60, [request_id], names), (139, [], names), (141, [], [])):
