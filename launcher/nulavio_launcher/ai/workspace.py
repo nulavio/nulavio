@@ -230,11 +230,9 @@ class Workspace:
         except Exception as exc:
             # Only the engine: the folders stay while the Bridge holds this workspace, and a later start() can use
             # them; stop() at the end of the session removes a disposable one (#640). A connection the start made but
-            # did not publish closes; the engine it reaches is stopped here, unless a stop() took it already.
-            if bidi is not None and self.bidi is not bidi:
-                with contextlib.suppress(Exception):
-                    bidi.ws.close()
-            self.stop_engine()
+            # did not publish asks the engine it reaches to close, unless a stop() took that engine already, and then
+            # closes.
+            self.stop_engine(connection=bidi if bidi is not None and self.bidi is not bidi else None)
             if self._closed and self.disposable:
                 shutil.rmtree(self.dir, ignore_errors=True)  # what this start wrote after stop() removed the folder
             if not isinstance(exc, Cancelled) and self._gone():
@@ -265,20 +263,31 @@ class Workspace:
         if self.disposable:
             shutil.rmtree(self.dir, ignore_errors=True)
 
-    def stop_engine(self) -> None:
+    def stop_engine(self, connection: Bidi | None = None) -> None:
         """The engine ends; the folders stay, and start() can start a new engine in them (#640). The engine is taken
         under the lock it was launched under, so a start in progress on another thread and this stop never both end
-        it, and the start no longer uses it (#864)."""
+        it, and the start no longer uses it (#864).
+
+        `connection`: one a start that gives up made to its engine and did not publish; the engine is asked to close
+        through it, or it only closes when there is no engine left to ask."""
         with self._engine_lock:
             bidi, process = self.bidi, self.process
             self.bidi, self.process = None, None
+        if connection is not None:
+            if bidi is None and process is not None:
+                bidi = connection
+            else:
+                connection.ws.close()
         if bidi is not None:
             with contextlib.suppress(Exception):  # shutting down anyway
                 bidi.command("browser.close", {}, timeout=5)
             bidi.ws.close()
         if process is not None:
             try:
-                process.wait(timeout=10)
+                # An engine asked to close gets 10 s to. One nothing asked, because it has no connection yet (a start
+                # that gives up while the engine comes up, or a stop() that meets it then), would only wait them out:
+                # it ends at once, unless it has ended already (review of #864).
+                process.wait(timeout=10 if bidi is not None else 0)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:

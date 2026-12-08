@@ -20,6 +20,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -8232,13 +8233,37 @@ class DisconnectTest(Home):
 
     # #864: an engine start still in progress when the session ends.
 
+    class FakeEngine:
+        """A launched engine that runs until it is asked to close (`close()`) or its process group gets a signal (the
+        test's os.killpg). wait() never sleeps: a wait the engine would outlast raises TimeoutExpired at once, as when
+        its time ran out. Each wait's timeout and each signal are kept."""
+
+        def __init__(self, pid: int):
+            self.pid = pid
+            self.returncode: int | None = None
+            self.waits: list[float | None] = []
+            self.signals: list[int] = []
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits.append(timeout)
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired("nulavio", timeout)
+            return self.returncode
+
+        def close(self) -> None:
+            self.returncode = 0
+
     def engine_that_never_comes_up(
-        self, *, pause_in: str | None = None
-    ) -> tuple[list[mock.Mock], threading.Event, threading.Event]:
-        """The real Workspace.start, with a fake Nulavio engine whose automation endpoint never comes up: each process
-        the start launches goes in the list returned, and its wait() returns at once (it ended). With `pause_in` (a
+        self, *, pause_in: str | None = None, connects: bool = False
+    ) -> tuple[list[FakeEngine], threading.Event, threading.Event]:
+        """The real Workspace.start, with a fake Nulavio engine (FakeEngine) whose automation endpoint never comes up:
+        each engine the start launches goes in the list returned. With `connects`, the endpoint and the Shell's check
+        of local addresses come up instead, for a connection the test gives (workspace.Bidi). With `pause_in` (a
         function of the engine module the start calls), the start waits there until the release event is set; the
-        other event says it got there. No engine is run."""
+        other event says it got there. No engine is run, and no signal is sent."""
         from nulavio_launcher import engine
         from nulavio_launcher.ai import workspace as workspace_mod
 
@@ -8260,12 +8285,22 @@ class DisconnectTest(Home):
             real = stubs.get(name) or getattr(engine, name)
             self.enterContext(mock.patch.object(engine, name, pausing(real) if name == pause_in else real))
 
-        def popen(*_args, **_kwargs):
-            process = mock.Mock(pid=4_000_000, **{"poll.return_value": None, "wait.return_value": 0})
+        def popen(command, *_args, **_kwargs):
+            process = self.FakeEngine(4_000_000 + len(launched))
             launched.append(process)
+            if connects:
+                profile_dir = Path(command[command.index("--profile") + 1])
+                (profile_dir / "WebDriverBiDiServer.json").write_text('{"ws_port": 9}')
+                (profile_dir / GUARD_READY).touch()
             return process
 
+        def killpg(pid, sig):
+            process = next(p for p in launched if p.pid == pid)
+            process.signals.append(sig)
+            process.returncode = -sig
+
         self.enterContext(mock.patch.object(workspace_mod.subprocess, "Popen", side_effect=popen))
+        self.enterContext(mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg))
         return launched, paused, release
 
     @staticmethod
@@ -8303,7 +8338,8 @@ class DisconnectTest(Home):
         self.assertIsInstance(results[0], dict, results)
         self.assertTrue(results[0]["isError"], results)
         self.assertEqual(len(launched), 1)
-        launched[0].wait.assert_called_once_with(timeout=10)  # stopped once
+        # Stopped once, and at once: nothing asked it to close, so it gets no 10 s to (review of #864).
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
         self.assertIsNone(workspace.process)
         self.assertIsNone(workspace.bidi)
         self.assertFalse(workspace.dir.exists())
@@ -8342,7 +8378,7 @@ class DisconnectTest(Home):
         worker.join(5)
         self.assertFalse(worker.is_alive(), "the start still waits for the engine of a cancelled call")
         self.assertTrue(results[0]["isError"], results)
-        launched[0].wait.assert_called_once_with(timeout=10)
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
         workspace = bridge.workspace
         self.assertIsNotNone(workspace)
         self.assertIsNone(workspace.process)
@@ -8373,10 +8409,75 @@ class DisconnectTest(Home):
         self.assertFalse(thread.is_alive(), "the server still waits for the engine start")
         self.assertLess(time.monotonic() - started, 5)
         self.assertFalse(server._worker.is_alive())
-        launched[0].wait.assert_called_once_with(timeout=10)
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
         self.assertIsNone(workspace.process)
         self.assertFalse(workspace.dir.exists())
         self.assertEqual([json.loads(line).get("id") for line in out.getvalue().splitlines()], [0])
+
+    def test_a_call_cancelled_once_its_engine_answers_asks_that_engine_to_close(self):
+        """The call is cancelled after the start made its connection and before it published it: the engine is asked to
+        close through that connection and gets the time to, as a stop does with a published one, and the connection
+        closes (review of #864)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        cancel = threading.Event()
+        connections: list[mock.Mock] = []
+
+        def connect(_port):
+            def command(method, _params, **_kwargs):
+                if method == "session.subscribe":
+                    cancel.set()  # the client's cancel comes while the start subscribes
+                elif method == "browser.close":
+                    launched[-1].close()
+                return {}
+
+            connection = mock.Mock(**{"command.side_effect": command})
+            connections.append(connection)
+            return connection
+
+        self.enterContext(mock.patch.object(workspace_mod, "Bidi", side_effect=connect))
+        worker, results = self.call_aside(bridge, "tab_new", {}, cancel)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual(len(connections), 1)
+        self.assertEqual([c.args[0] for c in connections[0].command.call_args_list], ["session.subscribe", "browser.close"])
+        connections[0].ws.close.assert_called_once_with()
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertIsNone(bridge.workspace.process)
+        self.assertIsNone(bridge.workspace.bidi)
+        bridge.end()
+
+    def test_stopping_an_engine_gives_time_only_to_one_asked_to_close(self):
+        """stop_engine(): an engine with a connection is asked to close and gets 10 s; one without (still coming up) is
+        sent SIGTERM at once, and one that already ended is sent nothing (review of #864)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        for case, connected, returncode, expected in (
+            ("asked", True, None, ([], [10])),
+            ("coming-up", False, None, ([signal.SIGTERM], [0, 5])),
+            ("ended", False, 1, ([], [0])),
+        ):
+            with self.subTest(case):
+                ws = Workspace(f"ag-{case}", disposable=True, engine=mock.Mock())
+                self.addCleanup(shutil.rmtree, ws.dir, True)
+                engine = ws.process = self.FakeEngine(4_000_000)
+                engine.returncode = returncode
+                if connected:
+                    ws.bidi = mock.Mock(**{"command.side_effect": lambda *_a, engine=engine, **_k: engine.close()})
+
+                def killpg(pid, sig, engine=engine):
+                    self.assertEqual(pid, engine.pid)
+                    engine.signals.append(sig)
+                    engine.returncode = -sig
+
+                with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
+                    ws.stop_engine()
+                self.assertEqual((engine.signals, engine.waits), expected)
+                self.assertIsNone(ws.process)
 
     def test_serve_waits_for_a_call_that_cleans_up_after_the_end(self):
         """A call still running after the server's wait sees the end (Bridge.end) and cleans up what it started: serve()
