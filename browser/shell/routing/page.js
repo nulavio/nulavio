@@ -54,9 +54,35 @@ async function openHere(url, rule, remember) {
   await browser.tabs.update(tab.id, { url: url.href });
 }
 
+// What the page says once its destination is gone, set by render() for the page's mode: the words it shows for a
+// missing destination, and whether its "why" names that profile.
+const missing = { explain: null, why: false };
+
+// #1170: a refusal that says the destination is gone draws the page as for a missing destination. The card, the "why"
+// and the "Remember" choice and hint named it and said where later links would go; "Remember" is unchecked too, so
+// "open here" does not save a choice the page no longer shows.
+function destinationGone() {
+  for (const end of ["route-from", "route-to"]) {
+    document.getElementById(end).replaceChildren();
+  }
+  document.getElementById("route").hidden = true;
+  if (missing.why) {
+    document.getElementById("why").hidden = true;
+    document.getElementById("why-text").textContent = "";
+    document.getElementById("edit-rules").hidden = false;
+  }
+  document.getElementById("remember").checked = false;
+  document.getElementById("remember-field").hidden = true;
+  document.getElementById("remember-label").textContent = "";
+  document.getElementById("remember-hint").textContent = "";
+  if (missing.explain) {
+    document.getElementById("explain").textContent = missing.explain;
+  }
+}
+
 // The link to the profile a button names (lib/reach.js), by id and directory. A refusal that says the profile is gone
 // (deleted, or its id now names a new one, #1105) takes the buttons that name it away, so a click does not repeat the
-// refusal; "open here" and "Don't open" stay (#1130 review).
+// refusal; "open here" and "Don't open" stay (#1130 review). The rest of the page stops naming it (#1170).
 async function send(profileId, href, path) {
   try {
     await openOrUnlock(profileId, href, path);
@@ -65,6 +91,8 @@ async function send(profileId, href, path) {
       for (const b of document.querySelectorAll("#actions button[data-target]")) {
         b.remove();
       }
+      document.querySelector("#actions button")?.setAttribute("aria-describedby", "explain");
+      destinationGone();
     }
     throw e;
   }
@@ -75,7 +103,8 @@ async function send(profileId, href, path) {
 // of the profile the button names, so a new profile that got its id since is refused, not sent the link (#1105).
 // "Remember" is saved once the link went (to the profile, or to its unlock page): a refused send leaves the rule
 // asking, never sending later links unasked to a profile that got the id (#1130 review). Not saved after the link
-// went (the rule was removed meanwhile, say), the page says that, not that the link did not go.
+// went (the rule was removed meanwhile, say), the page says that, not that the link did not go. Not saved includes a
+// choice the group's store did not take: routing then leaves the rule as it was here too (#1170, #writeRules).
 async function openThere(url, rule, targetPath, remember, name) {
   await send(rule.profileId, url.href, targetPath);
   sent = true;
@@ -105,6 +134,9 @@ function button(label, kind, action, { target = false } = {}) {
     } catch (e) {
       announce(errorText(e), "error");
       enableActions(true);
+      if (!el.isConnected) {
+        document.querySelector("#actions button")?.focus(); // the button was taken away (send): not the page's end
+      }
     }
   });
   return el;
@@ -179,9 +211,14 @@ async function render() {
     : null;
   if (mode === "ask") {
     const explain = { typed: "routingAskExplainTyped", page: "routingAskExplainPage" }[held.src] ?? "routingAskExplain";
+    // #1170: a rule whose profile is gone says that, not that the rule is gone; a send refused as gone says it too.
+    missing.explain = t("routingAskMissing", [host]);
+    missing.why = Boolean(rule && target);
     document.getElementById("explain").textContent = target
       ? t(explain, [host, target.name])
-      : t("routingRuleGone", [host]);
+      : rule?.missing
+        ? missing.explain
+        : t("routingRuleGone", [host]);
     if (target) {
       const openIn = () => openThere(url, rule, targetPath, remember(), target.name);
       actions.push(toTarget ?? button(t("routingOpenIn", [target.name]), "button--primary", openIn, { target: true }));
@@ -198,9 +235,11 @@ async function render() {
     // for, by id and directory: a new profile that got its id since is not it (#1075).
     const chosen = people?.profiles.find(p => p.id === held.p && p.path === held.path) ?? null;
     const launch = held.why === "launch" && chosen;
+    missing.explain = t("routingBlockedMissingDefault", [host]);
+    missing.why = state.fallback?.profileId === held.p; // "Links from other apps open in <the profile that is gone>"
     document.getElementById("explain").textContent = launch
       ? t("routingBlockedLaunchDefault", [host, chosen.name])
-      : t("routingBlockedMissingDefault", [host]);
+      : missing.explain;
     if (state.fallback?.profileName) {
       document.getElementById("why").hidden = false;
       document.getElementById("why-text").textContent = t("routingWhyDefault", [state.fallback.profileName]);
@@ -222,9 +261,11 @@ async function render() {
   } else {
     const why = held.why;
     const name = target?.name ?? null; // the profile the link was held for, or none
+    missing.explain = t("routingBlockedMissing", [host]);
+    missing.why = Boolean(rule && target);
     document.getElementById("explain").textContent =
       why === "missing" || !name
-        ? t("routingBlockedMissing", [host])
+        ? missing.explain
         : why === "launch"
           ? t("routingBlockedLaunch", [host, name])
           : why === "locked"
