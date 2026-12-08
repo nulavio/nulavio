@@ -137,11 +137,12 @@ PREF_WRITERS = {
     "NulavioRouting.sys.mjs": {
         "clearUserPref(FALLBACK_PATH_PREF)": 1,
         "clearUserPref(FALLBACK_PREF)": 1,
+        "clearUserPref(RULES_PREF)": 1,  # a rule write the group did not take, undone here (#1170)
         "setBoolPref(ENABLED_PREF)": 1,
         "setBoolPref(IN_PAGE_PREF)": 1,
         "setIntPref(FALLBACK_PREF)": 1,
         "setStringPref(FALLBACK_PATH_PREF)": 1,
-        "setStringPref(RULES_PREF)": 1,
+        "setStringPref(RULES_PREF)": 2,  # the rules, and the rules from before a write the group did not take (#1170)
     },
     "NulavioSearch.sys.mjs": {"setBoolPref(pref)": 1, "setIntPref(PREF_MIGRATION)": 1, "setStringPref(PREF_OPTIN)": 1},
     # the web services the person added for translation, the target language, and whether private windows offer
