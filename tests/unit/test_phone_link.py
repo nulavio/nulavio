@@ -680,6 +680,45 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertTrue(phone_session.is_current_request(box, "a-later-session"))
         self.assertNotIn(phone_session.request_record(box).parent, box.root.parents)  # not inside the profile's folders
 
+    def test_07m_a_qr_that_cannot_be_shown_puts_the_earlier_request_back(self):
+        # #844, item 5: a later start whose QR cannot be shown (the browser stopped reading the helper's answer) ends
+        # with storage-failed and no QR. The earlier request, still on the person's screen, is the pending one again:
+        # before, the record went on naming the start that failed, and approving the earlier QR opened nothing.
+        self.pair()
+        box = profiles.container(self.prof)
+        first_session, first, first_thread = self.start("unlock", {"autolock": False})
+        answers = []
+
+        def emit(message):
+            answers.append(message)
+            if "qr" in message:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        phone_session.unlock(phone_session.Session("unlock"), {"path": str(self.prof.path), "autolock": False}, emit,
+                             self.phone.resolver)  # fmt: skip
+        self.assertEqual([sorted(message) for message in answers], [["expiry", "qr", "session"], ["error"]])
+        self.assertEqual(answers[-1], {"error": "storage-failed"})
+        self.assertTrue(phone_session.is_current_request(box, first_session.id))
+
+        phone = self.phone.unlock(first["qr"])
+        first_thread.join(20)
+        phone.join(20)
+        self.assertEqual(first_session.state, "unlocked")
+        self.assertTrue(box.mounted())
+        profiles.lock(self.prof)
+
+    def test_07n_a_first_request_whose_qr_cannot_be_shown_leaves_no_record(self):
+        # #844, item 5: with no earlier request, the failed one's record is removed, not left naming it.
+        box = profiles.container(self.prof)
+
+        def publish():
+            raise BrokenPipeError(32, "Broken pipe")
+
+        with self.assertRaises(BrokenPipeError):
+            phone_session.claim_request(box, "a-session", publish)
+        self.assertFalse(phone_session.request_record(box).exists())
+        self.assertFalse(phone_session.is_current_request(box, "a-session"))
+
     def test_07k_a_backup_put_back_does_not_revive_a_replaced_request(self):
         # #844, item 1: a backup of the profile's folder taken while request A waits, then request B, whose notice
         # to A's helper does not arrive (these sessions serve no control socket), then the backup put back over the

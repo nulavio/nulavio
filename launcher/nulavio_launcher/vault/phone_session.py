@@ -257,7 +257,9 @@ def claim_request(box: storage.Container, session_id: str, publish=None) -> str:
 
     `publish` (the helper's first answer, its QR) runs once the record is written and before the lock is let go:
     a later request cannot replace this one between the two, so a QR shown was the pending request when it was
-    shown (#823 review, round 3)."""
+    shown (#823 review, round 3). When it fails, no QR was shown for this request: the record is put back as it
+    was, still under the lock, and the error raised (#844). The earlier request, whose QR is still on the screen, is
+    then the pending one again, as it was before this start; before, it stayed replaced by a request that ended."""
     with _request_lock(box) as record:
         try:
             previous = _recorded(record)
@@ -265,8 +267,24 @@ def claim_request(box: storage.Container, session_id: str, publish=None) -> str:
             previous = ""  # a damaged record names no session; it is replaced below
         paths.write_private_file(record, session_id)
         if publish is not None:
-            publish()
+            try:
+                publish()
+            except BaseException:
+                _put_back(record, previous)
+                raise
     return previous
+
+
+def _put_back(record: Path, previous: str) -> None:
+    """The record as it was before a claim whose QR could not be shown: the earlier session, or none. A record that
+    cannot be put back still names the failed request, whose helper ends now: no request opens the profile then."""
+    try:
+        if previous:
+            paths.write_private_file(record, previous)
+        else:
+            record.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def is_replaced(box: storage.Container, session_id: str) -> bool:
