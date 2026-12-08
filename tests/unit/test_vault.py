@@ -1897,15 +1897,20 @@ class KeyringTest(VaultTestCase):
     def test_a_read_back_that_fails_takes_back_the_item_it_stored(self):
         vault, _, _ = self.new_vault()
         events, logged = self.events()
-        with mock.patch.object(providers, "TIMEOUT", 1), logged, self.assertRaises(VaultError) as ctx:
+        envelope = "0123456789abcdef0123456789abcdef"  # the id add_os_keyring() gives the item it stores
+        with (
+            mock.patch.object(providers, "TIMEOUT", 1),
+            mock.patch.object(providers, "new_id", return_value=envelope),
+            logged,
+            self.assertRaises(VaultError) as ctx,
+        ):
             add_os_keyring(vault, self.keyring_that(lookup="hang"))
         self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-unavailable", "TimeoutExpired"))
         self.assertEqual(self.items(), [])
         # The look-up that would confirm the removal hangs too: what could not be confirmed is logged as left, with
         # the envelope that finds the item, which no key file holds (#1323 review).
-        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-unavailable", "envelope": mock.ANY})])
-        self.assertRegex(events[0][1]["envelope"], r"\A[0-9a-f]{32}\Z")
-        self.assertNotIn(events[0][1]["envelope"], [e.id for e in vault.envelopes()])
+        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-unavailable", "envelope": envelope})])
+        self.assertNotIn(envelope, [e.id for e in vault.envelopes()])
         self.assertEqual(vault.envelopes("os-keyring"), [])
         events.clear()
         with logged, self.assertRaises(VaultError) as ctx:
