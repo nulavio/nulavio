@@ -377,6 +377,60 @@ class PasswordsTest(unittest.TestCase):
         self.assertTrue(harness.wait_until(self.on_warning, 10), f"no warning after Back: {self.m.current_url()}")
         self.assertEqual(self.warning_params(), {"url": self.fake + "/", "in": "frame"})
 
+    def test_01m_a_pending_continue_with_the_keyboard_focus_keeps_a_full_contrast_dashed_ring(self):
+        """#1281: Continue pressed from the keyboard is pending (aria-disabled) while its choice is saved, and keeps the
+        focus. While it shows the focus ring it is not dimmed, and the ring turns dashed with its colour and width;
+        without the focus it is dimmed with the disabled-state opacity. Computed by the engine, against the whole
+        cascade: test_shell only reads the rules. The save is held until the test ends, and then remembers nothing."""
+        url = self.focus_password(self.fake)
+        self.assertTrue(url.startswith(self.base + "passwords/lookalike.html"), url)
+        self.warning_ready()
+        hold = (
+            f"const p = {PASSWORDS}.NulavioPasswords;"
+            "p.dismissFor = () => new Promise(resolve => { p.heldDismiss = resolve; }); return true;"
+        )
+        release = (
+            f"const p = {PASSWORDS}.NulavioPasswords; p.heldDismiss?.({{ dismissed: false }});"
+            "delete p.heldDismiss; delete p.dismissFor; return true;"
+        )
+        self.addCleanup(chrome_async, self.m, release)  # test_02 and test_06 expect no pair before them
+        chrome_async(self.m, hold)
+
+        def press(key: str) -> None:
+            keys = [{"type": "keyDown", "value": key}, {"type": "keyUp", "value": key}]
+            self.m.send("WebDriver:PerformActions", {"actions": [{"type": "key", "id": "keys", "actions": keys}]})
+            self.m.send("WebDriver:ReleaseActions")
+
+        # The button's own opacity, the one it is seen with (its ancestors' too), its ring, and the token.
+        look = (
+            "const b = document.getElementById('continue'); const style = getComputedStyle(b); let seen = 1;"
+            "for (let e = b; e; e = e.parentElement) { seen *= Number(getComputedStyle(e).opacity); }"
+            "return { focused: document.activeElement === b, ring: b.matches(':focus-visible'),"
+            " pending: b.getAttribute('aria-disabled') === 'true', opacity: Number(style.opacity), seen,"
+            " outline: [style.outlineStyle, style.outlineColor, style.outlineWidth],"
+            " token: Number.parseFloat(style.getPropertyValue('--nv-state-disabledOpacity')) };"
+        )
+        self.assertEqual(self.m.execute("return document.activeElement.id;"), "go-real")
+        press("\ue004")  # Tab: from the real site's button to Continue, which shows the focus ring
+        before = self.m.execute(look)
+        self.assertEqual((before["focused"], before["ring"], before["pending"]), (True, True, False), before)
+        self.assertEqual(before["outline"][0], "solid", before)
+        self.assertNotEqual(before["outline"][2], "0px", before)
+        press("\ue007")  # Enter: the press, held while its choice is saved
+        pending = "return document.getElementById('continue').getAttribute('aria-disabled') === 'true';"
+        self.assertTrue(harness.wait_until(lambda: self.m.execute(pending), 10), "Continue is not pending")
+        ringed = self.m.execute(look)
+        self.assertEqual((ringed["focused"], ringed["ring"]), (True, True), ringed)
+        self.assertEqual((ringed["opacity"], ringed["seen"]), (1, 1), f"the focus ring is dimmed: {ringed}")
+        self.assertEqual(ringed["outline"], ["dashed", *before["outline"][1:]], ringed)
+        self.assertTrue(self.on_warning(), self.m.current_url())
+        # Still pending, without the focus (the real site's button has it again): dimmed, as a disabled button is.
+        self.m.execute("document.getElementById('go-real').focus();")
+        dimmed = self.m.execute(look)
+        self.assertEqual((dimmed["focused"], dimmed["ring"], dimmed["pending"]), (False, False, True), dimmed)
+        self.assertLess(dimmed["token"], 1, dimmed)  # else the two looks could not be told apart
+        self.assertAlmostEqual(dimmed["opacity"], dimmed["token"], places=3, msg=f"a pending Continue is not dimmed: {dimmed}")
+
     def test_02_lookalike_site_shows_the_warning_and_continue_is_remembered(self):
         url = self.focus_password(self.fake)
         self.assertTrue(url.startswith(self.base + "passwords/lookalike.html"), url)
