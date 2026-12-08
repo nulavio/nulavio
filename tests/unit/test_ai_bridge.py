@@ -3138,7 +3138,9 @@ class AuditTest(Home):
                     self.assertEqual(armed, [], done)  # that read came, and changed the session
                     self.assertTrue(result["isError"], result)
                     self.assertFalse({"open", "send", "drop"} & set(done), done)
-                    self.assertEqual(page["held"], 1)  # still held in the page: nothing went out
+                    # Nothing was taken from the page (in the Bridge, a stop, a revocation or a new key also ends the
+                    # session's engines; this stand-in keeps the page).
+                    self.assertEqual(page["held"], 1)
                     entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
                     if reason is None:
                         self.assertEqual(entry["outcome"], "error:cancelled")

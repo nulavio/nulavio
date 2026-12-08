@@ -1734,7 +1734,8 @@ class Bridge:
 
         The last read of the agent record before the documents counted are opened or sent (_may_submit) is followed by
         the call's own check (_go_on, #837): a session stopped, paused, revoked or re-keyed during it lets nothing go and
-        is refused, saying what was done; a call cancelled during it ends there. The forms stay held.
+        is refused, saying what was done; a call cancelled during it ends there. A pause or a cancel leaves the forms
+        held in the page; a stop, a revocation or a new key ends the session's engines, the page with them (close).
 
         `earlier`: forms held from an earlier action, before this call acts (_earlier_forms). Nothing of this call took
         the tab elsewhere then, so forms counted in a page it moved to meanwhile are neither asked about, sent nor
@@ -1775,8 +1776,8 @@ class Bridge:
             allowed = self._may_submit()  # "for this session": these documents stop holding, too
         try:
             # That read of the agent record is the last before the documents counted are opened or sent (#837): a stop,
-            # a pause, a revocation or a new key that came during it lets nothing go, and the forms stay held. A call
-            # cancelled meanwhile sends nothing more to the page either.
+            # a pause, a revocation or a new key that came during it lets nothing go (a pause leaves the forms held; the
+            # others end the session's engines). A call cancelled meanwhile sends nothing more to the page either.
             self._go_on("submit_forms", checked, at=here)
         except Denied as denied:
             denied.detail = f"{what} was done; the form the page then tried to send was not sent."
