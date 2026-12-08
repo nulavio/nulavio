@@ -3080,12 +3080,13 @@ class AuditTest(Home):
     # the tab after that lookup.
     def changed_in_submit_read(self, bridge, name: str, cancel: threading.Event, armed: list[int]):
         """A patch of _may_submit that changes the session during its read number `armed[0]` (0 the first), after the
-        agent record was read: `name` "stop", "pause", "key" (a new key) or "cancel". Disarms then."""
+        agent record was read: `name` "stop", "pause", "key" (a new key), "revoke" or "cancel". Disarms then."""
         real_may_submit = tools.Bridge._may_submit
         change = {
             "stop": lambda: registry.set_stopped(True),
             "pause": lambda: registry.pause(bridge.agent_id, True),
             "key": lambda: registry.rotate_token(bridge.agent_id),
+            "revoke": lambda: registry.revoke(bridge.agent_id),
             "cancel": cancel.set,
         }[name]
 
@@ -3104,7 +3105,8 @@ class AuditTest(Home):
     def test_a_session_changed_while_the_permission_for_a_held_form_is_read_lets_nothing_go(self):
         # A form held from an earlier action, settled with submit_forms allowed (the read is the last before the documents
         # are opened) or after a question about it (the read after the answer, before it is sent); and a form the click
-        # itself made the page send: a stop, a pause, a new key or a cancel during that read lets nothing go.
+        # itself made the page send: a stop, a pause, a new key, a revocation or a cancel during that read lets nothing
+        # go.
         self.addCleanup(registry.set_stopped, False)
         cases = (
             # (what was done, held from before, grants, the read that changes the session)
@@ -3113,7 +3115,8 @@ class AuditTest(Home):
             ("The click", 0, (("submit_forms", "allow"),), 0),
         )
         for what, held, grants, read in cases:
-            for name, reason in (("stop", "stopped"), ("pause", "paused"), ("key", "key-replaced"), ("cancel", None)):
+            for name, reason in (("stop", "stopped"), ("pause", "paused"), ("key", "key-replaced"), ("revoke", "revoked"),
+                                 ("cancel", None)):  # fmt: skip
                 with self.subTest(what=what, grants=grants, name=name):
                     registry.set_stopped(False)
                     approver = Approve("once")
