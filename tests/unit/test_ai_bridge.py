@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import datetime as _dt
 import fcntl
 import hashlib
@@ -7454,6 +7455,27 @@ class DisconnectTest(Home):
                     value = registry._take(base)
                 self.assertEqual(value, "once" if case == "acknowledged at once" else "deny")
                 self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_that_cannot_be_opened_is_not_taken(self):
+        """#1340 recheck: an answer the approver cannot open (a link, too many open files) is denied without the
+        rename, so no acknowledgement is made and answer_request() withdraws it: the page says expired, not answered."""
+        base = registry.requests_dir() / "0123456789abcdee"
+        target = registry.requests_dir() / "elsewhere"
+        for case in ("a link", "too many open files"):
+            with self.subTest(case):
+                if case == "a link":
+                    target.write_text("session")
+                    base.with_suffix(".answer").symlink_to(target)
+                    opened = contextlib.nullcontext()
+                else:
+                    registry.paths.write_private_file(base.with_suffix(".answer"), "once")
+                    opened = mock.patch.object(registry.os, "open", side_effect=OSError(errno.EMFILE, "too many"))
+                with opened:
+                    self.assertEqual(registry._take(base), "deny")
+                self.assertTrue(base.with_suffix(".answer").is_symlink() or base.with_suffix(".answer").exists())
+                self.assertFalse(base.with_suffix(".taken").exists())
+                base.with_suffix(".answer").unlink()
+                target.unlink(missing_ok=True)
 
     def test_a_killed_bridges_requests_are_not_listed_and_are_removed(self):
         """#850: a bridge killed before its clean-up leaves its request files. Settings' overview does not list a

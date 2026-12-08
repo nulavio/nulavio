@@ -561,17 +561,16 @@ def _take(base: Path) -> str:
 
     The answer is opened before the rename and read through that descriptor (#1340 review): answer_request() may see
     the acknowledgement and remove it as soon as it exists, so `<id>.taken` cannot be read by its name after the
-    rename. The descriptor must be the file the rename took; if another answer replaced it in between, nothing is
-    acknowledged and the call is denied."""
+    rename. If `<id>.taken` is still there and is another file (another answer replaced it in between), nothing is
+    acknowledged and the call is denied. An answer that cannot be opened (a link, too many open files) is denied
+    without the rename, so answer_request() withdraws it and the page says the request expired."""
     answer, taken = base.with_suffix(".answer"), base.with_suffix(".taken")
     try:
         fd = os.open(answer, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return "deny"
     except OSError:
-        fd = None
+        return "deny"
     try:
-        before = os.fstat(fd) if fd is not None else None
+        before = os.fstat(fd)
         try:
             os.rename(answer, taken)
         except FileNotFoundError:
@@ -580,7 +579,7 @@ def _take(base: Path) -> str:
             now = os.stat(taken, follow_symlinks=False)
         except FileNotFoundError:
             now = None  # answer_request() saw it and removed it already: the one the descriptor holds
-        if before is None or (now is not None and (now.st_dev, now.st_ino) != (before.st_dev, before.st_ino)):
+        if now is not None and (now.st_dev, now.st_ino) != (before.st_dev, before.st_ino):
             value = ""
         else:
             try:
@@ -588,8 +587,7 @@ def _take(base: Path) -> str:
             except (OSError, UnicodeDecodeError):
                 value = ""
     finally:
-        if fd is not None:
-            os.close(fd)
+        os.close(fd)
     if value not in ("once", "session", "deny"):
         taken.unlink(missing_ok=True)  # not an answer answer_request() writes: nothing is acknowledged
         return "deny"
