@@ -623,6 +623,27 @@ class FilterLineTest(unittest.TestCase):
             self.assertIn('<section class="card firstrun"', html.split(f'id="{section}"')[0].rsplit("\n", 1)[-1], section)
             self.assertIn(f'<p class="hint" id="{note}"', html.split(f'id="{section}"')[1].split("</section>")[0])
 
+    def test_the_private_window_check_sees_the_welcome_drawn_before_the_filter(self):
+        # tests/integration/test_filter_private_window.py (#1275 recheck): the late path is the one a person meets on a
+        # new profile. The first window's welcome is read before the waits for uBlock Origin, and test_01b asserts on
+        # that same welcome without navigating it, ahead of test_02, which navigates the first window's tab.
+        source = (ROOT / "tests" / "integration" / "test_filter_private_window.py").read_text(encoding="utf-8")
+        self.assertIn("def setUpClass(", source)
+        setup = source.split("def setUpClass(")[1].split("\n    @classmethod")[0]
+        self.assertIn("cls.m.execute(FIRST)", setup)
+        self.assertIn("harness.wait_until(lambda: cls.engine() is not None", setup)
+        self.assertLess(setup.index("cls.m.execute(FIRST)"), setup.index("cls.engine()"), "read before the waits")
+        self.assertIn("def test_01b_", source)
+        late = source.split("def test_01b_")[1].split("\n    def ")[0]
+        # unittest runs the tests by name: test_01b after test_01 and before test_02.
+        names = sorted(re.findall(r"^    def (test_\w+)\(", source, re.M))
+        self.assertLess(names.index(next(n for n in names if n.startswith("test_01b_"))),
+                        names.index(next(n for n in names if n.startswith("test_02_"))))  # fmt: skip
+        self.assertNotIn("navigate(", late, "the welcome drawn first, not a new one")
+        self.assertIn("self.skipTest(", late, "a run where the late path did not occur says so, never passes")
+        for check in ('now["tops"], first["tops"]', 'now["said"], said', 'first["room"]', '"privateByPolicy"'):
+            self.assertIn(check, late)
+
     def test_both_languages_say_where_it_is_turned_off(self):
         words = {
             "en": ("private windows", "every window", "☰ menu → Add-ons and themes"),

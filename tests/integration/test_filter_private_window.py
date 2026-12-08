@@ -8,11 +8,14 @@ that, so that it fails if the policy drops `private_browsing`:
 
 - `test_01`: the engine says uBlock Origin may run in private windows, by the policy, with no switch for it in the
   Add-ons page, and the Shell's reading (`NulavioPrivacy.filter()`, `private`) says "policy";
+- `test_01b`: the welcome the first window drew before the policy installed uBlock Origin, and so without the
+  filter's row (as a person sees it on a new profile), kept the line's room from its first frame; once uBlock Origin
+  is active the same welcome, never navigated, shows the line, its status line says it, and its facts and the hint
+  under the line have not moved. Skipped, saying so, when uBlock Origin was already filtering at that first draw;
 - `test_02`: once a normal window is filtered, a private window is filtered too: the image the default lists block
   by its address (`/adbanners/*`, as `test_engine_slice.py` 08) never reaches the local server, the control image does;
-- `test_03`: the first run's welcome shows, under its facts, the line that says uBlock Origin runs in private windows
-  too and where it is turned off (`firstrunFilterPrivate`), also when it was drawn before the filter was active and
-  does not list it; a welcome drawn once it is active lists the content filter among its facts, with the line.
+- `test_03`: a welcome drawn once uBlock Origin is active lists the content filter among its facts and shows, under
+  them, the line that says it runs in private windows too and where it is turned off (`firstrunFilterPrivate`).
 
 It needs the network, as a first start does: the policy downloads uBlock Origin from addons.mozilla.org. When it could
 not be installed the module is skipped and says so, or fails where the run requires the network
@@ -78,6 +81,29 @@ return {
 """
 
 
+# The welcome as the first window drew it, once painted: whether it lists the filter's row, the line and its room, its
+# status line, and where its facts and the hint under the line are in the card, with the card's size (they must not
+# move when the line comes; measured from the card's top, so the window's own chrome settling does not count).
+FIRST = """
+const welcome = document.getElementById("firstrun-welcome");
+if (!welcome || welcome.hidden || !document.getElementById("firstrun-skip")?.checkVisibility({visibilityProperty: true})) {
+  return null;
+}
+const note = document.getElementById("firstrun-filter-private");
+const card = welcome.getBoundingClientRect();
+const top = selector => document.querySelector(selector).getBoundingClientRect().top - card.top;
+return {
+  row: Boolean(document.querySelector("#firstrun-facts [data-fact=filter]")),
+  shown: !note.hidden && note.checkVisibility({visibilityProperty: true}),
+  room: note.checkVisibility(),
+  said: document.getElementById("firstrun-welcome-filter-now").textContent,
+  tops: {
+    facts: top("#firstrun-facts"), hint: top('#firstrun-welcome [data-i18n="footerLimits"]'), card: [card.width, card.height],
+  },
+};
+"""
+
+
 def chrome_async(m, body: str, args=()):
     script = (
         "const done = arguments[arguments.length - 1]; const args = Array.from(arguments).slice(0, -1);"
@@ -102,6 +128,14 @@ class FilterPrivateWindowTest(unittest.TestCase):
         cls.m = cls.session.start(first_run=True)
         cls.main = cls.m.window_handles()[0]
         cls.counter = 0
+        try:
+            # The welcome as the first window drew it, before the waits below: on a new profile the policy installs
+            # uBlock Origin after it (test_01b), and the Shell's word on the policy then.
+            cls.first = harness.wait_until(lambda: cls.m.execute(FIRST), timeout=30)
+            cls.first_shell = chrome_async(cls.m, f"return {PRIVACY}.filter();")
+        except BaseException:
+            cls.tearDownClass()
+            raise
         # Installed by the policy on this first start: without the network it is not, a skip unless the run requires
         # the network. Installed and never active is a failure.
         if not harness.wait_until(lambda: cls.engine() is not None, timeout=120, interval=1.0):
@@ -148,6 +182,25 @@ class FilterPrivateWindowTest(unittest.TestCase):
         self.assertIs(state["switch_in_addons"], False, f"the Add-ons page offers a private-window switch: {state}")
         self.assertEqual(state["shell"]["private"], "policy", state)
 
+    def test_01b_a_welcome_drawn_before_the_filter_says_it_in_place(self):
+        # The first window's welcome, as a person sees it on a new profile: drawn before uBlock Origin was installed.
+        first = self.first
+        self.assertTrue(first, "the welcome of a new profile did not show")
+        if first["row"]:
+            self.skipTest(f"uBlock Origin already filtered when the welcome was drawn: the late path did not occur ({first})")
+        self.assertIs(first["shown"], False, first)
+        self.assertIs(self.first_shell["privateByPolicy"], True, f"the policy's grant was not read then: {self.first_shell}")
+        self.assertIs(first["room"], True, f"the line's room was not kept from the first frame: {first}")
+        said = self.m.execute("return browser.i18n.getMessage('firstrunFilterPrivate');")
+        # The same welcome, never navigated: wait until the line says uBlock Origin is active.
+        welcome = harness.wait_until(lambda: (lambda w: w if w and w["line"] == "ok" else None)(self.m.execute(WELCOME)), 120)
+        self.assertTrue(welcome, self.m.execute(WELCOME))
+        now = self.m.execute(FIRST)
+        self.assertIsNone(welcome["row"], f"not the welcome drawn first: {welcome}")
+        self.assertEqual(welcome["note"], {"text": said, "shown": True}, welcome)
+        self.assertEqual(now["said"], said, "the welcome's status line did not say it")
+        self.assertEqual(now["tops"], first["tops"], "the facts or the hint under the line moved when it came")
+
     def test_02_a_private_window_is_filtered_as_a_normal_one(self):
         # uBlock Origin loads its lists after a first start: wait until a normal window is filtered, so that what the
         # private window shows is about private windows and not about lists still loading (R91).
@@ -173,12 +226,11 @@ class FilterPrivateWindowTest(unittest.TestCase):
         self.m.navigate(self.m.chrome(NEWTAB))
         said = self.m.execute("return browser.i18n.getMessage('firstrunFilterPrivate');")
         self.assertTrue(said)
-        # Shown under the welcome's facts once the line says uBlock Origin is active, also when the welcome was drawn
-        # before that and does not list the filter's row (test_filter_status, LATE); it may still be loading (#898).
+        # A welcome drawn once the line says uBlock Origin is active (the late path is test_01b's). test_02 waited
+        # until it filters; should this one still have been drawn while it loaded its lists (#898), draw it again.
         welcome = harness.wait_until(lambda: (lambda w: w if w and w["line"] == "ok" else None)(self.m.execute(WELCOME)), 120)
         self.assertTrue(welcome, self.m.execute(WELCOME))
-        self.assertEqual(welcome["note"], {"text": said, "shown": True}, welcome)
-        if welcome["row"] is None:  # drawn while the filter still loaded: a new tab draws it again, now with the row
+        if welcome["row"] is None:
             self.m.navigate(self.m.chrome(NEWTAB))
             welcome = harness.wait_until(lambda: self.m.execute(WELCOME), 20)
         self.assertEqual(welcome["row"] and welcome["row"]["level"], "ok", welcome)
