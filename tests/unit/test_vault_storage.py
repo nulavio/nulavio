@@ -2634,8 +2634,8 @@ class VaultFolderTest(StorageCase):
         # #1050 review, round 3: unmount() makes the folder 0500 before a strict look's storage-failed goes out. That
         # repair, outside the state lock, takes the lock, and the lock's release looks at the table again with a
         # lenient resolve of P: a link loop there (RuntimeError, Python 3.11 and 3.12) must still end in
-        # storage-failed, not in that RuntimeError. P loops from unmount() on. The end of a supervised run is not
-        # here: it holds the state lock around unmount(), and that lock's release raised the RuntimeError before
+        # storage-failed, not in that RuntimeError. P loops from unmount() on. The end of a supervised run is in the
+        # next test: it holds the state lock around unmount(), and that lock's release raised the RuntimeError before
         # this repair too (#1071).
         prof, _ = self.encrypted_profile()
         armed: list[bool] = []

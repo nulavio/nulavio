@@ -263,6 +263,8 @@ def resolved_folder(path: Path, *, strict: bool = False) -> Path:
     a lock still unmounts."""
     try:
         return path.resolve(strict=True)
+    except (RecursionError, NotImplementedError):  # RuntimeErrors that are no link loop: as they are
+        raise
     except RuntimeError as exc:  # a link loop, on Python 3.11 and 3.12
         raise UnresolvedFolder(path, str(exc)) from None
     except OSError as exc:
@@ -272,6 +274,8 @@ def resolved_folder(path: Path, *, strict: bool = False) -> Path:
             raise
     try:
         return path.resolve()
+    except (RecursionError, NotImplementedError):
+        raise
     except RuntimeError as exc:  # a loop made since the strict look, on Python 3.11 and 3.12
         raise UnresolvedFolder(path, str(exc)) from None
 
