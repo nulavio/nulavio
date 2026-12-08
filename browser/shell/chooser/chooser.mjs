@@ -61,7 +61,7 @@ const IDS = [
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
   "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
-  "staging-unproven-headline",
+  "staging-unproven-headline", "profile-folder-refused-headline",
 ];
 let l10n = null;
 const words = new Map();
@@ -542,13 +542,16 @@ function visiblePath(path) {
 }
 
 /**
- * The notice for an entry at `P.plaintext-migrating` that is not a protection's (#1069): which entry, and that moving
- * it away lets the profile open, as `nulavio run` says it. Or, with `kind` "staging-unproven" (#1181), a folder whose
- * records match this profile's protection beside a protected copy that cannot be shown to be complete: keep both.
+ * The notice for an entry at `P.plaintext-migrating` that is not a protection's (#1069): which entry, and the steps
+ * `nulavio run` gives for one no interrupted protection left (unmount first, then move it away and keep it, #1163). Or,
+ * with `kind` "staging-unproven" (#1181), a folder whose records match this profile's protection beside a protected
+ * copy that cannot be shown to be complete: keep both. Or, with `kind` "profile-folder-refused" (#1192), a folder there
+ * beside a profile's folder that is a file, a link or another user's: that folder named too (`folder`, written out as
+ * the entry is), and nothing to move. Every notice is given both paths; each uses the ones its words name.
  */
 async function stagingRefused(document, profile, kind = "staging-refused") {
   const entry = PathUtils.join(PathUtils.parent(profile.path), `${PathUtils.filename(profile.path)}.plaintext-migrating`);
-  const text = await l10n.formatValue(`nulavio-chooser-${kind}`, { entry: visiblePath(entry) });
+  const text = await l10n.formatValue(`nulavio-chooser-${kind}`, { entry: visiblePath(entry), folder: visiblePath(profile.path) });
   return noticeDialog(document, t(`${kind}-headline`), text, {
     path: true,
     actions: recoveryGuide(document, t("copy-guide"), t("guide-copied"), t("guide-copy-failed")),
@@ -615,6 +618,9 @@ export async function beforeLaunch(document, profile) {
         }
         if (e?.code === "staging-unproven") {
           return await stagingRefused(document, profile, e.code); // this profile's, beside an unproven protected copy (#1181)
+        }
+        if (e?.code === "profile-folder-refused") {
+          return await stagingRefused(document, profile, e.code); // P is a file, a link or another user's: named (#1192)
         }
         // It could not be settled (another file system at P, say).
         return await noticeDialog(document, t("migrating-headline"), t("migrating"));

@@ -31,7 +31,9 @@ import termios
 import threading
 import time
 import tomllib
+import tty
 import unittest
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +58,9 @@ def wait_for(predicate, timeout: float = 5.0) -> bool:
     return bool(predicate())
 
 
+HOOKS = ((sys, "excepthook"), (sys, "unraisablehook"), (threading, "excepthook"), (warnings, "showwarning"))
+
+
 class Home(unittest.TestCase):
     """Every test gets its own NULAVIO_HOME: nothing touches the real state."""
 
@@ -65,6 +70,8 @@ class Home(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.home)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        for owner, name in HOOKS:  # `nulavio ai serve` sets them for the rest of its process (#1045): put back here
+            self.enterContext(mock.patch.object(owner, name, getattr(owner, name)))
 
 
 class FakeBridge:
@@ -6600,6 +6607,97 @@ class WorkspaceTest(Home):
         with box._state_lock(wait=0):
             pass  # released once the start has failed
 
+    def end_cleans_up_while_a_start_holds_the_lock(self, during_start: Callable[[ProfileTarget], None] = lambda _t: None):
+        """#1333: a start holds a protected profile's state lock on the call's thread (`_held`, from check() until it
+        gives up) when the end of the session stops the target on the server's thread, and the end's clean-up then
+        meets the start leaving: `during_start` runs on the start's thread once the clean-up is under way, as the start
+        that gave up would stop the target itself. The auto-lock watcher looks at the lock while the lines are removed;
+        returns what it found."""
+        from nulavio_launcher.vault.storage import StorageError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        target._write_prefs()
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        holding, leave, left, cleaning = (threading.Event() for _ in range(4))
+        watcher: list[str] = []
+        remove_saved = ProfileTarget._remove_saved
+
+        def start():
+            with target._held():
+                holding.set()
+                leave.wait(5)
+                during_start(target)
+            left.set()
+
+        def watched(this):
+            cleaning.set()
+            left.wait(1)  # the start leaves while the lines are removed (at once, before #1333)
+            try:
+                with box._state_lock(wait=0):  # the watcher, which sees no engine and would lock the volume
+                    watcher.append("could lock")
+            except StorageError as exc:
+                watcher.append(exc.code)
+            remove_saved(this)
+
+        worker = threading.Thread(target=start, daemon=True)
+        ender = threading.Thread(target=target.stop, daemon=True)
+        with mock.patch.object(Workspace, "stop"), mock.patch.object(ProfileTarget, "_remove_saved", watched):
+            worker.start()
+            self.assertTrue(holding.wait(5))
+            ender.start()
+            self.assertTrue(cleaning.wait(5))
+            leave.set()
+            ender.join(5)
+            worker.join(5)
+        self.assertFalse(ender.is_alive() or worker.is_alive(), "the end and the start wait for each other")
+        self.assertFalse((folder / "user.js").exists())
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+        with box._state_lock(wait=0):
+            pass  # released once both are over
+        return watcher
+
+    def test_the_ends_clean_up_on_another_thread_keeps_the_lock_a_start_holds(self):
+        """#1333: the end's clean-up ran under the start's lock without taking it (`holding` was shared by the
+        threads), and the start could leave and let the lock go while the lines were still being removed, so the
+        auto-lock could lock the volume mid clean-up. The lock now goes only once that clean-up is over."""
+        self.assertEqual(self.end_cleans_up_while_a_start_holds_the_lock(), ["busy"])
+
+    def test_a_start_that_gave_up_stops_while_the_end_cleans_up_on_another_thread(self):
+        """#1333: the start that gave up stops the target itself under the lock it holds while the end cleans up on
+        the server's thread: it waits for that stop (one at a time), which already took the lines out, and neither
+        thread waits for the other to let go of the lock."""
+        self.assertEqual(self.end_cleans_up_while_a_start_holds_the_lock(lambda target: target.stop()), ["busy"])
+
+    def test_a_start_that_meets_the_ends_stop_on_another_thread_gives_up(self):
+        """#1333: the other way round, the end's stop holds the lock when a start comes on another thread. The start no
+        longer runs under that hold: it waits for the stop, and gives up once the stop has closed the target, without
+        waiting out the lock."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        stopping, done = threading.Event(), threading.Event()
+
+        def engine_stops():
+            target._closed = True  # as Workspace.stop marks it first
+            stopping.set()
+            done.wait(5)
+
+        ender = threading.Thread(target=target.stop, daemon=True)
+        with mock.patch.object(Workspace, "stop", side_effect=engine_stops):
+            ender.start()
+            self.assertTrue(stopping.wait(5))
+            began = time.monotonic()
+            with self.assertRaises(bidi_mod.Cancelled), target._held():
+                self.fail("the start ran under the stop's hold")
+            self.assertLess(time.monotonic() - began, 5)
+            done.set()
+            ender.join(5)
+        self.assertFalse(ender.is_alive())
+
     def test_a_protected_profile_reads_as_open_only_with_its_volume_at_its_folder(self):
         """#1041: check() asked only whether anything was mounted at the profile's folder P, so another file system there
         (SSHFS, say), alone or over the volume, read as an open profile and the agent's engine started on it. It goes by
@@ -10343,6 +10441,183 @@ class DisconnectTest(Home):
             log.log("joão \u2192 x")
         self.assertEqual(self.read_now(read_fd), "joão \u2192 x\n".encode())
 
+    # #1049: a terminal whose other side nobody reads.
+
+    def unread_terminal(self) -> tuple[int, int]:
+        """A raw pseudo-terminal filled until a write would wait, then read 64 bytes at a time until poll() first
+        calls it writable: a blocking write of a whole line now waits for the rest. Its master and slave."""
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)  # bytes as written: no CR added, no echo
+        filler = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)  # the slave's stays blocking
+        try:
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(filler, b"x" * 64)
+        finally:
+            os.close(filler)
+        poller = select.poll()
+        poller.register(slave, select.POLLOUT)
+        while not poller.poll(0):
+            os.read(master, 64)
+        return master, slave
+
+    @staticmethod
+    def drain_terminal(master: int) -> bytes:
+        """All a terminal's master can read now."""
+        got = b""
+        os.set_blocking(master, False)
+        try:
+            with contextlib.suppress(BlockingIOError, OSError):
+                while chunk := os.read(master, 65536):
+                    got += chunk
+        finally:
+            os.set_blocking(master, True)
+        return got
+
+    def stderr_on_terminal(self, slave: int):
+        stderr = os.fdopen(os.dup(slave), "w", buffering=1, encoding="utf-8", errors="backslashreplace")
+        self.addCleanup(stderr.close)
+        self.enterContext(mock.patch.object(sys, "stderr", stderr))
+        return stderr
+
+    def test_a_log_to_a_terminal_nobody_reads_does_not_wait(self):
+        """poll() calls the terminal writable, yet it has room for less than a line: the log writes what fits and
+        returns, and the description the client shares stays as it was (blocking)."""
+        master, slave = self.unread_terminal()
+        flags = fcntl.fcntl(slave, fcntl.F_GETFL)
+        self.stderr_on_terminal(slave)
+        log = self.fresh_log()
+        thread = threading.Thread(target=log.log, args=("z" * (log.LINE - 1),), daemon=True)
+        thread.start()
+        thread.join(5)
+        if thread.is_alive():  # without the fix: read the terminal, so the thread lets go of the log's lock
+            self.drain_terminal(master)
+            thread.join(5)
+            self.fail("a log waited for a terminal nobody reads")
+        self.assertEqual(fcntl.fcntl(slave, fcntl.F_GETFL), flags)  # O_NONBLOCK not set on the client's description
+        got = self.drain_terminal(master).lstrip(b"x")
+        line = b"z" * (log.LINE - 1) + b"\n"
+        cut = self.lost()
+        self.assertIn((got == line, cut), [(True, 0), (False, 1)])  # whole, or cut short and counted
+        self.assertTrue(line.startswith(got))
+        log.log("after")  # a terminal that is read gets the whole line, on a line of its own after a cut
+        start = b"\n" if cut and got else b""
+        note = b"nulavio-ai: 1 log line dropped: stderr was not read\n" if cut else b""
+        self.assertEqual(self.read_now(master), start + note + b"after\n")
+        self.assertEqual(self.lost(), 0)
+
+    def test_a_log_to_a_terminal_it_cannot_open_again_is_dropped(self):
+        """The log writes to a terminal through a description of its own; one it cannot open (no /proc, a terminal
+        of another user) loses the line, counted, rather than risk a write that waits."""
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)
+        self.stderr_on_terminal(slave)
+        log = self.fresh_log()
+        with mock.patch.object(log.os, "open", side_effect=PermissionError(errno.EACCES, "denied")):
+            log.log("lost")
+        self.assertEqual(self.lost(), 1)
+        log.log("after")
+        self.assertEqual(self.read_now(master), b"nulavio-ai: 1 log line dropped: stderr was not read\nafter\n")
+
+    # #1045: what Python itself writes to stderr (a traceback nothing caught, a warning) in `nulavio ai serve`.
+
+    def hooked(self, body: str, stderr_fd: int) -> int:
+        """`body` run in a process of its own after `log.capture_uncaught()`, with that stderr: its exit status,
+        within 10 s."""
+        code = (
+            "import os, sys, threading, warnings; sys.path.insert(0, sys.argv[1])\n"
+            "from nulavio_launcher.ai import log\n"
+            "log.capture_uncaught()\n"
+            f"{body}"
+        )
+        launcher = str(Path(mcp.__file__).resolve().parents[2])
+        process = subprocess.Popen([sys.executable, "-I", "-c", code, launcher], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=stderr_fd)  # fmt: skip
+
+        def reap():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+        self.addCleanup(reap)
+        try:
+            return process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("the process still runs with its stderr not read")
+
+    UNCAUGHT = (
+        ("thread = threading.Thread(target=lambda: 1 / 0, name='mcp-tools', daemon=True)\n"
+         "thread.start()\nthread.join(5)\n", 0),
+        ("raise RuntimeError('boom')\n", 1),
+        ("warnings.warn('careful', UserWarning)\n", 0),
+        ("class Odd:\n    def __del__(self): raise RuntimeError('in __del__')\nOdd()\n", 0),
+    )  # fmt: skip
+
+    def test_an_error_nothing_catches_does_not_wait_for_a_full_stderr(self):
+        for body, status in self.UNCAUGHT:
+            with self.subTest(body=body):
+                _read_fd, write_fd = self.full_stderr()
+                self.addCleanup(os.close, write_fd)
+                self.assertEqual(self.hooked(body, write_fd), status)  # the exit status Python gives it
+
+    def test_an_error_nothing_catches_does_not_wait_for_a_terminal_nobody_reads(self):
+        master, slave = self.unread_terminal()
+        self.addCleanup(self.drain_terminal, master)  # without the fix: so the process can end once killed
+        body = self.UNCAUGHT[0][0] + self.UNCAUGHT[1][0]
+        self.assertEqual(self.hooked(body, slave), 1)
+        got = self.drain_terminal(master).lstrip(b"x")
+        self.assertTrue(got.startswith(b"nulavio-ai: an error nothing caught in thread mcp-tools: ZeroDivisionError\n"), got)
+
+    def test_an_error_nothing_catches_is_written_to_a_stderr_that_is_read(self):
+        """The traceback still goes out, after a short line that says what failed, in the stream's encoding: with a
+        byte-order mark, one mark for the whole stream (the comment on #1045)."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        with contextlib.ExitStack() as ends:
+            ends.callback(os.close, write_fd)
+            body = (
+                "sys.stderr = open(2, 'w', encoding='utf-8-sig', buffering=1, closefd=False)\n"
+                "log.log('first')\n" + self.UNCAUGHT[2][0] + self.UNCAUGHT[0][0] + self.UNCAUGHT[1][0]
+            )
+            self.assertEqual(self.hooked(body, write_fd), 1)
+        out = b""
+        while chunk := os.read(read_fd, 65536):
+            out += chunk
+        self.assertEqual((out[:3], out.count(b"\xef\xbb\xbf")), (b"\xef\xbb\xbf", 1))
+        lines = out[3:].decode().splitlines()
+        self.assertEqual(lines[0], "first")
+        self.assertIn("UserWarning: careful", lines[1])
+        thread = lines.index("nulavio-ai: an error nothing caught in thread mcp-tools: ZeroDivisionError")
+        self.assertEqual(lines[thread + 1], "Traceback (most recent call last):")
+        main = lines.index("nulavio-ai: an error nothing caught: RuntimeError")
+        self.assertIn("ZeroDivisionError: division by zero", lines[thread:main])
+        self.assertEqual((lines[main + 1], lines[-1]), ("Traceback (most recent call last):", "RuntimeError: boom"))
+
+    def test_a_hook_that_runs_inside_a_log_does_not_wait_for_it(self):
+        """A warning (or a collection) while this thread writes a line: the hook's line is dropped at once, not left
+        waiting on the log's lock this thread holds."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.stderr_on(read_fd, write_fd)
+        log = self.fresh_log()
+        log.capture_uncaught()
+        encoder = log._encoder
+
+        def warns(stream, state):
+            warnings.warn("inside", UserWarning, stacklevel=2)
+            return encoder(stream, state)
+
+        with warnings.catch_warnings(), mock.patch.object(log, "_encoder", warns):
+            warnings.simplefilter("always")
+            started = time.monotonic()
+            log.log("outer")
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual((self.read_now(read_fd), self.lost()), (b"outer\n", 0))
+
     def serve_process(self, bridge: str):
         """`mcp.Server(Bridge()).serve()` in a process of its own, its stderr a full pipe nobody reads. It writes
         "ended" on a marker pipe when the Bridge ends, "logged" after each log line it tried, then, once serve() has
@@ -10442,6 +10717,7 @@ class DisconnectTest(Home):
         self.assertEqual(self.exits_soon(process, marks), b"returned 1")  # the writer's line, dropped
 
     def test_serve_on_the_command_line_does_not_wait_for_a_full_stderr(self):
+        from nulavio_launcher.ai import log
         from nulavio_launcher.cli import main
 
         _agent, token = registry.add("Silent", "other", "restricted")
@@ -10465,6 +10741,8 @@ class DisconnectTest(Home):
 
         self.assertEqual(returns(["ai", "serve", "--headless"]), 0)
         self.assertEqual(self.lost(), 1)  # the line naming the session
+        hooks = (log._excepthook, log._unraisablehook, log._thread_excepthook, log._showwarning)
+        self.assertEqual(tuple(getattr(owner, name) for owner, name in HOOKS), hooks)  # #1045; Home puts them back
         with mock.patch.dict(os.environ, {"NULAVIO_AGENT_TOKEN": "nope"}):
             self.assertEqual(returns(["ai", "serve"]), 2)
         self.assertEqual(self.lost(), 2)
