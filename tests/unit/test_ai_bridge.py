@@ -8536,16 +8536,16 @@ class DisconnectTest(Home):
 
     def test_stopping_an_engine_gives_time_only_to_one_asked_to_close(self):
         """stop_engine(): an engine with a connection is asked to close and gets 10 s; one without (still coming up) is
-        sent SIGTERM at once, and one that already ended is sent nothing (review of #864). A connection that closed
-        already (the engine's BiDi dropped while it runs) cannot carry `browser.close`: that engine is asked nothing
-        either, and is sent SIGTERM at once (review 2 of #864)."""
+        sent SIGTERM at once, and one that already ended is sent nothing (review of #864). One whose connection closed
+        already, which `browser.close` cannot reach, still gets the 10 s: an engine that quits by itself (its last
+        window closed, #640) drops its connection first and may still be writing the profile (review 2 of #864)."""
         from nulavio_launcher.ai import workspace as workspace_mod
 
         for case, connection, returncode, expected in (
             ("asked", "open", None, ([], [10])),
             ("coming-up", None, None, ([signal.SIGTERM], [0, 5])),
             ("ended", None, 1, ([], [0])),
-            ("disconnected", "closed", None, ([signal.SIGTERM], [0, 5])),
+            ("disconnected", "closed", None, ([signal.SIGTERM], [10, 5])),
         ):
             with self.subTest(case):
                 ws = Workspace(f"ag-{case}", disposable=True, engine=mock.Mock())

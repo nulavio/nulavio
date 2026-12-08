@@ -291,21 +291,18 @@ class Workspace:
                 bidi = connection
             else:
                 connection.ws.close()
-        # A connection that closed already (its engine's BiDi dropped while the engine runs) cannot carry browser.close:
-        # Bidi.command would raise before it sends anything (review 2 of #864). One that drops while the command is sent
-        # or answered still counts as asked: the engine may have it.
-        asked = bidi is not None and bidi.disconnected is not True
         if bidi is not None:
-            if asked:
-                with contextlib.suppress(Exception):  # shutting down anyway
-                    bidi.command("browser.close", {}, timeout=5)
+            with contextlib.suppress(Exception):  # shutting down anyway
+                bidi.command("browser.close", {}, timeout=5)
             bidi.ws.close()
         if process is not None:
             try:
                 # An engine asked to close gets 10 s to. One nothing asked, because it has no connection yet (a start
-                # that gives up while the engine comes up, or a stop() that meets it then) or its connection had
-                # closed, would only wait them out: it ends at once, unless it has ended already (review of #864).
-                process.wait(timeout=10 if asked else 0)
+                # that gives up while the engine comes up, or a stop() that meets it then), would only wait them out:
+                # it ends at once, unless it has ended already (review of #864). One whose connection had closed gets
+                # them too, though browser.close could not be sent: an engine that quits by itself (its last window
+                # closed, #640) drops its connection first and may still be writing the profile (review 2 of #864).
+                process.wait(timeout=10 if bidi is not None else 0)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
