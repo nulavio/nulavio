@@ -30,7 +30,10 @@ import { pathToFileURL } from "node:url";
 // as a command line is sent to it (it does not answer, and its process is gone). runningPaths: when set, only the
 // profiles at these paths answer the remote service (a command line with links for two destinations).
 // processes: pid -> what /proc says of it (ENGINE below), read by the real NulavioEngineLock (#1052).
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), settle: null };
+// answersAfter (#1093): an engine started on a profile answers the remote service once this many more command lines
+// sent to it have failed (its start-up); null, it never does (the cases before #1093). booting: path -> the sends it
+// still fails; up: the paths whose started engine answers now.
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), settle: null, answersAfter: null, booting: new Map(), up: new Set() };
 
 // The group's profiles, as each case starts with them (reset): a case's `status` may delete one meanwhile.
 const PROFILES = [
@@ -53,6 +56,19 @@ const service = {
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
     state.calls.push(`send ${path}`);
+    if (state.booting.has(path)) {
+      const left = state.booting.get(path);
+      if (left > 0) {
+        state.booting.set(path, left - 1);
+        throw new Error("no running instance yet"); // started, its remote service not answering yet
+      }
+      state.booting.delete(path);
+      state.up.add(path);
+    }
+    if (state.up.has(path)) {
+      state.sent.push({ path, args, activate });
+      return;
+    }
     if (state.runningPaths) {
       if (!state.runningPaths.has(path)) {
         throw new Error("no running instance");
@@ -75,13 +91,34 @@ const service = {
       throw new Error("could not start");
     }
     state.started.push(args);
+    if (state.answersAfter !== null) {
+      state.booting.set(args[1], state.answersAfter);
+    }
+  },
+  // The engine's own launchInstance, under the Shell's check in front of it (NulavioProfiles.guardLaunches) once a
+  // case turns it on: the menus' way of starting a profile, beside routing's (#1093).
+  launchInstance(profile, urls) {
+    state.calls.push(`launchInstance ${profile.path}`);
+    state.launched.push({ path: profile.path, urls });
   },
 };
+
+// The Shell's timers (NulavioProfiles' lazy.setTimeout: how long a start stays in flight, and how often a launch that
+// waits for it sends again, #1093) run on a clock of the driver's own: nothing fires until a case moves it on (tick).
+const clock = { now: 0, next: 1, timers: new Map() };
 
 // The menus' reading of the engine's lock is the Shell's own module (#1052), run as it is against /proc below.
 const { engineOnProfile } = await import(new URL("NulavioEngineLock.sys.mjs", pathToFileURL(process.argv[4])).href);
 
 const stand = {
+  setTimeout(callback, ms) {
+    const id = clock.next++;
+    clock.timers.set(id, { at: clock.now + ms, callback });
+    return id;
+  },
+  clearTimeout(id) {
+    clock.timers.delete(id);
+  },
   engineOnProfile,
   NulavioAgentNetwork: { driven: () => state.driven },
   profileLockState: async () => state.lock,
@@ -338,7 +375,8 @@ const loaded = source.replace(routerImport, `from ${JSON.stringify(routerUrl)}`)
 const router = await import(routerUrl);
 const { ROUTED_FLAG, ROUTE_BY_FLAG } = router;
 // What NulavioProfiles reads of the router for the new tab's "Você está em" line (here()): the real module's.
-for (const name of ["ENABLED_PREF", "RULES_PREF", "parseRules", "normalizeHost", "namesProfile"]) {
+// And the flags its guarded launches send the menus' addresses with (#launchChecked).
+for (const name of ["ENABLED_PREF", "RULES_PREF", "parseRules", "normalizeHost", "namesProfile", "ROUTED_FLAG", "ROUTE_BY_FLAG"]) {
   if (name in router) {
     stand[name] = router[name];
   }
@@ -367,14 +405,45 @@ const HEIR = { id: 2, path: "/profiles/new" };
 const STAGING = `${PROFILE}.plaintext-migrating`;
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
+/** Moves the Shell's clock on by `ms`: each timer that falls due fires in order, and what it starts runs meanwhile. */
+async function tick(ms) {
+  const end = clock.now + ms;
+  for (;;) {
+    for (let i = 0; i < 20; i++) {
+      await new Promise(resolve => setImmediate(resolve)); // what the last timer started runs on, as far as it can
+    }
+    let due = null;
+    for (const [id, timer] of clock.timers) {
+      if (timer.at <= end && (!due || timer.at < due.at)) {
+        due = { id, ...timer };
+      }
+    }
+    if (!due) {
+      break;
+    }
+    clock.timers.delete(due.id);
+    clock.now = due.at;
+    due.callback();
+  }
+  clock.now = end;
+}
+
 // staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
 // profile open (its lock names a process that is there), "gone" when the lock was left by a crash. rules: the stored
 // rules (RULES by default). reused: profile 2 was deleted and a new profile at another path got its id (#1105).
 function reset(conditions = {}) {
   const { staged = false, engine = null, rules = RULES, reused = false, ...rest } = conditions;
+  // A start an earlier case left in flight ends with that case (#1093): its timers fire now.
+  for (const [id, timer] of [...clock.timers]) {
+    clock.timers.delete(id);
+    timer.callback();
+  }
   PREFS["nulavio.routing.rules"] = rules;
-  const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null };
+  const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null, answersAfter: null };
   Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false }, rest, {
+    booting: new Map(),
+    up: new Set(),
+    launched: [],
     calls: [],
     opened: [],
     sent: [],
@@ -585,6 +654,9 @@ async function commandLineWhileHeld(urls, conditions = {}, { initial = false } =
   for (let i = 0; i < 40; i++) {
     await flush();
   }
+  // A link that waits for an engine its destination's earlier link started (#1093): until that engine answers, or
+  // the start's deadline passes.
+  await tick(20000);
   return { while_held: whileHeld, opened_while_held: openedWhileHeld, calls: state.calls, opened: state.opened, ...outcome() };
 }
 
@@ -601,13 +673,21 @@ async function startedWith(urls, conditions = {}, meanwhile = () => {}) {
 
 // #1066 review, F6: one command line with links for two destinations. Profile 2's protection is staged and its
 // `status` slow; profile 3 is open. Profile 3's link is sent at once, as on main, not after profile 2's `status`.
-// Two links for the same staged profile go one after the other: its `status` runs once (#1093 not made worse).
+// Two links for the same staged profile go one after the other: its `status` runs once. Since #1093 the second waits
+// for the engine the first one started (answersAfter: its first send fails, as during a real start-up), and starts one
+// of its own only when no engine answered before the start's deadline.
 results.command_line = {
   other_destination: await commandLineWhileHeld(["https://bank.example/page", "https://mail.example/inbox"], {
     running: false,
     runningPaths: new Set(["/profiles/third"]),
   }),
-  same_destination: await commandLineWhileHeld(["https://bank.example/page", "https://bank.example/other"], { running: false }),
+  same_destination: await commandLineWhileHeld(["https://bank.example/page", "https://bank.example/other"], {
+    running: false,
+    answersAfter: 1,
+  }),
+  same_destination_never_answers: await commandLineWhileHeld(["https://bank.example/page", "https://bank.example/other"], {
+    running: false,
+  }),
 };
 // #1066 review, round 6: the tabs a command line opens here (the sites that stay, and the unlock or blocked page that
 // holds a link for another profile) open in command-line order, as on main, while the sends still go at once.
@@ -634,6 +714,66 @@ Object.assign(results.command_line, {
     { initial: true },
   ),
 });
+// #1093: launches of one closed profile at once ("Open link in profile" twice, beside a rule's launch or the engine's
+// menus under the Shell's check). The first starts its engine; the others wait for it to answer the remote service
+// and send their links there, instead of each starting an engine. Other profiles do not wait, and a start that fails
+// holds nothing.
+const OTHER_PROFILE = { id: 2, path: PROFILE };
+const openBank = () => NulavioRouting.openIn(2, bank);
+const ruleBank = () => NulavioRouting.routeNavigation({ url: bank });
+const openMail = () => NulavioRouting.openIn(3, "https://mail.example/inbox");
+const moveTab = () => service.launchInstance(OTHER_PROFILE, ["https://example.org/moved"]);
+const profileWindow = () => service.launchInstance(OTHER_PROFILE, []);
+stand.NulavioProfiles.guardLaunches();
+/**
+ * `launches` begun one after the other with no wait between them, then the Shell's clock moved on by each of `steps`
+ * (ms) in turn. What each answered or failed with so far (null: not yet), how many engines had been started after
+ * the launches began and after each step, and what was sent, started and handed to the engine's own launchInstance.
+ * `between`: ms the clock moves on after each launch but the last (a later launch while the first is starting).
+ */
+async function together(conditions, launches, { steps = [1000], between = null } = {}) {
+  reset(conditions);
+  const answers = launches.map(() => null);
+  for (const [i, launch] of launches.entries()) {
+    Promise.resolve()
+      .then(launch)
+      .then(
+        answer => (answers[i] = answer ?? "launched"),
+        e => (answers[i] = { error: e?.code ?? String(e) })
+      );
+    if (between !== null && i < launches.length - 1) {
+      await tick(between);
+    }
+  }
+  await tick(0);
+  const startedAt = [state.started.length];
+  for (const ms of steps) {
+    await tick(ms);
+    startedAt.push(state.started.length);
+  }
+  return { answers, started_at: startedAt, launched: state.launched, calls: state.calls, ...outcome() };
+}
+/** Two launches whose engine fails to start, then a third once it can: started at once, nothing held from the two. */
+async function failedStarts() {
+  reset({ running: false, startFails: true });
+  const first = await Promise.allSettled([openBank(), openBank()]);
+  state.startFails = false;
+  const third = await openBank(); // the clock is not moved: a start left in flight would hold it here
+  return { first: first.map(r => (r.status === "fulfilled" ? r.value : r.reason?.code ?? String(r.reason))), third, ...outcome() };
+}
+results.in_flight = {
+  open_in_twice: await together({ running: false, answersAfter: 1 }, [openBank, openBank]),
+  // Its engine never answers (it exited at start-up): the second waits until the deadline, then starts one itself.
+  open_in_twice_never_answers: await together({ running: false }, [openBank, openBank], { steps: [14000, 2000] }),
+  open_in_three: await together({ running: false, answersAfter: 2 }, [openBank, openBank, openBank]),
+  rule_and_open_in: await together({ running: false, answersAfter: 1 }, [ruleBank, openBank]),
+  menu_and_open_in: await together({ running: false, answersAfter: 1 }, [moveTab, openBank]),
+  // The menus' "open its window" while "Open link in profile" is starting it: no second start through the engine's
+  // own launchInstance, the window is asked for once the engine answers.
+  window_while_starting: await together({ running: false, answersAfter: 1 }, [openBank, profileWindow], { between: 0 }),
+  other_profiles: await together({ running: false, answersAfter: 1 }, [openBank, openMail], { steps: [] }),
+  failed_start: await failedStarts(),
+};
 // #1105: a rule names its destination by id and path; a new profile that got a deleted one's id is not it. Rules from
 // before (no path) work as before. A stored path that is not a path drops the rule, as any malformed rule.
 const BOUND = JSON.stringify([

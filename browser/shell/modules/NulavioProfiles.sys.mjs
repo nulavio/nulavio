@@ -18,6 +18,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
   NulavioAgentNetwork: "resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs",
   callTool: "resource://builtin-addons/nulavio-shell/modules/NulavioTools.sys.mjs",
+  clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   engineOnProfile: "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
   PENDING_FILE: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
@@ -56,6 +57,11 @@ const GUARDED = Symbol.for("nulavio.profiles.launchGuard");
 // The engine's flag that brings a running profile's window forward (SelectableProfileService's COMMAND_LINE_ACTIVATE):
 // what its launchInstance sends a running instance when there are no addresses.
 const ACTIVATE_FLAG = "profiles-activate";
+// A start of a profile is in flight from the moment its engine is started until a command line reaches that
+// directory's engine, or for this long at most (#1093): another launch of the same profile meanwhile does not start a
+// second engine, it sends its own command line again every START_POLL_MS until the first one answers.
+const START_WAIT_MS = 15000;
+const START_POLL_MS = 250;
 // The band's profile summary is rebuilt at least this often, even without a change notice.
 const BAND_CACHE_MS = 30000;
 const PREF_COLOR_MIGRATION = "nulavio.profiles.colors.farol";
@@ -214,6 +220,8 @@ class NulavioProfilesClass {
   #bandAt = 0;
   #storeSetup = null;
   #startKept = false;
+  // Profile directory -> the start in flight there (#1093): { over: a promise that settles when it ends, end, timer }.
+  #starts = new Map();
 
   get #service() {
     return lazy.SelectableProfileService;
@@ -1040,6 +1048,73 @@ class NulavioProfilesClass {
     return this.#settled(profile);
   }
 
+  /**
+   * Hand `args` to the engine on the profile at `path`, as every launch of the Shell does (#1093): through the remote
+   * service; when nothing answers there and `start` is true, by starting an engine on that directory with an argument
+   * list ("--profile <path>", no shell). Answers "delivered" or "started". Two launches of one profile at once (two
+   * command lines, "Open link in profile" beside a rule's launch, the menus) used to each find no engine answering
+   * while the first one was still starting, and each start one. Now a start stays in flight for its directory until a
+   * command line reaches that engine or START_WAIT_MS pass: a launch that finds nothing answering meanwhile starts
+   * nothing, and sends its own command line again every START_POLL_MS. Answers "waited" when that start ended
+   * without its engine answering, and null when nothing answered and `start` is false (an engine was taken for open,
+   * and did not answer): the caller reads the profile again before it starts anything, since its state may have
+   * changed meanwhile. A start that fails leaves nothing in flight; other profiles never wait for this one.
+   */
+  async sendOrStart(path, args, start = true) {
+    const service = this.#service;
+    const send = () => {
+      try {
+        service.sendCommandLine(path, args, true);
+      } catch {
+        return false; // no running instance of that profile answers (yet)
+      }
+      this.#endStart(path, this.#starts.get(path)); // its engine answers: that start is over
+      return true;
+    };
+    if (send()) {
+      return "delivered";
+    }
+    const pending = this.#starts.get(path);
+    if (pending) {
+      while (this.#starts.get(path) === pending) {
+        await Promise.race([pending.over, new Promise(resolve => lazy.setTimeout(resolve, START_POLL_MS))]);
+        if (send()) {
+          return "delivered";
+        }
+      }
+      return "waited";
+    }
+    if (!start) {
+      return null;
+    }
+    // In flight from here, in the same turn as the failed send above: no other launch runs in between.
+    const record = {};
+    record.over = new Promise(resolve => (record.end = resolve));
+    this.#starts.set(path, record);
+    try {
+      service.execProcess(["--profile", path, ...args]);
+    } catch (e) {
+      this.#endStart(path, record); // nothing started: nothing is held
+      throw e;
+    }
+    record.timer = lazy.setTimeout(() => this.#endStart(path, record), START_WAIT_MS);
+    return "started";
+  }
+
+  /** The start in flight at `path` is over (its engine answered, it failed, or START_WAIT_MS passed). */
+  #endStart(path, record) {
+    if (!record) {
+      return;
+    }
+    if (this.#starts.get(path) === record) {
+      this.#starts.delete(path);
+    }
+    if (record.timer !== undefined) {
+      lazy.clearTimeout(record.timer);
+    }
+    record.end();
+  }
+
   /** Whether something was done: a profile started or reached, or its unlock page opened; false when refused. */
   async #launchChecked(engines, profile, urls, again = false) {
     // In an engine an agent drives, these menus start no other profile and open no unlock page for one, as
@@ -1062,7 +1137,7 @@ class NulavioProfilesClass {
       console.error("Nulavio profiles: lock state", e); // not started: it may be a locked one
     }
     if (state === "plain" || state === "unlocked") {
-      if (!urls?.length && settled === "start") {
+      if (!urls?.length && settled === "start" && !this.#starts.has(profile.path)) {
         engines.call(this.#service, profile, urls); // only its window: nothing for routing to look at
         return true;
       }
@@ -1073,20 +1148,19 @@ class NulavioProfilesClass {
       // An open profile with a protection's files staged beside it is only reached through the remote service, as
       // the engine's launchInstance tries first (its window alone: the engine's activation flag); if its engine is
       // gone by then, it is settled again before anything starts (#1043 review).
+      // Its window alone goes this way too while a start of the profile is in flight: it waits for that engine to
+      // answer rather than start a second one (#1093). A start through the engine's own launchInstance above is not
+      // seen as one in flight.
       const args = urls?.length
         ? [`--${lazy.ROUTED_FLAG}`, `--${lazy.ROUTE_BY_FLAG}`, "explicit", ...urls.flatMap(url => ["-new-tab", url])]
         : [`--${ACTIVATE_FLAG}`];
-      try {
-        this.#service.sendCommandLine(profile.path, args, true);
+      const done = await this.sendOrStart(profile.path, args, settled === "start");
+      if (done === "delivered" || done === "started") {
         return true;
-      } catch {
-        // No running instance of that profile: start one.
       }
-      if (settled === "reuse") {
-        return this.#launchChecked(engines, profile, urls, true);
-      }
-      this.#service.execProcess(["--profile", profile.path, ...args]);
-      return true;
+      // Nothing answered: an engine taken for open did not (it exited, or its remote service is not there), or a start
+      // in flight ended without its engine answering. Read again before anything starts.
+      return this.#launchChecked(engines, profile, urls, settled === "reuse");
     }
     if (settled === "reuse") {
       // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,

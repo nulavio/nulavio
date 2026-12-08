@@ -350,6 +350,43 @@ class SwitchToTest(unittest.TestCase):
 
 
 @requires_node
+class OneStartInFlightTest(unittest.TestCase):
+    """#1093: launches of one closed profile from the engine's menus at nearly the same time each found no engine
+    answering (the first was still starting) and each started one. A start now stays in flight for the profile's
+    directory until its engine answers or a deadline passes; the launches meanwhile wait for it and are sent there.
+    The same with routing's launches beside them: tests/unit/test_routing_open_in.py (OneStartInFlightTest)."""
+
+    MOVED = (*EXPLICIT, "-new-tab", "https://example.org/moved")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive("profiles_launch_driver.mjs", MODULE, ROUTED_FLAG, ROUTE_BY_FLAG)
+
+    def test_moving_two_tabs_to_a_closed_profile_starts_one_engine(self):
+        case = self.cases["moved_twice"]
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+        self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
+        self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
+
+    def test_its_window_while_it_starts_is_not_a_second_start(self):
+        """Its window alone (the menus' Profiles lists, the profile panel's "Open") goes through the engine's own
+        launchInstance, which would start a second engine: while a start is in flight it waits for that engine."""
+        for name in ("window_while_starting", "switch_while_starting"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+                self.assertEqual([s["args"] for s in case["sent"]], [["--profiles-activate"]], case)
+                self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
+        self.assertEqual(self.cases["switch_while_starting"]["answers"][1], {"action": "launched"})
+
+    def test_an_engine_that_never_answers_holds_the_next_launch_until_the_deadline_only(self):
+        case = self.cases["moved_twice_never_answers"]
+        self.assertEqual(case["started_at"], [1, 1, 2], case)  # after 14 s still one; after the 15 s deadline, two
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]] * 2, case)
+        self.assertEqual((case["sent"], case["launched"], case["logged"]), ([], 0, []), case)
+
+
+@requires_node
 class ChooserLaunchTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

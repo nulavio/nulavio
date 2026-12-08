@@ -22,7 +22,9 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once.
 // exitOnSend: the profile's engine exits as a command line is sent to it (it does not answer, and its process is gone).
 // processes: pid -> what /proc says of it (see PROCESSES), read by the real NulavioEngineLock.
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null };
+// answersAfter (#1093): an engine started on the profile answers the remote service once this many more command lines
+// sent to it have failed (its start-up); null, it never does. booting: the sends it still fails; up: it answers now.
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false };
 
 const service = {
   currentProfile: { id: "current" },
@@ -34,6 +36,18 @@ const service = {
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
+    if (state.booting !== null) {
+      if (state.booting > 0) {
+        state.booting -= 1;
+        throw new Error("no running instance yet"); // started, its remote service not answering yet
+      }
+      state.booting = null;
+      state.up = true;
+    }
+    if (state.up) {
+      state.sent.push({ path, args, activate });
+      return;
+    }
     if (state.exitOnSend) {
       state.files.delete("/proc/4242");
       state.processes.delete(4242);
@@ -45,13 +59,51 @@ const service = {
   },
   execProcess(args) {
     state.started.push(args);
+    if (state.answersAfter !== null) {
+      state.booting = state.answersAfter;
+    }
   },
 };
+
+// The Shell's timers (lazy.setTimeout: how long a start stays in flight, and how often a launch that waits for it
+// sends again, #1093) run on a clock of the driver's own: nothing fires until a case moves it on (tick).
+const clock = { now: 0, next: 1, timers: new Map() };
+
+/** Moves the Shell's clock on by `ms`: each timer that falls due fires in order, and what it starts runs meanwhile. */
+async function tick(ms) {
+  const end = clock.now + ms;
+  for (;;) {
+    for (let i = 0; i < 20; i++) {
+      await new Promise(resolve => setImmediate(resolve)); // what the last timer started runs on, as far as it can
+    }
+    let due = null;
+    for (const [id, timer] of clock.timers) {
+      if (timer.at <= end && (!due || timer.at < due.at)) {
+        due = { id, ...timer };
+      }
+    }
+    if (!due) {
+      break;
+    }
+    clock.timers.delete(due.id);
+    clock.now = due.at;
+    due.callback();
+  }
+  clock.now = end;
+}
 
 // The menus' reading of the engine's lock is the Shell's own module (#1052), run as it is against /proc below.
 const { engineOnProfile } = await import(new URL("NulavioEngineLock.sys.mjs", pathToFileURL(process.argv[2])).href);
 
 const stand = {
+  setTimeout(callback, ms) {
+    const id = clock.next++;
+    clock.timers.set(id, { at: clock.now + ms, callback });
+    return id;
+  },
+  clearTimeout(id) {
+    clock.timers.delete(id);
+  },
   engineOnProfile,
   NulavioAgentNetwork: { driven: () => state.driven },
   profileLockState: async () => {
@@ -236,10 +288,17 @@ const PROCESSES = {
 // staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
 // profile open (its lock names a process that is there), "gone" when the lock was left by a crash, or another name
 // of PROCESSES for what holds that PID.
-async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
+function prepare(conditions) {
   const { driven = false, lock = "plain", running = true, exitOnSend = false, staged = false, settle = null, engine = null } = conditions;
   const unlockGone = Boolean(conditions.unlockGone);
-  Object.assign(state, { driven, lock, running, exitOnSend, settle, unlockGone, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
+  // A start an earlier case left in flight ends with that case (#1093): its timers fire now.
+  for (const [id, timer] of [...clock.timers]) {
+    clock.timers.delete(id);
+    timer.callback();
+  }
+  const answersAfter = conditions.answersAfter ?? null;
+  Object.assign(state, { driven, lock, running, exitOnSend, settle, unlockGone, answersAfter, booting: null, up: false });
+  Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -261,6 +320,10 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
       }
     }
   }
+}
+
+async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
+  prepare(conditions);
   const outcome = {};
   try {
     const answer = await start();
@@ -303,6 +366,34 @@ const left = () => ({ encrypted: state.lock !== "plain", locked: state.lock === 
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
 };
+
+// #1093: launches of the closed profile at once through the menus. `launches` are begun one after the other (with
+// `between` ms of the Shell's clock after each but the last, if given), then the clock moves on by each of `steps`.
+// started_at: how many engines had been started after the launches began, and after each step.
+const moveTab = () => service.launchInstance({ id: "other", path: PROFILE }, ["https://example.org/moved"]);
+const profileWindow = () => service.launchInstance({ id: "other", path: PROFILE }, []);
+async function together(conditions, launches, { steps = [1000], between = null } = {}) {
+  prepare(conditions);
+  const answers = launches.map(() => null);
+  for (const [i, begin] of launches.entries()) {
+    Promise.resolve()
+      .then(begin)
+      .then(
+        answer => (answers[i] = answer ?? "launched"),
+        e => (answers[i] = { error: e?.code ?? String(e) })
+      );
+    if (between !== null && i < launches.length - 1) {
+      await tick(between);
+    }
+  }
+  await tick(0);
+  const startedAt = [state.started.length];
+  for (const ms of steps) {
+    await tick(ms);
+    startedAt.push(state.started.length);
+  }
+  return { answers, started_at: startedAt, launched: state.launched.length, sent: state.sent, started: state.started, logged: state.logged };
+}
 
 const cases = {
   plain: () => launch(),
@@ -383,6 +474,14 @@ const cases = {
   switch_staged_open_silent: () => launch({ staged: true, settle: undone, engine: "running", running: false }, switchTo),
   switch_staged_reused_pid: () => launch({ staged: true, settle: undone, engine: "reused", running: false }, switchTo),
   switch_staged_zombie: () => launch({ staged: true, settle: undone, engine: "zombie", running: false }, switchTo),
+  // #1093: "Move tab to profile" twice while the profile is closed: one engine, and the second tab waits for it.
+  moved_twice: () => together({ running: false, answersAfter: 1 }, [moveTab, moveTab]),
+  // Its engine never answers (it exited at start-up): the second waits until the deadline, then starts one itself.
+  moved_twice_never_answers: () => together({ running: false }, [moveTab, moveTab], { steps: [14000, 2000] }),
+  // Its window, from the menus or the profile panel (switchTo), while a moved tab is starting it: not started again
+  // through the engine's own launchInstance, but asked for once the engine answers.
+  window_while_starting: () => together({ running: false, answersAfter: 1 }, [moveTab, profileWindow], { between: 0 }),
+  switch_while_starting: () => together({ running: false, answersAfter: 1 }, [moveTab, switchTo], { between: 0 }),
 };
 
 const results = {};
