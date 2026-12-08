@@ -3610,27 +3610,37 @@ class AuditTest(Home):
             "refused": f"{went}; the form the page it led to then tried to send was not sent.",
             # The page that form led to moves on, outside the agent's sites, while its forms are counted: it stays held.
             "elsewhere": f"{went} and took the tab elsewhere; the form that page then tried to send was not sent.",
+            # The person lets the second form go too, but the page it led to moved on while asked: nothing more went.
+            "moved on": f"{went}; while the question about its form was open the page it led to moved on or took the "
+            "form back, and nothing more was sent. Call page_snapshot again.",
         }
         for case, said in cases.items():
             with self.subTest(case=case):
                 approver = Approve("once")
                 bridge, page = self.page(approver, domains=["example.org", "other.example"])
 
-                def landed(page=page, approver=approver):
+                def landed(page=page, approver=approver, case=case):
+                    if page.url != "https://example.org/pay":
+                        return  # the second form, let go
                     page.goes(self.ANOTHER_SITE, held=1)  # and the page it led to sends one as it loads
-                    approver.answer = "deny"
+                    approver.answer = "once" if case == "moved on" else "deny"
 
                 page.landed = landed
+                if case == "moved on":  # while the second question is open
+                    approver.meanwhile = lambda a=approver, p=page: len(a.asked) == 2 and p.goes(self.ANOTHER_SITE, held=1)
                 moves = [lambda page=page: page.goes("https://third.example/y", held=1)] if case == "elsewhere" else []
                 with self.during_lookup_of("other.example", lambda moves=moves: moves and moves.pop()(), []):
                     result = bridge.call("navigate", {"tab": "t1", "url": "https://example.org/pay"})
                 self.assertTrue(result["isError"], result)
-                self.assertTrue(result["content"][0]["text"].endswith(f" {said} The tab is t1."), result)
+                self.assertTrue(result["content"][0]["text"].endswith(f"{said} The tab is t1."), result)
                 self.assertEqual(page.sent, [("realm-2", "https://example.org/pay")])
                 if case == "refused":
                     self.assertEqual(approver.asked, [("submit_forms", "https://example.org"),
                                                       ("submit_forms", "https://other.example")])  # fmt: skip
                     self.assertEqual(page.dropped, [("realm-3", self.ANOTHER_SITE)])
+                elif case == "moved on":
+                    self.assertEqual(len(approver.asked), 2)
+                    self.assertEqual((page.dropped, page.held, page.realm), ([], 1, "realm-4"))  # the new page's: held
                 else:
                     self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
                     self.assertEqual((page.dropped, page.held, page.url), ([], 1, "https://third.example/y"))

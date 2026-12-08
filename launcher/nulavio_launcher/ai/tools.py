@@ -1722,9 +1722,9 @@ class Bridge:
         `what`: the action, as _done takes it. `let_go`: a form an earlier hop of the same navigation let go (_arrived).
         A refusal here comes once the action was done and says so, with _done's words: that form included, or an agent
         that read only the refusal could take it for not sent and send it again (#1329). The form refused is then the
-        one of the page that form led to."""
+        one of the page that form led to, and what was not sent is "nothing more"."""
         done = _done(what, let_go)
-        page = "the page it led to" if let_go else "the page"
+        page, nothing = ("the page it led to", "nothing more") if let_go else ("the page", "nothing")
         realms = self._forms_where(tab, cancel)
         if not realms:
             return False
@@ -1779,7 +1779,7 @@ class Bridge:
                 # Nothing else is done to a page that is no longer the one the answer was for: with
                 # the permission now on for the session, acting on would let its own forms go unsaid.
                 raise ToolError(f"{done}; while the question about its form was open {page} moved on or took "
-                                "the form back, and nothing was sent. Call page_snapshot again.")  # fmt: skip
+                                f"the form back, and {nothing} was sent. Call page_snapshot again.")  # fmt: skip
             return False  # the page took its form away meanwhile
         self._settle(tab, mark, expected=True, cancel=cancel)
         return True
@@ -2010,13 +2010,14 @@ class Bridge:
         last, which is what the call may describe (_landed), and whether a form was let go, which a
         refusal at that description says (_done).
 
-        Every refusal here names the tab (tab_new's result was the only place its id was given), and says what was done,
-        as _hidden_after's does: the navigation (for tab_new, the tab opened too), and a form let go on the way; an
-        agent that read only the refusal would otherwise navigate again. A refusal with no detail of its own (a call
-        stopped, paused, revoked or re-keyed during these checks, #1315; what the address a redirect or a sent form led
-        to needs, blocked or refused, or an internal page, #1329) says it in _done's words and names no site; those of
-        _forms_settle say it in theirs, from the same `what` and the forms let go before. `what`: the action, as _done
-        takes it ("The navigation", or "The tab was opened and the navigation")."""
+        Every refusal here names the tab (tab_new's result was the only place its id was given). A refusal with no
+        detail of its own (a call stopped, paused, revoked or re-keyed during these checks, #1315; what the address a
+        redirect or a sent form led to needs, blocked or refused, or an internal page, #1329) also says what was done,
+        in _done's words, as _hidden_after's does, and names no site: the navigation (for tab_new, the tab opened too),
+        and a form let go on the way; an agent that read only the refusal would otherwise navigate again. Those of
+        _forms_settle say it in theirs, from the same `what` and the form let go before. Not yet: _in_scope_now's
+        detail ("The navigation was done", whatever `what` and the forms), and a tool error of the address itself.
+        `what`: the action, as _done takes it ("The navigation", or "The tab was opened and the navigation")."""
         sent = False
         try:
             for more in (True, True, True, True, False):
