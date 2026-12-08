@@ -4,8 +4,10 @@
    where it acts (its AI Workspace or one of the user's profiles), and when
    silence becomes a no. Deny is the filled primary, first and focused; the
    answer applies once or until the agent disconnects, or refuses. It is never
-   shown in an AI Workspace, which the agent itself drives. States on
-   <body data-state>: loading, asking, answered, expired, error. */
+   shown in an AI Workspace, which the agent itself drives. A request the
+   bridge removed (the call that asked ended) turns the page to expired within
+   a second or so, without a click. States on <body data-state>: loading,
+   asking, answered, expired, error. */
 
 import { localize, t } from "../lib/i18n.js";
 import { closeOwnTabSoon } from "../lib/tabs.js";
@@ -26,7 +28,12 @@ function closeSoon() {
 }
 
 function expired() {
+  // Nothing is asked any more: no answer is left to press, and nothing arms Allow again.
+  clearTimeout(armTimer);
+  clearInterval(recheckTimer);
+  document.removeEventListener("visibilitychange", armAllow);
   for (const button of document.querySelectorAll("#actions button")) {
+    button.disabled = true;
     button.hidden = true;
   }
   byId("expires").hidden = true;
@@ -38,6 +45,27 @@ function expired() {
 // meant for another tab (Tab, then Enter, as the page opened in front) cannot approve (audit A5).
 const ARM_MS = 1500;
 let armTimer = null;
+
+// The bridge removes a request as soon as the call that asked ends (the agent's client went away, a cancel,
+// the stop, a pause or a revoke): while it asks, the page looks again this often and says it expired (#863).
+const RECHECK_MS = 1000;
+let recheckTimer = null;
+let answering = false; // an answer is on its way: its own result says what happened
+
+async function recheck() {
+  if (answering || document.body.dataset.state !== "asking") {
+    return;
+  }
+  try {
+    await ai.request(id);
+  } catch (e) {
+    // Only a request that is gone ends the asking; another failure (the tools could not be reached) is
+    // looked at again on the next turn.
+    if (e?.message === "expired" && !answering && document.body.dataset.state === "asking") {
+      expired();
+    }
+  }
+}
 
 function setAllowArmed(armed) {
   for (const name of ["once", "session"]) {
@@ -57,6 +85,8 @@ async function answer(value) {
   if (value !== "deny" && byId(value)?.disabled) {
     return; // not armed yet
   }
+  answering = true;
+  clearInterval(recheckTimer);
   clearTimeout(armTimer);
   document.removeEventListener("visibilitychange", armAllow);
   for (const button of document.querySelectorAll("#actions button")) {
@@ -92,7 +122,7 @@ function showExpiry(iso) {
   byId("expires").textContent = t("aiRequestExpires", [time]);
   byId("expires").hidden = false;
   // The bridge gives up at that moment and counts it as a no; say so here too.
-  setTimeout(() => document.body.dataset.state === "asking" && expired(), Math.max(0, at.getTime() - Date.now()));
+  setTimeout(() => !answering && document.body.dataset.state === "asking" && expired(), Math.max(0, at.getTime() - Date.now()));
 }
 
 async function render() {
@@ -113,6 +143,7 @@ async function render() {
   setState("asking");
   armAllow();
   document.addEventListener("visibilitychange", armAllow);
+  recheckTimer = setInterval(recheck, RECHECK_MS);
   if (request.expires) {
     showExpiry(request.expires);
   }
