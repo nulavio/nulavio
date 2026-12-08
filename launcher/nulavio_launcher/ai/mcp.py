@@ -40,6 +40,10 @@ BACKLOG = MAX_LINE  # bytes of answers to the client's own messages (ping, error
 QUEUED_CALLS = 64  # tool calls that may wait behind the one in progress (#1036)
 QUEUED_BYTES = MAX_LINE  # bytes of the lines that carried them; one call alone always queues, however large (#1036)
 BUSY = -32000  # JSON-RPC's implementation-defined server error: a tool call refused because too many wait (#1036)
+CALL_WAIT = 30.0  # seconds the end of the session waits for the call in progress before it closes the engines (#646)
+# Seconds it then waits again for that call, which sees the end (an engine start gives up and stops what it launched,
+# Workspace.start) and cleans up before the process may exit (#864).
+AFTER_END = 5.0
 SERVER_INFO = {"name": "nulavio", "title": "Nulavio AI Bridge", "version": __version__}
 INSTRUCTIONS = (
     "Tools to drive the user's Nulavio AI Workspace: an isolated browser profile for this agent. "
@@ -121,8 +125,10 @@ class Server:
         """End the session once: from serve() when the reader stops, or from the writer when stdout closed while the
         reader may wait in readline for a line that never comes. Every call is cancelled, so one waiting for the
         person's answer is denied at once and its request removed, and one still queued never starts. A call still
-        running after the wait starts no engine (Bridge.end). The server's own state comes first: the worker may take
-        the next job before the sweep reaches its event."""
+        running after the wait starts no engine (Bridge.end), and one still starting an engine gives up and stops it:
+        Bridge.end returns only once an engine such a start is stopping has exited (Workspace.stop_engine), and the end
+        then waits a little longer for that call to finish (AFTER_END, #864). The server's own state comes first: the
+        worker may take the next job before the sweep reaches its event."""
         with self._end_lock:
             if self._ended:
                 return
@@ -135,8 +141,10 @@ class Server:
                     self._jobs.append(None)
                     self._job_ready.notify()
                 if self._worker.ident is not None:
-                    self._worker.join(timeout=30)
+                    self._worker.join(timeout=CALL_WAIT)
                 self.bridge.end()
+                if self._worker.ident is not None:
+                    self._worker.join(timeout=AFTER_END)
             except Exception as exc:
                 self._end_error = exc  # serve() raises it, also when the writer ran the end: the CLI sees the failure
         if self._why is not None:

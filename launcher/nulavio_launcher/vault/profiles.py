@@ -49,7 +49,8 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
     # 0700. A link (one that leads nowhere too), not a folder or another user's is refused ("storage-failed"): a
     # broken restore, never a profile that is not protected, whose files `nulavio run` would write (#954). A missing
     # one is a plain profile. Only `closing` (a lock request, the watcher) goes on past a refusal, so that an open
-    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then. A lock
+    # profile is still closed (#952 review, round 3), and nothing in the refused P.vault is looked at then, also when
+    # it is refused only at recover_interrupted()'s own look, after this one passed (#973). A lock
     # request and the watcher then unmount only a gocryptfs volume visible at P, its top mount (#1111, #1129).
     try:
         Container(prof.path).check_root()
@@ -76,6 +77,13 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         if not closing:
             raise
         log.event("vault.migration-not-settled", profile=prof.name, code=exc.code)
+        if isinstance(exc, storage.UnsafeVaultPath):
+            # P.vault refused at this second look (replaced after the first one passed; its check_root() is the only
+            # UnsafeVaultPath that reaches here): from here on as at the first refusal. No new key is settled and no
+            # bare folder repaired through it; on Python 3.11 to 3.13 that look raised and stopped the lock before
+            # the unmount (#973). A copy or an engine refused (UnsafeStaging, EngineOnProfile) leaves P.vault as
+            # checked, and the new key is still settled.
+            return Container(prof.path)
         outcome = None
     if outcome:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)

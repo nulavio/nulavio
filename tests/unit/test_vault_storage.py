@@ -948,6 +948,103 @@ class VaultFolderTest(StorageCase):
                     box.root.unlink()
                     os.rename(aside, box.root)
 
+    # -- #973: P.vault refused only at the settling's own look ----------------------------------------------------
+
+    @staticmethod
+    def _exists_as_on_python_3_14(path: Path, *, follow_symlinks: bool = True) -> bool:
+        """Path.exists() on Python 3.14: any error of the look (EACCES too) reads as False."""
+        try:
+            path.stat(follow_symlinks=follow_symlinks)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    @unittest.skipIf(os.geteuid() == 0, "root looks into every folder")
+    def test_a_lock_still_closes_an_open_profile_whose_vault_folder_is_refused_at_the_settlings_second_look(self):
+        # P.vault passes container()'s own look, and is made a link to a folder this user cannot search before
+        # recover_interrupted() looks at it again, with a protection's copy left. That second refusal was only logged:
+        # container() went on into recover_rekey(), which looked for an interrupted new key through the link. On
+        # Python 3.11 to 3.13 that look raised PermissionError and the lock stopped before the unmount, the profile
+        # left open; on 3.14 it read as nothing there. Now nothing is looked at through it, as after the first look.
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        aside = self.tmp / "work.vault-aside"
+        unsearchable = self.tmp / "unsearchable"
+        unsearchable.mkdir(mode=0o600)
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        settle = storage.recover_interrupted
+        refusals, looks, events, python_exists = [], [], [], []
+
+        def swapped_then_settled(path):
+            os.rename(box.root, aside)  # after container()'s own look, which it passed
+            os.symlink(unsearchable, box.root)
+            try:
+                return settle(path)
+            except storage.StorageError as exc:
+                refusals.append(type(exc))
+                raise
+
+        def looked_at(path, *args, **kwargs):
+            if refusals and (path == box.root or box.root in path.parents):
+                looks.append(path.name)
+            return python_exists[0](path, *args, **kwargs)
+
+        for python, exists in (("3.12", self._exists_as_on_python_3_12), ("3.14", self._exists_as_on_python_3_14)):
+            for after_exit in (False, True):
+                with self.subTest(python=python, after_exit=after_exit):
+                    profiles.unlock(prof, password=PASSWORD).lock()
+                    self.assertTrue(box.mounted())
+                    staging.mkdir(mode=0o700)
+                    (staging / "prefs.js").write_text("the only copy")
+                    for kept in (refusals, looks, events, python_exists):
+                        kept.clear()
+                    python_exists.append(exists)
+                    try:
+                        with (
+                            mock.patch.object(profiles, "recover_interrupted", swapped_then_settled),
+                            mock.patch.object(Path, "exists", looked_at),
+                            mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))),
+                        ):
+                            profiles.lock(prof, after_exit=after_exit)
+                        self.assertEqual(refusals, [storage.UnsafeVaultPath])  # refused at the second look
+                        self.assertNotIn("vault.folder-refused", [name for name, _fields in events])  # not the first
+                        self.assertIn(("vault.migration-not-settled", {"profile": "work", "code": "storage-failed"}), events)
+                        self.assertEqual(looks, [])  # no new key looked for, nothing repaired, through the refused P.vault
+                        self.assertFalse(box.mounted())
+                        self.assertEqual(mode(prof.path), 0o500)
+                        self.assertEqual((staging / "prefs.js").read_text(), "the only copy")
+                    finally:
+                        if box.root.is_symlink():
+                            box.root.unlink()
+                            os.rename(aside, box.root)
+                        shutil.rmtree(staging)
+                        profiles.lock(prof)  # left open by a lock that stopped
+
+    def test_a_closing_request_still_settles_a_new_key_when_only_the_protections_copy_is_refused(self):
+        # #973 stops a closing request only at a refused P.vault. A copy that is not a protection's, or an engine on
+        # the profile, refuses the protection's settling and nothing in P.vault: an interrupted new key is still
+        # settled and the bare folder still repaired, as before.
+        prof, _ = self.encrypted_profile()
+        staging = prof.path.with_name(prof.path.name + ".plaintext-migrating")
+        refusals = {
+            "staging-refused": storage.UnsafeStaging("a file", staging),
+            "in-use": storage.EngineOnProfile(4242),
+            "storage-failed": storage.UnsafeVaultPath("storage-failed", "work.vault: ELOOP"),
+        }
+        for code, refusal in refusals.items():
+            with self.subTest(code=code):
+                with (
+                    mock.patch.object(profiles, "recover_interrupted", side_effect=refusal),
+                    mock.patch.object(profiles, "recover_rekey", return_value=None) as rekey,
+                    mock.patch.object(storage.Container, "secure_if_locked") as secure,
+                    mock.patch.object(log, "event"),
+                ):
+                    profiles.container(prof, closing=True)
+                    with self.assertRaises(type(refusal)):
+                        profiles.container(prof)  # every other call refuses, as before
+                settled = code != "storage-failed"
+                self.assertEqual((rekey.called, secure.called), (settled, settled))
+
     def test_the_lock_on_exit_watcher_is_still_started_for_an_open_profile_whose_vault_folder_is_refused(self):
         prof, _ = self.encrypted_profile()
         box = storage.Container(prof.path)
