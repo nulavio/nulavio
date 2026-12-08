@@ -7057,6 +7057,49 @@ class WorkspaceTest(Home):
         self.assertFalse((folder / "user.js").exists(), "the temporary prefs stayed in the profile")
         self.assertEqual(bridge.profiles, {})
 
+    def test_a_profile_engine_whose_frame_the_reader_refused_gets_a_clean_quit(self):
+        """#1350: the Bridge's reader refused a frame of the profile's engine (over 64 MiB, masked, an unknown opcode, not
+        JSON) and dropped its connection while the engine still runs. The reap at the next call sends SIGTERM at once,
+        which starts a clean quit, and gives that quit 70 s (here it takes 40 s) before SIGKILL, then takes the
+        temporary prefs out. Before, it waited 70 s for nothing, then gave the quit 5 s and sent SIGKILL."""
+        from nulavio_launcher import profile
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        bridge, folder, targets = self.profile_bridge(Approve("once"))
+        user_pref = 'user_pref("browser.startup.page", 3);\n'
+        (folder / "user.js").write_text(user_pref)
+        opened = bridge.call("tab_new", {"profile": "Trabalho"})
+        self.assertFalse(opened["isError"], opened)
+        engine = SimpleNamespace(pid=4_000_000, returncode=None, waits=[], signals=[])
+
+        def wait(timeout=None):
+            engine.waits.append(timeout)
+            if engine.returncode is None and signal.SIGTERM in engine.signals and (timeout is None or timeout >= 40):
+                engine.returncode = 0
+            if engine.returncode is None:
+                raise subprocess.TimeoutExpired("nulavio", timeout)
+            return engine.returncode
+
+        def killpg(pid, sig):
+            self.assertEqual(pid, engine.pid)
+            engine.signals.append(sig)
+            if sig == signal.SIGKILL:
+                engine.returncode = -sig
+
+        engine.wait, engine.poll = wait, lambda: engine.returncode
+        self.enterContext(mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg))
+        self.enterContext(mock.patch.object(profile.Profile, "running_pid", lambda _self, strict=False: (
+            engine.pid if engine.returncode is None else None)))  # fmt: skip
+        targets[0].process = engine
+        targets[0].bidi.disconnected, targets[0].bidi.refused = True, True
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS)
+        listed = bridge.call("tabs_list", {})
+        self.assertFalse(listed["isError"], listed)
+        self.assertEqual((engine.signals, engine.waits, engine.returncode), ([signal.SIGTERM], [0, 70], 0))
+        self.assertNotIn("Trabalho", bridge.profiles)
+        self.assertEqual((folder / "user.js").read_text(), user_pref)
+        self.assertEqual((folder / "prefs.js").read_text(), self.KEPT_PREFS)
+
     def test_a_profile_another_engine_took_over_is_left_to_it(self):
         """#640: the agent's engine ended and another one started in the profile before the Bridge saw it (`nulavio run
         --allow-weakened`, another Firefox). stop() leaves that engine's files as they are, user.js too: the next agent
@@ -7517,6 +7560,21 @@ class BidiEventsTest(unittest.TestCase):
             connection.command("browsingContext.getTree", {"maxDepth": 0})
         self.assertEqual(caught.exception.error, "disconnected")
         self.assertTrue(connection.disconnected)
+        self.assertFalse(connection.refused)  # the engine's end closed: not a frame the reader refused (#1350)
+
+    def test_a_refusal_stays_the_reason_the_connection_dropped(self):
+        """#1350: the reader refuses a message over the limit and closes the socket itself, so a send racing it can fail
+        as if the engine had closed its end. The refusal stays the reason, in either order."""
+        for first, then in ((True, False), (False, True)):
+            with self.subTest(refused_first=first):
+                socket_class = type("Socket", (self.Socket,), {"made": []})
+                with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+                    connection = bidi_mod.Bidi(9)
+                self.addCleanup(connection.ws.close)
+                connection._disconnect(WebSocketError("message too large") if first else OSError(9, "Bad file"), first)
+                connection._disconnect(WebSocketError("message too large") if then else OSError(9, "Bad file"), then)
+                self.assertTrue(connection.disconnected)
+                self.assertTrue(connection.refused)
 
     def test_a_session_the_engine_refuses_closes_its_connection(self):
         """#640: session.new refused (an engine still shutting down): the connection made for it is closed."""
@@ -7748,6 +7806,77 @@ class WebSocketTest(unittest.TestCase):
         thread.join(5)
         with self.assertRaises(WebSocketError):
             WebSocket("192.0.2.1", 9)
+
+
+class BidiDropTest(unittest.TestCase):
+    """#1350: why the engine's connection dropped, with the real reader and framing against a tiny local server. The
+    engine closed it (a close frame, or its end of the socket), or the reader refused what it read (a message over the
+    64 MiB limit, a masked frame, an unknown opcode, text that is not JSON or not UTF-8) while the engine may still run.
+    Only the first is an engine quitting by itself, which the Bridge then gives the time a clean shutdown takes."""
+
+    def connect(self, frames: list[bytes], *, close: bool) -> bidi_mod.Bidi:
+        """A Bidi to a server that answers session.new, then sends `frames`, then closes its end (`close`) or keeps it
+        open until the client closes."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+
+        def run():
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(10)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += conn.recv(4096)
+                key = next(
+                    line.split(":", 1)[1].strip()
+                    for line in data.decode().split("\r\n")
+                    if line.lower().startswith("sec-websocket-key")
+                )
+                accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()  # noqa: S324
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode()
+                )
+                conn.recv(4096)  # session.new, the connection's first command (id 1)
+                answer = json.dumps({"type": "success", "id": 1, "result": {}}).encode()
+                conn.sendall(WebSocketTest.frame(0x1, answer) + b"".join(frames))
+                if not close:
+                    with contextlib.suppress(OSError):
+                        while conn.recv(65536):
+                            pass
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        connection = bidi_mod.Bidi(listener.getsockname()[1])
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(connection.ws.close)
+        return connection
+
+    def test_the_reader_tells_an_engine_that_closed_from_a_frame_it_refused(self):
+        frame = WebSocketTest.frame
+        for case, frames, close, refused in (
+            ("close frame", [frame(0x8, struct.pack(">H", 1000))], True, False),
+            ("end of the socket", [], True, False),
+            ("over 64 MiB", [bytes([0x81, 127]) + struct.pack(">Q", 64 * 1024 * 1024 + 1)], False, True),
+            ("masked", [bytes([0x81, 0x82]) + b"\x00\x00\x00\x00{}"], False, True),
+            ("unknown opcode", [frame(0x3, b"x")], False, True),
+            ("not JSON", [frame(0x1, b"not json")], False, True),
+            ("not UTF-8", [frame(0x1, b'"\xff"')], False, True),
+        ):
+            with self.subTest(case):
+                connection = self.connect(frames, close=close)
+                deadline = time.monotonic() + 5
+                while not connection.disconnected and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(connection.disconnected)
+                self.assertIs(connection.refused, refused)
+                with self.assertRaises(bidi_mod.BidiError) as caught:  # nothing more is sent on it
+                    connection.command("browser.close", {}, timeout=1)
+                self.assertEqual(caught.exception.error, "disconnected")
 
 
 class CliTest(Home):
@@ -9880,6 +10009,56 @@ class DisconnectTest(Home):
                 with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
                     target.stop_engine()
                 self.assertEqual((engine.signals, engine.waits), expected)
+                self.assertIsNone(target.process)
+
+    def test_an_engine_whose_connection_the_reader_refused_is_asked_to_quit_and_given_the_time(self):
+        """#1350: the Bridge's reader refused a frame (over 64 MiB, masked, an unknown opcode, not JSON) and dropped the
+        connection of an engine that still runs. It is not quitting by itself: before, one of the user's profiles waited
+        the 70 s for nothing, then the SIGTERM, which starts a clean quit, got 5 s before SIGKILL. Now SIGTERM comes at
+        once, and the engine of one of the user's profiles gets 70 s after it to finish that quit (here 40 s), the time
+        Gecko gives a clean shutdown; the AI Workspace keeps 5 s. An engine whose own end closed (not refused) still
+        gets the 70 s before any signal."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        for case, profile, refused, expected in (
+            ("profile, refused", True, True, ([signal.SIGTERM], [0, 70], 0)),
+            ("workspace, refused", False, True, ([signal.SIGTERM, signal.SIGKILL], [0, 5, None], -signal.SIGKILL)),
+            ("profile, closed by the engine", True, False, ([], [70], 0)),
+        ):
+            with self.subTest(case):
+                if profile:
+                    folder = self.home / "profiles" / case
+                    folder.mkdir(parents=True)
+                    target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl", engine=mock.Mock())
+                else:
+                    target = Workspace("ag-1", engine=mock.Mock(), headless=True)
+                target.bidi = mock.Mock(disconnected=True, refused=refused,
+                                        **{"command.side_effect": bidi_mod.BidiError("disconnected")})  # fmt: skip
+                engine = target.process = self.FakeEngine(4_000_000)
+                # The engine takes 40 s to quit, by itself when its own end closed, or from the SIGTERM; SIGKILL ends it.
+                quits = not refused
+
+                def wait(timeout=None, engine=engine):
+                    engine.waits.append(timeout)
+                    if engine.returncode is None and quits_now() and (timeout is None or timeout >= 40):
+                        engine.returncode = 0
+                    if engine.returncode is None:
+                        raise subprocess.TimeoutExpired("nulavio", timeout)
+                    return engine.returncode
+
+                def quits_now(engine=engine, quits=quits):
+                    return quits or signal.SIGTERM in engine.signals
+
+                def killpg(pid, sig, engine=engine):
+                    self.assertEqual(pid, engine.pid)
+                    engine.signals.append(sig)
+                    if sig == signal.SIGKILL:
+                        engine.returncode = -sig
+
+                engine.wait = wait
+                with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
+                    target.stop_engine()
+                self.assertEqual((engine.signals, engine.waits, engine.returncode), expected)
                 self.assertIsNone(target.process)
 
     def test_serve_waits_for_a_call_that_cleans_up_after_the_end(self):

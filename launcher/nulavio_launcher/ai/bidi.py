@@ -47,6 +47,10 @@ class Bidi:
         self._results: dict[int, dict] = {}
         self._waiting: set[int] = set()  # the ids of the commands still waiting for their result (#765)
         self._closed: str | None = None
+        # Why the connection dropped: the reader refused what the engine sent (a message over the limit, a masked frame,
+        # an unknown opcode, text that is not JSON), while the engine may still run, rather than the engine closing its
+        # end, as one that quits by itself does (#1350).
+        self._refused = False
         self._seq = 0
         self.events: list[tuple[int, dict]] = []
         # Events with a handler (on()) go to it, in order, on a thread of their own: a handler may send
@@ -73,9 +77,18 @@ class Bidi:
         with self._lock:
             return self._closed is not None
 
-    def _disconnect(self, exc: Exception) -> None:
+    @property
+    def refused(self) -> bool:
+        """The connection dropped because the reader refused a message, not because the engine closed it (#1350)."""
+        with self._lock:
+            return self._refused
+
+    def _disconnect(self, exc: Exception, refused: bool = False) -> None:
         with self._lock:
             self._closed = str(exc) or "closed"
+            # A refusal stays the reason: the reader closes the socket itself on a message over the limit, so a send that
+            # races it can fail as if the engine had closed its end (#1350).
+            self._refused = self._refused or refused
             self._lock.notify_all()
 
     def _read_loop(self) -> None:
@@ -97,8 +110,10 @@ class Bidi:
                             self.events.append((self._seq, message))
                             del self.events[:-500]
                     self._lock.notify_all()
-        except (ConnectionClosed, WebSocketError, OSError, ValueError) as exc:
+        except (ConnectionClosed, OSError) as exc:  # the engine closed its end, or the socket failed
             self._disconnect(exc)
+        except (WebSocketError, ValueError) as exc:  # a frame or a text refused (ValueError: not JSON, not UTF-8)
+            self._disconnect(exc, refused=True)
         self._handled.put(None)
 
     def _handle_loop(self) -> None:

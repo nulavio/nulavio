@@ -104,8 +104,12 @@ class Workspace:
     # Seconds a stopped engine whose connection had already closed gets before SIGTERM: an engine that quits by itself
     # (its last window closed, #640) drops its connection first and may still be writing its profile. The AI Workspace's
     # profile is the agent's, and its engine gets the 10 s of one asked to close; one of the user's profiles gets more
-    # (ProfileTarget, #1343).
+    # (ProfileTarget, #1343). A connection the Bridge's reader dropped because it refused a frame is not that (#1350).
     QUITTING_WAIT = 10.0
+    # Seconds after SIGTERM for an engine that still ran, whose connection the reader dropped (#1350): SIGTERM starts its
+    # clean quit. The AI Workspace's engine gets the 5 s every other SIGTERM gets; one of the user's profiles gets more
+    # (ProfileTarget).
+    TERM_QUIT_WAIT = 5.0
 
     def __init__(self, agent_id: str, *, disposable: bool = False, headless: bool = False, engine=None,
                  uploads: bool = False):  # fmt: skip
@@ -291,7 +295,8 @@ class Workspace:
         thread while Bridge.end closes the workspace) returns only once that one is over, the engine exited: the end of
         the session waits for it as long as the stop takes (up to 5 s for the answer to `browser.close`, 10 s, SIGTERM
         and 5 s, SIGKILL; for an engine of one of the user's profiles that quits by itself, QUITTING_WAIT in place of the
-        10 s), and one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
+        10 s; for one whose connection the reader refused, SIGTERM at once and TERM_QUIT_WAIT in place of the 5 s), and
+        one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
         """
         with self._stop_lock:
             self._stop_engine(connection)
@@ -300,10 +305,13 @@ class Workspace:
         with self._engine_lock:
             bidi, process = self.bidi, self.process
             self.bidi, self.process = None, None
-        # Its published connection closed before this stop asked it anything: the engine is quitting by itself (#1343).
-        # Read before browser.close and ws.close below, which close it too; a start's own connection (`connection`) is
-        # to an engine still coming up.
-        quitting = bidi is not None and bidi.disconnected is True
+        # Its published connection closed before this stop asked it anything: the engine is quitting by itself (#1343),
+        # unless the Bridge's reader dropped it, refusing a frame the engine sent while it still runs (#1350). Read before
+        # browser.close and ws.close below, which close it too; a start's own connection (`connection`) is to an engine
+        # still coming up.
+        dropped = bidi is not None and bidi.disconnected is True
+        refused = dropped and bidi.refused is True
+        quitting = dropped and not refused
         if connection is not None:
             if bidi is None and process is not None:
                 bidi = connection
@@ -320,12 +328,16 @@ class Workspace:
                 # it ends at once, unless it has ended already (review of #864). One whose connection had closed gets
                 # QUITTING_WAIT, though browser.close could not be sent: an engine that quits by itself (its last window
                 # closed, #640) drops its connection first and may still be writing the profile (review 2 of #864,
-                # #1343).
-                process.wait(timeout=self.QUITTING_WAIT if quitting else 10 if bidi is not None else 0)
+                # #1343). One whose connection the reader refused still runs, and nothing could ask it to close: the
+                # wait would be for nothing, and it gets SIGTERM at once (#1350).
+                process.wait(timeout=self.QUITTING_WAIT if quitting else 10 if bidi is not None and not refused else 0)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
-                    process.wait(timeout=5)
+                    # SIGTERM starts a clean quit of an engine that is not quitting yet (read in the Firefox 161.0 source,
+                    # not run): one whose connection the reader refused gets TERM_QUIT_WAIT for it (#1350). An engine
+                    # already quitting ignores it until the last step of its shutdown, and the rest keep 5 s.
+                    process.wait(timeout=self.TERM_QUIT_WAIT if refused else 5)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
@@ -376,6 +388,9 @@ class ProfileTarget(Workspace):
     # engine when one shutdown phase takes longer than toolkit.asyncshutdown.crash_timeout (60 s) and
     # crash_timeout_additional_wait (10 s), and Marionette's client waits 70 s for a quit for that reason (#1343).
     QUITTING_WAIT = 70.0
+    # One whose connection the reader refused gets SIGTERM at once, which starts the same clean quit, and the same time
+    # for it before SIGKILL (#1350). Either way the stop takes at most 75 s.
+    TERM_QUIT_WAIT = 70.0
 
     def __init__(self, agent_id: str, label: str, path: Path, *, downloads_dir: Path, headless: bool = False, engine=None):
         self.agent_id = agent_id
