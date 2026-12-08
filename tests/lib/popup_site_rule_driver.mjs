@@ -36,6 +36,8 @@ globalThis.Services = {
     getIntPref: (name, fallback) => prefs.get(name) ?? fallback,
     getStringPref: (name, fallback) => prefs.get(name) ?? fallback,
     setStringPref: (name, value) => prefs.set(name, value),
+    prefHasUserValue: name => prefs.has(name),
+    clearUserPref: name => prefs.delete(name),
   },
   uuid: { generateUUID: () => ({ toString: () => `{00000000-0000-0000-0000-${String(++uuids).padStart(12, "0")}}` }) },
 };

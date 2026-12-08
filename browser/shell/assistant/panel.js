@@ -35,6 +35,7 @@ let contextVersion = 0; // late page replies cannot restore consent after a send
 let revision = 0;
 let restoring = Promise.resolve(); // the panel reading and checking the items it opens with (#758)
 let drawn = false; // a ready render read the conversation and the items since the panel was last in another state
+let notReady = 0; // moves each time the panel goes to another state: a ready render begun before it draws nothing (#799)
 let tabCheck = null; // the last check of the selected tab (refreshPage) that has not bound the items yet (#816)
 let waiting = null; // a Send that waits for that check (#816): `cancel()` ends the wait, and nothing goes
 let drops = 0; // items that left the message with a notice (drop): a Send keeps the notice of one its wait dropped
@@ -518,12 +519,22 @@ async function render() {
       $("send").disabled = true; // the composer can take a draft while its conversation and items load
     }
     // Set before any await: an entry point's delivery meanwhile waits for these items to be checked (takeOffer).
+    const since = notReady;
     restoring = (async () => {
-      thread = await ai.assistantThread().catch(() => null);
-      await restoreChips();
+      const read = await ai.assistantThread().catch(() => null);
+      if (since === notReady) {
+        thread = read;
+        await restoreChips();
+      }
     })();
     await restoring;
-    drawn = document.body.dataset.state === "ready";
+    if (since !== notReady || document.body.dataset.state !== "ready") {
+      // The panel went to another state while this render read (#799): what it read is from before, and the render
+      // made after it, when the composer shows again, reads and draws. Neither the line above Send, "Resumir", the
+      // items nor Send come back from here.
+      return;
+    }
+    drawn = true;
     syncMode();
     renderThread();
     await takeOffer();
@@ -534,6 +545,7 @@ async function render() {
     setChips([]);
     tabCheck = null; // no items to check: when the composer shows again, its own reads check them
     drawn = false;
+    ++notReady; // a ready render still reading draws nothing now (#799)
     // Hidden now. When the composer shows again, nothing from before waits on it for the reads: no item Send would not
     // carry, no offer of a page, no hint, no size.
     $("chips").replaceChildren();
