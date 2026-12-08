@@ -91,10 +91,12 @@ const pages = () => opened.splice(0).map(url => url.split("?id=")[1]);
 const out = {};
 
 {
-  // Left by a killed bridge: its time has passed, nobody took it. Also its stray answer file.
+  // Left by a killed bridge: its time has passed, nobody took it. Also its stray answer file, and the
+  // acknowledgement of an answer it took just before it was killed (#1328).
   const id = "aaaaaaaaaaaaaaaa";
   files.set(`${DIR}/${id}.json`, request(id, iso(-5000)));
   files.set(`${DIR}/${id}.answer`, "once");
+  files.set(`${DIR}/${id}.taken`, "session");
   await poll();
   out.expired = { opened: pages(), left: left() };
   files.clear();

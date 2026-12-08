@@ -224,8 +224,6 @@ FORMS_FRAMES = 60  # documents of one tab asked directly; the others still carry
 # adds nothing, and the call is checked after its question, as before. A link's host is looked up within it too
 # (Bridge._lookup): a lookup the budget cuts short adds nothing, one cut short by LOCAL_LOOKUP_TIMEOUT counts as local.
 LOOK_SECONDS = 5.0
-# The refusals of a session held meanwhile (_held, decide()): stopped, revoked, re-keyed, paused.
-HELD = frozenset({"stopped", "revoked", "key-replaced", "paused"})
 READING = "while the page was read"  # still_at's `during` after a read of the page, as opposed to a question (#764)
 LOCAL_HOST_TTL = 60.0  # seconds a name's answer (local or not) is kept for the requests that follow
 LOCAL_HOSTS_KEPT = 2048  # names whose answer is kept; the older half goes when it is full
@@ -1705,7 +1703,8 @@ class Bridge:
                 realms.append(realm)
         return realms
 
-    def _forms_settle(self, tab: str, url: str, what: str, checked: list[str], cancel, *, earlier: bool = False) -> bool:
+    def _forms_settle(self, tab: str, url: str, what: str, checked: list[str], cancel, *, earlier: bool = False,
+                      let_go: bool = False) -> bool:  # fmt: skip
         """After an action, and before the next one: forms the page tried to send are held in it,
         whenever it tried. Sending them needs submit_forms: with it they go as they were (True);
         without it they are dropped and the call is denied.
@@ -1722,14 +1721,21 @@ class Bridge:
 
         `earlier`: forms held from an earlier action, before this call acts (_earlier_forms). Nothing of this call took
         the tab elsewhere then, so forms counted in a page it moved to meanwhile are neither asked about, sent nor
-        dropped: they stay held, and the move is said (still_at, #764)."""
+        dropped: they stay held, and the move is said (still_at, #764).
+
+        `what`: the action, as _done takes it. `let_go`: a form an earlier hop of the same navigation let go (_arrived).
+        A refusal here comes once the action was done and says so, with _done's words: that form included, or an agent
+        that read only the refusal could take it for not sent and send it again (#1329). The form refused is then the
+        one of the page that form led to, and what was not sent is "nothing more"."""
+        done = _done(what, let_go)
+        page, nothing = ("the page it led to", "nothing more") if let_go else ("the page", "nothing")
         realms = self._forms_where(tab, cancel)
         if not realms:
             return False
         # Read after the count: these documents' address, or a later one's (their realms are then gone).
         here = self.still_at(tab, url, cancel, during=READING) if earlier else self._url_of(tab, cancel)
         if policy.origin(here) != policy.origin(url):
-            elsewhere = f"{what} was done and took the tab elsewhere; the form that page then tried to send was not sent"
+            elsewhere = f"{done} and took the tab elsewhere; the form that page then tried to send was not sent"
             try:
                 self._in_scope_now(here)
                 self.require_needs(here, checked=checked)
@@ -1754,7 +1760,7 @@ class Bridge:
                 # longer send it (#831); each document's drop still has its own time limit.
                 if not self._held():
                     self._in_realms(tab, realms, FORMS_DROP_FN, None)  # one that cannot be dropped stays held
-                denied.detail = f"{what} was done; the form the page then tried to send was not sent."
+                denied.detail = f"{done}; the form {page} then tried to send was not sent."
                 raise
             allowed = self._may_submit()  # "for this session": these documents stop holding, too
         if "submit_forms" not in checked:
@@ -1768,7 +1774,7 @@ class Bridge:
         if sent or asks:
             self._form_at = here
         if failed:
-            raise ToolError(f"{what} was done; the browser did not answer for the document of the form the page had tried "
+            raise ToolError(f"{done}; the browser did not answer for the document of the form {page} had tried "
                             f"to send ({failed}), which may or may not have been sent. Call page_snapshot again.")  # fmt: skip
         if asks:
             return True  # the dialog is the page's; its answer decides whether the form goes
@@ -1776,8 +1782,8 @@ class Bridge:
             if waited:
                 # Nothing else is done to a page that is no longer the one the answer was for: with
                 # the permission now on for the session, acting on would let its own forms go unsaid.
-                raise ToolError(f"{what} was done; while the question about its form was open the page moved on or took "
-                                "the form back, and nothing was sent. Call page_snapshot again.")  # fmt: skip
+                raise ToolError(f"{done}; while the question about its form was open {page} moved on or took "
+                                f"the form back, and {nothing} was sent. Call page_snapshot again.")  # fmt: skip
             return False  # the page took its form away meanwhile
         self._settle(tab, mark, expected=True, cancel=cancel)
         return True
@@ -2009,11 +2015,14 @@ class Bridge:
         last, which is what the call may describe (_landed), and whether a form was let go, which a
         refusal at that description says (_done).
 
-        Every refusal here names the tab (tab_new's result was the only place its id was given). A call stopped, paused,
-        revoked or re-keyed during these checks (the lookup of where the tab went, _go_on around it) gets its own
-        refusal, which then also says what was done, as _hidden_after's does (#1315): the navigation, and a form let go
-        on the way; an agent that read only the refusal would otherwise navigate again. `what`: the action, as _done
-        takes it ("The navigation", or "The tab was opened and the navigation")."""
+        Every refusal here names the tab (tab_new's result was the only place its id was given). A refusal with no
+        detail of its own (a call stopped, paused, revoked or re-keyed during these checks, #1315; what the address a
+        redirect or a sent form led to needs, blocked or refused, or an internal page, #1329) also says what was done,
+        in _done's words, as _hidden_after's does, and names no site: the navigation (for tab_new, the tab opened too),
+        and a form let go on the way; an agent that read only the refusal would otherwise navigate again. Those of
+        _forms_settle say it in theirs, from the same `what` and the form let go before. Not yet: _in_scope_now's
+        detail ("The navigation was done", whatever `what` and the forms), and a tool error of the address itself.
+        `what`: the action, as _done takes it ("The navigation", or "The tab was opened and the navigation")."""
         sent = False
         try:
             for more in (True, True, True, True, False):
@@ -2022,11 +2031,11 @@ class Bridge:
                 self.require_needs(final, checked=checked)
                 if not more or self._open_dialog(tab) is not None:
                     return final, sent
-                if not self._forms_settle(tab, final, "The navigation", checked, cancel):
+                if not self._forms_settle(tab, final, what, checked, cancel, let_go=sent):
                     return final, sent
                 sent = True
         except Denied as denied:
-            if not denied.detail and denied.decision.reason in HELD:
+            if not denied.detail:
                 denied.detail = f"{_done(what, sent)}; where it left the tab is not described."
             denied.detail = f"{denied.detail} The tab is {tab}.".strip()
             raise
@@ -2526,8 +2535,8 @@ def _left(deadline: float) -> float:
 
 
 def _done(what: str, sent: bool) -> str:
-    """What a refusal after an action says was done (Bridge._hidden_after): the action, and the form it made the page
-    send when _forms_settle let one go (sent, or waiting on the page's own dialog)."""
+    """What a refusal after an action says was done (Bridge._hidden_after, _arrived, _forms_settle): the action, and the
+    form it made the page send when _forms_settle let one go (sent, or waiting on the page's own dialog)."""
     return f"{what} was done" + (", and the form the page then tried to send was let go" if sent else "")
 
 
