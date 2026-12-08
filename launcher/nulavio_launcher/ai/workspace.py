@@ -21,6 +21,7 @@ own profiles). NulavioAgentNetwork.sys.mjs reads the engine's environment
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -497,8 +498,9 @@ class ProfileTarget(Workspace):
         try:
             existing = _read_user_js(user_js) or ""
         except (paths.UnsafePathError, PermissionError):
-            # A link, a FIFO, a file that is not the user's, or one the user cannot read: left as it is, never followed,
-            # waited on or replaced, and the start is refused; _remove_temporary has cleaned prefs.js all the same (#848).
+            # A link, a FIFO, a socket, a file that is not the user's, or one the user cannot read: left as it is, never
+            # followed, waited on or replaced, and the start is refused; _remove_temporary has cleaned prefs.js all the
+            # same (#848).
             raise TargetError("profile-unsafe-file", self.label) from None
         lines = [
             f'user_pref("remote.prefs.recommended", false); {TEMPORARY}',
@@ -519,9 +521,9 @@ class ProfileTarget(Workspace):
 
         Only while no engine uses the profile: the engine writes prefs.js as it exits and would put them back. prefs.js
         is cleared even when user.js cannot be (review 2 of #826), and never raises OSError (_remove_saved). A user.js
-        that is a link, a FIFO, a file that is not the user's or one the user cannot read is left as it is: it is read as
-        prefs.js is, never followed or waited on, so the end of a session always reaches prefs.js and Bridge.close()
-        its other engines (#848)."""
+        that is a link, a FIFO, a socket, a file that is not the user's or one the user cannot read is left as it is: it
+        is read as prefs.js is, never followed or waited on, so the end of a session always reaches prefs.js and
+        Bridge.close() its other engines (#848)."""
         try:
             (self.profile_dir / GUARD_READY).unlink(missing_ok=True)
             user_js = self.profile_dir / "user.js"
@@ -669,12 +671,17 @@ _SAVED_LINE = re.compile(r'^\s*user_pref\(\s*"([\w.]+)"\s*,\s*(?:true|false|-?\d
 
 def _read_user_js(user_js: Path) -> str | None:
     """A profile's user.js as text, None when there is none. Read as prefs.js is (paths.read_private_file: the last
-    component never followed, a FIFO never waited on, a regular file of the user's only, else UnsafePathError); one
-    that is not UTF-8 raises UnicodeDecodeError, as Path.read_text did (#848)."""
+    component never followed, a FIFO never waited on, a regular file of the user's only, else UnsafePathError); a
+    socket, which that open refuses with ENXIO, is a special file too (UnsafePathError); one the user cannot read
+    raises PermissionError, and one that is not UTF-8 UnicodeDecodeError, as Path.read_text did (#848)."""
     try:
         return paths.read_private_file(user_js).decode("utf-8")
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise paths.UnsafePathError(f"not a regular file: {user_js}") from None
+        raise
 
 
 def _sets_temporary(line: bytes) -> bool:

@@ -6500,14 +6500,19 @@ class WorkspaceTest(Home):
 
     def special_user_js(self, folder: Path, kind: str) -> Path | None:
         """A user.js in `folder` that is not a file of the user's to read (#848): a link to a file of temporary lines
-        elsewhere (returned), or a FIFO with no writer, whose plain read blocks; a cleanup opens it for writing so a
-        reader still stuck there ends."""
+        elsewhere (returned), a FIFO with no writer, whose plain read blocks (a cleanup opens it for writing so a reader
+        still stuck there ends), or a Unix socket, whose open fails with ENXIO."""
         user_js = folder / "user.js"
         if kind == "a link":
             elsewhere = self.home / "elsewhere.js"
             elsewhere.write_text(f'user_pref("nulavio.ai.target", "profile"); {TEMPORARY}\n', encoding="utf-8")
             user_js.symlink_to(elsewhere)
             return elsewhere
+        if kind == "a socket":
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            listener.bind(str(user_js))
+            return None
         os.mkfifo(user_js, 0o600)
 
         def release():
@@ -6539,6 +6544,8 @@ class WorkspaceTest(Home):
         if kind == "a link":
             self.assertTrue(user_js.is_symlink(), "the link was replaced")
             self.assertIn(TEMPORARY, elsewhere.read_text(encoding="utf-8"), "the file it leads to was changed")
+        elif kind == "a socket":
+            self.assertTrue(stat.S_ISSOCK(os.lstat(user_js).st_mode), "the socket was replaced")
         else:
             self.assertTrue(stat.S_ISFIFO(os.lstat(user_js).st_mode), "the FIFO was replaced")
 
@@ -6546,8 +6553,9 @@ class WorkspaceTest(Home):
         """#848: user.js was read by path with Path.read_text, which follows a link there and blocks on a FIFO with no
         writer, so the end of the session never reached prefs.js and Bridge.close() never stopped the other engines. It
         is read as prefs.js is now (paths.read_private_file: no link followed, no wait on a FIFO, the user's own file):
-        one that is not is left as it is, and prefs.js is still cleaned."""
-        for kind in ("a link", "a FIFO"):
+        one that is not is left as it is, and prefs.js is still cleaned. A socket there, which that read refuses with
+        ENXIO, is left as it is too."""
+        for kind in ("a link", "a FIFO", "a socket"):
             with self.subTest(kind):
                 folder = self.home / "profiles" / kind.replace(" ", "-")
                 folder.mkdir(parents=True)
@@ -6561,19 +6569,21 @@ class WorkspaceTest(Home):
                 self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
 
     def test_a_start_is_refused_with_a_user_js_that_is_not_a_file_of_the_users(self):
-        """#848: before the temporary lines are written, a user.js that is a link, a FIFO or a file the user cannot read
-        or does not own is left as it is and the start is refused (`profile-unsafe-file`), never followed, waited on or
-        replaced; what an earlier session left in prefs.js is cleaned all the same."""
+        """#848: before the temporary lines are written, a user.js that is a link, a FIFO, a socket or a file the user
+        cannot read or does not own is left as it is and the start is refused (`profile-unsafe-file`), never followed,
+        waited on or replaced; what an earlier session left in prefs.js is cleaned all the same. A socket made the read
+        raise a plain OSError (ENXIO), which reached the agent as a failed start naming the profile's path."""
         from nulavio_launcher import paths
         from nulavio_launcher.ai.workspace import TargetError
 
         real_read = paths.read_private_file
-        for kind in ("a link", "a FIFO", "not the user's", "not readable"):
+        special = ("a link", "a FIFO", "a socket")
+        for kind in (*special, "not the user's", "not readable"):
             with self.subTest(kind):
                 folder = self.home / "profiles" / kind.replace(" ", "-").replace("'", "")
                 folder.mkdir(parents=True)
-                elsewhere = self.special_user_js(folder, kind) if kind in ("a link", "a FIFO") else None
-                if kind not in ("a link", "a FIFO"):
+                elsewhere = self.special_user_js(folder, kind) if kind in special else None
+                if kind not in special:
                     (folder / "user.js").write_text('user_pref("browser.startup.page", 3);\n', encoding="utf-8")
                 failure = {
                     "not the user's": paths.UnsafePathError("not owned by the current user"),
@@ -6592,36 +6602,57 @@ class WorkspaceTest(Home):
                 self.assertEqual([getattr(exc, "code", exc) for exc in raised], ["profile-unsafe-file"])
                 self.assertIsInstance(raised[0], TargetError)
                 self.assertFalse(target.wrote_prefs)
-                if kind in ("a link", "a FIFO"):
+                if kind in special:
                     self.assert_user_js_left(folder, kind, elsewhere)
                 else:
                     self.assertEqual((folder / "user.js").read_text(encoding="utf-8"), 'user_pref("browser.startup.page", 3);\n')
                 self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
 
     def test_an_agent_is_told_why_a_profile_with_a_linked_user_js_does_not_open(self):
-        """#848: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts."""
-        from nulavio_launcher import engine
+        """#848: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts:
+        for a user.js that is a link, a socket (a plain OSError before, which reached the agent with the profile's
+        path), or a file of the user's that the user cannot read (mode 000, PermissionError: the words said "not the
+        user's" of it)."""
+        from nulavio_launcher import engine, paths
         from nulavio_launcher.ai import workspace
 
-        folder = self.home / "profiles" / "work"
-        folder.mkdir(parents=True)
-        elsewhere = self.special_user_js(folder, "a link")
-        bridge = self.protected_bridge(folder)
+        real_read = paths.read_private_file
+
+        def read(path):
+            if Path(path).name == "user.js" and stat.S_IMODE(os.lstat(path).st_mode) == 0:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))  # as for anyone but root
+            return real_read(path)
+
         nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
-        with (
-            mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
-            mock.patch.object(workspace.engine_mod, "check_supported"),
-            mock.patch.object(workspace.engine_mod, "require_nulavio"),
-            mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
-        ):
-            result = bridge.call("tab_new", {"profile": "Trabalho"})
-        self.assertTrue(result["isError"], result)
-        text = result["content"][0]["text"]
-        self.assertIn(self.BRIDGE_REFUSALS["profile-unsafe-file"], text)
-        self.assertNotIn(str(self.home), text)
-        popen.assert_not_called()
-        self.assertNotIn("Trabalho", bridge.profiles)
-        self.assert_user_js_left(folder, "a link", elsewhere)
+        for kind in ("a link", "a socket", "not readable"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / kind.replace(" ", "-")
+                folder.mkdir(parents=True)
+                if kind == "not readable":
+                    elsewhere = None
+                    (folder / "user.js").write_text('user_pref("browser.startup.page", 3);\n', encoding="utf-8")
+                    (folder / "user.js").chmod(0)
+                else:
+                    elsewhere = self.special_user_js(folder, kind)
+                bridge = self.protected_bridge(folder)
+                with (
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                    mock.patch.object(paths, "read_private_file", read),
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-unsafe-file"], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                if kind == "not readable":
+                    self.assertEqual(stat.S_IMODE(os.lstat(folder / "user.js").st_mode), 0, "the file was replaced")
+                else:
+                    self.assert_user_js_left(folder, kind, elsewhere)
 
     def test_a_protected_profile_given_by_a_link_is_checked_as_its_folder(self):
         """#702: the target kept the path as given, and its Vault was looked for beside it (`<link>.vault`): a link to
@@ -7207,7 +7238,8 @@ class WorkspaceTest(Home):
         "profile-other-mount": "another file system is mounted at the folder of the profile Trabalho; nothing was started",
         "profile-unchecked": "the folder of the profile Trabalho could not be checked; nothing was started",
         "profile-unsafe-file": (
-            "the profile Trabalho has a user.js that is a link, a special file or not the user's; nothing was started"
+            "the profile Trabalho has a user.js that is a link, a special file, not the user's or not readable;"
+            " nothing was started"
         ),
     }
 
