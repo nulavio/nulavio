@@ -567,6 +567,49 @@ class VaultKeyringLeftTest(unittest.TestCase):
         self.assertIn("chaveiro do sistema", locale("pt_BR")["methodsKeyringLeft"]["message"])
 
 
+class AssistantForgetKeyringWordsTest(unittest.TestCase):
+    """#1375: removing the assistant in Settings stops when the system keyring cannot confirm its key is gone (#1324,
+    a refusal kept on purpose). The pane used to say only "Something went wrong. Nothing was changed.": the removal's
+    keyring codes are its own now (NulavioAI.assistantForget, test_assistant.ShellForgetKeyringTest), with words that
+    say the assistant was not removed, why, and what the person can do, in both languages."""
+
+    def test_the_removals_keyring_codes_have_words_in_both_languages(self):
+        words_of = {
+            "en": {
+                "all": ("The assistant was not removed", "system keyring", "try again"),
+                "err_forget_keyring_clear_failed": ("Unlock or start the system keyring",),
+                "err_forget_keyring_unavailable": ("not available", "unlock prompt"),
+                "never": "nothing was changed",
+            },
+            "pt_BR": {
+                "all": ("O assistente não foi removido", "chaveiro do sistema", "tente de novo"),
+                "err_forget_keyring_clear_failed": ("Desbloqueie ou inicie o chaveiro do sistema",),
+                "err_forget_keyring_unavailable": ("não está disponível", "pedido de desbloqueio"),
+                "never": "nada foi alterado",
+            },
+        }
+        for name, words in words_of.items():
+            messages = locale(name)
+            for key in ("err_forget_keyring_clear_failed", "err_forget_keyring_unavailable"):
+                with self.subTest(locale=name, key=key):
+                    text = messages[key]["message"]
+                    for part in (*words["all"], *words[key]):
+                        self.assertIn(part, text)
+                    # A clear can remove the key and then fail on the look-up after it: the settings are as they were,
+                    # but "nothing was changed" may not be true of the keyring.
+                    self.assertNotIn(words["never"], text.lower())
+
+    def test_the_pane_words_a_failed_removal_by_its_code(self):
+        module = module_text("NulavioAI.sys.mjs")
+        start = module.index("  async assistantForget() {")
+        forget = module[start : module.index("\n  }\n", start)]
+        self.assertIn('fail("forget-keyring-clear-failed")', forget)
+        self.assertIn('fail("forget-keyring-unavailable")', forget)
+        panes = (SHELL / "settings" / "native" / "panes.mjs").read_text(encoding="utf-8")
+        self.assertIn('aiBench.act(() => shell.NulavioAI.assistantForget(), msg("doneRemoved"))', panes)
+        self.assertIn('outcome = { busy: false, error: msg(`err_${code}`) || msg("err_unexpected") };', panes)
+
+
 class DnsExclusionsTest(unittest.TestCase):
     """#626: under "Encrypted DNS only" the engine still asks the computer's resolver for the names excluded from
     encrypted lookups (TRRService::IsExcludedFromTRR, even in MODE_TRRONLY): localhost and .local by default, the

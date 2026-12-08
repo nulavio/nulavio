@@ -7918,6 +7918,50 @@ class CliTest(Home):
         self.assertNotIn("debugging", registry.get(agent["id"])["grants"])
 
 
+class AssistantForgetKeyringTest(Home):
+    """#1375: removing the assistant stops when the system keyring cannot confirm its key is gone (#1324). The answer
+    of `nulavio ai assistant` keeps the keyring's code and says, beside it, what happened and what the person can do.
+    The refusal itself is unchanged: the provider stays configured and its agent is not revoked."""
+
+    NO_SERVICE = "The name org.freedesktop.secrets was not provided by any .service files"
+
+    def forget(self, secret_tool: Path) -> dict:
+        request = io.StringIO(json.dumps({"op": "forget", "profile": "/home/u/profile"}) + "\n")
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"NULAVIO_SECRET_TOOL": str(secret_tool)}),
+            mock.patch.object(sys, "stdin", request),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(ai_cli._assistant(None), 0)
+        return json.loads(out.getvalue())
+
+    def test_a_forget_the_keyring_refuses_says_what_happened_and_what_to_do(self):
+        # A local model saved without a key: no keyring is used until the removal.
+        state = assistant.configure("openai", "http://127.0.0.1:9/v1", "modelo-de-teste", "", None)
+        no_service = self.home / "secret-tool-no-service"
+        no_service.write_text(
+            f"#!{sys.executable} -I\nimport sys\nsys.stderr.write({self.NO_SERVICE + chr(10)!r})\nsys.exit(1)\n"
+        )
+        no_service.chmod(0o700)
+        for tool, code, words in (
+            (no_service, "keyring-clear-failed", "Unlock or start the system keyring, then try again"),
+            (self.home / "no-secret-tool-here", "keyring-unavailable", "then try again"),
+        ):
+            with self.subTest(code=code):
+                answer = self.forget(tool)
+                self.assertEqual(answer["error"], code)  # the code the Shell words, unchanged
+                detail = answer["detail"]
+                self.assertTrue(detail.startswith("the assistant was not removed"), detail)
+                self.assertIn("system keyring", detail)
+                self.assertIn(words, detail)
+                self.assertNotIn("\n", detail)
+                self.assertTrue(assistant.state()["configured"])
+                self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
+        # What secret-tool wrote goes with the words, so the person can tell which keyring problem it is.
+        self.assertIn(self.NO_SERVICE, self.forget(no_service)["detail"])
+
+
 class AutonomyControlsTest(Home):
     """S7: pause, new key, client evidence, approvals in the browser, activity retention, the Settings API."""
 

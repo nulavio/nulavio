@@ -544,8 +544,21 @@ class AI {
     return this.#assistant({ op: "allow-profile", allowed: Boolean(allowed) });
   }
 
-  assistantForget() {
-    return this.#assistant({ op: "forget" });
+  // The removal stops when the system keyring cannot confirm the API key is gone (#1324): before the agent is revoked
+  // or the settings are dropped. Its keyring codes are its own here (#1375): their words say the assistant was not
+  // removed and what to do, which the Vault's words for the same codes do not.
+  async assistantForget() {
+    try {
+      return await this.#assistant({ op: "forget" });
+    } catch (e) {
+      if (e?.code === "keyring-clear-failed") {
+        fail("forget-keyring-clear-failed");
+      }
+      if (e?.code === "keyring-unavailable") {
+        fail("forget-keyring-unavailable");
+      }
+      throw e;
+    }
   }
 
   /** The page the user may include now: the selected tab of `win`, as {tabId, url, title} (no text). */

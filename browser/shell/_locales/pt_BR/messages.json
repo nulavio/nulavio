@@ -449,6 +449,8 @@
   "err_mountpoint_not_empty": {"message": "Apareceram arquivos inesperados na pasta do perfil bloqueado. Nada foi aberto."},
   "err_keyring_unavailable": {"message": "O chaveiro do sistema não está disponível."},
   "err_keyring_missing": {"message": "O chaveiro do sistema não tem mais a chave deste perfil."},
+  "err_forget_keyring_clear_failed": {"message": "O assistente não foi removido, e as configurações dele ficaram como estavam: o chaveiro do sistema não confirmou que a chave de API do assistente foi apagada (ele pode estar bloqueado ou não estar em execução nesta sessão). Desbloqueie ou inicie o chaveiro do sistema e tente de novo."},
+  "err_forget_keyring_unavailable": {"message": "O assistente não foi removido, e as configurações dele ficaram como estavam: o chaveiro do sistema não está disponível (as ferramentas do Nulavio não conseguiram acessá-lo, ou ele não respondeu a tempo). Verifique se o chaveiro do sistema está instalado e em execução, responda ao pedido de desbloqueio dele se houver um aberto e tente de novo."},
   "err_bad_secret": {"message": "Digite a senha ou o código."},
   "err_temporary_not_opened": {"message": "Não foi possível abrir a janela temporária. O perfil dela já tinha sido criado: as ferramentas do Nulavio o apagam em cerca de dois minutos."},
   "err_helper_failed": {"message": "As ferramentas do Nulavio não responderam. Nada foi alterado."},
