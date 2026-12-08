@@ -1868,6 +1868,17 @@ class KeyringTest(VaultTestCase):
                 self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-clear-failed", "still in the keyring"))
                 self.assertEqual(len(self.items()), 1)
 
+    def test_a_removal_whose_look_up_fails_is_a_refused_removal(self):
+        # secret-tool lookup exits 1 both when nothing matched (without a word) and on an error from the Secret Service
+        # (written out): after a clear that removed nothing without a word, an error there is not "gone" (#968 review).
+        attributes = keyring_attributes("profile", "envelope")
+        self.keyring_that().store("Nulavio profile key", attributes, b"artificial")
+        with self.assertRaises(VaultError) as ctx:
+            self.keyring_that(clear="locked", lookup="refuse").clear(attributes)
+        self.assertEqual(ctx.exception.code, "keyring-clear-failed")
+        self.assertEqual(str(ctx.exception), "secret-tool: Cannot delete the item\\n\\x1b[2J")
+        self.assertEqual(len(self.items()), 1)
+
     def test_a_read_back_that_fails_takes_back_the_item_it_stored(self):
         vault, _, _ = self.new_vault()
         events, logged = self.events()
@@ -1914,6 +1925,7 @@ class KeyringTest(VaultTestCase):
             ({"clear": "refuse"}, "keyring-clear-failed"),
             ({"clear": "locked"}, "keyring-clear-failed"),
             ({"clear": "keep"}, "keyring-clear-failed"),
+            ({"clear": "locked", "lookup": "refuse"}, "keyring-clear-failed"),
             ({"clear": "hang"}, "keyring-unavailable"),
             (None, "keyring-unavailable"),  # secret-tool no longer there
         )

@@ -77,13 +77,16 @@ class Keyring:
         without a word when it removed nothing, which is also what an item in a locked collection gets (only unlocked
         items are removed); a delete prompt that was dismissed exits 0. So unless it wrote an error, the item is
         looked up again: a lookup unlocks a locked collection with the keyring's own prompt, and an item it finds is
-        still there. What it cannot see is an item whose unlock prompt is dismissed: that reads as gone."""
+        still there. secret-tool lookup also exits 1 both without a word (nothing found) and with its words (an error,
+        which is no answer: tool/secret-tool.c), so it is read here, not through lookup(), which reads both as None.
+        What it cannot see is an item whose unlock prompt is dismissed: that reads as gone."""
         result = self._run(["clear", *self._attrs(attributes)])
         if result.returncode != 0 and result.stderr.strip():
             raise self._refused("keyring-clear-failed", result)
-        left = self.lookup(attributes)
-        if left is not None:
-            sodium.memzero(left)
+        result = self._run(["lookup", *self._attrs(attributes)])
+        if result.returncode != 0 and result.stderr.strip():
+            raise self._refused("keyring-clear-failed", result)
+        if result.returncode == 0:
             raise VaultError("keyring-clear-failed", "still in the keyring")
 
 
