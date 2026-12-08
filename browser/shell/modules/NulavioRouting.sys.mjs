@@ -732,8 +732,12 @@ class NulavioRoutingClass {
    * (the home page) into the selected tab, replacing it (browser-init.js, _handleURIToLoad): the link was lost, the
    * window left with an empty tab and the home page. Here its -new-tab pairs are taken off the command line and opened
    * in that window once its start-up and its first load are done, after the links of command lines held before it.
-   * Only a command line of -new-tab pairs of web addresses (what routing and the engine's menus send) is held; any
-   * other is left to the engine as before. A command line that starts this instance is never held: its links are the
+   * Only a command line of -new-tab pairs is held (what routing and the engine's menus send); one with anything else
+   * (another option, an address with no -new-tab) is left to the engine as before. Its values may be other than web
+   * addresses: the engine's "Move tab to profile" sends each moved tab's address, an about: or file: page among them.
+   * Such a command line is held as well, and handed to the browser's own handler after the wait, with its values as
+   * they came and its working directory, so that the engine resolves and checks them as it does (its shouldLoadURI);
+   * only web addresses are opened here. A command line that starts this instance is never held: its links are the
    * first window's own. Synchronous, like handleCommandLine. True when the links were taken.
    */
   #holdUntilStarted(cmdLine, by) {
@@ -746,15 +750,23 @@ class NulavioRoutingClass {
       if (!plan.supported || !plan.items.length) {
         return false;
       }
-      const urls = [];
+      // urls: its web addresses, resolved; values: every -new-tab value as it came, for the browser's own handler.
+      const held = { urls: [], values: [], web: true, dir: null };
       for (const item of plan.items) {
-        const pair = item.start < item.end && /^--?new-tab$/i.test(args[item.start]);
-        const url = pair ? this.#resolve(cmdLine, item.value) : null;
-        if (!url) {
+        if (!(item.start < item.end && /^--?new-tab$/i.test(args[item.start]))) {
           return false; // all or nothing: the engine opens the whole command line, in its order
         }
-        urls.push(url);
+        const url = this.#resolve(cmdLine, item.value);
+        if (url) {
+          held.urls.push(url);
+        } else {
+          held.web = false; // a moved about: or file: tab: the engine's handler opens the whole line, in its order
+        }
+        held.values.push(item.value);
       }
+      try {
+        held.dir = cmdLine.workingDirectory; // a relative value resolves against it, as the engine would have
+      } catch {} // none given (the engine's getter throws then)
       const target = this.#startingTarget();
       if (!target) {
         return false;
@@ -767,11 +779,11 @@ class NulavioRoutingClass {
       }
       this.#startQueued++;
       this.#startQueue = this.#startQueue
-        .then(() => this.#openWhenStarted(target, urls, by))
+        .then(() => this.#openWhenStarted(target, held, by))
         .catch(e => {
           // Before any of them opened (each open has its own fallback): the engine's way, so none is dropped.
           console.error("Nulavio routing: a link held for a starting window", e);
-          this.#openAsTheEngine(urls);
+          this.#openAsTheEngine(held.values, held.dir);
         })
         .finally(() => this.#startQueued--);
       return true;
@@ -806,8 +818,11 @@ class NulavioRoutingClass {
     return this.#startQueued > 0 ? { win: null } : null;
   }
 
-  /** Opens held links in their window once it has started; in the engine's way if it closed or never came. */
-  async #openWhenStarted({ win, pending }, urls, by) {
+  /**
+   * Opens held links in their window once it has started; in the engine's way if it closed or never came, and for a
+   * command line with other than web addresses in it (the engine's handler opens those, and the line stays in order).
+   */
+  async #openWhenStarted({ win, pending }, { urls, values, web, dir }, by) {
     if (pending) {
       // Resolved after the window's delayed start-up. A window closed before it never resolves it: the links then go
       // the engine's way after a while, so the links held after them are not held for good.
@@ -818,8 +833,8 @@ class NulavioRoutingClass {
     if (by !== "explicit") {
       this.#expectLinks(urls, by === "default" ? "default" : null); // their tabs open now, in this turn
     }
-    if (!ready) {
-      this.#openAsTheEngine(urls);
+    if (!ready || !web) {
+      this.#openAsTheEngine(values, dir);
       return;
     }
     // As the engine opens a -new-tab link from the remote service: an external load with the system principal.
@@ -830,7 +845,7 @@ class NulavioRoutingClass {
         win.browserDOMWindow.openURI(Services.io.newURI(url), null, where, Ci.nsIBrowserDOMWindow.OPEN_EXTERNAL, principal);
       } catch (e) {
         console.error("Nulavio routing: could not open a held link in its window", e);
-        this.#openAsTheEngine([url]);
+        this.#openAsTheEngine([url], dir);
       }
     }
   }
@@ -868,12 +883,12 @@ class NulavioRoutingClass {
   /**
    * The engine's own way for -new-tab links that the remote service delivers (the browser's command-line handler: its
    * top window, the window being opened, or a new one). Handed to that handler alone, never to this module's again,
-   * so they are not routed a second time.
+   * so they are not routed a second time. `dir`: the delivered command line's working directory, or null.
    */
-  #openAsTheEngine(urls) {
+  #openAsTheEngine(values, dir = null) {
     try {
-      const args = urls.flatMap(url => ["-new-tab", url]);
-      const cmdLine = Cu.createCommandLine(args, null, Ci.nsICommandLine.STATE_REMOTE_AUTO).QueryInterface(Ci.nsICommandLine);
+      const args = values.flatMap(value => ["-new-tab", value]);
+      const cmdLine = Cu.createCommandLine(args, dir, Ci.nsICommandLine.STATE_REMOTE_AUTO).QueryInterface(Ci.nsICommandLine);
       Cc["@mozilla.org/browser/clh;1"].getService(Ci.nsICommandLineHandler).handle(cmdLine);
     } catch (e) {
       console.error("Nulavio routing: could not open a held link", e);

@@ -212,10 +212,12 @@ globalThis.Ci = {
 };
 globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 // Cu.createCommandLine: the command line the module hands to the browser's own handler (#1377), as the engine makes it.
+// engineDirs: the working directory it was given (its path), against which the engine resolves a relative value.
 globalThis.Cu = {
-  createCommandLine(args, _workingDir, commandState) {
+  createCommandLine(args, workingDir, commandState) {
     state.engineLines.push([...args]);
-    const made = commandLine(args, { initial: commandState === Ci.nsICommandLine.STATE_INITIAL_LAUNCH });
+    state.engineDirs.push(workingDir?.path ?? null);
+    const made = commandLine(args, { initial: commandState === Ci.nsICommandLine.STATE_INITIAL_LAUNCH, dir: workingDir });
     made.QueryInterface = () => made;
     return made;
   },
@@ -353,13 +355,20 @@ globalThis.Services = {
 
 /**
  * The engine's nsICommandLine for a command line the remote service delivered (or, with initial, the one that started
- * this instance), as far as the module uses it.
+ * this instance), as far as the module uses it. `dir`: its working directory; with none, the getter throws, as the
+ * engine's does.
  */
-function commandLine(args, { initial = false } = {}) {
+function commandLine(args, { initial = false, dir = null } = {}) {
   const list = [...args];
   const at = name => list.findIndex(a => a === `-${name}` || a === `--${name}`);
   return {
     state: initial ? Ci.nsICommandLine.STATE_INITIAL_LAUNCH : Ci.nsICommandLine.STATE_REMOTE_AUTO,
+    get workingDirectory() {
+      if (!dir) {
+        throw new Error("NS_ERROR_NOT_INITIALIZED");
+      }
+      return dir;
+    },
     get length() {
       return list.length;
     },
@@ -468,7 +477,7 @@ function reset(conditions = {}) {
   }
   PREFS["nulavio.routing.rules"] = rules;
   const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, settle: null, runningPaths: null, answersAfter: null };
-  Object.assign(state, { topWindow: null, pendingWindow: null, engineLines: [], newWindows: [] });
+  Object.assign(state, { topWindow: null, pendingWindow: null, engineLines: [], engineDirs: [], newWindows: [] });
   Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false }, rest, {
     booting: new Map(),
     up: new Set(),
@@ -1191,7 +1200,7 @@ async function whileStarting(lines, { firstLoad = "known", place = "top", initia
   }
   const received = [];
   const deliver = args => {
-    const cmdLine = commandLine(args, { initial });
+    const cmdLine = commandLine(args, { initial, dir: WORKING_DIR });
     NulavioRouting.handleCommandLine(cmdLine);
     received.push({ left: [...cmdLine.left], preventDefault: cmdLine.preventDefault === true });
     engineHandles(cmdLine.left, "line");
@@ -1214,10 +1223,15 @@ async function whileStarting(lines, { firstLoad = "known", place = "top", initia
   }
   await settle();
   const { log, tabs, how, noted } = win;
-  return { received, log, tabs, how, noted, engineLines: state.engineLines, newWindows: state.newWindows, logged: state.logged };
+  const { engineLines, engineDirs, newWindows, logged } = state;
+  return { received, log, tabs, how, noted, engineLines, engineDirs, newWindows, logged };
 }
+// The working directory of the command lines the remote service delivers here (the sending process's).
+const WORKING_DIR = { path: "/home/person/Downloads" };
 const routedLine = (...urls) => [`--${ROUTED_FLAG}`, ...urls.flatMap(url => ["-new-tab", url])];
 const [A, B, C, D] = ["a", "b", "c", "d"].map(name => `https://${name}.example/page`);
+// The engine's "Move tab to profile" (browser-profiles.js openTabsInProfile): each moved tab's address, as it is.
+const movedTabs = (...values) => [`--${ROUTED_FLAG}`, `--${ROUTE_BY_FLAG}`, "explicit", ...values.flatMap(value => ["-new-tab", value])];
 results.starting = {
   rule: await whileStarting([routedLine(A)]),
   explicit: await whileStarting([[`--${ROUTED_FLAG}`, `--${ROUTE_BY_FLAG}`, "explicit", "-new-tab", A]]),
@@ -1231,6 +1245,12 @@ results.starting = {
   no_window: await whileStarting([routedLine(A)], { place: "none" }),
   initial: await whileStarting([routedLine(A)], { initial: true, then: "none" }),
   not_only_new_tabs: await whileStarting([[...routedLine(A), "-new-window", B]], { then: "none" }),
+  // Moved tabs that are not all web pages: a web tab and a new tab, and a new tab alone.
+  moved_mixed: await whileStarting([movedTabs(A, "about:newtab", B)]),
+  moved_not_web: await whileStarting([movedTabs("about:newtab")]),
+  // A rule's link, then moved tabs with a new tab among them, then a rule's link: in that order.
+  mixed_in_order: await whileStarting([routedLine(A), movedTabs("about:newtab", B), routedLine(C)]),
+  moved_mixed_closed: await whileStarting([movedTabs(A, "about:newtab")], { then: "close" }),
 };
 // #1067: the link menu's refusal, shown in the window of the tab the menu was opened in (NulavioRouting.showRefusal).
 // A window's notification box as far as the module uses it; `localize` plays the extension's localizeMessage, which

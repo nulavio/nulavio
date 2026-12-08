@@ -122,12 +122,14 @@ class StartingWindowTest(unittest.TestCase):
     profile's engine that another launch started, #1093). The engine opened it at once as a new selected tab, and the
     window's delayed start-up then loaded the home page into that tab: the window was left with ['about:blank',
     'about:home'] and the link was lost (test_profiles.py test_07b, rehearsal of #1371). Now the receiving side takes
-    the link off the command line and opens it there once the window's start-up and its first load are done. The
-    driver plays browser-init.js and the browser's command-line handler; the real engine runs this in
+    the link off the command line and opens it there once the window's start-up and its first load are done; a command
+    line with other than web addresses in it (moved tabs) goes to the browser's own handler then. The driver plays
+    browser-init.js and the browser's command-line handler; the real engine runs this in
     tests/integration/test_routing.py (test_06d)."""
 
     A, B, C, D = (f"https://{name}.example/page" for name in "abcd")
     OPENED = "module where=3 flags=2 system=true info=null"  # OPEN_NEWTAB, OPEN_EXTERNAL, the system principal
+    WORKING_DIR = "/home/person/Downloads"  # the delivered command lines' working directory (the driver's)
 
     @classmethod
     def setUpClass(cls):
@@ -176,6 +178,7 @@ class StartingWindowTest(unittest.TestCase):
         case = self.cases["closed"]
         self.assertEqual(case["received"], HELD_LINE, case)
         self.assertEqual(case["engineLines"], [["-new-tab", self.A, "-new-tab", self.B]], case)
+        self.assertEqual(case["engineDirs"], [self.WORKING_DIR], case)
         self.assertEqual(case["newWindows"], [self.A, self.B], case)
         self.assertEqual(case["log"], [], case)
 
@@ -185,6 +188,40 @@ class StartingWindowTest(unittest.TestCase):
         self.assertEqual(case["received"], HELD_LINE, case)
         self.assertEqual(case["engineLines"], [["-new-tab", self.A, "-new-tab", self.B]], case)
         self.assertEqual(case["logged"], ["Nulavio routing: a link held for a starting window Error: the window went away"], case)
+
+    def test_moved_tabs_that_are_not_all_web_pages_open_after_the_home_page_through_the_engine(self):
+        """The engine's "Move tab to profile" sends each moved tab's address as it is (an about: or file: page among
+        them). Such a command line is held as well, and then handed whole to the browser's own handler, in its order and
+        with its working directory: the engine resolves and checks those values (its shouldLoadURI), never this module
+        with the system principal (#1377 review). Before, it was left to the engine at once, and the home page replaced
+        the last of its tabs."""
+        newtab = "about:newtab"
+        for name, values in (("moved_mixed", [self.A, newtab, self.B]), ("moved_not_web", [newtab])):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["received"], HELD_LINE, case)
+                self.assertEqual(case["engineLines"], [[arg for value in values for arg in ("-new-tab", value)]], case)
+                self.assertEqual(case["engineDirs"], [self.WORKING_DIR], case)
+                self.assertEqual(case["log"], ["first about:home", *(f"tab {value}" for value in values)], case)
+                self.assertEqual(case["tabs"], ["about:home", *values], case)
+                self.assertEqual(case["how"], ["handler"] * len(values), case)
+                self.assertEqual(case["noted"], [False] * len(values), case)  # the person's own choice (#791)
+                self.assertEqual((case["newWindows"], case["logged"]), ([], []), case)
+
+    def test_moved_tabs_with_other_than_web_pages_keep_their_place_among_held_links(self):
+        case = self.cases["mixed_in_order"]
+        self.assertEqual(case["received"], HELD_LINE * 3, case)
+        opened = [self.A, "about:newtab", self.B, self.C]
+        self.assertEqual(case["log"], ["first about:home", *(f"tab {url}" for url in opened)], case)
+        self.assertEqual(case["how"], [self.OPENED, "handler", "handler", self.OPENED], case)
+        self.assertEqual(case["engineLines"], [["-new-tab", "about:newtab", "-new-tab", self.B]], case)
+
+    def test_moved_tabs_for_a_window_closed_before_its_start_up_go_the_engines_way(self):
+        case = self.cases["moved_mixed_closed"]
+        self.assertEqual(case["received"], HELD_LINE, case)
+        self.assertEqual(case["engineLines"], [["-new-tab", self.A, "-new-tab", "about:newtab"]], case)
+        self.assertEqual(case["engineDirs"], [self.WORKING_DIR], case)
+        self.assertEqual(case["newWindows"], [self.A, "about:newtab"], case)
 
     def test_other_command_lines_are_left_to_the_engine(self):
         """A window that has started, no window at all, the command line that starts this instance (its links are the
