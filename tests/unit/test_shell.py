@@ -794,7 +794,7 @@ class RoutingTest(unittest.TestCase):
         self.assertIn('await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start")', routing)
         self.assertNotIn("execProcess", routing)
         profiles = module_text("NulavioProfiles.sys.mjs")
-        self.assertIn('service.execProcess(["--profile", path, ...args]);', profiles)
+        self.assertIn('this.#startHeld(path, () => service.execProcess(["--profile", path, ...args]));', profiles)
 
     def test_only_plain_url_forms_and_web_schemes_are_routed(self):
         router = module_text("NulavioRouter.sys.mjs")

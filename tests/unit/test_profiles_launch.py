@@ -385,6 +385,32 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]] * 2, case)
         self.assertEqual((case["sent"], case["launched"], case["logged"]), ([], 0, []), case)
 
+    def test_a_launch_while_its_window_starts_it_is_not_a_second_start(self):
+        """#1093 review: its window alone (the menus' Profiles lists, the profile panel's "Open") went through the
+        engine's own launchInstance, which starts the engine, and nothing held it as a start in flight: a moved tab,
+        its window again or a second "Open" meanwhile found no engine answering and started a second one."""
+        activate = [["--profiles-activate"]]
+        cases = (("moved_while_window_starts", [list(self.MOVED)]), ("window_twice", activate), ("switch_twice", activate))
+        for name, sent in cases:
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["launched"], 1, case)  # the engine's launchInstance, once
+                self.assertEqual((case["started"], case["started_at"]), ([], [0, 0]), case)
+                self.assertEqual([s["args"] for s in case["sent"]], sent, case)
+                self.assertEqual(case["logged"], [], case)
+        self.assertEqual(self.cases["switch_twice"]["answers"], [{"action": "launched"}] * 2)
+
+    def test_a_window_whose_engine_never_answers_holds_the_next_launch_until_the_deadline_only(self):
+        case = self.cases["moved_while_window_never_answers"]
+        self.assertEqual(case["started_at"], [0, 0, 1], case)  # after 14 s nothing more; after the 15 s deadline, one
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+        self.assertEqual((case["sent"], case["launched"], case["logged"]), ([], 1, []), case)
+
+    def test_a_window_of_a_running_profile_holds_nothing_once_it_answers(self):
+        case = self.cases["moved_after_window_running"]
+        self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
+        self.assertEqual((case["started"], case["launched"], case["started_at"]), ([], 1, [0]), case)
+
 
 @requires_node
 class ChooserLaunchTest(unittest.TestCase):

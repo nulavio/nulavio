@@ -671,6 +671,21 @@ class OneStartInFlightTest(unittest.TestCase):
         a start is in flight it is asked for through the remote service once that engine answers."""
         self.assert_one_start("window_while_starting", [STARTED_EXPLICIT], [("/profiles/other", ["--profiles-activate"])])
 
+    def test_open_link_in_profile_waits_for_the_engine_the_menus_window_starts(self):
+        """#1093 review: the menus' window alone starts the engine through its own launchInstance, which nothing
+        held as a start in flight, so "Open link in profile" meanwhile started a second engine."""
+        case = self.cases["open_in_while_window_starts"]
+        self.assertEqual(case["launched"], [{"path": "/profiles/other", "urls": []}], case)
+        self.assertEqual((case["started"], case["started_at"]), ([], [0, 0]), case)
+        self.assertEqual([(s["path"], s["args"]) for s in case["sent"]], [("/profiles/other", [*EXPLICIT, *LINK])], case)
+        self.assertEqual((case["answers"][1], case["pages"], case["logged"]), ({"action": "delivered"}, [], []), case)
+
+    def test_a_window_whose_engine_never_answers_holds_open_link_in_profile_until_the_deadline_only(self):
+        case = self.cases["open_in_while_window_never_answers"]
+        self.assertEqual(case["started_at"], [0, 0, 1], case)  # after 14 s nothing more; after the 15 s deadline, one
+        self.assertEqual((case["started"], case["answers"][1]), ([STARTED_EXPLICIT], {"action": "started"}), case)
+        self.assertEqual((case["sent"], case["pages"], case["logged"]), ([], [], []), case)
+
     def test_an_engine_that_never_answers_holds_the_next_launch_until_the_deadline_only(self):
         case = self.cases["open_in_twice_never_answers"]
         self.assertEqual(case["started_at"], [1, 1, 2], case)  # after 14 s still one; after the 15 s deadline, two

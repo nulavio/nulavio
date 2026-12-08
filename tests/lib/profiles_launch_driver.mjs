@@ -30,9 +30,13 @@ const service = {
   currentProfile: { id: "current" },
   isEnabled: true,
   getProfile: async id => ({ id, path: PROFILE }),
-  // The engine's own SelectableProfileService.launchInstance.
+  // The engine's own SelectableProfileService.launchInstance. With no instance answering, it starts an engine on the
+  // profile (#1093): in the cases that say when that engine answers (answersAfter), it does so as execProcess's.
   launchInstance(profile, urls) {
     state.launched.push({ id: profile.id, urls });
+    if (state.answersAfter !== null && !state.running && !state.up && state.booting === null) {
+      state.booting = state.answersAfter;
+    }
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
@@ -482,6 +486,16 @@ const cases = {
   // through the engine's own launchInstance, but asked for once the engine answers.
   window_while_starting: () => together({ running: false, answersAfter: 1 }, [moveTab, profileWindow], { between: 0 }),
   switch_while_starting: () => together({ running: false, answersAfter: 1 }, [moveTab, switchTo], { between: 0 }),
+  // #1093 review: the other way round. Its window through the engine's own launchInstance starts the engine, and a
+  // moved tab, its window again or the profile panel's "Open" meanwhile waits for it instead of starting a second one.
+  moved_while_window_starts: () => together({ running: false, answersAfter: 1 }, [profileWindow, moveTab], { between: 0 }),
+  window_twice: () => together({ running: false, answersAfter: 1 }, [profileWindow, profileWindow]),
+  switch_twice: () => together({ running: false, answersAfter: 1 }, [switchTo, switchTo]),
+  // The engine it started never answers: the moved tab waits until the deadline, then starts one itself.
+  moved_while_window_never_answers: () =>
+    together({ running: false }, [profileWindow, moveTab], { between: 0, steps: [14000, 2000] }),
+  // Its engine running already: the window is brought forward, and the moved tab is sent there at once.
+  moved_after_window_running: () => together({ running: true }, [profileWindow, moveTab], { between: 0, steps: [] }),
 };
 
 const results = {};

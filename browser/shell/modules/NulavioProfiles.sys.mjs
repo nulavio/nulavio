@@ -1088,17 +1088,26 @@ class NulavioProfilesClass {
       return null;
     }
     // In flight from here, in the same turn as the failed send above: no other launch runs in between.
+    this.#startHeld(path, () => service.execProcess(["--profile", path, ...args]));
+    return "started";
+  }
+
+  /**
+   * Run `start`, which may start an engine on the profile at `path`, as the start in flight there (#1093): until a
+   * command line reaches that directory's engine, or START_WAIT_MS pass. Called in the same turn as the check that
+   * found none in flight. A `start` that throws started nothing, and holds nothing.
+   */
+  #startHeld(path, start) {
     const record = {};
     record.over = new Promise(resolve => (record.end = resolve));
     this.#starts.set(path, record);
     try {
-      service.execProcess(["--profile", path, ...args]);
+      start();
     } catch (e) {
       this.#endStart(path, record); // nothing started: nothing is held
       throw e;
     }
     record.timer = lazy.setTimeout(() => this.#endStart(path, record), START_WAIT_MS);
-    return "started";
   }
 
   /** The start in flight at `path` is over (its engine answered, it failed, or START_WAIT_MS passed). */
@@ -1138,7 +1147,11 @@ class NulavioProfilesClass {
     }
     if (state === "plain" || state === "unlocked") {
       if (!urls?.length && settled === "start" && !this.#starts.has(profile.path)) {
-        engines.call(this.#service, profile, urls); // only its window: nothing for routing to look at
+        // Only its window: nothing for routing to look at. The engine's launchInstance asks a running instance first
+        // and starts the engine otherwise; the Shell cannot tell which it did, so this is held as a start in flight
+        // either way (#1093 review): a launch of the profile meanwhile waits for an engine to answer rather than start
+        // a second one. Its engine running already, the next launch is sent there at once, and that ends the hold.
+        this.#startHeld(profile.path, () => engines.call(this.#service, profile, urls));
         return true;
       }
       // The engine's launchInstance with the routed flag in front of its "-new-tab <address>" pairs, as Nulavio's
@@ -1148,9 +1161,9 @@ class NulavioProfilesClass {
       // An open profile with a protection's files staged beside it is only reached through the remote service, as
       // the engine's launchInstance tries first (its window alone: the engine's activation flag); if its engine is
       // gone by then, it is settled again before anything starts (#1043 review).
-      // Its window alone goes this way too while a start of the profile is in flight: it waits for that engine to
-      // answer rather than start a second one (#1093). A start through the engine's own launchInstance above is not
-      // seen as one in flight.
+      // Its window alone goes this way too while a start of the profile is in flight, from here, from routing or
+      // through the engine's own launchInstance above: it waits for that engine to answer rather than start a second
+      // one (#1093).
       const args = urls?.length
         ? [`--${lazy.ROUTED_FLAG}`, `--${lazy.ROUTE_BY_FLAG}`, "explicit", ...urls.flatMap(url => ["-new-tab", url])]
         : [`--${ACTIVATE_FLAG}`];

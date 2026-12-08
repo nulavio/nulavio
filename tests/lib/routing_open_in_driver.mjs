@@ -97,9 +97,16 @@ const service = {
   },
   // The engine's own launchInstance, under the Shell's check in front of it (NulavioProfiles.guardLaunches) once a
   // case turns it on: the menus' way of starting a profile, beside routing's (#1093).
+  // With no instance answering, it starts an engine on the profile: in the cases that say when that engine answers
+  // (answersAfter), it does so as execProcess's.
   launchInstance(profile, urls) {
     state.calls.push(`launchInstance ${profile.path}`);
     state.launched.push({ path: profile.path, urls });
+    const { path } = profile;
+    const answering = state.runningPaths ? state.runningPaths.has(path) : state.running;
+    if (state.answersAfter !== null && !answering && !state.booting.has(path) && !state.up.has(path)) {
+      state.booting.set(path, state.answersAfter);
+    }
   },
 };
 
@@ -775,6 +782,13 @@ results.in_flight = {
   // The menus' "open its window" while "Open link in profile" is starting it: no second start through the engine's
   // own launchInstance, the window is asked for once the engine answers.
   window_while_starting: await together({ running: false, answersAfter: 1 }, [openBank, profileWindow], { between: 0 }),
+  // #1093 review: the other way round. The menus' window starts the engine through its own launchInstance, and
+  // "Open link in profile" meanwhile waits for it; when that engine never answers, until the deadline only.
+  open_in_while_window_starts: await together({ running: false, answersAfter: 1 }, [profileWindow, openBank], { between: 0 }),
+  open_in_while_window_never_answers: await together({ running: false }, [profileWindow, openBank], {
+    between: 0,
+    steps: [14000, 2000],
+  }),
   other_profiles: await together({ running: false, answersAfter: 1 }, [openBank, openMail], { steps: [] }),
   failed_start: await failedStarts(),
 };
