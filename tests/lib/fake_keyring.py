@@ -1,7 +1,8 @@
 """A stand-in for secret-tool (Secret Service CLI), for tests: items kept in the JSON file NV_FAKE_KEYRING.
 
 Write FAKE_SECRET_TOOL.format(python=sys.executable) to an executable file and point
-NULAVIO_SECRET_TOOL at it. Only artificial secrets are ever stored.
+NULAVIO_SECRET_TOOL at it. Only artificial secrets are ever stored. As the real one, `clear` exits 1 without a word
+when it removed nothing (#968).
 """
 
 FAKE_SECRET_TOOL = """#!{python} -I
@@ -20,6 +21,9 @@ elif cmd == "lookup":
         sys.exit(1)
     sys.stdout.write(match[0]["secret"])
 elif cmd == "clear":
-    items = [i for i in items if i["attrs"] != attrs]
+    kept = [i for i in items if i["attrs"] != attrs]
+    removed, items = len(kept) < len(items), kept
 open(store, "w").write(json.dumps(items))
+if cmd == "clear" and not removed:
+    sys.exit(1)  # as libsecret's secret-tool (0.20.5 to 0.21.8.2): nothing removed, nothing said
 """

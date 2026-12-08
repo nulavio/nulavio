@@ -541,10 +541,14 @@ class BrowserApprover(Approver):
                 time.sleep(self.poll)
             return "deny"
         finally:
-            # The answer first and once more at the end: answer_request() then tells an answer that was taken (its
-            # file gone before the request's) from one written as the request ended (still there once it is gone).
-            for suffix in (".answer", ".json", ".seen", ".answer"):
-                base.with_suffix(suffix).unlink(missing_ok=True)
+            _remove_request(base)
+
+
+def _remove_request(base: Path) -> None:
+    """A request's files. The answer first and once more at the end: answer_request() then tells an answer that was
+    taken (its file gone before the request's) from one written as the request ended (still there once it is gone)."""
+    for suffix in (".answer", ".json", ".seen", ".answer"):
+        base.with_suffix(suffix).unlink(missing_ok=True)
 
 
 def _off(cancel: threading.Event | None) -> bool:
@@ -587,18 +591,50 @@ def mark_session(agent: dict, session_id: str) -> Path:
     return marker
 
 
+# A request whose time has passed may still have a bridge reading its answer for a moment: the approver waits for one
+# `timeout` from when a window took the request, at most `notice` after it was written, while `expires` counts from
+# the writing. Its files are removed only this long after `expires` (#850).
+STALE_REQUEST_GRACE = _dt.timedelta(seconds=30)
+REQUEST_ID_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def _request_expires(body: object) -> _dt.datetime | None:
+    """When a request's time ends, or None for one that says no time the bridge would write."""
+    if not isinstance(body, dict):
+        return None
+    try:
+        expires = _dt.datetime.fromisoformat(body["expires"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return expires if expires.tzinfo is not None else None
+
+
 def pending_requests() -> list[dict]:
+    """The requests waiting for the person's answer (Settings' overview). A bridge killed before its clean-up leaves
+    its request's files (#850): one whose time has passed is left out, and its files are removed once no bridge can
+    be reading them; one that cannot be read, or says no time, is left out and removed at once."""
     out = []
+    current = now()
     for item in sorted(requests_dir().glob("*.json")):
+        if not REQUEST_ID_RE.fullmatch(item.stem):
+            continue  # not a request's file: never removed from here
         try:
-            out.append(json.loads(item.read_text()))
+            body = json.loads(item.read_text())
+        except FileNotFoundError:
+            continue  # its bridge removed it meanwhile
         except (OSError, ValueError):
-            continue
+            body = None
+        expires = _request_expires(body)
+        if expires is not None and current < expires:
+            out.append(body)
+        elif expires is None or current >= expires + STALE_REQUEST_GRACE:
+            with contextlib.suppress(OSError):
+                _remove_request(requests_dir() / item.stem)
     return out
 
 
 def answer_request(request_id: str, answer: str) -> None:
-    if not re.fullmatch(r"[0-9a-f]{16}", request_id) or answer not in ("once", "session", "deny"):
+    if not REQUEST_ID_RE.fullmatch(request_id) or answer not in ("once", "session", "deny"):
         raise RegistryError("bad answer")
     base = requests_dir() / request_id
     if not base.with_suffix(".json").exists():
