@@ -314,13 +314,14 @@ class ProfilesTest(unittest.TestCase):
                 self.assertEqual(len(starts), 1, record)
                 self.assertEqual(len(delivered), 1, record)
             other = harness.GeckoProfileSession.connect(path, timeout=90)
-            if answered:
+            if len(starts) == 1:
+                # One engine (answered within the hold, or reached by a send after it): the link opened there. Only a
+                # second engine, which the limit allows, leaves the link unobserved.
                 tabs = (
                     "return [...Services.wm.getEnumerator('navigator:browser')]"
                     ".flatMap(w => w.gBrowser.tabs.map(t => t.linkedBrowser.currentURI.spec));"
                 )
                 self.assertTrue(harness.wait_until(lambda: url in other.chrome(tabs), timeout=30), other.chrome(tabs))
-            if len(starts) == 1:
                 self.assertEqual(len(self.session.processes_for(path)), 1)
         finally:
             self.profiles("delete SPS.execProcess; delete SPS.sendCommandLine; delete SPS.nulavioTest1093;")

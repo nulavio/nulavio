@@ -67,11 +67,11 @@ const START_POLL_MS = 250;
 // longer than START_POLL_MS met such an engine (when nothing owns the name, the send fails at once): nothing is sent to
 // that directory again while a start there is in flight until STALL_FACTOR times as long has passed, so that the sends
 // a launch repeats while it waits for a start keep this window blocked a fifth of the time at most. Not counted there:
-// the send that finds such an engine (each launch's first one, as before #1093, or the first after the mark passed),
-// and the sends made when no start is in flight (a launch's caller reading the profile again after a wait that ended at
-// the deadline), which go out whatever the mark says: for an engine that never answers, three tabs moved there at once
-// make three such sends, the first two back to back. A send that fails at once or reaches the engine, or the engine's own launchInstance
-// returning at once, finds nothing there that does not answer, and ends the mark.
+// the send that finds such an engine (each launch's first one, as before #1093), and the sends made when no start is
+// in flight (a launch's caller reading the profile again after a wait that ended at the deadline), which go out
+// whatever the mark says: for an engine that never answers, three tabs moved there at once make three such sends, the
+// first two back to back. A send that fails at once or reaches the engine, or the engine's own launchInstance returning
+// at once, finds nothing there that does not answer, and ends the mark.
 const STALL_FACTOR = 4;
 // The band's profile summary is rebuilt at least this often, even without a change notice.
 const BAND_CACHE_MS = 30000;
