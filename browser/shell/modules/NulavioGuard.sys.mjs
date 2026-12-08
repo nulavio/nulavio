@@ -75,6 +75,17 @@ export const WATCHED_PREFS = Object.freeze([
   "media.peerconnection.enabled",
 ]);
 
+/* Watched settings that became seeds of the baseline (browser/config/prefs/baseline.js) after the Guard watched
+   them, with the seed's value (#1319). At the first start after such an update, the source launcher (`nulavio run`)
+   writes that value into the prefs.js of a profile it ran before, while the browser is closed, and the Guard's record
+   has no value for it: from none to exactly that value is the launcher's seed, not a change made outside, and is not
+   reported. The build's default is the same value (distribution.ini), so it changes nothing in effect. Any other
+   change of these settings is reported. A seed added to a watched setting goes here, or is reported once in every
+   profile the launcher ran (tests/unit/test_prefs_and_guard.py checks the list against the baseline). */
+export const SEEDS_AFTER_WATCH = Object.freeze({
+  "security.ssl.treat_unsafe_negotiation_as_broken": true,
+});
+
 /* Kinds of findings and whether the browser can undo them. */
 export const UNDOABLE = Object.freeze(new Set(["extension-added", "extension-changed", "pref-changed", "root-added", "module-added", "search-changed"]));
 
@@ -564,6 +575,13 @@ class Guard {
     return findings.filter(f => !f.kind.startsWith("extension-") || !touched.has(f.key) || placed(f));
   }
 
+  /** Without a setting of SEEDS_AFTER_WATCH that went from no value to exactly its seed's: the launcher's (#1319). */
+  static withoutLauncherSeeds(findings) {
+    const seeded = f =>
+      f.kind === "pref-changed" && f.before === null && Object.hasOwn(SEEDS_AFTER_WATCH, f.key) && f.after === SEEDS_AFTER_WATCH[f.key];
+    return findings.filter(f => !seeded(f));
+  }
+
   static withoutHeldUpdates(findings, expected, installed = {}) {
     const held = f => {
       const kept = f.kind === "extension-changed" && Object.hasOwn(expected ?? {}, f.key) ? expected[f.key] : null;
@@ -646,11 +664,12 @@ class Guard {
       installed[id] = await this.#installedDigest(id);
     }
     // What the engine announced for an extension since this check began listening is not consumed here: the
-    // look that follows (asked for by the same announcement) still counts it, and follows the result.
-    const found = Guard.withoutOwnDoings(
+    // look that follows (asked for by the same announcement) still counts it, and follows the result. A seed the
+    // source launcher wrote before this start for a setting the record had no value of is the launcher's (#1319).
+    const found = Guard.withoutLauncherSeeds(Guard.withoutOwnDoings(
       Guard.withoutHeldUpdates(Guard.compare(saved.snapshot, now), saved.expected, installed),
       this.#touched
-    ).filter(f => f.kind !== "pref-changed" || !own(f.key));
+    )).filter(f => f.kind !== "pref-changed" || !own(f.key));
     const fresh = Guard.withoutOwnValues(found, saved.owned, ownedNow, ownedFrom);
     const seen = new Set(fresh.map(f => f.id));
     const at = new Date().toISOString();

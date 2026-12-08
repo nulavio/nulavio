@@ -5,8 +5,10 @@
 // Prints, as JSON, for each case: the set after the start, what the module told the Guard, and the findings with and
 // without what the record and the module say is Nulavio's own. The `checked` cases run the Guard's own start-up check
 // (check(), then the look it asks for) on a fresh Guard, with the record and the engine's other parts stood in for,
-// and something done while that check is still at work (OpenCodeReview on #825). Used by
-// tests/unit/test_fingerprinting_shell.py; the real engine is exercised by tests/integration/test_guard.py (07).
+// and something done while that check is still at work (OpenCodeReview on #825). The `launcherSeed` cases run the same
+// check for a setting the source launcher seeded after the Guard watched it (#1319, SEEDS_AFTER_WATCH). Used by
+// tests/unit/test_fingerprinting_shell.py and tests/unit/test_prefs_and_guard.py; the real engine is exercised by
+// tests/integration/test_guard.py (07).
 //
 //     node tests/lib/guard_own_writes_driver.mjs <NulavioGuard module> <NulavioFingerprinting module>
 
@@ -15,6 +17,8 @@ import { pathToFileURL } from "node:url";
 const OVERRIDES = "privacy.fingerprintingProtection.overrides";
 const WRITTEN = "nulavio.fingerprinting.overridesWritten";
 const SHARE = "nulavio.fingerprinting.shareAccessibility";
+const TREAT = "security.ssl.treat_unsafe_negotiation_as_broken"; // seeded after the Guard watched it (#1319)
+const HTTPS_ONLY = "dom.security.https_only_mode"; // watched and seeded from the start
 const ACCESSIBILITY = "+CSSPrefersReducedMotion,+CSSPrefersContrast,+CSSPrefersReducedTransparency";
 // The build's default of this start, and an earlier build's, which had one entry fewer.
 const DEFAULT = `+CanvasRandomization,+WebGLRenderInfo,${ACCESSIBILITY},+JSDateTimeUTC`;
@@ -310,6 +314,30 @@ out.filter = {
   otherName: Guard.withoutOwnValues([{ ...finding, key: "network.proxy.type", id: "pref-changed:network.proxy.type" }], was, ownCurrent, was).length,
   otherKind: Guard.withoutOwnValues([{ ...finding, kind: "userjs-changed" }], was, ownCurrent, was).length,
   none: Guard.withoutOwnValues([finding]).length,
+};
+// #1319: the source launcher writes a seed the baseline added for a watched setting into the closed profile, at the
+// first start after the update, where the record has no value for it. Through the Guard's own check.
+out.launcherSeed = {
+  seeds: guard.SEEDS_AFTER_WATCH,
+  seeded: await checked({ [TREAT]: true }, {}, {}),
+  // Anything else about that setting is still reported: off where it had no value, turned on from off, taken out.
+  off: await checked({ [TREAT]: false }, {}, {}),
+  fromOff: await checked({ [TREAT]: true }, { [TREAT]: false }, {}),
+  removed: await checked({}, { [TREAT]: true }, {}),
+  // A watched setting that is not in the list, from none to its seed's value, as before.
+  other: await checked({ [HTTPS_ONLY]: true }, {}, {}),
+};
+// The filter alone: only a setting change, from no value, to exactly the listed value, of a listed setting.
+const seedFinding = { id: `pref-changed:${TREAT}`, kind: "pref-changed", key: TREAT, before: null, after: true };
+out.launcherSeed.filter = {
+  same: Guard.withoutLauncherSeeds([seedFinding]).length,
+  fromFalse: Guard.withoutLauncherSeeds([{ ...seedFinding, before: false }]).length,
+  toFalse: Guard.withoutLauncherSeeds([{ ...seedFinding, after: false }]).length,
+  toOne: Guard.withoutLauncherSeeds([{ ...seedFinding, after: 1 }]).length,
+  toText: Guard.withoutLauncherSeeds([{ ...seedFinding, after: "true" }]).length,
+  otherName: Guard.withoutLauncherSeeds([{ ...seedFinding, key: HTTPS_ONLY, id: `pref-changed:${HTTPS_ONLY}` }]).length,
+  inherited: Guard.withoutLauncherSeeds([{ ...seedFinding, key: "constructor", id: "pref-changed:constructor" }]).length,
+  otherKind: Guard.withoutLauncherSeeds([{ ...seedFinding, kind: "userjs-changed" }]).length,
 };
 // What the record's field may hold: plain values by name, nothing else (a record is read from the profile).
 out.ownedValues = [
