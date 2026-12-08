@@ -1001,8 +1001,8 @@ class ChooserLaunchTest(unittest.TestCase):
         state again, and took any error of that reading for "locked": the step said "locked again" and asked for the
         secret a second time, for a profile not known to be locked (a mount table that cannot be read, fills its bound,
         or has another file system at the folder). That is an error now, said as one: "could not be read" in the step,
-        no field to type a secret in, only "Back", and nothing is started. Still unlocked, it opens; locked again
-        meanwhile, the step is offered again, as before."""
+        no field to type a secret in, only "Back", and nothing is started; so is a profile whose files read as plain by
+        then. Still unlocked, it opens; locked again meanwhile, the step is offered again, as before."""
         note = {"headline": "nulavio-chooser-headline", "password": True}
         case = self.cases["note_open"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, ["status", "unlock"], [note]), case)
@@ -1035,6 +1035,10 @@ class ChooserLaunchTest(unittest.TestCase):
                 self.assertEqual(case["reopened"], [unread], case)
                 self.assertEqual(case["leftOpen"], ["nulavio-chooser-unread-headline"], case)  # closed by "Back" alone
                 self.assertIn("Nulavio chooser: lock state Error: its folder could not be checked", case["logged"], case)
+        # Read as plain by then: not locked either, so not asked again; nothing to log, the reading did not fail.
+        case = self.cases["note_plain"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
+        self.assertEqual((case["reopened"], case["logged"]), ([unread], []), case)
 
     def test_another_file_system_at_a_locked_profile_s_folder_is_refused_before_its_secret_is_asked(self):
         """#1107: a profile whose files read as locked, with another file system at its folder (SSHFS, a bind mount),

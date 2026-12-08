@@ -727,6 +727,8 @@ const cases = {
   note_table_unreadable: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.unreadable = true) }),
   note_table_past_bound: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.filler = 4 * 1024 * 1024) }),
   note_foreign: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = ["fuse.sshfs"]) }),
+  // Its files read as plain by then (the protection removed meanwhile): not locked either, so no step to unlock it again.
+  note_plain: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.lock = "plain") }),
   // #1107: `status` says another file system is at the folder of a profile whose files read as locked: refused before
   // any secret is asked, alone at P or over the volume.
   locked_other_mount: () => launch({ lock: "locked", settle: otherMount(true) }),
