@@ -7060,8 +7060,10 @@ class WorkspaceTest(Home):
         (Bridge.end's close() on the server's thread) waits for the engine to exit, and the start's deadline falls
         inside that wait. The start's own clean-up waits for that stop (stop_engine's lock, the target's `_stopping`)
         and does not stop the profile a second time: what another bridge wrote in the profile after the first clean-up
-        stays, and the start's loop polls the process it launched (never `self.process`, which the end took), so it
-        raises no AttributeError. A guard: it passes on main since #1229 and #1331, which fixed this in the code."""
+        stays. The end comes between the start's look at the end of the session and its next poll, so that poll comes
+        after the end took `self.process`: the start's loop polls the process it launched, never `self.process`, so it
+        raises no AttributeError (a poll of `self.process` there makes this test fail). A guard: it passes on main since
+        #1229 and #1331, which fixed this in the code."""
         from nulavio_launcher import engine
         from nulavio_launcher.ai import workspace
 
@@ -7069,23 +7071,19 @@ class WorkspaceTest(Home):
         folder.mkdir(parents=True)
         target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
                                engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
-        timeout = 0.3
+        timeout = 1.0  # the first poll and its 0.2 s wait come well within it
         ender = threading.Thread(target=target.stop, daemon=True)
-        in_wait, start_cleaning, launched = threading.Event(), threading.Event(), threading.Event()
+        in_wait, start_cleaning, launched, ending = (threading.Event() for _ in range(4))
+        polled: list[object] = []  # the target's `process` at each poll of the start's loop
 
         class SlowEngine:
             """The profile's engine, which never opens its endpoint and exits once the start is in its clean-up."""
 
             pid = -1
             returncode = None
-            polls = 0
 
             def poll(self):
-                self.polls += 1
-                if self.polls == 1:
-                    ender.start()  # the agent's client goes away: the end stops the target
-                    assert in_wait.wait(5), "the end's stop never waited for the engine"
-                    time.sleep(timeout)  # the start's deadline passes while that stop waits
+                polled.append(target.process)
                 return self.returncode
 
             def wait(self, timeout=None):
@@ -7099,6 +7097,18 @@ class WorkspaceTest(Home):
             (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
             launched.set()
             return SlowEngine()
+
+        give_up = ProfileTarget._give_up_if_called_off
+
+        def giving_up(this):
+            give_up(this)
+            if this is target and polled and not ending.is_set():
+                # The loop's look at the end of the session, after its first poll: the session still lasts. The agent's
+                # client goes away right after it: the end stops the target and takes its engine.
+                ending.set()
+                ender.start()
+                assert in_wait.wait(5), "the end's stop never waited for the engine"
+                time.sleep(timeout)  # the start's deadline passes while that stop waits
 
         stop_engine = ProfileTarget.stop_engine
 
@@ -7124,11 +7134,16 @@ class WorkspaceTest(Home):
             mock.patch.object(workspace.os, "killpg") as killpg,
             mock.patch.object(ProfileTarget, "stop_engine", stopping_engine),
             mock.patch.object(ProfileTarget, "_remove_temporary", removing),
+            mock.patch.object(ProfileTarget, "_give_up_if_called_off", giving_up),
         ):
             with self.assertRaises((bidi_mod.Cancelled, workspace.WorkspaceError)) as raised:
                 target.start(timeout=timeout)
             ender.join(5)  # the end's clean-up may still be under way once the start has given up
         self.assertFalse(ender.is_alive(), "the end's stop and the start's clean-up wait for each other")
+        self.assertTrue(ending.is_set())
+        # Polled once before the end took the engine and once after: the second poll is the one #1031's AttributeError
+        # came from.
+        self.assertEqual([process is None for process in polled], [False, True])
         self.assertNotIsInstance(raised.exception.__context__, AttributeError)
         self.assertIn("did not start", str(raised.exception.__cause__ or raised.exception))  # the deadline's path
         killpg.assert_not_called()  # the engine exited inside the end's wait
