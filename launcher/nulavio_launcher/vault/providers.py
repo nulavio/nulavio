@@ -78,7 +78,8 @@ class Keyring:
         items are removed); a delete prompt that was dismissed exits 0. So unless it wrote an error, the item is
         looked up again: a lookup unlocks a locked collection with the keyring's own prompt, and an item it finds is
         still there. secret-tool lookup also exits 1 both without a word (nothing found) and with its words (an error,
-        which is no answer: tool/secret-tool.c), so it is read here, not through lookup(), which reads both as None.
+        which is no answer: tool/secret-tool.c), so it is read here, not through lookup(), which reads both as None;
+        only that silent exit 1 is "gone", and a look-up killed by a signal is no answer either.
         What it cannot see is an item whose unlock prompt is dismissed: that reads as gone."""
         result = self._run(["clear", *self._attrs(attributes)])
         if result.returncode != 0 and result.stderr.strip():
@@ -88,6 +89,8 @@ class Keyring:
             raise self._refused("keyring-clear-failed", result)
         if result.returncode == 0:
             raise VaultError("keyring-clear-failed", "still in the keyring")
+        if result.returncode != 1:  # killed by a signal, or an exit secret-tool lookup never gives: no answer (#968 review)
+            raise VaultError("keyring-clear-failed", f"the look-up ended with {result.returncode}")
 
 
 def keyring_attributes(profile_id: str, envelope_id: str) -> dict[str, str]:

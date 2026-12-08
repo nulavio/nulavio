@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -97,8 +98,12 @@ items = json.load(open(store)) if os.path.exists(store) else []
 cmd, rest = sys.argv[1], sys.argv[2:]
 # NV_FAKE_KEYRING_<COMMAND>: how that command fails. "hang"; "refuse", an error from the Secret Service; for clear,
 # "locked" (the item is in a locked collection, which libsecret skips: nothing removed, nothing said) and "keep" (a
-# delete prompt dismissed: exit 0, nothing removed); for lookup, "other" (another secret, for an item that is there).
+# delete prompt dismissed: exit 0, nothing removed); for lookup, "other" (another secret, for an item that is there);
+# "crash", killed by a signal before it says anything.
 mode = os.environ.get("NV_FAKE_KEYRING_" + cmd.upper())
+if mode == "crash":
+    import signal
+    os.kill(os.getpid(), signal.SIGSEGV)
 if mode == "hang":
     import time
     time.sleep(60)
@@ -1877,6 +1882,16 @@ class KeyringTest(VaultTestCase):
             self.keyring_that(clear="locked", lookup="refuse").clear(attributes)
         self.assertEqual(ctx.exception.code, "keyring-clear-failed")
         self.assertEqual(str(ctx.exception), "secret-tool: Cannot delete the item\\n\\x1b[2J")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_a_removal_whose_look_up_is_killed_is_a_refused_removal(self):
+        # Only a look-up that exits 1 without a word found nothing: one killed by a signal gave no answer (#968 review).
+        attributes = keyring_attributes("profile", "envelope")
+        self.keyring_that().store("Nulavio profile key", attributes, b"artificial")
+        with self.assertRaises(VaultError) as ctx:
+            self.keyring_that(clear="locked", lookup="crash").clear(attributes)
+        self.assertEqual(ctx.exception.code, "keyring-clear-failed")
+        self.assertEqual(str(ctx.exception), f"the look-up ended with {-signal.SIGSEGV}")
         self.assertEqual(len(self.items()), 1)
 
     def test_a_read_back_that_fails_takes_back_the_item_it_stored(self):
