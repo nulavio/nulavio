@@ -239,7 +239,7 @@ function renderKey() {
 const REFUSED_BEFORE = new Set([
   "unlocked", "rekey-current", "in-use", "no-space", "busy", "bad-secret", "metadata-tampered", "not-encrypted", "not-found",
   "copy-mismatch", "storage-failed", "storage-unavailable", "tools-missing", "failed", "rollback",
-  "record-missing", "staging-refused", "staging-unproven",
+  "record-missing", "staging-refused", "staging-unproven", "profile-folder-refused",
 ]);
 
 byId("rekey").addEventListener("click", async () => {
