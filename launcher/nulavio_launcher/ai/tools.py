@@ -1743,14 +1743,25 @@ class Bridge:
         `what`: the action, as _done takes it. `let_go`: a form an earlier hop of the same navigation let go (_arrived).
         A refusal here comes once the action was done and says so, with _done's words: that form included, or an agent
         that read only the refusal could take it for not sent and send it again (#1329). The form refused is then the
-        one of the page that form led to, and what was not sent is "nothing more"."""
+        one of the page that form led to, and what was not sent is "nothing more". So do, in the same words (#1351),
+        the tool errors of the count (forms that cannot be watched, _forms_where) and of the read of the tab's address
+        after it (a tab that is gone, _url_of), which name no site; still_at's, for `earlier`, say where the tab went."""
         done = _done(what, let_go)
         page, nothing = ("the page it led to", "nothing more") if let_go else ("the page", "nothing")
-        realms = self._forms_where(tab, cancel)
+        try:
+            realms = self._forms_where(tab, cancel)
+        except ToolError as refused:  # forms that cannot be watched (#1351)
+            raise ToolError(f"{done}; {refused}.") from None
         if not realms:
             return False
         # Read after the count: these documents' address, or a later one's (their realms are then gone).
-        here = self.still_at(tab, url, cancel, during=READING) if earlier else self._url_of(tab, cancel)
+        if earlier:
+            here = self.still_at(tab, url, cancel, during=READING)
+        else:
+            try:
+                here = self._url_of(tab, cancel)
+            except ToolError as gone:  # a tab that is gone (#1351)
+                raise ToolError(f"{done}; {gone}.") from None
         if policy.origin(here) != policy.origin(url):
             elsewhere = f"{done} and took the tab elsewhere; the form that page then tried to send was not sent"
             try:
@@ -2053,17 +2064,20 @@ class Bridge:
         and a form let go on the way; an agent that read only the refusal would otherwise navigate again. Those of
         _forms_settle say it in theirs, from the same `what` and the form let go before. So do, in the same words
         (#1338), _in_scope_now's for an address outside the agent's sites, and the tool error for an address agents do
-        not act on, whose reason names no site either.
+        not act on, whose reason names no site either; and (#1351) the tool errors for a tab that is gone (_url_of, here
+        or in _forms_settle) and for forms that cannot be watched (_forms_where, in _forms_settle). Each says it once,
+        and ends its sentence before the tab.
         `what`: the action, as _done takes it ("The navigation", or "The tab was opened and the navigation")."""
         sent = False
         try:
             for more in (True, True, True, True, False):
-                final = self._url_of(tab, cancel)
-                self._in_scope_now(final, _done(what, sent))
+                done = _done(what, sent)
                 try:
-                    self.require_needs(final, checked=checked)
-                except ToolError as refused:  # an address agents do not act on (_here)
-                    raise ToolError(f"{_done(what, sent)}; {refused}.") from None
+                    final = self._url_of(tab, cancel)  # a tab that is gone (#1351)
+                    self._in_scope_now(final, done)  # a Denied: not caught here
+                    self.require_needs(final, checked=checked)  # an address agents do not act on (_here)
+                except ToolError as refused:
+                    raise ToolError(f"{done}; {refused}.") from None
                 if not more or self._open_dialog(tab) is not None:
                     return final, sent
                 if not self._forms_settle(tab, final, what, checked, cancel, let_go=sent):
