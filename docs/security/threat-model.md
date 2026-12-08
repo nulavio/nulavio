@@ -387,10 +387,10 @@ The item was removed before it shipped (#460, 2026-11-17): Nulavio no longer ask
 | Preconditions | The person added a web service in Settings (none is added by default) and clicks a menu item that names it |
 | Boundary | TB23 |
 | Impact | The service receives the selected text (at most 5,000 characters) or the page's address with its query, on that click. A page can arrange what is selected, but not make the click |
-| Preventive | Nothing before the click; items only for services the person added, each naming its service; the address's fragment is removed; literal addresses of this computer and of private, shared, link-local and reserved ranges (IPv4, and IPv6 including the forms that carry an IPv4 address) and names without a dot or with a listed local suffix are refused; private windows show the items only when allowed; a typed service must be https with a host not built from the page |
+| Preventive | Nothing before the click; items only for services the person added, each naming its service; the address sent is the one the menu was opened on, and only while the tab still shows it (#1176); the address's fragment is removed; literal addresses of this computer and of private, shared, link-local and reserved ranges (IPv4, and IPv6 including the forms that carry an IPv4 address) and names without a dot or with a listed local suffix are refused; private windows show the items only when allowed; a typed service must be https with a host not built from the page |
 | Detective | The item says the service and, when refused, why; Settings says what each service receives |
 | Limitations | A local name not on the suffix list (a LAN host named like a public one) is not recognised: names are not resolved to decide. A token a site put in its own query goes with the address |
-| Tests | `test_web_services` (addresses, refusals, the request recorded and cancelled, private windows) |
+| Tests | `test_web_services` (addresses, refusals, the request recorded and cancelled, private windows); `test_service_menu` (the experiment sends the page clicked, and nothing for a tab that moved since) |
 | Residual | Medium for the token in a query; listed as R80 |
 
 
