@@ -625,9 +625,9 @@ class Guard {
   /**
    * Without a setting whose own value is gone (no user value, not locked) where the default branch now holds exactly
    * the value the record kept (`defaults`, read with the settings): the value in effect did not change (#1319). The
-   * source launcher writes a seed's value into prefs.js, the engine keeps it for that session, and as it equals the
-   * build's default (distribution.ini) the engine does not save it, so at the next start the value is gone. Turned
-   * off, locked off, or gone where the default is another value or none, it is still reported.
+   * source launcher writes a seed's value into prefs.js and the engine keeps it for that session; where it equals the
+   * build's default (a seed distribution.ini also sets) the engine does not save it, so at the next start the value is
+   * gone. Turned off, locked off, or gone where the default is another value or none, it is still reported.
    */
   static withoutDefaultInEffect(findings, defaults = {}) {
     const same = f =>

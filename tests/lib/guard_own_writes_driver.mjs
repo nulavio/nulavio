@@ -355,8 +355,9 @@ out.launcherSeed = {
   // UserValueToStringForSaving), so prefs.js has none, the launcher writes nothing ("default" in seed_states), and the
   // record is the one the start before wrote.
   dropped: await checked({}, seeded.after.prefs, {}, null, build),
-  // The same for the seeds of watched settings that came with the watch, on a profile the launcher made.
-  droppedFromTheStart: await checked({}, { [HTTPS_ONLY]: true, [NEW_TAB]: false }, {}, null, {
+  // The same for the seeds of watched settings that came with the watch, on a profile the launcher made: those that
+  // distribution.ini also sets, the fingerprinting set among them while the Shell does not write its own (SHARE off).
+  droppedFromTheStart: await checked({}, { [HTTPS_ONLY]: true, [NEW_TAB]: false, [OVERRIDES]: DEFAULT }, {}, null, {
     defaults: { [HTTPS_ONLY]: true, [NEW_TAB]: false },
   }),
   // Anything else about that setting is still reported: off where it had no value, turned on from off, taken out
