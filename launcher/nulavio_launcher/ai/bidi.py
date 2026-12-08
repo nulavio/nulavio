@@ -48,8 +48,9 @@ class Bidi:
         self._waiting: set[int] = set()  # the ids of the commands still waiting for their result (#765)
         self._closed: str | None = None
         # Why the connection dropped: the reader refused what the engine sent (a message over the limit, a masked frame,
-        # an unknown opcode, text that is not JSON), while the engine may still run, rather than the engine closing its
-        # end, as one that quits by itself does (#1350).
+        # an unknown opcode, text that is not JSON, JSON that is not an object or is nested past the parser's limit, an
+        # event whose method is not a string), while the engine may still run, rather than the engine closing its end,
+        # as one that quits by itself does (#1350, #1358).
         self._refused = False
         self._seq = 0
         self.events: list[tuple[int, dict]] = []
@@ -95,6 +96,13 @@ class Bidi:
         try:
             while True:
                 message = json.loads(self.ws.recv_text())
+                # Anything else would end this thread on a TypeError or an AttributeError below, with the connection
+                # not marked dropped and its commands waiting for their own timeout (#1358). The reason says nothing of
+                # the message: it reaches the callers' errors.
+                if not isinstance(message, dict):
+                    raise ValueError("a message that is not a JSON object")
+                if message.get("type") == "event" and not isinstance(message.get("method", ""), str):
+                    raise ValueError("an event whose method is not a string")
                 with self._lock:
                     if "id" in message and message.get("type") in ("success", "error"):
                         # Only for a command that still waits: one that stopped waiting (a timeout, a cancel, `until`)
@@ -112,7 +120,9 @@ class Bidi:
                     self._lock.notify_all()
         except (ConnectionClosed, OSError) as exc:  # the engine closed its end, or the socket failed
             self._disconnect(exc)
-        except (WebSocketError, ValueError) as exc:  # a frame or a text refused (ValueError: not JSON, not UTF-8)
+        except (WebSocketError, ValueError, RecursionError) as exc:
+            # A frame or a text refused. ValueError: not JSON, not UTF-8, not an object, an event's method that is not a
+            # string; RecursionError: JSON nested deeper than the parser goes, which is not a ValueError (#1358).
             self._disconnect(exc, refused=True)
         self._handled.put(None)
 
