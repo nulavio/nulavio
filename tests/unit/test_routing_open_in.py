@@ -1168,6 +1168,48 @@ class RefusalBarTest(unittest.TestCase):
         self.assertGreater(never["lookups"], 1)
         self.assertLessEqual(never["slept"], 5000)
 
+    def test_the_wait_for_a_moved_tab_is_limited_in_time_not_in_tries(self):
+        """#1167: the lookup was asked 50 times, 100 ms apart, so a main thread that stalled made the wait longer than
+        5 s, and the bar could come after it. The limit is a deadline taken when the refusal comes, checked before each
+        new lookup: a timer that fires after it ends the wait, even when the tab has settled by then."""
+        late = self.cases["tab_settles_after_the_limit"]
+        self.assertEqual((late["shown"], late["lookups"], late["bars"]), (False, 1, []), late)
+        slowly = self.cases["tab_never_settles_slowly"]
+        self.assertEqual((slowly["shown"], slowly["lookups"], slowly["bars"]), (False, 5, []), slowly)
+
+    def test_a_refusal_queued_behind_another_looks_its_tab_up_when_its_turn_comes(self):
+        """#1167: a refusal that waited for the window's previous bar used the window it read before it waited."""
+        closed = self.cases["queued_tab_closed"]
+        self.assertEqual(closed["shown"], [True, False], closed)
+        self.assertEqual(closed["first"], [{"label": "That profile was not opened: protection", "closed": False}])
+        moved = self.cases["queued_tab_moved"]
+        self.assertEqual(moved["shown"], [True, True], moved)
+        self.assertEqual(moved["first"], [{"label": "That profile was not opened: protection", "closed": False}])
+        self.assertEqual(moved["second"], [{"label": "An agent uses this window", "closed": False}], moved)
+
+    def test_the_bar_left_is_the_last_refusals_whatever_the_lookups_take(self):
+        """#1167: the older refusal waited for its tab's new window while the newer one was shown at once, and then
+        replaced it. Refusals are shown in the order they came; an older one that never finds its window leaves the
+        newer one's bar."""
+        waits = self.cases["older_lookup_waits"]
+        self.assertEqual(waits["shown"], [True, True], waits)
+        self.assertEqual([b["label"] for b in waits["bars"] if not b["closed"]], ["An agent uses this window"], waits)
+        self.assertEqual(waits["bars"][-1]["label"], "An agent uses this window", "shown last")
+        never = self.cases["older_lookup_never_settles"]
+        self.assertEqual(never["shown"], [False, True], never)
+        self.assertEqual(never["bars"], [{"label": "An agent uses this window", "closed": False}], never)
+
+    def test_a_broken_bar_does_not_hold_back_the_next_refusal(self):
+        """#1167: the refusals of every window share one queue. A bar whose append fails, or never ends (a window
+        that goes away while the engine defines the bar's element), is not waited for past the time limit: a later
+        refusal in another window is still shown."""
+        for name, first in (("after_a_failed_bar", "error: the window went away"), ("after_a_bar_that_never_ends", "pending")):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["first"], first, case)
+                self.assertEqual(case["second"], True, case)
+                self.assertEqual(case["bars"], [{"label": "An agent uses this window", "closed": False}], case)
+
 
 class LinkMenuRefusalSourceTest(unittest.TestCase):
     """background.js and the bridge run only in the engine (tests/integration/test_routing.py, test_14c): what they
@@ -1181,8 +1223,10 @@ class LinkMenuRefusalSourceTest(unittest.TestCase):
 
     def test_the_bridge_takes_the_tabs_window_and_the_extensions_messages(self):
         bridge = ROUTING_PARENT.read_text(encoding="utf-8")
-        # null for a closed tab, undefined for one being moved: NulavioRouting.tabWindow tells them apart.
-        self.assertIn("routing.tabWindow(() => context.extension.tabManager.get(tabId, null))", bridge)
+        # null for a closed tab, undefined for one being moved: NulavioRouting.showRefusal tells them apart, and asks
+        # when the bar is about to be shown (#1167), not before its turn.
+        self.assertRegex(bridge, r"routing\.showRefusal\(\s*\(\) => context\.extension\.tabManager\.get\(tabId, null\),")
+        self.assertNotIn("tabWindow", bridge)
         self.assertIn("context.extension.localizeMessage(key)", bridge)
         self.assertNotIn("getMostRecentWindow", bridge, "never another window than the menu's")
         schema = json.loads(ROUTING_SCHEMA.read_text(encoding="utf-8"))
