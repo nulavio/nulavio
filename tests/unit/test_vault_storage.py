@@ -6566,6 +6566,58 @@ class EncryptedProfileTest(StorageCase):
                         profiles.unlock(prof, keyring=Keyring(str(tool))).lock()  # its own key still opens it
                         profiles.lock(prof)
 
+    def test_removing_the_computer_login_after_a_half_written_add_takes_each_key_back_once(self):
+        # #1339 review: the change saved next is the removal of the profile's own computer login (F), while the copy
+        # alone holds the orphan (E). The envelopes only the copy held were asked after F had left the vault in memory,
+        # so F (which vault.json held too) counted as one of them: its key was taken back twice, with a second keyring
+        # round trip, and logged as left twice. They are asked before the change now: F's key goes once, as a removed
+        # method's does, and E's once.
+        tool, refusing = refusing_secret_tool(self.tmp)
+        store = self.tmp / "keyring.json"
+        clears: list = []  # the envelope of each `secret-tool clear`
+        run = Keyring._run
+
+        def counted(keyring, argv, data=None):
+            if argv[0] == "clear":
+                clears.append(argv[argv.index("nulavio-envelope") + 1])
+            return run(keyring, argv, data)
+
+        with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
+            for n, via in enumerate(("helper", "command line")):
+                for used, left in ((tool, 0), (refusing, 1)):
+                    with self.subTest(via=via, keyring=used.name):
+                        store.unlink(missing_ok=True)
+                        prof, _ = self.encrypted_profile(name=f"gone-{n}-{used.name}", keyring=Keyring(str(tool)))
+                        own = json.loads(store.read_text())[0]["attrs"]["nulavio-envelope"]
+                        with self.removal_failing_at("vault.json"), self.assertRaises(OSError), \
+                                contextlib.redirect_stdout(io.StringIO()):  # fmt: skip
+                            self.adding_the_computer_login(prof, tool, via)
+                        orphan = next(i["attrs"]["nulavio-envelope"] for i in json.loads(store.read_text())
+                                      if i["attrs"]["nulavio-envelope"] != own)  # fmt: skip
+                        events, logged = self.keyring_left_events()
+                        clears.clear()
+                        with logged, mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(used))), \
+                                mock.patch.object(Keyring, "_run", counted), \
+                                contextlib.redirect_stdout(io.StringIO()), \
+                                contextlib.redirect_stderr(io.StringIO()):  # fmt: skip
+                            if via == "helper":
+                                request = {"op": "remove-method", "path": str(prof.path), "current": PASSWORD,
+                                           "envelope": own}  # fmt: skip
+                                answer = {"done": True, **({"keyring_left": "keyring-clear-failed"} if left else {})}
+                                self.assertEqual(vault_cli.api_request(request), answer)
+                            else:
+                                args = mock.Mock(vault_cmd="remove-method", password_stdin=True, path=str(prof.path),
+                                                 envelope=own)  # fmt: skip
+                                with mock.patch.object(vault_cli, "read_secret", return_value=PASSWORD):
+                                    self.assertEqual(vault_cli._change(args), 0)
+                        self.assertEqual(sorted(clears), sorted([own, orphan]))
+                        expected = [("vault.keyring-left", {"code": "keyring-clear-failed", "envelope": envelope})
+                                    for envelope in (own, orphan)]  # fmt: skip
+                        self.assertEqual(events, expected if left else [])
+                        self.assertEqual(len(json.loads(store.read_text())), 2 * left)
+                        self.assertEqual(sorted(m["method"] for m in profiles.status(prof)["methods"]),
+                                         ["password", "recovery-code"])  # fmt: skip
+
     def test_status_never_shows_a_copy_that_stood_in_for_a_key_file_cut_short(self):
         # #1048: a vault.json cut short fell back to any vault.json.bak, and `vault status` (the CLI and the helper's,
         # which the unlock page and the chooser read) listed another profile's methods under this profile's name.

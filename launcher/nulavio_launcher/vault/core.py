@@ -379,8 +379,9 @@ class Vault:
 
     def keyring_only_in_backup(self) -> list[str]:
         """The computer-login envelopes that vault.json.bak holds and this vault does not: what a save that failed
-        between its two writes left in the copy alone (add-keyring's, #1339). Asked before the next save, which writes
-        the copy again without them; their keyring items open nothing after it, and the caller takes them back.
+        between its two writes left in the copy alone (add-keyring's, #1339). Asked before the next change and its save,
+        which writes the copy again without them; their keyring items open nothing after it, and the caller takes them
+        back. Asked after a removal in memory, the removed method (which vault.json holds too) would be one of them.
 
         Only a copy of this profile, newer than this vault and whose MAC checks under its key, is read: one put there
         by hand, another profile's, an older one or one that does not parse gives nothing. Read once, under the
