@@ -55,7 +55,9 @@ export const PREF_START_PROFILE = "nulavio.profiles.startProfile";
 // On SelectableProfileService.launchInstance once Nulavio's lock check stands in front of it: the engine's own method.
 const GUARDED = Symbol.for("nulavio.profiles.launchGuard");
 // The engine's flag that brings a running profile's window forward (SelectableProfileService's COMMAND_LINE_ACTIVATE):
-// what its launchInstance sends a running instance when there are no addresses.
+// what its launchInstance sends a running instance when there are no addresses, and starts the engine with otherwise.
+// The Shell sends it itself for a profile's window (#1334), so an engine update checks that launchInstance still does
+// only this (docs/architecture/update-policy.md, Process).
 const ACTIVATE_FLAG = "profiles-activate";
 // A start of a profile is in flight from the moment its engine is started until a command line reaches that
 // directory's engine, or for this long at most (#1093): another launch of the same profile meanwhile does not start a
@@ -70,8 +72,8 @@ const START_POLL_MS = 250;
 // the send that finds such an engine (each launch's first one, as before #1093), and the sends made when no start is
 // in flight (a launch's caller reading the profile again after a wait that ended at the deadline), which go out
 // whatever the mark says: for an engine that never answers, three tabs moved there at once make three such sends, the
-// first two back to back. A send that fails at once or reaches the engine, or the engine's own launchInstance returning
-// at once, finds nothing there that does not answer, and ends the mark.
+// first two back to back. A send that fails at once or reaches the engine finds nothing there that does not answer, and
+// ends the mark.
 const STALL_FACTOR = 4;
 // The band's profile summary is rebuilt at least this often, even without a change notice.
 const BAND_CACHE_MS = 30000;
@@ -913,9 +915,10 @@ class NulavioProfilesClass {
   }
 
   /**
-   * Open (or bring to front) a profile's window. The engine first asks a
-   * running instance through its local remote service, so a profile never
-   * runs twice; otherwise it starts the binary with an argument list.
+   * Open (or bring to front) a profile's window. A running instance is asked
+   * first through the engine's local remote service, so a profile never runs
+   * twice; otherwise the binary is started with an argument list (sendOrStart,
+   * with the engine's activation flag, as its launchInstance does; #1334).
    *
    * Through the same check as the engine's menus (#launchChecked), whose one reading decides, and whose outcome is
    * the answer (#1062): "launched" only when the profile was started or reached. It read the profile's state itself
@@ -932,8 +935,7 @@ class NulavioProfilesClass {
       return { action: "current" };
     }
     refuseInAgentEngine();
-    const engines = this.#service.launchInstance[GUARDED] ?? this.#service.launchInstance;
-    const done = await this.#launchChecked(engines, profile, [], { panel: true });
+    const done = await this.#launchChecked(profile, [], { panel: true });
     if (done === "launched") {
       return { action: "launched" };
     }
@@ -959,9 +961,10 @@ class NulavioProfilesClass {
    * starts as the engine meant, except that the addresses it is sent carry the routed flag (#715): moving a tab to
    * a profile is the person's explicit choice, which ADR 0003's precedence puts before any rule, so the other
    * profile opens them and its rules do not send them back or ask; marked "explicit", its band does not credit them to
-   * a rule either. A protection left unsettled beside the profile is settled first, as the chooser does, or nothing is
-   * started (#settled, #1033). The state is read at each launch, from the
-   * profile's files, as switchTo() and routing read it. Of several addresses meant for a locked profile, the
+   * a rule either. Its window alone gets the engine's activation flag, as the engine's launchInstance sends it, but
+   * through sendOrStart, which holds only an engine it started (#1334). A protection left unsettled beside the profile
+   * is settled first, as the chooser does, or nothing is started (#settled, #1033). The state is read at each launch,
+   * from the profile's files, as switchTo() and routing read it. Of several addresses meant for a locked profile, the
    * unlock page carries the first. In an engine an agent drives, they start nothing (agent-window, as switchTo()).
    */
   guardLaunches() {
@@ -969,11 +972,10 @@ class NulavioProfilesClass {
     if (service.launchInstance?.[GUARDED]) {
       return;
     }
-    const engines = service.launchInstance;
     const guarded = (profile, urls) => {
-      this.#launchChecked(engines, profile, urls).catch(e => console.error("Nulavio profiles: launch", e));
+      this.#launchChecked(profile, urls).catch(e => console.error("Nulavio profiles: launch", e));
     };
-    guarded[GUARDED] = engines;
+    guarded[GUARDED] = service.launchInstance;
     service.launchInstance = guarded;
   }
 
@@ -1184,7 +1186,7 @@ class NulavioProfilesClass {
    * which fails with "locked" where the menus open the unlock page, and with the lock state's error when it cannot be
    * read. `again`: read anew after an engine taken for open did not answer.
    */
-  async #launchChecked(engines, profile, urls, { again = false, panel = false } = {}) {
+  async #launchChecked(profile, urls, { again = false, panel = false } = {}) {
     // In an engine an agent drives, these menus start no other profile and open no unlock page for one, as
     // switchTo() and openTemporary() refuse: the engine started would inherit the agent's environment.
     refuseInAgentEngine();
@@ -1216,33 +1218,18 @@ class NulavioProfilesClass {
       if (now?.path !== profile.path) {
         fail("not-found");
       }
-      if (!urls?.length && settled === "start" && !this.#starts.has(profile.path)) {
-        // Only its window: nothing for routing to look at. The engine's launchInstance asks a running instance first
-        // and starts the engine otherwise; the Shell cannot tell which it did, so this is held as a start in flight
-        // either way (#1093 review): a launch of the profile meanwhile waits for an engine to answer rather than start
-        // a second one. Its engine running already, the next launch is sent there at once, and that ends the hold.
-        // Its launchInstance sends to a running instance before it starts one, and that send blocks as the Shell's own
-        // do: one that returned at once met no engine that holds the name without answering, so a mark a slow send
-        // left there is over (#1093 review, round 2) and a launch meanwhile is sent to the engine at once.
-        this.#startHeld(profile.path, () => {
-          const began = ChromeUtils.now();
-          engines.call(this.#service, profile, urls);
-          if (ChromeUtils.now() - began <= START_POLL_MS) {
-            this.#stalled.delete(profile.path);
-          }
-        });
-        return "launched";
-      }
       // The engine's launchInstance with the routed flag in front of its "-new-tab <address>" pairs, as Nulavio's
       // own "Open link in profile" sends them (NulavioRouting.openIn): to the running instance through the remote
       // service, or to a new one started on the profile's folder with an argument list, no shell.
       // "explicit": the band of the other profile does not credit the tab to a rule there (#785 review).
-      // An open profile with a protection's files staged beside it is only reached through the remote service, as
-      // the engine's launchInstance tries first (its window alone: the engine's activation flag); if its engine is
-      // gone by then, it is settled again before anything starts (#1043 review).
-      // Its window alone goes this way too while a start of the profile is in flight, from here, from routing or
-      // through the engine's own launchInstance above: it waits for that engine to answer rather than start a second
-      // one (#1093).
+      // Its window alone (the menus' Profiles lists, the profile panel's "Open"): the engine's activation flag, which
+      // its launchInstance (Firefox 161.0.1) sends a running instance when there are no addresses, and otherwise
+      // starts the engine with, after "--profile <path>". Through sendOrStart, which knows which of the two it did
+      // (#1334): only a start is held as a start in flight, so a window brought forward holds nothing, and a profile
+      // closed after that starts again at its next launch. While a start of the profile is in flight it waits for that
+      // engine to answer rather than start a second one (#1093).
+      // An open profile with a protection's files staged beside it is only reached through the remote service; if its
+      // engine is gone by then, it is settled again before anything starts (#1043 review).
       const args = urls?.length
         ? [`--${lazy.ROUTED_FLAG}`, `--${lazy.ROUTE_BY_FLAG}`, "explicit", ...urls.flatMap(url => ["-new-tab", url])]
         : [`--${ACTIVATE_FLAG}`];
@@ -1252,7 +1239,7 @@ class NulavioProfilesClass {
       }
       // Nothing answered: an engine taken for open did not (it exited, or its remote service is not there), or a start
       // in flight ended without its engine answering. Read again before anything starts.
-      return this.#launchChecked(engines, profile, urls, { again: settled === "reuse", panel });
+      return this.#launchChecked(profile, urls, { again: settled === "reuse", panel });
     }
     if (settled === "reuse") {
       // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,

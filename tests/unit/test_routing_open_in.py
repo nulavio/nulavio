@@ -44,6 +44,8 @@ ROUTE_BY_FLAG = re.search(r'export const ROUTE_BY_FLAG = "([^"]+)";', ROUTER.rea
 EXPLICIT = [f"--{ROUTED_FLAG}", f"--{ROUTE_BY_FLAG}", "explicit"]
 LINK = ["-new-tab", "https://bank.example/page"]
 STARTED_EXPLICIT = ["--profile", "/profiles/other", *EXPLICIT, *LINK]
+# The menus' window alone, started by the Shell as Firefox 161.0.1's launchInstance starts it (#1334).
+STARTED_WINDOW = ["--profile", "/profiles/other", "--profiles-activate"]
 STARTED_BY_RULE = ["--profile", "/profiles/other", f"--{ROUTED_FLAG}", *LINK]
 HEIR = "/profiles/new"  # the new profile that got profile 2's id after it was deleted (#1105)
 
@@ -714,23 +716,25 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assert_one_start("menu_and_open_in", started, [("/profiles/other", [*EXPLICIT, *LINK])])
 
     def test_the_menus_window_waits_for_the_engine_being_started(self):
-        """Its window alone goes through the engine's own launchInstance, which would start a second engine: while
-        a start is in flight it is asked for through the remote service once that engine answers."""
+        """Its window alone, through the engine's own launchInstance, would start a second engine: while a start is in
+        flight it is asked for through the remote service once that engine answers."""
         self.assert_one_start("window_while_starting", [STARTED_EXPLICIT], [("/profiles/other", ["--profiles-activate"])])
 
     def test_open_link_in_profile_waits_for_the_engine_the_menus_window_starts(self):
-        """#1093 review: the menus' window alone starts the engine through its own launchInstance, which nothing
-        held as a start in flight, so "Open link in profile" meanwhile started a second engine."""
+        """#1093 review: the menus' window alone started the engine through its own launchInstance, which nothing
+        held as a start in flight, so "Open link in profile" meanwhile started a second engine. Since #1334 the Shell
+        starts it itself (the engine's activation flag), held as any start of its own."""
         case = self.cases["open_in_while_window_starts"]
-        self.assertEqual(case["launched"], [{"path": "/profiles/other", "urls": []}], case)
-        self.assertEqual((case["started"], case["started_at"]), ([], [0, 0]), case)
+        self.assertEqual(case["launched"], [], case)  # never the engine's own launchInstance
+        self.assertEqual((case["started"], case["started_at"]), ([STARTED_WINDOW], [1, 1]), case)
         self.assertEqual([(s["path"], s["args"]) for s in case["sent"]], [("/profiles/other", [*EXPLICIT, *LINK])], case)
         self.assertEqual((case["answers"][1], case["pages"], case["logged"]), ({"action": "delivered"}, [], []), case)
 
     def test_a_window_whose_engine_never_answers_holds_open_link_in_profile_until_the_deadline_only(self):
         case = self.cases["open_in_while_window_never_answers"]
-        self.assertEqual(case["started_at"], [0, 0, 1], case)  # after 14 s nothing more; after the 15 s deadline, one
-        self.assertEqual((case["started"], case["answers"][1]), ([STARTED_EXPLICIT], {"action": "started"}), case)
+        self.assertEqual(case["started_at"], [1, 1, 2], case)  # after 14 s still one; after the 15 s deadline, two
+        started = [STARTED_WINDOW, STARTED_EXPLICIT]
+        self.assertEqual((case["started"], case["answers"][1], case["launched"]), (started, {"action": "started"}, []), case)
         self.assertEqual((case["sent"], case["pages"], case["logged"]), ([], [], []), case)
 
     def test_an_engine_that_never_answers_holds_the_next_launch_until_the_deadline_only(self):

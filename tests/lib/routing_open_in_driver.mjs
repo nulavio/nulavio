@@ -96,7 +96,8 @@ const service = {
     }
   },
   // The engine's own launchInstance, under the Shell's check in front of it (NulavioProfiles.guardLaunches) once a
-  // case turns it on: the menus' way of starting a profile, beside routing's (#1093).
+  // case turns it on: the menus' way of starting a profile, beside routing's (#1093). Under the check, the Shell sends
+  // or starts every launch itself (a profile's window too since #1334), so this runs only if the check lets it through.
   // With no instance answering, it starts an engine on the profile: in the cases that say when that engine answers
   // (answersAfter), it does so as execProcess's.
   launchInstance(profile, urls) {
@@ -834,10 +835,10 @@ results.in_flight = {
   }),
   rule_and_open_in: await together({ running: false, answersAfter: 1 }, [ruleBank, openBank]),
   menu_and_open_in: await together({ running: false, answersAfter: 1 }, [moveTab, openBank]),
-  // The menus' "open its window" while "Open link in profile" is starting it: no second start through the engine's
-  // own launchInstance, the window is asked for once the engine answers.
+  // The menus' "open its window" while "Open link in profile" is starting it: no second start, the window is asked for
+  // once the engine answers.
   window_while_starting: await together({ running: false, answersAfter: 1 }, [openBank, profileWindow], { between: 0 }),
-  // #1093 review: the other way round. The menus' window starts the engine through its own launchInstance, and
+  // #1093 review: the other way round. The menus' window starts the engine (the Shell's own start since #1334), and
   // "Open link in profile" meanwhile waits for it; when that engine never answers, until the deadline only.
   open_in_while_window_starts: await together({ running: false, answersAfter: 1 }, [profileWindow, openBank], { between: 0 }),
   open_in_while_window_never_answers: await together({ running: false }, [profileWindow, openBank], {
