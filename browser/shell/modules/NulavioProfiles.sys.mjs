@@ -1180,6 +1180,14 @@ class NulavioProfilesClass {
       console.error("Nulavio profiles: lock state", e); // not started: it may be a locked one
     }
     if (state === "plain" || state === "unlocked") {
+      // The last wait before anything is sent or started: the profile is still the one this launch began with. Deleted
+      // meanwhile (as a launch that waited for a start in flight may find it, #1093 review), or its id given to a new
+      // profile elsewhere, nothing goes to its old directory, where the engine's --profile would make a new, empty
+      // profile outside the group. As routing reads it again (NulavioRouting, #reachable).
+      const now = await this.#service.getProfile(profile.id).catch(() => null);
+      if (now?.path !== profile.path) {
+        fail("not-found");
+      }
       if (!urls?.length && settled === "start" && !this.#starts.has(profile.path)) {
         // Only its window: nothing for routing to look at. The engine's launchInstance asks a running instance first
         // and starts the engine otherwise; the Shell cannot tell which it did, so this is held as a start in flight

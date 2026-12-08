@@ -28,13 +28,21 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // stalls (#1093 review): the engine started on the profile has taken its bus name and never answers, so every command
 // line sent to it holds the Shell until D-Bus's timeout (STALL_MS on the Shell's clock) and then fails; stalling: it
 // is up. blocked: the Shell's clock at each such send.
+// deletes (#1093 review): what the group's list says of the profile once the launches of a case have begun: null when
+// it is deleted meanwhile (its engine exited without answering, so its lock no longer kept it), or the directory of a
+// new profile that got its id; undefined, it stays. removed: true from then on.
 const STALL_MS = 25000;
 const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false, failMs: 0, stalls: false, stalling: false, blocked: [] };
 
 const service = {
   currentProfile: { id: "current" },
   isEnabled: true,
-  getProfile: async id => ({ id, path: PROFILE }),
+  getProfile: async id => {
+    if (!state.removed) {
+      return { id, path: PROFILE };
+    }
+    return state.deletes ? { id, path: state.deletes } : null;
+  },
   // The engine's own SelectableProfileService.launchInstance. With no instance answering, it starts an engine on the
   // profile (#1093): in the cases that say when that engine answers (answersAfter), it does so as execProcess's.
   launchInstance(profile, urls) {
@@ -316,7 +324,7 @@ function prepare(conditions) {
   }
   const { answersAfter = null, failMs = 0, stalls = false } = conditions;
   Object.assign(state, { driven, lock, running, exitOnSend, settle, unlockGone, answersAfter, booting: null, up: false });
-  Object.assign(state, { failMs, stalls, stalling: false, blocked: [] });
+  Object.assign(state, { failMs, stalls, stalling: false, blocked: [], deletes: conditions.deletes, removed: false });
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
@@ -406,6 +414,7 @@ async function together(conditions, launches, { steps = [1000], between = null }
     }
   }
   await tick(0);
+  state.removed = state.deletes !== undefined;
   const startedAt = [state.started.length];
   for (const ms of steps) {
     await tick(ms);
@@ -517,6 +526,13 @@ const cases = {
   moved_thrice_stalls: () => together({ running: false, stalls: true }, [moveTab, moveTab, moveTab], { steps: [200000] }),
   // A send that failed slowly on a loaded bus (300 ms, twice) while the engine starts: the second tab still waits for
   // that engine, and is sent there once it answers.
+  // #1093 review: the profile is deleted (or its id given to a new profile elsewhere) while the second tab waits for its
+  // first engine, which exited without answering. Read again at the deadline, nothing is started at the old directory,
+  // where the engine would make a new, empty profile.
+  moved_twice_deleted: () => together({ running: false, deletes: null }, [moveTab, moveTab], { steps: [16000] }),
+  moved_twice_heir: () => together({ running: false, deletes: "/profiles/new" }, [moveTab, moveTab], { steps: [16000] }),
+  switch_while_starting_deleted: () =>
+    together({ running: false, deletes: null }, [moveTab, switchTo], { between: 0, steps: [16000] }),
   moved_twice_slow_bus: () => together({ running: false, answersAfter: 2, failMs: 300 }, [moveTab, moveTab], { steps: [5000] }),
 };
 

@@ -416,6 +416,24 @@ class OneStartInFlightTest(unittest.TestCase):
         self.assertEqual(case["answers"], ["launched"] * 3, case)
         self.assertEqual((len(case["started"]), case["sent"], case["logged"]), (3, [], []), case)
 
+    def test_a_profile_deleted_while_a_launch_waits_is_not_started_again(self):
+        """#1093 review: a launch whose wait for a start ended without an answer read the profile again from the object
+        it began with, beside the old directory only. Deleted meanwhile (its engine had exited), or its id given to a
+        new profile elsewhere, it read as a closed plain profile and an engine was started on the old directory, which
+        the engine's --profile creates anew: an empty profile outside the group, and switchTo() said "launched"."""
+        for name in ("moved_twice_deleted", "moved_twice_heir"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+                self.assertEqual(case["started_at"], [1, 1], case)
+                self.assertEqual(case["answers"], ["launched", "launched"], case)  # the menus' launch: logged
+                self.assertEqual(len(case["logged"]), 1, case)
+                self.assertIn("not-found", case["logged"][0], case)
+        case = self.cases["switch_while_starting_deleted"]
+        self.assertEqual((case["started"], case["sent"]), ([["--profile", "/profiles/other", *self.MOVED]], []), case)
+        self.assertEqual(case["launched"], 0, case)  # nor through the engine's own launchInstance
+        self.assertEqual(case["answers"], ["launched", {"error": "not-found"}], case)
+
     def test_a_send_that_fails_slowly_does_not_end_the_wait(self):
         """A loaded bus: the sends fail after 300 ms while the engine starts. The second tab sends less often, still
         waits for that engine and is sent there once it answers; no second engine."""
