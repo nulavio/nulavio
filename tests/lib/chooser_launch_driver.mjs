@@ -695,10 +695,12 @@ const unproven = () => {
 
 // An unlock that settled a recovery code replacement left unfinished (#187): the step shows its note, and its "Open"
 // reads the lock state again. The volume is mounted now, so the profile's files read as unlocked.
-const settledReplacement = () => {
+// settled: what it answers of the replacement; unrecorded too: the change could not be recorded inside the profile.
+const settled = (recovery_code, unrecorded = false) => () => {
   state.lock = "unlocked";
-  return { recovery_code: "finished" };
+  return { recovery_code, ...(unrecorded ? { warning: "not-recorded" } : {}) };
 };
+const settledReplacement = settled("finished");
 // What the helper's `status` answers for a profile with another file system at its folder (#984): locked with nothing
 // else there, or unlocked with the volume under it; `other_mount` either way.
 const otherMount = locked => () => ({ encrypted: true, locked, other_mount: true, methods: [{ method: "password" }] });
@@ -729,6 +731,9 @@ const cases = {
   note_foreign: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = ["fuse.sshfs"]) }),
   // Its files read as plain by then (the protection removed meanwhile): not locked either, so no step to unlock it again.
   note_plain: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.lock = "plain") }),
+  // The note stays after that error, with what it says of the replacement and of its record (#1099 review): the
+  // replacement was settled all the same.
+  note_undone_unrecorded_unread: () => launch({ lock: "locked", unlock: settled("undone", true), reopen: () => (state.unreadable = true) }),
   // #1107: `status` says another file system is at the folder of a profile whose files read as locked: refused before
   // any secret is asked, alone at P or over the volume.
   locked_other_mount: () => launch({ lock: "locked", settle: otherMount(true) }),

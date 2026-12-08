@@ -1019,9 +1019,11 @@ class ChooserLaunchTest(unittest.TestCase):
             "back": True,
         }
         self.assertEqual(case["reopened"], [again], case)
+        # The error comes first in the step's status line and the note stays after it (#1099 review): the replacement
+        # was settled all the same, so never "unexpected", whose "Nothing was changed" would say it was not.
         unread = {
             "headline": "nulavio-chooser-unread-headline",
-            "status": "nulavio-chooser-unexpected",
+            "status": "nulavio-chooser-open-unread nulavio-chooser-recovery-finished",
             "level": "error",
             "password": False,
             "recovery": False,
@@ -1039,6 +1041,25 @@ class ChooserLaunchTest(unittest.TestCase):
         case = self.cases["note_plain"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
         self.assertEqual((case["reopened"], case["logged"]), ([unread], []), case)
+        # Whatever the note said, and its "not recorded" with its step to record the change, stay too.
+        case = self.cases["note_undone_unrecorded_unread"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
+        status = "nulavio-chooser-open-unread nulavio-chooser-recovery-undone nulavio-chooser-not-recorded"
+        self.assertEqual(case["reopened"], [{**unread, "status": status}], case)
+
+    def test_the_words_for_an_unread_lock_state_after_a_settled_replacement(self):
+        """#1099 review: the error that replaces a note's "Open" says the profile was not opened and why, in both
+        locales, and never that nothing was changed: the note after it says what the unlock settled."""
+        said = {"en-US": ("did not open it", "still unlocked"), "pt-BR": ("não o abriu", "ainda está desbloqueado")}
+        for locale, words in said.items():
+            with self.subTest(locale):
+                text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+                values = dict(line.split(" = ", 1) for line in text.splitlines() if line.startswith("nulavio-chooser-"))
+                message = values["nulavio-chooser-open-unread"]
+                for word in words:
+                    self.assertIn(word, message)
+                for unsaid in ("Nothing was changed", "Nada foi alterado"):
+                    self.assertNotIn(unsaid, message)
 
     def test_another_file_system_at_a_locked_profile_s_folder_is_refused_before_its_secret_is_asked(self):
         """#1107: a profile whose files read as locked, with another file system at its folder (SSHFS, a bind mount),

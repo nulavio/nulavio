@@ -63,7 +63,7 @@ const IDS = [
   "unlocking", "no-master-key", "wrong-password", "wrong-recovery", "recovery-malformed", "recovery-required",
   "keyring-unavailable", "unavailable-headline", "storage-missing", "gone-headline", "gone", "unread-headline", "unexpected",
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
-  "copy-guide", "guide-copied", "guide-copy-failed",
+  "open-unread", "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
   "staging-unproven-headline", "profile-folder-refused-headline", "other-mount-headline",
 ];
@@ -386,8 +386,9 @@ function unlockDialog(document, profile, state, texts) {
       // The note can be read for as long as it takes, and the profile locks itself again when nothing opens
       // it for two minutes: it is opened only if it is still unlocked, and unlocked again only if it is locked. A lock
       // state that cannot be read (a mount table that cannot be read or fills its bound, another file system at the
-      // folder: lockState) is not "locked" (#1099): said as an error, as beforeLaunch says it, with no step to unlock
-      // it again, and not started.
+      // folder: lockState) is not "locked" (#1099): said as an error, under beforeLaunch's headline for it, with no
+      // step to unlock it again, and not started. The note stays after it: the replacement was settled all the same,
+      // and "unexpected" ("Nothing was changed") in its place would say otherwise.
       const open = async () => {
         let now;
         try {
@@ -405,7 +406,7 @@ function unlockDialog(document, profile, state, texts) {
           submit.hidden = true;
           back.textContent = t("back");
           dialog.querySelector("#nulavio-unlock-headline").textContent = t("unread-headline");
-          say(t("unexpected"), "error");
+          say(`${t("open-unread")} ${t(note)}${unrecorded}`, "error");
           back.focus();
           return;
         }
