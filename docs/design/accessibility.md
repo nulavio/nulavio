@@ -36,9 +36,10 @@ text error with an octagon; colour is supplemental. Buttons preserve native
 disabled semantics, and pressed controls retain a check mark and outline. A
 button whose press is being handled (the look-alike warning's Continue, the new
 tab's layout card) is `aria-disabled="true"`, never disabled, so it keeps the
-keyboard focus; it is dimmed like a disabled one, with a busy cursor and no
-hover overlay, and `GrayText` in forced colours (#836, #1281). The dimming
-also fades its focus ring while the press is handled.
+keyboard focus; it has a busy cursor and no hover overlay, and is dimmed like a
+disabled one, except while it shows the focus ring: the dimming would take the
+light theme's ring to 1.95:1, so the ring stays at full contrast and turns
+dashed instead. `GrayText` in forced colours (#836, #1281).
 
 The rendered Track B gallery suite measures 1280/390 px in both themes, asserts
 focus outline, invalid border, equal primary/secondary radius, and no horizontal

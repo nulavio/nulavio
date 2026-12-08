@@ -310,8 +310,11 @@ pre.notice { min-inline-size: 0; max-inline-size: 100%; overflow-x: auto; }
 .button { min-height: 2.25rem; }
 .button:disabled { opacity: var(--nv-state-disabledOpacity); cursor: default; box-shadow: none; }
 /* Pending: a press is being handled (the look-alike warning's Continue, the new tab's layout card). The button is
-   aria-disabled, never disabled, so it keeps the keyboard focus (#836), and looks dimmed and busy (#1281). */
-.button[aria-disabled="true"] { opacity: var(--nv-state-disabledOpacity); cursor: progress; box-shadow: none; }
+   aria-disabled, never disabled, so it keeps the keyboard focus (#836), and looks busy (#1281): dimmed, unless it
+   shows the focus ring, which the dimming would fade below 3:1 (1.95:1 in light); that ring turns dashed instead
+   (accessibility.css). */
+.button[aria-disabled="true"] { cursor: progress; box-shadow: none; }
+.button[aria-disabled="true"]:not(:focus-visible) { opacity: var(--nv-state-disabledOpacity); }
 /* Destructive: critical text on the raised surface (pairs checked in tokens.json), plus the verb in words */
 .button--danger {
   --button-overlay: var(--nv-color-bg-canvas);

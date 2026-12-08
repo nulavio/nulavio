@@ -8,6 +8,8 @@
   outline: var(--nv-state-focusRingWidth) solid var(--nv-color-focus);
   outline-offset: var(--nv-state-focusRingOffset);
 }
+/* A pending button that has the focus keeps its ring at full contrast, dashed (components.css, #1281). */
+.button[aria-disabled="true"]:focus-visible { outline-style: dashed; }
 /* QA B-8: on an 18 px radio or checkbox a 2 px ring reads as thin; give it 3 px */
 input:is([type="radio"], [type="checkbox"]):focus-visible { outline-width: max(3px, var(--nv-state-focusRingWidth)); }
 /* A title that takes focus as a reading position (from a settings nav link, or when a first-run step comes):

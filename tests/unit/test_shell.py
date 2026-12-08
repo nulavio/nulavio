@@ -1688,10 +1688,18 @@ class PendingButtonLookTest(unittest.TestCase):
     def test_a_pending_button_is_dimmed_with_a_busy_cursor(self):
         rule = re.search(r'^\.button\[aria-disabled="true"\] \{([^}]*)\}', self.components, re.M)
         self.assertIsNotNone(rule, "no pending look in components.css")
-        body = rule.group(1)
-        self.assertIn("opacity: var(--nv-state-disabledOpacity);", body)
-        self.assertIn("cursor: progress;", body)
-        self.assertIn("box-shadow: none;", body)
+        self.assertIn("cursor: progress;", rule.group(1))
+        self.assertIn("box-shadow: none;", rule.group(1))
+        self.assertNotIn("opacity", rule.group(1), "the dimming would fade the focus ring too")
+        dimmed = re.search(r'^\.button\[aria-disabled="true"\]:not\(:focus-visible\) \{([^}]*)\}', self.components, re.M)
+        self.assertIsNotNone(dimmed, "a pending button without the focus ring is not dimmed")
+        self.assertIn("opacity: var(--nv-state-disabledOpacity);", dimmed.group(1))
+
+    def test_a_pending_button_with_the_focus_ring_keeps_it_at_full_contrast_and_dashed(self):
+        """The disabled opacity (0.45) would take the light theme's focus ring to 1.95:1 on the surface, below 3:1."""
+        layer = self.accessibility.index("@layer nv-accessibility {")
+        rule = self.accessibility.index('.button[aria-disabled="true"]:focus-visible { outline-style: dashed; }')
+        self.assertLess(layer, rule)
 
     def test_hover_and_press_overlays_skip_a_pending_button(self):
         for state in ("hover", "active"):
