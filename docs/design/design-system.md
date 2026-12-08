@@ -65,6 +65,7 @@ The minimum target is 24×24 CSS px (WCAG 2.5.8); `test_06` measures the real bu
 | Pressed | 12% (`state.pressedOverlay`), with the same contrast-preserving variant colour |
 | Focus | 2 px ring in `focus`, 2 px offset. Never removed |
 | Disabled | 45% opacity plus no hover |
+| Pending | `[aria-disabled=true]`, never disabled (it keeps the focus): busy cursor, no hover, 45% opacity; with the focus ring, full opacity and a dashed ring instead (the ring stays ≥ 3:1); `GrayText` in forced colours |
 | Selected (tab) | Raised surface + the **route mark** (16×2 px, `accent.default`, ≥ 3:1) |
 | Selected (toggle) | `[aria-pressed=true]`: `accent.tint` surface, `accent.default` edge and a ✓; a `Highlight` outline in forced colours |
 | Selected (address-bar result) | `accent.tint` under `text.primary` (≥ 4.5:1, URL and secondary text inherit it) + the 2 px `focus` ring in the row's gutter (≥ 3:1 on the panel) |
