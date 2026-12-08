@@ -389,7 +389,7 @@ class AI {
     for (const path of await IOUtils.getChildren(dir)) {
       const name = PathUtils.filename(path);
       if (!name.endsWith(".json")) {
-        continue;
+        continue; // also a request its bridge has not published yet (`<id>.tmp`, #838)
       }
       const id = name.slice(0, -5);
       if (!ID_RE.test(id) || this.#shown.has(id) || (await IOUtils.exists(PathUtils.join(dir, `${id}.seen`)))) {
@@ -407,6 +407,9 @@ class AI {
       if (await this.#placedByARun(path, body)) {
         continue; // the assistant's own task shows it, in its panel or its window (#onRunEvent)
       }
+      if (!(await IOUtils.exists(path))) {
+        continue; // the call that asked ended since the read, and its bridge removed it: no marker for it (#838)
+      }
       // First Nulavio window to see it takes it; the bridge then waits for the answer.
       if (!(await this.#claim(id))) {
         continue; // another Nulavio instance took it
@@ -422,11 +425,11 @@ class AI {
     }
   }
 
-  /** Remove a request's files, in the bridge's own order (registry._remove_request): the answer first and
-      once more at the end, then the bridge's acknowledgement of an answer it took (#1328). */
+  /** Remove a request's files, in the bridge's own order (registry._remove_request): one not published yet
+      (#838), the answer and once more at the end, then the bridge's acknowledgement of an answer it took (#1328). */
   async #forget(id) {
     const dir = this.#requestsDir();
-    for (const suffix of [".answer", ".json", ".seen", ".answer", ".taken"]) {
+    for (const suffix of [".tmp", ".answer", ".json", ".seen", ".answer", ".taken"]) {
       await IOUtils.remove(PathUtils.join(dir, `${id}${suffix}`), { ignoreAbsent: true }).catch(console.error);
     }
   }
@@ -541,8 +544,21 @@ class AI {
     return this.#assistant({ op: "allow-profile", allowed: Boolean(allowed) });
   }
 
-  assistantForget() {
-    return this.#assistant({ op: "forget" });
+  // The removal stops when the system keyring cannot confirm the API key is gone (#1324): before the agent is revoked
+  // or the settings are dropped. Its keyring codes are its own here (#1375): their words say the assistant was not
+  // removed and what to do, which the Vault's words for the same codes do not.
+  async assistantForget() {
+    try {
+      return await this.#assistant({ op: "forget" });
+    } catch (e) {
+      if (e?.code === "keyring-clear-failed") {
+        fail("forget-keyring-clear-failed");
+      }
+      if (e?.code === "keyring-unavailable") {
+        fail("forget-keyring-unavailable");
+      }
+      throw e;
+    }
   }
 
   /** The page the user may include now: the selected tab of `win`, as {tabId, url, title} (no text). */

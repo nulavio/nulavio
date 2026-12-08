@@ -893,6 +893,22 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
         self.assertEqual(case["dialogs"], [{"headline": "nulavio-chooser-staging-unproven-headline", "password": False}], case)
 
+    def test_a_folder_beside_a_refused_profile_folder_gets_the_notice_that_names_that_folder(self):
+        """#1192: the helper refuses a folder at the staging path when the profile's own folder is a file, a link or
+        another user's empty folder ("profile-folder-refused"). Moving the entry away is no fix there, so neither the
+        notice that says to move it away nor the one that says to try again in a moment: one of its own, which names
+        the profile's folder and the entry, each written out as the entry is (#1164)."""
+        case = self.cases["staged_folder_profile_folder_refused"]
+        self.assertEqual((case["answer"], case["helper"], case["reads"], case["staged"]), (False, ["status"], 0, True), case)
+        headline = "nulavio-chooser-profile-folder-refused-headline"
+        self.assertEqual(case["dialogs"], [{"headline": headline, "password": False}], case)
+        args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-profile-folder-refused"]
+        self.assertEqual(args, [{"entry": "/profiles/other.plaintext-migrating", "folder": "/profiles/other"}], case)
+        case = self.cases["staged_folder_profile_folder_refused_bidi"]
+        args = [f["args"] for f in case["formatted"] if f["id"] == "nulavio-chooser-profile-folder-refused"]
+        written = "/home/me/data\\u202eatad/other"
+        self.assertEqual(args, [{"entry": f"{written}.plaintext-migrating", "folder": written}], case)
+
     def test_a_bidi_control_in_the_entry_s_path_is_shown_written_out_never_as_a_live_control(self):
         """#1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), drawn as it is,
         draws the rest of the path, `.plaintext-migrating` too, reversed, and a person looks for another name. Both
@@ -912,7 +928,7 @@ class ChooserLaunchTest(unittest.TestCase):
         self.assertEqual(entries, ["/profiles/other.plaintext-migrating"], case)
         chooser = CHOOSER.read_text(encoding="utf-8")
         self.assertNotIn("useIsolating", chooser)
-        self.assertIn("{ entry: visiblePath(entry) }", chooser)
+        self.assertIn("{ entry: visiblePath(entry), folder: visiblePath(profile.path) }", chooser)
 
     def test_every_character_that_is_not_printable_in_the_entry_s_path_is_written_out_and_a_backslash_doubled(self):
         """#1310: past the bidi controls (#1164), a line feed, U+0085 and U+2029 (paragraph separators, which also end
@@ -964,6 +980,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "gone-headline": "gone",
             "staging-refused-headline": "staging-refused",
             "staging-unproven-headline": "staging-unproven",
+            "profile-folder-refused-headline": "profile-folder-refused",
         }
         shown = set()
         for name, case in self.cases.items():
@@ -1049,26 +1066,32 @@ class ChooserLaunchTest(unittest.TestCase):
         nothing was deleted and both were left; the steps (unmount first, move away and keep, try again; never
         unmounting alone, #1121 review) only for an entry that no interrupted protection left; for an interrupted one,
         move nothing and see the docs. The chooser's notice and the pages' error, in both locales."""
+        # #1163: unmounting comes before the move (a mount point cannot be renamed while mounted, EBUSY), the words
+        # promise no profile that opens ("try again", never "open the profile again"), and "both" no longer presumes a
+        # profile's folder that may not be there. No exception invites an undo on a guess: for an interrupted
+        # protection, or when the person does not know, move nothing.
         said = {
             "en-US": ("Nothing was deleted.", "was not recognized as this profile's files set aside by a protection, so "
-                      "Nulavio left both as they are.", "If no protection of this profile was interrupted, move ",
-                      " keep it, and ", "(if something is mounted there, unmount it first)."),
+                      "Nulavio left everything as it is.", "If no protection of this profile was interrupted, first unmount ",
+                      " if something is mounted on it; then move it away, keep it, and try again."),
             "pt-BR": ("Nada foi apagado.", "não foi reconhecido como o conjunto de arquivos deste perfil guardado à parte "
-                      "por uma proteção, então o Nulavio deixou os dois como estão.",
-                      "Se nenhuma proteção deste perfil foi interrompida, mova ", " guarde-o e ",
-                      "(se houver algo montado ali, desmonte-o antes)."),
+                      "por uma proteção, então o Nulavio deixou tudo como está.",
+                      "Se nenhuma proteção deste perfil foi interrompida, primeiro desmonte ",
+                      ", se houver algo montado nele; depois mova-o para outro lugar, guarde-o e tente de novo."),
         }  # fmt: skip
         interrupted = {
             "en-US": "If one was, or you do not know, move nothing and see \u201cAn interrupted protection\u201d in "
             "Nulavio's Vault documentation (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
-            "pt-BR": "Se uma foi, ou se você não sabe, não mova nada e veja \u201cAn interrupted protection\u201d na "
-            "documentação do Vault do Nulavio (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+            "pt-BR": "Se alguma foi interrompida, ou se você não sabe, não mova nada e veja \u201cAn interrupted "
+            "protection\u201d na documentação do Vault do Nulavio (https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
         }
         unsaid = {
             "en-US": ("place of the other", "which of the two", "compare", "or unmount it", "Nothing was changed",
-                      "can be used again", "is not this profile's files", "nulavio vault"),
+                      "can be used again", "is not this profile's files", "nulavio vault", "both", "unless",
+                      "open the profile again", "unmount it first)"),
             "pt-BR": ("no lugar da outra", "qual das duas", "compare", "ou desmonte-o", "Nada foi alterado",
-                      "pode ser usado de novo", "não é o conjunto", "nulavio vault"),
+                      "pode ser usado de novo", "não é o conjunto", "nulavio vault", "os dois", "a menos que",
+                      "abra o perfil de novo", "desmonte-o antes)"),
         }  # fmt: skip
         for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
             text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
@@ -1081,6 +1104,51 @@ class ChooserLaunchTest(unittest.TestCase):
                     for words in said[locale]:
                         self.assertIn(words, line)
                     self.assertTrue(line.endswith(interrupted[locale]), line)  # nothing after it: no retry promised
+                    for words in unsaid[locale]:
+                        self.assertNotIn(words, line)
+                    self.assertLess(line.index(said[locale][2]), line.index(said[locale][3]))  # unmount, then move
+
+    def test_the_words_for_a_refused_profile_folder_name_it_and_give_no_step_to_move_the_entry(self):
+        """#1192: a folder at the staging path refused because the profile's own folder is a file, a link or another
+        user's folder ("profile-folder-refused"). The chooser's notice (with both paths) and the pages' error (with
+        neither, as for the other codes), in both locales: they say that nothing was deleted, what is in place of the
+        profile's folder, that moving the entry does not fix it, and to move nothing and see the docs, which say to ask
+        for help. No step to move the entry away, unmount it or try again."""
+        said = {
+            "en-US": ("Nothing was deleted.", "a file, a link or a folder of another user's, which no protection leaves "
+                      "there", "was not taken for this profile's files set aside by a protection, and Nulavio left "
+                      "everything as it is.", "away does not fix ", ": move nothing, and see"),
+            "pt-BR": ("Nada foi apagado.", "um arquivo, um link ou uma pasta de outro usuário, o que nenhuma proteção "
+                      "deixa ali", "não foi tomado como o conjunto de arquivos deste perfil guardado à parte por uma "
+                      "proteção, e o Nulavio deixou tudo como está.", "para outro lugar não conserta ",
+                      ": não mova nada e veja"),
+        }  # fmt: skip
+        docs = {
+            "en-US": "see \u201cAn interrupted protection\u201d in Nulavio's Vault documentation "
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+            "pt-BR": "veja \u201cAn interrupted protection\u201d na documentação do Vault do Nulavio "
+            "(https://github.com/nulavio/nulavio/blob/main/docs/architecture/vault-and-unlock.md#an-interrupted-protection).",
+        }
+        unsaid = {
+            "en-US": ("keep it", "try again", "Try again", "If no protection", "unmount", "both", "nulavio vault"),
+            "pt-BR": ("guarde-o", "tente de novo", "Tente de novo", "Se nenhuma proteção", "desmonte", "os dois",
+                      "nulavio vault"),
+        }  # fmt: skip
+        for locale, folder in (("en-US", "en"), ("pt-BR", "pt_BR")):
+            text = (ROOT / "browser" / "shell" / "l10n" / locale / "nulavio" / "chooser.ftl").read_text(encoding="utf-8")
+            lines = text.splitlines()
+            notice = next(line for line in lines if line.startswith("nulavio-chooser-profile-folder-refused ="))
+            headline = next(line for line in lines if line.startswith("nulavio-chooser-profile-folder-refused-headline ="))
+            refused = next(line for line in lines if line.startswith("nulavio-chooser-staging-refused-headline ="))
+            self.assertEqual(headline.split(" = ", 1)[1], refused.split(" = ", 1)[1])  # "This profile was not opened"
+            self.assertIn("{ $entry }", notice)
+            self.assertIn("{ $folder }", notice)
+            page = json.loads((ROOT / "browser" / "shell" / "_locales" / folder / "messages.json").read_text(encoding="utf-8"))
+            for name, line in (("chooser", notice), ("pages", page["err_profile_folder_refused"]["message"])):
+                with self.subTest(locale, words=name):
+                    for words in said[locale]:
+                        self.assertIn(words, line)
+                    self.assertTrue(line.endswith(docs[locale]), line)
                     for words in unsaid[locale]:
                         self.assertNotIn(words, line)
 

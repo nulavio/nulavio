@@ -104,8 +104,12 @@ class Workspace:
     # Seconds a stopped engine whose connection had already closed gets before SIGTERM: an engine that quits by itself
     # (its last window closed, #640) drops its connection first and may still be writing its profile. The AI Workspace's
     # profile is the agent's, and its engine gets the 10 s of one asked to close; one of the user's profiles gets more
-    # (ProfileTarget, #1343).
+    # (ProfileTarget, #1343). A connection the Bridge's reader dropped because it refused a frame is not that (#1350).
     QUITTING_WAIT = 10.0
+    # Seconds after SIGTERM for an engine that still ran, whose connection the reader dropped (#1350): SIGTERM starts its
+    # clean quit. The AI Workspace's engine gets the 5 s every other SIGTERM gets; one of the user's profiles gets more
+    # (ProfileTarget).
+    TERM_QUIT_WAIT = 5.0
 
     def __init__(self, agent_id: str, *, disposable: bool = False, headless: bool = False, engine=None,
                  uploads: bool = False):  # fmt: skip
@@ -291,7 +295,8 @@ class Workspace:
         thread while Bridge.end closes the workspace) returns only once that one is over, the engine exited: the end of
         the session waits for it as long as the stop takes (up to 5 s for the answer to `browser.close`, 10 s, SIGTERM
         and 5 s, SIGKILL; for an engine of one of the user's profiles that quits by itself, QUITTING_WAIT in place of the
-        10 s), and one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
+        10 s; for one whose connection the reader refused, SIGTERM at once and TERM_QUIT_WAIT in place of the 5 s), and
+        one of the user's profiles is cleaned up only once its engine is gone (review 2 of #864).
         """
         with self._stop_lock:
             self._stop_engine(connection)
@@ -300,10 +305,13 @@ class Workspace:
         with self._engine_lock:
             bidi, process = self.bidi, self.process
             self.bidi, self.process = None, None
-        # Its published connection closed before this stop asked it anything: the engine is quitting by itself (#1343).
-        # Read before browser.close and ws.close below, which close it too; a start's own connection (`connection`) is
-        # to an engine still coming up.
-        quitting = bidi is not None and bidi.disconnected is True
+        # Its published connection closed before this stop asked it anything: the engine is quitting by itself (#1343),
+        # unless the Bridge's reader dropped it, refusing a frame the engine sent while it still runs (#1350). Read before
+        # browser.close and ws.close below, which close it too; a start's own connection (`connection`) is to an engine
+        # still coming up.
+        dropped = bidi is not None and bidi.disconnected is True
+        refused = dropped and bidi.refused is True
+        quitting = dropped and not refused
         if connection is not None:
             if bidi is None and process is not None:
                 bidi = connection
@@ -320,12 +328,16 @@ class Workspace:
                 # it ends at once, unless it has ended already (review of #864). One whose connection had closed gets
                 # QUITTING_WAIT, though browser.close could not be sent: an engine that quits by itself (its last window
                 # closed, #640) drops its connection first and may still be writing the profile (review 2 of #864,
-                # #1343).
-                process.wait(timeout=self.QUITTING_WAIT if quitting else 10 if bidi is not None else 0)
+                # #1343). One whose connection the reader refused still runs, and nothing could ask it to close: the
+                # wait would be for nothing, and it gets SIGTERM at once (#1350).
+                process.wait(timeout=self.QUITTING_WAIT if quitting else 10 if bidi is not None and not refused else 0)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 try:
-                    process.wait(timeout=5)
+                    # SIGTERM starts a clean quit of an engine that is not quitting yet (read in the Firefox 161.0 source,
+                    # not run): one whose connection the reader refused gets TERM_QUIT_WAIT for it (#1350). An engine
+                    # already quitting ignores it until the last step of its shutdown, and the rest keep 5 s.
+                    process.wait(timeout=self.TERM_QUIT_WAIT if refused else 5)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
@@ -376,6 +388,9 @@ class ProfileTarget(Workspace):
     # engine when one shutdown phase takes longer than toolkit.asyncshutdown.crash_timeout (60 s) and
     # crash_timeout_additional_wait (10 s), and Marionette's client waits 70 s for a quit for that reason (#1343).
     QUITTING_WAIT = 70.0
+    # One whose connection the reader refused gets SIGTERM at once, which starts the same clean quit, and the same time
+    # for it before SIGKILL (#1350). Either way the stop takes at most 75 s.
+    TERM_QUIT_WAIT = 70.0
 
     def __init__(self, agent_id: str, label: str, path: Path, *, downloads_dir: Path, headless: bool = False, engine=None):
         self.agent_id = agent_id
@@ -397,7 +412,11 @@ class ProfileTarget(Workspace):
         self.downloads_dir = downloads_dir
         self.uploads_dir = None
         self.wrote_prefs = False  # this target put its lines in the profile: stop() takes them out of prefs.js too
-        self.holding = False  # this target holds its protected profile's state lock (_held)
+        # The thread that holds this protected profile's state lock (_held), and the stops on other threads that run under
+        # it: that thread lets the lock go only once they are over (#1333). Both under _holding.
+        self._holder: int | None = None
+        self._borrowers = 0
+        self._holding = threading.Condition()
         self.vault_box = None  # check() found a Vault beside the profile: _before_launch() looks at its folder again
         self._stopping = threading.Lock()  # a failed start and the Bridge's shutdown can both try to stop this target
 
@@ -419,7 +438,7 @@ class ProfileTarget(Workspace):
         from one read of it, as `nulavio run` goes by it (#984, #1041): no volume there is a locked profile, and another
         file system there (SSHFS, say), alone or over or under the volume, is refused with its own code, never read as
         the open profile. The read is strict, as `nulavio run`'s: a mount table that cannot be read, or a P that cannot
-        be resolved (a link loop is a RuntimeError on Python 3.11 and 3.12), is refused, never taken for an answer
+        be resolved (a link loop is storage.UnresolvedFolder, a RuntimeError), is refused, never taken for an answer
         (#1050). Only that look is in the `try`: a TargetError is a RuntimeError too."""
         try:
             gocryptfs, other = box.mount_kinds(strict=True)
@@ -528,8 +547,12 @@ class ProfileTarget(Workspace):
 
         `stopping`: stop() holds it from before the engine exits until the temporary prefs are out of the profile,
         so the watcher, which sees the engine exit, locks the volume only after that (review of #826). A lock that
-        cannot be had does not keep the engine running there. Already held by this target (a start that failed
-        stops under it), it is not asked for again."""
+        cannot be had does not keep the engine running there. Already held by this thread (a start that failed stops
+        under it), it is not asked for again. Held by a start on another thread (the end of the session, Bridge.end,
+        stops the target while a start that gives up still holds it), the stop runs under that start's hold without
+        waiting for it, and the start lets the lock go only once that stop is over (#1333): the watcher never locks
+        the volume while the lines are being removed, and neither thread waits for the other to let go. A start on
+        another thread while a stop holds it waits for that stop, and gives up once the stop has closed the target."""
         from ..vault.storage import Container, StorageError
 
         box = Container(self.profile_dir)
@@ -541,19 +564,44 @@ class ProfileTarget(Workspace):
             if not stopping:
                 raise
             protected = False  # the engine is stopped all the same (reviews 2 and 3 of #826)
-        if self.holding or not protected:
+        if not protected:
             yield
             return
+        me = threading.get_ident()
         with contextlib.ExitStack() as held:
+            with self._holding:
+                deadline = time.monotonic() + 10.0
+                while not stopping and self._holder not in (None, me):
+                    if self._gone():
+                        raise Cancelled()  # the stop that holds it closed this target, or the session ended
+                    if time.monotonic() >= deadline:
+                        raise TargetError("profile-busy", self.label)
+                    self._holding.wait(0.2)
+                if self._holder == me:
+                    mine = False  # held by this thread already: its own hold lets it go
+                elif self._holder is not None:
+                    mine = None  # a stop under another thread's hold
+                    self._borrowers += 1
+                else:
+                    mine = False  # True once this hold has the lock
+                    try:
+                        held.enter_context(box._state_lock(wait=10.0))
+                    except StorageError:
+                        if not stopping:
+                            raise TargetError("profile-busy", self.label) from None
+                    else:
+                        self._holder, mine = me, True
             try:
-                held.enter_context(box._state_lock(wait=10.0))
-            except StorageError:
-                if not stopping:
-                    raise TargetError("profile-busy", self.label) from None
-            else:
-                self.holding = True
-                held.callback(setattr, self, "holding", False)
-            yield
+                yield
+            finally:
+                with self._holding:  # before the lock goes (ExitStack): the stops under this hold are over first
+                    if mine is None:
+                        self._borrowers -= 1
+                    elif mine:
+                        while self._borrowers:
+                            self._holding.wait()
+                        self._holder = None
+                    self._holding.notify_all()
 
     def stop(self) -> None:
         with self._stopping, self._held(stopping=True):

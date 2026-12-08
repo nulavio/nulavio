@@ -365,8 +365,21 @@ def _api(args) -> int:
 
 ASSISTANT_LIMIT = 512 * 1024  # a question plus the page's text
 
+# Removing the assistant stops when the system keyring cannot confirm its API key is gone (#1324), before the agent is
+# revoked or the settings are dropped. The answer keeps the keyring's code, which the Shell words, and says beside it
+# what happened and what the person can do (#1375), in the terms `nulavio vault` uses for a key left in the keyring.
+# Not "nothing was changed": a clear can remove the key and then fail on the look-up after it.
+FORGET_KEYRING = {
+    "keyring-clear-failed": "the assistant was not removed, and its settings were left as they were: the system "
+    "keyring did not confirm that the assistant's API key is gone (it may be locked, or not running in this session). "
+    "Unlock or start the system keyring, then try again",
+    "keyring-unavailable": "the assistant was not removed, and its settings were left as they were: the system "
+    "keyring is not available (secret-tool is missing, or the keyring did not answer in time). Make sure the system "
+    "keyring is installed and running, answer its unlock prompt if one is showing, then try again",
+}
 
-def _assistant_error(exc: BaseException) -> dict:
+
+def _assistant_error(exc: BaseException, op: object = None) -> dict:
     """The error answer for the browser: a stable code (and, from the provider, whether it was reached)."""
     from . import assistant
     from ..vault.core import VaultError
@@ -379,6 +392,10 @@ def _assistant_error(exc: BaseException) -> dict:
             result["status"] = exc.status
         return result
     if isinstance(exc, VaultError):  # the system keyring
+        if op == "forget" and exc.code in FORGET_KEYRING:
+            said = str(exc)  # secret-tool's own words in one printable line (providers.Keyring), or how the call ended
+            detail = FORGET_KEYRING[exc.code] + (f" (details: {said[:200]})" if said != exc.code else "")
+            return {"error": exc.code, "detail": detail}
         return {"error": exc.code}
     if isinstance(exc, registry.RegistryError):
         return {"error": "registry"}
@@ -415,7 +432,7 @@ def _assistant(args) -> int:
             raise assistant.AssistantError("bad-request")
         result = assistant.api_request(request)
     except (assistant.AssistantError, VaultError, registry.RegistryError, OSError) as exc:
-        result = _assistant_error(exc)
+        result = _assistant_error(exc, request.get("op") if isinstance(request, dict) else None)
     print(json.dumps(result))
     return 0
 

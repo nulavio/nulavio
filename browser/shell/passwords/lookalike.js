@@ -58,17 +58,30 @@ if (url && HOST.test(similar) && site) {
   button.hidden = note.hidden = why.hidden = !onward;
   // While the choice is being saved, "continue" is aria-disabled and a second press does nothing, but the button is
   // never disabled: a disabled button can lose the keyboard focus, and after a failed save the person would have to
-  // find it again (#836). It stays pending once saved, while the page goes on to the site.
+  // find it again (#836). It stays pending once saved, while the page goes on to the site (or back).
   let pending = false;
+  // Which press the answer in flight is for: a page shown again drops it.
+  let press = 0;
   const settle = () => {
     pending = false;
     button.removeAttribute("aria-disabled");
   };
+  // A page shown again from the back/forward cache (for a field in a frame, Forward after "continue" went back) comes
+  // back as it was left: pending, maybe still waiting for an answer. Continue is offered again, and that answer, when
+  // it comes, is dropped (#1281). Whether the engine keeps this page in the cache depends on what else of the Shell is
+  // open (#1281); a page loaded again instead starts with nothing pending anyway.
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) {
+      press++;
+      settle();
+    }
+  });
   button.addEventListener("click", async () => {
     if (pending) {
       return;
     }
     pending = true;
+    const mine = ++press;
     button.setAttribute("aria-disabled", "true");
     let answer;
     try {
@@ -78,6 +91,9 @@ if (url && HOST.test(similar) && site) {
       // Not remembered: do not open the site as if it were (the warning would silently differ next time). With no
       // page to go back to any more, only the real site is left, and the focus "continue" had goes to it.
       console.error("look-alike: could not remember the choice", e);
+      if (mine !== press) {
+        return;
+      }
       settle();
       const focused = document.activeElement === button;
       button.hidden = note.hidden = why.hidden = e?.message === "no-way-back";
@@ -86,6 +102,9 @@ if (url && HOST.test(similar) && site) {
       }
       announce(t("lookalikeDismissFailed"), "error");
       return;
+    }
+    if (mine !== press) {
+      return; // the page was shown again meanwhile: it neither goes on nor speaks for this press
     }
     if (answer?.dismissed !== true) {
       // Nothing remembered: the module no longer finds the pair shown (the saved logins changed meanwhile).

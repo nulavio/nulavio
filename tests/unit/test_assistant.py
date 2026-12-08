@@ -1320,6 +1320,56 @@ class ShellContextTest(unittest.TestCase):
         self.assertEqual(out["movedSelected"], "page-changed")
 
 
+# NulavioAI.assistantForget under Node, with the tools answering each removal with the error code the test gives
+# ("" for a removal that went through), as callTool does for an {"error": code} answer.
+SHELL_FORGET = """
+const codes = JSON.parse(process.argv[2]);
+const requests = [];
+const fakes = {
+  async callTool(argv, request) {
+    requests.push({ argv, op: request.op });
+    const code = codes[requests.length - 1];
+    if (code) {
+      throw Object.assign(new Error(code), { code });
+    }
+    return { forgotten: true };
+  },
+};
+globalThis.ChromeUtils = { defineESModuleGetters(lazy) { Object.assign(lazy, fakes); } };
+globalThis.Services = {
+  env: { get: () => "" },
+  prefs: { getStringPref: (_name, value) => value, getIntPref: (_name, value) => value },
+  dirsvc: { get: () => ({ path: "/profile" }) },
+};
+globalThis.Ci = { nsIFile: {} };
+const { NulavioAI: ai } = await import(process.argv[1]);
+const results = [];
+for (const _ of codes) {
+  results.push(await ai.assistantForget().then(answer => answer, e => e.code));
+}
+console.log(JSON.stringify({ results, requests }));
+"""
+
+
+@requires_node
+class ShellForgetKeyringTest(unittest.TestCase):
+    """#1375: a removal the system keyring refused (#1324) reaches the Settings pane with a code of the assistant's
+    removal, which has words that say the assistant was not removed and what to do; the Vault's words for the
+    keyring's codes say other things. Any other code goes on as it came."""
+
+    def test_the_keyring_codes_of_a_removal_become_the_removals_own(self):
+        module = (ROOT / "browser" / "shell" / "modules" / "NulavioAI.sys.mjs").as_uri()
+        codes = ["keyring-clear-failed", "keyring-unavailable", "registry", "helper-failed", ""]
+        done = subprocess.run(["node", "--input-type=module", "-e", SHELL_FORGET, module, json.dumps(codes)],
+                              capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
+        out = json.loads(done.stdout)
+        self.assertEqual(out["requests"], [{"argv": ["ai", "assistant"], "op": "forget"}] * len(codes))
+        self.assertEqual(
+            out["results"],
+            ["forget-keyring-clear-failed", "forget-keyring-unavailable", "registry", "helper-failed", {"forgotten": True}],
+        )
+
+
 # The panel itself (browser/shell/assistant/panel.js) on a fake DOM, with a fake browser whose item-list replies the
 # script can hold back: a reply the browser read before a Send reaches the panel after it (#739). PANEL_FAKES sets them
 # up; the scenarios that follow it import the panel.

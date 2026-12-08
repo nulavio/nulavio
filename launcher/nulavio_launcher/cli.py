@@ -164,8 +164,11 @@ def _refuse_other_mount(prof) -> None:
 
 
 def _refuse_unchecked(prof, exc: Exception, when: str = "") -> None:
-    """A look at P that could not be made: the mount table unreadable, or P unresolvable (#1042 review, #1050)."""
-    detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
+    """A look at P that could not be made: the mount table unreadable, or P unresolvable (#1042 review, #1050), a link
+    loop there included (storage.UnresolvedFolder, #1071)."""
+    from .vault.storage import check_detail
+
+    detail = check_detail(exc)
     _err(f"could not check the folder of protected profile '{prof.name}'{when} ({detail}); nothing was started")
 
 
@@ -321,7 +324,7 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
         # it: the engine gets a path, not the volume (vault-and-unlock.md, #1013, #1042 review).
         try:
             # A strict read: a mount table that cannot be read (ENOMEM) is not taken for a locked profile, P met as a
-            # link loop (RuntimeError from Path.resolve() on Python 3.11 and 3.12) is no traceback (round 2), and a P
+            # link loop (storage.UnresolvedFolder, on every Python: #1071) is no traceback (round 2), and a P
             # that cannot be resolved (its folder made unreachable after preparing: EACCES) is not looked up as given
             # (#1050).
             gocryptfs, other = box.mount_kinds(strict=True)
@@ -677,7 +680,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     report = _err
     if getattr(args, "ai_cmd", None) == "serve":
-        from .ai.log import log
+        from .ai.log import capture_uncaught, log
+
+        capture_uncaught()  # a traceback or a warning never waits for that pipe either, until the process ends (#1045)
 
         def report(message: str) -> None:  # a stderr pipe its client leaves unread: the line never waits for it (#1035)
             log(f"nulavio: {message}")

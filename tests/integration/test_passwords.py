@@ -377,6 +377,60 @@ class PasswordsTest(unittest.TestCase):
         self.assertTrue(harness.wait_until(self.on_warning, 10), f"no warning after Back: {self.m.current_url()}")
         self.assertEqual(self.warning_params(), {"url": self.fake + "/", "in": "frame"})
 
+    def test_01m_a_pending_continue_with_the_keyboard_focus_keeps_a_full_contrast_dashed_ring(self):
+        """#1281: Continue pressed from the keyboard is pending (aria-disabled) while its choice is saved, and keeps the
+        focus. While it shows the focus ring it is not dimmed, and the ring turns dashed with its colour and width;
+        without the focus it is dimmed with the disabled-state opacity. Computed by the engine, against the whole
+        cascade: test_shell only reads the rules. The save is held until the test ends, and then remembers nothing."""
+        url = self.focus_password(self.fake)
+        self.assertTrue(url.startswith(self.base + "passwords/lookalike.html"), url)
+        self.warning_ready()
+        hold = (
+            f"const p = {PASSWORDS}.NulavioPasswords;"
+            "p.dismissFor = () => new Promise(resolve => { p.heldDismiss = resolve; }); return true;"
+        )
+        release = (
+            f"const p = {PASSWORDS}.NulavioPasswords; p.heldDismiss?.({{ dismissed: false }});"
+            "delete p.heldDismiss; delete p.dismissFor; return true;"
+        )
+        self.addCleanup(chrome_async, self.m, release)  # test_02 and test_06 expect no pair before them
+        chrome_async(self.m, hold)
+
+        def press(key: str) -> None:
+            keys = [{"type": "keyDown", "value": key}, {"type": "keyUp", "value": key}]
+            self.m.send("WebDriver:PerformActions", {"actions": [{"type": "key", "id": "keys", "actions": keys}]})
+            self.m.send("WebDriver:ReleaseActions")
+
+        # The button's own opacity, the one it is seen with (its ancestors' too), its ring, and the token.
+        look = (
+            "const b = document.getElementById('continue'); const style = getComputedStyle(b); let seen = 1;"
+            "for (let e = b; e; e = e.parentElement) { seen *= Number(getComputedStyle(e).opacity); }"
+            "return { focused: document.activeElement === b, ring: b.matches(':focus-visible'),"
+            " pending: b.getAttribute('aria-disabled') === 'true', opacity: Number(style.opacity), seen,"
+            " outline: [style.outlineStyle, style.outlineColor, style.outlineWidth],"
+            " token: Number.parseFloat(style.getPropertyValue('--nv-state-disabledOpacity')) };"
+        )
+        self.assertEqual(self.m.execute("return document.activeElement.id;"), "go-real")
+        press("\ue004")  # Tab: from the real site's button to Continue, which shows the focus ring
+        before = self.m.execute(look)
+        self.assertEqual((before["focused"], before["ring"], before["pending"]), (True, True, False), before)
+        self.assertEqual(before["outline"][0], "solid", before)
+        self.assertNotEqual(before["outline"][2], "0px", before)
+        press("\ue007")  # Enter: the press, held while its choice is saved
+        pending = "return document.getElementById('continue').getAttribute('aria-disabled') === 'true';"
+        self.assertTrue(harness.wait_until(lambda: self.m.execute(pending), 10), "Continue is not pending")
+        ringed = self.m.execute(look)
+        self.assertEqual((ringed["focused"], ringed["ring"]), (True, True), ringed)
+        self.assertEqual((ringed["opacity"], ringed["seen"]), (1, 1), f"the focus ring is dimmed: {ringed}")
+        self.assertEqual(ringed["outline"], ["dashed", *before["outline"][1:]], ringed)
+        self.assertTrue(self.on_warning(), self.m.current_url())
+        # Still pending, without the focus (the real site's button has it again): dimmed, as a disabled button is.
+        self.m.execute("document.getElementById('go-real').focus();")
+        dimmed = self.m.execute(look)
+        self.assertEqual((dimmed["focused"], dimmed["ring"], dimmed["pending"]), (False, False, True), dimmed)
+        self.assertLess(dimmed["token"], 1, dimmed)  # else the two looks could not be told apart
+        self.assertAlmostEqual(dimmed["opacity"], dimmed["token"], places=3, msg=f"a pending Continue is not dimmed: {dimmed}")
+
     def test_02_lookalike_site_shows_the_warning_and_continue_is_remembered(self):
         url = self.focus_password(self.fake)
         self.assertTrue(url.startswith(self.base + "passwords/lookalike.html"), url)
@@ -507,14 +561,53 @@ class PasswordsTest(unittest.TestCase):
         self.assertTrue(url.startswith(self.base + "passwords/lookalike.html"), f"the warning did not come back: {url}")
 
     def open_private_window(self) -> str:
-        """A new private window, ready on its start page: the handle of its tab, which Marionette is now in."""
-        before = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - before, 20), "no private window")
-        private = (set(self.m.window_handles()) - before).pop()
+        """A new private window, ready on its start page: the handle of its tab, which Marionette is now in.
+        #873: the handle is that of the window OpenBrowserWindow returned, found by its browsing context, not any new
+        one (another tab can open meanwhile); and the window has finished its delayed start-up and the load of its
+        first page, which could otherwise replace the navigation that follows."""
+        target = chrome_async(
+            self.m,
+            "const topic = 'browser-delayed-startup-finished'; let seen; let timer;"
+            "const win = OpenBrowserWindow({private: true});"
+            "try {"
+            " if (!win.gBrowserInit?.delayedStartupFinished) {"
+            "  const started = await Promise.race(["
+            "   new Promise(resolve => {"
+            "    seen = subject => { if (subject === win) resolve(true); }; Services.obs.addObserver(seen, topic); }),"
+            "   new Promise(resolve => { timer = setTimeout(() => resolve(false), 20000); })]);"
+            "  if (!started) throw new Error('the private window never finished starting');"
+            " }"
+            " return String(win.browsingContext.id);"
+            "} finally { if (seen) Services.obs.removeObserver(seen, topic); clearTimeout(timer); }",
+        )
+
+        def find_window():
+            for handle in self.m.window_handles():
+                try:
+                    self.m.switch_to(handle)
+                    if self.m.chrome("return String(window.browsingContext.id) === arguments[0];", [target]):
+                        return handle
+                except MarionetteError as error:
+                    if "no such window" not in str(error):
+                        raise
+            return None
+
+        private = harness.wait_until(find_window, 20)
+        self.assertTrue(private, f"no handle for the private window {target}")
         self.m.switch_to(private)
-        ready = harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", 20)
-        self.assertTrue(ready, f"the private window did not start: {self.m.current_url()}")
+        ready = (
+            "return Boolean(window.gBrowserInit && gBrowserInit.delayedStartupFinished)"
+            " && gBrowser.selectedBrowser.currentURI?.spec === 'about:privatebrowsing'"
+            " && !gBrowser.selectedBrowser.webProgress.isLoadingDocument;"
+        )
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(ready), 20), "the private window never started")
+        is_private = (
+            "return ChromeUtils.importESModule('resource://gre/modules/PrivateBrowsingUtils.sys.mjs')"
+            ".PrivateBrowsingUtils.isWindowPrivate(window);"
+        )
+        self.assertTrue(self.m.chrome(is_private), "the window opened is not private")
+        # The handle is the window's tab on its start page, not another tab in it.
+        self.assertEqual(self.m.current_url(), "about:privatebrowsing")
         return private
 
     def end_private_browsing(self) -> bool | None:
