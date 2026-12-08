@@ -746,6 +746,8 @@ html[data-page="newtab"][data-stage] #layout-choice-settings { display: none; }
 .whatsnew__meta div { display: grid; gap: var(--nv-space-1); }
 .whatsnew__meta dt { font-size: var(--nv-type-caption-size); color: var(--nv-color-text-muted); }
 .whatsnew__meta dd { margin: 0; font-weight: var(--nv-font-weight-medium); font-variant-numeric: tabular-nums; }
+/* The channel is the record's own word ("alpha"); only what is drawn takes a capital, as a value under its label. */
+.whatsnew__channel { text-transform: capitalize; }
 .whatsnew__summary {
   margin: 0;
   max-width: 42rem;
@@ -756,15 +758,15 @@ html[data-page="newtab"][data-stage] #layout-choice-settings { display: none; }
 .whatsnew__body { display: grid; gap: var(--nv-space-7); padding-block: var(--nv-space-8) var(--nv-space-9); }
 /* A rule above every part but the first one shown: the header's own edge is that one's. */
 .whatsnew__part:not([hidden]) ~ .whatsnew__part { padding-top: var(--nv-space-7); border-top: 1px solid var(--whatsnew-rule); }
-.whatsnew__part ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--nv-space-5); }
+.whatsnew__part ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--nv-space-6); }
 .whatsnew__part li { display: grid; grid-template-columns: var(--whatsnew-kind) minmax(0, 1fr); column-gap: var(--nv-space-6); align-items: baseline; }
 /* The kind is always words; its colour only helps the eye follow the column. */
 .whatsnew__kind { font-size: var(--nv-type-label-size); font-weight: var(--nv-font-weight-semibold); color: var(--nv-color-text-secondary); }
-.whatsnew__text { max-width: 40rem; line-height: 1.6; overflow-wrap: anywhere; text-wrap: pretty; }
-[data-kind="new"] .whatsnew__kind { color: var(--nv-color-accent-default); }
-[data-kind="action"] .whatsnew__kind { color: var(--nv-color-text-primary); }
-[data-kind="breaking"] .whatsnew__kind { color: var(--nv-color-status-warning); }
-[data-kind="breaking"] .whatsnew__kind::before {
+.whatsnew__text { max-width: 40rem; line-height: var(--nv-font-lineHeight-normal); overflow-wrap: anywhere; text-wrap: pretty; }
+.whatsnew__part[data-kind="new"] .whatsnew__kind { color: var(--nv-color-accent-default); }
+.whatsnew__part[data-kind="action"] .whatsnew__kind { color: var(--nv-color-text-primary); }
+.whatsnew__part[data-kind="breaking"] .whatsnew__kind { color: var(--nv-color-status-warning); }
+.whatsnew__part[data-kind="breaking"] .whatsnew__kind::before {
   content: "";
   display: inline-block;
   inline-size: 1em;
@@ -774,7 +776,10 @@ html[data-page="newtab"][data-stage] #layout-choice-settings { display: none; }
   background-color: currentColor;
   mask: url("icon-warning.svg") center / contain no-repeat;
 }
-[data-kind="security"] .whatsnew__text { font-family: var(--nv-font-family-mono); font-size: var(--nv-type-code-size); }
+/* One mark for the part, on its first item: the words are on every line, and a mark on each made one
+   part read as so many alarms. The others keep the mark's room, so the words stay in one line down. */
+.whatsnew__part[data-kind="breaking"] li:not(:first-child) .whatsnew__kind::before { visibility: hidden; }
+.whatsnew__part[data-kind="security"] .whatsnew__text { font-family: var(--nv-font-family-mono); font-size: var(--nv-type-code-size); }
 .whatsnew__footer {
   display: grid;
   gap: var(--nv-space-5);
@@ -785,8 +790,14 @@ html[data-page="newtab"][data-stage] #layout-choice-settings { display: none; }
 .whatsnew__more { display: grid; gap: var(--nv-space-2); }
 .whatsnew__footer p { margin: 0; }
 @media (max-width: 48rem) {
-  .whatsnew__part ul { gap: var(--nv-space-6); }
   .whatsnew__part li { grid-template-columns: minmax(0, 1fr); row-gap: var(--nv-space-2); }
+  /* Above its item, a kind with no mark starts where the item's text starts. */
+  .whatsnew__part[data-kind="breaking"] li:not(:first-child) .whatsnew__kind::before { display: none; }
+}
+/* A window too narrow for the three fields side by side: one field a line, its label in a column. */
+@media (max-width: 30rem) {
+  .whatsnew__meta { display: grid; gap: var(--nv-space-2); inline-size: 100%; }
+  .whatsnew__meta div { grid-template-columns: 7rem minmax(0, 1fr); column-gap: var(--nv-space-4); align-items: baseline; }
 }
 /* More contrast, asked of the system or in Settings (lib/appearance.js): the rules take the text's colour. */
 @media (prefers-contrast: more) {
