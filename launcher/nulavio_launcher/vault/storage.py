@@ -223,11 +223,25 @@ def mounted_paths(*, strict: bool = False) -> set[str]:
     return {unescape_mount_field(fields[4]) for fields in (line.split(b" ") for line in lines) if len(fields) > 4}
 
 
-def mount_check_failed(name: str, exc: OSError | RuntimeError) -> StorageError:
+class MountCheckFailed(StorageError):
+    """mount_check_failed()'s error, "storage-failed". By its type the watcher tells a look at the mount table that
+    could not be read, which it makes again after its poll, from any other failure (#1059). `os_error`: whether that
+    look met an OSError (a RuntimeError is a link loop at P), and its errno; `spent`: how long the unmount it stopped
+    had run (profiles._unmount_unless_taken sets it)."""
+
+    os_error = False
+    errno: int | None = None
+    spent = 0.0
+
+
+def mount_check_failed(name: str, exc: OSError | RuntimeError) -> MountCheckFailed:
     """The storage error of a lock that could not read the mount table, or resolve the profile's folder (RuntimeError:
     a link loop, on Python 3.11 and 3.12), at one of its looks: never read as nothing mounted (#1050)."""
     detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
-    return StorageError("storage-failed", f"could not check whether profile '{name}' is mounted ({detail})")
+    failed = MountCheckFailed("storage-failed", f"could not check whether profile '{name}' is mounted ({detail})")
+    if isinstance(exc, OSError):
+        failed.os_error, failed.errno = True, exc.errno
+    return failed
 
 
 def _engine_in_bare(folder: int) -> bool:
