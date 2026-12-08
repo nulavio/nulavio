@@ -3076,6 +3076,189 @@ class AuditTest(Home):
                 self.assertTrue(result["isError"], result)
                 self.assertIn("the tab moved to", result["content"][0]["text"])
 
+    # Issue #837: _forms_settle let a held form go after its read of the agent record (_may_submit) with no check of the
+    # session after that read; a click's link was asked about, or refused, after its host was looked up with no look at
+    # the tab after that lookup.
+    def changed_in_submit_read(self, bridge, name: str, cancel: threading.Event, armed: list[int]):
+        """A patch of _may_submit that changes the session during its read number `armed[0]` (0 the first), after the
+        agent record was read: `name` "stop", "pause", "key" (a new key), "revoke" or "cancel". Disarms then."""
+        real_may_submit = tools.Bridge._may_submit
+        change = {
+            "stop": lambda: registry.set_stopped(True),
+            "pause": lambda: registry.pause(bridge.agent_id, True),
+            "key": lambda: registry.rotate_token(bridge.agent_id),
+            "revoke": lambda: registry.revoke(bridge.agent_id),
+            "cancel": cancel.set,
+        }[name]
+
+        def may_submit(self_):
+            allowed = real_may_submit(self_)
+            if armed:
+                if armed[0] == 0:
+                    armed.clear()
+                    change()
+                else:
+                    armed[0] -= 1
+            return allowed
+
+        return mock.patch.object(tools.Bridge, "_may_submit", may_submit)
+
+    def test_a_session_changed_while_the_permission_for_a_held_form_is_read_lets_nothing_go(self):
+        # A form held from an earlier action, settled with submit_forms allowed (the read is the last before the documents
+        # are opened) or after a question about it (the read after the answer, before it is sent); and a form the click
+        # itself made the page send: a stop, a pause, a new key, a revocation or a cancel during that read lets nothing
+        # go.
+        self.addCleanup(registry.set_stopped, False)
+        cases = (
+            # (what was done, held from before, grants, the read that changes the session)
+            ("An earlier action", 1, (("submit_forms", "allow"),), 0),
+            ("An earlier action", 1, (), 1),
+            ("The click", 0, (("submit_forms", "allow"),), 0),
+        )
+        for what, held, grants, read in cases:
+            for name, reason in (("stop", "stopped"), ("pause", "paused"), ("key", "key-replaced"), ("revoke", "revoked"),
+                                 ("cancel", None)):  # fmt: skip
+                with self.subTest(what=what, grants=grants, name=name):
+                    registry.set_stopped(False)
+                    approver = Approve("once")
+                    bridge, done, page = self.element_page("restricted", approver, {"connected": True}, held=held,
+                                                           grants=grants)  # fmt: skip
+                    bridge.key_sha256 = registry.get(bridge.agent_id)["token_sha256"]
+                    engine = bridge.bidi("t1")
+
+                    def command(method, *_a, done=done, page=page, **_k):
+                        done.append(method)
+                        if method == "input.performActions":
+                            page["held"] = 1  # the click made the page send a form, held
+                        return {}
+
+                    engine.command.side_effect = command
+                    cancel, armed = threading.Event(), [read]
+                    with self.changed_in_submit_read(bridge, name, cancel, armed):
+                        result = bridge.call("click", {"tab": "t1", "element": "e1"}, cancel)
+                    self.assertEqual(armed, [], done)  # that read came, and changed the session
+                    self.assertTrue(result["isError"], result)
+                    self.assertFalse({"open", "send", "drop"} & set(done), done)
+                    # Nothing was taken from the page (in the Bridge, a stop, a revocation or a new key also ends the
+                    # session's engines; this stand-in keeps the page).
+                    self.assertEqual(page["held"], 1)
+                    entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                    if reason is None:
+                        self.assertEqual(entry["outcome"], "error:cancelled")
+                        continue
+                    self.assertEqual((entry["decision"], entry["reason"]), ("deny", reason))
+                    self.assertIn(f"{what} was done; the form the page then tried to send was not sent.",
+                                  result["content"][0]["text"])  # fmt: skip
+
+    def test_a_session_changed_while_the_permission_is_read_before_documents_are_opened_lets_nothing_go(self):
+        # _forms_prepare, with submit_forms allowed: its read of the agent record (_may_submit) is the last before the
+        # documents already open stop holding, and opening them sends what they hold (a form a timer sent after
+        # _earlier_forms counted none). A stop, a pause, a new key, a revocation or a cancel during that read opens
+        # nothing, and nothing else is done.
+        self.addCleanup(registry.set_stopped, False)
+        prepare = tools.Bridge._forms_prepare
+        for name, reason in (("stop", "stopped"), ("pause", "paused"), ("key", "key-replaced"), ("revoke", "revoked"),
+                             ("cancel", None)):  # fmt: skip
+            for tool, args in (self.CLICK, ("type", {"tab": "t1", "element": "e1", "text": "q"})):
+                with self.subTest(name=name, tool=tool):
+                    registry.set_stopped(False)
+                    bridge, steps = self.acting("assisted", registry.Approver(), held=[0, 0])
+                    registry.grant(bridge.agent_id, "submit_forms", "allow")
+                    bridge.key_sha256 = registry.get(bridge.agent_id)["token_sha256"]
+                    cancel, armed = threading.Event(), []
+
+                    def prepares(self_, *a, armed=armed, **k):
+                        armed.append(0)  # the next read of the agent record is the one in _forms_prepare
+                        return prepare(self_, *a, **k)
+
+                    with (
+                        self.changed_in_submit_read(bridge, name, cancel, armed),
+                        mock.patch.object(tools.Bridge, "_forms_prepare", prepares),
+                    ):
+                        result = bridge.call(tool, args, cancel)
+                    self.assertEqual(armed, [], steps)  # that read came, and changed the session
+                    self.assertTrue(result["isError"], result)
+                    # Typing reads its field before the forms are settled; a click reads its element after.
+                    after = {"open", "scroll", "focus", self.INPUT} | ({"inspect"} if tool == "click" else set())
+                    self.assertFalse(after & set(steps), steps)
+                    entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                    if reason is None:
+                        self.assertEqual(entry["outcome"], "error:cancelled")
+                    else:
+                        self.assertEqual((entry["decision"], entry["reason"]), ("deny", reason))
+
+    def test_a_links_question_is_not_asked_for_a_tab_that_moved_while_its_host_was_looked_up(self):
+        # A click's own check of its link (require_url): the tab went to another site while the link's host was looked
+        # up on this computer (it is on it). The link is not asked about for the page the tab left, nothing is left "for
+        # this session", nothing is clicked, and the move is said. Both lookups: the one before navigate is decided, and
+        # the one made once a navigate blocked when the link was classified is allowed, or asked about and answered
+        # (the move then came while waiting for approval, as far as the call can tell).
+        address = tools.Bridge._address
+
+        def unblocked_meanwhile(mode: str):
+            def classify(self_, url, **kwargs):
+                target, resolved = address(self_, url, **kwargs)
+                if not resolved:
+                    registry.grant(self_.agent_id, "navigate", mode)
+                return target, resolved
+
+            return mock.patch.object(tools.Bridge, "_address", classify)
+
+        for lookup, grants, patched, answer, during, asked in (
+            ("before navigate", (), contextlib.nullcontext(), "session", tools.READING, []),
+            ("after navigate", (("navigate", "block"),), unblocked_meanwhile("allow"), "session", tools.READING, []),
+            ("after navigate's question", (("navigate", "block"),), unblocked_meanwhile("ask"), "once",
+             "while waiting for approval", [("navigate", "https://other.example")]),
+        ):  # fmt: skip
+            with self.subTest(lookup=lookup):
+                approver = Approve(answer)
+                bridge, done, _page = self.element_page(
+                    "restricted", approver, self.LINK,
+                    grants=(("interact", "allow"), ("local_resources", "ask"), *grants))  # fmt: skip
+                where, moving = self.moving_tab()
+                hosts: list[str] = []
+
+                # The look before the question looks the link's host up too, unless navigate is blocked then: the
+                # click's own lookup is the last one.
+                last = 2 if lookup == "before navigate" else 1
+
+                def resolves(name, where=where, hosts=hosts, last=last):
+                    hosts.append(name)
+                    if name == "other.example" and where["url"] == self.CART and hosts.count(name) == last:
+                        where["url"] = self.ELSEWHERE
+                    return name == "other.example"
+
+                with moving, patched, mock.patch.object(policy, "_resolves_locally", side_effect=resolves):
+                    result = bridge.call("click", {"tab": "t1", "element": "e1"})
+                self.assertEqual(where["url"], self.ELSEWHERE, hosts)  # the move came at that lookup
+                self.assertTrue(result["isError"], result)
+                self.assertIn(f"the tab moved to https://elsewhere.example {during}", result["content"][0]["text"])
+                self.assertEqual(approver.asked, asked)  # the link's local_resources is not asked about
+                self.assertEqual(registry.get(bridge.agent_id).get("session_grants", {}), {})
+                self.assertNotIn("input.performActions", done)
+
+    def test_a_link_looked_at_before_the_question_decides_nothing_for_a_tab_that_moved_during_its_lookup(self):
+        # The look before the question (_element_needs): the tab went to another site while the link's host was looked
+        # up (it is on this computer, and Restricted blocks local_resources). The old page's link is not refused; the
+        # move is said after the question, as for every other read the look makes.
+        approver = Approve("once")
+        bridge, done, _page = self.element_page("restricted", approver, self.LINK)
+        where, moving = self.moving_tab()
+
+        def resolves(name, where=where):
+            if name == "other.example":
+                where["url"] = self.ELSEWHERE
+            return name == "other.example"
+
+        with moving, mock.patch.object(policy, "_resolves_locally", side_effect=resolves):
+            result = bridge.call("click", {"tab": "t1", "element": "e1"})
+        self.assertTrue(result["isError"], result)
+        self.assertIn("the tab moved to", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("interact", "https://example.org")])
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertNotIn("local_resources", entry["capability"])
+        self.assertFalse({"inspect", "input.performActions"} & set(done), done)
+
     def test_a_call_refused_at_a_host_lookup_names_the_address_looked_up(self):
         # OpenCodeReview on #812: a call paused or cancelled while a host was looked up is refused there, before the
         # question that would have named the address: the activity record still names it, as on main.
