@@ -7264,6 +7264,42 @@ class DisconnectTest(Home):
             registry.answer_request(base.name, "once")
         self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
+    def test_a_killed_bridges_requests_are_not_listed_and_are_removed(self):
+        """#850: a bridge killed before its clean-up leaves its request files. Settings' overview does not list a
+        request whose time has passed, or one that cannot be read, and removes their files; one still waiting is
+        listed and kept. An expired one is removed only after a margin, while its bridge may still read an answer."""
+        folder = registry.requests_dir()
+
+        def write(request_id: str, expires: str | None, *extra: str, body: str | None = None) -> None:
+            data = {"id": request_id, "agent": "Codex", "capability": "interact"}
+            if expires is not None:
+                data["expires"] = expires
+            (folder / f"{request_id}.json").write_text(body if body is not None else json.dumps(data))
+            for suffix in extra:
+                (folder / f"{request_id}{suffix}").write_text("once" if suffix == ".answer" else "")
+
+        at = registry.now()
+
+        def stamp(seconds: int) -> str:
+            return (at + _dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+        write("1111111111111111", stamp(-600), ".seen", ".answer")  # long gone: a killed bridge's, taken and answered
+        write("2222222222222222", stamp(-1))  # just ended: its bridge may still be reading an answer
+        write("3333333333333333", stamp(110), ".seen")  # waiting for the person
+        write("4444444444444444", None, body="{not json")
+        write("5555555555555555", None)  # no time
+        write("6666666666666666", "soon")
+        write("7777777777777777", "2026-01-01T00:00:00")  # no zone: not one the bridge writes
+        (folder / "notes.json").write_text("{}")  # not a request's name
+        with mock.patch.object(registry, "now", return_value=at):
+            listed = registry.pending_requests()
+        self.assertEqual([request.get("id") for request in listed], ["3333333333333333"])
+        self.assertEqual(
+            sorted(path.name for path in folder.iterdir()),
+            ["2222222222222222.json", "3333333333333333.json", "3333333333333333.seen", "notes.json"],
+        )
+        self.assertEqual([r["id"] for r in ai_cli.api_request({"op": "overview"})["requests"]], ["3333333333333333"])
+
     def test_the_desktop_dialog_closes_when_the_call_is_cancelled(self):
         fake = self.home / "kdialog"
         pid_file = self.home / "kdialog.pid"
