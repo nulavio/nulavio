@@ -6511,7 +6511,13 @@ class WorkspaceTest(Home):
         if kind == "a socket":
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.addCleanup(listener.close)
-            listener.bind(str(user_js))
+            # Bound through a descriptor of its folder: a long $TMPDIR can make the whole path longer than AF_UNIX
+            # takes (as test_confine.listen, #961).
+            parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                listener.bind(f"/proc/self/fd/{parent}/user.js")
+            finally:
+                os.close(parent)
             return None
         os.mkfifo(user_js, 0o600)
 
