@@ -20,6 +20,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -8374,6 +8375,433 @@ class DisconnectTest(Home):
         made[0].stop.assert_called_once()  # never used: a disposable workspace's folder goes with it
         self.assertIsNone(bridge.workspace)
         self.assertEqual(list((paths.state_home() / "ai" / "local").glob("*.json")), [])  # nor its local-places file
+
+    # #864: an engine start still in progress when the session ends.
+
+    class FakeEngine:
+        """A launched engine that runs until it is asked to close (`close()`) or its process group gets a signal (the
+        test's os.killpg). wait() never sleeps: a wait the engine would outlast raises TimeoutExpired at once, as when
+        its time ran out. Each wait's timeout and each signal are kept."""
+
+        def __init__(self, pid: int):
+            self.pid = pid
+            self.returncode: int | None = None
+            self.waits: list[float | None] = []
+            self.signals: list[int] = []
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits.append(timeout)
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired("nulavio", timeout)
+            return self.returncode
+
+        def close(self) -> None:
+            self.returncode = 0
+
+    def engine_that_never_comes_up(
+        self, *, pause_in: str | None = None, connects: bool = False
+    ) -> tuple[list[FakeEngine], threading.Event, threading.Event]:
+        """The real Workspace.start, with a fake Nulavio engine (FakeEngine) whose automation endpoint never comes up:
+        each engine the start launches goes in the list returned. With `connects`, the endpoint and the Shell's check
+        of local addresses come up instead, for a connection the test gives (workspace.Bidi). With `pause_in` (a
+        function of the engine module the start calls), the start waits there until the release event is set; the
+        other event says it got there. No engine is run, and no signal is sent."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        launched: list[mock.Mock] = []
+        paused, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        fake = engine.Engine(path=Path("/fake/nulavio"), version="161.0", vendor="Nulavio")
+        stubs = {"find_engine": lambda: fake, "check_supported": lambda _e: None, "require_nulavio": lambda *_a, **_k: None}
+
+        def pausing(real):
+            def run(*args, **kwargs):
+                paused.set()
+                release.wait(10)
+                return real(*args, **kwargs)
+
+            return run
+
+        for name in ("find_engine", "check_supported", "require_nulavio", "launch_env"):
+            real = stubs.get(name) or getattr(engine, name)
+            self.enterContext(mock.patch.object(engine, name, pausing(real) if name == pause_in else real))
+
+        def popen(command, *_args, **_kwargs):
+            process = self.FakeEngine(4_000_000 + len(launched))
+            launched.append(process)
+            if connects:
+                profile_dir = Path(command[command.index("--profile") + 1])
+                (profile_dir / "WebDriverBiDiServer.json").write_text('{"ws_port": 9}')
+                (profile_dir / GUARD_READY).touch()
+            return process
+
+        def killpg(pid, sig):
+            process = next(p for p in launched if p.pid == pid)
+            process.signals.append(sig)
+            process.returncode = -sig
+
+        self.enterContext(mock.patch.object(workspace_mod.subprocess, "Popen", side_effect=popen))
+        self.enterContext(mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg))
+        return launched, paused, release
+
+    @staticmethod
+    def call_aside(bridge: tools.Bridge, name: str, arguments: dict, cancel=None) -> tuple[threading.Thread, list]:
+        """The call on a thread of its own, as the server's worker runs it: its result, or what it raised."""
+        results: list = []
+
+        def run():
+            try:
+                results.append(bridge.call(name, arguments, cancel))
+            except BaseException as exc:
+                results.append(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, results
+
+    def test_an_engine_start_still_waiting_when_the_bridge_ends_is_stopped_and_its_folder_removed(self):
+        """end() runs once the server's wait for the call is over, while the AI Workspace's engine is launched and its
+        start still waits for it to come up. That engine is stopped once, and the start gives up instead of waiting out
+        its 60 s on an engine that is gone (before, it read self.process, which close() had emptied, and failed). The
+        disposable workspace's folder goes."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up()
+        worker, results = self.call_aside(bridge, "tab_new", {})
+        self.assertTrue(wait_for(lambda: launched), "the engine was never launched")
+        workspace = bridge.workspace
+        ender = threading.Thread(target=bridge.end, daemon=True)  # the server's thread, after its wait
+        ender.start()
+        ender.join(5)
+        self.assertFalse(ender.is_alive())
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the start still waits for an engine the bridge stopped")
+        self.assertIsInstance(results[0], dict, results)
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual(len(launched), 1)
+        # Stopped once, and at once: nothing asked it to close, so it gets no 10 s to (review of #864).
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
+        self.assertIsNone(workspace.process)
+        self.assertIsNone(workspace.bidi)
+        self.assertFalse(workspace.dir.exists())
+        self.assertIsNone(bridge.workspace)
+
+    def test_an_engine_start_the_bridge_ends_before_its_launch_writes_and_launches_nothing(self):
+        """end()'s close() comes before the start writes the profile and launches the engine: close() found no engine
+        to stop and removed the disposable folder. The start launches none and writes nothing there (before, it wrote
+        the profile into a folder made again and launched an engine nothing stopped, for up to 60 s)."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, paused, release = self.engine_that_never_comes_up(pause_in="require_nulavio")
+        worker, results = self.call_aside(bridge, "tab_new", {})
+        self.assertTrue(paused.wait(5), "the start never began")
+        workspace = bridge.workspace
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the start went on after the bridge ended")
+        self.assertEqual(launched, [])
+        self.assertFalse(workspace.dir.exists(), "the start wrote into the folder close() removed")
+        self.assertTrue(results[0]["isError"], results)
+
+    def test_a_call_cancelled_while_its_engine_starts_stops_that_engine_and_keeps_the_workspace(self):
+        """The call's cancel (the client's, or the end of stdin, which comes before the server's wait) while the engine
+        starts: the start stops the engine it launched at once instead of waiting for it to come up. The workspace and
+        its folder stay the agent's until the session ends, as after a start that failed (#640)."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up()
+        cancel = threading.Event()
+        worker, results = self.call_aside(bridge, "tab_new", {}, cancel)
+        self.assertTrue(wait_for(lambda: launched), "the engine was never launched")
+        cancel.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the start still waits for the engine of a cancelled call")
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
+        workspace = bridge.workspace
+        self.assertIsNotNone(workspace)
+        self.assertIsNone(workspace.process)
+        self.assertTrue(workspace.dir.exists())
+        bridge.end()
+        self.assertFalse(workspace.dir.exists())
+
+    def test_the_end_of_stdin_while_an_engine_starts_stops_it_before_serve_returns(self):
+        """The client closes stdin while the call's engine starts: the start gives up at the cancel, the engine it
+        launched is stopped and the disposable folder removed before serve() returns, without the 30 s wait."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up()
+        server_in_r, server_in_w = os.pipe()
+        out = io.BytesIO()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+        thread.start()
+        writer = os.fdopen(server_in_w, "wb")
+        for message in (INIT, req(1, "tools/call", {"name": "tab_new", "arguments": {}})):
+            writer.write(json.dumps(message).encode() + b"\n")
+        writer.flush()
+        self.assertTrue(wait_for(lambda: launched), "the engine was never launched")
+        workspace = bridge.workspace
+        started = time.monotonic()
+        writer.close()  # the agent's client exits
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the server still waits for the engine start")
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(server._worker.is_alive())
+        self.assertEqual((launched[0].signals, launched[0].waits), ([signal.SIGTERM], [0, 5]))
+        self.assertIsNone(workspace.process)
+        self.assertFalse(workspace.dir.exists())
+        self.assertEqual([json.loads(line).get("id") for line in out.getvalue().splitlines()], [0])
+
+    def test_a_call_cancelled_once_its_engine_answers_asks_that_engine_to_close(self):
+        """The call is cancelled after the start made its connection and before it published it: the engine is asked to
+        close through that connection and gets the time to, as a stop does with a published one, and the connection
+        closes (review of #864)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        cancel = threading.Event()
+        connections: list[mock.Mock] = []
+
+        def connect(_port):
+            def command(method, _params, **_kwargs):
+                if method == "session.subscribe":
+                    cancel.set()  # the client's cancel comes while the start subscribes
+                elif method == "browser.close":
+                    launched[-1].close()
+                return {}
+
+            connection = mock.Mock(**{"command.side_effect": command})
+            connections.append(connection)
+            return connection
+
+        self.enterContext(mock.patch.object(workspace_mod, "Bidi", side_effect=connect))
+        worker, results = self.call_aside(bridge, "tab_new", {}, cancel)
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual(len(connections), 1)
+        self.assertEqual([c.args[0] for c in connections[0].command.call_args_list], ["session.subscribe", "browser.close"])
+        connections[0].ws.close.assert_called_once_with()
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertIsNone(bridge.workspace.process)
+        self.assertIsNone(bridge.workspace.bidi)
+        bridge.end()
+
+    def test_stopping_an_engine_gives_time_only_to_one_it_was_connected_to(self):
+        """stop_engine(): an engine with a connection is asked to close and gets 10 s; one without (still coming up) is
+        sent SIGTERM at once, and one that already ended is sent nothing (review of #864). One whose connection closed
+        already, which `browser.close` cannot reach, still gets the 10 s: an engine that quits by itself (its last
+        window closed, #640) drops its connection first and may still be writing the profile (review 2 of #864)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        for case, connection, returncode, expected in (
+            ("asked", "open", None, ([], [10])),
+            ("coming-up", None, None, ([signal.SIGTERM], [0, 5])),
+            ("ended", None, 1, ([], [0])),
+            ("disconnected", "closed", None, ([signal.SIGTERM], [10, 5])),
+        ):
+            with self.subTest(case):
+                ws = Workspace(f"ag-{case}", disposable=True, engine=mock.Mock())
+                self.addCleanup(shutil.rmtree, ws.dir, True)
+                engine = ws.process = self.FakeEngine(4_000_000)
+                engine.returncode = returncode
+                if connection == "open":
+                    ws.bidi = mock.Mock(**{"command.side_effect": lambda *_a, engine=engine, **_k: engine.close()})
+                elif connection == "closed":  # as Bidi.command does then: it raises before it sends anything
+                    ws.bidi = mock.Mock(disconnected=True, **{"command.side_effect": bidi_mod.BidiError("disconnected")})
+
+                def killpg(pid, sig, engine=engine):
+                    self.assertEqual(pid, engine.pid)
+                    engine.signals.append(sig)
+                    engine.returncode = -sig
+
+                connected = ws.bidi
+                with mock.patch.object(workspace_mod.os, "killpg", side_effect=killpg):
+                    ws.stop_engine()
+                self.assertEqual((engine.signals, engine.waits), expected)
+                self.assertIsNone(ws.process)
+                if connected is not None:
+                    connected.ws.close.assert_called_once_with()
+
+    def test_serve_waits_for_a_call_that_cleans_up_after_the_end(self):
+        """A call still running after the server's wait sees the end (Bridge.end) and cleans up what it started: serve()
+        waits for it a little longer (mcp.AFTER_END) before it returns and the process may exit."""
+
+        class Cleaning(FakeBridge):
+            def __init__(self):
+                super().__init__()
+                self.ended = threading.Event()
+                self.cleaned = threading.Event()
+
+            def call(self, name, arguments, cancel):
+                self.started.set()
+                self.ended.wait(10)  # a start that sees only the end, as one in a wait that does not watch the cancel
+                time.sleep(0.3)  # stops its engine and removes what it wrote
+                self.cleaned.set()
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+            def end(self):
+                super().end()
+                self.ended.set()
+
+        bridge = Cleaning()
+
+        class Leaving(io.BytesIO):
+            """The client closes stdin once the call is running, without waiting for its result."""
+
+            def readline(self, *args):
+                line = super().readline(*args)
+                if not line:
+                    bridge.started.wait(5)
+                return line
+
+        stdin = Leaving(b"".join(json.dumps(m).encode() + b"\n" for m in (INIT, req(1, "tools/call", {
+            "name": "session_state", "arguments": {}}))))  # fmt: skip
+        server = mcp.Server(bridge, stdin, io.BytesIO())
+        with mock.patch.object(mcp, "CALL_WAIT", 0.2):
+            server.serve()
+        self.assertTrue(bridge.closed)
+        self.assertTrue(bridge.cleaned.is_set(), "serve() returned while the call still cleaned up")
+        self.assertFalse(server._worker.is_alive())
+
+    def test_a_profile_whose_engine_start_the_bridge_ends_before_its_launch_keeps_no_lines(self):
+        """end()'s close() stops one of the user's profiles whose start has written its temporary lines and not yet
+        launched the engine: close() takes the lines out, and the start launches nothing (before, it launched an engine
+        in the profile and waited up to 60 s for it)."""
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
+        launched, paused, release = self.engine_that_never_comes_up(pause_in="launch_env")
+        self.enterContext(mock.patch.object(tools.Bridge, "require"))
+        results: list = []
+
+        def run():
+            try:
+                results.append(bridge._open_profile(registry.get(agent["id"]), "Trabalho", None, []))
+            except BaseException as exc:
+                results.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        self.assertTrue(paused.wait(5), "the start never wrote the profile")
+        self.assertEqual((folder / "user.js").read_text().count(TEMPORARY), 4)
+        bridge.end()
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "the start went on after the bridge ended")
+        self.assertIsInstance(results[0], tools.Cancelled, results)
+        self.assertEqual(launched, [])
+        self.assertFalse((folder / "user.js").exists())
+        self.assertEqual(bridge.profiles, {})
+
+    def slow_to_close(self, cancel: threading.Event, launched: list, while_closing: Callable[[], None]) -> None:
+        """Connections (workspace.Bidi) to an engine that comes up: the call's cancel comes while the start subscribes,
+        after its connection is made and before it is published, and the engine asked to close (`browser.close`) runs
+        `while_closing` on the start's thread before it exits."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        def connect(_port):
+            def command(method, _params, **_kwargs):
+                if method == "session.subscribe":
+                    cancel.set()
+                elif method == "browser.close":
+                    while_closing()
+                    launched[-1].close()
+                return {}
+
+            return mock.Mock(**{"command.side_effect": command})
+
+        self.enterContext(mock.patch.object(workspace_mod, "Bidi", side_effect=connect))
+
+    def test_the_end_waits_for_the_engine_a_start_that_gave_up_is_stopping(self):
+        """A call cancelled once its start made the engine's connection: the start asks that engine to close and waits
+        for it, with the engine its own, while end() closes the workspace on the server's thread. end() returns only
+        once that engine has exited (before, it found no engine to stop and returned at once, and serve() could return
+        5 s later while the engine still ran; review 2 of #864)."""
+        agent, _ = registry.add("ws", "other", "autonomous", disposable=True)
+        bridge = tools.Bridge(agent["id"], "s-1", approver=Approve("once"))
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        cancel = threading.Event()
+        exited_at_end: list = []
+
+        def end():
+            bridge.end()
+            exited_at_end.append(launched[0].returncode)
+
+        ender = threading.Thread(target=end, daemon=True)
+
+        def while_closing():
+            ender.start()  # the session ends while the engine closes
+            ender.join(0.5)
+
+        self.slow_to_close(cancel, launched, while_closing)
+        worker, results = self.call_aside(bridge, "tab_new", {}, cancel)
+        worker.join(5)
+        ender.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(ender.is_alive())
+        self.assertTrue(results[0]["isError"], results)
+        self.assertEqual(exited_at_end, [0], "end() returned while the engine was still being stopped")
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertIsNone(bridge.workspace)
+
+    def test_the_end_takes_out_a_profiles_lines_once_the_engine_a_start_that_gave_up_stops_has_exited(self):
+        """The same in one of the user's profiles: end()'s stop of the target waits for the engine the start is
+        stopping, then takes the temporary lines out (before, it found the engine still running, left the lines to it
+        and marked them taken out, so the start's own clean-up skipped them: they stayed in user.js and `nulavio run`
+        refused the profile until the next agent session there; review 2 of #864)."""
+        from nulavio_launcher import profile as profile_mod
+
+        agent, _ = registry.add("t", "other", "autonomous")
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        registry.set_profiles(agent["id"], [{"label": "Trabalho", "path": str(folder)}])
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        bridge.workspace = mock.Mock(bidi=mock.Mock(), process=None, downloads_dir=self.home / "downloads")
+        launched, _, _ = self.engine_that_never_comes_up(connects=True)
+        self.enterContext(mock.patch.object(tools.Bridge, "require"))
+        # The profile is in use while an engine the start launched runs.
+        self.enterContext(mock.patch.object(profile_mod.Profile, "running_pid", lambda _self, strict=False: next(
+            (p.pid for p in launched if p.returncode is None), None)))  # fmt: skip
+        cancel = bridge._cancel = threading.Event()
+        ender = threading.Thread(target=bridge.end, daemon=True)
+
+        def while_closing():
+            self.assertEqual((folder / "user.js").read_text().count(TEMPORARY), 4)
+            ender.start()
+            ender.join(0.5)
+
+        self.slow_to_close(cancel, launched, while_closing)
+        results: list = []
+
+        def run():
+            try:
+                results.append(bridge._open_profile(registry.get(agent["id"]), "Trabalho", None, []))
+            except BaseException as exc:
+                results.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(5)
+        ender.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(ender.is_alive())
+        self.assertIsInstance(results[0], tools.Cancelled, results)
+        self.assertEqual((launched[0].signals, launched[0].waits), ([], [10]))
+        self.assertFalse((folder / "user.js").exists(), "the temporary lines stayed in the profile")
+        self.assertEqual(bridge.profiles, {})
 
     # #1035: logs to a stderr pipe the client never reads.
 
