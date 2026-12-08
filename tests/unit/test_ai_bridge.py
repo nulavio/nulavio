@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import datetime as _dt
 import fcntl
 import hashlib
@@ -7070,7 +7071,11 @@ class AutonomyControlsTest(Home):
         other, _ = registry.add("o", "other", "assisted")
         self.assertTrue(registry.record_client(other["id"], "anything"))
 
-    def answer_when_seen(self, answer, delay=0.1):
+    @staticmethod
+    def answer_when_seen(answer, delay=0.1, said=None):
+        """Plays a Nulavio window: it takes the request, then the person answers; `said` gets what the page is told
+        ("answered", or the error it shows)."""
+
         def run():
             folder = registry.requests_dir()
             for _ in range(100):
@@ -7079,7 +7084,14 @@ class AutonomyControlsTest(Home):
                     request = pending[0]
                     request.with_suffix(".seen").touch()
                     time.sleep(delay)
-                    registry.answer_request(request.stem, answer)
+                    try:
+                        registry.answer_request(request.stem, answer)
+                    except registry.RegistryError as exc:
+                        result = str(exc)
+                    else:
+                        result = "answered"
+                    if said is not None:
+                        said.append(result)
                     return
                 time.sleep(0.05)
 
@@ -7088,13 +7100,17 @@ class AutonomyControlsTest(Home):
         return thread
 
     def test_browser_approver(self):
+        """#1328: the approver acknowledges the answer it uses (`<id>.taken`), and only then is the page told it was
+        answered; the acknowledgement goes with the request's other files."""
         agent, _ = registry.add("b", "other", "restricted")
         for answer in ("once", "session", "deny"):
-            thread = self.answer_when_seen(answer)
+            said: list[str] = []
+            thread = self.answer_when_seen(answer, said=said)
             approver = registry.BrowserApprover(fallback=Approve("deny"), notice=3, timeout=5, poll=0.05)
             self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", "https://example.org"), answer)
             thread.join()
-        self.assertEqual(list(registry.requests_dir().iterdir()), [])  # nothing left behind
+            self.assertEqual(said, ["answered"], answer)
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])  # nothing left behind, the acknowledgement neither
 
     def test_request_file_has_risk_place_and_expiry(self):
         """SB-01: the request page shows the risk tier, where the agent acts and when silence means no."""
@@ -7465,6 +7481,119 @@ class DisconnectTest(Home):
             registry.answer_request(base.name, "once")
         self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
+    def test_an_answer_read_as_the_call_is_cancelled_is_not_reported_as_answered(self):
+        """#1328 (#863, case 1): the person's answer and the cancel arrive together. The call is denied, and the page
+        is told the request is no longer waiting, not that it was answered."""
+        agent, _ = registry.add("c", "other", "restricted")
+        cancel = threading.Event()
+        real_write = registry.paths.write_private_file
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            if Path(path).suffix == ".answer":
+                cancel.set()  # the agent's client goes away as the answer lands
+
+        said: list[str] = []
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=5, timeout=30, poll=0.05)
+        with mock.patch.object(registry.paths, "write_private_file", write):
+            thread = AutonomyControlsTest.answer_when_seen("once", said=said)
+            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
+            thread.join(10)
+        self.assertEqual(said, ["no such request (expired?)"])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_removed_by_the_clean_up_before_it_was_taken_is_not_reported_as_answered(self):
+        """#1328: the call ended (its approver's clean-up ran) between the answer's writing and the look at its
+        request: no acknowledgement came, so the page is told the request is no longer waiting."""
+        base = registry.requests_dir() / "fedcba9876543210"
+        base.with_suffix(".json").write_text("{}")
+        real_write = registry.paths.write_private_file
+
+        def write(path, *args, **kwargs):
+            real_write(path, *args, **kwargs)
+            for suffix in (".answer", ".json", ".seen", ".answer", ".taken"):  # BrowserApprover.ask's finally
+                base.with_suffix(suffix).unlink(missing_ok=True)
+
+        with mock.patch.object(registry.paths, "write_private_file", write), self.assertRaises(registry.RegistryError):
+            registry.answer_request(base.name, "once")
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_no_bridge_took_in_time_is_withdrawn_and_never_used(self):
+        """#1328: an answer the approver did not take within answer_request()'s wait is withdrawn before the page is
+        told the request is no longer waiting, so an approver that looks later finds no answer and the call is not
+        allowed by it."""
+        agent, _ = registry.add("s", "other", "restricted")
+        said: list[str] = []
+        self.enterContext(mock.patch.object(registry, "ANSWER_WAIT", 0.3))
+        # The approver is held until the page's answer_request() is over, whenever it first sees the answer: that is
+        # the slow look, so the order does not depend on timing (#1340 review).
+        answered = threading.Event()
+        real_answer, real_take = registry.answer_request, registry._take
+
+        def answer_request(*args, **kwargs):
+            try:
+                return real_answer(*args, **kwargs)
+            finally:
+                answered.set()
+
+        def take(base):
+            answered.wait(10)
+            return real_take(base)
+
+        self.enterContext(mock.patch.object(registry, "answer_request", answer_request))
+        self.enterContext(mock.patch.object(registry, "_take", take))
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=5, timeout=1.5, poll=0.05)
+        thread = AutonomyControlsTest.answer_when_seen("once", delay=0.0, said=said)
+        self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "deny")
+        thread.join(10)
+        self.assertTrue(answered.is_set())
+        self.assertEqual(said, ["no such request (expired?)"])
+        self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_acknowledged_at_once_is_still_the_one_used(self):
+        """#1340 review: answer_request() may remove the acknowledgement the moment the rename makes it, before the
+        approver reads the answer; the approver reads through the file it opened before the rename, so the call
+        uses the answer the page was told was taken. If another answer replaced the file in between, nothing is
+        acknowledged and the call is denied."""
+        real_rename = os.rename
+        for case in ("acknowledged at once", "replaced before the rename"):
+            with self.subTest(case):
+                base = registry.requests_dir() / "0123456789abcdef"
+                registry.paths.write_private_file(base.with_suffix(".answer"), "once")
+
+                def rename(src, dst, case=case, base=base):
+                    if case == "replaced before the rename":
+                        registry.paths.write_private_file(base.with_suffix(".answer"), "session")
+                    real_rename(src, dst)
+                    if case == "acknowledged at once":
+                        Path(dst).unlink()  # answer_request() saw it and removed it
+
+                with mock.patch.object(registry.os, "rename", rename):
+                    value = registry._take(base)
+                self.assertEqual(value, "once" if case == "acknowledged at once" else "deny")
+                self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_that_cannot_be_opened_is_not_taken(self):
+        """#1340 recheck: an answer the approver cannot open (a link, too many open files) is denied without the
+        rename, so no acknowledgement is made and answer_request() withdraws it: the page says expired, not answered."""
+        base = registry.requests_dir() / "0123456789abcdee"
+        target = registry.requests_dir() / "elsewhere"
+        for case in ("a link", "too many open files"):
+            with self.subTest(case):
+                if case == "a link":
+                    target.write_text("session")
+                    base.with_suffix(".answer").symlink_to(target)
+                    opened = contextlib.nullcontext()
+                else:
+                    registry.paths.write_private_file(base.with_suffix(".answer"), "once")
+                    opened = mock.patch.object(registry.os, "open", side_effect=OSError(errno.EMFILE, "too many"))
+                with opened:
+                    self.assertEqual(registry._take(base), "deny")
+                self.assertTrue(base.with_suffix(".answer").is_symlink() or base.with_suffix(".answer").exists())
+                self.assertFalse(base.with_suffix(".taken").exists())
+                base.with_suffix(".answer").unlink()
+                target.unlink(missing_ok=True)
+
     def test_a_killed_bridges_requests_are_not_listed_and_are_removed(self):
         """#850: a bridge killed before its clean-up leaves its request files. Settings' overview does not list a
         request whose time has passed, or one that cannot be read, and removes their files; one still waiting is
@@ -7484,7 +7613,7 @@ class DisconnectTest(Home):
         def stamp(seconds: int) -> str:
             return (at + _dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
-        write("1111111111111111", stamp(-600), ".seen", ".answer")  # long gone: a killed bridge's, taken and answered
+        write("1111111111111111", stamp(-600), ".seen", ".answer", ".taken")  # long gone: a killed bridge's, answered
         write("2222222222222222", stamp(-1))  # just ended: its bridge may still be reading an answer
         write("3333333333333333", stamp(110), ".seen")  # waiting for the person
         write("4444444444444444", None, body="{not json")
@@ -7501,10 +7630,11 @@ class DisconnectTest(Home):
         )
         self.assertEqual([r["id"] for r in ai_cli.api_request({"op": "overview"})["requests"]], ["3333333333333333"])
 
-    def test_a_page_open_when_its_bridge_is_killed_can_answer_and_nothing_is_granted(self):
-        """#850, AI-T19's residual: a bridge killed while its request's page was open leaves the request taken and
-        still on disk. An answer there is written and reported as given, with no bridge to read it: it grants nothing,
-        and Settings' overview removes the files 30 s after the request's time, not before."""
+    def test_a_page_open_when_its_bridge_is_killed_is_not_told_answered_and_nothing_is_granted(self):
+        """#850, #1328: a bridge killed while its request's page was open leaves the request taken and still on disk.
+        An answer there finds no bridge to take it: after a short wait it is withdrawn and the page is told the request
+        is no longer waiting (shown as expired), not that it was answered. It grants nothing, and Settings' overview
+        removes the files 30 s after the request's time, not before."""
         folder = registry.requests_dir()
         at = registry.now()
         request_id = "8888888888888888"
@@ -7515,13 +7645,18 @@ class DisconnectTest(Home):
         (folder / f"{request_id}.json").write_text(json.dumps(body))
         (folder / f"{request_id}.seen").touch()  # the page was open when the bridge died
         before = json.dumps(registry.load(), sort_keys=True)
-        with mock.patch.object(registry, "grant_session", wraps=registry.grant_session) as grant:
-            ai_cli.api_request({"op": "answer", "id": request_id, "answer": "session"})
+        self.enterContext(mock.patch.object(registry, "ANSWER_WAIT", 0.3))
+        asked = json.dumps({"op": "answer", "id": request_id, "answer": "session"})
+        out = io.StringIO()
+        with mock.patch.object(registry, "grant_session", wraps=registry.grant_session) as grant, \
+                mock.patch.object(sys, "stdin", io.StringIO(asked)), contextlib.redirect_stdout(out):  # fmt: skip
+            self.assertEqual(ai_cli._api(None), 0)
+        # The tools' error the request page shows as expired (browser/shell/ai/request.js), never "answered".
+        self.assertEqual(json.loads(out.getvalue())["error"], "invalid")
         grant.assert_not_called()
         self.assertEqual(json.dumps(registry.load(), sort_keys=True), before)  # no grant for that agent, by any path
         self.assertFalse(registry.get(agent["id"]).get("session_grants"))
-        self.assertEqual((folder / f"{request_id}.answer").read_text(), "session")
-        names = [f"{request_id}.answer", f"{request_id}.json", f"{request_id}.seen"]
+        names = [f"{request_id}.json", f"{request_id}.seen"]  # the answer was withdrawn
         for seconds, listed, left in ((60, [request_id], names), (139, [], names), (141, [], [])):
             with mock.patch.object(registry, "now", return_value=at + _dt.timedelta(seconds=seconds)):
                 self.assertEqual([r.get("id") for r in registry.pending_requests()], listed, seconds)
@@ -7700,18 +7835,53 @@ class DisconnectTest(Home):
                 self.assertEqual((decision.allowed, decision.reason), (False, "cancelled"))
         self.assertNotIn("interact", registry.get(agent["id"]).get("session_grants", {}))
 
-    def test_an_answer_the_approver_took_is_not_reported_as_expired(self):
-        base = registry.requests_dir() / "fedcba9876543210"
-        base.with_suffix(".json").write_text("{}")
-        real_write = registry.paths.write_private_file
+    def test_an_answer_the_approver_took_is_reported_as_answered(self):
+        """#1328: the approver takes the answer at its first look (`<id>.taken`) and removes the request's files right
+        after: the page is still told it was answered, since the approver waits a moment for that to be seen."""
+        agent, _ = registry.add("t", "other", "restricted")
+        renamed: list[tuple[str, str]] = []
+        real_rename = os.rename
 
-        def write(path, *args, **kwargs):
-            real_write(path, *args, **kwargs)
-            for suffix in (".answer", ".json", ".seen", ".answer"):  # the approver read it at once (ask's finally)
-                base.with_suffix(suffix).unlink(missing_ok=True)
+        def rename(src, dst, *args, **kwargs):
+            if Path(src).parent == registry.requests_dir():
+                renamed.append((Path(src).suffix, Path(dst).suffix))
+            return real_rename(src, dst, *args, **kwargs)
 
-        with mock.patch.object(registry.paths, "write_private_file", write):
-            registry.answer_request(base.name, "once")  # the call went on with it: the page says it was answered
+        self.enterContext(mock.patch.object(registry.os, "rename", rename))
+        for answer in ("once", "session", "deny"):
+            with self.subTest(answer):
+                said: list[str] = []
+                renamed.clear()
+                thread = AutonomyControlsTest.answer_when_seen(answer, delay=0.0, said=said)
+                approver = registry.BrowserApprover(fallback=Approve("deny"), notice=5, timeout=30, poll=0.01)
+                self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), answer)
+                thread.join(10)
+                self.assertEqual(renamed, [(".answer", ".taken")])  # the answer taken and acknowledged, once
+                self.assertEqual(said, ["answered"])
+                self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_acknowledgement_no_one_sees_does_not_hold_the_call_long_or_stay(self):
+        """#1328: an answer the approver took whose acknowledgement nobody removes (the helper that wrote it was killed)
+        holds the call only for a moment, and the acknowledgement goes with the request's other files."""
+        agent, _ = registry.add("k", "other", "restricted")
+        self.enterContext(mock.patch.object(registry, "TAKEN_WAIT", 0.3))
+
+        def answer_alone():
+            for _ in range(200):
+                request = next(registry.requests_dir().glob("*.json"), None)
+                if request is not None:
+                    request.with_suffix(".seen").touch()
+                    registry.paths.write_private_file(request.with_suffix(".answer"), "once")  # no answer_request() waits
+                    return
+                time.sleep(0.02)
+
+        thread = threading.Thread(target=answer_alone, daemon=True)
+        thread.start()
+        approver = registry.BrowserApprover(fallback=Approve("deny"), notice=5, timeout=30, poll=0.05)
+        started = time.monotonic()
+        self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "once")
+        self.assertLess(time.monotonic() - started, 3)
+        thread.join(5)
         self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
     def test_a_question_closed_by_a_stop_a_pause_or_a_revocation_says_why(self):
