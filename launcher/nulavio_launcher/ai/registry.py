@@ -557,16 +557,39 @@ ACK_POLL = 0.02
 
 def _take(base: Path) -> str:
     """Take the person's answer for the call that asked, and acknowledge it (`<id>.taken`): the answer returned is
-    the one taken. Gone meanwhile (answer_request() withdrew it), it is a denial the page already says is over."""
-    taken = base.with_suffix(".taken")
+    the one taken. Gone meanwhile (answer_request() withdrew it), it is a denial the page already says is over.
+
+    The answer is opened before the rename and read through that descriptor (#1340 review): answer_request() may see
+    the acknowledgement and remove it as soon as it exists, so `<id>.taken` cannot be read by its name after the
+    rename. The descriptor must be the file the rename took; if another answer replaced it in between, nothing is
+    acknowledged and the call is denied."""
+    answer, taken = base.with_suffix(".answer"), base.with_suffix(".taken")
     try:
-        os.rename(base.with_suffix(".answer"), taken)
+        fd = os.open(answer, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except FileNotFoundError:
         return "deny"
-    try:
-        value = taken.read_text().strip()
     except OSError:
-        value = ""
+        fd = None
+    try:
+        before = os.fstat(fd) if fd is not None else None
+        try:
+            os.rename(answer, taken)
+        except FileNotFoundError:
+            return "deny"
+        try:
+            now = os.stat(taken, follow_symlinks=False)
+        except FileNotFoundError:
+            now = None  # answer_request() saw it and removed it already: the one the descriptor holds
+        if before is None or (now is not None and (now.st_dev, now.st_ino) != (before.st_dev, before.st_ino)):
+            value = ""
+        else:
+            try:
+                value = os.read(fd, 64).decode("ascii").strip()
+            except (OSError, UnicodeDecodeError):
+                value = ""
+    finally:
+        if fd is not None:
+            os.close(fd)
     if value not in ("once", "session", "deny"):
         taken.unlink(missing_ok=True)  # not an answer answer_request() writes: nothing is acknowledged
         return "deny"

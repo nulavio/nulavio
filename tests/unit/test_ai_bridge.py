@@ -7407,12 +7407,53 @@ class DisconnectTest(Home):
         agent, _ = registry.add("s", "other", "restricted")
         said: list[str] = []
         self.enterContext(mock.patch.object(registry, "ANSWER_WAIT", 0.3))
-        approver = registry.BrowserApprover(fallback=Approve("once"), notice=5, timeout=1.5, poll=1.0)  # a slow look
+        # The approver is held until the page's answer_request() is over, whenever it first sees the answer: that is
+        # the slow look, so the order does not depend on timing (#1340 review).
+        answered = threading.Event()
+        real_answer, real_take = registry.answer_request, registry._take
+
+        def answer_request(*args, **kwargs):
+            try:
+                return real_answer(*args, **kwargs)
+            finally:
+                answered.set()
+
+        def take(base):
+            answered.wait(10)
+            return real_take(base)
+
+        self.enterContext(mock.patch.object(registry, "answer_request", answer_request))
+        self.enterContext(mock.patch.object(registry, "_take", take))
+        approver = registry.BrowserApprover(fallback=Approve("once"), notice=5, timeout=1.5, poll=0.05)
         thread = AutonomyControlsTest.answer_when_seen("once", delay=0.0, said=said)
         self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None), "deny")
         thread.join(10)
+        self.assertTrue(answered.is_set())
         self.assertEqual(said, ["no such request (expired?)"])
         self.assertEqual(list(registry.requests_dir().iterdir()), [])
+
+    def test_an_answer_acknowledged_at_once_is_still_the_one_used(self):
+        """#1340 review: answer_request() may remove the acknowledgement the moment the rename makes it, before the
+        approver reads the answer; the approver reads through the file it opened before the rename, so the call
+        uses the answer the page was told was taken. If another answer replaced the file in between, nothing is
+        acknowledged and the call is denied."""
+        real_rename = os.rename
+        for case in ("acknowledged at once", "replaced before the rename"):
+            with self.subTest(case):
+                base = registry.requests_dir() / "0123456789abcdef"
+                registry.paths.write_private_file(base.with_suffix(".answer"), "once")
+
+                def rename(src, dst, case=case, base=base):
+                    if case == "replaced before the rename":
+                        registry.paths.write_private_file(base.with_suffix(".answer"), "session")
+                    real_rename(src, dst)
+                    if case == "acknowledged at once":
+                        Path(dst).unlink()  # answer_request() saw it and removed it
+
+                with mock.patch.object(registry.os, "rename", rename):
+                    value = registry._take(base)
+                self.assertEqual(value, "once" if case == "acknowledged at once" else "deny")
+                self.assertEqual(list(registry.requests_dir().iterdir()), [])
 
     def test_a_killed_bridges_requests_are_not_listed_and_are_removed(self):
         """#850: a bridge killed before its clean-up leaves its request files. Settings' overview does not list a
