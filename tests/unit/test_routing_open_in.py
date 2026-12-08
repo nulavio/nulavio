@@ -368,8 +368,9 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
 
     def test_a_profile_deleted_while_a_failed_settle_ran_is_gone_not_migrating(self):
         """#1062 (#1066 review, round 3): deleted, or its id given to a new profile, while the helper's `status` ran, and
-        `status` failed: settledForLaunch() answers null, and openIn failed with "migrating" (the protection could not
-        be settled) for a profile that is gone. The profile is read again on that refusal too: "invalid-profile"."""
+        `status` failed: settledForLaunch() refused it (it answered null then, and "migrating" or the helper's staging
+        code since #1186), and openIn failed with "migrating" (the protection could not be settled) for a profile that
+        is gone. The profile is read again on that refusal too: "invalid-profile"."""
         for name in ("staged_deleted_refused", "staged_id_reused_refused"):
             with self.subTest(name):
                 case = self.cases[name]

@@ -660,7 +660,8 @@ Object.assign(results, {
   staged_deleted_finished: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), finished()) }),
   staged_open_exits_deleted: await openIn(2, bank, { staged: true, settle: deleted, engine: "running", running: false, exitOnSend: true }),
   // #1062 (#1066 review, round 3): deleted, or its id given to a new profile, while `status` ran, and `status` failed:
-  // settledForLaunch() answers null, and that is no reason to say "migrating" for a profile that is gone.
+  // settledForLaunch() answers a refusal ("migrating", or since #1186 the helper's staging code), and that is no reason
+  // to say it for a profile that is gone.
   staged_deleted_refused: await openIn(2, bank, { staged: true, settle: () => (profiles.delete(2), refused()) }),
   staged_id_reused_refused: await openIn(2, bank, { staged: true, settle: () => (profiles.set(2, { id: 2, path: "/profiles/new" }), refused()) }),
   // The group's list cannot be read after that refusal: nothing confirms the profile is gone, and it stays "migrating".
