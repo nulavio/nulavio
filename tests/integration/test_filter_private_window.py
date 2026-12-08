@@ -91,14 +91,18 @@ if (!welcome || welcome.hidden || !document.getElementById("firstrun-skip")?.che
 }
 const note = document.getElementById("firstrun-filter-private");
 const card = welcome.getBoundingClientRect();
-const top = selector => document.querySelector(selector).getBoundingClientRect().top - card.top;
+// Rounded to 0.1 px: a card whose own place changes must not differ in the last bits of a subtraction.
+const round = value => Math.round(value * 10) / 10;
+const top = selector => round(document.querySelector(selector).getBoundingClientRect().top - card.top);
 return {
   row: Boolean(document.querySelector("#firstrun-facts [data-fact=filter]")),
   shown: !note.hidden && note.checkVisibility({visibilityProperty: true}),
   room: note.checkVisibility(),
   said: document.getElementById("firstrun-welcome-filter-now").textContent,
   tops: {
-    facts: top("#firstrun-facts"), hint: top('#firstrun-welcome [data-i18n="footerLimits"]'), card: [card.width, card.height],
+    facts: top("#firstrun-facts"),
+    hint: top('#firstrun-welcome [data-i18n="footerLimits"]'),
+    card: [round(card.width), round(card.height)],
   },
 };
 """
