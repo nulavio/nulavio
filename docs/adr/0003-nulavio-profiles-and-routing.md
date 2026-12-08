@@ -66,7 +66,9 @@ browser.nulavioProfiles (experiment API, built-in Shell only; logic in browser/s
   options() -> {templates: [{id, avatar, color}], colors, avatars}
   create({name, templateId?, avatar?, color?}) -> id      // not launched
   update(id, {name?, avatar?, color?})
-  switchTo(id) -> {action: "current"|"launched"}          // SelectableProfileService.launchInstance
+  switchTo(id) -> {action: "current"|"launched"}          // SelectableProfileService.launchInstance, through the
+                                                          // menus' check; "launched" only when started or reached,
+                                                          // else fails: locked, migrating, staging-refused, not-found
   remove(id)                                              // refuses the current one and running ones (engine lock)
   openManager() ; openCurrentPage("edit"|"delete")        // upstream pages
   avatarSvg(avatar, ink)                                   // the engine's icon for extension pages
