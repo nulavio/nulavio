@@ -7605,7 +7605,7 @@ class DisconnectTest(Home):
 
         def write(path, *args, **kwargs):
             real_write(path, *args, **kwargs)
-            for suffix in (".answer", ".json", ".seen", ".answer", ".taken"):  # BrowserApprover.ask's finally
+            for suffix in (".tmp", ".answer", ".json", ".seen", ".answer", ".taken"):  # BrowserApprover.ask's finally
                 base.with_suffix(suffix).unlink(missing_ok=True)
 
         with mock.patch.object(registry.paths, "write_private_file", write), self.assertRaises(registry.RegistryError):
