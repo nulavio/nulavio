@@ -3,15 +3,20 @@
 What is a setting of the assistant and the agents is in the "Assistente e IA" pane; granting an agent its
 permissions, connecting one and the activity record stay the Shell's own page. Every change goes through
 NulavioAI, which refuses changes asked from a window an agent drives. The tests use the real Nulavio tools for
-the stop and for a provider without a key; a key is only ever handed to the module's entry replaced by the test
-(no keyring is involved here: tests/integration/test_assistant_ui.py covers the key with a stand-in keyring).
+the stop and for a provider without a key; a key is only ever handed to the module's entry replaced by the test.
+The tools still reach the keyring: removing the assistant clears its key there first and stops when that fails
+(#1324). So they get the stand-in secret-tool of tests/lib/fake_keyring.py, as tests/integration/test_assistant_ui.py
+does, never the system's, and the removal is checked to leave that keyring empty.
 """
 
 from __future__ import annotations
 
+import json
+import sys
 import unittest
 
 import harness
+from fake_keyring import FAKE_SECRET_TOOL
 from marionette import MarionetteError
 
 DOC = "const d = gBrowser.selectedBrowser.contentDocument; const w = gBrowser.selectedBrowser.contentWindow;"
@@ -62,6 +67,13 @@ class SettingsAssistantTest(unittest.TestCase):
     def setUp(self):
         self.session = harness.GeckoProfileSession(name="Pessoal")
         self.addCleanup(self.session.cleanup)
+        # The tools the engine starts use this stand-in, and nothing of the system's keyring (#1371).
+        tool = self.session.tmp / "secret-tool"
+        tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
+        tool.chmod(0o700)
+        self.keyring = self.session.tmp / "keyring.json"
+        self.session.env["NULAVIO_SECRET_TOOL"] = str(tool)
+        self.session.env["NV_FAKE_KEYRING"] = str(self.keyring)
         self.m = self.session.start()
         self.pane = self.m.chrome(
             'return Services.prefs.getBoolPref("browser.preferences.aiControls", false) ? "ai" : "nulavioAssistant";'
@@ -161,6 +173,10 @@ class SettingsAssistantTest(unittest.TestCase):
         gone = self.seen(lambda n: "Nenhum provedor ainda." in (n["assistant"] or "") and not n["forget"])
         self.assertFalse(self.state()["configured"])
         self.assertEqual((gone["model"], gone["url"]), ("", ""))
+        # The removal went through the keyring and left no item there. The stand-in writes its file only on a store
+        # or a clear, and nothing before the removal stores or clears anything here.
+        self.assertTrue(self.keyring.exists(), "removing the assistant never asked the keyring to clear its key")
+        self.assertEqual(json.loads(self.keyring.read_text()), [])
 
     def test_03_a_window_an_agent_drives_shows_no_control(self):
         # As the module answers in an agent's own window (the bridge sets that; a test cannot start one here).
