@@ -916,6 +916,15 @@ class NulavioProfilesClass {
    * Open (or bring to front) a profile's window. The engine first asks a
    * running instance through its local remote service, so a profile never
    * runs twice; otherwise it starts the binary with an argument list.
+   *
+   * Through the same check as the engine's menus (#launchChecked), whose one reading decides, and whose outcome is
+   * the answer (#1062): "launched" only when the profile was started or reached. It read the profile's state itself
+   * first and the menus' check read it again, so a profile that locked in between got the unlock page while this
+   * answered "launched", and a staged profile whose lock names a live process was refused as "locked" (or with the lock
+   * state's own error) where that check refuses it ("migrating"). Fails with "locked" where the menus would open the
+   * unlock page (the panel and Settings say it, and the unlock page shows its methods again), "migrating" or
+   * "staging-refused" for a protection it cannot settle (#1033, #1069), "not-found" when the profile was deleted, or
+   * its id given to another, while it was read; with the lock state's own error when that cannot be read.
    */
   async switchTo(id) {
     const profile = await this.#profile(id);
@@ -923,22 +932,22 @@ class NulavioProfilesClass {
       return { action: "current" };
     }
     refuseInAgentEngine();
-    // Before the lock state, as the guarded launch does (#1033 review): a protection stopped after its key file was
-    // written reads as locked until `status` undoes it, and one that cannot be settled now is said, not started.
-    // A file or a link there is no protection's: said as such, for the person to move it away (#1069).
-    if (!(await this.#settled(profile))) {
-      fail(this.#stagingRefused(profile) ? "staging-refused" : "migrating");
+    const engines = this.#service.launchInstance[GUARDED] ?? this.#service.launchInstance;
+    const done = await this.#launchChecked(engines, profile, [], { panel: true });
+    if (done === "launched") {
+      return { action: "launched" };
     }
-    if ((await lazy.profileLockState(profile.path)) === "locked") {
+    // Nothing was started or reached. Each code by name, so that what this module throws stays readable here.
+    if (done === "locked") {
       fail("locked"); // its files are encrypted until the user unlocks it
     }
-    const engines = this.#service.launchInstance[GUARDED];
-    if (!engines) {
-      this.#service.launchInstance(profile, []);
-    } else if (!(await this.#launchChecked(engines, profile, []))) {
-      fail("migrating"); // refused at the launch (a protection began meanwhile): nothing was started
+    if (done === "not-found") {
+      fail("not-found");
     }
-    return { action: "launched" };
+    if (done === "staging-refused") {
+      fail("staging-refused"); // a file or a link where a protection stages its files: said to be moved away (#1069)
+    }
+    fail("migrating"); // a protection it cannot settle now (#1033), or a lock that names a live process (#1043)
   }
 
   /**
@@ -1169,25 +1178,33 @@ class NulavioProfilesClass {
     record.end();
   }
 
-  /** Whether something was done: a profile started or reached, or its unlock page opened; false when refused. */
-  async #launchChecked(engines, profile, urls, again = false) {
+  /**
+   * What was done (#1062): "launched" (the profile started or reached), "unlock" (its unlock page opened), or the code
+   * of the refusal ("migrating", "staging-refused", "not-found", and "locked" for the panel). `panel`: for switchTo(),
+   * which fails with "locked" where the menus open the unlock page, and with the lock state's error when it cannot be
+   * read. `again`: read anew after an engine taken for open did not answer.
+   */
+  async #launchChecked(engines, profile, urls, { again = false, panel = false } = {}) {
     // In an engine an agent drives, these menus start no other profile and open no unlock page for one, as
     // switchTo() and openTemporary() refuse: the engine started would inherit the agent's environment.
     refuseInAgentEngine();
     // Before the lock state, as the chooser does: a protection that finishes while that is read is still seen.
     const settled = await this.#settled(profile);
     if (!settled) {
-      return false;
+      // A file or a link there is no protection's: said as such, for the person to move it away (#1069).
+      return this.#refusal(profile, this.#stagingRefused(profile) ? "staging-refused" : "migrating");
     }
     if (again && settled === "reuse") {
       // Its engine did not answer and its lock still names a live process: nothing is started beside it.
       console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
-      return false;
+      return this.#refusal(profile, "migrating");
     }
     let state = null;
+    let unread = null;
     try {
       state = await lazy.profileLockState(profile.path);
     } catch (e) {
+      unread = e;
       console.error("Nulavio profiles: lock state", e); // not started: it may be a locked one
     }
     if (state === "plain" || state === "unlocked") {
@@ -1214,7 +1231,7 @@ class NulavioProfilesClass {
             this.#stalled.delete(profile.path);
           }
         });
-        return true;
+        return "launched";
       }
       // The engine's launchInstance with the routed flag in front of its "-new-tab <address>" pairs, as Nulavio's
       // own "Open link in profile" sends them (NulavioRouting.openIn): to the running instance through the remote
@@ -1231,18 +1248,26 @@ class NulavioProfilesClass {
         : [`--${ACTIVATE_FLAG}`];
       const done = await this.sendOrStart(profile.path, args, settled === "start");
       if (done === "delivered" || done === "started") {
-        return true;
+        return "launched";
       }
       // Nothing answered: an engine taken for open did not (it exited, or its remote service is not there), or a start
       // in flight ended without its engine answering. Read again before anything starts.
-      return this.#launchChecked(engines, profile, urls, settled === "reuse");
+      return this.#launchChecked(engines, profile, urls, { again: settled === "reuse", panel });
     }
     if (settled === "reuse") {
       // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,
       // whose `status` would reach the undo that #settled kept the staged entry from (round 3); for a file or a link
-      // there, the launcher refuses it as well now (#1032).
+      // there, the launcher refuses it as well now (#1032). The panel says the same (#1062).
       console.error("Nulavio profiles: interrupted protection", new ProfilesError("migrating"));
-      return false;
+      return this.#refusal(profile, "migrating");
+    }
+    if (panel) {
+      // The panel and Settings say it is locked (their unlock is the Vault's own page), or that its state could not be
+      // read, which is never taken for locked or for plain.
+      if (unread) {
+        throw unread;
+      }
+      return this.#refusal(profile, "locked");
     }
     const url = (urls ?? []).find(u => /^https?:/i.test(u)) ?? null;
     try {
@@ -1255,7 +1280,23 @@ class NulavioProfilesClass {
       // gone, as it did before the link was bound (#1130 review). The moved tab stays where it was.
       await lazy.NulavioVault.openUnlockPage(profile.id, null, null, profile.path);
     }
-    return true;
+    return "unlock";
+  }
+
+  /**
+   * `code`, the refusal of a launch, unless the profile is no longer the one the launch began with: deleted while it
+   * was read (the Vault helper's `status` can take a while), or its id given to a new profile elsewhere. Then
+   * "not-found", as the launch that goes ahead reads it (#1062; routing's #reachable, #1066). A look-up that fails
+   * confirms nothing: the refusal stays as it was.
+   */
+  async #refusal(profile, code) {
+    let now;
+    try {
+      now = await this.#service.getProfile(profile.id);
+    } catch {
+      return code;
+    }
+    return now?.path === profile.path ? code : "not-found";
   }
 
   /**
