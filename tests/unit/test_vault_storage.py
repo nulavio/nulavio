@@ -103,6 +103,13 @@ def refusing_secret_tool(folder: Path) -> tuple[Path, Path]:
     return tool, refusing
 
 
+def keyring_left(store: Path, code: str = "keyring-clear-failed") -> list:
+    """The vault.keyring-left event expected for each item left in the fake keyring `store`: its code and the
+    nulavio-envelope that finds it, which is all the user has to go by once no key file holds it (#1323 review)."""
+    items = json.loads(store.read_text()) if store.exists() else []
+    return [("vault.keyring-left", {"code": code, "envelope": item["attrs"]["nulavio-envelope"]}) for item in items]
+
+
 def wait_for(predicate, timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1099,12 +1106,13 @@ class VaultFolderTest(StorageCase):
             mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
             mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(refusing))),
             mock.patch.object(vault_cli, "encrypt_existing", side_effect=OSError(errno.ENOSPC, "no space")),
-            mock.patch.object(vault_cli, "log_event", lambda name, **fields: events.append((name, fields))),
+            mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))),
             self.assertRaises(OSError),
         ):
             vault_cli._protect(prof, None, with_keyring=True)
-        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed"})])
+        # With the envelope that finds the item: no key file holds it any more (#1323 review).
         self.assertEqual(len(json.loads(store.read_text())), 1)
+        self.assertEqual(events, keyring_left(store))
 
     def test_nulavio_run_says_a_vault_folder_refused_at_its_second_look_as_at_its_first(self):
         # P.vault put back between is_encrypted() and the look at whether the profile is open.
@@ -6108,7 +6116,7 @@ class EncryptedProfileTest(StorageCase):
         # #968: a keyring that refused to clear (the Secret Service gone for good) kept the computer login for good:
         # only a new key could drop it. The key file is now saved without it first, and the key the keyring keeps then
         # opens nothing Nulavio keeps (neither vault.json nor its .bak holds its envelope): the removal stands, and the
-        # key left is said (its own field, never `warning`) and logged with its code only.
+        # key left is said (its own field, never `warning`) and logged with its code and envelope (#1323 review).
         tool, refusing = refusing_secret_tool(self.tmp)
         store = self.tmp / "keyring.json"
         with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
@@ -6118,7 +6126,7 @@ class EncryptedProfileTest(StorageCase):
             events, logged = self.keyring_left_events()
             with mock.patch.object(vault_cli, "keyring", return_value=Keyring(str(refusing))), logged:
                 self.assertEqual(vault_cli.api_request(request), {"done": True, "keyring_left": "keyring-clear-failed"})
-            self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed"})])
+            self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed", "envelope": method["id"]})])
             self.assertNotIn(method["id"], [m["id"] for m in profiles.status(prof)["methods"]])
             box = profiles.container(prof)
             for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
@@ -6192,7 +6200,7 @@ class EncryptedProfileTest(StorageCase):
         tool, refusing = refusing_secret_tool(self.tmp)
         store = self.tmp / "keyring.json"
         with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
-            for used, left in ((tool, []), (refusing, [("vault.keyring-left", {"code": "keyring-clear-failed"})])):
+            for used, left in ((tool, 0), (refusing, 1)):
                 with self.subTest(keyring=used.name):
                     store.unlink(missing_ok=True)
                     prof, _ = self.encrypted_profile(name=f"work-{used.name}", keyring=Keyring(str(tool)))
@@ -6207,11 +6215,13 @@ class EncryptedProfileTest(StorageCase):
                     ):
                         vault_cli.api_request(request)
                     self.assertEqual(ctx.exception.errno, errno.EIO)
-                    self.assertEqual(events, left)
+                    self.assertEqual(len(json.loads(store.read_text())), left)
+                    self.assertEqual(events, keyring_left(store))
+                    if left:
+                        self.assertEqual(events[0][1]["envelope"], method["id"])
                     box = profiles.container(prof)
                     for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
                         self.assertNotIn(method["id"], saved.read_text())
-                    self.assertEqual(len(json.loads(store.read_text())), len(left))
 
     def test_the_command_line_says_the_key_left_by_a_save_that_failed_once_no_key_file_holds_it(self):
         tool, refusing = refusing_secret_tool(self.tmp)
@@ -6296,7 +6306,7 @@ class EncryptedProfileTest(StorageCase):
         }
         with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
             for n, (where, (owner, method, error)) in enumerate(failures.items()):
-                for used, left in ((tool, []), (refusing, [("vault.keyring-left", {"code": "keyring-clear-failed"})])):
+                for used, left in ((tool, 0), (refusing, 1)):
                     with self.subTest(where=where, keyring=used.name):
                         store.unlink(missing_ok=True)
                         name = f"work-{n}-{used.name}"
@@ -6305,8 +6315,9 @@ class EncryptedProfileTest(StorageCase):
                         with failing, logged, self.assertRaises(OSError) as ctx:
                             self.encrypted_profile(name=name, keyring=Keyring(str(used)))
                         self.assertEqual(ctx.exception.errno, error)  # the first error, whatever the keyring did
-                        self.assertEqual(events, left)
-                        self.assertEqual(len(json.loads(store.read_text())), len(left))
+                        # The item left is logged with its envelope, which no file holds any more (#1323 review).
+                        self.assertEqual(len(json.loads(store.read_text())), left)
+                        self.assertEqual(events, keyring_left(store))
                         self.assertFalse(storage.Container(profile.get(name).path).root.exists())
 
     def test_a_new_protected_profile_whose_clean_up_leaves_its_key_file_keeps_the_computer_login_key(self):
@@ -6345,7 +6356,7 @@ class EncryptedProfileTest(StorageCase):
         with mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}):
             prof, _ = self.encrypted_profile()
             for via in ("helper", "command line"):
-                for used, left in ((tool, []), (refusing, [("vault.keyring-left", {"code": "keyring-clear-failed"})])):
+                for used, left in ((tool, 0), (refusing, 1)):
                     with self.subTest(via=via, keyring=used.name):
                         store.unlink(missing_ok=True)
                         events, logged = self.keyring_left_events()
@@ -6356,8 +6367,9 @@ class EncryptedProfileTest(StorageCase):
                         ):
                             self.adding_the_computer_login(prof, used, via)
                         self.assertEqual(ctx.exception.errno, errno.ENOSPC)
-                        self.assertEqual(events, left)
-                        self.assertEqual(len(json.loads(store.read_text())), len(left))
+                        # The item left is logged with its envelope, which no file holds any more (#1323 review).
+                        self.assertEqual(len(json.loads(store.read_text())), left)
+                        self.assertEqual(events, keyring_left(store))
                         self.assertEqual(sorted(m["method"] for m in profiles.status(prof)["methods"]),
                                          ["password", "recovery-code"])  # fmt: skip
 

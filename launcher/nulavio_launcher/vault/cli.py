@@ -328,10 +328,7 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
         encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
     except BaseException:
         if made is not None and profiles.entry_unused(box, vault):
-            try:
-                store.clear(made.data["attributes"])
-            except (VaultError, OSError) as exc:
-                log_event("vault.keyring-left", code=getattr(exc, "code", type(exc).__name__))
+            take_back(store, made.data["attributes"])  # logged with its envelope when the keyring keeps it (#1323)
         raise
     finally:
         vault.lock()

@@ -1901,8 +1901,11 @@ class KeyringTest(VaultTestCase):
             add_os_keyring(vault, self.keyring_that(lookup="hang"))
         self.assertEqual((ctx.exception.code, str(ctx.exception)), ("keyring-unavailable", "TimeoutExpired"))
         self.assertEqual(self.items(), [])
-        # The look-up that would confirm the removal hangs too: what could not be confirmed is logged as left.
-        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-unavailable"})])
+        # The look-up that would confirm the removal hangs too: what could not be confirmed is logged as left, with
+        # the envelope that finds the item, which no key file holds (#1323 review).
+        self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-unavailable", "envelope": mock.ANY})])
+        self.assertRegex(events[0][1]["envelope"], r"\A[0-9a-f]{32}\Z")
+        self.assertNotIn(events[0][1]["envelope"], [e.id for e in vault.envelopes()])
         self.assertEqual(vault.envelopes("os-keyring"), [])
         events.clear()
         with logged, self.assertRaises(VaultError) as ctx:
@@ -1929,8 +1932,9 @@ class KeyringTest(VaultTestCase):
                 with mock.patch.object(providers, "TIMEOUT", 1), logged, self.assertRaises(VaultError) as ctx:
                     add_os_keyring(vault, keyring)
                 self.assertEqual((ctx.exception.code, str(ctx.exception)), raised)
-                self.assertEqual(len(self.items()), 1)  # left, and said so
-                self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed"})])
+                self.assertEqual(len(self.items()), 1)  # left, and said so, with what finds it (#1323 review)
+                envelope = self.items()[0]["attrs"]["nulavio-envelope"]
+                self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed", "envelope": envelope})])
                 self.assertEqual(vault.envelopes("os-keyring"), [])
 
     def test_removing_the_method_goes_through_when_the_keyring_keeps_its_item(self):
@@ -1959,7 +1963,7 @@ class KeyringTest(VaultTestCase):
                 events, logged = self.events()
                 with mock.patch.object(providers, "TIMEOUT", 1), logged:
                     self.assertEqual(take_back(keyring, attributes), code)
-                self.assertEqual(events, [("vault.keyring-left", {"code": code})])
+                self.assertEqual(events, [("vault.keyring-left", {"code": code, "envelope": env.id})])
                 self.assertEqual(len(self.items()), 1)
                 for saved in (vault.path, vault.path.with_suffix(".json.bak")):
                     self.assertNotIn(env.id, saved.read_text())
@@ -1967,6 +1971,18 @@ class KeyringTest(VaultTestCase):
                     unlock_os_keyring(Vault.load(vault.path), self.keyring_that())
                 self.assertEqual(ctx.exception.code, "no-such-method")
                 vault.lock()
+
+    def test_a_take_back_with_attributes_that_name_no_envelope_logs_none_and_raises_nothing_new(self):
+        # #1323 review: the envelope logged comes from the attributes (on the removal path, from vault.json). One that
+        # is not text, or attributes that are not a dict, must not raise while a first error is on its way.
+        refusing = mock.Mock(spec=Keyring)
+        refusing.clear.side_effect = VaultError("keyring-clear-failed", "refused")
+        for attributes in ({"application": "nulavio"}, {"nulavio-envelope": 5}, ["nulavio-envelope"], None):
+            with self.subTest(attributes=attributes):
+                events, logged = self.events()
+                with logged:
+                    self.assertEqual(take_back(refusing, attributes), "keyring-clear-failed")
+                self.assertEqual(events, [("vault.keyring-left", {"code": "keyring-clear-failed", "envelope": None})])
 
     def test_removing_the_method_whose_item_is_already_gone_goes_through(self):
         vault, _, _ = self.new_vault()
