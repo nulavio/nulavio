@@ -62,6 +62,10 @@ const GESTURE_PREF = "dom.user_activation.transient.timeout";
 // The bar that says why the link menu's "Open link in profile" opened nothing (#1067).
 const REFUSED_BAR = "nulavio-open-in-refused";
 const REFUSAL_WAIT_MS = 5000; // how long a link menu refusal waits for its tab's new window to adopt it (#1167)
+// What NulavioProfiles.settledForLaunch refuses a launch for, failed with as it is (#1186): an interrupted protection
+// it cannot settle now, or an entry at the staging path refused for what it is, whose words say what to do. Anything
+// else it might answer is "migrating", never "locked", which would offer the unlock page for a refused profile.
+const SETTLE_REFUSALS = new Set(["migrating", "staging-refused", "staging-unproven", "profile-folder-refused"]);
 
 function fail(code, message) {
   throw new RoutingError(code, message);
@@ -156,6 +160,7 @@ class NulavioRoutingClass {
   #startQueue = Promise.resolve();
   #startQueued = 0;
   #started = new WeakSet();
+  #ruleChanges = Promise.resolve(); // the rule changes, one after the other (#changeRules)
 
   // -- rules (shared by every profile of the group) -------------------------
 
@@ -236,8 +241,36 @@ class NulavioRoutingClass {
 
   async #writeRules(rules) {
     // A rule without a destination path (a "stay" rule, or one made before #1105) is stored as before: no field.
-    Services.prefs.setStringPref(RULES_PREF, JSON.stringify(rules.map(r => (r.profilePath ? r : withoutPath(r)))));
-    await this.#share(RULES_PREF);
+    const before = Services.prefs.prefHasUserValue(RULES_PREF) ? Services.prefs.getStringPref(RULES_PREF) : null;
+    const written = JSON.stringify(rules.map(r => (r.profilePath ? r : withoutPath(r))));
+    Services.prefs.setStringPref(RULES_PREF, written);
+    try {
+      await this.#share(RULES_PREF);
+    } catch (e) {
+      // #1170: rules the group did not get are not kept here either. The caller hears that nothing was saved (the ask
+      // page's "Remember", Settings), so this profile goes on with the rules it had, as the other profiles do. Only
+      // while the pref still holds what was written here: an edit the group brought in meanwhile is not overwritten
+      // (this module's own changes wait for this one, #changeRules).
+      if (Services.prefs.getStringPref(RULES_PREF, "") === written) {
+        if (before === null) {
+          Services.prefs.clearUserPref(RULES_PREF);
+        } else {
+          Services.prefs.setStringPref(RULES_PREF, before);
+        }
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Runs `change` (it reads the rules and writes them) once the rule changes before it have ended. #1170: a write the
+   * group did not take is undone here, back to the rules that change read; a change that read them meanwhile would
+   * have built on rules that are then undone, and written them again.
+   */
+  #changeRules(change) {
+    const run = this.#ruleChanges.then(change);
+    this.#ruleChanges = run.catch(() => {});
+    return run;
   }
 
   #requireProfiles() {
@@ -330,39 +363,45 @@ class NulavioRoutingClass {
     if (rule.profileId !== null && !profile) {
       fail("invalid-profile");
     }
-    const rules = this.rules().filter(r => !(r.match === rule.match && r.value === rule.value));
-    if (rules.length >= MAX_RULES) {
-      fail("too-many-rules");
-    }
-    const id = Services.uuid.generateUUID().toString().slice(1, -1);
-    // The destination by id and directory (#1105): a new profile that later reuses a deleted one's id is not it.
-    rules.push(profile ? { id, ...rule, profilePath: profile.path } : { id, ...rule });
-    await this.#writeRules(rules);
-    return id;
+    return this.#changeRules(async () => {
+      const rules = this.rules().filter(r => !(r.match === rule.match && r.value === rule.value));
+      if (rules.length >= MAX_RULES) {
+        fail("too-many-rules");
+      }
+      const id = Services.uuid.generateUUID().toString().slice(1, -1);
+      // The destination by id and directory (#1105): a new profile that later reuses a deleted one's id is not it.
+      rules.push(profile ? { id, ...rule, profilePath: profile.path } : { id, ...rule });
+      await this.#writeRules(rules);
+      return id;
+    });
   }
 
   async removeRule(id) {
     this.#requireProfiles();
-    const rules = this.rules();
-    if (!rules.some(r => r.id === id)) {
-      fail("not-found");
-    }
-    await this.#writeRules(rules.filter(r => r.id !== id));
+    return this.#changeRules(async () => {
+      const rules = this.rules();
+      if (!rules.some(r => r.id === id)) {
+        fail("not-found");
+      }
+      await this.#writeRules(rules.filter(r => r.id !== id));
+    });
   }
 
   async setRuleAction(id, action) {
     this.#requireProfiles();
-    const rules = this.rules();
-    const rule = rules.find(r => r.id === id);
-    if (!rule) {
-      fail("not-found");
-    }
-    const updated = validateRule({ site: rule.value, match: rule.match, action, profileId: rule.profileId });
-    Object.assign(rule, updated);
-    if (updated.action === "stay") {
-      rule.profilePath = null; // no destination; a rule stored without a path keeps none (it is not guessed now)
-    }
-    await this.#writeRules(rules);
+    return this.#changeRules(async () => {
+      const rules = this.rules();
+      const rule = rules.find(r => r.id === id);
+      if (!rule) {
+        fail("not-found");
+      }
+      const updated = validateRule({ site: rule.value, match: rule.match, action, profileId: rule.profileId });
+      Object.assign(rule, updated);
+      if (updated.action === "stay") {
+        rule.profilePath = null; // no destination; a rule stored without a path keeps none (it is not guessed now)
+      }
+      await this.#writeRules(rules);
+    });
   }
 
   /** What routing would do with this URL here (for the toolbar selector). */
@@ -535,19 +574,24 @@ class NulavioRoutingClass {
    * at `P.plaintext-migrating` is settled by the Vault helper's `status`, an open profile is only reached, anything
    * else there is refused without the helper, #1032), then its lock state. "start" or "reuse" (open already: only
    * through the remote service), or "locked": no engine on it, the caller refuses or offers the unlock page. Fails
-   * with "migrating" when the protection cannot be settled now, and when a profile taken for open reads as locked: an
-   * engine runs only on a plain or unlocked one, so its lock names some other process, and no unlock page opens
-   * either, whose `status` would reach the undo #settled kept the staged entry from (#1043 review, round 3). Fails
+   * with the reason settledForLaunch refused it for: "migrating" when the protection cannot be settled now, or a code
+   * that says what is wrong at the staging path ("staging-refused", "staging-unproven", "profile-folder-refused"), read
+   * there or by the Vault helper, whose words (err_*) say what to do, as switchTo()'s do (#1186). It fails with
+   * "migrating" too when a profile taken for open reads as locked: an engine runs only on a plain or unlocked one, so
+   * its lock names some other process, and no unlock page opens either, whose `status` would reach the undo #settled
+   * kept the staged entry from (#1043 review, round 3). Fails
    * with "invalid-profile" when the profile was deleted while it was read (the helper's `status` can take a while),
    * or its id now names another profile: nothing is sent, started or offered for it (#1066 review, round 2). Also when
    * that `status` failed: a profile gone meanwhile is said to be gone, not "migrating", and a rule holds its link as
-   * "missing" (#1062); a look-up that fails confirms nothing, and the refusal stays "migrating".
+   * "missing" (#1062); a look-up that fails confirms nothing, and the refusal stays as it was.
    */
   async #reachable(profile) {
     const settled = await lazy.NulavioProfiles.settledForLaunch(profile);
-    if (!settled) {
+    if (settled !== "start" && settled !== "reuse") {
+      // Refused, never read as locked: no unlock page, whose `status` would reach the undo (#1040 review).
+      const reason = SETTLE_REFUSALS.has(settled) ? settled : "migrating";
       const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => profile);
-      fail(now?.path === profile.path ? "migrating" : "invalid-profile");
+      fail(now?.path === profile.path ? reason : "invalid-profile");
     }
     const locked = (await lazy.profileLockState(profile.path)) === "locked";
     // The last wait before the caller sends, starts or opens the unlock page: the profile is still the one resolved.

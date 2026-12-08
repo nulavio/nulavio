@@ -288,20 +288,41 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
                 self.assertEqual(case["logged"], [f"Nulavio profiles: interrupted protection {code}"], case)
 
     def test_anything_but_a_folder_at_the_staging_path_is_refused_without_the_helper(self):
-        """#1032: the helper's undo would take a file or a link there for the profile's files."""
+        """#1032: the helper's undo would take a file or a link there for the profile's files. #1186: refused as
+        "staging-refused" (err_staging_refused: move it away and keep it), as the panel and the chooser say it, not
+        "migrating" (try again in a moment), which no wait helps."""
         for name in ("staged_file", "staged_link"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "staging-refused"), case)
                 self.assert_nothing_sent(case)
 
     def test_a_locked_profile_with_a_file_or_link_staged_is_refused_before_its_lock_is_read(self):
-        """No engine: settledForLaunch refuses it before #reachable reads the lock, so openIn answers "migrating", not
-        "locked", and the pages offer no unlock page, whose `status` would take that entry for the profile's files."""
+        """No engine: settledForLaunch refuses it before #reachable reads the lock, so openIn answers its refusal
+        ("staging-refused" since #1186), not "locked", and the pages offer no unlock page, whose `status` would take
+        that entry for the profile's files."""
         for name in ("staged_file_locked", "staged_link_locked"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "migrating"), case)
+                self.assertEqual((case["helper"], case["staged"], case["error"]), ([], True, "staging-refused"), case)
+                self.assert_nothing_sent(case)
+
+    def test_a_folder_the_helper_refuses_at_the_staging_path_is_said_with_the_helper_s_code(self):
+        """#1186: a folder there that the helper's `status` refuses for what it is was "migrating": routing dropped the
+        helper's code. openIn fails with that code now, which the link menu's bar and the ask, blocked and unlock pages
+        word with its err_* message; a locked profile is refused so too, never offered the unlock page. A profile
+        deleted while `status` ran is still "invalid-profile"."""
+        expected = {
+            "staged_folder_refused": "staging-refused",
+            "staged_folder_unproven": "staging-unproven",
+            "staged_profile_folder_refused": "profile-folder-refused",
+            "staged_folder_refused_locked": "staging-refused",
+            "staged_folder_refused_deleted": "invalid-profile",
+        }
+        for name, code in expected.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["error"]), (["status"], True, code), case)
                 self.assert_nothing_sent(case)
 
     def test_a_profile_that_is_open_already_is_reused_without_the_helper(self):
@@ -347,8 +368,9 @@ class OpenInInterruptedProtectionTest(unittest.TestCase):
 
     def test_a_profile_deleted_while_a_failed_settle_ran_is_gone_not_migrating(self):
         """#1062 (#1066 review, round 3): deleted, or its id given to a new profile, while the helper's `status` ran, and
-        `status` failed: settledForLaunch() answers null, and openIn failed with "migrating" (the protection could not
-        be settled) for a profile that is gone. The profile is read again on that refusal too: "invalid-profile"."""
+        `status` failed: settledForLaunch() refused it (it answered null then, and "migrating" or the helper's staging
+        code since #1186), and openIn failed with "migrating" (the protection could not be settled) for a profile that
+        is gone. The profile is read again on that refusal too: "invalid-profile"."""
         for name in ("staged_deleted_refused", "staged_id_reused_refused"):
             with self.subTest(name):
                 case = self.cases[name]
@@ -411,6 +433,12 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), ([], True), case)
+                self.assert_held(case)
+        # #1186: a folder the helper refuses there, locked or not: held too, never the unlock page.
+        for name in ("staged_folder_refused", "staged_folder_refused_locked"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["helper"], case["staged"], case["why"]), (["status"], True, ["launch"]), case)
                 self.assert_held(case)
 
     def test_a_profile_that_is_open_already_gets_the_link_without_the_helper(self):
@@ -1013,6 +1041,262 @@ class HeldLinkPageSourceTest(unittest.TestCase):
         self.assertIn("throw e;", body)
         # "Unlock and open", "Open in …", the rule's "Try again" and the default destination's.
         self.assertEqual(page.count("{ target: true }"), 4, page)
+
+
+# NulavioRouting's rule writes (#writeRules: setRuleAction, addRule, removeRule) under Node, with stand-ins for the
+# pref service and the group store (NulavioProfiles.ensureStore, SelectableProfileService.trackPref) whose sharing a
+# case makes fail. Each case says what it was answered and what the rules pref holds afterwards.
+RULE_WRITES_DRIVER = r"""
+const { readFileSync } = await import("node:fs");
+const { pathToFileURL } = await import("node:url");
+const [routingPath, routerPath] = process.argv.slice(1);
+// URIs, the eTLD service and the pref service as tests/lib/popup_site_rule_driver.mjs plays them.
+class URI {
+  constructor(spec) {
+    const url = new URL(spec);
+    this.scheme = url.protocol.slice(0, -1);
+    this.spec = url.href;
+    this.asciiHost = url.hostname;
+    this.displayHost = url.hostname;
+  }
+}
+const prefs = new Map();
+globalThis.Services = {
+  io: { newURI: spec => new URI(spec) },
+  eTLD: { getBaseDomainFromHost: host => host.split(".").slice(-2).join(".") },
+  prefs: {
+    getBoolPref: (name, fallback) => prefs.get(name) ?? fallback,
+    getIntPref: (name, fallback) => prefs.get(name) ?? fallback,
+    getStringPref(name, fallback) {
+      if (prefs.has(name)) return prefs.get(name);
+      if (arguments.length > 1) return fallback;
+      throw new Error("NS_ERROR_UNEXPECTED");
+    },
+    setStringPref: (name, value) => prefs.set(name, String(value)),
+    prefHasUserValue: name => prefs.has(name),
+    clearUserPref: name => prefs.delete(name),
+  },
+  uuid: { generateUUID: () => ({ toString: () => "{00000000-0000-0000-0000-000000000099}" }) },
+};
+globalThis.Ci = { nsIURI: URI, nsITimer: { TYPE_ONE_SHOT: 0 } };
+// share: what sharing does ("ok", "store" fails ensureStore, "track" fails trackPref); during: a write to the rules pref
+// that lands while the sharing runs (another edit here, or one the group brought in).
+let share = "ok";
+let during = null;
+const tracked = [];
+const stand = {
+  NulavioProfiles: {
+    availability: () => ({ available: true, reason: null }),
+    ensureStore: async () => {
+      if (share === "store") throw new Error("the group store could not be set up");
+    },
+  },
+  SelectableProfileService: {
+    getProfile: async id => ({ 2: { id: 2, path: "/profiles/other" } })[id] ?? null,
+    trackPref: async name => {
+      await null;
+      if (during !== null) prefs.set(name, during);
+      if (share === "track") throw new Error("the group store could not be written");
+      tracked.push(name);
+    },
+  },
+};
+globalThis.ChromeUtils = {
+  generateQI: () => () => {},
+  defineESModuleGetters(lazy, modules) {
+    for (const name of Object.keys(modules)) {
+      Object.defineProperty(lazy, name, { get: () => stand[name] ?? (() => { throw new Error(`no stand-in for ${name}`); })() });
+    }
+  },
+};
+const routerImport = 'from "resource://builtin-addons/nulavio-shell/modules/NulavioRouter.sys.mjs"';
+const routerUrl = pathToFileURL(routerPath).href;
+const { RULES_PREF } = await import(routerUrl);
+const source = readFileSync(routingPath, "utf-8").replace(routerImport, `from ${JSON.stringify(routerUrl)}`);
+const { NulavioRouting } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+
+const ASK = JSON.stringify([
+  { id: "bank", match: "host", value: "bank.example", action: "ask", profileId: 2, profilePath: "/profiles/other" },
+]);
+const ELSEWHERE = JSON.stringify([{ id: "mail", match: "host", value: "mail.example", action: "stay", profileId: null }]);
+async function run(name, { rules = ASK, how = "ok", meanwhile = null, call }) {
+  prefs.clear();
+  if (rules !== null) prefs.set(RULES_PREF, rules);
+  share = how;
+  during = meanwhile;
+  tracked.length = 0;
+  let error = null;
+  try {
+    await call();
+  } catch (e) {
+    error = e.message;
+  }
+  return [name, { error, stored: prefs.has(RULES_PREF) ? JSON.parse(prefs.get(RULES_PREF)) : null, tracked: [...tracked] }];
+}
+const remember = () => NulavioRouting.setRuleAction("bank", "open-in");
+const add = () => NulavioRouting.addRule({ site: "mail.example", match: "host", action: "open-in", profileId: 2 });
+console.log(JSON.stringify(Object.fromEntries([
+  await run("shared", { call: remember }),
+  await run("track_fails", { how: "track", call: remember }),
+  await run("store_fails", { how: "store", call: remember }),
+  await run("stay_fails", { how: "track", call: () => NulavioRouting.setRuleAction("bank", "stay") }),
+  await run("first_rule_fails", { rules: null, how: "track", call: add }),
+  await run("edited_meanwhile", { how: "track", meanwhile: ELSEWHERE, call: remember }),
+  // Two changes at once (the ask page's "Remember" and a rule added in Settings, say), and the group takes neither.
+  await run("two_at_once", { how: "track", call: () => Promise.allSettled([remember(), add()]).then(both => {
+    const refused = both.filter(r => r.status === "rejected").map(r => r.reason.message);
+    if (refused.length) throw new Error(refused.join(" / "));
+  }) }),
+])));
+"""
+
+
+# The rules the driver starts with: bank.example asks before it opens in profile 2.
+ASK_RULES = [
+    {"id": "bank", "match": "host", "value": "bank.example", "action": "ask", "profileId": 2, "profilePath": "/profiles/other"}
+]
+
+
+@requires_node
+class RuleWriteNotSharedTest(unittest.TestCase):
+    """#1170: setRuleAction wrote the rules pref and then shared it with the group (#writeRules). When the sharing
+    failed, the call failed and the ask page said the choice was not saved (routingRememberNotSaved), but this profile
+    already read the rule as "open in" and sent the next matching link there without asking, while the group's other
+    profiles still asked. A rule write the group did not get is now undone here too, so what the page says is what this
+    profile does; an edit the group brought in while the sharing ran is not overwritten."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            ["node", "--input-type=module", "-e", RULE_WRITES_DRIVER, str(MODULE), str(ROUTER)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.cases = json.loads(done.stdout)
+
+    def test_a_shared_choice_is_kept(self):
+        case = self.cases["shared"]
+        self.assertIsNone(case["error"], case)
+        self.assertEqual([r["action"] for r in case["stored"]], ["open-in"], case)
+        self.assertEqual(case["tracked"], ["nulavio.routing.rules"], case)
+
+    def test_a_choice_the_group_did_not_get_is_not_kept_here(self):
+        for name, error in (
+            ("track_fails", "the group store could not be written"),
+            ("store_fails", "the group store could not be set up"),
+            ("stay_fails", "the group store could not be written"),  # "open here" with "Remember"
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["error"], error, case)
+                self.assertEqual(case["stored"], ASK_RULES, case)
+
+    def test_without_rules_before_none_are_left(self):
+        case = self.cases["first_rule_fails"]
+        self.assertEqual(case["error"], "the group store could not be written", case)
+        self.assertIsNone(case["stored"], case)
+
+    def test_two_changes_the_group_did_not_take_both_leave_the_rules_as_they_were(self):
+        """The second change read the rules the first had written: once the first was undone, the second's undo put
+        the first back, and "Remember" said not saved while this profile sent the next link unasked. Rule changes now
+        run one after the other."""
+        case = self.cases["two_at_once"]
+        self.assertEqual(case["error"], " / ".join(["the group store could not be written"] * 2), case)
+        self.assertEqual(case["stored"], ASK_RULES, case)
+
+    def test_an_edit_made_while_it_was_shared_is_not_overwritten(self):
+        case = self.cases["edited_meanwhile"]
+        self.assertEqual(case["error"], "the group store could not be written", case)
+        self.assertEqual([r["id"] for r in case["stored"]], ["mail"], case)
+
+
+def drive_page(case: str) -> dict:
+    """One case of the ask or blocked page under Node (tests/lib/routing_page_driver.mjs), in a process of its own."""
+    done = subprocess.run(
+        ["node", str(ROOT / "tests" / "lib" / "routing_page_driver.mjs"), str(PAGE), case],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(done.stdout)
+
+
+@requires_node
+class HeldLinkPageDestinationGoneTest(unittest.TestCase):
+    """#1170: a send refused because the destination is gone ("invalid-profile": deleted, or its id now names another
+    profile; "not-found") took the buttons that name it away (#1130 review), but the route card, the explanation, the
+    "why" and the "Remember" hint still named that profile and said that opening there would send later links straight
+    there. The page is now drawn as for a missing destination. page.js runs under Node against a stand-in document
+    (tests/lib/routing_page_driver.mjs)."""
+
+    def assertDrawnAsMissing(self, shown: dict, explain: str) -> None:
+        self.assertEqual(shown["explain"], explain, shown)
+        self.assertEqual(shown["route"], {"hidden": True, "to": "", "from": ""}, shown)
+        self.assertEqual(shown["why"], {"hidden": True, "text": ""}, shown)
+        self.assertFalse(shown["editRules"]["hidden"], shown)
+        self.assertNotIn("Bancos", json.dumps({k: v for k, v in shown.items() if k != "calls"}), shown)
+        self.assertEqual([b["target"] for b in shown["buttons"]], [False, False], shown)
+        # The first button left is described by the explanation, and has the keyboard: the one clicked is gone.
+        self.assertEqual(shown["describedBy"], "explain", shown)
+        self.assertEqual(shown["focused"], shown["buttons"][0]["text"], shown)
+
+    def test_the_ask_page_stops_naming_a_destination_that_is_gone(self):
+        for case, code in (("ask_invalid_profile", "invalid-profile"), ("ask_not_found", "not-found")):
+            with self.subTest(case):
+                shown = drive_page(case)
+                self.assertIn("Bancos", shown["drawn"]["remember"]["hint"], shown["drawn"])
+                refused = shown["refused"]
+                self.assertDrawnAsMissing(refused, "routingAskMissing bank.example")
+                self.assertEqual(refused["status"], f"err_{code.replace('-', '_')}", refused)
+                self.assertEqual(refused["remember"], {"hidden": True, "checked": False, "label": "", "hint": ""}, refused)
+                self.assertEqual([b["text"] for b in refused["buttons"]], ["routingOpenIn Aqui", "routingDontOpen"])
+
+    def test_open_here_after_it_saves_no_choice_the_page_no_longer_shows(self):
+        """With "Remember" checked before the refused send, "Open in Aqui" afterwards opens the link here and does not
+        make the rule "stay"."""
+        shown = drive_page("ask_invalid_profile")["openedHere"]
+        self.assertEqual(
+            shown["calls"],
+            [["openIn", 2, "https://bank.example/page", "/profiles/other"], ["tabs.update", 7, "https://bank.example/page"]],
+        )
+
+    def test_the_blocked_page_stops_naming_it_too(self):
+        refused = drive_page("blocked_not_found")["refused"]
+        self.assertDrawnAsMissing(refused, "routingBlockedMissing bank.example")
+        self.assertEqual([b["text"] for b in refused["buttons"]], ["routingOpenInAnyway Aqui", "routingDontOpen"])
+
+    def test_the_default_destinations_page_stops_naming_it_too(self):
+        shown = drive_page("default_invalid_profile")
+        self.assertEqual(shown["drawn"]["why"], {"hidden": False, "text": "routingWhyDefault Bancos"}, shown["drawn"])
+        self.assertDrawnAsMissing(shown["refused"], "routingBlockedMissingDefault bank.example")
+
+    def test_another_refusal_keeps_the_destination(self):
+        """A profile that could not take the link now (here: an interrupted protection, a failed start) is still there:
+        the page keeps naming it and offers it again."""
+        for case in ("ask_other_refusal", "blocked_other_refusal"):
+            with self.subTest(case):
+                shown = drive_page(case)
+                drawn, refused = shown["drawn"], shown["refused"]
+                for part in ("explain", "route", "why", "buttons"):
+                    self.assertEqual(refused[part], drawn[part], part)
+                if case.startswith("ask"):
+                    self.assertFalse(refused["remember"]["hidden"], refused)
+                    self.assertTrue(refused["remember"]["checked"], refused)
+
+    def test_an_ask_rule_whose_profile_is_gone_says_so_not_that_the_rule_is_gone(self):
+        self.assertEqual(drive_page("ask_rule_missing")["drawn"]["explain"], "routingAskMissing bank.example")
+        self.assertEqual(drive_page("ask_rule_gone")["drawn"]["explain"], "routingRuleGone bank.example")
+
+    def test_its_words_exist_in_both_locales(self):
+        for locale in ("en", "pt_BR"):
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / locale / "messages.json").read_text(encoding="utf-8")
+            )
+            with self.subTest(locale):
+                self.assertIn("$HOST$", messages["routingAskMissing"]["message"])
 
 
 class LinkMenuSourceTest(unittest.TestCase):

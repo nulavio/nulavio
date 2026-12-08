@@ -272,6 +272,7 @@
   "routingLinkGone": {"message": "Nulavio no longer holds this link: held links are kept only until the browser closes. Nothing was opened."},
   "routingAskExplain": {"message": "A link from another app goes to $HOST$. Your rule says to ask before opening it in $PROFILE$.", "placeholders": {"host": {"content": "$1"}, "profile": {"content": "$2"}}},
   "routingRuleGone": {"message": "This address is on $HOST$, but the rule for it no longer exists.", "placeholders": {"host": {"content": "$1"}}},
+  "routingAskMissing": {"message": "This address is on $HOST$, but the profile your rule sends it to no longer exists.", "placeholders": {"host": {"content": "$1"}}},
   "routingOpenIn": {"message": "Open in $PROFILE$", "placeholders": {"profile": {"content": "$1"}}},
   "routingOpenHere": {"message": "Open in this profile"},
   "routingBlockedMissing": {"message": "Your rule sends $HOST$ to a profile that no longer exists. So that it does not open in the wrong profile, Nulavio stopped here.", "placeholders": {"host": {"content": "$1"}}},

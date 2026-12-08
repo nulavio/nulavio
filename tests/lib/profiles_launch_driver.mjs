@@ -256,6 +256,7 @@ globalThis.Cc = {
         return state.files.has(this.path) && !["dangling", "unreadable"].includes(state.files.get(this.path));
       },
       isSymlink() {
+        state.onLook?.(this.path);
         if (!state.files.has(this.path)) {
           throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
         }
@@ -344,7 +345,7 @@ function prepare(conditions) {
   Object.assign(state, { failMs, stalls, stalling: false, blocked: [], deletes: conditions.deletes, removed: false });
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
-  Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false });
+  Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false, onLook: conditions.onLook ?? null });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
@@ -411,6 +412,25 @@ const finished = () => {
 const left = () => ({ encrypted: state.lock !== "plain", locked: state.lock === "locked", methods: [] });
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
+};
+// Refused by the helper as no protection's (#1069, #1186): another user's folder or a mount at the staging path, or a
+// folder there beside a P that holds files (#1131); a folder whose records match beside a protected copy that cannot be
+// shown to be complete (#1181); a folder there beside a profile folder that is a file, a link or another user's (#1192).
+const helperRefuses = code => () => {
+  throw Object.assign(new Error("refused at the staging path"), { code });
+};
+// The helper's `status` fails (another file system at P) and a link is left at the staging path when it returns: the
+// helper's code decides, not a second look at the entry afterwards (#1132).
+const refusedThenLink = () => {
+  state.files.set(STAGING, "link");
+  return refused();
+};
+// While the profile's lock is looked at (#settled asks whether an engine has it open), the file at the staging path is
+// moved away: what #settled read decides, not a second look after it (#1132).
+const movedAwayWhileLooked = path => {
+  if (path === `${PROFILE}/lock`) {
+    state.files.delete(STAGING);
+  }
 };
 // The person deleted the profile in Settings while `status` ran (#1062, as #1066 review, round 3 for routing), or
 // deleted it and made another that got its id (`heir`, its directory): `status` then refused, or finished.
@@ -487,6 +507,18 @@ const cases = {
   switch_staged_link: () => launch({ staged: "link" }, switchTo),
   switch_staged_dangling: () => launch({ staged: "dangling" }, switchTo),
   switch_staged_unreadable: () => launch({ staged: "unreadable" }, switchTo),
+  // #1186: a folder there that the helper refuses for what it is: said with that code, as the chooser says it, never
+  // "migrating" (try again in a moment), which no wait helps. Locked or plain, through the panel or the menus.
+  switch_staged_folder_refused: () => launch({ staged: true, settle: helperRefuses("staging-refused") }, switchTo),
+  switch_staged_folder_unproven: () => launch({ staged: true, settle: helperRefuses("staging-unproven") }, switchTo),
+  switch_staged_profile_folder_refused: () => launch({ staged: true, settle: helperRefuses("profile-folder-refused") }, switchTo),
+  switch_staged_locked_folder_refused: () => launch({ lock: "locked", staged: true, settle: helperRefuses("staging-refused") }, switchTo),
+  staged_folder_refused: () => launch({ staged: true, settle: helperRefuses("staging-refused") }),
+  // Any other code of the helper's is no word for the person to act on: "migrating", as before.
+  switch_staged_other_code: () => launch({ staged: true, settle: helperRefuses("in-use") }, switchTo),
+  // #1132: #settled's own reading, or the helper's code, decides; a second look-up after it does not.
+  switch_staged_refused_then_link: () => launch({ staged: true, settle: refusedThenLink }, switchTo),
+  switch_staged_file_moved_meanwhile: () => launch({ staged: "file", onLook: movedAwayWhileLooked }, switchTo),
   // Already open (an earlier launch from these menus, say): reused as on main, as the chooser does (#1028), so the
   // helper's undo never runs under its engine. A lock left by a crash is no engine: that profile is settled as any.
   staged_plain_open: () => launch({ staged: true, settle: undone, engine: "running" }),
