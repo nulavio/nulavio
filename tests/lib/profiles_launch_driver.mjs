@@ -22,18 +22,62 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // engine's lock, "<ip>:+<pid>"); settle: what the helper's `status` does, once.
 // exitOnSend: the profile's engine exits as a command line is sent to it (it does not answer, and its process is gone).
 // processes: pid -> what /proc says of it (see PROCESSES), read by the real NulavioEngineLock.
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null };
+// answersAfter (#1093): an engine started on the profile answers the remote service once this many more command lines
+// sent to it have failed (its start-up); null, it never does. booting: the sends it still fails; up: it answers now.
+// failMs: how long each of those failed sends takes on the Shell's clock (a loaded bus), 0 by default.
+// stalls (#1093 review): the engine started on the profile has taken its bus name and never answers, so every command
+// line sent to it holds the Shell until D-Bus's timeout (STALL_MS on the Shell's clock) and then fails; stalling: it
+// is up. blocked: the Shell's clock at each such send.
+// deletes (#1093 review): what the group's list says of the profile once the launches of a case have begun: null when
+// it is deleted meanwhile (its engine exited without answering, so its lock no longer kept it), or the directory of a
+// new profile that got its id; undefined, it stays. removed: true from then on.
+const STALL_MS = 25000;
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false, failMs: 0, stalls: false, stalling: false, blocked: [] };
 
 const service = {
   currentProfile: { id: "current" },
   isEnabled: true,
-  getProfile: async id => ({ id, path: PROFILE }),
-  // The engine's own SelectableProfileService.launchInstance.
+  getProfile: async id => {
+    if (!state.removed) {
+      return { id, path: PROFILE };
+    }
+    return state.deletes ? { id, path: state.deletes } : null;
+  },
+  // The engine's own SelectableProfileService.launchInstance. With no instance answering, it starts an engine on the
+  // profile (#1093): in the cases that say when that engine answers (answersAfter), it does so as execProcess's.
   launchInstance(profile, urls) {
     state.launched.push({ id: profile.id, urls });
+    if (state.stalling) {
+      // Its own send first (Firefox 161's launchInstance asks a running instance through the remote service before
+      // it starts one): an engine that holds the bus name and does not answer holds the Shell until D-Bus gives up.
+      state.blocked.push(clock.now);
+      clock.now += STALL_MS;
+    }
+    if (state.answersAfter !== null && !state.running && !state.up && state.booting === null) {
+      state.booting = state.answersAfter;
+    }
+    state.stalling ||= state.stalls && !state.running;
   },
   // nsIRemoteService.sendCommandLine: throws when no instance runs with that profile.
   sendCommandLine(path, args, activate) {
+    if (state.stalling) {
+      state.blocked.push(clock.now);
+      clock.now += STALL_MS; // the call is synchronous: nothing else runs meanwhile
+      throw new Error("no reply"); // D-Bus's timeout
+    }
+    if (state.booting !== null) {
+      if (state.booting > 0) {
+        state.booting -= 1;
+        clock.now += state.failMs;
+        throw new Error("no running instance yet"); // started, its remote service not answering yet
+      }
+      state.booting = null;
+      state.up = true;
+    }
+    if (state.up) {
+      state.sent.push({ path, args, activate });
+      return;
+    }
     if (state.exitOnSend) {
       state.files.delete("/proc/4242");
       state.processes.delete(4242);
@@ -45,13 +89,52 @@ const service = {
   },
   execProcess(args) {
     state.started.push(args);
+    if (state.answersAfter !== null) {
+      state.booting = state.answersAfter;
+    }
+    state.stalling ||= state.stalls;
   },
 };
+
+// The Shell's timers (lazy.setTimeout: how long a start stays in flight, and how often a launch that waits for it
+// sends again, #1093) run on a clock of the driver's own: nothing fires until a case moves it on (tick).
+const clock = { now: 0, next: 1, timers: new Map() };
+
+/** Moves the Shell's clock on by `ms`: each timer that falls due fires in order, and what it starts runs meanwhile. */
+async function tick(ms) {
+  const end = clock.now + ms;
+  for (;;) {
+    for (let i = 0; i < 20; i++) {
+      await new Promise(resolve => setImmediate(resolve)); // what the last timer started runs on, as far as it can
+    }
+    let due = null;
+    for (const [id, timer] of clock.timers) {
+      if (timer.at <= end && (!due || timer.at < due.at)) {
+        due = { id, ...timer };
+      }
+    }
+    if (!due) {
+      break;
+    }
+    clock.timers.delete(due.id);
+    clock.now = Math.max(clock.now, due.at); // a send that blocked moved it on already
+    due.callback();
+  }
+  clock.now = Math.max(clock.now, end);
+}
 
 // The menus' reading of the engine's lock is the Shell's own module (#1052), run as it is against /proc below.
 const { engineOnProfile } = await import(new URL("NulavioEngineLock.sys.mjs", pathToFileURL(process.argv[2])).href);
 
 const stand = {
+  setTimeout(callback, ms) {
+    const id = clock.next++;
+    clock.timers.set(id, { at: clock.now + ms, callback });
+    return id;
+  },
+  clearTimeout(id) {
+    clock.timers.delete(id);
+  },
   engineOnProfile,
   NulavioAgentNetwork: { driven: () => state.driven },
   profileLockState: async () => {
@@ -99,6 +182,7 @@ globalThis.ChromeUtils = {
     }
   },
   generateQI: () => () => {},
+  now: () => clock.now,
 };
 
 globalThis.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 0 } };
@@ -236,10 +320,18 @@ const PROCESSES = {
 // staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
 // profile open (its lock names a process that is there), "gone" when the lock was left by a crash, or another name
 // of PROCESSES for what holds that PID.
-async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
+function prepare(conditions) {
   const { driven = false, lock = "plain", running = true, exitOnSend = false, staged = false, settle = null, engine = null } = conditions;
   const unlockGone = Boolean(conditions.unlockGone);
-  Object.assign(state, { driven, lock, running, exitOnSend, settle, unlockGone, launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
+  // A start an earlier case left in flight ends with that case (#1093): its timers fire now.
+  for (const [id, timer] of [...clock.timers]) {
+    clock.timers.delete(id);
+    timer.callback();
+  }
+  const { answersAfter = null, failMs = 0, stalls = false } = conditions;
+  Object.assign(state, { driven, lock, running, exitOnSend, settle, unlockGone, answersAfter, booting: null, up: false });
+  Object.assign(state, { failMs, stalls, stalling: false, blocked: [], deletes: conditions.deletes, removed: false });
+  Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -261,6 +353,10 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
       }
     }
   }
+}
+
+async function launch(conditions = {}, start = () => service.launchInstance({ id: "other", path: PROFILE }, conditions.urls ?? [])) {
+  prepare(conditions);
   const outcome = {};
   try {
     const answer = await start();
@@ -303,6 +399,36 @@ const left = () => ({ encrypted: state.lock !== "plain", locked: state.lock === 
 const refused = () => {
   throw Object.assign(new Error("another file system is mounted at the profile's folder"), { code: "storage-failed" });
 };
+
+// #1093: launches of the closed profile at once through the menus. `launches` are begun one after the other (with
+// `between` ms of the Shell's clock after each but the last, if given), then the clock moves on by each of `steps`.
+// started_at: how many engines had been started after the launches began, and after each step.
+const moveTab = () => service.launchInstance({ id: "other", path: PROFILE }, ["https://example.org/moved"]);
+const profileWindow = () => service.launchInstance({ id: "other", path: PROFILE }, []);
+async function together(conditions, launches, { steps = [1000], between = null } = {}) {
+  prepare(conditions);
+  const answers = launches.map(() => null);
+  for (const [i, begin] of launches.entries()) {
+    Promise.resolve()
+      .then(begin)
+      .then(
+        answer => (answers[i] = answer ?? "launched"),
+        e => (answers[i] = { error: e?.code ?? String(e) })
+      );
+    if (between !== null && i < launches.length - 1) {
+      await tick(between);
+    }
+  }
+  await tick(0);
+  state.removed = state.deletes !== undefined;
+  const startedAt = [state.started.length];
+  for (const ms of steps) {
+    await tick(ms);
+    startedAt.push(state.started.length);
+  }
+  const { launched, sent, started, logged, blocked } = state;
+  return { answers, started_at: startedAt, launched: launched.length, sent, started, logged, blocked, now: clock.now };
+}
 
 const cases = {
   plain: () => launch(),
@@ -383,7 +509,91 @@ const cases = {
   switch_staged_open_silent: () => launch({ staged: true, settle: undone, engine: "running", running: false }, switchTo),
   switch_staged_reused_pid: () => launch({ staged: true, settle: undone, engine: "reused", running: false }, switchTo),
   switch_staged_zombie: () => launch({ staged: true, settle: undone, engine: "zombie", running: false }, switchTo),
+  // #1093: "Move tab to profile" twice while the profile is closed: one engine, and the second tab waits for it.
+  moved_twice: () => together({ running: false, answersAfter: 1 }, [moveTab, moveTab]),
+  // Its engine never answers (it exited at start-up): the second waits until the deadline, then starts one itself.
+  moved_twice_never_answers: () => together({ running: false }, [moveTab, moveTab], { steps: [14000, 2000] }),
+  // Its window, from the menus or the profile panel (switchTo), while a moved tab is starting it: not started again
+  // through the engine's own launchInstance, but asked for once the engine answers.
+  window_while_starting: () => together({ running: false, answersAfter: 1 }, [moveTab, profileWindow], { between: 0 }),
+  switch_while_starting: () => together({ running: false, answersAfter: 1 }, [moveTab, switchTo], { between: 0 }),
+  // #1093 review: the other way round. Its window through the engine's own launchInstance starts the engine, and a
+  // moved tab, its window again or the profile panel's "Open" meanwhile waits for it instead of starting a second one.
+  moved_while_window_starts: () => together({ running: false, answersAfter: 1 }, [profileWindow, moveTab], { between: 0 }),
+  window_twice: () => together({ running: false, answersAfter: 1 }, [profileWindow, profileWindow]),
+  switch_twice: () => together({ running: false, answersAfter: 1 }, [switchTo, switchTo]),
+  // The engine it started never answers: the moved tab waits until the deadline, then starts one itself.
+  moved_while_window_never_answers: () =>
+    together({ running: false }, [profileWindow, moveTab], { between: 0, steps: [14000, 2000] }),
+  // Its engine running already: the window is brought forward, and the moved tab is sent there at once.
+  moved_after_window_running: () => together({ running: true }, [profileWindow, moveTab], { between: 0, steps: [] }),
+  // #1093 review: the engine it started has taken its bus name and never answers, so each send holds the Shell for
+  // D-Bus's timeout. Three tabs moved there: the two that wait for the start do not each send to it again and again.
+  moved_thrice_stalls: () => together({ running: false, stalls: true }, [moveTab, moveTab, moveTab], { steps: [200000] }),
+  // A send that failed slowly on a loaded bus (300 ms, twice) while the engine starts: the second tab still waits for
+  // that engine, and is sent there once it answers.
+  // #1093 review: the profile is deleted (or its id given to a new profile elsewhere) while the second tab waits for its
+  // first engine, which exited without answering. Read again at the deadline, nothing is started at the old directory,
+  // where the engine would make a new, empty profile.
+  moved_twice_deleted: () => together({ running: false, deletes: null }, [moveTab, moveTab], { steps: [16000] }),
+  moved_twice_heir: () => together({ running: false, deletes: "/profiles/new" }, [moveTab, moveTab], { steps: [16000] }),
+  switch_while_starting_deleted: () =>
+    together({ running: false, deletes: null }, [moveTab, switchTo], { between: 0, steps: [16000] }),
+  moved_twice_slow_bus: () => together({ running: false, answersAfter: 2, failMs: 300 }, [moveTab, moveTab], { steps: [5000] }),
+  // #1093 review, round 2: the mark a slow send leaves (STALL_FACTOR) outlived the engine that did not answer. Kept
+  // last: the module's marks are not reset between cases, and each of these ends past any it left.
+  // That engine went away; a launch found nothing at the name at once and started a healthy one; a second launch
+  // stayed quiet for the old mark and was told "waited" at the 15 s deadline, its engine having answered long before.
+  stalled_then_healthy: () =>
+    afterStall(async () => {
+      Object.assign(state, { stalls: false, stalling: false, answersAfter: 2, booting: null, up: false });
+      const c = begin(["--c"]);
+      await tick(0);
+      return [c, begin(["--d"])];
+    }),
+  // That engine answers again, and its window from the menus (through the engine's own launchInstance, held as a start
+  // in flight) reaches it: a tab moved there meanwhile is sent there, not held until the deadline.
+  stalled_then_window: () =>
+    afterStall(async () => {
+      Object.assign(state, { stalls: false, stalling: false, running: true });
+      profileWindow();
+      await tick(0);
+      return [begin(["--moved"])];
+    }),
+  // It still does not answer: its window's launchInstance blocks on its own send and starts another engine, and the
+  // tab moved there meanwhile sends nothing more to it.
+  stalled_window_still_stalls: () =>
+    afterStall(async () => {
+      profileWindow();
+      await tick(0);
+      return [begin(["--moved"])];
+    }),
 };
+
+/** sendOrStart(PROFILE, args) begun now: what it answered, and how long after it began (the Shell's clock). */
+function begin(args) {
+  const began = clock.now;
+  const record = { args, answer: null, after: null };
+  NulavioProfiles.sendOrStart(PROFILE, args).then(answer => Object.assign(record, { answer, after: clock.now - began }));
+  return record;
+}
+
+// An engine started on the profile that holds its bus name and never answers: a launch starts it, a second one's send
+// blocks for D-Bus's timeout (the mark) and it waits until the deadline. Then `then` changes the engine and begins the
+// launches the case looks at; the clock moves on 20 s, then far past any mark.
+async function afterStall(then) {
+  prepare({ running: false, stalls: true });
+  const a = begin(["--a"]);
+  await tick(0);
+  const stalled = [a, begin(["--b"])];
+  await tick(1000);
+  const looked = await then();
+  await tick(20000);
+  const { sent, started, launched, blocked, logged } = state;
+  const result = { stalled, looked, sent, started: started.length, launched: launched.length, blocked, logged };
+  await tick(200000);
+  return structuredClone(result);
+}
 
 const results = {};
 const wallClock = Date.now;

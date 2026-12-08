@@ -579,12 +579,27 @@ class CommandLineDestinationsTest(unittest.TestCase):
         self.assertEqual((case["helper"], case["pages"], case["logged"]), (["status"], [], []), case)
 
     def test_two_links_to_the_same_staged_profile_settle_it_once_in_order(self):
+        """Since #1093 the second link is not a second start: it waits for the engine the first one started and is
+        sent there once that engine answers (before, both links started an engine, one after the other)."""
         case = self.cases["same_destination"]
         self.assertEqual(case["while_held"], ["helper status"], case)
         self.assertEqual(case["helper"], ["status"], case)
+        self.assertEqual([args[-1] for args in case["started"]], ["https://bank.example/page"], case)
+        self.assertEqual([s["args"][-1] for s in case["sent"]], ["https://bank.example/other"], case)
+        self.assertEqual((case["pages"], case["logged"]), ([], []), case)
+
+    def test_the_second_link_starts_an_engine_only_once_the_first_start_is_over(self):
+        """#1093: when the engine the first link started never answers (it exited at start-up), the second link is not
+        held for good: once the start's deadline passes, it is settled again and starts an engine of its own."""
+        case = self.cases["same_destination_never_answers"]
+        self.assertEqual(case["helper"], ["status"], case)
         links = [args[-1] for args in case["started"]]
         self.assertEqual(links, ["https://bank.example/page", "https://bank.example/other"], case)
-        self.assertEqual((case["pages"], case["logged"]), ([], []), case)
+        sends = case["calls"][case["calls"].index("start /profiles/other") + 1 : -1]
+        self.assertGreater(len(sends), 1, case)  # it sent again while it waited, before it started
+        self.assertEqual(set(sends), {"send /profiles/other"}, case)
+        self.assertEqual(case["calls"][-1], "start /profiles/other", case)
+        self.assertEqual((case["sent"], case["pages"], case["logged"]), ([], [], []), case)
 
     # #1066 review, round 6: with one chain per destination, the unlock and blocked pages that a destination's chain
     # opened here came out after the sites that stay ([a, b, unlock, unlock, c, d]); on main every tab opened here
@@ -607,6 +622,29 @@ class CommandLineDestinationsTest(unittest.TestCase):
     def test_blocked_pages_open_in_command_line_order_for_deleted_destinations(self):
         self.assert_order("order_missing", "routing/blocked.html", "missing")
 
+    def test_a_tab_here_waits_for_a_link_that_waits_for_its_profiles_start(self):
+        """#1093 review: since a second link to a profile being started waits for that engine, a tab this command
+        line opens here after it (at start-up a site that stays, also in a running instance a page that holds a link)
+        opens once that link is sent (here, at the engine's next answer), or once the start's deadline passed and the
+        link started an engine of its own: 15 s for each link to that profile after the first, as a held `status`
+        delays it."""
+        stays = "https://a.example/1"
+        case = self.cases["stays_behind_a_start"]
+        self.assertEqual(case["opened"], [[], [stays]], case)
+        self.assertEqual([s["args"][-1] for s in case["sent"]], ["https://bank.example/other"], case)
+        self.assertEqual((case["started_links"], case["logged"]), (["https://bank.example/page"], []), case)
+        case = self.cases["stays_behind_a_start_never_answers"]
+        self.assertEqual(case["opened"], [[], [], [stays]], case)  # not after 14 s; after the 15 s deadline
+        self.assertEqual(case["started_links"], ["https://bank.example/page", "https://bank.example/other"], case)
+        case = self.cases["stays_behind_two_starts_never_answer"]
+        self.assertEqual(case["opened"], [[], [], [], [], [stays]], case)  # after two deadlines, one after the other
+        self.assertEqual(len(case["started_links"]), 3, case)
+        self.assertEqual((case["sent"], case["logged"]), ([], []), case)
+        # In a running instance, a page that holds a link after them (a rule whose destination is gone) waits the same.
+        case = self.cases["page_behind_a_start_never_answers"]
+        self.assertEqual(case["opened"], [[], [], ["routing/blocked.html"]], case)
+        self.assertEqual((case["why"], case["logged"]), (["missing"], []), case)
+
     def test_a_held_status_delays_later_tabs_here_but_not_another_destinations_send(self):
         case = self.cases["order_held"]
         self.assertEqual(case["while_held"], ["helper status", "send /profiles/third"], case)
@@ -614,6 +652,86 @@ class CommandLineDestinationsTest(unittest.TestCase):
         self.assertEqual(case["opened"], ["https://a.example/1", "vault/unlock.html", "https://b.example/2"], case)
         sent = [s["path"] for s in case["sent"]]
         self.assertEqual((sent, case["started"], case["logged"]), (["/profiles/third"], [], []), case)
+
+
+@requires_node
+class OneStartInFlightTest(unittest.TestCase):
+    """#1093: two launches of one closed profile at nearly the same time each found no engine answering the remote
+    service (the first engine was still starting) and each started one (`started: 2`). A start now stays in flight
+    for the profile's directory until its engine answers or a deadline passes, and the launches meanwhile, from
+    "Open link in profile", a rule or the engine's menus, wait for that engine and send their links to it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["in_flight"]
+
+    def assert_one_start(self, name, started, sent):
+        case = self.cases[name]
+        self.assertEqual(case["started"], started, case)
+        self.assertEqual([(s["path"], s["args"]) for s in case["sent"]], sent, case)
+        self.assertEqual(case["started_at"], [1] * len(case["started_at"]), case)
+        self.assertEqual((case["launched"], case["pages"], case["logged"]), ([], [], []), case)
+
+    def test_open_link_in_profile_twice_starts_one_engine(self):
+        self.assert_one_start("open_in_twice", [STARTED_EXPLICIT], [("/profiles/other", [*EXPLICIT, *LINK])])
+        self.assertEqual(self.cases["open_in_twice"]["answers"], [{"action": "started"}, {"action": "delivered"}])
+
+    def test_three_launches_share_the_one_start(self):
+        sent = [("/profiles/other", [*EXPLICIT, *LINK])] * 2
+        self.assert_one_start("open_in_three", [STARTED_EXPLICIT], sent)
+        answers = self.cases["open_in_three"]["answers"]
+        self.assertEqual(answers, [{"action": "started"}, {"action": "delivered"}, {"action": "delivered"}])
+
+    def test_a_rules_launch_and_open_link_in_profile_start_one_engine(self):
+        self.assert_one_start("rule_and_open_in", [STARTED_BY_RULE], [("/profiles/other", [*EXPLICIT, *LINK])])
+
+    def test_the_menus_and_open_link_in_profile_start_one_engine(self):
+        started = [["--profile", "/profiles/other", *EXPLICIT, "-new-tab", "https://example.org/moved"]]
+        self.assert_one_start("menu_and_open_in", started, [("/profiles/other", [*EXPLICIT, *LINK])])
+
+    def test_the_menus_window_waits_for_the_engine_being_started(self):
+        """Its window alone goes through the engine's own launchInstance, which would start a second engine: while
+        a start is in flight it is asked for through the remote service once that engine answers."""
+        self.assert_one_start("window_while_starting", [STARTED_EXPLICIT], [("/profiles/other", ["--profiles-activate"])])
+
+    def test_open_link_in_profile_waits_for_the_engine_the_menus_window_starts(self):
+        """#1093 review: the menus' window alone starts the engine through its own launchInstance, which nothing
+        held as a start in flight, so "Open link in profile" meanwhile started a second engine."""
+        case = self.cases["open_in_while_window_starts"]
+        self.assertEqual(case["launched"], [{"path": "/profiles/other", "urls": []}], case)
+        self.assertEqual((case["started"], case["started_at"]), ([], [0, 0]), case)
+        self.assertEqual([(s["path"], s["args"]) for s in case["sent"]], [("/profiles/other", [*EXPLICIT, *LINK])], case)
+        self.assertEqual((case["answers"][1], case["pages"], case["logged"]), ({"action": "delivered"}, [], []), case)
+
+    def test_a_window_whose_engine_never_answers_holds_open_link_in_profile_until_the_deadline_only(self):
+        case = self.cases["open_in_while_window_never_answers"]
+        self.assertEqual(case["started_at"], [0, 0, 1], case)  # after 14 s nothing more; after the 15 s deadline, one
+        self.assertEqual((case["started"], case["answers"][1]), ([STARTED_EXPLICIT], {"action": "started"}), case)
+        self.assertEqual((case["sent"], case["pages"], case["logged"]), ([], [], []), case)
+
+    def test_an_engine_that_never_answers_holds_the_next_launch_until_the_deadline_only(self):
+        case = self.cases["open_in_twice_never_answers"]
+        self.assertEqual(case["started_at"], [1, 1, 2], case)  # after 14 s still one; after the 15 s deadline, two
+        self.assertEqual(case["started"], [STARTED_EXPLICIT, STARTED_EXPLICIT], case)
+        self.assertEqual(case["answers"], [{"action": "started"}, {"action": "started"}], case)
+        self.assertEqual((case["sent"], case["logged"]), ([], []), case)
+
+    def test_after_a_deadline_one_waiter_starts_and_the_others_wait_for_it(self):
+        case = self.cases["open_in_three_never_answers"]
+        self.assertEqual(case["started_at"], [1, 1, 2, 3], case)
+        self.assertEqual(case["started"], [STARTED_EXPLICIT] * 3, case)
+        self.assertEqual(case["answers"], [{"action": "started"}] * 3, case)
+
+    def test_other_profiles_do_not_wait(self):
+        case = self.cases["other_profiles"]
+        self.assertEqual(case["started_at"], [2], case)  # both started before the Shell's clock moved
+        self.assertEqual([args[1] for args in case["started"]], ["/profiles/other", "/profiles/third"], case)
+        self.assertEqual(case["answers"], [{"action": "started"}, {"action": "started"}], case)
+
+    def test_a_start_that_fails_holds_nothing(self):
+        case = self.cases["failed_start"]
+        self.assertEqual(case["first"], ["Error: could not start"] * 2, case)
+        self.assertEqual((case["third"], case["started"]), ({"action": "started"}, [STARTED_EXPLICIT]), case)
 
 
 @requires_node

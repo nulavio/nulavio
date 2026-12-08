@@ -855,7 +855,12 @@ class RoutingTest(unittest.TestCase):
         routing = module_text("NulavioRouting.sys.mjs") + module_text("NulavioRouter.sys.mjs")
         forbidden = r"nsIProcess|Subprocess\.|/bin/sh|\bbash\b|Services\.cookies|nsICookie|SessionStore|sessionstore\.js"
         self.assertIsNone(re.search(forbidden, routing), "routing must not run commands or touch sessions")
-        self.assertIn('service.execProcess(["--profile", profile.path, ...args])', routing)
+        # Its launches start an engine only through the one start per profile that the menus use too (#1093), with
+        # an argument list.
+        self.assertIn('await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start")', routing)
+        self.assertNotIn("execProcess", routing)
+        profiles = module_text("NulavioProfiles.sys.mjs")
+        self.assertIn('this.#startHeld(path, () => service.execProcess(["--profile", path, ...args]));', profiles)
 
     def test_only_plain_url_forms_and_web_schemes_are_routed(self):
         router = module_text("NulavioRouter.sys.mjs")

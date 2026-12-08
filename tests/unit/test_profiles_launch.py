@@ -350,6 +350,129 @@ class SwitchToTest(unittest.TestCase):
 
 
 @requires_node
+class OneStartInFlightTest(unittest.TestCase):
+    """#1093: launches of one closed profile from the engine's menus at nearly the same time each found no engine
+    answering (the first was still starting) and each started one. A start now stays in flight for the profile's
+    directory until its engine answers or a deadline passes; the launches meanwhile wait for it and are sent there.
+    The same with routing's launches beside them: tests/unit/test_routing_open_in.py (OneStartInFlightTest)."""
+
+    MOVED = (*EXPLICIT, "-new-tab", "https://example.org/moved")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive("profiles_launch_driver.mjs", MODULE, ROUTED_FLAG, ROUTE_BY_FLAG)
+
+    def test_moving_two_tabs_to_a_closed_profile_starts_one_engine(self):
+        case = self.cases["moved_twice"]
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+        self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
+        self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
+
+    def test_its_window_while_it_starts_is_not_a_second_start(self):
+        """Its window alone (the menus' Profiles lists, the profile panel's "Open") goes through the engine's own
+        launchInstance, which would start a second engine: while a start is in flight it waits for that engine."""
+        for name in ("window_while_starting", "switch_while_starting"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+                self.assertEqual([s["args"] for s in case["sent"]], [["--profiles-activate"]], case)
+                self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
+        self.assertEqual(self.cases["switch_while_starting"]["answers"][1], {"action": "launched"})
+
+    def test_an_engine_that_never_answers_holds_the_next_launch_until_the_deadline_only(self):
+        case = self.cases["moved_twice_never_answers"]
+        self.assertEqual(case["started_at"], [1, 1, 2], case)  # after 14 s still one; after the 15 s deadline, two
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]] * 2, case)
+        self.assertEqual((case["sent"], case["launched"], case["logged"]), ([], 0, []), case)
+
+    def test_a_launch_while_its_window_starts_it_is_not_a_second_start(self):
+        """#1093 review: its window alone (the menus' Profiles lists, the profile panel's "Open") went through the
+        engine's own launchInstance, which starts the engine, and nothing held it as a start in flight: a moved tab,
+        its window again or a second "Open" meanwhile found no engine answering and started a second one."""
+        activate = [["--profiles-activate"]]
+        cases = (("moved_while_window_starts", [list(self.MOVED)]), ("window_twice", activate), ("switch_twice", activate))
+        for name, sent in cases:
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["launched"], 1, case)  # the engine's launchInstance, once
+                self.assertEqual((case["started"], case["started_at"]), ([], [0, 0]), case)
+                self.assertEqual([s["args"] for s in case["sent"]], sent, case)
+                self.assertEqual(case["logged"], [], case)
+        self.assertEqual(self.cases["switch_twice"]["answers"], [{"action": "launched"}] * 2)
+
+    def test_a_window_whose_engine_never_answers_holds_the_next_launch_until_the_deadline_only(self):
+        case = self.cases["moved_while_window_never_answers"]
+        self.assertEqual(case["started_at"], [0, 0, 1], case)  # after 14 s nothing more; after the 15 s deadline, one
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+        self.assertEqual((case["sent"], case["launched"], case["logged"]), ([], 1, []), case)
+
+    def test_waiting_for_an_engine_that_never_answers_adds_one_blocked_send_at_most(self):
+        """#1093 review: a send through the remote service is synchronous, and to an engine that has taken its bus name
+        but does not answer it holds the window until D-Bus's timeout (25 s in the driver). The launches that waited
+        sent to it every 250 ms, once more when the wait ended and again when read anew: eight such sends for three
+        moved tabs. Before #1093 each of the two later tabs made one; now one more for the start in flight, no more."""
+        case = self.cases["moved_thrice_stalls"]
+        self.assertEqual(len(case["blocked"]), 3, case)
+        self.assertEqual(case["answers"], ["launched"] * 3, case)
+        self.assertEqual((len(case["started"]), case["sent"], case["logged"]), (3, [], []), case)
+
+    def test_a_profile_deleted_while_a_launch_waits_is_not_started_again(self):
+        """#1093 review: a launch whose wait for a start ended without an answer read the profile again from the object
+        it began with, beside the old directory only. Deleted meanwhile (its engine had exited), or its id given to a
+        new profile elsewhere, it read as a closed plain profile and an engine was started on the old directory, which
+        the engine's --profile creates anew: an empty profile outside the group, and switchTo() said "launched"."""
+        for name in ("moved_twice_deleted", "moved_twice_heir"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+                self.assertEqual(case["started_at"], [1, 1], case)
+                self.assertEqual(case["answers"], ["launched", "launched"], case)  # the menus' launch: logged
+                self.assertEqual(len(case["logged"]), 1, case)
+                self.assertIn("not-found", case["logged"][0], case)
+        case = self.cases["switch_while_starting_deleted"]
+        self.assertEqual((case["started"], case["sent"]), ([["--profile", "/profiles/other", *self.MOVED]], []), case)
+        self.assertEqual(case["launched"], 0, case)  # nor through the engine's own launchInstance
+        self.assertEqual(case["answers"], ["launched", {"error": "not-found"}], case)
+
+    def test_a_send_that_fails_slowly_does_not_end_the_wait(self):
+        """A loaded bus: the sends fail after 300 ms while the engine starts. The second tab sends less often, still
+        waits for that engine and is sent there once it answers; no second engine."""
+        case = self.cases["moved_twice_slow_bus"]
+        self.assertEqual((case["started_at"], len(case["started"]), case["blocked"]), ([1, 1], 1, []), case)
+        self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
+
+    def test_the_mark_of_an_engine_that_did_not_answer_does_not_outlive_it(self):
+        """#1093 review, round 2: a send that failed slowly (an engine holding the bus name and not answering) kept every
+        launch quiet while a start was in flight for four times as long, also once that engine was gone: a launch that
+        then found nothing at the name started a healthy engine, and a second one sent nothing to it and was told
+        "waited" at the 15 s deadline. A send that fails at once (nothing at the name) ends the mark."""
+        case = self.cases["stalled_then_healthy"]
+        self.assertEqual([(r["answer"], r["after"]) for r in case["stalled"]], [("started", 0), ("waited", 25000)], case)
+        self.assertEqual([(r["answer"], r["after"]) for r in case["looked"]], [("started", 0), ("delivered", 500)], case)
+        self.assertEqual(([s["args"] for s in case["sent"]], case["started"]), ([["--d"]], 2), case)
+        self.assertEqual((len(case["blocked"]), case["logged"]), (1, []), case)
+
+    def test_a_window_that_reaches_its_engine_ends_the_mark_and_one_that_blocks_keeps_it(self):
+        """The same mark, that engine answering again: its window from the menus goes through the engine's own
+        launchInstance, which sends to it first, and is held as a start in flight. A tab moved there meanwhile was held
+        until the deadline. That launchInstance returning at once met nothing that does not answer, so the tab is sent
+        now; when it blocked on its own send, the mark stays and the tab sends nothing more to that engine."""
+        case = self.cases["stalled_then_window"]
+        self.assertEqual([(r["answer"], r["after"]) for r in case["looked"]], [("delivered", 0)], case)
+        self.assertEqual([s["args"] for s in case["sent"]], [["--moved"]], case)
+        self.assertEqual((case["launched"], case["started"], len(case["blocked"])), (1, 1, 1), case)
+        case = self.cases["stalled_window_still_stalls"]
+        self.assertEqual([(r["answer"], r["after"]) for r in case["looked"]], [("waited", 15000)], case)
+        self.assertEqual(case["sent"], [], case)
+        self.assertEqual((case["launched"], len(case["blocked"])), (1, 2), case)  # the second send, and the window's own
+
+    def test_a_window_of_a_running_profile_holds_nothing_once_it_answers(self):
+        case = self.cases["moved_after_window_running"]
+        self.assertEqual([s["args"] for s in case["sent"]], [list(self.MOVED)], case)
+        self.assertEqual((case["started"], case["launched"], case["started_at"]), ([], 1, [0]), case)
+
+
+@requires_node
 class ChooserLaunchTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
