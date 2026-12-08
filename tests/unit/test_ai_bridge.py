@@ -4044,6 +4044,150 @@ class AuditTest(Home):
         self.assertEqual(result["content"][0]["text"], f"The click was done {why}")
         self.assertEqual((page.sent, page.held), ([], 1))
 
+    def tab_goes(self, page, gone="no tab t1; call tabs_list") -> None:
+        """The tab's engine, through Bridge.bidi, refuses the tab once `page.gone` is set, with _owner's error for a
+        tab no engine holds; _settle looks it up first, as it does. The page() harness stands in for both."""
+        page.gone = False
+        engine = page.engine
+
+        def bidi(tab=None, **_k):
+            if tab is not None and page.gone:
+                raise tools.ToolError(gone)
+            return engine
+
+        def settle(tab, *_a, **_k):
+            tools.Bridge.bidi(tab)
+            return False
+
+        tools.Bridge.bidi.side_effect = bidi
+        tools.Bridge._settle.side_effect = settle
+
+    def test_a_tab_gone_while_a_form_is_settled_says_what_was_done(self):
+        # _forms_settle (#1367, left by #1351): after the count and the read of the tab's address, the tab's engine is
+        # looked up again (bidi(tab)) to send the forms counted (mark, _in_realms) and to wait for the page they lead
+        # to (_settle). A tab gone by then got _owner's "no tab t1; call tabs_list" with nothing else, possibly after a
+        # form went: after navigate or tab_new the agent read only "no tab t1; call tabs_list The tab is t1." and could
+        # take the navigation, the tab or the form for not done. It now says what was done and whether a form of this
+        # settle went, in _done's words and once, ends its sentence before the tab, and names no site.
+        url = "https://example.org/pay"
+        calls = (("navigate", {"tab": "t1", "url": url}), ("tab_new", {"url": url}))
+        said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
+        went = ", and the form the page then tried to send was let go"
+        gone = "no tab t1; call tabs_list"
+        # Where the tab goes: before anything counted was sent (once its address was read after the count), between
+        # the two documents counted (the first one's form sent), or after the only one was sent.
+        stages = ("before the send", "during the send", "after the send")
+        for (tool, arguments), stage, sent in itertools.product(calls, stages, (False, True)):
+            with self.subTest(tool=tool, stage=stage, sent=sent):
+                approver = Approve("once")
+                bridge, page = self.page(approver)
+                self.tab_goes(page)
+                # Where the settle the tab goes in is: the page the navigation loaded, or the one its form led to.
+                last = "https://example.org/done" if sent else url
+                if sent:
+                    page.landed = lambda page=page: page.url == url and page.goes("https://example.org/done", held=1)
+                command = page.engine.command.side_effect
+                counted = []
+
+                def engine(method, params=None, page=page, command=command, stage=stage, last=last, counted=counted, **k):
+                    if method == "browsingContext.create":
+                        return {"context": "t1"}
+                    if (
+                        method == "browsingContext.getTree"
+                        and "root" in params
+                        and stage == "during the send"
+                        and page.url == last
+                    ):
+                        # A frame in the page, which holds a form too.
+                        return {"contexts": [{"context": "t1", "url": page.url, "children": [{"context": "f1"}]}]}
+                    fn = params.get("functionDeclaration") if method == "script.callFunction" else None
+                    if fn == tools.FORMS_HELD_FN and params["target"].get("context") == "f1":
+                        held = page.held
+                        return {"type": "success", "realm": f"{page.realm}-f1", "result": {"type": "number", "value": held}}
+                    at = page.url  # before a form sent here leads elsewhere
+                    out = command(method, params, **k)
+                    if fn == tools.FORMS_HELD_FN and at == last and page.held:
+                        counted.append(page.realm)
+                    if method == "browsingContext.getTree" and "root" not in params and counted:
+                        page.gone = stage == "before the send"  # the address after the count was read, then it went
+                    if fn in (tools.FORMS_SEND_FN, tools.FORMS_OPEN_FN) and at == last:
+                        page.gone = stage != "before the send"  # the first document's form was sent, then it went
+                    return out
+
+                page.engine.command.side_effect = engine
+                result = bridge.call(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                done = said[tool] + (went if sent else "")
+                if stage == "before the send":
+                    expected = f"{done}; {gone}."
+                elif sent:  # a second form went, the one of the page the first led to
+                    expected = f"{done}; the form the page it led to then tried to send was let go too; {gone}."
+                else:
+                    expected = f"{said[tool]}{went}; {gone}."
+                self.assertEqual(text, f"{expected} The tab is t1.")
+                self.assertEqual(text.count("was done"), 1)
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                first = [("realm-2", url)] if sent else []
+                last_sent = [] if stage == "before the send" else [("realm-3" if sent else "realm-2", last)]
+                self.assertEqual(page.sent, first + last_sent)
+                self.assertNotIn("example.org", json.dumps(result))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "error:tool")
+        # After a click, and for a form held from an earlier action, the same: here the tab goes after the send.
+        for earlier in (False, True):
+            with self.subTest(earlier=earlier):
+                bridge, page = self.page(Approve("once"))
+                self.tab_goes(page)
+                if earlier:
+                    page.held = 1
+                    page.click = lambda: self.fail("clicked: the earlier form comes first")
+                else:
+                    page.click = lambda page=page: setattr(page, "held", 1)  # a handler sends the form
+                command = page.engine.command.side_effect
+
+                def engine(method, params=None, page=page, command=command, **k):
+                    out = command(method, params, **k)
+                    if method == "script.callFunction" and params["functionDeclaration"] == tools.FORMS_SEND_FN:
+                        page.gone = True
+                    return out
+
+                page.engine.command.side_effect = engine
+                result = bridge.call(*self.CLICK)
+                self.assertTrue(result["isError"], result)
+                what = "An earlier action" if earlier else "The click"
+                self.assertEqual(result["content"][0]["text"], f"{what} was done{went}; {gone}.")
+                self.assertEqual(page.sent, [("realm-1", "https://example.org/cart")])
+
+    def test_a_tab_gone_while_its_form_is_refused_keeps_the_refusal(self):
+        # _forms_settle (#1367): the person refused the form, and the tab went while the question was open. Dropping
+        # the form looked the tab up (bidi(tab)) and its "no tab t1; call tabs_list" took the place of the refusal.
+        # A tab that is gone took its forms with it: the refusal is said, with what was done.
+        url = "https://example.org/pay"
+        calls = (("navigate", {"tab": "t1", "url": url}), ("tab_new", {"url": url}))
+        said = {"navigate": "The navigation was done", "tab_new": "The tab was opened and the navigation was done"}
+        for tool, arguments in calls:
+            with self.subTest(tool=tool):
+                approver = Approve("deny")
+                bridge, page = self.page(approver)
+                self.tab_goes(page)
+                approver.meanwhile = lambda page=page: setattr(page, "gone", True)
+                command = page.engine.command.side_effect
+                page.engine.command.side_effect = lambda method, *a, command=command, **k: (
+                    {"context": "t1"} if method == "browsingContext.create" else command(method, *a, **k)
+                )
+                result = bridge.call(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    f" {said[tool]}; the form the page then tried to send was not sent. The tab is t1."
+                ), text)  # fmt: skip
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                self.assertEqual((page.sent, page.dropped, page.held), ([], [], 1))
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual((entry["outcome"], entry.get("reason")), ("denied", "denied"))
+
     def uploads_from(self, bridge) -> None:
         """An AI Workspace started with uploads, whose uploads folder holds report.txt."""
         folder = self.home / "uploads"
