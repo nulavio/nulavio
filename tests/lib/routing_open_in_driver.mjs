@@ -798,7 +798,9 @@ async function receivedRunning(urls) {
   reset({ rules: HEIR_RULES, running: false });
   const cmdLine = commandLine(urls);
   NulavioRouting.handleCommandLine(cmdLine);
-  for (let i = 0; i < 40; i++) {
+  // Until the link the dead rule names reaches its outcome (the blocked page), within a bound; a link that stays here
+  // reaches none, and the test then fails on what was captured.
+  for (let turn = 0; !state.opened.length && turn < 400; turn++) {
     await flush();
   }
   return { left: cmdLine.left, opened: state.opened, ...outcome() };
