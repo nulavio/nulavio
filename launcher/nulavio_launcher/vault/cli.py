@@ -491,7 +491,12 @@ def _change(args) -> int:
                     removed = remove_os_keyring(vault, env.id)
                 else:
                     vault.remove(env.id)
-            vault.save()
+            try:
+                vault.save()
+            except BaseException:
+                if removed is not None and (left := _taken_back(vault, removed, args.envelope)):
+                    _err(MESSAGES["keyring-left"].format(code=printable(left), envelope=printable(args.envelope)))
+                raise
             unrecorded = _record(record)
             if removed is not None:
                 # Once the key file no longer holds it: an item the keyring keeps opens nothing, and is said (#968).
@@ -586,6 +591,23 @@ def _confirm_recovery_code(box, typed: str, shown: str) -> bool | None:
         return None
     finally:
         vault.lock()
+
+
+def _taken_back(vault: Vault, attributes: dict[str, str], envelope_id: str) -> str | None:
+    """After a Vault.save() that raised, under the same state lock: the computer login's key taken back as after a
+    save, when no key file holds its envelope any more (#968 review), and take_back()'s code returned.
+
+    save() replaces vault.json.bak, then vault.json, then syncs their folder: a failure at that last step leaves both
+    without the envelope, and its key opens nothing there. One earlier leaves it in vault.json, and its key is kept
+    (the keyring is not asked). A file that does not read as a key file may hold it."""
+    for path in (vault.path, vault.path.with_suffix(vault.path.suffix + ".bak")):
+        try:
+            held = envelope_id in [e["id"] for e in json.loads(path.read_text(encoding="utf-8"))["envelopes"]]
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            held = True
+        if held:
+            return None
+    return take_back(keyring(), attributes)
 
 
 def _record(record) -> bool:
@@ -781,7 +803,12 @@ def api_request(request: dict) -> dict:
                         removed = remove_os_keyring(vault, env.id)
                     else:
                         vault.remove(env.id)
-                vault.save()
+                try:
+                    vault.save()
+                except BaseException:
+                    if removed is not None:
+                        _taken_back(vault, removed, env.id)  # logged when left; the answer is the error
+                    raise
                 if _record(record):
                     result["warning"] = "not-recorded"
                 if removed is not None:

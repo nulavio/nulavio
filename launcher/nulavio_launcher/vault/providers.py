@@ -162,7 +162,8 @@ def remove_os_keyring(vault: Vault, envelope_id: str) -> dict[str, str]:
     opens nothing Nulavio keeps. A new key's staged key file (P.vault/rekey/, settled before any change under the same
     lock: Container.recording) has its own envelopes and items, and the record inside the volume holds a generation,
     no key. What it still opens is what any removed method's secret opens: a copy of the key file from before (R70).
-    A save that fails leaves the method and its item as they were."""
+    A save that fails before vault.json is replaced leaves the method and its item as they were; one that fails
+    after it takes the item back all the same (vault.cli._taken_back)."""
     env = next((e for e in vault.envelopes("os-keyring") if e.id == envelope_id), None)
     if env is None:
         raise VaultError("not-found")
