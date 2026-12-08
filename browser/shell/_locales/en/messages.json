@@ -449,6 +449,8 @@
   "err_mountpoint_not_empty": {"message": "Unexpected files appeared in the locked profile folder. Nothing was opened."},
   "err_keyring_unavailable": {"message": "The system keyring is not available."},
   "err_keyring_missing": {"message": "The system keyring no longer has this profile's key."},
+  "err_forget_keyring_clear_failed": {"message": "The assistant was not removed, and its settings were left as they were: the system keyring did not confirm that the assistant's API key is gone (it may be locked, or not running in this session). Unlock or start the system keyring, then try again."},
+  "err_forget_keyring_unavailable": {"message": "The assistant was not removed, and its settings were left as they were: the system keyring is not available (the Nulavio tools could not reach it, or it did not answer in time). Make sure the system keyring is installed and running, answer its unlock prompt if one is showing, then try again."},
   "err_bad_secret": {"message": "Enter the password or code."},
   "err_temporary_not_opened": {"message": "The temporary window could not be opened. Its profile was already made: the Nulavio tools delete it in about two minutes."},
   "err_helper_failed": {"message": "The Nulavio tools did not answer. Nothing was changed."},
