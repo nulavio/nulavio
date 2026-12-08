@@ -69,8 +69,8 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(names["browser.startup.homepage"], "@STARTPAGE_URL@")
 
     def test_unsafe_renegotiation_is_shown_as_broken_and_watched(self):
-        # #1319: a TLS 1.2 server without secure renegotiation (RFC 5746) gets a broken padlock, not a secure one.
-        # Only the indicator: refusing the connection (require_safe_negotiation) stays the engine's default.
+        # #1319: a TLS 1.2 server without secure renegotiation (RFC 5746) is shown as not secure, not as secure.
+        # Only how it is shown: refusing the connection (require_safe_negotiation) stays the engine's default.
         baseline = {p.name: p for p in self.baseline}
         pref = baseline["security.ssl.treat_unsafe_negotiation_as_broken"]
         self.assertIs(pref.value, True)
