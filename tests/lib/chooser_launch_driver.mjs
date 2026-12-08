@@ -615,6 +615,11 @@ const missing = () => {
 const notAProtections = () => {
   throw Object.assign(new Error("a mounted file system is where its files were set aside"), { code: "staging-refused" });
 };
+// Refused because the profile's own folder is a file, a link or another user's empty folder, which no protection
+// leaves there (#1184): moving the staging entry away is no fix (#1192), so its own code and words.
+const profileFolderRefused = () => {
+  throw Object.assign(new Error("a link"), { code: "profile-folder-refused" });
+};
 // Refused although the staged folder's records match this profile's protection: the protected copy cannot be shown to
 // be complete (#1181), so the staged folder may be the only copy that opens.
 const unproven = () => {
@@ -680,6 +685,9 @@ const cases = {
   // A folder there that the helper refuses as no protection's (another user's, a mount): said as the others (#1069).
   staged_folder_not_a_protections: () => launch({ staged: true, settle: notAProtections }),
   staged_folder_unproven: () => launch({ staged: true, settle: unproven }),
+  // A folder there beside a profile folder that is a file, a link or another user's (#1192): said with both paths.
+  staged_folder_profile_folder_refused: () => launch({ staged: true, settle: profileFolderRefused }),
+  staged_folder_profile_folder_refused_bidi: () => launch({ staged: true, settle: profileFolderRefused, path: BIDI_PATH }),
   // #1164: a right-to-left override in the profile's parent folder (NULAVIO_HOME, XDG_DATA_HOME), for both notices.
   staged_file_bidi: () => launch({ staged: "file", path: BIDI_PATH }),
   staged_folder_unproven_bidi: () => launch({ staged: true, settle: unproven, path: BIDI_PATH }),

@@ -22,10 +22,26 @@ taken by the one write that says it. The state is found by the stream's identity
 stream its owner drops is not kept open; one that cannot be weakly referenced (None) keeps no state, so what it loses
 is not reported.
 
-What it covers: a pipe, which is what an MCP client gives its server, and a Unix socket. What it does not: a terminal
-whose other side nobody reads can still make a write wait after poll() calls it writable (#1049), and another process
-writing to the same pipe between the poll and the write could still make that one write wait. The Bridge's own
-children (the engine, the approval dialog) get /dev/null as their stderr.
+A terminal is different (#1049): poll() calls a pseudo-terminal writable once a few hundred bytes of it are read, and
+a blocking write of a whole line then waits for the rest. So a line for a terminal goes out through a description of
+its own, opened again from /proc/self/fd with O_NONBLOCK (and O_NOCTTY, so it never becomes this process's
+controlling terminal): the write takes what fits and the rest of the line is counted as lost, as for a socket. The
+client's description, which the shell that started it may share, keeps its flags; setting O_NONBLOCK on it, even for
+one write, would make the other writers to that terminal fail with EAGAIN meanwhile, and stay set if this process
+were killed in between. A terminal that cannot be opened again (no /proc, a terminal of another user, the master side
+of a pseudo-terminal, which would make a new one) loses the line, counted, rather than risk a write that waits. A
+terminal the user stopped with Ctrl-S loses lines in the same way instead of holding them.
+
+What Python itself writes to stderr goes through here too once `capture_uncaught()` ran (#1045, for the rest of the
+process of `nulavio ai serve`): the traceback of an exception nothing catches, in the main thread (sys.excepthook)
+or in another (threading.excepthook), the one of an exception Python can only ignore (sys.unraisablehook, a __del__
+that fails), and its warnings (warnings.showwarning). A short line that says what failed goes first, then the
+traceback one line at a time, so what does not fit is dropped and counted like any other line. The exit status is
+Python's own (1 for an uncaught exception), since only the printing is replaced.
+
+What it covers: a pipe, which is what an MCP client gives its server, a Unix socket and a terminal. What it does not:
+another process writing to the same pipe between the poll and the write could still make that one write wait. The
+Bridge's own children (the engine, the approval dialog) get /dev/null as their stderr.
 """
 
 from __future__ import annotations
@@ -37,11 +53,16 @@ import socket
 import stat
 import sys
 import threading
+import traceback
+import warnings
 import weakref
 
 LINE = select.PIPE_BUF  # the most one log line may take, the note of lost lines included
 _lock = threading.Lock()  # one poll and one write at a time; neither blocks, so no one waits long here
 _count_lock = threading.Lock()  # held only to count or to look a stream up, never across a write
+_local = threading.local()  # `busy` while this thread writes a line: a hook that runs then (a warning, a collection
+# inside the write) drops its lines, uncounted, since the locks it would take may be this thread's, held now
+_warnings_before = None  # warnings.showwarning before capture_uncaught(), for a warning that has a file of its own
 
 
 class _Stream:
@@ -85,6 +106,15 @@ def _forget(key: int, ref) -> None:
 
 def log(text: str) -> None:
     """Write one line to stderr if it fits now, else drop it. Never blocks on a pipe nobody reads and never raises."""
+    busy = getattr(_local, "busy", False)
+    _local.busy = True  # the hooks below write nothing while this thread writes a line
+    try:
+        _log(text)
+    finally:
+        _local.busy = busy
+
+
+def _log(text: str) -> None:
     stream = sys.stderr
     state = _state(stream)
     try:
@@ -149,7 +179,13 @@ def _write(fd: int, stream, state: _Stream, text: str) -> None:
                 text = text[: min(len(text) - 1, len(text) * room // body)]
                 data = owed + _encode(encoder, at, head + text + "\n")
         # One write: no loop that would wait for the rest.
-        sent = _send(fd, data) if stat.S_ISSOCK(os.fstat(fd).st_mode) else os.write(fd, data)
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISSOCK(mode):
+            sent = _send(fd, data)
+        elif stat.S_ISCHR(mode) and os.isatty(fd):
+            sent = _to_terminal(fd, data)
+        else:
+            sent = os.write(fd, data)
     except Exception:
         if encoder:
             encoder.setstate(at)  # nothing went out: a byte-order mark is still to come
@@ -194,6 +230,19 @@ def _send(fd: int, data: bytes) -> int:
         sock.detach()  # the descriptor stays stderr's
 
 
+def _to_terminal(fd: int, data: bytes) -> int:
+    """One write to a terminal through a description of its own that does not wait (#1049): what fits goes out,
+    and BlockingIOError when nothing does. The descriptor's own flags stay as they are."""
+    link = f"/proc/self/fd/{fd}"
+    if os.path.basename(os.readlink(link)) == "ptmx":  # a pseudo-terminal's master: opening it would make a new one
+        raise BlockingIOError
+    own = os.open(link, os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        return os.write(own, data)
+    finally:
+        os.close(own)
+
+
 def _note(dropped: int) -> str:
     return f"nulavio-ai: {dropped} log line{'s' if dropped != 1 else ''} dropped: stderr was not read\n" if dropped else ""
 
@@ -232,3 +281,73 @@ def _encode(encoder, at, text: str) -> bytes:
 def _count(state: _Stream) -> None:
     with _count_lock:
         state.dropped += 1
+
+
+def capture_uncaught() -> None:
+    """From now on, for the rest of the process, what Python itself would print to stderr goes through log() (#1045):
+    the traceback of an exception nothing catches, in any thread, one Python can only ignore, and a warning. Not
+    undone when `nulavio ai serve` returns: the main thread's traceback is printed after, and a daemon thread may
+    still fail while the interpreter exits."""
+    global _warnings_before
+    if warnings.showwarning is not _showwarning:
+        _warnings_before = warnings.showwarning
+    sys.excepthook = _excepthook
+    sys.unraisablehook = _unraisablehook
+    threading.excepthook = _thread_excepthook
+    warnings.showwarning = _showwarning
+
+
+def _excepthook(kind, value, tb) -> None:
+    _report(f"nulavio-ai: an error nothing caught: {_name(kind)}", kind, value, tb)
+
+
+def _thread_excepthook(args) -> None:
+    if args.exc_type is SystemExit:  # as Python's own: a thread that exits says nothing
+        return
+    try:
+        where = f" in thread {args.thread.name}" if args.thread is not None else ""
+    except Exception:
+        where = ""
+    _report(f"nulavio-ai: an error nothing caught{where}: {_name(args.exc_type)}", args.exc_type, args.exc_value,
+            args.exc_traceback)  # fmt: skip
+
+
+def _unraisablehook(args) -> None:
+    _report(f"nulavio-ai: an error Python ignored: {_name(args.exc_type)}", args.exc_type, args.exc_value,
+            args.exc_traceback)  # fmt: skip
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None) -> None:
+    """A warning for stderr goes through log(), one line at a time; one for a file of its own goes there as before."""
+    if file is not None and file is not sys.stderr and _warnings_before is not None:
+        _warnings_before(message, category, filename, lineno, file, line)
+        return
+    if getattr(_local, "busy", False):
+        return
+    try:
+        lines = warnings.formatwarning(message, category, filename, lineno, line).splitlines()
+    except Exception:
+        lines = [f"nulavio-ai: a warning: {_name(category)}"]
+    for text in lines:
+        log(text)
+
+
+def _report(summary: str, kind, value, tb) -> None:
+    """A short line that says what failed, then the traceback one line at a time: what does not fit is dropped and
+    counted. Never raises and never writes through sys.stderr, whose lock a blocked write would hold."""
+    if getattr(_local, "busy", False):
+        return
+    log(summary)
+    try:
+        lines = "".join(traceback.format_exception(kind, value, tb)).splitlines()
+    except Exception:
+        return
+    for text in lines:
+        log(text)
+
+
+def _name(kind) -> str:
+    try:
+        return kind.__qualname__
+    except Exception:
+        return "exception"

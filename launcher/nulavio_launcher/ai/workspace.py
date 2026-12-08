@@ -397,7 +397,11 @@ class ProfileTarget(Workspace):
         self.downloads_dir = downloads_dir
         self.uploads_dir = None
         self.wrote_prefs = False  # this target put its lines in the profile: stop() takes them out of prefs.js too
-        self.holding = False  # this target holds its protected profile's state lock (_held)
+        # The thread that holds this protected profile's state lock (_held), and the stops on other threads that run under
+        # it: that thread lets the lock go only once they are over (#1333). Both under _holding.
+        self._holder: int | None = None
+        self._borrowers = 0
+        self._holding = threading.Condition()
         self.vault_box = None  # check() found a Vault beside the profile: _before_launch() looks at its folder again
         self._stopping = threading.Lock()  # a failed start and the Bridge's shutdown can both try to stop this target
 
@@ -528,8 +532,12 @@ class ProfileTarget(Workspace):
 
         `stopping`: stop() holds it from before the engine exits until the temporary prefs are out of the profile,
         so the watcher, which sees the engine exit, locks the volume only after that (review of #826). A lock that
-        cannot be had does not keep the engine running there. Already held by this target (a start that failed
-        stops under it), it is not asked for again."""
+        cannot be had does not keep the engine running there. Already held by this thread (a start that failed stops
+        under it), it is not asked for again. Held by a start on another thread (the end of the session, Bridge.end,
+        stops the target while a start that gives up still holds it), the stop runs under that start's hold without
+        waiting for it, and the start lets the lock go only once that stop is over (#1333): the watcher never locks
+        the volume while the lines are being removed, and neither thread waits for the other to let go. A start on
+        another thread while a stop holds it waits for that stop, and gives up once the stop has closed the target."""
         from ..vault.storage import Container, StorageError
 
         box = Container(self.profile_dir)
@@ -541,19 +549,44 @@ class ProfileTarget(Workspace):
             if not stopping:
                 raise
             protected = False  # the engine is stopped all the same (reviews 2 and 3 of #826)
-        if self.holding or not protected:
+        if not protected:
             yield
             return
+        me = threading.get_ident()
         with contextlib.ExitStack() as held:
+            with self._holding:
+                deadline = time.monotonic() + 10.0
+                while not stopping and self._holder not in (None, me):
+                    if self._gone():
+                        raise Cancelled()  # the stop that holds it closed this target, or the session ended
+                    if time.monotonic() >= deadline:
+                        raise TargetError("profile-busy", self.label)
+                    self._holding.wait(0.2)
+                if self._holder == me:
+                    mine = False  # held by this thread already: its own hold lets it go
+                elif self._holder is not None:
+                    mine = None  # a stop under another thread's hold
+                    self._borrowers += 1
+                else:
+                    mine = False  # True once this hold has the lock
+                    try:
+                        held.enter_context(box._state_lock(wait=10.0))
+                    except StorageError:
+                        if not stopping:
+                            raise TargetError("profile-busy", self.label) from None
+                    else:
+                        self._holder, mine = me, True
             try:
-                held.enter_context(box._state_lock(wait=10.0))
-            except StorageError:
-                if not stopping:
-                    raise TargetError("profile-busy", self.label) from None
-            else:
-                self.holding = True
-                held.callback(setattr, self, "holding", False)
-            yield
+                yield
+            finally:
+                with self._holding:  # before the lock goes (ExitStack): the stops under this hold are over first
+                    if mine is None:
+                        self._borrowers -= 1
+                    elif mine:
+                        while self._borrowers:
+                            self._holding.wait()
+                        self._holder = None
+                    self._holding.notify_all()
 
     def stop(self) -> None:
         with self._stopping, self._held(stopping=True):
