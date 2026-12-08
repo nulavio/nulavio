@@ -1177,7 +1177,9 @@ class Bridge:
         given = {p.get("label"): p.get("path") for p in agent.get("profiles", [])}
         blocked = not agent or policy.effective_mode(agent, "authenticated_sessions", self.session_id)[0] == "block"
         for label, target in list(self.profiles.items()):
-            if blocked or given.get(label) != str(target.profile_dir):
+            # The path as granted: the target goes by the folder it resolves to, the grant by the path it was made with
+            # (#702).
+            if blocked or given.get(label) != target.granted:
                 self._close_profile(label)
         # More than one place open while a second place is now blocked: no call could act in any of them, so the
         # user's profiles are let go (the AI Workspace is the agent's own and stays).
@@ -2039,6 +2041,10 @@ class Bridge:
                     f"another file system is mounted at the folder of the profile {label}; nothing was started"
                 ),
                 "profile-unchecked": f"the folder of the profile {label} could not be checked; nothing was started",
+                # #848: its user.js is a link, a FIFO or a file that is not the user's (or cannot be read); left as it is.
+                "profile-unsafe-file": (
+                    f"the profile {label} has a user.js that is not a file of the user's; nothing was started"
+                ),
             }
             raise ToolError(messages.get(exc.code, f"the profile {label} could not be opened")) from None
         except (WorkspaceError, EngineError, BidiError):  # includes Cancelled before its engine started (#646)
