@@ -1867,6 +1867,52 @@ class VaultFolderTest(StorageCase):
         self.assertEqual(len(table), 2)
         self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
 
+    def test_a_lock_whose_volume_goes_away_before_its_last_unmount_attempt_locks_the_bare_folder(self):
+        # #1162: the volume goes away between the unmount loop's look and its last `fusermount -u P` (unmounted by
+        # hand, or another lock won), which then fails as P is no longer a mount point. Past the deadline that failure
+        # said "busy" to `nulavio vault lock`, with the profile locked and its bare folder left as it was (writable,
+        # after a crash or an older version), and the end of a supervised run ran `fusermount -u -z` on the bare folder.
+        # Both now look again first: nothing mounted is a lock, the folder 0500, and no detach. With P.vault in order
+        # and refused (#1127's guard reads the stack before that attempt and finds the volume still there).
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        routes = {"nulavio vault lock": {}, "the end of a supervised run": {"after_exit": True}}
+        for number, (name, kwargs) in enumerate(routes.items()):
+            for refused in (False, True):
+                with self.subTest(name, refused=refused):
+                    label = f"gone-{number}-{int(refused)}"
+                    if refused:
+                        prof = self._refused_vault_folder(label)
+                        table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]
+                    else:
+                        prof, _ = self.encrypted_profile(label)
+                        os.chmod(prof.path, 0o700)  # left writable (a crash, an older version): the lock repairs it
+                        table = [self._own_volume_row(prof, b"40", b"35")]
+                    calls, real = [], subprocess.run
+
+                    def run(argv, *args, table=table, calls=calls, real=real, prof=prof, **kwargs):
+                        if not Path(argv[0]).name.startswith("fusermount"):
+                            return real(argv, *args, **kwargs)
+                        calls.append([str(a) for a in argv[1:]])
+                        if "-z" in argv:
+                            table.clear()
+                            return subprocess.CompletedProcess(argv, 0, b"", b"")
+                        table.clear()  # gone by other means just before this attempt, which then fails as fusermount3 does
+                        stderr = b"fusermount3: entry for " + os.fsencode(str(prof.path)) + b" not found in /etc/mtab"
+                        return subprocess.CompletedProcess(argv, 1, b"", stderr)
+
+                    clock = mock.Mock(wraps=time)  # storage's clock only: its time for files held open runs out at once
+                    clock.monotonic.side_effect = iter(range(0, 10_000, 100)).__next__
+                    with (
+                        mock.patch.object(storage, "mountinfo_lines", side_effect=lambda table=table, **_kw: list(table)),
+                        mock.patch.object(storage.subprocess, "run", side_effect=run),
+                        mock.patch.object(storage, "time", clock),
+                        mock.patch.object(profile.Profile, "running_pid", autospec=True, return_value=None),
+                    ):
+                        profiles.lock(prof, **kwargs)  # no "busy"
+                    self.assertEqual(calls, [["-u", str(prof.path)]])  # one attempt, past the deadline; no detach
+                    self.assertEqual(table, [])
+                    self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), storage.LOCKED_MODE)
+
     def test_the_watcher_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_visible_at_its_folder(self):
         # #1129: `nulavio vault autolock` on a profile whose P.vault is refused went on past the refusal and unmounted
         # the top mount at P once its grace ended, the user's SSHFS too (started by hand there: the helper starts it
