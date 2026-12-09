@@ -16,6 +16,7 @@ Each generator writes only the entries of the pictures it made, and only once al
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -49,20 +50,26 @@ def entry(picture: Path, sources: list[Path]) -> dict:
 def write(renders: dict[Path, list[Path]], record: Path | None = None) -> None:
     """Record `renders` (picture -> the files it was made from), as they are now on disk, keeping the
     other entries. Written whole or not at all, sorted, so that two runs on the same files write the
-    same bytes."""
+    same bytes. The record's directory is locked from the read to the move, so that two generators
+    run at once (build_icons.py and build_social.py) each keep the other's entries: the second waits."""
     record = record or RECORD
-    data = load(record)
-    for picture, sources in renders.items():
-        data[relative(picture)] = entry(picture, sources)
-    text = json.dumps(dict(sorted(data.items())), indent=2, sort_keys=True) + "\n"
-    fd, name = tempfile.mkstemp(prefix=f".{record.name}.", suffix=".tmp", dir=record.parent)
+    held = os.open(record.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write(text)
-        os.replace(name, record)
-    except BaseException:
-        Path(name).unlink(missing_ok=True)
-        raise
+        fcntl.flock(held, fcntl.LOCK_EX)
+        data = load(record)
+        for picture, sources in renders.items():
+            data[relative(picture)] = entry(picture, sources)
+        text = json.dumps(dict(sorted(data.items())), indent=2, sort_keys=True) + "\n"
+        fd, name = tempfile.mkstemp(prefix=f".{record.name}.", suffix=".tmp", dir=record.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(text)
+            os.replace(name, record)
+        except BaseException:
+            Path(name).unlink(missing_ok=True)
+            raise
+    finally:
+        os.close(held)
 
 
 def stale(expected: dict[Path, tuple[list[Path], str]], record: Path | None = None) -> list[str]:

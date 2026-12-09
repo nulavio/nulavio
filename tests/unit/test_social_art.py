@@ -272,6 +272,67 @@ class SocialArtTest(unittest.TestCase):
             self.assertEqual(png.read_bytes(), b"a new card")
             self.assertEqual([p.name for p in Path(tmp).iterdir()], [png.name])
 
+    def test_a_card_whose_render_fails_leaves_the_one_before_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "social-preview.png"
+            png.write_bytes(b"the card before")
+
+            def fails(source, out):
+                out.write_bytes(b"half a card")
+                raise subprocess.CalledProcessError(1, ["magick"])
+
+            with mock.patch.object(build_social, "rasterise_card", fails), self.assertRaises(subprocess.CalledProcessError):
+                build_social.write_card(Path(tmp) / "card.svg", png)
+            self.assertEqual(png.read_bytes(), b"the card before")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], [png.name])
+
+    def test_two_runs_drawing_the_card_at_once_do_not_share_where_they_draw_it(self):
+        """Run B draws and moves its card while run A is drawing its own: neither moves or deletes the
+        other's, and A's is checked and moved in whole (#870)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "social-preview.png"
+            png.write_bytes(b"the card before")
+            drawn = []
+
+            def draws(source, out):
+                drawn.append(out)
+                if len(drawn) == 1:  # A, with B run to the end in between
+                    out.write_bytes(b"A's card")
+                    build_social.write_card(source, png)
+                    self.assertEqual(out.read_bytes(), b"A's card")
+                else:
+                    out.write_bytes(b"B's card")
+
+            with mock.patch.object(build_social, "rasterise_card", draws):
+                build_social.write_card(Path(tmp) / "card.svg", png)
+            self.assertEqual(png.read_bytes(), b"A's card")
+            self.assertNotEqual(drawn[0].parent, drawn[1].parent)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], [png.name])
+
+    def test_a_full_run_is_refused_while_another_run_writes_into_its_directories(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_social, "OUT", Path(tmp) / "social"):
+            out = build_social.OUT
+            (out / "posts").mkdir(parents=True)
+            (out / "posts" / "16x9-en.svg").write_text("the post before", encoding="utf-8")
+            for held in (out, out / "posts"):  # another full run, or a post run into posts/
+                other_run = os.open(held, os.O_RDONLY)
+                try:
+                    fcntl.flock(other_run, fcntl.LOCK_EX)
+                    with self.subTest(held=held.name), self.assertRaisesRegex(build_social.Busy, "another run is writing"):
+                        build_social.write_all(svg_only=True)
+                finally:
+                    os.close(other_run)
+                self.assertEqual((out / "posts" / "16x9-en.svg").read_text(encoding="utf-8"), "the post before")
+                self.assertFalse((out / "profile" / "avatar.svg").exists(), "nothing written")
+            build_social.write_all(svg_only=True)
+            self.assertNotEqual((out / "posts" / "16x9-en.svg").read_text(encoding="utf-8"), "the post before")
+            self.assertEqual(sorted(p.name for p in out.rglob(".*")), [])  # no lock file, nothing left behind
+            other_run = os.open(out, os.O_RDONLY)
+            try:
+                fcntl.flock(other_run, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released once done
+            finally:
+                os.close(other_run)
+
     def test_both_languages_for_every_post_format(self):
         self.assertEqual(sorted(build_social.SAMPLES), ["en", "pt-BR"])
         self.assertEqual(sorted(build_social.TAGLINE), ["en", "pt-BR"])

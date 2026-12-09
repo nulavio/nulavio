@@ -31,7 +31,8 @@ the others are, and those are kept beside the post in a hidden .build_social-* d
 names. Two runs into one directory at once are not mixed: the second is refused (and so is a run into
 another directory still to be created in the same place), and a run that fails removes only a directory
 it made and still holds. Only a run that is killed while it moves its files in
-can leave some of them.
+can leave some of them. A full run locks the directories it writes into the same way, so a second
+full run in the same checkout, or a post run into one of them, is refused while it lasts.
 
 Text is set in Noto Sans (SIL OFL; installed on most Linux desktops and in the Fedora build image),
 the brand's documented fallback while Inter is not bundled. The SVG files are deterministic
@@ -513,15 +514,18 @@ def _weight_covers(said: str, wanted: int) -> bool:
 
 def write_card(source: Path, png: Path) -> None:
     """The GitHub card, drawn beside `png` and moved over it only when it is under GitHub's limit: a
-    card that is refused leaves the one before it."""
-    fresh = png.with_suffix(".new.png")
+    card that is refused, or a render that fails, leaves the one before it. It is drawn in a directory
+    of its own (a hidden .build_social-* beside `png`, removed after), so no other run can move or
+    delete it while it is checked (#870)."""
+    staging = Path(tempfile.mkdtemp(dir=png.parent, prefix=".build_social-"))
     try:
+        fresh = staging / png.name
         rasterise_card(source, fresh)
         if fresh.stat().st_size >= GITHUB_MAX_BYTES:
             raise ValueError(f"{png.name} would not be under 1 MB, GitHub's limit: the one before it is kept")
         os.replace(fresh, png)
     finally:
-        fresh.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def rasterise_card(source: Path, out: Path) -> None:
@@ -726,29 +730,42 @@ def renders() -> dict[Path, list[Path]]:
 
 
 def write_all(svg_only: bool = False) -> list[Path]:
+    """Every file under OUT, and the record of the pictures (render_record.py). The run locks OUT and
+    each directory it writes into before it writes anything, and holds them until it is done: a second
+    full run in the same checkout, or a `post` run into one of those directories, is refused (Busy)
+    rather than mixed with it (#870)."""
     if not svg_only:
         card_rasteriser()
         require_font()
-    written = []
-    for rel, text_ in all_svgs().items():
-        path = OUT / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text_, encoding="utf-8")
-        written.append(path)
+    svgs = all_svgs()
+    OUT.mkdir(parents=True, exist_ok=True)
+    held = [lock(OUT)]
+    try:
+        for directory in sorted({(OUT / rel).parent for rel in svgs} - {OUT}):
+            directory.mkdir(exist_ok=True)
+            held.append(lock(directory))
+        written = []
+        for rel, text_ in svgs.items():
+            path = OUT / rel
+            path.write_text(text_, encoding="utf-8")
+            written.append(path)
+            if not svg_only:
+                png = path.with_suffix(".png")
+                (write_card if rel.startswith("github/") else rasterise)(path, png)
+                written.append(png)
         if not svg_only:
-            png = path.with_suffix(".png")
-            (write_card if rel.startswith("github/") else rasterise)(path, png)
-            written.append(png)
-    if not svg_only:
-        sheet = OUT / "crop-check.png"
-        crop_check(OUT, sheet)
-        written.append(sheet)
-        sheet = OUT / "link-previews.png"
-        link_previews(OUT, sheet)
-        written.append(sheet)
-        made = renders()
-        render_record.write({path: made[path] for path in written if path in made})
-        written.append(render_record.RECORD)
+            sheet = OUT / "crop-check.png"
+            crop_check(OUT, sheet)
+            written.append(sheet)
+            sheet = OUT / "link-previews.png"
+            link_previews(OUT, sheet)
+            written.append(sheet)
+            made = renders()
+            render_record.write({path: made[path] for path in written if path in made})
+            written.append(render_record.RECORD)
+    finally:
+        for fd in reversed(held):
+            os.close(fd)
     return written
 
 

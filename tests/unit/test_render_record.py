@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -176,6 +178,31 @@ class StaleTest(unittest.TestCase):
         self.assertEqual(record.read_bytes(), first)
         self.assertEqual(len(json.loads(first)), len(self.expected))
         self.assertEqual(sorted(p.name for p in record.parent.iterdir() if p.name.startswith(".")), [])
+
+    def test_the_record_is_read_and_written_under_its_directorys_lock(self):
+        """Two generators run at once each keep the other's entries: the second waits for the first."""
+        record = render_record.RECORD
+        load = render_record.load
+        seen = []
+
+        def load_while_held(path):
+            other = os.open(record.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(other)
+            seen.append(path)
+            return load(path)
+
+        with mock.patch.object(render_record, "load", load_while_held):
+            render_record.write({self.root / self.icon(16): self.expected[self.root / self.icon(16)][0]})
+        self.assertEqual(seen, [record])
+        other = os.open(record.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released once written
+        finally:
+            os.close(other)
 
 
 class SocialRecordTest(unittest.TestCase):
