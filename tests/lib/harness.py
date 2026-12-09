@@ -1599,10 +1599,10 @@ def open_private_window(m: Marionette, timeout: float = 20) -> str:
 
     Ready is what #873 found a test needs before it navigates there: the window finished its delayed start-up, its tab
     shows about:privatebrowsing and is done loading it, and the window is private. A failure is an AssertionError (a
-    test failure), Marionette is back in the tab it was in and the window it opened is closed, so that it does not
-    outlive the test that failed (most callers close it in a `finally` they enter only once this returns). `timeout`
-    is seconds, for each of the waits; keep it under Marionette's script timeout (30 s), which the first one runs
-    within."""
+    test failure), Marionette is back in the tab it was in (or, that tab gone, in a tab of another window) and the
+    window it opened is closed, so that it does not outlive the test that failed (most callers close it in a `finally`
+    they enter only once this returns). `timeout` is seconds, for each of the waits; keep it under Marionette's script
+    timeout (30 s), which the first one runs within."""
     try:
         start = m.send("WebDriver:GetWindowHandle")["value"]
     except MarionetteError:
@@ -1617,8 +1617,8 @@ def open_private_window(m: Marionette, timeout: float = 20) -> str:
             try:
                 m.switch_to(start)
             except (MarionetteError, OSError):  # OSError: the connection to Marionette is lost or timed out
-                pass  # that window is gone too
-        elif target is not None:
+                start = None  # that window is gone too
+        if not start and target is not None:
             _leave_window(m, target)  # no tab to go back to: not the one about to close, or Marionette loses its context
         if target is not None:
             try:

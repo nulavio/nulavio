@@ -185,6 +185,7 @@ class OpenPrivateWindowTest(unittest.TestCase):
         m.switch_to = switch_to
         with self.assertRaisesRegex(AssertionError, "not private"):
             harness.open_private_window(m, timeout=0.3)
+        self.assertEqual(m.current, "other")  # its start tab gone: a tab of another window, not the one it closes
         self.assertEqual(m.closed, ["7"])
 
     def test_from_a_tab_that_has_closed(self):
