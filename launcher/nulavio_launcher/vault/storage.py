@@ -1044,13 +1044,20 @@ class Container:
             raise StorageError("changed", "the profile's key file changed since it was read; try again")
 
     def _same_as_on_disk(self, vault: Vault) -> bool:
-        path = vault.path.with_suffix(vault.path.suffix + ".bak") if vault.from_backup else vault.path
-        # Compared as JSON, never as dicts: Python counts 1, 1.0 and true as equal, and a key file rewritten from one
-        # to another reads as damaged at a fresh load (#1022), so it is not the file that was read (#1027 review).
+        """Whether a fresh load would read the same file (vault.json or its .bak) with the same content as `vault`.
+        Not only the file it was read from: a request that read the .bak (vault.json was damaged) while vault.json
+        was then put back alone would otherwise go on with the copy, where a fresh unlock reads the file put back,
+        with other methods or an older generation (#806). Asked without the .bak a fresh load may remove
+        (Vault.as_on_disk); a key file a fresh load refuses is not the same."""
         try:
-            on_disk = json.loads(path.read_text(encoding="utf-8"))
-            return json.dumps(on_disk, sort_keys=True) == json.dumps(vault.meta, sort_keys=True)
-        except (OSError, ValueError, TypeError):
+            fresh = Vault.as_on_disk(vault.path)
+            if fresh.from_backup != vault.from_backup:
+                return False
+            # Compared as JSON, never as dicts: Python counts 1, 1.0 and true as equal, and a key file rewritten from
+            # one to another reads as damaged at a fresh load (#1022), so it is not the file that was read (#1027
+            # review).
+            return json.dumps(fresh.meta, sort_keys=True) == json.dumps(vault.meta, sort_keys=True)
+        except (VaultError, OSError, ValueError, TypeError):
             return False
 
     @contextlib.contextmanager

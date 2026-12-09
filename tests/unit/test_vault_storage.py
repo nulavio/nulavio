@@ -4109,6 +4109,88 @@ class OverlappingUnlockTest(StorageCase):
         self.addCleanup(box.unmount)
         self.assertTrue(box.mounted())
 
+    def read_from_the_backup_then_primary_restored(self, name: str, *, backup_newer: bool, open_profile: bool):
+        """A request that read vault.json.bak (vault.json was damaged), then vault.json put back alone while it waited
+        (for the state lock, or for the phone), with another method set (#806). `backup_newer`: the .bak holds
+        generation 2 with a second password, left by a save interrupted between its two writes, and the primary put
+        back is generation 1 without it (the #1027 review's rollback); otherwise the .bak is generation 1 and the
+        primary put back is generation 2, the request's password removed from it. Returns the box, the waiting
+        request (unlocked) and the password a fresh unlock opens the profile with."""
+        other = "another artificial password 6"
+        box, vault = self.new_container(name)
+        box.mount(vault)  # the volume's record at generation 1
+        if not open_profile:
+            box.unmount()
+        first = box.vault_path.read_bytes()
+        newer = box.load_vault()
+        newer.unlock_password(PASSWORD)
+        try:
+            used = newer.opened_with
+            newer.add_password(other, FAST)
+            if not backup_newer:
+                newer.remove(used)
+            newer.save()  # both copies at generation 2
+        finally:
+            newer.lock()
+        second = box.vault_path.read_bytes()
+        backup = box.vault_path.with_suffix(".json.bak")
+        backup.write_bytes(second if backup_newer else first)
+        box.vault_path.write_text("{", encoding="utf-8")  # damaged: a fresh load reads the .bak
+        waiting = box.load_vault()
+        self.assertTrue(waiting.from_backup)
+        waiting.unlock_password(other if backup_newer else PASSWORD)
+        self.addCleanup(waiting.lock)
+        box.vault_path.write_bytes(first if backup_newer else second)  # the primary put back alone
+        self.assertFalse(Vault.as_on_disk(box.vault_path).from_backup)  # load() would remove an older .bak (#806)
+        self.assertEqual(backup.read_bytes(), second if backup_newer else first)  # the copy the request read is unchanged
+        return box, waiting, PASSWORD if backup_newer else other
+
+    def test_a_request_read_from_the_backup_opens_nothing_once_the_primary_is_put_back_alone(self):
+        # A fresh unlock reads the primary put back, which no longer has the method the request used: "changed", for
+        # a locked profile (never mounted with the copy) and an open one (never acknowledged), never the copy that
+        # is no longer what a fresh load reads (#806).
+        for open_profile in (False, True):
+            with self.subTest(open_profile=open_profile):
+                name = "open" if open_profile else "locked"
+                box, waiting, fresh_password = self.read_from_the_backup_then_primary_restored(
+                    name, backup_newer=False, open_profile=open_profile
+                )
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(waiting)
+                self.assertEqual(ctx.exception.code, "changed")
+                self.assertEqual(box.mounted(), open_profile)  # the other unlock's profile stays open
+                fresh = box.load_vault()
+                with self.assertRaises(VaultError):
+                    fresh.unlock_password(PASSWORD)  # the method the request used is gone from what is on disk
+                fresh.unlock_password(fresh_password)
+                self.addCleanup(fresh.lock)
+                self.assertIs(box.mount(fresh), not open_profile)
+                box.unmount()
+
+    def test_a_request_read_from_a_newer_backup_does_not_move_the_record_past_the_primary_put_back(self):
+        # The .bak holds generation 2 (a save interrupted between its two writes), the primary is damaged, then the
+        # generation-1 primary is put back while the request waits: mounting with the copy moved the volume's record
+        # to 2, and every fresh unlock after a lock was refused as a rollback (#806, #1027 review). Now "changed",
+        # locked and open, and the record stays where the primary put back can open it.
+        for open_profile in (False, True):
+            with self.subTest(open_profile=open_profile):
+                name = "open" if open_profile else "locked"
+                box, waiting, fresh_password = self.read_from_the_backup_then_primary_restored(
+                    name, backup_newer=True, open_profile=open_profile
+                )
+                with self.assertRaises(storage.StorageError) as ctx:
+                    box.mount(waiting)
+                self.assertEqual(ctx.exception.code, "changed")
+                self.assertEqual(box.mounted(), open_profile)
+                if open_profile:
+                    box.unmount()
+                fresh = box.load_vault()
+                self.assertFalse(fresh.from_backup)
+                fresh.unlock_password(fresh_password)
+                self.addCleanup(fresh.lock)
+                self.assertIs(box.mount(fresh), True)  # no rollback: the record is still at generation 1
+                box.unmount()
+
     def test_an_unlock_restores_an_encrypted_folder_left_read_only(self):
         # What the overlapping unlocks of earlier versions left behind: P.vault/cipher at 0500.
         box, vault = self.new_container()
