@@ -201,7 +201,9 @@ def _resolved(path: Path, folder: str = "") -> Path:
     the looping path from a non-strict resolve(), so it is resolved strictly first (a loop is then OSError ELOOP
     there), and non-strictly, as before, on any other error (a Downloads folder not made yet, a link to an unplugged
     disk). Either way confined mode cannot tell what the path leads to, so the start is refused with a message, not a
-    traceback.
+    traceback. A loop that appears between the two lookups (a folder missing for a moment, then a looping link there)
+    would still come back from the non-strict one, so its result is looked up once more and refused on ELOOP (#982);
+    any other error there (still missing) leaves it as it was.
     """
     try:
         try:
@@ -209,7 +211,13 @@ def _resolved(path: Path, folder: str = "") -> Path:
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise
-            return path.resolve()
+        resolved = path.resolve()
+        try:
+            os.stat(resolved)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise
+        return resolved
     except (OSError, RuntimeError) as exc:
         detail = " ".join((exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)).split())
         raise ConfineError(

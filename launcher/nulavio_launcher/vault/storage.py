@@ -660,9 +660,10 @@ class Container:
         self.new_volume = True
 
     def mount(self, vault: Vault, idle_minutes: int | None = None, cancelled=None) -> bool:
-        """`cancelled`: asked once the state lock is had, before anything else. When it answers true (the person
-        cancelled the phone session while this waited, for the auto-lock watcher closing the profile or another
-        unlock), this raises "cancelled" and opens nothing (#783 review, round 3).
+        """`cancelled`: asked while the state lock is waited for, and again once it is had, before anything else.
+        When it answers true (the person cancelled the phone session while this waited, for the auto-lock watcher
+        closing the profile or another unlock), this raises "cancelled" and opens nothing (#783 review, round 3),
+        at once rather than when the lock is let go (#832).
 
         Returns True when this call mounted the volume, and False when it found the volume open (another unlock
         mounted it, before this call or while it waited at the state lock). Only the unlock that mounted the volume
@@ -671,7 +672,7 @@ class Container:
         if not self.vault_path.exists():
             raise StorageError("not-encrypted")
         # The state lock before the volume is mounted: if it cannot be had, nothing is opened.
-        with self._state_lock():
+        with self._state_lock(cancelled=cancelled):
             if cancelled is not None and cancelled():
                 raise StorageError("cancelled", "the request was cancelled while it waited")
             # Checked only under the lock, and only then for files in the folder: another unlock of this profile (a
@@ -865,10 +866,13 @@ class Container:
             os.close(volume)
 
     @contextlib.contextmanager
-    def _state_lock(self, wait: float = 120.0):
+    def _state_lock(self, wait: float = 120.0, cancelled=None):
         """One process at a time checks and writes the generation, or changes the unlock methods:
         two that each started from the same key file would otherwise both save "the next"
         generation, and the second would bring back what the first removed.
+
+        `cancelled` (mount's): asked while the lock is held by another; when it answers true, StorageError
+        ("cancelled") and the lock is not taken (#832). Only a hint: the caller asks it again under the lock.
 
         P.vault is checked first (check_root), and the lock file must be a regular file of this user's with no
         other name: one put back with a broader mode is made 0600, as the phone request's lock is (#841, I9)."""
@@ -889,6 +893,8 @@ class Container:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
+                    if cancelled is not None and cancelled():
+                        raise StorageError("cancelled", "the request was cancelled while it waited") from None
                     if time.monotonic() >= deadline:
                         raise StorageError("busy", "another change to this profile is in progress") from None
                     time.sleep(0.2)
