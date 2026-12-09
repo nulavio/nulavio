@@ -8228,6 +8228,49 @@ class WorkspaceTest(Home):
         self.assertEqual(len(started), 1)
         self.assertTrue(bridge.workspace.claimed)
 
+    def test_an_idle_session_keeps_the_ai_workspace_after_a_new_key_until_its_next_call(self):
+        # #705: a new key (as the emergency stop and a revocation) applies to the session's next call; nothing watches
+        # an idle one. The session that holds the AI Workspace keeps it until it calls again: that call is refused and
+        # closes its workspace, which lets the hold go, and the client given the new key may then use it.
+        from nulavio_launcher.ai import workspace
+
+        agent, _ = registry.add("Pesquisa", "other", "restricted")
+        registry.grant(agent["id"], "read_pages", "allow")
+        engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")
+
+        def factory(_agent):
+            ws = Workspace(agent["id"], engine=engine, headless=True)
+            ws.CLAIM_WAIT = 0.1
+            return ws
+
+        started: list = []
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(started)), \
+                mock.patch.object(workspace, "Bidi") as bidi:  # fmt: skip
+            bidi.return_value.command.return_value = {"contexts": []}
+            bidi.return_value.disconnected = False
+            old = tools.Bridge(agent["id"], "s-1", approver=Approve("once"), workspace_factory=factory,
+                               key_sha256=agent["token_sha256"])  # fmt: skip
+            self.addCleanup(old.close)
+            self.assertFalse(old.call("tabs_list", {})["isError"])
+            self.assertTrue(old.workspace.claimed)
+            registry.rotate_token(agent["id"])
+            new_key = registry.load()["agents"][agent["id"]]["token_sha256"]
+            new = tools.Bridge(agent["id"], "s-2", approver=Approve("once"), workspace_factory=factory,
+                               key_sha256=new_key)  # fmt: skip
+            self.addCleanup(new.close)
+            # The old session made no call since: it still holds the AI Workspace, and the new one is refused it.
+            self.assertTrue(workspace.held_elsewhere(agent["id"]))
+            result = new.call("tabs_list", {})
+            self.assertTrue(result["isError"])
+            self.assertIn("in use by another session of this agent", result["content"][0]["text"])
+            self.assertEqual(len(started), 1)
+            # Its next call is refused for the new key and closes its workspace: the hold goes with it.
+            self.assertTrue(old.call("tabs_list", {})["isError"])
+            self.assertFalse(workspace.held_elsewhere(agent["id"]))
+            self.assertFalse(new.call("tabs_list", {})["isError"])
+            self.assertEqual(len(started), 2)
+            self.assertTrue(new.workspace.claimed)
+
 
 class BidiEventsTest(unittest.TestCase):
     def test_events_with_a_handler_go_to_it_in_order_and_not_to_the_list(self):
