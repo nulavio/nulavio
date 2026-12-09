@@ -51,9 +51,17 @@ export function inSentence(name) {
     curated providers, the host its searches go to (`withHost(name, host)` fills the locale's "name (host)"). An engine
     names itself, so two engines can have names that read the same while they send searches to different hosts; the
     chooser rows say that host already (`chooseEngineHost`, #694), and a sentence that names the engine says it too.
-    `curated` holds the curated providers' keys; `quoted` puts the name, and only the name, in quotes (a name may hold
-    ", ": review of #772). */
-export function engineInSentence(engine, { curated, withHost, quoted = false }) {
-  const name = quoted ? `“${inSentence(engine?.name)}”` : inSentence(engine?.name);
-  return engine?.host && !curated.has(engine.provider) ? withHost(name, String(engine.host)) : name;
+    `curated` holds the curated providers' keys. A sentence names one engine: several engines are a list, one per item,
+    since a name may hold ", ", quotes of any kind and "(host)" itself (#934). */
+export function engineInSentence(engine, { curated, withHost }) {
+  const name = inSentence(engine?.name);
+  const host = engineHost(engine, curated);
+  return host ? withHost(name, host) : name;
+}
+
+/** The host an engine's searches go to when a sentence names it with that host (#828): for an engine that is not one of
+    Nulavio's curated providers; "" for a curated one or an engine with no host. Where a page says that host on a line
+    of its own (the new tab, #934), it says it for the same engines. */
+export function engineHost(engine, curated) {
+  return engine?.host && !curated.has(engine.provider) ? String(engine.host) : "";
 }

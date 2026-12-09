@@ -96,7 +96,7 @@ class FirstRunStageTest(unittest.TestCase):
             "Services.prefs.setBoolPref('nulavio.layout.choicePending', true);"
             "Services.prefs.setBoolPref('nulavio.dns.chosen', false);"
         )
-        self.addCleanup(self.m.chrome, "Services.prefs.setStringPref('nulavio.firstrun.done', 'finished');")
+        self.addCleanup(self.m.chrome, "Services.prefs.setStringPref('nulavio.firstrun.done', 'finished,filter-private');")
         self.m.navigate(self.newtab)
         self.assertTrue(harness.wait_until(lambda: self.page()["card"] == "firstrun-welcome", 15), self.page())
 
@@ -490,7 +490,7 @@ class FirstRunStageTest(unittest.TestCase):
 
     def test_11_settings_about_has_the_switch_and_says_what_it_did(self):
         self.updates_install()
-        self.m.chrome("Services.prefs.setStringPref('nulavio.firstrun.done', 'finished');")
+        self.m.chrome("Services.prefs.setStringPref('nulavio.firstrun.done', 'finished,filter-private');")
         settings_page.open_pane(self.m, "about")
         switch = settings_page.wait_control(self.m, "nulavio-updates-auto")
         self.assertEqual(switch["label"], "Atualizar o Nulavio automaticamente")

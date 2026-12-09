@@ -403,18 +403,24 @@ class Container:
         return [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint()] == [b"fuse.gocryptfs"]
 
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
-        """From one read of the mount table, by its type field alone: (whether a gocryptfs volume is mounted at the
-        profile's directory, as gocryptfs_mounted(); whether a file system other than gocryptfs is, such as SSHFS, a
-        bind mount or a tmpfs, alone or over or under a volume there). One read, so the two never describe mounts
-        that were not there together (#1011 review). Another file system is never read as the profile's open volume:
-        `status` does not say unlocked for it alone, `nulavio run` starts no engine on it, and an unlock does not say
-        the profile is open (#984). `strict`, for `nulavio run`'s looks before it starts the engine: a mount table
-        that cannot be read raises its OSError instead of reading as an empty one (paths.mountinfo_lines), and a
-        directory that cannot be resolved (EACCES, ENOENT, a link loop) raises too, instead of being looked up as the
-        path given (#1050)."""
+        """From one read of the mount table: (whether a gocryptfs volume is mounted at the profile's directory, as
+        gocryptfs_mounted(); whether something other than the profile's own volume is, such as SSHFS, a bind mount or a
+        tmpfs, alone or over or under a volume there). One read, so the two never describe mounts that were not there
+        together (#1011 review). Another file system is never read as the profile's open volume: `status` does not say
+        unlocked for it alone, `nulavio run` starts no engine on it, and an unlock does not say the profile is open
+        (#984). Neither is gocryptfs alone at P whose visible volume is not served from this profile's own
+        P.vault/cipher, by the rule an unlock goes by (own_volume_refusal(), _serves_own(), #801): it reads as
+        (False, True), so `status` says locked with `other_mount`, and `nulavio run` and the AI Bridge start no engine
+        on it (#1438). With another file system at P too, the type field decides, as before. `strict`, for
+        `nulavio run`'s looks before it starts the engine: a mount table that cannot be read raises its OSError
+        instead of reading as an empty one (paths.mountinfo_lines), and a directory that cannot be resolved (EACCES,
+        ENOENT, a link loop) raises too, instead of being looked up as the path given (#1050)."""
         rows = self._mounts_at_mountpoint(strict_table=strict, strict_path=strict)
         kinds = [kind for _mount, _parent, kind, _source in rows]
-        return b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
+        gocryptfs, other = b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
+        if gocryptfs and not other and not self._serves_own(rows):
+            return False, True  # another encrypted folder's volume at P: never the open profile (#1438)
+        return gocryptfs, other
 
     def _mounts_at_mountpoint(
         self, *, strict_table: bool = False, strict_path: bool = False
@@ -1205,6 +1211,9 @@ class Container:
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
 
+        A last attempt that fails past `wait` looks again first: a volume gone
+        meanwhile by other means ends as a lock, with the folder made 0500 (#1162).
+
         `strict`, for a lock and the watcher: every look at whether the volume
         is still mounted reads the mount table strictly, and one that cannot be
         read raises "storage-failed" (mount_check_failed), never read as
@@ -1241,6 +1250,12 @@ class Container:
             if result.returncode == 0:
                 break
             if time.monotonic() > deadline:
+                # The volume may have gone between this loop's look and that last attempt (unmounted by hand, or
+                # another lock won), and fusermount then fails as P is no longer a mount point. Nothing mounted now is
+                # a locked profile: on to the bare folder's repair below, not "busy", and no detach of a bare folder
+                # (#1162). Asked as every look here is (strictly for a lock), before the detach and its `unless`.
+                if not mounted():
+                    break
                 if lazy_after:
                     check()
                     subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
