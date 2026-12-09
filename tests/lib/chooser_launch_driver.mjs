@@ -226,6 +226,33 @@ const engineLock = await import(new URL("../modules/NulavioEngineLock.sys.mjs", 
 
 const modules = {
   "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs": engineLock,
+  // readlink(2) from the C library through js-ctypes, as NulavioEngineLock declares it (#1448): /proc/<pid>/exe's
+  // text. A ssize_t comes back as a ctypes.Int64, which reads as a number through its text.
+  "resource://gre/modules/ctypes.sys.mjs": {
+    ctypes: {
+      default_abi: "default_abi",
+      ssize_t: "ssize_t",
+      size_t: "size_t",
+      char: { ptr: "char.ptr" },
+      open(name) {
+        if (name !== "a.out") {
+          throw new Error(`no stand-in for the library ${name}`);
+        }
+        return {
+          declare(symbol, ...types) {
+            if (symbol !== "readlink" || types.join() !== "default_abi,ssize_t,char.ptr,char.ptr,size_t") {
+              throw new Error(`no stand-in for ${symbol}(${types})`);
+            }
+            return (path, buffer, size) => {
+              const text = new TextEncoder().encode(proc(path).held.exe);
+              new Uint8Array(buffer).set(text.subarray(0, size));
+              return { toString: () => String(Math.min(text.length, size)) };
+            };
+          },
+        };
+      },
+    },
+  },
   "resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs": {
     helper: async request => {
       state.helper.push(request.op);
@@ -241,6 +268,22 @@ const modules = {
         return state.unlock();
       }
       throw Object.assign(new Error("not here"), { code: "helper-failed" });
+    },
+    // holdForStart (#1108), as the Vault's tools answer it: held while the volume is open (here, while the profile's
+    // files read as unlocked), "locked" once it is gone; holdFails: the helper's refusal, by its code; noTools: no tools
+    // there, "unheld". holds: how many were asked.
+    holdForStart: async () => {
+      state.holds += 1;
+      if (state.holdFails) {
+        throw Object.assign(new Error(state.holdFails), { code: state.holdFails });
+      }
+      if (state.noTools) {
+        return "unheld";
+      }
+      if (state.lock !== "unlocked") {
+        throw Object.assign(new Error("the profile is locked"), { code: "locked" });
+      }
+      return "held";
     },
   },
   "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs": {
@@ -374,8 +417,11 @@ function replaceAfter(path, what) {
     state.lockAges.set(path, replace.age);
   }
 }
-globalThis.Ci = { nsIFile: {} };
-globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Ci = { nsIFile: {}, nsIDialogParamBlock: class {} };
+// A name over 255 bytes (NAME_MAX), which lstat refuses (ENAMETOOLONG) before it looks for it, as access(F_OK) does
+// (#1448).
+const tooLong = path => new TextEncoder().encode(path.split("/").pop()).length > 255;
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
@@ -393,6 +439,9 @@ globalThis.Cc = {
         return state.files.has(this.path) && !["dangling", "unreadable"].includes(state.files.get(this.path));
       },
       isSymlink() {
+        if (tooLong(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NAME_TOO_LONG"), { result: 0x80520011 });
+        }
         if (!state.files.has(this.path)) {
           throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
         }
@@ -466,6 +515,14 @@ const later = LOCK_AGE - 60e3;
 const INSTALLED = "/opt/my -contentproc build/nulavio-bin";
 const REMOVED = "/opt/old -contentproc build/nulavio-bin"; // an engine's executable that an update removed
 const TITLE = `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27103 -parentBuildID 20261127145149 4000 tab`;
+// #1448 review: a whole title, as the engine gives it. From the executable's name to the next "/" (in -greomni's value)
+// it is one entry of 268 bytes, too long to be a file's name.
+const WHOLE_TITLE = [
+  `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27109 -prefMapHandle 1:301886 -jsInitHandle 2:161360`,
+  "-parentBuildID 20261127145149 -sandboxReporter 3 -chrootClient 4 -ipcHandle 5",
+  "-initialChannelId {cba1cac4-5f0e-4d1b-9a43-2c7e8b6d1f20} -parentPid 14362 -greomni /usr/lib64/nulavio/omni.ja",
+  "-appomni /usr/lib64/nulavio/browser/omni.ja -appDir /usr/lib64/nulavio/browser 2 tab",
+].join(" ");
 const PERSONAL_LOSSY = "/profiles/personal\uFFFD";
 const RENAMED = "/opt/custom/mybrowser"; // an engine built or installed under another executable name
 const BIDI_PATH = "/home/me/data\u202eatad/other"; // a right-to-left override in the parent folder (#1164)
@@ -544,6 +601,7 @@ const PROCESSES = {
   // executable's path, forked with no exec since (flags: PF_FORKNOEXEC): a browser's child. The same string that is a
   // file: an engine run by that path, kept.
   fork_child: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [TITLE], flags: 0x40 },
+  fork_child_whole_title: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [WHOLE_TITLE], flags: 0x40 },
   title_file: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [TITLE], flags: 0x40 },
   // #1074 round 3. The same string, no file now (an engine run with no argument by a file of that name, removed
   // since), from a process that ran exec: an engine, kept.
@@ -613,9 +671,13 @@ async function launch({
   unreadable = false,
   unlock = null,
   reopen = null,
+  startup = false,
+  holdFails = null,
+  noTools = false,
 } = {}) {
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
-  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [], realPaths: new Map(realPaths) });
+  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [], holds: 0, holdFails, noTools });
+  Object.assign(state, { realPaths: new Map(realPaths) });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -650,14 +712,25 @@ async function launch({
           state.replaced.set(`${holds}/lock`, { after: "time", target: replacedOnTime, age: LOCK_AGE + 60e3 });
         }
       }
+      // The engine program's folders (#1448: a fork server's child's title is looked up one entry at a time), and
+      // a file named as its title.
+      for (const folder of ["/usr", "/usr/lib64", "/usr/lib64/nulavio"]) {
+        state.files.set(folder, "folder");
+      }
       if (engine === "title_file") {
         state.files.set(TITLE, "file");
       }
     }
   }
-  const answer = await beforeLaunch(makeDocument(), profile);
+  const document = makeDocument();
+  if (startup) {
+    // The chooser a plain start shows: the engine's startup dialog, given its return block (#1108).
+    document.defaultView = { arguments: [new Ci.nsIDialogParamBlock()] };
+  }
+  const answer = await beforeLaunch(document, profile);
   return {
     answer,
+    holds: state.holds,
     reads: state.reads,
     helper: state.helper,
     dialogs: state.dialogs,
@@ -775,6 +848,20 @@ const cases = {
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),
+  // #1108: the chooser a plain start shows, where the engine starts the profile chosen itself. An unlocked profile is
+  // held by the Vault's tools before it answers; one the auto-lock watcher unmounts just after the chooser's look (its
+  // read of the mount table) is asked for as a locked one, and held once unlocked here; a hold refused says why; without
+  // the tools it starts unheld; a profile unlocked here and gone again by its hold is said to have locked again.
+  startup_unlocked: () => launch({ lock: "unlocked", startup: true }),
+  startup_unlocked_unmounted: () => launch({ lock: "unlocked", startup: true, onRead: () => (state.lock = "locked") }),
+  startup_unlocked_unmounted_unlocked_again: () =>
+    launch({ lock: "unlocked", startup: true, onRead: () => (state.lock = "locked"), unlock: () => ((state.lock = "unlocked"), {}) }),
+  startup_unlocked_busy: () => launch({ lock: "unlocked", startup: true, holdFails: "busy" }),
+  startup_unlocked_failed: () => launch({ lock: "unlocked", startup: true, holdFails: "storage-failed" }),
+  startup_unlocked_no_tools: () => launch({ lock: "unlocked", startup: true, noTools: true }),
+  startup_plain: () => launch({ startup: true }),
+  startup_locked_unlocked: () => launch({ lock: "locked", startup: true, unlock: () => ((state.lock = "unlocked"), {}) }),
+  startup_locked_unlocked_gone_again: () => launch({ lock: "locked", startup: true, unlock: () => ({}) }),
   // A busy mount table (#1080): read up to its bound, the profile's volume is found; past it, the state is not known.
   unlocked_busy_table: () => launch({ lock: "unlocked", filler: 1024 * 1024 }),
   unlocked_table_past_bound: () => launch({ lock: "unlocked", filler: 4 * 1024 * 1024 }),
@@ -890,6 +977,7 @@ const cases = {
   staged_plain_reaped: () => launch({ staged: true, settle: undone, engine: "reaped" }),
   // #1074 round 2.
   staged_plain_fork_child: () => launch({ staged: true, settle: undone, engine: "fork_child" }),
+  staged_plain_fork_child_whole_title: () => launch({ staged: true, settle: undone, engine: "fork_child_whole_title" }),
   staged_plain_title_file: () => launch({ staged: true, settle: undone, engine: "title_file" }),
   staged_plain_title_exec: () => launch({ staged: true, settle: undone, engine: "title_exec" }),
   staged_plain_relative_title: () => launch({ staged: true, settle: undone, engine: "relative_title" }),

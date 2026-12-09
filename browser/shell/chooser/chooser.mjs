@@ -24,15 +24,17 @@
    own commands do, and without the tools, or with the staged files still there afterwards, it is not started. That
    folder is looked for first, and anything but a folder there is not handed to the helper: it is refused. A profile
    that is running already is reused as it is, without the helper, whose undo would run under its engine (#1033).
+   An unlocked profile is held by the tools, when they are there, from just before its launch until its engine has it,
+   so its auto-lock watcher does not unmount it under the starting engine (hold, #1108).
 
-   It talks to the same Vault helper as the unlock page (NulavioVault.helper: `status`, `unlock`), and
+   It talks to the same Vault helper as the unlock page (NulavioVault.helper: `status`, `unlock`; holdForStart), and
    its words are the unlock page's, in Fluent (l10n/<locale>/nulavio/chooser.ftl). The phone is not
    offered here: its session needs the Shell. A secret goes from the field to the helper's stdin and
    the field is emptied; nothing else keeps it. */
 
 import { recoveryGuide } from "../lib/recovery-guide.mjs";
 
-const { helper } = ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs");
+const { helper, holdForStart } = ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs");
 const { profileLockState, PLAIN, LOCKED, UNLOCKED } = ChromeUtils.importESModule(
   "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs"
 );
@@ -65,7 +67,7 @@ const IDS = [
   "recovery-finished", "recovery-undone", "recovery-unsettled", "recovery-unknown", "not-recorded", "locked-again",
   "open-unread", "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
-  "staging-unproven-headline", "profile-folder-refused-headline", "other-mount-headline",
+  "staging-unproven-headline", "profile-folder-refused-headline", "other-mount-headline", "busy-headline", "busy",
 ];
 let l10n = null;
 const words = new Map();
@@ -612,6 +614,65 @@ async function stagingRefused(document, profile, kind = "staging-refused") {
   });
 }
 
+/**
+ * Whether this is the chooser a plain start shows (the engine's startup dialog, given its return block as its first
+ * argument, as profile-selector.mjs's isStartupUI reads it): the engine then starts the profile chosen itself, once the
+ * window closes, with nothing of the Shell in between.
+ */
+function atStartup(document) {
+  const block = globalThis.Ci?.nsIDialogParamBlock;
+  return Boolean(block) && document.defaultView?.arguments?.[0] instanceof block;
+}
+
+/**
+ * Before the engine starts on a profile read as unlocked (#1108): the Vault's tools hold it (NulavioVault's
+ * holdForStart, under the profile's state lock) until that engine has it, so its auto-lock watcher, whose grace period
+ * may end in that moment, does not unmount it under the starting engine, which would find the bare, read-only folder.
+ * true once held, when the tools are not there (an unlocked profile never needed them to start), and from a running
+ * profile's chooser, whose launch is held by the Shell's own check (atStartup). LOCKED when its
+ * volume is gone by now: the caller asks for it as for a locked profile. Otherwise nothing is started, and a notice
+ * says why (false): another change to the profile in progress ("busy"), the tools gone, or anything else.
+ */
+async function hold(document, profile) {
+  if (!atStartup(document)) {
+    // Opened from a running profile, the chooser hands the launch to the engine's launchInstance, which the Shell's
+    // profile menus guard (NulavioProfiles' #launchChecked): that check holds the profile itself, just before it starts
+    // the engine, and a hold here, kept until an engine has the profile, would keep that one from the lock.
+    return true;
+  }
+  try {
+    await holdForStart(profile.path);
+    return true;
+  } catch (e) {
+    if (e?.code === "locked") {
+      console.error("Nulavio chooser: locked before its start", e);
+      return LOCKED;
+    }
+    console.error("Nulavio chooser: hold", e);
+    await loadWords();
+    if (e?.code === "busy") {
+      return await noticeDialog(document, t("busy-headline"), t("busy"));
+    }
+    if (UNAVAILABLE.has(e?.code ?? "")) {
+      return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
+    }
+    return await noticeDialog(document, t("unread-headline"), t("unexpected"));
+  }
+}
+
+/**
+ * hold() for a profile this window has just seen unlocked (its unlock step, or the helper's `status`): its volume gone
+ * by now, it is said to have locked again, and the person chooses it again to unlock it.
+ */
+async function heldOrSaid(document, profile) {
+  const held = await hold(document, profile);
+  if (held !== LOCKED) {
+    return held;
+  }
+  await loadWords();
+  return await noticeDialog(document, t("headline"), t("locked-again"));
+}
+
 // One launch is asked about at a time in a chooser window: a second activation while the first is still
 // reading the profile's state, or while its unlock step is up, does nothing.
 const asking = new WeakSet();
@@ -698,8 +759,15 @@ export async function beforeLaunch(document, profile) {
       await loadWords();
       return await noticeDialog(document, t("unread-headline"), t("unexpected"));
     }
-    if (state !== LOCKED) {
-      return true; // no password, or already unlocked: nothing to ask, and nothing needed from the Vault's tools
+    if (state === PLAIN) {
+      return true; // no password: nothing to ask, and nothing needed from the Vault's tools
+    }
+    if (state === UNLOCKED) {
+      // Already unlocked: held until the engine has it (#1108), or, its volume gone meanwhile, asked for as locked.
+      const held = await hold(document, profile);
+      if (held !== LOCKED) {
+        return held;
+      }
     }
     await loadWords();
     let answer;
@@ -729,8 +797,12 @@ export async function beforeLaunch(document, profile) {
     if (!answer.encrypted || !answer.locked) {
       // The tools see it otherwise than its files did a moment ago (it was unlocked meanwhile, or asking
       // them undid an interrupted protection): read again, and start it only if it is not locked now.
-      if ((await lockState(profile.path).catch(() => LOCKED)) !== LOCKED) {
+      const now = await lockState(profile.path).catch(() => LOCKED);
+      if (now === PLAIN) {
         return true;
+      }
+      if (now === UNLOCKED) {
+        return await heldOrSaid(document, profile);
       }
       return await noticeDialog(document, t("unread-headline"), t("unexpected"));
     }
@@ -738,7 +810,11 @@ export async function beforeLaunch(document, profile) {
     const texts = { explain: await named("explain", profile), open: await named("open", profile) };
     const unlocked = await unlockDialog(document, profile, { methods }, texts);
     // The unlock was refused at the staging path: its dialog is closed, and the notice takes its place (#1132).
-    return STAGING.has(unlocked) ? await stagingRefused(document, profile, unlocked) : unlocked;
+    if (STAGING.has(unlocked)) {
+      return await stagingRefused(document, profile, unlocked);
+    }
+    // Unlocked here: held until the engine has it too (#1108).
+    return unlocked === true ? await heldOrSaid(document, profile) : unlocked;
   } finally {
     asking.delete(document);
   }

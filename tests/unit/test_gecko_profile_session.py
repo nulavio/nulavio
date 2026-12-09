@@ -60,8 +60,15 @@ class StartTest(unittest.TestCase):
         return s
 
     def start(self, s, *urls, **kwargs):
-        with mock.patch.object(harness.subprocess, "Popen") as popen:
+        # `start()` opens NULAVIO_TEST_ENGINE_LOG before the launch: a developer's debugging variable would be opened
+        # (and created) by the unit suite, or fail it where it names a directory (#913). Empty, the engine's output goes
+        # to DEVNULL, as without it.
+        with (
+            mock.patch.dict(os.environ, {"NULAVIO_TEST_ENGINE_LOG": ""}),
+            mock.patch.object(harness.subprocess, "Popen") as popen,
+        ):
             self.assertEqual(s.start(*urls, **kwargs), "client")
+        self.assertIs(popen.call_args.kwargs["stdout"], subprocess.DEVNULL)
         return popen.call_args.args[0]
 
     def test_the_default_start_makes_the_one_argument_call_a_site_tool_overrides(self):
@@ -75,6 +82,16 @@ class StartTest(unittest.TestCase):
         command = self.start(s, "http://127.0.0.1:1/a", first_run=True)
         self.assertEqual(s.calls, [("both", s.profile_dir, True)])
         self.assertEqual(command, ["/nonexistent/nulavio", "-P", "Pessoal", "http://127.0.0.1:1/a"])
+
+    def test_a_developer_s_engine_log_is_neither_opened_nor_created(self):
+        # #913: with NULAVIO_TEST_ENGINE_LOG naming a directory the mocked launch failed (IsADirectoryError), and
+        # naming a file that was not there it created that file.
+        logs = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="nulavio-gps-unit-")))
+        (logs / "a-directory").mkdir()
+        for log in (logs / "a-directory", logs / "engine.log"):
+            with self.subTest(log=log.name), mock.patch.dict(os.environ, {"NULAVIO_TEST_ENGINE_LOG": str(log)}):
+                self.assertEqual(self.start(self.session(OneArgument)), ["/nonexistent/nulavio", "-P", "Pessoal"])
+        self.assertEqual(sorted(p.name for p in logs.iterdir()), ["a-directory"], "the unit suite created the log")
 
 
 class CleanupOrderTest(unittest.TestCase):
