@@ -311,6 +311,49 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 )
                 self.assertEqual(case["started"], [WINDOW_STARTED], case)
 
+    def test_an_unlocked_profile_is_held_from_just_before_its_engine_starts(self):
+        """#1108: the menus read the profile as unlocked and started an engine on it with nothing of the Vault's in
+        between, so an auto-lock watcher that unmounted it meanwhile left that engine the bare, read-only folder. The
+        Vault's tools now hold it (under the state lock the watcher unmounts under) just before the start, after the
+        send that found no engine, and not for an engine reached (delivered) or a plain profile."""
+        moved = ["--profile", "/profiles/other", *EXPLICIT, "-new-tab", "https://example.org/moved"]
+        for name, started in (("unlocked_cold", WINDOW_STARTED), ("moved_unlocked_cold", moved)):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["holds"], [{"path": "/profiles/other", "started": 0}], case)
+                self.assertEqual((case["started"], case["sent"]), ([started], []), case)
+                self.assertEqual((case["unlockPages"], case["logged"]), (0, []), case)
+        self.assertEqual(self.cases["moved_unlocked"]["holds"], [], self.cases["moved_unlocked"])
+        self.assertEqual(self.cases["plain_cold"]["holds"], [], self.cases["plain_cold"])
+        self.assertEqual(self.cases["plain_cold"]["started"], [WINDOW_STARTED], self.cases["plain_cold"])
+
+    def test_an_unlocked_profile_the_watcher_unmounts_before_its_start_gets_the_unlock_page_and_no_engine(self):
+        """#1108: the watcher unmounts the volume after the menus read the profile as unlocked and before the engine is
+        started (here as the send that finds no engine runs). On main the engine was started on the bare folder. The
+        hold reads it as locked: nothing is started, and the launch is an unlock, as for a profile read as locked."""
+        for name, url in (
+            ("unlocked_unmounted_before_start", None),
+            ("moved_unlocked_unmounted_before_start", "https://example.org/moved"),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["started"], case["sent"], case["launched"]), ([], [], 0), case)
+                self.assertEqual(case["holds"], [{"path": "/profiles/other", "started": 0}], case)
+                self.assertEqual(case["unlockCalls"], [["other", url, "/profiles/other"]], case)
+                self.assertEqual(case["unlockPages"], 1, case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: locked before its start locked"], case)
+
+    def test_a_hold_that_is_refused_starts_nothing_and_one_without_the_tools_starts_as_before(self):
+        """#1108: a hold the Vault's tools refuse (another change to the profile, or the watcher's own unmount, holds
+        its state lock past the hold's wait) starts nothing and opens no unlock page; without the tools (an unlocked
+        profile never needed them to start) it is started unheld, as before."""
+        case = self.cases["unlocked_hold_busy"]
+        self.assertEqual((case["started"], case["sent"], case["unlockPages"]), ([], [], 0), case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: launch busy"], case)
+        case = self.cases["unlocked_no_tools"]
+        self.assertEqual((case["started"], case["unlockPages"], case["logged"]), ([WINDOW_STARTED], 0, []), case)
+        self.assertEqual(len(case["holds"]), 1, case)
+
 
 @requires_node
 class SwitchToTest(unittest.TestCase):
@@ -326,6 +369,16 @@ class SwitchToTest(unittest.TestCase):
         self.assertEqual((case["sent"], case["started"]), (WINDOW_SENT, []), case)
         case = self.cases["switch_locked"]
         self.assertEqual((case.get("error"), case["launched"], case["unlockPages"]), ("locked", 0, 0), case)
+
+    def test_an_unlocked_profile_the_watcher_unmounts_before_its_start_is_said_to_be_locked(self):
+        """#1108, for the profile panel and Settings: the volume unmounted between the look and the start fails with
+        "locked", as a profile read as locked does, with nothing started; a hold refused otherwise fails with its code."""
+        case = self.cases["switch_unlocked_unmounted_before_start"]
+        self.assertEqual((case.get("error"), case["started"], case["unlockPages"]), ("locked", [], 0), case)
+        for name, code in (("switch_unlocked_hold_busy", "busy"), ("switch_unlocked_hold_failed", "helper-failed")):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case.get("error"), case["started"], case["unlockPages"]), (code, [], 0), case)
 
     def test_an_interrupted_protection_is_settled_before_the_lock_state_is_read(self):
         """#1043 review: a protection stopped after its key file was written reads as locked until `status` undoes it.
@@ -678,6 +731,53 @@ class ChooserLaunchTest(unittest.TestCase):
     def test_an_unlocked_profile_with_nothing_staged_starts_without_the_vault_s_tools(self):
         case = self.cases["unlocked"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+        # #1108: from a running profile's chooser the launch goes to the engine's launchInstance, which the Shell's
+        # menus guard and hold there; a hold here would keep theirs from the lock.
+        self.assertEqual(case["holds"], 0, case)
+        # At start-up the tools hold it; without them it starts unheld, as before.
+        case = self.cases["startup_unlocked_no_tools"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["holds"]), (True, [], [], 1), case)
+
+    def test_at_start_up_an_unlocked_profile_is_held_before_the_engine_starts_it(self):
+        """#1108: at start-up the chooser answers and the engine starts the profile itself, with nothing of the Shell in
+        between. An auto-lock watcher that unmounted the volume in that moment left the engine the bare, read-only
+        folder. The Vault's tools now hold the profile, under the state lock the watcher unmounts under, before the
+        chooser answers; a plain profile is not held."""
+        case = self.cases["startup_unlocked"]
+        self.assertEqual((case["answer"], case["holds"], case["dialogs"], case["logged"]), (True, 1, [], []), case)
+        case = self.cases["startup_plain"]
+        self.assertEqual((case["answer"], case["holds"]), (True, 0), case)
+        case = self.cases["startup_locked_unlocked"]
+        self.assertEqual((case["answer"], case["helper"], case["holds"]), (True, ["status", "unlock"], 1), case)
+
+    def test_at_start_up_a_profile_the_watcher_unmounts_after_the_chooser_s_look_is_asked_for_as_locked(self):
+        """#1108: the watcher unmounts the volume just after the chooser read it as open (here, as its read of the mount
+        table returns). On main the chooser answered true and the engine started on the bare folder. The hold reads it
+        as locked, and the chooser asks for its secret as for a locked profile; once unlocked there it is held, and
+        started."""
+        asked = [{"headline": "nulavio-chooser-headline", "password": True}]
+        case = self.cases["startup_unlocked_unmounted"]
+        self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["holds"]), (False, ["status"], asked, 1), case)
+        self.assertEqual(case["logged"], ["Nulavio chooser: locked before its start locked"], case)
+        case = self.cases["startup_unlocked_unmounted_unlocked_again"]
+        self.assertEqual((case["answer"], case["helper"], case["holds"]), (True, ["status", "unlock"], 2), case)
+        self.assertEqual(case["dialogs"], asked, case)
+
+    def test_at_start_up_a_hold_that_is_refused_says_why_and_starts_nothing(self):
+        """#1108: another change to the profile (or the watcher's own unmount) holding the state lock past the hold's
+        wait gets words of its own; any other refusal is said as an unexpected error. A profile unlocked here whose
+        volume is gone again by its hold is said to have locked again."""
+        for name, headline in (("startup_unlocked_busy", "busy-headline"), ("startup_unlocked_failed", "unread-headline")):
+            with self.subTest(name):
+                case = self.cases[name]
+                notice = [{"headline": f"nulavio-chooser-{headline}", "password": False}]
+                self.assertEqual((case["answer"], case["dialogs"], case["holds"]), (False, notice, 1), case)
+        case = self.cases["startup_unlocked_busy"]
+        self.assertEqual(case["described"][0]["description"], "nulavio-chooser-busy", case)
+        case = self.cases["startup_locked_unlocked_gone_again"]
+        said = {"headline": "nulavio-chooser-headline", "password": False}
+        self.assertEqual((case["answer"], case["dialogs"][-1], case["holds"]), (False, said, 1), case)
+        self.assertEqual(case["described"][-1]["description"], "nulavio-chooser-locked-again", case)
 
     def test_the_mount_table_is_read_with_a_bound_and_one_past_it_is_not_taken_as_read(self):
         """#1080: /proc's files stat as empty, and without maxBytes the engine reads no more than that, so the chooser
@@ -1209,6 +1309,8 @@ class ChooserLaunchTest(unittest.TestCase):
             "staging-unproven-headline": "staging-unproven",
             "profile-folder-refused-headline": "profile-folder-refused",
             "other-mount-headline": "other-mount",
+            "busy-headline": "busy",  # the hold refused while another change holds the profile (#1108)
+            "headline": "locked-again",  # a profile unlocked here and gone again by its hold (#1108)
         }
         shown = set()
         for name, case in self.cases.items():

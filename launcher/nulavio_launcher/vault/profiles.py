@@ -569,6 +569,51 @@ def _unmount_unless_taken(
     return "locked", time.monotonic() - started
 
 
+# A Shell launch of an unlocked profile (#1108): how long the hold waits for the profile's state lock (a change, or the
+# watcher's own unmount, holds it meanwhile), and how long it then keeps the watcher off the profile while the engine
+# starts, at most: the Shell holds a start in flight that long (NulavioProfiles' START_WAIT_MS) before it looks again.
+LAUNCH_HOLD_WAIT = 10.0
+LAUNCH_HOLD = 15.0
+
+
+def hold_for_engine(prof: profile.Profile, *, ready, wait: float = LAUNCH_HOLD_WAIT, hold: float = LAUNCH_HOLD,
+                    poll: float = 0.1) -> str:  # fmt: skip
+    """The profile's state lock, from a look that finds its volume open until an engine holds the profile (#1108).
+
+    The Shell starts an engine on an unlocked profile (the chooser, the profile menus, routing) with nothing of the
+    launcher's in between: an auto-lock watcher whose grace period ended in that moment (or one closing the profile
+    whose engine had just exited) saw no engine and unmounted, and the engine then started on the bare, read-only
+    folder, where it cannot open the profile. The watcher unmounts under this lock and looks for an engine first
+    (_unmount_unless_taken), as for an agent's engine start (ai/workspace.py, ProfileTarget): an engine started while
+    this holds it is seen there and followed, and a watcher that came first has locked the profile, which this then
+    reads as such.
+
+    `ready()` is called under the lock once the volume is seen open, before the engine is started; this returns once a
+    live engine's lock is read ("taken") or after `hold` seconds ("unused": its start failed, or it was not started).
+    Refused before `ready()`: "locked" with no volume at the folder, "storage-failed" for another file system there
+    (alone, over or under the volume) or a mount table or folder that cannot be read, as `nulavio run`'s and the
+    agent's looks refuse them (#984, #1050), and "busy" when the lock cannot be had within `wait`."""
+    box = container(prof)
+    with box._state_lock(wait=wait):
+        try:
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError):  # a link loop at P is storage.UnresolvedFolder, a RuntimeError
+            raise storage.StorageError("storage-failed", "the profile's folder could not be checked") from None
+        if other:
+            raise storage.StorageError("storage-failed", "another file system is mounted at the profile's folder")
+        if not gocryptfs:
+            raise storage.StorageError("locked", "the profile is locked")
+        ready()
+        deadline = time.monotonic() + hold
+        while True:
+            if prof.running_pid():
+                return "taken"
+            if time.monotonic() >= deadline:
+                log.event("vault.launch-hold-unused", profile=prof.name)
+                return "unused"
+            time.sleep(poll)
+
+
 def status(prof: profile.Profile) -> dict:
     box = container(prof)
     if not box.vault_path.exists():

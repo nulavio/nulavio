@@ -238,6 +238,22 @@ const modules = {
       }
       throw Object.assign(new Error("not here"), { code: "helper-failed" });
     },
+    // holdForStart (#1108), as the Vault's tools answer it: held while the volume is open (here, while the profile's
+    // files read as unlocked), "locked" once it is gone; holdFails: the helper's refusal, by its code; noTools: no tools
+    // there, "unheld". holds: how many were asked.
+    holdForStart: async () => {
+      state.holds += 1;
+      if (state.holdFails) {
+        throw Object.assign(new Error(state.holdFails), { code: state.holdFails });
+      }
+      if (state.noTools) {
+        return "unheld";
+      }
+      if (state.lock !== "unlocked") {
+        throw Object.assign(new Error("the profile is locked"), { code: "locked" });
+      }
+      return "held";
+    },
   },
   "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs": {
     PLAIN: "plain",
@@ -365,7 +381,7 @@ function replaceAfter(path, what) {
     state.lockAges.set(path, replace.age);
   }
 }
-globalThis.Ci = { nsIFile: {} };
+globalThis.Ci = { nsIFile: {}, nsIDialogParamBlock: class {} };
 globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
   "@mozilla.org/file/local;1": {
@@ -590,9 +606,12 @@ async function launch({
   unreadable = false,
   unlock = null,
   reopen = null,
+  startup = false,
+  holdFails = null,
+  noTools = false,
 } = {}) {
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
-  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [] });
+  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [], holds: 0, holdFails, noTools });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -632,9 +651,15 @@ async function launch({
       }
     }
   }
-  const answer = await beforeLaunch(makeDocument(), profile);
+  const document = makeDocument();
+  if (startup) {
+    // The chooser a plain start shows: the engine's startup dialog, given its return block (#1108).
+    document.defaultView = { arguments: [new Ci.nsIDialogParamBlock()] };
+  }
+  const answer = await beforeLaunch(document, profile);
   return {
     answer,
+    holds: state.holds,
     reads: state.reads,
     helper: state.helper,
     dialogs: state.dialogs,
@@ -751,6 +776,20 @@ const cases = {
   agent_plain: () => launch({ driven: true }),
   agent_locked: () => launch({ driven: true, lock: "locked" }),
   unlocked: () => launch({ lock: "unlocked" }),
+  // #1108: the chooser a plain start shows, where the engine starts the profile chosen itself. An unlocked profile is
+  // held by the Vault's tools before it answers; one the auto-lock watcher unmounts just after the chooser's look (its
+  // read of the mount table) is asked for as a locked one, and held once unlocked here; a hold refused says why; without
+  // the tools it starts unheld; a profile unlocked here and gone again by its hold is said to have locked again.
+  startup_unlocked: () => launch({ lock: "unlocked", startup: true }),
+  startup_unlocked_unmounted: () => launch({ lock: "unlocked", startup: true, onRead: () => (state.lock = "locked") }),
+  startup_unlocked_unmounted_unlocked_again: () =>
+    launch({ lock: "unlocked", startup: true, onRead: () => (state.lock = "locked"), unlock: () => ((state.lock = "unlocked"), {}) }),
+  startup_unlocked_busy: () => launch({ lock: "unlocked", startup: true, holdFails: "busy" }),
+  startup_unlocked_failed: () => launch({ lock: "unlocked", startup: true, holdFails: "storage-failed" }),
+  startup_unlocked_no_tools: () => launch({ lock: "unlocked", startup: true, noTools: true }),
+  startup_plain: () => launch({ startup: true }),
+  startup_locked_unlocked: () => launch({ lock: "locked", startup: true, unlock: () => ((state.lock = "unlocked"), {}) }),
+  startup_locked_unlocked_gone_again: () => launch({ lock: "locked", startup: true, unlock: () => ({}) }),
   // A busy mount table (#1080): read up to its bound, the profile's volume is found; past it, the state is not known.
   unlocked_busy_table: () => launch({ lock: "unlocked", filler: 1024 * 1024 }),
   unlocked_table_past_bound: () => launch({ lock: "unlocked", filler: 4 * 1024 * 1024 }),
