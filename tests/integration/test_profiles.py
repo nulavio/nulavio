@@ -89,6 +89,21 @@ INK_LIGHT, INK_DARK = [0x23, 0x49, 0x5A], [0xBF, 0xD0, 0xD6]  # lib/profile-icon
 ANNOUNCE_LOOK = "Services.obs.notifyObservers(null, 'look-and-feel-changed');"  # as the desktop announces a change
 
 
+def drawn_ink(m):
+    """The ink of the toolbar's profile button as drawn now, and the toolbar's scheme (chrome only: wakes nothing)."""
+    m.set_context("chrome")
+    try:
+        return m.execute_async(INK_READ, [ACTION_BUTTON])
+    finally:
+        m.set_context("content")
+
+
+def is_ink(read, want) -> bool:
+    # The glyph's most opaque pixel is not always fully opaque, and taking the transparency back out
+    # rounds: a release run read 189, 207, 213 for 191, 208, 214. The two inks are 100 apart or more.
+    return all(abs(a - b) <= 3 for a, b in zip(read, want, strict=True))
+
+
 @unittest.skipUnless(harness.nulavio_engine(), "engine profiles need the Nulavio build (NULAVIO_ENGINE)")
 class ProfilesTest(unittest.TestCase):
     @classmethod
@@ -135,20 +150,6 @@ class ProfilesTest(unittest.TestCase):
         launch()
         self.assertTrue(harness.wait_until(lambda: self.session.processes_for(path), timeout=60), "no instance started")
         return harness.GeckoProfileSession.connect(path, timeout=90)
-
-    def drawn_ink(self):
-        """The ink of the toolbar's profile button as drawn now, and the toolbar's scheme (chrome only: wakes nothing)."""
-        self.m.set_context("chrome")
-        try:
-            return self.m.execute_async(INK_READ, [ACTION_BUTTON])
-        finally:
-            self.m.set_context("content")
-
-    @staticmethod
-    def is_ink(read, want) -> bool:
-        # The glyph's most opaque pixel is not always fully opaque, and taking the transparency back out
-        # rounds: a release run read 189, 207, 213 for 191, 208, 214. The two inks are 100 apart or more.
-        return all(abs(a - b) <= 3 for a, b in zip(read, want, strict=True))
 
     def close_instance(self, client, path: Path) -> None:
         client.quit()
@@ -586,7 +587,7 @@ class ProfilesTest(unittest.TestCase):
         scheme change reached the browser window but not the page's own matchMedia, so the button kept the other scheme's
         ink (1.78:1 on KDE). Here the toolbar is dark and the pages light (a setting people choose too), and the
         appearance change is announced as the desktop announces it; the ink must be the toolbar's. Then both turn light."""
-        drawn, is_ink = self.drawn_ink, self.is_ink
+        drawn = lambda: drawn_ink(self.m)  # noqa: E731
         for pref in ("browser.theme.toolbar-theme", "browser.theme.content-theme"):
             self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
         self.m.chrome(
@@ -597,34 +598,63 @@ class ProfilesTest(unittest.TestCase):
         self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK)
         self.assertTrue(harness.wait_until(lambda: (d := drawn()) and not d["dark"] and is_ink(d["ink"], INK_LIGHT), 10), drawn())
 
-    def test_14b_the_buttons_ink_follows_a_scheme_change_while_the_shell_page_is_suspended(self):
-        """#1378: the ink follows nulavioPersonalise.onChanged, and the Shell's background is an event page, which the
-        engine suspends after 30 s idle. The event's listener went with the page: a light/dark change made while it was
-        suspended reached nothing, and the button kept the other scheme's ink until something else woke the page. Here
-        the engine's own suspension is called first, and after it only chrome reads run before the change: a call into
-        NulavioProfiles (whose onChanged is persistent, #1376) or a Shell page would wake the page and redraw the ink
-        without the event."""
-        drawn, is_ink = self.drawn_ink, self.is_ink
+
+@unittest.skipUnless(harness.nulavio_engine(), "engine profiles need the Nulavio build (NULAVIO_ENGINE)")
+class SuspendedShellInkTest(unittest.TestCase):
+    """#1378: the toolbar's profile button is drawn in the toolbar's ink and redrawn on nulavioPersonalise.onChanged
+    (test_14). The Shell's background is an event page, which the engine suspends after 30 s idle, and the event's
+    listener went with the page: a light/dark change made while it was suspended reached nothing, and the button kept
+    the other scheme's ink until something else woke the page.
+
+    A profile of its own, with no other profile created: once a group exists, the engine's profile service rewrites
+    the profile's theme colours on every appearance change (SelectableProfileService.lookAndFeelChanged and
+    matchMediaObserver, Firefox 161), and that write wakes the page through nulavioProfiles.onChanged (persistent since
+    #1376), which would redraw the ink without this event. A subscriber of NulavioProfiles stands watch: it hears what
+    that event would, and must hear nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.session = harness.GeckoProfileSession(name="Pessoal")
+        cls.m = cls.session.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.session.cleanup()
+
+    def test_the_buttons_ink_follows_a_scheme_change_while_the_shell_page_is_suspended(self):
+        m = self.m
+        drawn = lambda: drawn_ink(m)  # noqa: E731
         for pref in ("browser.theme.toolbar-theme", "browser.theme.content-theme"):
-            self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
+            self.addCleanup(m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
         # Toolbar and pages light, drawn by the live page.
-        self.m.chrome(
+        m.chrome(
             "Services.prefs.setIntPref('browser.theme.content-theme', 1);"
             "Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK
         )
         self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_LIGHT), 10), drawn())
+        # Whatever would fire nulavioProfiles.onChanged from here on (a direct subscriber: no Shell page is involved).
+        watch = (
+            f"const P = {MODULE};"
+            " window.__nv1378 = { heard: 0 }; window.__nv1378.stop = P.subscribe(() => { window.__nv1378.heard += 1; });"
+        )
+        m.chrome(watch)
+        self.addCleanup(m.chrome, "window.__nv1378?.stop(); delete window.__nv1378;")
+        heard = lambda: m.chrome("return window.__nv1378.heard;")  # noqa: E731
         state = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
         stop = (
             "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
             " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
         )
         # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
-        self.assertTrue(harness.wait_until(lambda: chrome_async(self.m, stop).get("ok") == "stopped", timeout=20))
+        self.assertTrue(harness.wait_until(lambda: chrome_async(m, stop).get("ok") == "stopped", timeout=20))
         self.assertTrue((d := drawn()) and is_ink(d["ink"], INK_LIGHT), d)
         # Otherwise something else woke the page, and this test would check nothing.
-        self.assertEqual(self.m.chrome(state), "stopped", "the Shell's page was woken before the scheme changed")
-        self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK)  # toolbar dark
+        self.assertEqual(m.chrome(state), "stopped", "the Shell's page was woken before the scheme changed")
+        before = heard()
+        m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK)  # toolbar dark
         self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_DARK), 10), drawn())
+        # The page was woken by the appearance change, not by a profile change.
+        self.assertEqual(heard(), before, "nulavioProfiles.onChanged fired too: it may have woken the page")
 
 
 if __name__ == "__main__":
