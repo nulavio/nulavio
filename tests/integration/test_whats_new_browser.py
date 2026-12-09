@@ -193,10 +193,9 @@ class WhatsNewBrowserTest(unittest.TestCase):
         self.assertEqual(set(self.bars()), {""})
 
     def test_08_a_private_window_waits_for_an_ordinary_one(self):
-        before = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - before, 15))
-        private = next(iter(set(self.m.window_handles()) - before))
+        ordinary = self.m.send("WebDriver:GetWindowHandle")["value"]
+        private = harness.open_private_window(self.m)  # ready and private, Marionette in it (#1364, #1418)
+        self.m.switch_to(ordinary)
         self.m.chrome("window.close();")  # the ordinary window goes: only the private one is left
         self.m.switch_to(private)
         self.assertTrue(self.m.chrome("return PrivateBrowsingUtils.isWindowPrivate(window);"))

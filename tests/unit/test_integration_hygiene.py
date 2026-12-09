@@ -44,6 +44,25 @@ NAMED_TO_COMPARE = {
 }
 
 
+# A window opened with any options, which may make it private (#1418): only harness.open_private_window opens one, and
+# the calls named below, where the module or test opens it in a way the helper cannot. The function or module-level
+# constant the call is in, and why.
+OPENS_WITH_OPTIONS = re.compile(r"OpenBrowserWindow\(\s*[^\s)]")
+# What a call is in: a function or a test (not a function nested in one), or a constant at the top of the module.
+ENCLOSING = re.compile(r"(?: {4})?def (\w+)\(|([A-Z][A-Z0-9_]*)\s*=(?!=)")
+OPENS_A_WINDOW_ITSELF = {
+    # The window's first painted frame is the subject (#599, #605): read before its delayed start-up, which the
+    # helper waits past. The script waits for the start-up itself afterwards, and no handle is taken.
+    ("test_window_band.py", "FIRST_FRAME"),
+    # Opened, waited for until started and read in one chrome script, which closes it: no handle and no navigation.
+    ("test_window_band.py", "test_05_guard_count_survives_dismissal_and_private_windows"),
+    # Read from the first window's chrome (`w !== window`) until its band has taken its started state (#544): no
+    # handle, no navigation, and the helper would move Marionette into the window these scripts read from outside.
+    ("test_window_frame.py", "test_04_a_band_that_states_something_keeps_its_fill_and_its_line"),
+    ("test_window_frame.py", "test_05_more_contrast_and_forced_colours_keep_the_cards_edge"),
+}
+
+
 def names_a_protection_other_than_to_read_it(line: str) -> bool:
     return bool(NAMES_PROTECTION.search(READS_PROTECTION.sub("", line)))
 
@@ -73,22 +92,44 @@ class IntegrationHygieneTest(unittest.TestCase):
                     found.append(f"{module.relative_to(ROOT)}:{number}")
         self.assertEqual(found, [], "write document.documentElement?.dataset.ready")
 
-    def test_these_modules_open_a_private_window_through_the_harness(self):
-        """#1364: a module that opens a private window by itself took any new handle, or navigated before the window
-        had finished starting (#873). These go through harness.open_private_window, which waits for it and takes its
-        own window's handle."""
-        opens_one = re.compile(r"OpenBrowserWindow\(\s*\{\s*private\b")
-        self.assertTrue(opens_one.search("self.m.chrome('OpenBrowserWindow({ private: true });')"))
-        self.assertFalse(opens_one.search("const win = OpenBrowserWindow();"))
-        modules = ("test_passwords.py", "test_fingerprinting.py", "test_appearance.py", "test_held_links.py")
-        modules += ("test_newtab_ui.py", "test_assistant_ui.py", "test_search.py")
-        found = []
-        for name in modules:
-            for number, line in enumerate((ROOT / "tests" / "integration" / name).read_text(encoding="utf-8").splitlines(), 1):
-                if opens_one.search(line):
-                    found.append(f"{name}:{number}")
-        self.assertEqual(found, [], "open the private window with harness.open_private_window(self.m)")
+    def test_a_private_window_is_opened_through_the_harness(self):
+        """#1364, #1418: a module that opened a private window by itself took any new handle, or navigated before the
+        window had finished starting (#873). harness.open_private_window waits for it and takes its own window's
+        handle. Every integration module and helper is read, not a list of them: a call that passes
+        OpenBrowserWindow anything at all may open a private one (the options can be a variable), so each such call is
+        either gone or named in OPENS_A_WINDOW_ITSELF with the reason."""
+        found = set()
+        for module in sorted([*(ROOT / "tests" / "integration").glob("*.py"), *(ROOT / "tests" / "lib").glob("*.py")]):
+            if module.name == "harness.py":
+                continue  # the helper itself
+            inside = None
+            for line in module.read_text(encoding="utf-8").splitlines():
+                named = ENCLOSING.match(line)
+                if named:
+                    inside = named.group(1) or named.group(2)
+                if OPENS_WITH_OPTIONS.search(line):
+                    found.add((module.name, inside))
+        self.assertEqual(found, OPENS_A_WINDOW_ITSELF, "open the private window with harness.open_private_window(self.m)")
         self.assertIn("def open_private_window(", (ROOT / "tests" / "lib" / "harness.py").read_text(encoding="utf-8"))
+
+    def test_the_private_window_pattern_sees_each_way_of_opening_one(self):
+        for line in (
+            "self.m.chrome('OpenBrowserWindow({ private: true });')",
+            "const win=OpenBrowserWindow({private:true});",
+            '"const win = OpenBrowserWindow({private: true});"',
+            "      win = OpenBrowserWindow(features);",
+            "const w=OpenBrowserWindow({options});",  # an f-string's options, private or not
+            "OpenBrowserWindow( {private: true} )",
+        ):
+            self.assertTrue(OPENS_WITH_OPTIONS.search(line), line)
+        for line in ("const win = OpenBrowserWindow();", 'self.m.chrome("OpenBrowserWindow();")', "OpenBrowserWindow( )"):
+            self.assertFalse(OPENS_WITH_OPTIONS.search(line), line)
+        self.assertEqual(ENCLOSING.match("    def test_05_x(self):").group(1), "test_05_x")
+        self.assertEqual(ENCLOSING.match('FIRST_FRAME = f"""').group(2), "FIRST_FRAME")
+        self.assertIsNone(ENCLOSING.match("    const win = OpenBrowserWindow();"))
+        self.assertIsNone(ENCLOSING.match("    INDENTED = 1"))
+        self.assertIsNone(ENCLOSING.match("        def text():"))  # nested in the test it belongs to
+        self.assertIsNone(ENCLOSING.match("A == B"))
 
     def test_a_protection_is_switched_off_only_where_that_is_what_the_test_shows(self):
         """I1: no test weakens a protection to get a page loaded or a step done. The one exception is a test whose

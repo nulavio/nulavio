@@ -819,14 +819,9 @@ class RoutingTest(unittest.TestCase):
     def test_14b_link_menu_comes_back_after_a_private_window(self):
         # Hidden in a private window. The engine leaves hidden items out of onShown's
         # menuIds, so the item once stayed hidden in every window after that.
-        handles = set(self.m.window_handles())
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        harness.open_private_window(self.m)  # ready before the navigation below (#1364, #1418)
         try:
-            harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20)
             self.m.navigate(self.server.url("/links"))
             self.m.context_click("#go")
             self.assertTrue(harness.wait_until(self.m.menu_open))
@@ -1051,15 +1046,9 @@ class RoutingTest(unittest.TestCase):
         self.stayed_here("m5-twice-2")
 
     def test_20_private_windows_never_route(self):
-        handles = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.switch_to(private)
-        # Let the new window finish its own first page before navigating it.
-        harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20)
-        time.sleep(1)
+        # The new window has finished its own first page once this returns, before the navigation below (#1418).
+        private = harness.open_private_window(self.m)
         try:
             self.open_m5()
             self.m.execute("document.getElementById('link').href += '-private';")
