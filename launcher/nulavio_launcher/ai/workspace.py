@@ -90,6 +90,7 @@ EVENTS = [
     "browsingContext.navigationStarted", "browsingContext.load",
     "browsingContext.userPromptOpened", "browsingContext.userPromptClosed",
     "browsingContext.downloadWillBegin", "browsingContext.downloadEnd",
+    "browsingContext.contextDestroyed",  # a closed tab's dialog is dropped (Bidi._keep, #679)
 ]  # fmt: skip
 
 
