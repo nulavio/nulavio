@@ -73,9 +73,10 @@ export function tabCloser(tabs) {
 
   // What the engine reports while one close runs (#1394), from the moment it is asked, the wait behind the
   // closes before it in its window included. `left`: the tab started loading another document, or shows
-  // another address, which a look sees too, unless the load started and ended between two looks. `changed`: since the last look began,
-  // the tab was dragged or moved, or a tab left the window the close counts in (`windowId`), was closed there
-  // or hidden, so that look's count may no longer hold. Listened to only while the close runs.
+  // another address, which a look sees too, unless the load started and ended between two looks.
+  // `changed`: since the last look began, the tab was dragged or moved, or a tab left the window the close
+  // counts in (`windowId`), was closed there or hidden, so that look's count may no longer hold. Listened to
+  // only while the close runs.
   function watch(tabId, url) {
     const seen = { left: false, changed: false, windowId: null };
     const updated = (id, change, tab) => {
