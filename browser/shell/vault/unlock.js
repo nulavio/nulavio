@@ -367,7 +367,11 @@ async function showFailure(e, state = "error") {
     }
     byId("alternatives").children[0]?.focus(); // its Open button, where the hidden form had the focus
     const lead = t("vaultUnlockedNotOpened", [profile.name]);
-    setState(state, `${lead} ${errorText(e)}${settledWords(e.unlocked.settled, e.unlocked.warning)}`, "error", e);
+    // A refusal with no words of its own (an uncoded error, answered as "unexpected"; a code with no message) would read
+    // "Something went wrong. Nothing was changed.", untrue of an unlock that just changed the profile's state.
+    const said = errorText(e);
+    const why = said === t("err_unexpected") ? t("vaultNotOpenedUnexpected") : said;
+    setState(state, `${lead} ${why}${settledWords(e.unlocked.settled, e.unlocked.warning)}`, "error", e);
     return;
   }
   if (isLocked(e)) {

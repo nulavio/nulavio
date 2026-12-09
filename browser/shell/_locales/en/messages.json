@@ -385,6 +385,7 @@
   "vaultUnlocking": {"message": "Unlocking…"},
   "vaultUnlocked": {"message": "$PROFILE$ is unlocked and opening. It locks again when you close its last window.", "placeholders": {"profile": {"content": "$1"}}},
   "vaultUnlockedNotOpened": {"message": "$PROFILE$ is unlocked, but its window was not opened.", "placeholders": {"profile": {"content": "$1"}}},
+  "vaultNotOpenedUnexpected": {"message": "Something went wrong while opening it."},
   "vaultWrongPassword": {"message": "That password did not unlock the profile."},
   "vaultWrongRecovery": {"message": "That recovery code did not unlock the profile."},
   "vaultRecoveryMalformed": {"message": "A recovery code has 28 letters and digits, in 7 groups of 4."},

@@ -187,6 +187,7 @@ const LOCKED = {
   methods: [{ method: "password" }, { method: "phone" }, { method: "recovery-code" }],
 };
 const UNLOCKED = { ...LOCKED, locked: false };
+const NO_WORDS = "no-words-here";
 
 /** The page with these Vault answers: `statuses`, what each `status` reads in turn (the last one again after that; an
     Error is a refusal); `unlock` and `phoneOpen`, an answer or an Error; `phone`, what the phone session's status says. */
@@ -206,7 +207,11 @@ async function open({ statuses = [LOCKED], unlock = null, phoneOpen = null, phon
     }
   };
   globalThis.browser = {
-    i18n: { getMessage: (key, args = []) => [key, ...[args].flat()].join(" "), getUILanguage: () => "en" },
+    // Every key has words here but NO_WORDS, a refusal code the Shell has none for (errorText: err_unexpected).
+    i18n: {
+      getMessage: (key, args = []) => (key === `err_${NO_WORDS.replaceAll("-", "_")}` ? "" : [key, ...[args].flat()].join(" ")),
+      getUILanguage: () => "en",
+    },
     runtime: { sendMessage: async () => true },
     nulavioRouting: { held: async () => null },
     nulavioVault: {
@@ -369,6 +374,11 @@ out.after_unlock = {
   profile_folder_refused: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("profile-folder-refused") }),
   migrating: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("migrating") }),
   agent_window: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("agent-window") }),
+  // A refusal with no words of its own (the Vault answers an uncoded error as "unexpected"; a code the Shell has no
+  // message for): the generic message says that nothing was changed, which the unlock just did.
+  unexpected: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("unexpected") }),
+  no_words: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused(NO_WORDS) }),
+  phone_unexpected: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: refused("unexpected") }),
   settled: await typed({
     statuses: [LOCKED, UNLOCKED],
     unlock: { ...refused("migrating"), settled: "undone", warning: "not-recorded" },

@@ -2106,6 +2106,21 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
         phone = self.cases["phone_migrating"]["status"]
         self.assertEqual(phone, "vaultUnlockedNotOpened Cofre err_migrating vaultRecoveryFinished")
 
+    def test_a_refusal_with_no_words_of_its_own_does_not_say_nothing_was_changed(self):
+        """Review of #1389: the generic message ("Something went wrong. Nothing was changed.") after "is unlocked" said
+        the opposite of the unlock that had just changed the profile's state. A refusal with no words of its own (an
+        uncoded error, which the Vault answers as "unexpected", or a code the Shell has no message for) is said as the
+        window's failure instead."""
+        for name in ("unexpected", "no_words", "phone_unexpected"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["status"], "vaultUnlockedNotOpened Cofre vaultNotOpenedUnexpected", case)
+                self.assertNotIn("err_unexpected", case["status"], case)
+                self.assertEqual((case["state"], case["level"]), ("error", "error"), case)
+                self.assertEqual((case["headline"], case["forms"]), ("vaultNotLockedHeadline Cofre", []), case)
+                self.assertEqual(case["alternatives"], ["vaultOpenProfile Cofre"], case)
+                self.assertFalse(case["guide"], case)
+
     def test_a_profile_that_reads_as_locked_again_is_not_said_to_be_unlocked(self):
         case = self.cases["relocked"]
         self.assertEqual((case["status"], case["headline"]), ("err_migrating", "vaultLockedHeadline"), case)
@@ -2128,6 +2143,10 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
                 entry = locale(name)["vaultUnlockedNotOpened"]
                 self.assertEqual(set(entry["placeholders"]), {"profile"})
                 self.assertIn("$PROFILE$", entry["message"])
+                # Its words for a refusal that has none of its own: not the generic "Nothing was changed".
+                words = locale(name)["vaultNotOpenedUnexpected"]
+                self.assertNotIn("placeholders", words)
+                self.assertNotEqual(words["message"], locale(name)["err_unexpected"]["message"])
 
 
 @requires_node
