@@ -98,14 +98,20 @@ class FakeBridge:
 
 class ClientInput(io.BytesIO):
     """A client's lines on the server's stdin. Like a client that shuts down cleanly, it closes stdin only once every
-    call it made has its response: the end of stdin cancels the calls still in progress (#646)."""
+    tool call it made has its response on `out`: the end of stdin cancels the calls still in progress (#646), and drops
+    a result still waiting for the writer. The id of a call is free before its result is written (#887), so an empty
+    `_cancels` does not say that the result went out."""
 
-    server: mcp.Server | None = None
+    out: io.BytesIO | None = None
+    calls: frozenset = frozenset()  # the ids of the tool calls it sent
+
+    def answered(self) -> set:
+        return {json.loads(line).get("id") for line in self.out.getvalue().splitlines()}
 
     def readline(self, *args):
         line = super().readline(*args)
-        if not line and self.server is not None:
-            wait_for(lambda: not self.server._jobs and not self.server._cancels)
+        if not line and self.out is not None:
+            wait_for(lambda: self.calls <= self.answered())
         return line
 
 
@@ -113,7 +119,9 @@ def run_server(lines: list, bridge=None) -> list[dict]:
     raw = b"".join((json.dumps(m).encode() if not isinstance(m, bytes) else m) + b"\n" for m in lines)
     out = io.BytesIO()
     stdin = ClientInput(raw)
-    server = stdin.server = mcp.Server(bridge or FakeBridge(), stdin, out)
+    stdin.out = out
+    stdin.calls = frozenset(m["id"] for m in lines if isinstance(m, dict) and m.get("method") == "tools/call")
+    server = mcp.Server(bridge or FakeBridge(), stdin, out)
     server.serve()
     return [json.loads(line) for line in out.getvalue().splitlines()]
 
@@ -9765,7 +9773,7 @@ class DisconnectTest(Home):
         server = mcp.Server(FakeBridge(), io.BytesIO(b""), out)
         cancel = threading.Event()
         written = server._result(1, {"content": [], "isError": False}, False, cancel)  # behind an answer not yet read
-        cancel.set()  # notifications/cancelled, read while the result waited for the writer
+        cancel.set()  # its cancel, set while the result waited for the writer (#887: not by a notifications/cancelled)
         self.drain(server)
         self.assertEqual(out.getvalue(), b"")
         self.assertTrue(written.is_set())  # the worker's wait still ends
@@ -10004,6 +10012,79 @@ class DisconnectTest(Home):
         thread.join(10)
         self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
         self.assertEqual(bridge.calls, [1, 2, 3])
+
+    # #887: the id was freed only after the writer had written the result, so a client that read its answer and at once
+    # sent a new call with the same id could meet "a request with this id is still in progress" (-32600).
+
+    def id_reused_while_written(self, bridge):
+        """A server whose writer is held in the write of call 1's result, which has reached the client: the client sends
+        a new call with the same id, and the reader has taken it in. Returns the server, its thread, the client's end of
+        stdin, stdout and the event that lets the writer go on."""
+        entered, release = threading.Event(), threading.Event()
+
+        class Reading(io.BytesIO):
+            def write(self, data):
+                if b'"result"' in data and b'"id":1,' in data and not entered.is_set():
+                    super().write(data)
+                    entered.set()
+                    release.wait(5)
+                    return len(data)
+                return super().write(data)
+
+        server_in_r, server_in_w = os.pipe()
+        out = Reading()
+        server = mcp.Server(bridge, os.fdopen(server_in_r, "rb"), out)
+        thread = threading.Thread(target=server.serve, daemon=True)
+        writer = os.fdopen(server_in_w, "wb")
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(writer.close)
+        self.addCleanup(release.set)
+        thread.start()
+        self.send(writer, INIT, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 1}}))
+        self.assertTrue(entered.wait(5), "the first result was never written")
+        self.send(writer, req(1, "tools/call", {"name": "session_state", "arguments": {"n": 2}}))
+        # Taken in: a refusal is an answer queued behind the one being written, a call a job the worker has not taken.
+        self.assertTrue(wait_for(lambda: server._jobs or server._backlog), "the reader did not take the second call")
+        return server, thread, writer, out, release
+
+    def test_an_id_is_free_once_its_result_reaches_the_client(self):
+        bridge = FakeBridge()
+        _server, thread, writer, out, release = self.id_reused_while_written(bridge)
+        release.set()
+        self.assertTrue(wait_for(lambda: len(out.getvalue().splitlines()) == 3), out.getvalue())
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        ones = [message for message in map(json.loads, out.getvalue().splitlines()) if message.get("id") == 1]
+        self.assertEqual([message.get("error") for message in ones], [None, None])
+        self.assertTrue(all("result" in message for message in ones), ones)
+        self.assertEqual([arguments["n"] for _, arguments in bridge.calls], [1, 2])
+
+    def test_the_end_of_a_call_leaves_the_cancel_of_the_next_call_with_its_id(self):
+        # The call that freed its id must not remove it again once its result is written: by then the id may be the new
+        # call's, which would no longer hear notifications/cancelled, nor the end of stdin (#646).
+        cancelled = threading.Event()
+
+        class Waiting(FakeBridge):
+            def call(self, name, arguments, cancel):
+                if arguments.get("n") == 2:
+                    self.started.set()
+                    if cancel.wait(5):
+                        cancelled.set()
+                self.calls.append((name, arguments))
+                return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+        bridge = Waiting()
+        server, thread, writer, out, release = self.id_reused_while_written(bridge)
+        release.set()
+        self.assertTrue(bridge.started.wait(5), "the second call never started")
+        self.send(writer, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+        self.assertTrue(cancelled.wait(3), "the cancel did not reach the call that took the id")
+        self.assertTrue(wait_for(lambda: 1 not in server._cancels))
+        writer.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the session did not end at the end of stdin")
+        self.assertEqual([message.get("id") for message in map(json.loads, out.getvalue().splitlines())], [0, 1])
 
     def test_a_ping_answer_that_meets_a_closed_stdout_ends_the_session_without_more_input(self):
         class Closed(io.BytesIO):
