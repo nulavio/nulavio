@@ -223,6 +223,23 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         # engine to end (#1127 review). Outside the `try` above: OtherFileSystem is a RuntimeError too.
         mounted = _volume_visible_or_refuse(box, prof)
     if not mounted:
+        # Nothing mounted at P, so an engine with its lock there runs on the bare folder, writing its profile in the
+        # clear: one started on P while a protection stopped between making it writable for fusermount and the mount had
+        # left it so (#1033, #1054). Its lock is read as for an open profile (Profile.running_pid), and the profile is
+        # not said to be locked then: refused with a code of its own, or, with `force`, that engine is stopped as an
+        # open profile's is and the folder made read-only (#1073). No engine there: locked, as before.
+        pid = prof.running_pid()
+        if not pid:
+            return
+        if not force:
+            log.event("vault.lock-bare-folder-in-use", profile=prof.name)
+            raise EngineOnBareFolder(prof.name, pid)
+        pid = _stop_engine(prof, pid, wait=wait)
+        # A repair, as the end of an unmount makes it (#1054): through a handle on P, and only with nothing mounted
+        # there and no engine on it any more.
+        with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
+            box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
+        log.event("vault.lock", profile=prof.name, forced=bool(pid), bare=True)
         return
 
     guard = _other_file_system_guard(box, prof) if refused else None
@@ -230,26 +247,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     if pid:
         if not force:
             raise profile.ProfileInUse(f"profile '{printable(prof.name)}' is open (pid {pid}); close it or use --force")
-        # Signalled only when the engine's two marks name it, the `.parentlock` holder and the `+` link the engine
-        # writes with its own PID, and /proc does not show a later process that got a crashed engine's PID
-        # (Profile.may_signal). Anything else (another tool that took a lock of the engine's shape over a crash's link,
-        # with that PID or another, or an engine starting, before it replaces that link) is left alone (#1142 review,
-        # rounds 2 and 3). The engine removes its link before it lets its lock go, so a look in between sees a holder
-        # and no link: the profile is looked at once more, and one no engine has any more is locked (round 3).
-        if not prof.may_signal(pid):
-            pid = prof.running_pid()
-            if pid and not prof.may_signal(pid):
-                raise profile.ProfileInUse(
-                    f"profile '{printable(prof.name)}' is held by pid {pid}, which is not the engine its lock link names; it was "
-                    "not signalled: close it, or try again in a moment"
-                )
-    if pid:
-        os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + wait
-        while prof.running_pid() and time.monotonic() < deadline:
-            time.sleep(0.3)
-        if prof.running_pid():
-            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' did not close in {wait:.0f} s")
+        pid = _stop_engine(prof, pid, wait=wait)
     if after_exit:
         engine = _Engine(prof, box, grace=AUTOLOCK_GRACE)
         budget = 60.0
@@ -284,6 +282,48 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     else:
         box.unmount(strict=True, unless=guard)
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
+
+
+def _stop_engine(prof: profile.Profile, pid: int, *, wait: float) -> int | None:
+    """`force`: end the engine `pid` (from running_pid()) that has the profile, and wait `wait` seconds at most for it to
+    be gone. Returns the PID signalled, or None when no engine had the profile any more at a second look.
+
+    Signalled only when the engine's two marks name it, the `.parentlock` holder and the `+` link the engine writes
+    with its own PID, and /proc does not show a later process that got a crashed engine's PID (Profile.may_signal).
+    Anything else (another tool that took a lock of the engine's shape over a crash's link, with that PID or another,
+    or an engine starting, before it replaces that link) is left alone (#1142 review, rounds 2 and 3). The engine
+    removes its link before it lets its lock go, so a look in between sees a holder and no link: the profile is looked
+    at once more, and one no engine has any more is locked (round 3)."""
+    if not prof.may_signal(pid):
+        pid = prof.running_pid()
+        if pid and not prof.may_signal(pid):
+            raise profile.ProfileInUse(
+                f"profile '{printable(prof.name)}' is held by pid {pid}, which is not the engine its lock link names; it was "
+                "not signalled: close it, or try again in a moment"
+            )
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + wait
+        while prof.running_pid() and time.monotonic() < deadline:
+            time.sleep(0.3)
+        if prof.running_pid():
+            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' did not close in {wait:.0f} s")
+    return pid
+
+
+class EngineOnBareFolder(storage.StorageError):
+    """A lock request on a protected profile with nothing mounted at its folder P while an engine runs on that bare
+    folder (#1073): its files are not decrypted, but that engine writes its profile in P in the clear, so the profile is
+    not said to be locked. "bare-folder-in-use", a code of its own: "in-use" says the profile is open, and the
+    profile reads as locked everywhere else (`status`). `--force` stops that engine instead (lock())."""
+
+    def __init__(self, name: str, pid: int):
+        super().__init__(
+            "bare-folder-in-use",
+            f"profile '{printable(name)}' is not unlocked, but an engine (pid {pid}) has its folder open without its "
+            "protection and writes there in the clear; it was not locked",
+        )
+        self.pid = pid
 
 
 class OtherFileSystem(storage.StorageError):
