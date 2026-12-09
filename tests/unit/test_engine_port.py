@@ -47,7 +47,8 @@ class EnginePortTest(unittest.TestCase):
         for address in ("127.0.0.2", "127.0.0.1"):
             server = self.serve(address)
             url = f"http://{address}:{server.server_address[1]}/"
-            with urllib.request.urlopen(url, timeout=10) as response:
+            # Straight to the server: an http_proxy in the environment would otherwise take 127.0.0.2.
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=10) as response:
                 self.assertEqual(response.read(), b"hello")
 
     def test_without_the_hold_an_engine_may_listen_on_the_same_port(self):
