@@ -833,13 +833,16 @@ class BoundSwitchTest(unittest.TestCase):
                 self.assertEqual((case["error"], case["answer"]), (None, {"opened": None, "refused": "not-found"}), case)
                 self.assertEqual(case["tool"], tool, case)
                 self.assert_nothing_opened(case)
-        # The phone's window on a page with no directory (a bare `p`): by id, as before.
+        # The phone's window asked with no directory: by id, as before. The unlock page no longer asks so: one opened
+        # with a bare `p` binds itself to the directory its first `status` read (#1169 review; test_shell.py).
         case = self.cases["phone_open_no_link_unchecked_reused"]
         self.assertEqual([sent["path"] for sent in case["sent"]], [HEIR], case)
 
     def test_status_reads_the_profile_again_after_its_waits(self):
         case = self.cases["status_checked"]
         self.assertEqual((case["error"], case["answer"]["id"], case["answer"]["color"]), (None, 2, "sky"), case)
+        # The directory read and checked: a page opened with a bare id binds itself to it (#1169 review).
+        self.assertEqual(case["answer"]["path"], "/profiles/other", case)
         for name in (
             "status_replaced_during_helper",
             "status_deleted_during_helper",

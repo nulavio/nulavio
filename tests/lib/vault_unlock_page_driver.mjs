@@ -14,7 +14,9 @@
 //
 // #1169: a page bound to a profile's directory (the engine's menus hold it, with no link) passes that directory to
 // switchTo() with its "Open", which refuses a profile that got the id since as "not-found"; the page then shows the
-// profile as gone. `held` plays the routing module's held record; `switchTo`, what "Open" is answered.
+// profile as gone. `held` plays the routing module's held record; `switchTo`, what "Open" is answered. A page opened
+// with a bare `p` binds itself to the directory its first `status` read (a `path` on the stand-in's reads; a read
+// asked with a directory refuses one at another directory, as the Vault does).
 //
 // Used by tests/unit/test_shell.py; the real engine runs the page in tests/integration/test_vault_ui.py.
 //
@@ -248,6 +250,10 @@ async function open({
         if (read instanceof Error) {
           throw read;
         }
+        // As the Vault does: a read with a directory refuses a profile that has the id at another one (#1105, #1169).
+        if (typeof args[1] === "string" && typeof read.path === "string" && read.path !== args[1]) {
+          throw refusal("not-found");
+        }
         return structuredClone(read);
       },
       unlock: async (...args) => {
@@ -467,7 +473,58 @@ out.open_button = {
   bound_gone: await openPressed({ held: BOUND, statuses: [UNLOCKED, refusal("not-found")], switchTo: refusal("not-found") }),
   // Bound, and still that profile: "Open" passes the directory, and the answer closes nothing here (left pending).
   bound: await openPressed({ held: BOUND, statuses: [UNLOCKED] }),
-  // Not bound (a bare `p`): by id, as before.
+  // Not bound (a bare `p`) and its first read names no directory: by id, as before.
   unbound: await openPressed({ statuses: [UNLOCKED] }),
+  // A bare `p`: bound to the directory its first read found, which "Open" passes; a profile that got the id since (its
+  // read again finds it at another directory) is shown as gone.
+  first_read: await openPressed({ statuses: [{ ...UNLOCKED, path: "/profiles/three" }] }),
+  first_read_gone: await openPressed({
+    statuses: [{ ...UNLOCKED, path: "/profiles/three" }, { ...UNLOCKED, path: "/profiles/new" }],
+    switchTo: refusal("not-found"),
+  }),
+};
+// #1169 review: a bare `p`, and the profile is deleted and its id given to a new one at another directory while the
+// helper unlocks or the phone is asked. The Vault binds the window to the directory it unlocked and answers that
+// refusal ("not-found"); the page read again the new profile by id alone and showed it as not locked, said "That way of
+// unlocking is no longer there" and offered "Open" for it. Bound to its first read, the page reads again with that
+// directory, and says the profile is gone.
+const AT_THREE = { ...LOCKED, path: "/profiles/three" };
+const HEIR = { ...UNLOCKED, name: "Novo", path: "/profiles/new" };
+async function replacedWhileUnlocking(how) {
+  const { doc, log } = await open({
+    statuses: [AT_THREE, HEIR],
+    unlock: refused("not-found"),
+    phoneOpen: refused("not-found"),
+    phone: { state: "unlocked" },
+  });
+  if (how === "typed") {
+    doc.byId.password.value = "secret";
+    for (const [type, listener] of doc.byId["password-form"].listeners) {
+      if (type === "submit") {
+        listener({ preventDefault() {} });
+      }
+    }
+  } else {
+    doc.getElementById("use-phone").click();
+    await flush();
+    log.starts[0].resolve(answer(1));
+    await flush();
+    for (const tick of log.timers.filter(Boolean)) {
+      tick();
+    }
+  }
+  await flush();
+  const plain = args => args.map(a => a ?? null);
+  return {
+    ...seen(doc, log),
+    unlockArgs: log.unlocks.map(plain),
+    phoneStartArgs: log.starts.map(start => plain(start.args)),
+    phoneOpenArgs: log.phoneOpens.map(plain),
+    statusArgs: log.statusArgs.map(plain),
+  };
+}
+out.replaced_while_unlocking = {
+  typed: await replacedWhileUnlocking("typed"),
+  phone: await replacedWhileUnlocking("phone"),
 };
 console.log(JSON.stringify(out));

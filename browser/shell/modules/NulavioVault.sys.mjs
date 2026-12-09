@@ -131,6 +131,8 @@ class Vault {
    * What the unlock page needs: name, colour, methods (ids and kinds only), lock state. The profile is read again after
    * the list and the helper (#1169): one deleted meanwhile, whose missing vault directory the helper reads as not
    * protected, or whose id a new profile got, is "not-found", which the page shows as gone, never as one to "Open".
+   * `path`: the directory read and checked here. The page opened with none (a bare id: the popup, Settings, a new
+   * profile) binds itself to it on its first read, so its unlock, its phone and its "Open" go only to that profile.
    */
   async status(profileId, expected = null) {
     const { profile, path, isCurrent } = await this.#path(profileId, expected);
@@ -140,6 +142,7 @@ class Vault {
     await this.#still(profile.id, path);
     return {
       id: profile.id,
+      path,
       name: profile.name,
       avatar: profile.avatar,
       color: listed?.color ?? null,
