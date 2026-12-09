@@ -177,6 +177,30 @@ class PathsTest(TempHome):
         self.assertEqual(mode(target), 0o600)
         self.assertEqual([p.name for p in self.home.iterdir()], ["f.json"], "no temp files left behind")
 
+    def test_a_temporary_file_left_by_a_dead_writer_does_not_block_a_write(self):
+        # #844: a writer killed before its rename (a phone unlock helper stopped by its 20 s timeout) left its
+        # temporary file, named after its PID; a later process that got the same PID could then write nothing there.
+        paths.ensure_private_dir(self.home)
+        target = self.home / "phone-request"
+        stale = self.home / f".phone-request.tmp-{os.getpid()}"
+        stale.write_text("an earlier writer's")
+        paths.write_private_file(target, "a-session")
+        self.assertEqual(target.read_text(), "a-session")
+        self.assertEqual(mode(target), 0o600)
+        self.assertEqual(stale.read_text(), "an earlier writer's")  # someone else's file: left as it is
+
+    def test_a_link_at_the_temporary_name_is_not_followed(self):
+        # The temporary name is still opened with O_EXCL | O_NOFOLLOW: a link put there is not written through.
+        paths.ensure_private_dir(self.home)
+        outside = self.home / "outside"
+        outside.write_text("kept")
+        with mock.patch.object(paths.secrets, "token_hex", return_value="0123456789abcdef"):
+            (self.home / ".f.json.tmp-0123456789abcdef").symlink_to(outside)
+            with self.assertRaises(FileExistsError):
+                paths.write_private_file(self.home / "f.json", "written")
+        self.assertEqual(outside.read_text(), "kept")
+        self.assertFalse((self.home / "f.json").exists())
+
     def test_xdg_layout_never_touches_mozilla_dirs(self):
         with mock.patch.dict(os.environ, {"NULAVIO_HOME": ""}):
             for directory in (paths.data_home(), paths.state_home(), paths.cache_home()):

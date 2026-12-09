@@ -2021,6 +2021,42 @@ class PendingButtonLookTest(unittest.TestCase):
 
 
 @requires_node
+class VaultUnlockPhoneStartTest(unittest.TestCase):
+    """#844: "Use phone" on a locked profile's unlock page, pressed again while the first start is pending. Each start
+    begins a helper whose request replaces the earlier one's, so the page showed whichever answer came last, maybe a
+    QR already replaced. Run under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs); the real
+    engine runs the page in tests/integration/test_vault_ui.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        driver = ROOT / "tests" / "lib" / "vault_unlock_page_driver.mjs"
+        with tempfile.TemporaryDirectory() as tmp:
+            # A copy in a package that says its files are ES modules, as LookalikeContinueFocusTest's is.
+            root = Path(tmp)
+            (root / "package.json").write_text('{"type": "module"}\n')
+            for part in ("vault", "lib"):
+                shutil.copytree(SHELL / part, root / part)
+            (root / "modules").mkdir()
+            shutil.copy2(SHELL / "modules" / "NulavioAvatars.sys.mjs", root / "modules")  # ui.js imports it
+            page = root / "vault" / "unlock.js"
+            done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
+        cls.out = json.loads(done.stdout)
+
+    def test_a_second_press_while_a_start_is_pending_starts_nothing(self):
+        case = self.out["double_click"]
+        self.assertEqual(case["starts"], 1, case)
+        self.assertEqual(case["pending"], {"aria": "true", "disabled": False, "focused": True}, "pending, the focus kept")
+        self.assertEqual((case["qr"], case["panel"], case["timers"]), (["code-1"], True, 1), case)
+        self.assertEqual(case["polled"], ["s1"], "the page polls the session whose QR it shows")
+        self.assertIsNone(case["aria"], "usable again once the start answered")
+
+    def test_a_failed_start_leaves_the_button_usable(self):
+        case = self.out["failed_then_again"]
+        self.assertEqual(case["failed"], {"aria": None, "level": "error"})
+        self.assertEqual((case["starts"], case["qr"], case["timers"]), (2, ["code-2"], 1), case)
+
+
+@requires_node
 class RequestPageRemovedTest(unittest.TestCase):
     """#863: an open permission request page notices that the bridge removed its request (the call that asked
     ended) and shows it as expired, with no answer left to press. Run under Node against a stand-in document on a
