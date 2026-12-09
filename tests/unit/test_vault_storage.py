@@ -2940,6 +2940,62 @@ class VaultFolderTest(StorageCase):
         self.assertTrue(profiles.container(prof).gocryptfs_mounted())
         profiles.lock(prof)
 
+    def _foreign_volumes(self, prof: profile.Profile) -> dict[str, list[bytes]]:
+        """A gocryptfs volume at P that is not served from this profile's own P.vault/cipher: another encrypted folder's
+        alone, another profile's, a folder beside P.vault's, and another folder's volume over the profile's own."""
+        target, root = mount_field(prof.path), storage.Container(prof.path).root
+
+        def row(source: Path, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+            fields = b" rw,nosuid - fuse.gocryptfs " + mount_field(source) + b" rw"
+            return mount_id + b" " + parent + b" 0:98 / " + target + fields
+
+        elsewhere = self.tmp / "else where" / "cipher"
+        elsewhere.mkdir(parents=True, exist_ok=True)
+        return {
+            "another encrypted folder": [row(elsewhere)],
+            "another profile's": [row(root.with_name("other.vault") / "cipher")],
+            "a folder beside the cipher": [row(root / "cipher-copy")],
+            "another folder's over the profile's own": [self._gocryptfs_row(prof), row(elsewhere, b"41", b"40")],
+        }
+
+    def test_an_unlock_never_says_a_profile_with_another_folders_volume_at_its_folder_is_open(self):
+        # #801: the shortcut went by the mount table's type alone, so a gocryptfs volume of another encrypted folder
+        # mounted at P was taken for the profile's open volume: the unlock opened it and checked the record found
+        # there (here there is none, and main said `record-missing`), and with one that passed it said the profile was
+        # open, and the engine wrote there. Only the profile's own volume (its source is P.vault/cipher) is the open
+        # profile now; anything else is refused (`storage-failed`), left mounted and never opened.
+        prof, _ = self.encrypted_profile()
+        opened, real_open = [], os.open
+
+        def opening(path, flags, *args, **kwargs):
+            if os.fspath(path) == os.fspath(prof.path) and flags & os.O_DIRECTORY and not flags & os.O_PATH:
+                opened.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        for name, rows in self._foreign_volumes(prof).items():
+            opened.clear()
+            with (
+                self.subTest(name),
+                self._mount_table(*rows) as fusermount,
+                mock.patch.object(storage.os, "open", side_effect=opening),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.unlock(prof, password=PASSWORD)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn("another encrypted folder", str(ctx.exception))
+            self.assertEqual((opened, fusermount), ([], []))
+            self.assertEqual(list(prof.path.iterdir()), [])
+            self.assertEqual(mode(prof.path), 0o500)
+            with self._mount_table(*rows):
+                self.assertFalse(storage.Container(prof.path).serves_own_volume())
+                self.assertIsNotNone(storage.Container(prof.path).own_volume_refusal())
+        with self._mount_table(self._gocryptfs_row(prof)):  # the profile's own volume is still the open profile
+            self.assertIsNone(storage.Container(prof.path).own_volume_refusal())
+        profiles.unlock(prof, password=PASSWORD).lock()  # nothing mounted: a fresh unlock, as before
+        self.assertTrue(profiles.container(prof).serves_own_volume())
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
     def test_an_unlock_of_an_open_profile_checks_its_volumes_generation_as_a_fresh_unlock_does(self):
         # A volume whose generation check failed and that the clean-up could not unmount (another file system covered
         # it for a moment) stayed mounted; once the cover was gone, the next unlock took the shortcut and said the
@@ -3402,6 +3458,46 @@ class VaultFolderTest(StorageCase):
                         self.assertTrue(root.is_dir())
                         self.assertEqual(storage._migration_id(root), storage._migration_id(staging))
                         self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
+
+    def test_settling_an_interrupted_protection_leaves_another_folders_volume_at_the_profiles_folder(self):
+        # #801 (from #1017's review, round 3): the undo took a lone gocryptfs volume at P for the protection's by the
+        # mount table's type alone, so the user's volume of another encrypted folder, mounted at a new folder P after
+        # the stop, was unmounted and the profile put back there. Its source is read now: only a volume served from
+        # this profile's own P.vault/cipher is the protection's; another one is refused ("storage-failed") as another
+        # file system is, and left mounted, with the staged files, P and P.vault as they are.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        number = 0
+        for key_file in (False, True):
+            for call_name, call in calls.items():
+                number += 1
+                prof, staging = self._interrupted_protection(f"foreign-{number}", key_file=key_file)
+                root = storage.Container(prof.path).root
+                rows = self._foreign_volumes(prof)["another encrypted folder"]
+                with self.subTest(call_name, key_file=key_file), self._mount_table(*rows) as fusermount:
+                    with self.assertRaises(storage.StorageError) as ctx:
+                        call(prof)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertIn("another encrypted folder", str(ctx.exception))
+                    self.assertNotIn("could not check", str(ctx.exception))  # its own words, not a failed look
+                    self.assertEqual(fusermount, [])
+                    self.assertEqual(storage.mountinfo_lines(), rows)
+                    self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                    self.assertTrue(prof.path.is_dir())
+                    self.assertTrue(root.is_dir())
+                    self.assertEqual(storage._migration_id(root), storage._migration_id(staging))
+                    self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
+        # The protection's own volume, alone at P, is still unmounted and the profile put back.
+        prof, staging = self._interrupted_protection("own-volume", key_file=True)
+        with self._mount_table(self._gocryptfs_row(prof)) as fusermount:
+            self.assertEqual(storage.recover_interrupted(prof.path), "undone")
+            self.assertEqual(len(fusermount), 1)
+        self.assertEqual((prof.path / "bookmarks.txt").read_text(), MARKER)
+        self.assertFalse(staging.exists())
 
     def test_another_file_system_at_the_profiles_folder_is_refused_before_its_engine_lock_is_read(self):
         # #1043 review: with another file system at P (the user's bind mount of another open profile, say), P/lock is
