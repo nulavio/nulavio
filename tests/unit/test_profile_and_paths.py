@@ -1591,6 +1591,26 @@ class ProfileTest(TempHome):
         self.assertFalse(prof.path.exists())
         self.assertTrue(paths.profiles_root().exists())
 
+    def test_delete_of_a_profile_folder_that_is_a_link_loop_deletes_nothing(self):
+        # #1372, the audit of the resolves of P: delete() resolves P only after P.exists(), which is False for a link
+        # loop on every Python (3.11 and 3.12 take ELOOP for "not there", 3.13 and later any OSError), so the loop never
+        # reaches that resolve, faked here to raise as 3.11 and 3.12 do, and nothing is deleted.
+        other = self.make("personal")
+        (other.path / "places.sqlite").write_text("kept")
+        prof = profile.get("work")
+        prof.path.symlink_to(prof.path.name)  # P -> P
+        real_resolve = Path.resolve
+
+        def resolve(target, *args, **kwargs):
+            if target == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(target)!r}")
+            return real_resolve(target, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve), self.assertRaises(profile.ProfileError):
+            profile.delete(prof)
+        self.assertTrue(prof.path.is_symlink())
+        self.assertEqual((other.path / "places.sqlite").read_text(), "kept")
+
 
 class GuardAtLaunchTest(TempHome):
     """#704: `nulavio run` audits the prefs the engine loads, after the launcher has written prefs.js and user.js."""
