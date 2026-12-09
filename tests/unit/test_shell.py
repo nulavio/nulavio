@@ -1162,8 +1162,8 @@ class RoutingTest(unittest.TestCase):
         forbidden = r"nsIProcess|Subprocess\.|/bin/sh|\bbash\b|Services\.cookies|nsICookie|SessionStore|sessionstore\.js"
         self.assertIsNone(re.search(forbidden, routing), "routing must not run commands or touch sessions")
         # Its launches start an engine only through the one start per profile that the menus use too (#1093), with
-        # an argument list.
-        self.assertIn('await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start")', routing)
+        # an argument list, its lock state read again just before an engine is started (#1106).
+        self.assertIn('await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start", relocked)', routing)
         self.assertNotIn("execProcess", routing)
         profiles = module_text("NulavioProfiles.sys.mjs")
         self.assertIn('this.#startHeld(path, () => service.execProcess(["--profile", path, ...args]));', profiles)
