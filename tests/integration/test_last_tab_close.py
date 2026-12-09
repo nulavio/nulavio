@@ -35,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness
+from marionette import MarionetteError
 
 # Page, the state it shows when opened bare, and the button that closes it in that state.
 PAGES = (
@@ -333,8 +334,17 @@ class LastTabCloseTest(unittest.TestCase):
                 tabs = self.m.chrome(WINDOW_TABS, [opened])
                 if tabs is None or self.base + page not in tabs:
                     return ("removed", tabs)
-                self.m.switch_to(handle)
-                return ("refused", tabs) if self.m.execute(STATUS_LEVEL) == "error" else None
+                try:
+                    self.m.switch_to(handle)
+                    level = self.m.execute(STATUS_LEVEL)
+                except MarionetteError as error:
+                    # The tab went away between the read above and this one (the closer without the watch removes it
+                    # a few round trips after the click): that is a removal too, not a broken test.
+                    if "no such window" not in str(error) and "discarded" not in str(error):
+                        raise
+                    self.m.switch_to(self.main)
+                    return ("removed", self.m.chrome(WINDOW_TABS, [opened]))
+                return ("refused", tabs) if level == "error" else None
 
             outcome = harness.wait_until(decided, timeout=20)
             self.m.switch_to(self.main)
