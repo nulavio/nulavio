@@ -100,12 +100,13 @@ function showFilter(ublock, ready) {
    does not change while the browser runs, and a reading that fails does not take it back.
    The normal new tab says it too (#1369), under its one line of facts, while the line has not yet been on screen in
    this profile (`privateUntold`, NulavioPrivacy.firstRun()): a person who leaves the welcome before uBlock Origin is
-   active ("Usar os padrões", "Configurar em 1 minuto" and "Começar a navegar" before it, or closing the tab) meets
-   it there, as every way out of the first run ends on the normal new tab. Not while this tab is the first run's
-   stage (`firstRunHere`), and not in a tab that has already shown it in the welcome or "Tudo pronto". It keeps no
-   room: the new tab's line and details change with the filter's line anyway. Once a line is on screen in a tab that
-   is shown, that is recorded (seePrivate()), and the new tabs opened after it no longer say it; the one that said it
-   keeps it. */
+   active ("Usar os padrões", "Configurar em 1 minuto" and "Começar a navegar" before it) meets it there, as every
+   way out of the first run ends on the normal new tab. Closing the tab records nothing, so the next new tab is the
+   first run's stage again, and the normal new tab says it once the person leaves that. Not while this tab is the
+   first run's stage (`firstRunHere`), and not in a tab that has already shown it in the welcome or "Tudo pronto". It
+   keeps no room: the new tab's line and details change with the filter's line anyway. Once a line is on screen in a
+   tab that is shown, that is recorded (seePrivate()), and the new tabs opened after it no longer say it; the one that
+   said it keeps it. */
 let filterPrivate = null;
 let filterPrivateRoom = false;
 let privateUntold = false;

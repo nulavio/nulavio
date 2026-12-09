@@ -664,6 +664,8 @@ class PrivateLineUntoldTest(unittest.TestCase):
         cases = {
             "new_profile": {"prefs": {new: True}},
             "left_with_the_defaults": {"prefs": {new: True, "nulavio.firstrun.done": "welcome,finished"}},
+            "closed_the_welcome": {"prefs": {new: True, "nulavio.firstrun.done": ""}},
+            "closed_a_step": {"prefs": {new: True, "nulavio.firstrun.done": "welcome,layout"}},
             "told": {"prefs": {new: True, "nulavio.firstrun.done": "finished,filter-private"}},
             "told_during": {"prefs": {new: True, "nulavio.firstrun.done": "welcome,filter-private"}},
             "older_profile": {"prefs": {}},
@@ -682,6 +684,13 @@ class PrivateLineUntoldTest(unittest.TestCase):
         self.assertIs(self.out["told"]["privateUntold"], False)
         told = self.out["told_during"]
         self.assertEqual((told["active"], told["privateUntold"]), (True, False), "told in the welcome: the run goes on")
+
+    def test_closing_the_tab_is_not_a_way_out_of_the_first_run(self):
+        # #1369 (review of 1870bedf): closing the welcome or a step records nothing, so the next new tab is the first
+        # run's stage again, where the new tab's copy is not shown; the person is told there or after it.
+        for name in ("closed_the_welcome", "closed_a_step"):
+            start = self.out[name]
+            self.assertEqual((start["active"], start["privateUntold"]), (True, True), name)
 
     def test_never_where_there_is_no_first_run(self):
         for name in ("older_profile", "temporary", "agent"):
