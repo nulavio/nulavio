@@ -321,6 +321,13 @@ async function showHere() {
 let shownEngine = null;
 // The engine in a sentence, as the placeholder names it.
 let shownWords = "";
+// #934: whether #search-error says that a search was refused because the engine changed, and so where searches go now.
+let saidEngineChanged = false;
+
+// Where searches go now, after a search was refused because the engine changed.
+function engineChangedText() {
+  return shownEngine ? t("searchEngineChanged", [shownWords]) : t("err_search_engine_changed");
+}
 
 // The engine the search goes to, and the keys of the curated providers: an engine that is not one of them is named
 // with the host its searches go to (#828).
@@ -361,6 +368,16 @@ async function showEngine() {
   } else {
     input.removeAttribute("aria-describedby");
   }
+  // #934: once a refused search said where searches go now, the engine changing again (in another window) rewrites
+  // that sentence with the line, so it never names an engine that searches no longer go to. The same words are not
+  // written again, so the alert is not read out again for nothing.
+  if (saidEngineChanged) {
+    const error = document.getElementById("search-error");
+    const said = engineChangedText();
+    if (error.textContent !== said) {
+      error.textContent = said;
+    }
+  }
 }
 const engineShown = showEngine().catch(() => {});
 
@@ -373,6 +390,7 @@ document.getElementById("search").addEventListener("submit", async event => {
   await engineShown;
   const error = document.getElementById("search-error");
   error.textContent = "";
+  saidEngineChanged = false;
   const shown = shownEngine;
   if (browser.nulavioSearch && shown?.id) {
     // #934: by the engine's id and the host shown, in the one privileged call that sends the search: it is sent only
@@ -384,8 +402,8 @@ document.getElementById("search").addEventListener("submit", async event => {
       // Nothing was sent. The label and the line are read again, and the words say where a search goes now; the text
       // stays in the field, sent only when the person searches again.
       await showEngine().catch(() => {});
-      const changed = /search-engine-changed/.test(String(e?.message)) && shownEngine;
-      error.textContent = changed ? t("searchEngineChanged", [shownWords]) : errorText(e);
+      saidEngineChanged = /search-engine-changed/.test(String(e?.message));
+      error.textContent = saidEngineChanged ? engineChangedText() : errorText(e);
     }
   } else if (shown) {
     // Without Nulavio Search: the engine by the name the engine stores, never by the text shown.

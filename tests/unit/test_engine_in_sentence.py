@@ -310,7 +310,8 @@ class CallersNameTheHostTest(unittest.TestCase):
         self.assertIn("await engineShown;", body)
         self.assertIn('await browser.nulavioSearch.search({ id: String(shown.id), host: String(shown.host ?? ""), text });', body)
         self.assertRegex(body, r"\} catch \(e\) \{\s*(//[^\n]*\n\s*)*await showEngine\(\)")
-        self.assertIn('error.textContent = changed ? t("searchEngineChanged", [shownWords]) : errorText(e);', body)
+        self.assertIn("saidEngineChanged = /search-engine-changed/.test(String(e?.message));", body)
+        self.assertIn("error.textContent = saidEngineChanged ? engineChangedText() : errorText(e);", body)
         # The search by name is only the fallback without Nulavio Search.
         self.assertLess(body.index("browser.nulavioSearch.search("), body.index("browser.search.search("))
         self.assertIn("} else if (shown) {", body)
@@ -320,6 +321,38 @@ class CallersNameTheHostTest(unittest.TestCase):
                 self.assertEqual(set(messages["searchEngineChanged"]["placeholders"]), {"engine"})
                 self.assertIn("err_search_engine_changed", messages)
                 self.assertIn("err_invalid_search", messages)
+
+    def test_the_new_tab_rewrites_where_searches_go_when_the_engine_changes_again(self):
+        """#934: a refused search says where searches go now. When the engine changes once more (in another window)
+        before the next submit, the page reads it again (nulavioSearch.onChanged) and that sentence is rewritten with
+        the line under the field, so it never names an engine that searches no longer go to. Only that sentence: a
+        submit starts with no alert, and another error is left as it was."""
+        newtab = NEWTAB.read_text(encoding="utf-8")
+        self.assertIn("let saidEngineChanged = false;", newtab)
+        said = re.search(r"function engineChangedText\(\) \{(.*?)\n\}", newtab, re.S)
+        self.assertIsNotNone(said)
+        self.assertEqual(
+            said.group(1).strip(),
+            'return shownEngine ? t("searchEngineChanged", [shownWords]) : t("err_search_engine_changed");',
+        )
+        show = re.search(r"async function showEngine\(\) \{(.*?)\n\}", newtab, re.S).group(1)
+        rewrite = re.search(r"if \(saidEngineChanged\) \{(.*?)\n  \}", show, re.S)
+        self.assertIsNotNone(rewrite, "showEngine rewrites the sentence once it was said")
+        self.assertIn("const said = engineChangedText();", rewrite.group(1))
+        # Written only when the words differ, so the alert is not read out again for nothing.
+        self.assertRegex(rewrite.group(1), r"if \(error\.textContent !== said\) \{\s*error\.textContent = said;\s*\}")
+        # After the words and the line are set, so the sentence names the engine the line names.
+        self.assertLess(show.index("shownWords = shownEngine"), show.index("if (saidEngineChanged)"))
+        self.assertLess(show.index("to.textContent ="), show.index("if (saidEngineChanged)"))
+        # Every read of the engine goes through showEngine, the one after a change in another window included.
+        self.assertIn("browser.nulavioSearch?.onChanged.addListener(() => showEngine().catch(() => {}));", newtab)
+        submit = re.search(r'getElementById\("search"\)\.addEventListener\("submit", async event => \{(.*?)\n\}\);', newtab, re.S)
+        body = submit.group(1)
+        # A submit starts with no alert and no sentence to keep, so the read after a refusal does not rewrite the
+        # alert before the refusal sets it.
+        self.assertRegex(body, r'error\.textContent = "";\s*saidEngineChanged = false;')
+        self.assertLess(body.index("saidEngineChanged = false;"), body.index("browser.nulavioSearch.search("))
+        self.assertLess(body.index("await showEngine()"), body.index("saidEngineChanged = /search-engine-changed/"))
 
 
 if __name__ == "__main__":
