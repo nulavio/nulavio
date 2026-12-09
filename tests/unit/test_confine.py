@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import shutil
 import socket
@@ -962,6 +963,45 @@ class WrapTest(unittest.TestCase):
         (self.tmp / "unplugged-link").symlink_to(self.tmp / "unplugged/Downloads")
         self.assertEqual(confine._resolved(self.tmp / "unplugged-link"), self.tmp / "unplugged/Downloads")
         self.assertEqual(confine._resolved(self.home / "Desktop/new"), self.home / "Desktop/new")
+
+    def test_a_loop_that_appears_between_the_strict_and_the_non_strict_lookup_is_refused(self):
+        # #982: a concurrent install or move can leave the engine's folder missing for the strict lookup (ENOENT) and
+        # put a looping link there before the non-strict one, which returns the looping path on Python 3.13 and
+        # later. wrap() then gave bubblewrap a --ro-bind it cannot make, and seen_inside() took the looping path for
+        # one with no link in it. Simulated with a real engine -> engine loop and the strict lookup patched to find
+        # nothing there once: both now end with a ConfineError that names the path.
+        self.engine.rmdir()
+        self.engine.symlink_to(self.engine)
+        resolve = Path.resolve
+
+        def missing_once(seen: list[Path]):
+            def lookup(path, strict=False):
+                if strict and not seen and path.is_relative_to(self.engine):
+                    seen.append(path)
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+                return resolve(path, strict=strict)
+
+            return lookup
+
+        cases = [
+            ("the engine's folder", self.engine, self.wrap),
+            ("the Downloads folder", self.engine / "Downloads",
+             lambda: confine.seen_inside(self.engine / "Downloads", [self.home], [], [], "Downloads")),
+        ]  # fmt: skip
+        for name, path, call in cases:
+            with self.subTest(name):
+                seen: list[Path] = []
+                with mock.patch.object(Path, "resolve", autospec=True, side_effect=missing_once(seen)), \
+                     self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
+                    call()
+                self.assertEqual(seen, [path])  # the race was taken: the loop was met only after the fallback
+                message = str(refused.exception)
+                self.assertIn(f"{name} {path}".replace("\n", r"\n"), message)
+                self.assertTrue(message.startswith("not starting: "), message)
+        # A path that is really missing still falls back to the non-strict lookup, as before.
+        seen = []
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=missing_once(seen)):
+            self.assertEqual(confine._resolved(self.tmp / "missing/Downloads"), self.tmp / "missing/Downloads")
 
     def test_the_new_refusals_stay_on_one_line_when_a_path_has_a_line_break(self):
         # #976 round 1: the path is part of the message, and the CLI prints the message as it is.
