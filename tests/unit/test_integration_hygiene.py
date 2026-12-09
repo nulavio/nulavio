@@ -129,7 +129,10 @@ class IntegrationHygieneTest(unittest.TestCase):
                 continue  # the helper itself
             for inside, count in windows_opened_with_options(module.read_text(encoding="utf-8")).items():
                 found[(module.name, inside)] = count
-        self.assertEqual(found, OPENS_A_WINDOW_ITSELF, "open the private window with harness.open_private_window(self.m)")
+        unexpected = sorted(f"{site}: {n}" for site, n in found.items() if OPENS_A_WINDOW_ITSELF.get(site) != n)
+        self.assertEqual(
+            found, OPENS_A_WINDOW_ITSELF, f"open the private window with harness.open_private_window(self.m): {unexpected}"
+        )
         self.assertIn("def open_private_window(", (ROOT / "tests" / "lib" / "harness.py").read_text(encoding="utf-8"))
 
     def test_the_private_window_pattern_sees_each_way_of_opening_one(self):
