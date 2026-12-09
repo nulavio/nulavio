@@ -1029,8 +1029,8 @@ class ChooserLaunchTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
                 self.assertEqual(case["reopened"], [{**again, "status": status}], case)
-        # The error comes first in the step's status line and the note stays after it (#1099 review): the replacement
-        # was settled all the same, so never "unexpected", whose "Nothing was changed" would say it was not.
+        # The error comes first in the step's status line and the note stays after it (#1099 review): what the note
+        # says of the replacement still holds, so never "unexpected", whose "Nothing was changed" would not say it.
         unread = {
             "headline": "nulavio-chooser-unread-headline",
             "status": "nulavio-chooser-open-unread nulavio-chooser-recovery-finished",

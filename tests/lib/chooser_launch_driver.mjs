@@ -734,8 +734,8 @@ const cases = {
   note_foreign: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = ["fuse.sshfs"]) }),
   // Its files read as plain by then (the protection removed meanwhile): not locked either, so no step to unlock it again.
   note_plain: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.lock = "plain") }),
-  // The note stays after that error, with what it says of the replacement and of its record (#1099 review): the
-  // replacement was settled all the same.
+  // The note stays after that error, with what it says of the replacement and of its record (#1099 review): what
+  // it says of the replacement still holds.
   note_undone_unrecorded_unread: () => launch({ lock: "locked", unlock: settled("undone", true), reopen: () => (state.unreadable = true) }),
   // #1107: `status` says another file system is at the folder of a profile whose files read as locked: refused before
   // any secret is asked, alone at P or over the volume.

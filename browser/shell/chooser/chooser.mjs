@@ -387,11 +387,11 @@ function unlockDialog(document, profile, state, texts) {
       // it for two minutes: it is opened only if it is still unlocked, and unlocked again only if it is locked. A lock
       // state that cannot be read (a mount table that cannot be read or fills its bound, another file system at the
       // folder: lockState) is not "locked" (#1099): said as an error, under beforeLaunch's headline for it, with no
-      // step to unlock it again, and not started. The note stays after it: the replacement was settled all the same,
-      // and "unexpected" ("Nothing was changed") in its place would say otherwise. Locked again, the step to unlock it
+      // step to unlock it again, and not started. The note stays after it: what it says of the replacement still holds,
+      // and "unexpected" ("Nothing was changed") in its place would not say it. Locked again, the step to unlock it
       // is offered again with the note after its words (#1398), said once firstStep has set the step up (its own words
       // would clear the line): a replacement finished or undone is not noted again by the next unlock; one left
-      // unsettled is tried again by the next unlock from locked, with its own note.
+      // pending (unsettled, or unknown and not saved) is tried again by the next unlock from locked, with its own note.
       const open = async () => {
         let now;
         try {
