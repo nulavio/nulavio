@@ -1544,7 +1544,8 @@ def wait_until(predicate, timeout: float = 15.0, interval: float = 0.25):
 
 # A private window that the test opened itself (#873, #1364). OpenBrowserWindow's own window, by its browsing context:
 # not "the new handle", since another tab or window can open meanwhile (an extension's page, a link held for a rule).
-# Its delayed start-up has finished, so the script waits for the engine's notice of that window when it is not yet.
+# Its delayed start-up has finished, so the script waits for the engine's notice of that window when it is not yet;
+# when that never comes, the script closes the window before it fails, since its id never reaches the caller.
 OPEN_PRIVATE_WINDOW = (
     "const topic = 'browser-delayed-startup-finished'; let seen; let timer;"
     "const win = OpenBrowserWindow({private: true});"
@@ -1557,7 +1558,13 @@ OPEN_PRIVATE_WINDOW = (
     "  if (!started) throw new Error('the private window never finished starting');"
     " }"
     " return String(win.browsingContext.id);"
-    "} finally { if (seen) Services.obs.removeObserver(seen, topic); clearTimeout(timer); }"
+    "} catch (error) { win.close(); throw error; }"
+    " finally { if (seen) Services.obs.removeObserver(seen, topic); clearTimeout(timer); }"
+)
+# The window the helper opened, by its browsing context id, from any chrome window: closed when a later step fails.
+CLOSE_WINDOW = (
+    "for (const w of Services.wm.getEnumerator('navigator:browser'))"
+    " if (String(w.browsingContext.id) === arguments[0]) w.close();"
 )
 # Ready: started, on its start page, and that page done loading; a load still going could replace the test's own.
 PRIVATE_WINDOW_READY = (
@@ -1592,26 +1599,34 @@ def open_private_window(m: Marionette, timeout: float = 20) -> str:
 
     Ready is what #873 found a test needs before it navigates there: the window finished its delayed start-up, its tab
     shows about:privatebrowsing and is done loading it, and the window is private. A failure is an AssertionError (a
-    test failure), and Marionette is back in the tab it was in. `timeout` is seconds, for each of the waits; keep
-    it under Marionette's script timeout (30 s), which the first one runs within."""
+    test failure), Marionette is back in the tab it was in and the window it opened is closed, so that it does not
+    outlive the test that failed (most callers close it in a `finally` they enter only once this returns). `timeout`
+    is seconds, for each of the waits; keep it under Marionette's script timeout (30 s), which the first one runs
+    within."""
     try:
         start = m.send("WebDriver:GetWindowHandle")["value"]
     except MarionetteError:
         start = None  # the tab Marionette was in has closed; its chrome window still runs the script below
+    target = None
     try:
-        return _open_private_window(m, timeout)
+        target = _chrome_async(m, OPEN_PRIVATE_WINDOW, [int(timeout * 1000)])  # on a failure it closes its window
+        return _ready_private_window(m, target, timeout)
     except Exception:
+        # The failure above is the one to report: neither step below may replace it.
         if start:
             try:
                 m.switch_to(start)
             except MarionetteError:
-                pass  # that window is gone too: the failure above is the one to report
+                pass  # that window is gone too
+        if target is not None:
+            try:
+                m.chrome(CLOSE_WINDOW, [target])
+            except MarionetteError:
+                pass  # closed already, or Marionette was in it and lost its context
         raise
 
 
-def _open_private_window(m: Marionette, timeout: float) -> str:
-    target = _chrome_async(m, OPEN_PRIVATE_WINDOW, [int(timeout * 1000)])
-
+def _ready_private_window(m: Marionette, target: str, timeout: float) -> str:
     def find_window():
         for handle in m.window_handles():
             try:

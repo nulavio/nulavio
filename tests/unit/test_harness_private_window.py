@@ -35,9 +35,14 @@ class FakeMarionette:
         self.context = "content"
         self.gone: set[str] = set()  # handles listed but closed by the time the helper switches to them
         self.broken: set[str] = set()  # handles that fail with another error
+        self.closed: list[str] = []  # browsing context ids of the windows a script closed
+        self.no_current = False  # the tab Marionette was in has closed: WebDriver:GetWindowHandle fails
+        self.close_fails = False  # the script that closes a window fails
 
     def send(self, name, params=None):
         assert name == "WebDriver:GetWindowHandle", name
+        if self.no_current:
+            raise MarionetteError({"error": "no such window", "message": "Browsing context has been discarded"})
         return {"value": self.current}
 
     def set_context(self, context):
@@ -62,6 +67,12 @@ class FakeMarionette:
         return self.windows[self.tabs[self.current]]
 
     def chrome(self, script, args=None):
+        if ".close()" in script:  # before the next one: it names the window by its browsing context id too
+            assert "getEnumerator('navigator:browser')" in script and "browsingContext.id" in script, script
+            if self.close_fails:
+                raise MarionetteError({"error": "javascript error", "message": "the close failed"})
+            self.closed.append(args[0])
+            return None
         if "browsingContext.id" in script:
             return self.tabs[self.current] == args[0]
         if "delayedStartupFinished" in script:
@@ -80,6 +91,7 @@ class OpenPrivateWindowTest(unittest.TestCase):
         self.assertEqual(harness.open_private_window(m, timeout=0.3), "new")
         self.assertEqual(m.current, "new")
         self.assertEqual(m.context, "content")
+        self.assertEqual(m.closed, [])  # the window it returns stays open
 
     def test_a_tab_that_closed_meanwhile_is_passed_over(self):
         m = FakeMarionette()
@@ -92,6 +104,7 @@ class OpenPrivateWindowTest(unittest.TestCase):
         with self.assertRaisesRegex(MarionetteError, "something else"):
             harness.open_private_window(m, timeout=0.3)
         self.assertEqual(m.current, "main")  # back where it started
+        self.assertEqual(m.closed, ["7"])  # and the window it opened is closed
 
     def test_a_window_that_is_not_ready_private_or_on_its_start_page_fails_the_test(self):
         for change, said in (
@@ -105,6 +118,7 @@ class OpenPrivateWindowTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, said):
                     harness.open_private_window(m, timeout=0.3)
                 self.assertEqual(m.current, "main")
+                self.assertEqual(m.closed, ["7"])
 
     def test_no_handle_for_the_window_fails_the_test(self):
         m = FakeMarionette()
@@ -112,6 +126,7 @@ class OpenPrivateWindowTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "no handle for the private window 7"):
             harness.open_private_window(m, timeout=0.3)
         self.assertEqual(m.current, "main")
+        self.assertEqual(m.closed, ["7"])
 
     def test_a_failure_in_the_window_s_script_fails_the_test(self):
         m = FakeMarionette()
@@ -119,6 +134,49 @@ class OpenPrivateWindowTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "never finished starting"):
             harness.open_private_window(m, timeout=0.3)
         self.assertEqual(m.context, "content")
+        self.assertEqual(m.closed, [])  # no id came back: the script closes its window itself (below)
+
+    def test_the_opening_script_closes_its_window_when_it_fails(self):
+        """The fake cannot run it: this checks the script's text, and a build runs it."""
+        script = harness.OPEN_PRIVATE_WINDOW
+        self.assertRegex(script, r"\} catch \((\w+)\) \{ win\.close\(\); throw \1; \} finally \{")
+
+    def test_a_failure_in_the_cleanup_does_not_hide_the_failure(self):
+        m = FakeMarionette()
+        m.windows["7"]["private"] = False
+        m.close_fails = True
+        with self.assertRaisesRegex(AssertionError, "not private"):
+            harness.open_private_window(m, timeout=0.3)
+        self.assertEqual(m.current, "main")
+
+    def test_a_failure_to_switch_back_still_closes_the_window(self):
+        m = FakeMarionette()
+        m.windows["7"]["private"] = False
+        real = m.switch_to
+
+        def switch_to(handle):
+            if handle == "main":
+                raise MarionetteError({"error": "no such window", "message": "Browsing context has been discarded"})
+            real(handle)
+
+        m.switch_to = switch_to
+        with self.assertRaisesRegex(AssertionError, "not private"):
+            harness.open_private_window(m, timeout=0.3)
+        self.assertEqual(m.closed, ["7"])
+
+    def test_from_a_tab_that_has_closed(self):
+        """#1364 test_search 18 may open one from a tab it closed: GetWindowHandle fails, the chrome window remains."""
+        m = FakeMarionette()
+        m.no_current = True
+        self.assertEqual(harness.open_private_window(m, timeout=0.3), "new")
+        self.assertEqual(m.closed, [])
+        m = FakeMarionette()
+        m.no_current = True
+        m.windows["7"]["url"] = "http://127.0.0.1/"
+        with self.assertRaisesRegex(AssertionError, "about:privatebrowsing"):
+            harness.open_private_window(m, timeout=0.3)
+        self.assertEqual(m.current, "new")  # nowhere to go back to
+        self.assertEqual(m.closed, ["7"])
 
 
 if __name__ == "__main__":
