@@ -6608,6 +6608,85 @@ class InterruptedMigrationTest(StorageCase):
                     self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o500)
                 self.assertTrue(staging.is_dir())
 
+    def test_a_link_at_the_profiles_folder_to_a_mounted_folder_is_refused_before_the_undo(self):
+        # #1189: the mount table names the folder a link at P leads to (_mounts_at_mountpoint resolves P). A gocryptfs
+        # volume mounted there from P.vault/cipher was taken for the protection's own, and the undo tried to unmount it
+        # at P (fusermount looks up P itself in the mount table, so it refused: "busy" after 15 s). A link at P is no
+        # protection's: what is mounted where it leads is refused at once ("storage-failed", the refusal of another
+        # file system at P), so a lock request does not go on past it to try that unmount either. No unmount is tried;
+        # P.vault, the staged folder, the link and the folder it leads to stay as they were. A real mount at P, a file
+        # bind-mounted there included, is still refused as another file system.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        self.assertFalse(os.path.lexists(path))
+        key = box.vault_path.read_bytes()
+        staged = sorted((p.name, p.read_text()) for p in staging.iterdir())
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (elsewhere / "kept.txt").write_text(MARKER)
+        own = b"fuse.gocryptfs " + escape_mount_field(os.fsencode(str(box.cipher)))
+        another = b"fuse.gocryptfs " + escape_mount_field(os.fsencode(str(self.tmp / "other.vault" / "cipher")))
+        cases = {  # what is at P, what is mounted, and where
+            ("a link", "a volume from this profile's P.vault/cipher"): (elsewhere, own),
+            ("a link", "a volume of another encrypted folder"): (elsewhere, another),
+            ("a link", "SSHFS"): (elsewhere, b"fuse.sshfs host:/home"),
+            ("a file", "a bind mount of a file"): (path, b"ext4 /dev/sda1"),
+        }
+        calls = {
+            "the settling itself": lambda: storage.recover_interrupted(path),
+            "the helper's status": lambda: vault_cli.api_request({"op": "status", "path": str(path)}),
+            "a lock request": lambda: profiles.lock(profile.Profile(name=path.name, path=path)),
+        }
+        real_run = subprocess.run
+        for (at_p, what), (mounted, fields) in cases.items():
+            for call_name, call in calls.items():
+                with self.subTest(at_p, mounted=what, call=call_name):
+                    if at_p == "a link":
+                        path.symlink_to(elsewhere)
+                        words = "is a link to a folder where a file system is mounted"
+                    else:
+                        path.write_text(MARKER)
+                        words = "another file system is mounted at the profile's folder"
+                    table = [b"40 35 0:98 / " + mount_field(mounted) + b" rw,nosuid - " + fields + b" rw"]
+                    unmounts = []
+
+                    def run(argv, *args, _real=real_run, _unmounts=unmounts, **kwargs):
+                        if Path(argv[0]).name.startswith("fusermount"):
+                            _unmounts.append(argv)
+                            return subprocess.CompletedProcess(argv, 0, b"", b"")
+                        return _real(argv, *args, **kwargs)
+
+                    try:
+                        with (
+                            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda _t=table, **_kw: list(_t)),
+                            mock.patch.object(storage.subprocess, "run", side_effect=run),
+                            contextlib.redirect_stderr(io.StringIO()),
+                            self.assertRaises(storage.StorageError) as ctx,
+                        ):
+                            call()
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertIn(words, str(ctx.exception))
+                        self.assertEqual(unmounts, [])
+                        self.assertEqual(box.vault_path.read_bytes(), key)
+                        self.assertEqual(sorted((p.name, p.read_text()) for p in staging.iterdir()), staged)
+                        if at_p == "a link":
+                            self.assertEqual(os.readlink(path), str(elsewhere))
+                        else:
+                            self.assertEqual(path.read_text(), MARKER)
+                        self.assertEqual([p.name for p in elsewhere.iterdir()], ["kept.txt"])
+                        self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o700)
+                    finally:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(path)
+        # With nothing mounted where it leads, the link itself is refused, as before (#1192).
+        path.symlink_to(elsewhere)
+        with self.assertRaises(storage.UnsafeStaging) as ctx:
+            storage.recover_interrupted(path)
+        self.assertEqual((ctx.exception.code, ctx.exception.what), ("profile-folder-refused", "a link"))
+        self.assertEqual(box.vault_path.read_bytes(), key)
+        self.assertEqual(sorted((p.name, p.read_text()) for p in staging.iterdir()), staged)
+
     def test_an_empty_profile_folder_of_another_users_is_not_undone_over(self):
         # #1131 review, round 2: an empty P was taken for the mount point a protection leaves, whoever owned it. The
         # mount point is the launcher user's (Container.init() makes it), so an empty P of another user's (root's, put
