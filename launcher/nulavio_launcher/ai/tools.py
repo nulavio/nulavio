@@ -464,9 +464,10 @@ class Bridge:
         # _local_all and _local_ok, as they are now. Written by the call's thread only.
         self._local_file: Path | None = None
         self._local_written: str | None = None
-        # What the person allowed in the current call by asking: (capability, site, place). The same question is not
-        # asked twice in one call (an answer "once" is for the call); decide() still checks everything else again.
-        self._approved: set[tuple[str, str | None, str]] = set()
+        # What the current call was allowed, (capability, site, place), with the address it was checked at, in the order
+        # it was allowed. The same question is not asked twice in one call (an answer "once" is for the call); decide()
+        # still checks everything else again, and after each question each of these is looked at again (#743).
+        self._approved: dict[tuple[str, str | None, str], str | None] = {}
         self._checked: list[str] | None = None  # the current call's list of capabilities checked (for the audit)
         self._capability = ""  # the current tool's own capability (or its name): what a refusal names by default
         self._entered: set[tuple[str, str]] = set()  # (profile, tab) the current call was allowed to act in
@@ -561,7 +562,8 @@ class Bridge:
         self._refuse_if_held(capability)
         if not again and decision.reason in ("approved-once", "approved-session"):
             self._questions += 1  # the person was asked: the call waited on them
-        self._approved.add(asked)
+            self._still_allowed(checked)  # and what it was allowed before that question is looked at again (#743)
+        self._approved.setdefault(asked, url)
         if capability == "submit_forms" and url:
             self._forms_ok.add(policy.origin(url))
         if capability == "local_resources" and (local := self._request_place(url)):
@@ -571,6 +573,23 @@ class Bridge:
             # An answer "until the agent disconnects" lets that place through from now on, in this call too; a grant
             # the user set meanwhile lets everything through, or nothing.
             self._sync_network()
+
+    def _still_allowed(self, checked: list[str]) -> None:
+        """After a question: what the call was allowed before it, each at the address and in the place it was checked
+        for, is looked at again with the agent's choices as they are now (#743). decide() looks again only at the
+        capability it asked about; one the person blocked in Settings, or a site taken off the agent's list, while a
+        later question was open would otherwise still be used. One blocked now (or outside the agent's sites) refuses
+        the call, by decide() with no one to ask (_refuse_now): nothing is asked and nothing stored. A yes given earlier
+        in this call is reused, and a permission that turned to ask meanwhile is not asked again: it was allowed when the
+        call checked it, as before."""
+        agent = self._agent()
+        if agent is None:
+            self._refuse_if_held(self._capability, checked)  # removed meanwhile: revoked, and its engines closed
+            return
+        for (capability, target, place), url in self._approved.items():
+            mode = policy.effective_mode(agent, capability, self.session_id, scope=(target, place))[0]
+            if mode == "block" or not policy.in_scope(agent, policy.host_of(url)):
+                self._refuse_now(capability, url, place, url or self._target, checked)  # raises while still refused
 
     def _refuse_internal(self, target: policy.Target, url: str, checked: list[str]) -> None:
         """The browser's internal pages are offered to no agent (#463): refused before anything is asked, so the
@@ -697,13 +716,24 @@ class Bridge:
         whether its host was looked up then (_address). Left out, it is not known to be: looked up again once navigate
         is allowed (at worst a second lookup, never none). `stay`: for a link in a tab (a click), the tab looked at
         again after each lookup of the link's host on this computer, before what it decides is asked or refused
-        (still_at, #837): the tab may have moved during the lookup, and the link is of the page it left."""
+        (still_at, #837): the tab may have moved during the lookup, and the link is of the page it left. And after
+        each of its questions the person answered, before the next one (#743): the tab may have moved while it was
+        open."""
         if target is None:
             target, resolved = self._address(url)
             if resolved and stay is not None:
                 stay()
             self._refuse_internal(target, url, checked)
             self._refuse_blocked(self._url_needs(target, url), checked=checked)
+        asked = self._questions
+
+        def between() -> None:
+            # Before the next question, after one the person answered: the link is of the page the tab was at (#743).
+            nonlocal asked
+            if stay is not None and self._questions != asked:
+                stay()
+            asked = self._questions
+
         self.require("navigate", url, checked=checked)
         if not resolved:
             # Not looked up (outside the agent's sites, or navigate blocked there, when it was classified), and
@@ -712,11 +742,14 @@ class Bridge:
             target, _ = self._address(url, always=True)
             if stay is not None:
                 stay()
+            asked = self._questions  # the tab was looked at just now
             self._refuse_blocked(self._url_needs(target, url), checked=checked)
         for capability in target.needs:
+            between()
             self.require(capability, url, checked=checked)
         if (place := self._place()) and place in self.profiles:
             # A tab of one of the user's profiles goes there with the user's signed-in sessions: asked for that site.
+            between()
             self.require("authenticated_sessions", url, checked=checked, place=place)
         return target
 
@@ -747,21 +780,39 @@ class Bridge:
             needs.append(("authenticated_sessions", self._profile_site(self._agent() or {}, url), place))
         return needs
 
-    def require_needs(self, url: str, *, checked: list[str], target: policy.Target | None = None) -> None:
+    def require_needs(self, url: str, *, checked: list[str], target: policy.Target | None = None,
+                      one: bool = False) -> bool:  # fmt: skip
         """What the address a tab is at needs (local network, the Shell's pages, the user's signed-in session there in
         one of the user's profiles), whatever took it there: a redirect or the page's own navigation never passed
-        require_url. `target`: as the caller classified it before its own checks (classified once)."""
+        require_url. `target`: as the caller classified it before its own checks (classified once). `one`: it stops
+        after a question the person answered and returns True, so that the caller looks at the tab again before the
+        next question and before acting, and then calls it again (#743): the tab may have moved while it was open, and
+        the next question would name the page it left. A question answered in this call is not asked again."""
         if not url:
-            return
+            return False
         if target is None:
             target = self._here(url, checked)
             self._refuse_blocked(self._needs_here(target, url), checked=checked)
+        asked = self._questions
         for capability in target.needs:
             self.require(capability, url, checked=checked)
+            if one and self._questions != asked:
+                return True
         if (place := self._place()) and place in self.profiles:
             # The same question, for the same site, as acting in that tab asks (_enter_profile): once in a call.
             site = self._profile_site(self._agent() or {}, url)
             self.require("authenticated_sessions", site, checked=checked, place=place)
+        return one and self._questions != asked
+
+    def _needs_where_it_went(self, tab: str, url: str, checked: list[str], cancel) -> bool:
+        """require_needs for where an action took the tab (a redirect, a page that moved on, where a form went: _arrived
+        and _forms_settle), a question at a time (#743): after each one the person answered, the tab is read again,
+        and when it is no longer at `url`'s site nothing more is asked about the page it left. That page is then not
+        described, and its forms are not sent; the tab is followed, not refused for moving. Returns whether it moved."""
+        while self.require_needs(url, checked=checked, one=True):
+            if policy.origin(self._url_of(tab, cancel)) != policy.origin(url):
+                return True
+        return False
 
     def require_here(self, capability: str, url: str, *, checked: list[str], also: tuple[str, ...] = (),
                      then: tuple[str, ...] = (), look: Look | None = None) -> str:  # fmt: skip
@@ -830,15 +881,14 @@ class Bridge:
         that site and not in a page agents never act on (still_at), the address classified again, its host looked up
         again (it may point to this computer or the local network now), and the first of what it needs and `after`
         (what the call asks next) that is blocked refused before any question. Then what it needs is required, and
-        when that asked the person, all of it again, until a look asks nothing. Returns where the tab is."""
+        after each question that asked the person, all of it again, until a look asks nothing (#743: the next question
+        is not asked before the tab is looked at). Returns where the tab is."""
         while True:
             if target is None:
                 url = self.still_at(tab, url, self._cancel)
                 target = self._here(url, checked)
                 self._refuse_blocked([*self._needs_here(target, url), *((c, url, None) for c in after)], checked=checked)
-            asked = self._questions
-            self.require_needs(url, checked=checked, target=target)
-            if self._questions == asked:
+            if not self.require_needs(url, checked=checked, target=target, one=True):
                 return url
             target = None
 
@@ -932,7 +982,7 @@ class Bridge:
         self._target = None
         self._forms_ok, self._form_at = set(), None
         self._local_ok = set()
-        self._approved = set()
+        self._approved = {}
         try:
             validate(tool.schema, arguments)
             with self._lock:
@@ -954,7 +1004,7 @@ class Bridge:
                     result, target_url = getattr(self, "_t_" + name)(arguments, cancel, checked)
                 finally:
                     self._local_ok = set()  # what the user allowed for this call ends with it
-                    self._approved = set()
+                    self._approved = {}
                     self._checked, self._entered = None, set()
                     self._write_local()
                     self._reap_engines()
@@ -1819,7 +1869,10 @@ class Bridge:
             elsewhere = f"{done} and took the tab elsewhere; the form that page then tried to send was not sent"
             try:
                 self._in_scope_now(here, done)
-                self.require_needs(here, checked=checked)
+                if self._needs_where_it_went(tab, here, checked, cancel):
+                    # It moved on while a question about where the action took it was open (#743): its forms were of
+                    # the page it left, and those of where it is now stay held for the next action.
+                    return False
             except Denied as denied:
                 denied.detail = elsewhere + "."
                 raise
@@ -2133,7 +2186,8 @@ class Bridge:
         and a form the new page sent by itself as it loaded is settled like any other. Where that
         form lands is checked the same way, a few times over (a chain of posted forms: four are
         sent, and where the fourth lands is checked like the others). Returns the address checked
-        last, which is what the call may describe (_landed), and whether a form was let go, which a
+        last, which is what the call may describe (_landed), or "" when the tab moved on while a question about
+        where it was is open (then no address was checked in full), and whether a form was let go, which a
         refusal at that description says (_done).
 
         Every refusal here names the tab (tab_new's result was the only place its id was given). A refusal with no
@@ -2154,7 +2208,10 @@ class Bridge:
                 try:
                     final = self._url_of(tab, cancel)  # a tab that is gone (#1351)
                     self._in_scope_now(final, done)  # a Denied: not caught here
-                    self.require_needs(final, checked=checked)  # an address agents do not act on (_here)
+                    # An address agents do not act on (_here). The tab moved on while a question about it was open
+                    # (#743): nothing more is asked about the page it left, and it is described as one not checked.
+                    if self._needs_where_it_went(tab, final, checked, cancel):
+                        return "", sent
                 except ToolError as refused:
                     raise ToolError(f"{done}; {refused}.") from None
                 if not more or self._open_dialog(tab) is not None:
@@ -2255,12 +2312,14 @@ class Bridge:
         """What navigate and tab_new say about where the tab ended: the address _arrived checked and the page's
         title. The checks can wait for the user's answer while the page is already running, so a tab that has moved on
         to another origin since is described only where `_hidden` would let it, and its title only with its address.
-        `done`: what a refusal then says was done (_hidden_after)."""
+        So is every address when `checked_at` is "" (_arrived: the tab moved while it was asked about, #743), back
+        where it was included. `done`: what a refusal then says was done (_hidden_after)."""
         url = self._url_of(tab, cancel)
         title = self._title(tab, cancel)
         after = self._url_of(tab, cancel)  # the title is of a page at one of these two addresses
         for now in (url, after):
-            if policy.origin(now) != policy.origin(checked_at) and (hidden := self._hidden_after(tab, now, done)):
+            moved = not checked_at or policy.origin(now) != policy.origin(checked_at)
+            if moved and (hidden := self._hidden_after(tab, now, done)):
                 return {"url": None, "title": None, **hidden}
         return {"url": url, "title": title}
 
