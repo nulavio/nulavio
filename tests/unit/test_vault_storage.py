@@ -10377,5 +10377,121 @@ class HelperApiTest(StorageCase):
         self.assertGreaterEqual(time.monotonic() - started, 2.0)
 
 
+class LaunchHoldTest(StorageCase):
+    """#1108: the Shell starts an engine on a profile it read as unlocked (the chooser at start-up, the profile menus,
+    routing) with nothing of the launcher's in between. An auto-lock watcher whose grace period ended in that moment, or
+    one closing the profile whose engine had just exited, saw no engine, unmounted, and the engine started on the bare,
+    read-only folder. The helper's `hold-for-engine` now holds the profile's state lock, which the watcher unmounts
+    under, from a look that finds the volume open until an engine holds the profile, as an agent's engine start does."""
+
+    def api(self, request: dict) -> dict:
+        result = self.nulavio("vault", "api", stdin=json.dumps(request))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def unlocked(self) -> tuple[profile.Profile, storage.Container]:
+        """A protected profile left unlocked with no engine (as `nulavio vault unlock` leaves it), and its container."""
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()
+        box = profiles.container(prof)
+        self.assertEqual(box.mount_kinds(), (True, False))
+        self.addCleanup(lambda: profiles.lock(prof) if box.mounted() else None)
+        return prof, box
+
+    def assert_state_lock_free(self, box: storage.Container) -> None:
+        def free() -> bool:
+            try:
+                with box._state_lock(wait=0):
+                    return True
+            except storage.StorageError:
+                return False
+
+        wait_for(free, timeout=30)
+
+    def test_the_watchers_unmount_waits_for_the_engine_the_shell_starts_and_then_follows_it(self):
+        """The watcher's unmount comes between the Shell's look (the hold) and the engine's start. On main the helper
+        had no such operation, and the watcher locked the profile under the starting engine."""
+        prof, box = self.unlocked()
+        self.assertEqual(self.api({"op": "hold-for-engine", "path": str(prof.path)}), {"held": True})
+        # The watcher's unmount, its grace period over with no engine yet: it waits for the state lock the hold keeps.
+        waiting = threading.Event()
+        real_flock = storage.fcntl.flock
+
+        def flock(fd, how):
+            try:
+                return real_flock(fd, how)
+            except BlockingIOError:
+                if threading.current_thread() is watcher:
+                    waiting.set()
+                raise
+
+        outcome: list = []
+        watcher = threading.Thread(
+            target=lambda: outcome.append(
+                profiles._unmount_unless_taken(box, prof, profiles._Engine(prof, box, grace=5.0), wait=5.0)[0]
+            )
+        )
+        with mock.patch.object(storage.fcntl, "flock", flock):
+            watcher.start()
+            self.assertTrue(waiting.wait(30))  # held off by the hold, before it looked for an engine
+            self.assertEqual(box.mount_kinds(), (True, False))
+            # The engine the Shell starts takes the profile: its .parentlock, then its lock link.
+            pid, end = hold_parentlock(self, prof.path)
+            (prof.path / "lock").symlink_to(f"127.0.1.1:+{pid}")
+            watcher.join(60)
+        self.assertFalse(watcher.is_alive())
+        self.assertEqual(outcome, ["taken"])  # followed as the profile's engine, never unmounted under it
+        self.assertEqual(box.mount_kinds(), (True, False))
+        self.assert_state_lock_free(box)  # the hold let go once the engine had the profile
+        end()
+        (prof.path / "lock").unlink()
+        self.assertEqual(profiles._unmount_unless_taken(box, prof, profiles._Engine(prof, box, grace=5.0), wait=5.0)[0], "locked")
+
+    def test_a_hold_after_the_watcher_locked_the_profile_answers_locked_and_holds_nothing(self):
+        """The watcher came first: the volume is gone by the hold, which says so ("locked"; the Shell's launch becomes
+        an unlock) and starts nothing; the folder stays read-only and the state lock is free at once."""
+        prof, box = self.unlocked()
+        self.assertEqual(profiles._unmount_unless_taken(box, prof, profiles._Engine(prof, box, grace=5.0), wait=5.0)[0], "locked")
+        self.assertEqual(self.api({"op": "hold-for-engine", "path": str(prof.path)}), {"error": "locked"})
+        self.assertEqual(box.mount_kinds(), (False, False))
+        self.assertEqual(mode(prof.path), 0o500)
+        with box._state_lock(wait=0):
+            pass
+
+    def test_a_hold_refuses_what_it_cannot_hold_and_lets_go_when_no_engine_comes(self):
+        prof, box = self.unlocked()
+        ready: list = []
+        events: list = []
+        with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
+            # No engine within its time (its start failed): the lock goes, and that is logged.
+            self.assertEqual(profiles.hold_for_engine(prof, ready=lambda: ready.append(1), hold=0.3, poll=0.05), "unused")
+        self.assertEqual((ready, events), ([1], [("vault.launch-hold-unused", {"profile": prof.name})]))
+        self.assert_state_lock_free(box)
+        # Another change (or the watcher's own unmount) holds the state lock past the hold's wait: "busy", not ready.
+        with box._state_lock(wait=0), self.assertRaises(storage.StorageError) as ctx:
+            profiles.hold_for_engine(prof, ready=lambda: ready.append(2), wait=0.3)
+        self.assertEqual(ctx.exception.code, "busy")
+        # Another file system at the folder, alone or over or under the volume, or a mount table that cannot be read:
+        # refused as `nulavio run` and an agent's start refuse it, never held for an engine.
+        for found in ((True, True), (False, True), OSError("the mount table")):
+            with self.subTest(found=found):
+                kwargs = {"side_effect": found} if isinstance(found, OSError) else {"return_value": found}
+                with (
+                    mock.patch.object(storage.Container, "mount_kinds", **kwargs),
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    profiles.hold_for_engine(prof, ready=lambda: ready.append(3))
+                self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertEqual(ready, [1])
+        self.assert_state_lock_free(box)
+        # An engine already there when it looks: held, then let go at once.
+        pid, end = hold_parentlock(self, prof.path)
+        (prof.path / "lock").symlink_to(f"127.0.1.1:+{pid}")
+        self.assertEqual(profiles.hold_for_engine(prof, ready=lambda: ready.append(4)), "taken")
+        self.assertEqual(ready, [1, 4])
+        end()
+        (prof.path / "lock").unlink()
+
+
 if __name__ == "__main__":
     unittest.main()
