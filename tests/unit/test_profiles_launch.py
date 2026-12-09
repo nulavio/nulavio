@@ -1004,7 +1004,8 @@ class ChooserLaunchTest(unittest.TestCase):
         no field to type a secret in, only "Back", and nothing is started; so is a profile whose files read as plain by
         then. Still unlocked, it opens; locked again meanwhile, the step is offered again, with the note after its
         words (#1398): it dropped the note, the one place that says which recovery code opens the profile now, and its
-        step to record the change, and the next unlock does not repeat them."""
+        step to record the change, and the next unlock does not repeat them once the replacement is finished or
+        undone."""
         note = {"headline": "nulavio-chooser-headline", "password": True}
         case = self.cases["note_open"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, ["status", "unlock"], [note]), case)

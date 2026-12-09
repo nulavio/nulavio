@@ -390,7 +390,8 @@ function unlockDialog(document, profile, state, texts) {
       // step to unlock it again, and not started. The note stays after it: the replacement was settled all the same,
       // and "unexpected" ("Nothing was changed") in its place would say otherwise. Locked again, the step to unlock it
       // is offered again with the note after its words (#1398), said once firstStep has set the step up (its own words
-      // would clear the line): the next unlock does not repeat the note, as the replacement is settled now.
+      // would clear the line): a replacement finished or undone is not noted again by the next unlock; one left
+      // unsettled is tried again by the next unlock from locked, with its own note.
       const open = async () => {
         let now;
         try {
