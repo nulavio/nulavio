@@ -4471,10 +4471,24 @@ class InterruptedMigrationTest(StorageCase):
     def staging(self, path: Path) -> Path:
         return path.with_name(path.name + ".plaintext-migrating")
 
-    def protect_with_keyring(self, path: Path, how: str, store: Path) -> subprocess.Popen:
+    def protect_with_keyring(self, path: Path, how: str, store: Path, *, slow_store: bool = False) -> subprocess.Popen:
         tool = self.tmp / "secret-tool"
         tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
         tool.chmod(0o700)
+        if slow_store:
+            # A secret-tool store that makes the item and then does not return: as one stopped after the Secret
+            # Service made it and before it answered. Every other command is FAKE_SECRET_TOOL's own.
+            slow = self.tmp / "secret-tool-slow-store"
+            slow.write_text(
+                f"#!{sys.executable} -I\n"
+                "import subprocess, sys, time\n"
+                f"done = subprocess.run([{str(tool)!r}, *sys.argv[1:]]).returncode\n"
+                "if sys.argv[1] == 'store':\n"
+                "    time.sleep(60)\n"
+                "sys.exit(done)\n"
+            )
+            slow.chmod(0o700)
+            tool = slow
         script = self.tmp / "protect.py"
         script.write_text(_PROTECT_WITH_KEYRING)
         args = [sys.executable, "-I", str(script), str(ROOT / "launcher"), str(path), str(tool), how]
@@ -4511,6 +4525,29 @@ class InterruptedMigrationTest(StorageCase):
         self.assertNotEqual(child.returncode, -signal.SIGTERM)
         self.assertFalse(storage.Container(path).root.exists())
         self.assertFalse(self.staging(path).exists())
+        self.assertEqual(len(list(path.iterdir())), 10)
+
+    def test_a_sigterm_while_secret_tool_store_runs_takes_back_the_entry_it_made(self):
+        # #974 review: a SIGTERM while `secret-tool store` ran was raised inside subprocess.run(), which killed it,
+        # after the Secret Service may have made the item; nothing named it (add_os_keyring() had not returned), and it
+        # stayed in the keyring. It is taken back now.
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        child = self.protect_with_keyring(path, "none", store, slow_store=True)
+
+        def made() -> bool:  # the fake secret-tool writes the file in place: read it once it is whole
+            try:
+                return len(json.loads(store.read_text())) == 1
+            except (OSError, ValueError):
+                return False
+
+        wait_for(made)  # the item is made, and secret-tool store still runs
+        os.kill(child.pid, signal.SIGTERM)
+        child.wait(30)
+        self.assertNotEqual(child.returncode, -signal.SIGTERM)
+        self.assertIn("_Interrupted: SIGTERM", child.stderr.read())
+        self.assertEqual(json.loads(store.read_text()), [])
+        self.assertFalse(storage.Container(path).root.exists())
         self.assertEqual(len(list(path.iterdir())), 10)
 
     def test_the_undo_of_a_killed_protection_takes_back_its_computer_login_entry(self):
