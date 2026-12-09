@@ -81,6 +81,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   ExtensionStorageIDB: "resource://gre/modules/ExtensionStorageIDB.sys.mjs",
   NetUtil: "resource://gre/modules/NetUtil.sys.mjs",
   NulavioGuard: "resource://builtin-addons/nulavio-shell/modules/NulavioGuard.sys.mjs",
+  NulavioAI: "resource://builtin-addons/nulavio-shell/modules/NulavioAI.sys.mjs",
   NulavioLayout: "resource://builtin-addons/nulavio-shell/modules/NulavioLayout.sys.mjs",
 });
 
@@ -317,7 +318,8 @@ class Privacy {
    */
   firstRun() {
     const done = Services.prefs.getStringPref(PREF_FIRSTRUN, "").split(",").filter(step => FIRSTRUN_STEPS.includes(step));
-    const nonInteractive = Boolean(Services.prefs.getStringPref("nulavio.ai.workspace", ""))
+    // An agent's window by NulavioAI's test of the mark, never the pref alone: a killed bridge leaves it behind (#827).
+    const nonInteractive = Boolean(lazy.NulavioAI.workspaceAgentNow())
       || Services.prefs.getBoolPref("nulavio.profile.temporary", false);
     const active = Services.prefs.getBoolPref(PREF_NEW_PROFILE, false) && !nonInteractive && !done.includes("finished");
     return { active, done };
