@@ -212,26 +212,31 @@ class FirstRunStageTest(unittest.TestCase):
         """#142: the stage is for the first window of a person's own new profile. A private window, a temporary
         profile and an AI Workspace never get it: the same page there keeps the whole window."""
         self.assertTrue(harness.wait_until(lambda: self.window()["stage"], 10))
-        # A private window of the same profile, on the same page.
-        private = (
+        # A private window of the same profile, on the same page: opened ready, Marionette in it (#1364, #1418).
+        read = (
             "const done = arguments[arguments.length - 1];"
-            "const win = OpenBrowserWindow({private: true});"
-            "win.addEventListener('load', () => { win.delayedStartupPromise.then(async () => {"
-            "  win.gBrowser.selectedTab = win.gBrowser.addTrustedTab(arguments[0]);"
-            "  for (let i = 0; i < 100 && win.gBrowser.selectedBrowser.currentURI.spec !== arguments[0]; i++) {"
-            "    await new Promise(r => win.setTimeout(r, 100)); }"
-            "  await new Promise(r => win.setTimeout(r, 1500));"
-            "  const root = win.document.documentElement, bar = win.getComputedStyle(win.document.getElementById('nav-bar'));"
-            "  const out = {page: win.gBrowser.selectedBrowser.currentURI.spec, stage: root.hasAttribute('nulavio-stage'),"
+            "(async () => {"
+            "  gBrowser.selectedTab = gBrowser.addTrustedTab(arguments[0]);"
+            "  for (let i = 0; i < 100 && gBrowser.selectedBrowser.currentURI.spec !== arguments[0]; i++) {"
+            "    await new Promise(r => setTimeout(r, 100)); }"
+            "  await new Promise(r => setTimeout(r, 1500));"
+            "  const root = document.documentElement, bar = getComputedStyle(document.getElementById('nav-bar'));"
+            "  done({page: gBrowser.selectedBrowser.currentURI.spec, stage: root.hasAttribute('nulavio-stage'),"
             "    immersive: root.hasAttribute('nulavio-immersive'),"
-            "    toolbar: bar.opacity === '1' && bar.pointerEvents !== 'none'};"
-            "  win.close(); done(out); }); }, {once: true});"
+            "    toolbar: bar.opacity === '1' && bar.pointerEvents !== 'none'});"
+            "})().catch(error => done({error: String(error)}));"
         )
-        self.m.set_context("chrome")
+        main = self.m.send("WebDriver:GetWindowHandle")["value"]
+        harness.open_private_window(self.m)
         try:
-            seen = self.m.execute_async(private, [self.newtab])
+            self.m.set_context("chrome")
+            try:
+                seen = self.m.execute_async(read, [self.newtab])
+            finally:
+                self.m.set_context("content")
         finally:
-            self.m.set_context("content")
+            self.m.chrome("window.close();")
+            self.m.switch_to(main)
         self.assertEqual(seen, {"page": self.newtab, "stage": False, "immersive": False, "toolbar": True})
         # A temporary profile, and an AI Workspace: the first run is not theirs to answer.
         for pref, value in (("nulavio.profile.temporary", True), ("nulavio.ai.workspace", "test-agent")):
