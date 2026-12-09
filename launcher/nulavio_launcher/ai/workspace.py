@@ -21,6 +21,7 @@ own profiles). NulavioAgentNetwork.sys.mjs reads the engine's environment
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -89,6 +90,7 @@ EVENTS = [
     "browsingContext.navigationStarted", "browsingContext.load",
     "browsingContext.userPromptOpened", "browsingContext.userPromptClosed",
     "browsingContext.downloadWillBegin", "browsingContext.downloadEnd",
+    "browsingContext.contextDestroyed",  # a closed tab's dialog is dropped (Bidi._keep, #679)
 ]  # fmt: skip
 
 
@@ -407,8 +409,14 @@ class ProfileTarget(Workspace):
         self._engine_lock = threading.Lock()
         self._stop_lock = threading.Lock()
         self._closed = False
-        self.dir = Path(path)
-        self.profile_dir = Path(path)
+        # The path as the grant names it (the registry's), which _sync_profiles compares; and the folder it leads to,
+        # resolved once, strictly, which everything else goes by: the Vault beside it, the mount table, the state lock,
+        # the engine's lock, the files written and the engine's --profile. A link to a protected profile is that
+        # profile, never an unprotected one beside the link (#702). A folder that cannot be resolved is looked at again
+        # when the target starts, and refused then if it still cannot be (`unresolved`), never here.
+        self.granted = str(Path(path))
+        self.unresolved: str | None = None
+        self._resolve()
         self.downloads_dir = downloads_dir
         self.uploads_dir = None
         self.wrote_prefs = False  # this target put its lines in the profile: stop() takes them out of prefs.js too
@@ -420,10 +428,34 @@ class ProfileTarget(Workspace):
         self.vault_box = None  # check() found a Vault beside the profile: _before_launch() looks at its folder again
         self._stopping = threading.Lock()  # a failed start and the Bridge's shutdown can both try to stop this target
 
+    def _resolve(self) -> None:
+        """The granted path's folder resolved as `nulavio run`'s looks resolve it (storage.resolved_folder, strict), into
+        `dir` and `profile_dir`. A link loop at it or above it (on every Python, #1109), a folder that is gone or one
+        this user cannot reach leave the path as granted, and `unresolved` says which refusal a start gets."""
+        from ..vault.storage import resolved_folder
+
+        given = Path(self.granted)
+        try:
+            folder, self.unresolved = resolved_folder(given, strict=True), None
+        except FileNotFoundError:
+            folder, self.unresolved = given, "profile-missing"
+        except (OSError, RuntimeError):  # a link loop is storage.UnresolvedFolder, a RuntimeError
+            folder, self.unresolved = given, "profile-unchecked"
+        self.dir = self.profile_dir = folder
+
+    def _refuse_unresolved(self) -> None:
+        """A folder that could not be resolved is looked at again (one made since the target was), and refused if it
+        still cannot be. Once resolved, it stays as it was resolved for this target's life."""
+        if self.unresolved is not None:
+            self._resolve()
+        if self.unresolved is not None:
+            raise TargetError(self.unresolved, self.label)
+
     def check(self) -> None:
         from ..profile import Profile
         from ..vault.storage import Container
 
+        self._refuse_unresolved()
         if not self.profile_dir.is_dir():
             raise TargetError("profile-missing", self.label)
         box = Container(self.profile_dir)
@@ -464,6 +496,13 @@ class ProfileTarget(Workspace):
     def _write_prefs(self) -> None:
         user_js = self.profile_dir / "user.js"
         self._remove_temporary()  # after check(): the profile is not open, so what a killed session left goes too
+        try:
+            existing = _read_user_js(user_js) or ""
+        except (paths.UnsafePathError, PermissionError):
+            # A link, a FIFO, a socket, a file that is not the user's, or one the user cannot read: left as it is, never
+            # followed, waited on or replaced, and the start is refused; _remove_temporary has cleaned prefs.js all the
+            # same (#848).
+            raise TargetError("profile-unsafe-file", self.label) from None
         lines = [
             f'user_pref("remote.prefs.recommended", false); {TEMPORARY}',
             f'user_pref("nulavio.ai.workspace", "{self.marker()}"); {TEMPORARY}',
@@ -471,7 +510,6 @@ class ProfileTarget(Workspace):
             f'user_pref("nulavio.ai.target", "profile"); {TEMPORARY}',
             f"{prefs.format_pref('nulavio.ai.target.label', self.label)} {TEMPORARY}",
         ]
-        existing = user_js.read_text(encoding="utf-8") if user_js.exists() else ""
         if existing and not existing.endswith("\n"):
             existing += "\n"
         paths.write_private_file(user_js, existing + "\n".join(lines) + "\n")
@@ -483,12 +521,19 @@ class ProfileTarget(Workspace):
         """The temporary lines out of user.js and the values the engine saved from them out of prefs.js.
 
         Only while no engine uses the profile: the engine writes prefs.js as it exits and would put them back. prefs.js
-        is cleared even when user.js cannot be (review 2 of #826), and never raises OSError (_remove_saved)."""
+        is cleared even when user.js cannot be (review 2 of #826), and never raises OSError (_remove_saved). A user.js
+        that is a link, a FIFO, a socket, a file that is not the user's or one the user cannot read is left as it is: it
+        is read as prefs.js is, never followed or waited on, so the end of a session always reaches prefs.js and
+        Bridge.close() its other engines (#848)."""
         try:
             (self.profile_dir / GUARD_READY).unlink(missing_ok=True)
             user_js = self.profile_dir / "user.js"
-            if user_js.exists():
-                kept = [line for line in user_js.read_text(encoding="utf-8").splitlines() if TEMPORARY not in line]
+            try:
+                existing = _read_user_js(user_js)
+            except (paths.UnsafePathError, PermissionError):
+                existing = None  # left as it is (#848)
+            if existing is not None:
+                kept = [line for line in existing.splitlines() if TEMPORARY not in line]
                 if kept:
                     paths.write_private_file(user_js, "\n".join(kept) + "\n")
                 else:
@@ -526,6 +571,7 @@ class ProfileTarget(Workspace):
     def start(self, timeout: float = 60.0) -> Bidi:
         if self.bidi is not None:
             return self.bidi
+        self._refuse_unresolved()  # before a Vault or its lock is looked for beside a path not resolved
         with self._held():
             self.check()
             try:
@@ -622,6 +668,21 @@ class ProfileTarget(Workspace):
 # One user_pref() of one literal value, as the engine writes prefs.js, and nothing else on the line: a line that also
 # sets another pref stays whole (review 2 of #826).
 _SAVED_LINE = re.compile(r'^\s*user_pref\(\s*"([\w.]+)"\s*,\s*(?:true|false|-?\d+|"(?:[^"\\]|\\.)*")\s*\)\s*;\s*$')
+
+
+def _read_user_js(user_js: Path) -> str | None:
+    """A profile's user.js as text, None when there is none. Read as prefs.js is (paths.read_private_file: the last
+    component never followed, a FIFO never waited on, a regular file of the user's only, else UnsafePathError); a
+    socket, which that open refuses with ENXIO, is a special file too (UnsafePathError); one the user cannot read
+    raises PermissionError, and one that is not UTF-8 UnicodeDecodeError, as Path.read_text did (#848)."""
+    try:
+        return paths.read_private_file(user_js).decode("utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise paths.UnsafePathError(f"not a regular file: {user_js}") from None
+        raise
 
 
 def _sets_temporary(line: bytes) -> bool:

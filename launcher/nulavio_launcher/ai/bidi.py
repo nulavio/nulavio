@@ -5,6 +5,9 @@ and an optional cancel event. A command whose cancel is already set is not sent
 (#831), and a result is kept only while its command still waits for it: one that
 comes after a timeout, a cancel or `until` is dropped (#765). Remote values are
 converted to plain Python values, with DOM nodes kept as `{"sharedId": ...}` handles.
+
+The open dialogs and the downloads are kept apart from the last 500 events the waits look at, as the events arrive, so
+the events of other tabs cannot push them out (#679); both are bounded.
 """
 
 from __future__ import annotations
@@ -40,6 +43,9 @@ class Cancelled(BidiError):
 
 
 class Bidi:
+    DIALOGS = 256  # tabs with a dialog open that are kept; the oldest goes first
+    DOWNLOADS = 50  # downloads kept, the newest (downloads_list lists 50)
+
     def __init__(self, port: int, timeout: float = 10.0):
         self.ws = WebSocket("127.0.0.1", port, "/session", timeout=timeout)
         self._ids = itertools.count(1)
@@ -54,6 +60,10 @@ class Bidi:
         self._refused = False
         self._seq = 0
         self.events: list[tuple[int, dict]] = []
+        # The dialog each tab has open, and the downloads in the order they began, each with its end once it came
+        # (#679): read from here, not from `events`, which the events of other tabs push out after 500.
+        self._dialogs: dict[str, dict] = {}
+        self._downloads: list[list] = []  # [downloadWillBegin params, downloadEnd params or None]
         # Events with a handler (on()) go to it, in order, on a thread of their own: a handler may send
         # commands, whose results this reader delivers. They are not kept in `events`.
         self._handlers: dict[str, Callable[[dict], None]] = {}
@@ -110,10 +120,12 @@ class Bidi:
                         if isinstance(message["id"], int) and message["id"] in self._waiting:
                             self._results[message["id"]] = message
                     elif message.get("type") == "event":
-                        handler = self._handlers.get(message.get("method", ""))
+                        method = message.get("method", "")
+                        self._keep(method, message.get("params"))
+                        handler = self._handlers.get(method)
                         if handler is not None:
                             self._handled.put((handler, message.get("params", {})))
-                        else:
+                        elif method != "browsingContext.contextDestroyed":  # state only: kept out of `events` (#679)
                             self._seq += 1
                             self.events.append((self._seq, message))
                             del self.events[:-500]
@@ -125,6 +137,51 @@ class Bidi:
             # string; RecursionError: JSON nested deeper than the parser goes, which is not a ValueError (#1358).
             self._disconnect(exc, refused=True)
         self._handled.put(None)
+
+    def _keep(self, method: str, params: object) -> None:
+        """The dialog and download state, under the lock. An event of another shape changes nothing: an error here
+        would end the reader with the connection not marked dropped (#1358)."""
+        if not isinstance(params, dict):
+            return
+        context = params.get("context")
+        if method == "browsingContext.userPromptOpened" and isinstance(context, str):
+            self._dialogs.pop(context, None)  # the newest last, for the cap
+            self._dialogs[context] = {"type": params.get("type"), "message": str(params.get("message", ""))[:500]}
+            while len(self._dialogs) > self.DIALOGS:
+                del self._dialogs[next(iter(self._dialogs))]
+        elif method == "browsingContext.userPromptClosed" and isinstance(context, str):
+            self._dialogs.pop(context, None)
+        elif method == "browsingContext.contextDestroyed":
+            # A closed tab's dialog goes, with those of its frames (its children, as far as the engine lists them).
+            todo = [params]
+            while todo:
+                info = todo.pop()
+                if not isinstance(info, dict):
+                    continue
+                if isinstance(info.get("context"), str):
+                    self._dialogs.pop(info["context"], None)
+                if isinstance(info.get("children"), list):
+                    todo += info["children"]
+        elif method == "browsingContext.downloadWillBegin" and isinstance(params.get("navigation"), (str, type(None))):
+            self._downloads.append([params, None])
+            del self._downloads[: -self.DOWNLOADS]
+        elif method == "browsingContext.downloadEnd" and isinstance(navigation := params.get("navigation"), (str, type(None))):
+            # The oldest download of that navigation still in progress: a navigation may be null, for more than one.
+            for item in self._downloads:
+                if item[0].get("navigation") == navigation and item[1] is None:
+                    item[1] = params
+                    break
+
+    def open_dialog(self, context: str) -> dict | None:
+        """The dialog open in this tab, if any: its type and message (the page's text, at most 500 characters)."""
+        with self._lock:
+            dialog = self._dialogs.get(context)
+            return dict(dialog) if dialog is not None else None
+
+    def downloads(self) -> list[tuple[dict, dict | None]]:
+        """The downloads kept, oldest first: what downloadWillBegin said, and what downloadEnd said once it came."""
+        with self._lock:
+            return [(begun, ended) for begun, ended in self._downloads]
 
     def _handle_loop(self) -> None:
         while (item := self._handled.get()) is not None:

@@ -23,6 +23,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -4593,12 +4594,10 @@ class PageTextMarkedTest(Home):
         engine = mock.Mock()
         engine.mark.return_value = 0
         engine.command.side_effect = command
-        engine.events = [
-            (1, {"method": "browsingContext.downloadWillBegin", "params": {
-                "navigation": "n1", "suggestedFilename": f"{s}.bin", "url": f"https://{s}.example/f"}}),
-            (2, {"method": "browsingContext.downloadEnd", "params": {
-                "navigation": "n1", "status": "complete", "filepath": str(self.home / f"{s}.bin")}}),
-        ]  # fmt: skip
+        engine.downloads.return_value = [(
+            {"navigation": "n1", "suggestedFilename": f"{s}.bin", "url": f"https://{s}.example/f"},
+            {"navigation": "n1", "status": "complete", "filepath": str(self.home / f"{s}.bin")},
+        )]  # fmt: skip
         target = mock.Mock(bidi=engine, process=None, downloads_dir=self.home / "downloads", uploads=True, uploads_dir=uploads)
         target.start.return_value = engine
         bridge.workspace = target
@@ -4727,7 +4726,9 @@ class OpenProfileTest(Home):
 
         engine = mock.Mock(events=[])
         engine.command.side_effect = command
-        target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH), process=None)
+        engine.open_dialog.return_value = None  # no dialog open, no download (#679)
+        engine.downloads.return_value = []
+        target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH), granted=self.PATH, process=None)
         target.start.return_value = engine
         bridge.profiles["Trabalho"] = target
         bridge.owner["w1"] = "Trabalho"
@@ -4817,9 +4818,8 @@ class OpenProfileTest(Home):
     def test_a_profiles_downloads_are_listed_only_where_acting_there_would_not_ask(self):
         agent, bridge, approver, target, _commands = self.opened(answer="deny")
         registry.grant(agent["id"], "files", "allow")
-        target.bidi.events = [
-            (1, {"method": "browsingContext.downloadWillBegin",
-                 "params": {"navigation": "n1", "url": "https://mail.example/a.pdf", "suggestedFilename": "salary.pdf"}}),
+        target.bidi.downloads.return_value = [
+            ({"navigation": "n1", "url": "https://mail.example/a.pdf", "suggestedFilename": "salary.pdf"}, None),
         ]  # fmt: skip
         self.assertNotIn("salary.pdf", json.dumps(bridge.call("downloads_list", {})))
         self.assertEqual(approver.asked, [])  # a list does not ask
@@ -6505,6 +6505,255 @@ class WorkspaceTest(Home):
             target.stop()
         stopped.assert_called_once()
 
+    def special_user_js(self, folder: Path, kind: str) -> Path | None:
+        """A user.js in `folder` that is not a file of the user's to read (#848): a link to a file of temporary lines
+        elsewhere (returned), a FIFO with no writer, whose plain read blocks (a cleanup opens it for writing so a reader
+        still stuck there ends), or a Unix socket, whose open fails with ENXIO."""
+        user_js = folder / "user.js"
+        if kind == "a link":
+            elsewhere = self.home / "elsewhere.js"
+            elsewhere.write_text(f'user_pref("nulavio.ai.target", "profile"); {TEMPORARY}\n', encoding="utf-8")
+            user_js.symlink_to(elsewhere)
+            return elsewhere
+        if kind == "a socket":
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            # Bound through a descriptor of its folder: a long $TMPDIR can make the whole path longer than AF_UNIX
+            # takes (as test_confine.listen, #961).
+            parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                listener.bind(f"/proc/self/fd/{parent}/user.js")
+            finally:
+                os.close(parent)
+            return None
+        os.mkfifo(user_js, 0o600)
+
+        def release():
+            with contextlib.suppress(OSError):
+                os.close(os.open(user_js, os.O_WRONLY | os.O_NONBLOCK))
+
+        self.addCleanup(release)
+        return None
+
+    def in_thread(self, call: Callable[[], None]) -> list[BaseException]:
+        """Runs `call` on a thread of its own and fails when it has not returned within 5 s (a read blocked on a FIFO);
+        returns what it raised."""
+        raised: list[BaseException] = []
+
+        def run():
+            try:
+                call()
+            except BaseException as exc:  # what the test looks at
+                raised.append(exc)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "blocked on user.js")
+        return raised
+
+    def assert_user_js_left(self, folder: Path, kind: str, elsewhere: Path | None) -> None:
+        user_js = folder / "user.js"
+        if kind == "a link":
+            self.assertTrue(user_js.is_symlink(), "the link was replaced")
+            self.assertIn(TEMPORARY, elsewhere.read_text(encoding="utf-8"), "the file it leads to was changed")
+        elif kind == "a socket":
+            self.assertTrue(stat.S_ISSOCK(os.lstat(user_js).st_mode), "the socket was replaced")
+        else:
+            self.assertTrue(stat.S_ISFIFO(os.lstat(user_js).st_mode), "the FIFO was replaced")
+
+    def test_the_end_of_a_session_leaves_a_user_js_that_is_a_link_or_a_fifo_and_still_cleans_prefs_js(self):
+        """#848: user.js was read by path with Path.read_text, which follows a link there and blocks on a FIFO with no
+        writer, so the end of the session never reached prefs.js and Bridge.close() never stopped the other engines. It
+        is read as prefs.js is now (paths.read_private_file: no link followed, no wait on a FIFO, the user's own file):
+        one that is not is left as it is, and prefs.js is still cleaned. A socket there, which that read refuses with
+        ENXIO, is left as it is too."""
+        for kind in ("a link", "a FIFO", "a socket"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / kind.replace(" ", "-")
+                folder.mkdir(parents=True)
+                elsewhere = self.special_user_js(folder, kind)
+                (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+                target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+                target.wrote_prefs = True  # its lines went in, and the user.js became this during the session
+                with mock.patch.object(Workspace, "stop"):
+                    self.assertEqual(self.in_thread(target.stop), [])
+                self.assert_user_js_left(folder, kind, elsewhere)
+                self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+
+    def test_a_start_is_refused_with_a_user_js_that_is_not_a_file_of_the_users(self):
+        """#848: before the temporary lines are written, a user.js that is a link, a FIFO, a socket or a file the user
+        cannot read or does not own is left as it is and the start is refused (`profile-unsafe-file`), never followed,
+        waited on or replaced; what an earlier session left in prefs.js is cleaned all the same. A socket made the read
+        raise a plain OSError (ENXIO), which reached the agent as a failed start naming the profile's path."""
+        from nulavio_launcher import paths
+        from nulavio_launcher.ai.workspace import TargetError
+
+        real_read = paths.read_private_file
+        special = ("a link", "a FIFO", "a socket")
+        for kind in (*special, "not the user's", "not readable"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / kind.replace(" ", "-").replace("'", "")
+                folder.mkdir(parents=True)
+                elsewhere = self.special_user_js(folder, kind) if kind in special else None
+                if kind not in special:
+                    (folder / "user.js").write_text('user_pref("browser.startup.page", 3);\n', encoding="utf-8")
+                failure = {
+                    "not the user's": paths.UnsafePathError("not owned by the current user"),
+                    "not readable": PermissionError(errno.EACCES, os.strerror(errno.EACCES)),
+                }.get(kind)
+
+                def read(path, failure=failure):
+                    if failure is not None and Path(path).name == "user.js":
+                        raise failure
+                    return real_read(path)
+
+                (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+                target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+                with mock.patch.object(paths, "read_private_file", read):
+                    raised = self.in_thread(target._write_prefs)
+                self.assertEqual([getattr(exc, "code", exc) for exc in raised], ["profile-unsafe-file"])
+                self.assertIsInstance(raised[0], TargetError)
+                self.assertFalse(target.wrote_prefs)
+                if kind in special:
+                    self.assert_user_js_left(folder, kind, elsewhere)
+                else:
+                    self.assertEqual((folder / "user.js").read_text(encoding="utf-8"), 'user_pref("browser.startup.page", 3);\n')
+                self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+
+    def test_an_agent_is_told_why_a_profile_with_a_linked_user_js_does_not_open(self):
+        """#848: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts:
+        for a user.js that is a link, a socket (a plain OSError before, which reached the agent with the profile's
+        path), or a file of the user's that the user cannot read (mode 000, PermissionError: the words said "not the
+        user's" of it)."""
+        from nulavio_launcher import engine, paths
+        from nulavio_launcher.ai import workspace
+
+        real_read = paths.read_private_file
+
+        def read(path):
+            if Path(path).name == "user.js" and stat.S_IMODE(os.lstat(path).st_mode) == 0:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))  # as for anyone but root
+            return real_read(path)
+
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        for kind in ("a link", "a socket", "not readable"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / kind.replace(" ", "-")
+                folder.mkdir(parents=True)
+                if kind == "not readable":
+                    elsewhere = None
+                    (folder / "user.js").write_text('user_pref("browser.startup.page", 3);\n', encoding="utf-8")
+                    (folder / "user.js").chmod(0)
+                else:
+                    elsewhere = self.special_user_js(folder, kind)
+                bridge = self.protected_bridge(folder)
+                with (
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                    mock.patch.object(paths, "read_private_file", read),
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-unsafe-file"], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                if kind == "not readable":
+                    self.assertEqual(stat.S_IMODE(os.lstat(folder / "user.js").st_mode), 0, "the file was replaced")
+                else:
+                    self.assert_user_js_left(folder, kind, elsewhere)
+
+    def test_a_protected_profile_given_by_a_link_is_checked_as_its_folder(self):
+        """#702: the target kept the path as given, and its Vault was looked for beside it (`<link>.vault`): a link to
+        a protected profile read as an unprotected one, so check() did not look at the mount table (a locked profile
+        passed) and _held() took no state lock. The folder is resolved once, when the target is made, and the Vault,
+        the mount table, the state lock, the engine lock and the engine's --profile all go by the folder itself: a
+        profile and a link to it get the same answers."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai.workspace import TargetError
+        from nulavio_launcher.vault.storage import StorageError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        box = self.protected(folder)
+        link = self.home / "work-link"
+        link.symlink_to(folder)
+        chain = self.home / "work-chain"
+        chain.symlink_to(link)
+        for given in (folder, link, chain):
+            with self.subTest(given=given.name):
+                target = ProfileTarget("ag-1", "Trabalho", given, downloads_dir=self.home / "dl",
+                                       engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+                self.assertEqual(target.profile_dir, folder.resolve())
+                self.assertEqual(target.granted, str(given))  # what the grant says, for _sync_profiles
+                with self.faked_mounts([]), self.assertRaises(TargetError) as refused:
+                    target.check()
+                self.assertEqual(refused.exception.code, "profile-locked")
+                with self.faked_mounts([self.volume_row(folder)]):
+                    target.check()  # its volume alone at the folder: open
+                with target._held(), self.assertRaises(StorageError) as held, box._state_lock(wait=0):
+                    self.fail("the state lock was not taken")
+                self.assertEqual(held.exception.code, "busy")
+                self.assertIn(str(folder.resolve()), target.command())
+        self.assertEqual(list(folder.iterdir()), [])  # nothing was written into the locked folder
+
+    def test_a_profile_folder_that_cannot_be_resolved_is_refused_before_anything_is_written(self):
+        """#702: the folder is resolved strictly, as `nulavio run`'s looks resolve it (#1050): a link loop there is
+        `profile-unchecked` on every Python (storage.resolved_folder, #1109), a folder that is gone `profile-missing`.
+        Making the target never raises; its start is refused before the profile is written or an engine starts, and
+        stop() still runs."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+        from nulavio_launcher.ai.workspace import TargetError
+
+        loop = self.home / "loop"
+        loop.symlink_to(loop)
+        cases = {"profile-unchecked": loop, "profile-missing": self.home / "gone"}
+        for code, given in cases.items():
+            with self.subTest(code):
+                target = ProfileTarget("ag-1", "Trabalho", given, downloads_dir=self.home / "dl",
+                                       engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+                with self.assertRaises(TargetError) as refused:
+                    target.check()
+                self.assertEqual(refused.exception.code, code)
+                with (
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")),
+                    mock.patch.object(ProfileTarget, "_write_prefs", side_effect=AssertionError("written")),
+                    self.assertRaises(TargetError) as refused,
+                ):
+                    target.start()
+                self.assertEqual(refused.exception.code, code)
+                with mock.patch.object(Workspace, "stop") as stopped:
+                    target.stop()
+                stopped.assert_called_once()
+
+    def test_a_profile_granted_by_a_link_stays_open_while_its_grant_is_unchanged(self):
+        """#702: a target's folder is resolved, and the registry keeps the path the grant was made with (Settings
+        matches its boxes by it): the profile stays open while that path is the grant's, and closes when the grant
+        names another one."""
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        link = self.home / "work-link"
+        link.symlink_to(folder)
+        bridge = self.protected_bridge(link)
+        agent_id = bridge.agent_id
+        self.assertEqual(registry.get(agent_id)["profiles"], [{"label": "Trabalho", "path": str(link)}])
+        target = ProfileTarget(agent_id, "Trabalho", link, downloads_dir=self.home / "dl")
+        bridge.profiles["Trabalho"] = target
+        with mock.patch.object(ProfileTarget, "stop") as stopped:
+            bridge._sync_profiles()
+            self.assertIs(bridge.profiles.get("Trabalho"), target)
+            stopped.assert_not_called()
+            registry.set_profiles(agent_id, [{"label": "Trabalho", "path": str(folder)}])  # the folder, now by itself
+            bridge._sync_profiles()
+            self.assertNotIn("Trabalho", bridge.profiles)
+            stopped.assert_called_once()
+
     def test_the_bridge_drives_only_the_nulavio_build(self):
         # The band and lock of an agent's window, the forms guard and Nulavio's pages refusing permission requests
         # live in the Nulavio build: another browser (the distribution's Firefox) is refused before the profile is
@@ -6850,6 +7099,111 @@ class WorkspaceTest(Home):
             ender.join(5)
         self.assertFalse(ender.is_alive())
 
+    def test_a_start_that_times_out_while_the_end_stops_the_target_cleans_up_once(self):
+        """#1031: a profile's engine slow to open its endpoint, the agent's client gone meanwhile: the end's stop
+        (Bridge.end's close() on the server's thread) waits for the engine to exit, and the start's deadline falls
+        inside that wait. The start's own clean-up waits for that stop (stop_engine's lock, the target's `_stopping`)
+        and does not stop the profile a second time: what another bridge wrote in the profile after the first clean-up
+        stays. The end comes between the start's look at the end of the session and its next poll, so that poll comes
+        after the end took `self.process`: the start's loop polls the process it launched, never `self.process`, so it
+        raises no AttributeError (a poll of `self.process` there makes this test fail). A guard: it passes on main since
+        #1229 and #1331, which fixed this in the code."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
+                               engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
+        timeout = 1.0
+        ender = threading.Thread(target=target.stop, daemon=True)
+        in_wait, start_cleaning, launched, ending, passed = (threading.Event() for _ in range(5))
+        # The start's clock: it stands still until the end's stop waits for the engine, then is past the deadline, so
+        # however slow the machine, the end comes inside the start's loop and the deadline passes during that wait.
+        clock = SimpleNamespace(monotonic=lambda: timeout + 1.0 if passed.is_set() else 0.0, sleep=time.sleep)
+        polled: list[object] = []  # the target's `process` at each poll of the start's loop
+
+        class SlowEngine:
+            """The profile's engine, which never opens its endpoint and exits once the start is in its clean-up."""
+
+            pid = -1
+            returncode = None
+
+            def poll(self):
+                polled.append(target.process)
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    in_wait.set()
+                    start_cleaning.wait(5)  # the start reached its own clean-up meanwhile
+                    self.returncode = 0
+                return self.returncode
+
+        def popen(*args, **kwargs):
+            (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+            launched.set()
+            return SlowEngine()
+
+        give_up = ProfileTarget._give_up_if_called_off
+
+        def giving_up(this):
+            give_up(this)
+            if this is target and polled and not ending.is_set():
+                # The loop's look at the end of the session, after its first poll: the session still lasts. The agent's
+                # client goes away right after it: the end stops the target and takes its engine.
+                ending.set()
+                ender.start()
+                assert in_wait.wait(5), "the end's stop never waited for the engine"
+                passed.set()  # the start's deadline passes while that stop waits
+
+        stop_engine = ProfileTarget.stop_engine
+
+        def stopping_engine(this, *args, **kwargs):
+            if threading.current_thread() is not ender:
+                start_cleaning.set()
+            return stop_engine(this, *args, **kwargs)
+
+        removals: list[str] = []
+        remove_temporary = ProfileTarget._remove_temporary
+
+        def removing(this):
+            remove_temporary(this)
+            if this is target and launched.is_set():
+                removals.append(threading.current_thread().name)
+                # Another bridge opens the same (unprotected) profile between the two stops of #1031.
+                ProfileTarget("ag-2", "Trabalho", folder, downloads_dir=self.home / "dl")._write_prefs()
+                (folder / GUARD_READY).touch()
+
+        with (
+            mock.patch.object(engine, "require_nulavio"),
+            mock.patch.object(workspace.subprocess, "Popen", side_effect=popen),
+            mock.patch.object(workspace.os, "killpg") as killpg,
+            mock.patch.object(ProfileTarget, "stop_engine", stopping_engine),
+            mock.patch.object(ProfileTarget, "_remove_temporary", removing),
+            mock.patch.object(ProfileTarget, "_give_up_if_called_off", giving_up),
+            mock.patch.object(workspace, "time", clock),
+        ):
+            with self.assertRaises((bidi_mod.Cancelled, workspace.WorkspaceError)) as raised:
+                target.start(timeout=timeout)
+            ender.join(5)  # the end's clean-up may still be under way once the start has given up
+        self.assertFalse(ender.is_alive(), "the end's stop and the start's clean-up wait for each other")
+        self.assertTrue(ending.is_set())
+        # Polled once before the end took the engine and once after: the second poll is the one #1031's AttributeError
+        # came from.
+        self.assertEqual([process is None for process in polled], [False, True])
+        self.assertNotIsInstance(raised.exception.__context__, AttributeError)
+        self.assertIn("did not start", str(raised.exception.__cause__ or raised.exception))  # the deadline's path
+        killpg.assert_not_called()  # the engine exited inside the end's wait
+        self.assertEqual(removals, [ender.name])  # once, by the end's stop
+        self.assertTrue(start_cleaning.is_set())
+        self.assertIsNone(target.process)
+        user_js = (folder / "user.js").read_text(encoding="utf-8")
+        self.assertEqual(user_js.count(TEMPORARY), 4)
+        self.assertIn(f'"ag-2:{os.getpid()}"', user_js)  # the other bridge's lines stay
+        self.assertTrue((folder / GUARD_READY).exists())
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+
     def test_a_protected_profile_reads_as_open_only_with_its_volume_at_its_folder(self):
         """#1041: check() asked only whether anything was mounted at the profile's folder P, so another file system there
         (SSHFS, say), alone or over the volume, read as an open profile and the agent's engine started on it. It goes by
@@ -6900,6 +7254,10 @@ class WorkspaceTest(Home):
         "profile-locked": "the profile Trabalho is locked: only the user can unlock it; agents never get keys",
         "profile-other-mount": "another file system is mounted at the folder of the profile Trabalho; nothing was started",
         "profile-unchecked": "the folder of the profile Trabalho could not be checked; nothing was started",
+        "profile-unsafe-file": (
+            "the profile Trabalho has a user.js that is a link, a special file, not the user's or not readable;"
+            " nothing was started"
+        ),
     }
 
     def test_an_agent_is_refused_a_protected_profile_with_another_file_system_at_its_folder(self):
@@ -7736,6 +8094,157 @@ class BidiEventsTest(unittest.TestCase):
             bidi_mod.Bidi(9)
         self.assertEqual(caught.exception.error, "session not created")
         self.assertEqual([s.closed for s in socket_class.made], [True])
+
+
+class EngineStateTest(Home):
+    """#679: an open dialog and a download are kept apart from the 500 events an engine keeps for waits, so the events
+    of other tabs (a busy page, a cross-site frame) cannot push them out. A closed tab's dialog goes, and the downloads
+    an engine keeps are capped, so that state stays bounded too."""
+
+    CHURN = 600  # more than the 500 events a connection keeps
+
+    def connection(self) -> bidi_mod.Bidi:
+        socket_class = type("Socket", (BidiEventsTest.Socket,), {"made": []})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        return connection
+
+    def push(self, connection: bidi_mod.Bidi, events: list[tuple[str, object]], churn: int = 0) -> None:
+        """Send `events`, then `churn` navigation events from other tabs, and wait until the reader has read them all."""
+        mark = connection.mark()
+        frames = [{"type": "event", "method": method, "params": params} for method, params in events]
+        frames += [{"type": "event", "method": "browsingContext.navigationStarted", "params": {"context": f"o{n}"}}
+                   for n in range(churn)]  # fmt: skip
+        frames.append({"type": "event", "method": "browsingContext.load", "params": {"context": "last"}})
+        for frame in frames:
+            connection.ws.queue.put(json.dumps(frame))
+        self.assertIsNotNone(connection.wait_event("browsingContext.load", "last", mark, 5.0), "the reader read them all")
+        self.assertFalse(connection.disconnected)
+
+    def bridge(self, connection: bidi_mod.Bidi) -> tools.Bridge:
+        """A Bridge whose one engine, the AI Workspace, is `connection`; its agent may download files."""
+        agent, _ = registry.add(f"state-{len(registry.load()['agents'])}", "other", "assisted")
+        registry.grant(agent["id"], "files", "allow")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        target = mock.Mock(bidi=connection, process=None, downloads_dir=self.home / "downloads")
+        target.start.return_value = connection
+        bridge.workspace = target
+        for name, how in (
+            ("bidi", {"return_value": connection}),
+            ("_engines", {"return_value": [("", target)]}),
+            ("_workspace", {"return_value": target}),
+            ("_sync_profiles", {"return_value": None}),
+            ("_sync_downloads", {"return_value": None}),
+            ("_sync_forms", {"return_value": None}),
+            ("_sync_network", {"return_value": None}),
+            ("_write_local", {"return_value": None}),
+        ):
+            self.enterContext(mock.patch.object(tools.Bridge, name, **how))
+        return bridge
+
+    def downloads(self, bridge: tools.Bridge) -> list[dict]:
+        listed = bridge.call("downloads_list", {})
+        self.assertFalse(listed["isError"], listed)
+        return listed["structuredContent"]["downloads"]
+
+    def test_an_open_dialog_is_still_seen_after_many_events_of_other_tabs(self):
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        opened = {"context": "t1", "type": "confirm", "message": "Send the form?"}
+        self.push(connection, [("browsingContext.userPromptOpened", opened)], churn=self.CHURN)
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "confirm", "message": "Send the form?"})
+        self.assertIsNone(bridge._open_dialog("o1"))  # another tab has none
+        # A dialog of another tab, opened and closed, does not touch this one.
+        self.push(connection, [("browsingContext.userPromptOpened", {"context": "t2", "type": "alert", "message": "x"}),
+                               ("browsingContext.userPromptClosed", {"context": "t2", "accepted": True})],
+                  churn=self.CHURN)  # fmt: skip
+        self.assertIsNone(bridge._open_dialog("t2"))
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "confirm", "message": "Send the form?"})
+        self.push(connection, [("browsingContext.userPromptClosed", {"context": "t1", "accepted": False})])
+        self.assertIsNone(bridge._open_dialog("t1"))
+        # A dialog's message is kept at its first 500 characters, as it is shown.
+        self.push(connection, [("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": "m" * 900})])
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "alert", "message": "m" * 500})
+
+    def test_a_download_is_still_listed_after_many_events_of_other_tabs(self):
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        begun = {"context": "t1", "navigation": "n1", "url": "https://example.org/f/report.pdf",
+                 "suggestedFilename": "report.pdf"}  # fmt: skip
+        self.push(connection, [("browsingContext.downloadWillBegin", begun)], churn=self.CHURN)
+        self.assertEqual(self.downloads(bridge), [
+            {"file": "report.pdf", "from": "https://example.org", "status": "in progress", "path": None}])  # fmt: skip
+        ended = {"context": "t1", "navigation": "n1", "status": "complete", "filepath": "/d/report.pdf"}
+        self.push(connection, [("browsingContext.downloadEnd", ended)], churn=self.CHURN)
+        self.assertEqual(self.downloads(bridge), [
+            {"file": "report.pdf", "from": "https://example.org", "status": "complete", "path": "/d/report.pdf"}])  # fmt: skip
+
+    def test_downloads_with_no_navigation_are_each_listed(self):
+        """A download's navigation may be null: each such download is its own entry, and an end with no navigation is
+        the end of the oldest one still in progress."""
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        self.push(connection, [
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": None, "url": "https://a.example/1",
+                                                   "suggestedFilename": "one.bin"}),
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": None, "url": "https://a.example/2",
+                                                   "suggestedFilename": "two.bin"}),
+            ("browsingContext.downloadEnd", {"context": "t1", "navigation": None, "status": "canceled"}),
+        ])  # fmt: skip
+        self.assertEqual([(d["file"], d["status"]) for d in self.downloads(bridge)],
+                         [("one.bin", "canceled"), ("two.bin", "in progress")])  # fmt: skip
+
+    def test_a_closed_tabs_dialog_is_dropped(self):
+        """A tab closed with its dialog open, or with one open in a frame of it, keeps nothing (contextDestroyed)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        self.push(connection, [
+            ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": "a"}),
+            ("browsingContext.userPromptOpened", {"context": "f1", "type": "alert", "message": "b"}),
+            ("browsingContext.userPromptOpened", {"context": "t2", "type": "alert", "message": "c"}),
+            ("browsingContext.contextDestroyed", {"context": "t1", "children": [{"context": "f1", "children": []}]}),
+        ])  # fmt: skip
+        self.assertIsNone(bridge._open_dialog("t1"))
+        self.assertIsNone(bridge._open_dialog("f1"))
+        self.assertEqual(bridge._open_dialog("t2"), {"type": "alert", "message": "c"})
+        self.assertIn("browsingContext.contextDestroyed", workspace_mod.EVENTS)  # the engines send it
+
+    def test_the_state_an_engine_keeps_is_bounded(self):
+        connection = self.connection()
+        self.push(connection, [
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": f"n{n}", "suggestedFilename": f"{n}.bin"})
+            for n in range(bidi_mod.Bidi.DOWNLOADS + 10)
+        ] + [
+            ("browsingContext.userPromptOpened", {"context": f"t{n}", "type": "alert", "message": "m"})
+            for n in range(bidi_mod.Bidi.DIALOGS + 10)
+        ])  # fmt: skip
+        downloads = connection.downloads()
+        self.assertEqual(len(downloads), bidi_mod.Bidi.DOWNLOADS)
+        self.assertEqual(downloads[-1][0]["suggestedFilename"], f"{bidi_mod.Bidi.DOWNLOADS + 9}.bin")  # the newest kept
+        self.assertIsNone(connection.open_dialog("t0"))  # the oldest dropped
+        self.assertIsNotNone(connection.open_dialog(f"t{bidi_mod.Bidi.DIALOGS + 9}"))
+
+    def test_an_event_of_another_shape_does_not_stop_the_reader(self):
+        """#1358's class: an event whose params or fields are not what the state expects is left out of it, and the
+        reader goes on (a TypeError there would end it with the connection not marked dropped)."""
+        connection = self.connection()
+        self.push(connection, [
+            ("browsingContext.userPromptOpened", ["not", "an", "object"]),
+            ("browsingContext.userPromptOpened", {"context": ["t1"], "type": "alert", "message": "m"}),
+            ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": {"x": 1}}),
+            ("browsingContext.userPromptClosed", {"context": {"t1": 1}}),
+            ("browsingContext.contextDestroyed", {"context": "t9", "children": "none"}),
+            ("browsingContext.contextDestroyed", {"context": "t9", "children": [["x"], {"context": ["y"]}]}),
+            ("browsingContext.downloadWillBegin", "x"),
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": ["n1"]}),
+            ("browsingContext.downloadEnd", {"context": "t1", "navigation": {"n": 1}, "status": "complete"}),
+            ("browsingContext.downloadEnd", 7),
+        ])  # fmt: skip
+        self.assertEqual(connection.open_dialog("t1"), {"type": "alert", "message": "{'x': 1}"})
+        self.assertEqual(len(connection.downloads()), 0)
 
 
 class RepliesSocket:
