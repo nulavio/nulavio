@@ -8893,20 +8893,18 @@ class EngineStateTest(Home):
         self.assertIsNotNone(connection.open_dialog(f"t{bidi_mod.Bidi.DIALOGS + 9}"))
 
     def test_an_event_of_another_shape_does_not_stop_the_reader(self):
-        """#1358's class: an event whose params or fields are not what the state expects is left out of it, and the
-        reader goes on (a TypeError there would end it with the connection not marked dropped)."""
+        """#1358's class: an event whose fields are not what the state expects is left out of it, and the reader goes
+        on (a TypeError there would end it with the connection not marked dropped). Params that are not an object are
+        refused by the reader since #1384 (BidiRepliesTest, BidiDropTest)."""
         connection = self.connection()
         self.push(connection, [
-            ("browsingContext.userPromptOpened", ["not", "an", "object"]),
             ("browsingContext.userPromptOpened", {"context": ["t1"], "type": "alert", "message": "m"}),
             ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": {"x": 1}}),
             ("browsingContext.userPromptClosed", {"context": {"t1": 1}}),
             ("browsingContext.contextDestroyed", {"context": "t9", "children": "none"}),
             ("browsingContext.contextDestroyed", {"context": "t9", "children": [["x"], {"context": ["y"]}]}),
-            ("browsingContext.downloadWillBegin", "x"),
             ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": ["n1"]}),
             ("browsingContext.downloadEnd", {"context": "t1", "navigation": {"n": 1}, "status": "complete"}),
-            ("browsingContext.downloadEnd", 7),
         ])  # fmt: skip
         self.assertEqual(connection.open_dialog("t1"), {"type": "alert", "message": "{'x': 1}"})
         self.assertEqual(len(connection.downloads()), 0)
@@ -8981,8 +8979,9 @@ class EngineStateTest(Home):
         methods = bidi_mod.Bidi.WAIT_METHODS
         self.push(connection, [(f"test.m{i}", {"context": "t4"}) for i in range(methods + 5)])
         self.assertEqual(list(connection._latest["t4"]), [f"test.m{i}" for i in range(5, methods + 5)])
-        # An event of another shape is left out, and the reader goes on (#1358's class).
-        self.push(connection, [("browsingContext.load", {"context": ["t3"]}), ("browsingContext.load", ["t3"])])
+        # An event whose context is not a string is left out, and the reader goes on (#1358's class); params that are
+        # not an object are refused by the reader since #1384.
+        self.push(connection, [("browsingContext.load", {"context": ["t3"]})])
         self.assertFalse(connection.disconnected)
 
 
@@ -9088,6 +9087,71 @@ class BidiRepliesTest(unittest.TestCase):
         # Without the cancel the same connection still sends and answers.
         self.assertEqual(connection.command("input.setFiles", {"context": "t1"}), {})
         self.assertEqual([s["method"] for s in connection.ws.sent], ["input.setFiles"])
+
+    # #1384: a reply or an event of a shape the waits cannot use is refused by the reader, as #1358's are, so the
+    # command waiting on it fails with BidiError("disconnected") and the connection is marked refused (#1350). Before,
+    # it was kept and failed later in the caller's thread, outside BidiError, or was returned as is.
+
+    def assert_refused(self, connection: bidi_mod.Bidi, caught: BaseException) -> None:
+        self.assertIsInstance(caught, bidi_mod.BidiError)
+        self.assertEqual(caught.error, "disconnected")
+        self.assertTrue(connection.disconnected)
+        self.assertIs(connection.refused, True)
+
+    def test_an_event_whose_params_are_not_an_object_is_refused(self):
+        prompt = "browsingContext.userPromptOpened"
+        for params in ([], None, "x"):
+            event = {"type": "event", "method": prompt, "params": params}
+            with self.subTest(params=params, wait="until"):
+                connection = self.connect(on_send=lambda socket, _sent, event=event: socket.queue.put(json.dumps(event)))
+                mark = connection.mark()
+                with self.assertRaises(Exception) as caught:
+                    connection.command("input.performActions", {}, timeout=1, until=(prompt, "t1", mark))
+                self.assert_refused(connection, caught.exception)
+            with self.subTest(params=params, wait="wait_event"):
+                connection = self.connect()
+                mark = connection.mark()
+                connection.ws.queue.put(json.dumps(event))
+                self.assertIsNone(connection.wait_event(prompt, "t1", mark, 1))
+                with self.assertRaises(Exception) as caught:
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_an_error_reply_whose_error_or_message_is_not_a_string_is_refused(self):
+        # Before: an int or null message raised TypeError, an object KeyError, and a list became the BidiError's text.
+        for fields in ({"message": 1}, {"message": None}, {"message": {}}, {"message": ["x"]}, {"error": 1}, {"error": None}):
+            reply = {"type": "error", "error": "unknown error", "message": "", **fields}
+
+            def answer(socket, sent, reply=reply):
+                socket.queue.put(json.dumps({**reply, "id": sent["id"]}))
+
+            with self.subTest(fields):
+                connection = self.connect(on_send=answer)
+                with self.assertRaises(Exception) as caught:
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_a_success_reply_whose_result_is_not_an_object_is_refused(self):
+        for result in ([], "x", 1, True):
+            with self.subTest(result=result):
+                connection = self.connect(answers={"script.evaluate": result})
+                with self.assertRaises(Exception) as caught:  # before: returned as is, to callers that call .get on it
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_a_null_result_is_not_taken_for_the_until_event(self):
+        # Before: `"result": null` came back as None, what `command` returns when the `until` event came first, so a
+        # click with `until` read it as a dialog that opened. No such event comes here.
+        connection = self.connect(answers={"input.performActions": None})
+        mark = connection.mark()
+        with self.assertRaises(Exception) as caught:
+            connection.command("input.performActions", {}, timeout=1, until=("browsingContext.userPromptOpened", "t1", mark))
+        self.assert_refused(connection, caught.exception)
+        # A result that is absent stays an empty one, as before.
+        bare = {"type": "success"}
+        connection = self.connect(on_send=lambda socket, sent: socket.queue.put(json.dumps({**bare, "id": sent["id"]})))
+        self.assertEqual(connection.command("script.evaluate", {}, timeout=1), {})
+        self.assertIs(connection.refused, False)
 
 
 class FormsDropWhenCancelledTest(Home):
@@ -9255,7 +9319,9 @@ class BidiDropTest(unittest.TestCase):
     64 MiB limit, a masked frame, an unknown opcode, text that is not JSON or not UTF-8) while the engine may still run.
     Only the first is an engine quitting by itself, which the Bridge then gives the time a clean shutdown takes. A text
     that is JSON but not an object, an event whose method is not a string, or JSON nested deeper than the parser goes
-    (RecursionError, not a ValueError) is refused the same way (#1358)."""
+    (RecursionError, not a ValueError) is refused the same way (#1358), and so is an event whose params are not an
+    object, an error reply whose error or message is not a string, and a success reply whose result is not an object
+    (#1384)."""
 
     # Balanced, so only its depth is wrong; a million levels, far past the limit of any Python the tests run on.
     DEEP = b"[" * 1_000_000 + b"]" * 1_000_000
@@ -9326,6 +9392,16 @@ class BidiDropTest(unittest.TestCase):
             ("null", [frame(0x1, b"null")], False, True),
             ("an event whose method is not a string", [frame(0x1, b'{"type": "event", "method": []}')], False, True),
             ("nested past the parser's limit", [frame(0x1, self.DEEP)], False, True),
+            # A reply or an event of a shape the waits cannot use (#1384): before, it was kept, and failed later in the
+            # caller's thread outside BidiError, or was returned as is. Refused whether a command waits for it or not.
+            ("an event whose params are a list", [frame(0x1, b'{"type": "event", "method": "m", "params": []}')], False, True),
+            ("an event whose params are null", [frame(0x1, b'{"type": "event", "method": "m", "params": null}')], False, True),
+            ("an error reply whose error is not a string", [frame(0x1, b'{"type": "error", "id": 2, "error": 1}')], False, True),
+            ("an error reply whose message is a number", [frame(0x1, b'{"type": "error", "id": 2, "message": 1}')], False, True),
+            ("an error reply whose message is null", [frame(0x1, b'{"type": "error", "id": 2, "message": null}')], False, True),
+            ("an error reply whose message is a dict", [frame(0x1, b'{"type": "error", "id": 2, "message": {}}')], False, True),
+            ("a success reply whose result is a list", [frame(0x1, b'{"type": "success", "id": 2, "result": []}')], False, True),
+            ("a success reply whose result is null", [frame(0x1, b'{"type": "success", "id": 2, "result": null}')], False, True),
         ):
             with self.subTest(case):
                 connection = self.connect(frames, close=close)

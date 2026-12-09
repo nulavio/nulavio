@@ -121,18 +121,28 @@ function notePrivate() {
    hidden meanwhile; the welcome says it only when it lists the filter's row. A reading for an add-on event (`newer`)
    drops every reading that started before it, also one that ends first: that one may have seen uBlock Origin before
    it was disabled or removed (#945). A dropped reading ends only once a line is shown, so the page's own reading
-   (refresh(), then the summary, the ready mark and the welcome) never ends with the line unread (#977). */
+   (refresh(), then the summary, the ready mark and the welcome) never ends with the line unread (#977). The newest
+   event's reading is `eventReading` until its answer comes: the line it is about to show replaces the one shown now,
+   so the page's startup waits for it (filterSettled(), #985). */
 let factsRead = false;
 let filterReads = 0;
 let filterShown = 0;
 let lineShown;
 const firstLine = new Promise(resolve => (lineShown = resolve));
+let eventReading = null;
 async function readFilter(newer = false) {
   const read = ++filterReads;
+  let answered = null;
   if (newer) {
     filterShown = read;
+    eventReading = { read, answer: new Promise(resolve => (answered = resolve)) };
   }
   const [ublock, filter] = await Promise.all([extension(UBLOCK_ID), filtering()]);
+  // What follows is synchronous: whoever waits for this answer runs once its line is shown (or it is dropped).
+  answered?.();
+  if (eventReading?.read === read) {
+    eventReading = null;
+  }
   if (read < filterShown) {
     return firstLine;
   }
@@ -177,6 +187,31 @@ async function readFilter(newer = false) {
   }
 }
 
+/* The page's startup takes the line as an add-on event's reading leaves it: the summary, the ready mark and the
+   welcome's choice of rows wait for the newest such reading that is pending, and for one that comes meanwhile, so none
+   of them is drawn from a line that reading is about to replace (#985: uBlock Origin enabled, then disabled from
+   another window, while the new tab reads its facts). The wait is bounded: a wait ends after FILTER_WAIT ms, and a
+   reading it gave up on is not waited for again (the startup waits in several places), so one whose answer never comes
+   holds the startup once; the line then changes when it ends, as any later change does. */
+const FILTER_WAIT = 1000;
+async function filterSettled() {
+  if (!eventReading || eventReading.overdue) {
+    return;
+  }
+  let late = false;
+  let timer;
+  const bound = new Promise(resolve => (timer = setTimeout(() => {
+    late = true;
+    resolve();
+  }, FILTER_WAIT)));
+  while (eventReading && !eventReading.overdue) {
+    const waiting = eventReading;
+    await Promise.race([waiting.answer, bound]);
+    waiting.overdue = late;
+  }
+  clearTimeout(timer);
+}
+
 // A tab opened before the policy installed uBlock Origin (or while it is off) reads the line again when that changes.
 for (const event of ["onInstalled", "onEnabled", "onDisabled", "onUninstalled"]) {
   browser.management[event]?.addListener(info => {
@@ -207,6 +242,9 @@ async function refresh() {
   if (active.length) show("passwords", active.map(name => t("passwordsProvider", [name])).join(", "), "ok");
   else if (engineSaving) show("passwords", t("passwordsEngine"), "ok");
   else show("passwords", t("passwordsNone"), "warn");
+  // An add-on event's reading that came while these were read (or that dropped the page's own reading) is about to
+  // replace the line: whoever summarises after refresh() waits for it (#985).
+  await filterSettled();
 }
 
 /* One line of facts (UX4): what needs attention, by name, or that the protections are on. No
@@ -871,6 +909,9 @@ async function firstRun() {
     profile.protection === "unlocked" ? "bandProtectedShort" : profile.protection === "plain" ? "bandUnprotected" : "bandProtectionUnknown";
   const fact = key => document.querySelector(`#status [data-status="${key}"]`);
   const factLine = key => `${fact(key).previousElementSibling.textContent}: ${fact(key).textContent}`;
+  // The filter's row is listed by the line as it is once no add-on event's reading is pending: an event that came
+  // while the first run's own state was read may be about to replace it (#985).
+  await filterSettled();
   document.getElementById("firstrun-facts").replaceChildren(
     // Tracking protection and HTTPS-Only are settings, read at once: listed as they are, also when one is off.
     // The content filter is installed in the first seconds of a new profile: listed here only once it is there,
@@ -1098,7 +1139,8 @@ showNulavioKeys().catch(e => console.error(e));
 // UX3G N1: paint once, in the final shape. The page stays invisible (pages.css)
 // until the first-run cards, the engine label and the "Você está em" line are
 // known, so nothing moves after the first frame; a slow API never holds it longer than 400 ms.
-const facts = Promise.allSettled([refresh(), showDns()]).then(() => {
+const facts = Promise.allSettled([refresh(), showDns()]).then(async () => {
+  await filterSettled(); // checked again once every fact is read: an event may have come while the DNS was read (#985)
   factsRead = true;
   summarise();
 });

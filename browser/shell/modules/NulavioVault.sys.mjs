@@ -51,6 +51,9 @@ const warning = answer => (WARNINGS.has(answer?.warning) ? answer.warning : null
 const KEYRING_LEFT = new Set(["keyring-clear-failed", "keyring-unavailable"]);
 const keyringLeft = answer => (KEYRING_LEFT.has(answer?.keyring_left) ? answer.keyring_left : null);
 const MAX_SECRET = 1024;
+// The code of a refusal of the window after an unlock (#1389), as the experiment passes codes on; anything else, or an
+// error with no code, is "unexpected".
+const REFUSAL_CODE = /^[a-z][a-z-]{0,63}$/;
 
 export class VaultError extends Error {
   constructor(code, message = code) {
@@ -145,6 +148,8 @@ class Vault {
   /**
    * Unlock with one method, then open the profile (with a held-back address, if any). `expected`: as for #path. The
    * held-back address goes only to the profile unlocked here: by the time the unlock is done, the id may name another.
+   * The helper's own refusals fail as before. A refusal of the window after the helper unlocked the profile does not:
+   * it is answered as `refused`, with no `opened`, so the page can say the profile was unlocked (#1389).
    */
   async unlock(profileId, method, secret = null, url = null, expected = null) {
     if (!METHODS.has(method)) {
@@ -162,10 +167,28 @@ class Vault {
     if (settled(answer) && answer.warning === "not-recorded") {
       note.warning = "not-recorded";
     }
-    if (url) {
-      return { opened: (await lazy.NulavioRouting.openIn(Number(profileId), url, path)).action, ...note };
+    return { ...(await this.#openAfterUnlock(profileId, url, path)), ...note };
+  }
+
+  /**
+   * The window after an unlock: the profile, with the held-back address if any (only to `expected`, #1105). Answers
+   * `{ opened }`, or `{ opened: null, refused }` with the code of the refusal (routing's openIn, switchTo(): the
+   * staging path's codes, "migrating", "locked", "invalid-profile", "not-found", "agent-window", ...), which is the
+   * window's and not the unlock's (#1389).
+   */
+  async #openAfterUnlock(profileId, url, expected) {
+    try {
+      const done = url
+        ? await lazy.NulavioRouting.openIn(Number(profileId), url, expected)
+        : await lazy.NulavioProfiles.switchTo(Number(profileId));
+      return { opened: done.action };
+    } catch (e) {
+      const coded = typeof e?.code === "string" && REFUSAL_CODE.test(e.code);
+      if (!coded) {
+        console.error(e); // as the experiment logs an error it passes on as "unexpected"
+      }
+      return { opened: null, refused: coded ? e.code : "unexpected" };
     }
-    return { opened: (await lazy.NulavioProfiles.switchTo(Number(profileId))).action, ...note };
   }
 
   async lock(profileId) {
@@ -299,12 +322,12 @@ class Vault {
     return answer;
   }
 
-  /** After an unlock with the phone: open the profile, with the held-back address if any (only to `expected`, #1105). */
+  /**
+   * After an unlock with the phone: open the profile, with the held-back address if any (only to `expected`, #1105).
+   * A refusal is answered as `refused`, as unlock() answers it (#1389): the page already knows the phone unlocked it.
+   */
   async phoneOpen(profileId, url = null, expected = null) {
-    if (url) {
-      return { opened: (await lazy.NulavioRouting.openIn(Number(profileId), url, expected)).action };
-    }
-    return { opened: (await lazy.NulavioProfiles.switchTo(Number(profileId))).action };
+    return this.#openAfterUnlock(profileId, url, expected);
   }
 
   /**

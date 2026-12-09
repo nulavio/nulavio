@@ -194,14 +194,9 @@ class NewTabHereTest(unittest.TestCase):
         self.shoot("help")
 
     def test_04_a_private_window_says_so(self):
-        handles = set(self.m.window_handles())
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        harness.open_private_window(self.m)
         try:
-            harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20)
             state = self.open()
             self.assertEqual(state["who"]["states"], ["private"])
             self.assertNotIn("null", state["who"]["text"])
