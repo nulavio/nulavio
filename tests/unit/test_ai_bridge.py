@@ -5550,6 +5550,116 @@ class OpenProfileTest(Home):
         entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
         self.assertEqual((entry["capability"], entry["reason"]), ("navigate", "denied"))
 
+    # #743 (OpenCodeReview's fourth round on #737): what a call already answered, and where its tab is, between two of
+    # its questions.
+    def test_a_permission_blocked_while_a_later_question_is_open_refuses_the_call(self):
+        # The person allowed a permission, and blocked it in Settings while the call's next question was open: the call
+        # went ahead with it. After every question, what the call already allowed is looked at again.
+        link = {"connected": True, "submits": True, "href": "https://mail.example/sent"}
+        cases = (
+            # A script: execute_js answered, cookies_storage open.
+            ("evaluate", {"execute_js": "ask", "cookies_storage": "ask"}, "cookies_storage", "execute_js", False),
+            # A submit button with a link: submit_forms answered, the link's navigate open.
+            ("click", {"submit_forms": "ask", "navigate": "ask"}, "navigate", "submit_forms", False),
+            # A script at a host that turns local while cookies_storage is open: local_resources is asked after it,
+            # and cookies_storage, answered, is blocked while that question is open.
+            ("evaluate", {"execute_js": "allow", "cookies_storage": "ask", "local_resources": "ask"},
+             "local_resources", "cookies_storage", True),
+        )  # fmt: skip
+        for tool, grants, open_, blocked, turns_local in cases:
+            with self.subTest(tool=tool, blocked=blocked):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer="once")
+                for capability, mode in grants.items():
+                    registry.grant(agent["id"], capability, mode)
+                state = {"local": False}
+
+                def meanwhile(agent_id=agent["id"], open_=open_, blocked=blocked, state=state, approver=approver,
+                              turns_local=turns_local):  # fmt: skip
+                    if approver.asked[-1][0] == "cookies_storage":
+                        state["local"] = turns_local
+                    if approver.asked[-1][0] == open_:
+                        registry.grant(agent_id, blocked, "block")
+
+                approver.meanwhile = meanwhile
+                with (
+                    mock.patch.object(policy, "_resolves_locally", side_effect=lambda host, s=state: s["local"]),
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=link),
+                ):
+                    result = bridge.call(tool, self.here_arguments(tool))
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(approver.asked[-1][0], open_)  # the question was asked, and nothing after it
+                self.assertFalse(self.ACTS & set(commands), commands)
+                self.read.assert_not_called()
+                self.assertIn(f"'{policy.CAPABILITIES[blocked]}' is blocked", result["content"][0]["text"])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["reason"], "grant")
+                self.assertIn(blocked, entry["capability"].split(","))
+
+    def test_a_yes_given_earlier_in_the_call_is_reused_after_a_later_question(self):
+        # I7: the look after a question refuses only what is blocked now. A yes given earlier in the call is not asked
+        # again, and a permission that turned to ask meanwhile does not stop the call.
+        for change in (None, "ask"):
+            with self.subTest(change=change):
+                agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="once")
+                registry.grant(agent["id"], "execute_js", "ask")
+                registry.grant(agent["id"], "cookies_storage", "ask")
+
+                def meanwhile(agent_id=agent["id"], change=change, approver=approver):
+                    if change and approver.asked[-1][0] == "cookies_storage":
+                        registry.grant(agent_id, "execute_js", change)
+
+                approver.meanwhile = meanwhile
+                result = bridge.call("evaluate", {"tab": "w1", "expression": "1"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual([c for c, _ in approver.asked], ["execute_js", "cookies_storage"])
+                self.read.assert_called_once()
+
+    def test_a_tabs_second_question_is_not_asked_after_it_moved(self):
+        # require_needs asked about the local network and then the signed-in session in a row. The tab went to a local
+        # address while the profile's question was open, and then to another site while local_resources was open: the
+        # session question named the page it had left, and its answer stayed. The tab is looked at between the two.
+        agent, bridge, approver, _target, commands = self.opened(level="assisted", answer="once")
+        registry.grant(agent["id"], "local_resources", "ask")
+        registry.grant(agent["id"], "read_pages", "allow")
+
+        def meanwhile():
+            if len(approver.asked) == 1:
+                self.tabs["w1"] = "http://192.168.1.5/"
+            elif approver.asked[-1][0] == "local_resources":
+                self.tabs["w1"] = "https://news.example/"
+
+        approver.meanwhile = meanwhile
+        result = bridge.call("page_read", {"tab": "w1"})
+        self.assertTrue(result["isError"], result)
+        self.assertIn("moved", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
+                                          ("local_resources", "http://192.168.1.5")])  # fmt: skip
+        self.read.assert_not_called()
+        self.assertFalse(self.ACTS & set(commands), commands)
+
+    def test_a_links_next_question_is_not_asked_after_the_tab_moved(self):
+        # require_url asked a link's questions in a row (navigate, what its address needs, the signed-in session in a
+        # profile), and only then looked at the tab the link is in. The tab moved while navigate was open.
+        for href, then in (("https://docs.example/x", "authenticated_sessions"), ("http://192.168.1.9/x", "local_resources")):
+            with self.subTest(then=then):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer="once")
+                for capability in ("navigate", "authenticated_sessions", "local_resources"):
+                    registry.grant(agent["id"], capability, "ask")
+                self.move_on(approver, "navigate", "https://news.example/")
+                info = {"connected": True, "href": href}
+                with (
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=info),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("the tab moved to another site while waiting for approval", result["content"][0]["text"])
+                self.assertEqual([c for c, _ in approver.asked], ["authenticated_sessions", "navigate"])
+                self.assertNotIn("input.performActions", commands)
+
 
 class LocalRequestsTest(Home):
     """R29 (LESIS 83a648d8): an agent without local_resources has every request of its engines held, and one
