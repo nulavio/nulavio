@@ -416,8 +416,9 @@ class Container:
         user's, not a link, and at most 0700. A broader mode (a backup put back by hand) is made 0700 first, through
         the handle on the folder that was checked. The one check for every caller: the key file is read
         (load_vault), the state lock taken (_state_lock: mount, a change to the unlock methods, a new key) and the
-        phone request's record written (phone_session._request_lock) only after it. Missing, there is nothing to
-        check: what was to be opened in it is not found. Otherwise UnsafeVaultPath ("storage-failed").
+        phone request's record looked for (phone_session.request_record: kept outside P.vault, named after its
+        resolved path, #844) only after it. Missing, there is nothing to check: what was to be opened in it is not
+        found. Otherwise UnsafeVaultPath ("storage-failed").
 
         What it does not do: hold the folder for the caller, who goes on by its path. Only a process of the user's
         could put a link there in between, and that is out of the threat model (TB6).

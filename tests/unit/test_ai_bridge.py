@@ -1409,6 +1409,21 @@ class AuditTest(Home):
         self.assertLess(steps.index("inspect"), steps.index(self.INPUT))
         self.assertEqual(steps.count("send"), 1)
 
+    def test_a_permission_blocked_while_a_forms_question_is_open_sends_nothing(self):
+        # #743: the click was done and its form held; interact, allowed for the click, was blocked in Settings while
+        # submit_forms was asked. The form is not sent but dropped, and the refusal says the click was done.
+        approver = Approve("once")
+        bridge, steps = self.acting("assisted", approver, held=[0, 1])
+        approver.meanwhile = lambda: registry.grant(bridge.agent_id, "interact", "block")
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertIn(f"'{policy.CAPABILITIES['interact']}' is blocked", result["content"][0]["text"])
+        self.assertIn("The click was done; the form the page then tried to send was not sent.", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual((steps.count(self.INPUT), steps[-1], "send" in steps), (1, "drop", False))
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["decision"], entry["reason"]), ("deny", "grant"))
+
     def test_a_form_the_page_sent_later_is_settled_before_the_next_action(self):
         # A timer, or the answer to a dialog, sent it after the call returned: it is still held.
         bridge, steps = self.acting("assisted", registry.Approver(), held=[2])
@@ -5557,6 +5572,252 @@ class OpenProfileTest(Home):
         self.assertEqual(approver.asked, [("navigate", "https://mail.example")])
         entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
         self.assertEqual((entry["capability"], entry["reason"]), ("navigate", "denied"))
+
+    # #743 (OpenCodeReview's fourth round on #737): what a call already answered, and where its tab is, between two of
+    # its questions.
+    def test_a_permission_blocked_while_a_later_question_is_open_refuses_the_call(self):
+        # The person allowed a permission, and blocked it in Settings while the call's next question was open: the call
+        # went ahead with it. After every question, what the call already allowed is looked at again.
+        link = {"connected": True, "submits": True, "href": "https://mail.example/sent"}
+        cases = (
+            # A script: execute_js answered, cookies_storage open.
+            ("evaluate", {"execute_js": "ask", "cookies_storage": "ask"}, "cookies_storage", "execute_js", False),
+            # A submit button with a link: submit_forms answered, the link's navigate open.
+            ("click", {"submit_forms": "ask", "navigate": "ask"}, "navigate", "submit_forms", False),
+            # A script at a host that turns local while cookies_storage is open: local_resources is asked after it,
+            # and cookies_storage, answered, is blocked while that question is open.
+            ("evaluate", {"execute_js": "allow", "cookies_storage": "ask", "local_resources": "ask"},
+             "local_resources", "cookies_storage", True),
+        )  # fmt: skip
+        # Blocked in Settings, or the grant taken away (cookies_storage goes back to Autonomous's block); after an
+        # answer "once" or "until the agent disconnects", which the block replaces (registry.grant).
+        changes = (("block", "grant"), ("withdrawn", "preset:autonomous"))
+        for (tool, grants, open_, blocked, turns_local), (change, reason), answer in itertools.product(
+            cases, changes, ("once", "session")
+        ):
+            if change == "withdrawn" and blocked != "cookies_storage":
+                continue  # the other presets ask: taking their grant away does not block them
+            with self.subTest(tool=tool, blocked=blocked, change=change, answer=answer):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer=answer)
+                for capability, mode in grants.items():
+                    registry.grant(agent["id"], capability, mode)
+                state = {"local": False}
+
+                def meanwhile(agent_id=agent["id"], open_=open_, blocked=blocked, state=state, approver=approver,
+                              turns_local=turns_local, change=change):  # fmt: skip
+                    if approver.asked[-1][0] == "cookies_storage":
+                        state["local"] = turns_local
+                    if approver.asked[-1][0] == open_:
+                        if change == "block":
+                            registry.grant(agent_id, blocked, "block")
+                        else:
+                            registry.clear_grant(agent_id, blocked)
+
+                approver.meanwhile = meanwhile
+                with (
+                    mock.patch.object(policy, "_resolves_locally", side_effect=lambda host, s=state: s["local"]),
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=link),
+                ):
+                    result = bridge.call(tool, self.here_arguments(tool))
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(approver.asked[-1][0], open_)  # the question was asked, and nothing after it
+                self.assertFalse(self.ACTS & set(commands), commands)
+                self.read.assert_not_called()
+                self.assertIn(f"'{policy.CAPABILITIES[blocked]}' is blocked", result["content"][0]["text"])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["reason"], reason)
+                self.assertIn(blocked, entry["capability"].split(","))
+        # The page's site taken off the agent's list while the link's navigate question, for another of its sites, is
+        # open: submit_forms was allowed at a site the agent may no longer use, and navigate's own answer, for the
+        # link's site, does not see it.
+        for answer in ("once", "session"):
+            with self.subTest(tool="click", change="site removed", answer=answer):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer=answer)
+                registry.set_domains(agent["id"], ["mail.example", "docs.example"])
+                for capability in ("submit_forms", "navigate"):
+                    registry.grant(agent["id"], capability, "ask")
+
+                def removed(agent_id=agent["id"], approver=approver):
+                    if approver.asked[-1][0] == "navigate":
+                        registry.set_domains(agent_id, ["docs.example"])
+
+                approver.meanwhile = removed
+                info = {"connected": True, "submits": True, "href": "https://docs.example/sent"}
+                with (
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=info),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertTrue(result["isError"], result)
+                self.assertEqual([c for c, _ in approver.asked], ["submit_forms", "navigate"])
+                self.assertEqual(approver.asked[-1], ("navigate", "https://docs.example"))
+                self.assertFalse(self.ACTS & set(commands), commands)
+                self.assertIn("outside the sites this agent may use", result["content"][0]["text"])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["reason"], "out-of-scope")
+                self.assertIn("submit_forms", entry["capability"].split(","))
+
+    def test_a_yes_given_earlier_in_the_call_is_reused_after_a_later_question(self):
+        # I7: the look after a question refuses only what is blocked now. A yes given earlier in the call is not asked
+        # again, and a permission that turned to ask meanwhile does not stop the call.
+        # (execute_js as it starts, what it is set to while cookies_storage is asked, the questions asked)
+        for start, change, asked in (("ask", None, ["execute_js", "cookies_storage"]),
+                                     ("allow", "ask", ["cookies_storage"])):  # fmt: skip
+            with self.subTest(start=start, change=change):
+                agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="once")
+                registry.grant(agent["id"], "execute_js", start)
+                registry.grant(agent["id"], "cookies_storage", "ask")
+
+                def meanwhile(agent_id=agent["id"], change=change, approver=approver):
+                    if change and approver.asked[-1][0] == "cookies_storage":
+                        registry.grant(agent_id, "execute_js", change)
+
+                approver.meanwhile = meanwhile
+                result = bridge.call("evaluate", {"tab": "w1", "expression": "1"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual([c for c, _ in approver.asked], asked)
+                self.read.assert_called_once()
+
+    def test_a_tabs_second_question_is_not_asked_after_it_moved(self):
+        # require_needs asked about the local network and then the signed-in session in a row. The tab went to a local
+        # address while the profile's question was open, and then to another site while local_resources was open: the
+        # session question named the page it had left, and its answer stayed. The tab is looked at between the two.
+        agent, bridge, approver, _target, commands = self.opened(level="assisted", answer="once")
+        registry.grant(agent["id"], "local_resources", "ask")
+        registry.grant(agent["id"], "read_pages", "allow")
+
+        def meanwhile():
+            if len(approver.asked) == 1:
+                self.tabs["w1"] = "http://192.168.1.5/"
+            elif approver.asked[-1][0] == "local_resources":
+                self.tabs["w1"] = "https://news.example/"
+
+        approver.meanwhile = meanwhile
+        result = bridge.call("page_read", {"tab": "w1"})
+        self.assertTrue(result["isError"], result)
+        self.assertIn("moved", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
+                                          ("local_resources", "http://192.168.1.5")])  # fmt: skip
+        self.read.assert_not_called()
+        self.assertFalse(self.ACTS & set(commands), commands)
+
+    def test_a_links_next_question_is_not_asked_after_the_tab_moved(self):
+        # require_url asked a link's questions in a row (navigate, what its address needs, the signed-in session in a
+        # profile), and only then looked at the tab the link is in. The tab moved while navigate was open.
+        for href, then in (("https://docs.example/x", "authenticated_sessions"), ("http://192.168.1.9/x", "local_resources")):
+            with self.subTest(then=then):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer="once")
+                for capability in ("navigate", "authenticated_sessions", "local_resources"):
+                    registry.grant(agent["id"], capability, "ask")
+                self.move_on(approver, "navigate", "https://news.example/")
+                info = {"connected": True, "href": href}
+                with (
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=info),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("the tab moved to another site while waiting for approval", result["content"][0]["text"])
+                self.assertEqual([c for c, _ in approver.asked], ["authenticated_sessions", "navigate"])
+                self.assertNotIn("input.performActions", commands)
+
+    def test_where_a_navigation_ended_is_not_asked_about_after_the_tab_left_it(self):
+        # _arrived asked what the address a redirect ended at needs in a row: the local network and then the signed-in
+        # session in a profile's tab. The tab moved on while local_resources was open, and the session question named
+        # the page it had left; an answer "until the agent disconnects" was stored for it. The tab is now read again
+        # after each question: nothing more is asked about the page it left, and the result does not describe it, nor
+        # the page it came back to (it was not asked about in full).
+        # (tab_new enters its new tab where the navigation ended, so the session there is asked before the rest.)
+        local = "http://192.168.1.5/"
+        real_url_of = tools.Bridge._url_of
+        for answer, back in itertools.product(("once", "session"), (False, True)):
+            with self.subTest(answer=answer, comes_back=back):
+                agent, bridge, approver, _target, _commands = self.opened(answer=answer)
+                registry.grant(agent["id"], "local_resources", "ask")
+                self.redirects["https://mail.example/x"] = local
+                self.move_on(approver, "local_resources", "https://news.example/")
+
+                def url_of(bridge, tab, cancel, back=back, **kwargs):
+                    url = real_url_of(bridge, tab, cancel, **kwargs)
+                    if back and url == "https://news.example/":
+                        self.tabs[tab] = local  # read once there, and then it is back where it was asked about
+                    return url
+
+                with (
+                    mock.patch.object(tools.Bridge, "_url_of", url_of),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", return_value=False) as settle,
+                ):
+                    result = bridge.call("navigate", {"tab": "w1", "url": "https://mail.example/x"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(approver.asked[-1], ("local_resources", "http://192.168.1.5"))
+                self.assertNotIn(("authenticated_sessions", "http://192.168.1.5"), approver.asked)
+                settle.assert_not_called()  # the forms of a page it left are not settled there
+                where = result["structuredContent"]
+                self.assertEqual((where["url"], where["title"]), (None, None))
+                self.assertIn("authenticated_sessions", where.get("needs_permission", []))
+                self.assertNotIn("192.168.1.5", json.dumps(result))
+                self.assertNotIn("news.example", json.dumps(result))
+                self.assertNotIn("Inbox", json.dumps(result))
+        # tab_new, which asks the session question entering its tab first: local_resources is still the last question,
+        # and where the tab went meanwhile is not described.
+        with self.subTest(tool="tab_new"):
+            agent, bridge, approver, _target, _commands = self.opened(answer="once")
+            registry.grant(agent["id"], "local_resources", "ask")
+            self.redirects["https://mail.example/x"] = local
+
+            def moves(approver=approver):
+                if approver.asked[-1][0] == "local_resources":
+                    self.tabs["w2"] = "https://news.example/"  # the new tab (move_on moves w1)
+
+            approver.meanwhile = moves
+            with (
+                mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                mock.patch.object(tools.Bridge, "_forms_settle", return_value=False) as settle,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/x"})
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(approver.asked[-1], ("local_resources", "http://192.168.1.5"))
+            settle.assert_not_called()
+            where = result["structuredContent"]
+            self.assertEqual((where["tab"], where["url"], where["title"]), ("w2", None, None))
+            self.assertIn("authenticated_sessions", where.get("needs_permission", []))
+            self.assertNotIn("192.168.1.5", json.dumps(result))
+            self.assertNotIn("news.example", json.dumps(result))
+
+    def test_where_a_click_took_the_tab_is_not_asked_about_after_it_left(self):
+        # _forms_settle asked what the address a click took the tab to needs, before its form, in a row: the local
+        # network and then the signed-in session in a profile's tab. The tab moved on while local_resources was open:
+        # the session question named the page it had left, and its form was then asked about too. Now nothing more is
+        # asked about the page it left, and nothing of it is sent.
+        for answer in ("once", "session"):
+            with self.subTest(answer=answer):
+                agent, bridge, approver, _target, _commands = self.opened(answer=answer)
+                registry.grant(agent["id"], "local_resources", "ask")
+                self.click_goes = "http://192.168.1.5/"
+                self.move_on(approver, "local_resources", "https://news.example/")
+                with (
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value={"connected": True}),
+                    mock.patch.object(tools.Bridge, "_settle", return_value=True),
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_forms_where", return_value=["realm-1"]),
+                    mock.patch.object(tools.Bridge, "_in_realms") as in_realms,
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
+                                                  ("local_resources", "http://192.168.1.5")])  # fmt: skip
+                in_realms.assert_not_called()  # nothing of that page is sent or dropped: its forms stay held
+                where = result["structuredContent"]
+                self.assertEqual((where["url"], where.get("needs_permission")), (None, ["authenticated_sessions"]))
+                self.assertNotIn("192.168.1.5", json.dumps(result))
+                self.assertNotIn("news.example", json.dumps(result))
 
 
 class LocalRequestsTest(Home):
