@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -740,8 +741,14 @@ class UnreadableProcessTest(unittest.TestCase):
             return verdict
 
         self.session.attribution = execs_after_the_first_look
-        with self.assertRaisesRegex(RuntimeError, rf"left processes \[{pid}\] and still mounted \[\]"):
+        with self.assertRaisesRegex(RuntimeError, r"left processes \[[\d, ]*\] and still mounted \[\]") as raised:
             self.session.cleanup()
+        # The helper is among those left, not the only one: a process of this user that is not dumpable and started
+        # after the session, another test run's helper on the same machine, is one that might be the session's too
+        # (#1399). Any other one left is not the session's.
+        left = [int(each) for each in re.findall(r"\d+", re.search(r"left processes \[([\d, ]*)\]", str(raised.exception))[1])]
+        self.assertIn(pid, left)
+        self.assertEqual([each for each in left if each != pid and self.session.is_session_process(each)], [])
         self.assertTrue(readable(), "the case is not made: the helper still runs the first program")
         self.assertTrue(self.session.tmp.exists(), "the folder was removed while one of the session's processes ran")
         self.assertFalse(self.ended(pid))
