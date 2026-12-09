@@ -6210,11 +6210,12 @@ class InterruptedMigrationTest(StorageCase):
 
     def test_a_link_at_the_profiles_folder_to_a_mounted_folder_is_refused_before_the_undo(self):
         # #1189: the mount table names the folder a link at P leads to (_mounts_at_mountpoint resolves P). A gocryptfs
-        # volume mounted there from P.vault/cipher was taken for the protection's own, and the undo unmounted it through
-        # the link. A link at P is no protection's: what is mounted where it leads is refused ("storage-failed", the
-        # refusal of another file system at P), so a lock request does not go on past it to unmount it through the
-        # link either. Nothing is unmounted, P.vault, the staged folder, the link and the folder it leads to stay as
-        # they were. A real mount at P, a file bind-mounted there included, is still refused as another file system.
+        # volume mounted there from P.vault/cipher was taken for the protection's own, and the undo tried to unmount it
+        # at P (fusermount looks up P itself in the mount table, so it refused: "busy" after 15 s). A link at P is no
+        # protection's: what is mounted where it leads is refused at once ("storage-failed", the refusal of another
+        # file system at P), so a lock request does not go on past it to try that unmount either. No unmount is tried;
+        # P.vault, the staged folder, the link and the folder it leads to stay as they were. A real mount at P, a file
+        # bind-mounted there included, is still refused as another file system.
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
         box, staging = storage.Container(path), self.staging(path)

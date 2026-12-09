@@ -1535,10 +1535,12 @@ def _protection_volume(container: Container, *, strict: bool = False) -> bool:
 
     A link at P is never what a protection leaves (encrypt_existing() refuses one, #1068 review), and the mount table
     names the folder it leads to, as _mounts_at_mountpoint() resolves P: a volume mounted there was taken for the
-    protection's own when its source was P.vault/cipher, and the undo unmounted it through the link (#1189). So P is
-    read with lstat before the table is: with a link there, nothing mounted where it leads is the protection's. With
-    anything mounted there, this refuses ("storage-failed"), as for another file system at P, which a lock request
-    and the watcher do not go on past: past "profile-folder-refused" they would unmount it through the link. With
+    protection's own when its source was P.vault/cipher, and the undo tried to unmount it at P (#1189). fusermount
+    looks up P itself in the mount table, not where the link leads, so that failed ("busy", after the wait and the
+    detach) with nothing unmounted. So P is read with lstat before the table is: with a link there, nothing mounted
+    where it leads is the protection's. With anything mounted there, this refuses at once ("storage-failed"), as
+    for another file system at P, which a lock request and the watcher do not go on past: past
+    "profile-folder-refused" they would try to unmount it through the link, for that wait too. With
     nothing mounted there, False: the caller refuses the link itself ("profile-folder-refused", #1192) once the
     engine's lock is read, as before. Only a link: a real mount at P (a folder, or a file bind-mounted there) is read
     from the table as before. A P that cannot be looked up is read from the table as before too (ENOTCONN at the
