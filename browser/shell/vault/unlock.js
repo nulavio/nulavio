@@ -79,23 +79,37 @@ function closeSoon() {
 // way, and stays until it is closed so that can be read.
 const SETTLED = { finished: "vaultRecoveryFinished", undone: "vaultRecoveryUndone", unsettled: "vaultRecoveryUnsettled", unknown: "vaultRecoveryUnknown" };
 
-async function unlocked(settled, warning) {
+/** The words for what the unlock settled, or "" when it settled nothing. */
+function settledWords(settled, warning) {
   const note = SETTLED[settled];
+  if (!note) {
+    return "";
+  }
+  const unrecorded = warning === "not-recorded" ? ` ${t("err_not_recorded")}` : "";
+  return ` ${t(note)}${unrecorded}`;
+}
+
+async function unlocked(settled, warning) {
+  const note = settledWords(settled, warning);
   if (note) {
-    const unrecorded = warning === "not-recorded" ? ` ${t("err_not_recorded")}` : "";
-    setState("unlocked", `${t("vaultUnlocked", [profile.name])} ${t(note)}${unrecorded}`, "warn");
+    setState("unlocked", `${t("vaultUnlocked", [profile.name])}${note}`, "warn");
     return;
   }
   setState("unlocked", t("vaultUnlocked", [profile.name]), "ok");
   closeSoon();
 }
 
+/* The unlock worked and the window after it was refused (#1389): the Vault answers that refusal (`refused`) instead
+   of failing, so the page does not say it as a failed unlock. showFailure() says it, with what the unlock settled. */
+const afterUnlock = ({ refused, settled, warning }) =>
+  Object.assign(new Error(refused), { unlocked: { settled, warning } });
+
 async function attempt(method, secret = null) {
   setState("unlocking", t("vaultUnlocking"), "progress");
   busy(true);
+  let result;
   try {
-    const result = await vault.unlock(profileId, method, secret ?? undefined, url?.href, profilePath);
-    await unlocked(result.settled, result.warning);
+    result = await vault.unlock(profileId, method, secret ?? undefined, url?.href, profilePath);
   } catch (e) {
     busy(false);
     const code = String(e?.message ?? e);
@@ -115,7 +129,14 @@ async function attempt(method, secret = null) {
     } else {
       await showFailure(e);
     }
+    return;
   }
+  if (result.refused) {
+    busy(false); // no field is marked: the secret was right
+    await showFailure(afterUnlock(result));
+    return;
+  }
+  await unlocked(result.settled, result.warning);
 }
 
 // -- unlock with the phone (Nulavio Companion, S11) ------------------------------------------
@@ -152,7 +173,11 @@ async function phonePoll() {
     }
   } else if (status.state === "unlocked") {
     showPhone(false);
-    await vault.phoneOpen(profileId, url?.href, profilePath);
+    const opened = await vault.phoneOpen(profileId, url?.href, profilePath);
+    if (opened.refused) {
+      await showFailure(afterUnlock({ ...status, refused: opened.refused }));
+      return;
+    }
     await unlocked(status.settled, status.warning);
   } else if (PHONE_ENDINGS[status.state] || status.state === "failed") {
     showPhone(false);
@@ -224,19 +249,7 @@ async function render() {
     byId("url").hidden = false;
   }
   if (!profile.encrypted || !profile.locked) {
-    byId("headline").textContent = t("vaultNotLockedHeadline", [profile.name]);
-    byId("explain").textContent = t("vaultNotLocked");
-    // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043),
-    // with the code of an entry refused at the staging path (#1186; the recovery guide is offered for it),
-    // and with "locked" for a profile locked since this was shown, whose methods the page then shows (#1062).
-    const open = () =>
-      (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId)).then(
-        closeSoon,
-        e => showFailure(e)
-      );
-    byId("alternatives").replaceChildren(
-      h("button", { class: "button button--primary", type: "button", text: t("vaultOpenProfile", [profile.name]), onclick: open })
-    );
+    notLocked();
     setState("not-locked");
     return;
   }
@@ -266,6 +279,28 @@ async function render() {
   }
   setState("idle");
   (kinds.has("password") ? byId("password") : byId("use-phone") ?? byId("use-keyring"))?.focus();
+}
+
+/* The profile is not locked: its "Open" button, and no field for a secret. On load nothing else is shown; read again
+   after an unlock whose window was refused (#1389), the forms and the phone's panel shown for the unlock go. */
+function notLocked() {
+  byId("headline").textContent = t("vaultNotLockedHeadline", [profile.name]);
+  byId("explain").textContent = t("vaultNotLocked");
+  for (const id of ["password-form", "recovery-form", "phone-panel"]) {
+    byId(id).hidden = true;
+  }
+  // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043),
+  // with the code of an entry refused at the staging path (#1186; the recovery guide is offered for it),
+  // and with "locked" for a profile locked since this was shown, whose methods the page then shows (#1062).
+  const open = () =>
+    (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId)).then(
+      closeSoon,
+      e => showFailure(e)
+    );
+  byId("alternatives").replaceChildren(
+    h("button", { class: "button button--primary", type: "button", text: t("vaultOpenProfile", [profile.name]), onclick: open })
+  );
+  byId("alternatives").hidden = false;
 }
 
 byId("password-form").addEventListener("submit", event => {
@@ -302,8 +337,33 @@ const isRefused = e => String(e?.message ?? e) === "invalid-profile";
     the profile was refused for is read again the same way, so a profile that is gone leaves no "Open" to retry. A send
     refused as "locked" is read again too: the page shows the locked state with its unlock methods, as it does on load,
     without a reload (#1062). The refusal is said unless it was the Open button's and the profile now reads as locked,
-    which the page then shows: after an unlock (the profile locked again before it opened), it is said. */
+    which the page then shows: after an unlock (the profile locked again before it opened), it is said. Any other
+    refusal of the window after an unlock (`unlocked` on the error, #1389) is said after the words that the profile is
+    unlocked, once it is read again and does not read as locked. */
 async function showFailure(e, state = "error") {
+  if (e?.unlocked && !isLocked(e) && !isGone(e) && !isRefused(e)) {
+    // #1389: unlocked, then its window was refused. Read again: a profile that reads as not locked (or that cannot be
+    // read now, which the helper's unlock just reported unlocked) is shown as such, with its Open button and no field
+    // for a secret, and the page says it is unlocked before the refusal. One that reads as locked again says only
+    // the refusal, as the locked one does above.
+    const failed = await render().then(
+      () => null,
+      again => again
+    );
+    if (failed && isGone(failed)) {
+      unreadable(failed);
+      return;
+    }
+    if (failed) {
+      notLocked();
+    } else if (profile.encrypted && profile.locked) {
+      setState(state, errorText(e), "error", e);
+      return;
+    }
+    const lead = t("vaultUnlockedNotOpened", [profile.name]);
+    setState(state, `${lead} ${errorText(e)}${settledWords(e.unlocked.settled, e.unlocked.warning)}`, "error", e);
+    return;
+  }
   if (isLocked(e)) {
     // Shown with its Open button: an unlock and its open (attempt(), the phone) end here too, and say it.
     const opening = !profile.encrypted || !profile.locked;

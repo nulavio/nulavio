@@ -2020,6 +2020,22 @@ class PendingButtonLookTest(unittest.TestCase):
         self.assertIn("opacity: 1;", rule.group(2))
 
 
+def run_unlock_page_driver() -> dict:
+    """The unlock page under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs): every case's result."""
+    driver = ROOT / "tests" / "lib" / "vault_unlock_page_driver.mjs"
+    with tempfile.TemporaryDirectory() as tmp:
+        # A copy in a package that says its files are ES modules, as LookalikeContinueFocusTest's is.
+        root = Path(tmp)
+        (root / "package.json").write_text('{"type": "module"}\n')
+        for part in ("vault", "lib"):
+            shutil.copytree(SHELL / part, root / part)
+        (root / "modules").mkdir()
+        shutil.copy2(SHELL / "modules" / "NulavioAvatars.sys.mjs", root / "modules")  # ui.js imports it
+        page = root / "vault" / "unlock.js"
+        done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
+    return json.loads(done.stdout)
+
+
 @requires_node
 class VaultUnlockPhoneStartTest(unittest.TestCase):
     """#844: "Use phone" on a locked profile's unlock page, pressed again while the first start is pending. Each start
@@ -2029,18 +2045,7 @@ class VaultUnlockPhoneStartTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        driver = ROOT / "tests" / "lib" / "vault_unlock_page_driver.mjs"
-        with tempfile.TemporaryDirectory() as tmp:
-            # A copy in a package that says its files are ES modules, as LookalikeContinueFocusTest's is.
-            root = Path(tmp)
-            (root / "package.json").write_text('{"type": "module"}\n')
-            for part in ("vault", "lib"):
-                shutil.copytree(SHELL / part, root / part)
-            (root / "modules").mkdir()
-            shutil.copy2(SHELL / "modules" / "NulavioAvatars.sys.mjs", root / "modules")  # ui.js imports it
-            page = root / "vault" / "unlock.js"
-            done = subprocess.run(["node", str(driver), str(page)], capture_output=True, text=True, timeout=60, check=True)
-        cls.out = json.loads(done.stdout)
+        cls.out = run_unlock_page_driver()
 
     def test_a_second_press_while_a_start_is_pending_starts_nothing(self):
         case = self.out["double_click"]
@@ -2054,6 +2059,72 @@ class VaultUnlockPhoneStartTest(unittest.TestCase):
         case = self.out["failed_then_again"]
         self.assertEqual(case["failed"], {"aria": None, "level": "error"})
         self.assertEqual((case["starts"], case["qr"], case["timers"]), (2, ["code-2"], 1), case)
+
+
+@requires_node
+class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
+    """#1389: after a right password or the phone's approval, the window that follows was refused (routing's openIn,
+    switchTo(): a refusal at the staging path, "migrating", an agent's window...). The page said only the refusal, as
+    if the unlock had failed, and kept the fields for a secret of a profile now unlocked. The Vault answers that refusal
+    now (`refused`), and the page says the profile is unlocked, then why its window was not opened; it reads the profile
+    again, so the fields go, its Open button is there, and the recovery guide is offered for the staging path's codes.
+    Run under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs)."""
+
+    GUIDED = ("staging_refused", "staging_unproven", "profile_folder_refused", "status_refused", "phone_staging_unproven")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = run_unlock_page_driver()["after_unlock"]
+
+    def test_the_page_says_the_profile_is_unlocked_and_why_its_window_was_not_opened(self):
+        for name, code in (
+            ("staging_refused", "staging_refused"),
+            ("staging_unproven", "staging_unproven"),
+            ("profile_folder_refused", "profile_folder_refused"),
+            ("migrating", "migrating"),
+            ("agent_window", "agent_window"),
+            ("status_refused", "staging_refused"),
+            ("phone_staging_unproven", "staging_unproven"),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["status"], f"vaultUnlockedNotOpened Cofre err_{code}", case)
+                self.assertEqual((case["state"], case["level"]), ("error", "error"), case)
+                # Shown as unlocked: no field for a secret, none marked as refused, its Open button.
+                self.assertEqual(case["headline"], "vaultNotLockedHeadline Cofre", case)
+                self.assertEqual((case["forms"], case["invalid"]), ([], []), case)
+                self.assertEqual(case["alternatives"], ["vaultOpenProfile Cofre"], case)
+                self.assertEqual(case["guide"], name in self.GUIDED, case)
+
+    def test_what_the_unlock_settled_is_still_said(self):
+        self.assertEqual(
+            self.cases["settled"]["status"], "vaultUnlockedNotOpened Cofre err_migrating vaultRecoveryUndone err_not_recorded"
+        )
+        phone = self.cases["phone_migrating"]["status"]
+        self.assertEqual(phone, "vaultUnlockedNotOpened Cofre err_migrating vaultRecoveryFinished")
+
+    def test_a_profile_that_reads_as_locked_again_is_not_said_to_be_unlocked(self):
+        case = self.cases["relocked"]
+        self.assertEqual((case["status"], case["headline"]), ("err_migrating", "vaultLockedHeadline"), case)
+        self.assertEqual(case["forms"], ["password-form"], case)
+        case = self.cases["gone"]
+        self.assertEqual((case["status"], case["headline"], case["forms"]), ("vaultGone", "vaultGoneHeadline", []), case)
+
+    def test_an_opened_window_and_a_failed_unlock_are_said_as_before(self):
+        for name in ("opened", "phone_opened"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["state"], case["status"], case["level"]), ("unlocked", "vaultUnlocked Cofre", "ok"), case)
+        case = self.cases["wrong_password"]
+        shown = (case["status"], case["invalid"], case["forms"])
+        self.assertEqual(shown, ("vaultWrongPassword", ["password"], ["password-form"]), case)
+
+    def test_its_words_exist_in_both_languages(self):
+        for name in ("en", "pt_BR"):
+            with self.subTest(locale=name):
+                entry = locale(name)["vaultUnlockedNotOpened"]
+                self.assertEqual(set(entry["placeholders"]), {"profile"})
+                self.assertIn("$PROFILE$", entry["message"])
 
 
 @requires_node
