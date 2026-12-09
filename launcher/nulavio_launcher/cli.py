@@ -143,7 +143,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         try:
             # Open only with a gocryptfs volume alone at P, by the mount table's type field, from one read of it
             # (#984): the engine is never started on another file system mounted there (SSHFS, say), alone or over the
-            # volume. A strict read, as the last look's: a mount table that cannot be read (ENOMEM) is not taken for a
+            # volume, nor on another encrypted folder's volume alone there (its source is not P.vault/cipher, #1438).
+            # A strict read, as the last look's: a mount table that cannot be read (ENOMEM) is not taken for a
             # locked profile, and a P that cannot be resolved (EACCES, ENOENT, a link loop) is not looked up as given
             # nor a traceback (#1050).
             gocryptfs, other = box.mount_kinds(strict=True)

@@ -30,6 +30,10 @@
                data-i18n-attr="placeholder:searchPlaceholder">
         <button class="button button--primary" type="submit" data-i18n="searchButton">Search</button>
       </form>
+      <!-- #934: where the searches of an engine that is not a curated provider go, on a line of its own under the field
+           (a placeholder can be cut and goes away once something is typed). Tied to the field by newtab.js while shown. -->
+      <p class="search__to" id="search-to" hidden></p>
+      <p class="form-error search__error" id="search-error" role="alert"></p>
       <p class="hero__hint"><span data-i18n="searchHint">or use the address bar</span> <kbd>Ctrl</kbd> <kbd>L</kbd>
         <a class="hero__link" id="search-settings" href="../settings/settings.html#search" data-settings="search" hidden data-i18n="searchSettingsLink">Search settings</a></p>
     </header>
@@ -294,6 +298,9 @@
         <span class="here__routes" id="here-routes" hidden></span>
         <a class="here__settings" id="open-settings" href="../settings/settings.html" data-settings="" hidden data-i18n="settingsOpen"></a>
       </p>
+      <!-- The first run's line that uBlock Origin runs in private windows too, said here after the first run, whichever
+           way the person left it, until it has been on screen once (#1369, notePrivate()). -->
+      <p class="hint" id="here-filter-private" data-i18n="firstrunFilterPrivate" hidden></p>
       <p class="visually-hidden" id="filter-now" role="status"></p>
       <details class="more here__details" id="here-details">
         <summary data-i18n="newtabDetails">Details</summary>

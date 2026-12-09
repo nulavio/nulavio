@@ -56,6 +56,8 @@ this.nulavioSearch = class extends ExtensionAPI {
     return {
       nulavioSearch: {
         state: call(() => search.state()),
+        // #934: the new tab's search, to the engine it shows; the tab and the principal are the calling page's own.
+        search: call(shown => search.search(shown, { browser: context.xulBrowser, principal: context.principal })),
         onChanged: new ExtensionCommon.EventManager({
           context,
           name: "nulavioSearch.onChanged",

@@ -66,9 +66,11 @@ browser.nulavioProfiles (experiment API, built-in Shell only; logic in browser/s
   options() -> {templates: [{id, avatar, color}], colors, avatars}
   create({name, templateId?, avatar?, color?}) -> id      // not launched
   update(id, {name?, avatar?, color?})
-  switchTo(id) -> {action: "current"|"launched"}          // the menus' check, then sendOrStart with the engine's
+  switchTo(id, path?) -> {action: "current"|"launched"}   // the menus' check, then sendOrStart with the engine's
                                                           // activation flag; "launched" only when started or reached,
                                                           // else fails: locked, migrating, staging-refused, not-found
+                                                          // with path?: only the profile at that directory, else
+                                                          // not-found (the unlock page, the Vault; #1169)
   remove(id)                                              // refuses the current one and running ones (engine lock)
   openManager() ; openCurrentPage("edit"|"delete")        // upstream pages
   avatarSvg(avatar, ink)                                   // the engine's icon for extension pages
