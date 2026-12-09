@@ -447,6 +447,7 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
         return not is_current_request(box, session.id) or session.cancelled.is_set()
 
     outcome = None
+    found_open = False  # whether the mount found the profile open, mounted by another unlock (#793)
     try:
         while coordinator.state in (State.WAITING_FOR_PHONE, State.WAITING_FOR_BIOMETRIC):
             try:
@@ -471,7 +472,7 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
                         # profile, another unlock) opens nothing either (#783 review, round 3). Nor does a request
                         # that a later one replaced (#669): asked under the state lock, right before the mount, so
                         # a request that starts after this check comes after an unlock that already happened.
-                        box.mount(vault, request.get("idle_minutes"), cancelled=stopped)
+                        found_open = box.mount(vault, request.get("idle_minutes"), cancelled=stopped) is False
                     except storage.StorageError as exc:
                         if exc.code != "cancelled":
                             raise
@@ -507,7 +508,11 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
             try:
                 spawn_autolock(prof)
             except OSError:
-                profiles.lock(prof)  # no watcher would lock it again: fail closed, as the helper's unlock does (audit V7)
+                # No watcher would lock it again: fail closed, as the helper's unlock does (audit V7), when this
+                # unlock mounted the volume. One that found it open leaves it to the watcher of the unlock that
+                # opened it, and fails (#793, #802).
+                if not found_open:
+                    profiles.lock(prof)
                 raise
         session.set("unlocked", recovery_code=vault.settled, settle_warning=vault.settle_warning)
         log_event("vault.unlock", profile=prof.name, method="phone")
