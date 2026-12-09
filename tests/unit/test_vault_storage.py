@@ -3826,7 +3826,8 @@ class OverlappingUnlockTest(StorageCase):
         seen = []
 
         def gocryptfs(container, args, password, *rest, **kwargs):
-            if container is box and args[-1:] == [str(box.mountpoint)]:  # the mount, not -init
+            # The mount, not -init: by box's folder, also through a Container of its own (profiles.unlock makes one).
+            if container.mountpoint == box.mountpoint and args[-1:] == [str(box.mountpoint)]:
                 call()
                 seen.append(mode(box.mountpoint))
             return real(container, args, password, *rest, **kwargs)
@@ -3857,6 +3858,99 @@ class OverlappingUnlockTest(StorageCase):
         self.assertTrue(box.mounted())
         box.unmount()
         self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_a_status_and_a_lock_request_while_an_unlock_mounts_leave_the_folder_to_it(self):
+        # Between mount()'s fchmod to 0700 and its fchmod back to 0500: a `status` (profiles.container, so
+        # secure_if_locked()) and a lock request (profiles.lock, which finds nothing mounted yet) on the same profile.
+        # Neither makes the folder 0500 under fusermount, and the unlock still mounts (#792). A folder left writable
+        # afterwards, nothing mounted, is still made 0500 by the next request (V6).
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        answers = []
+
+        def calls() -> None:
+            storage.Container(box.mountpoint).secure_if_locked()
+            answers.append(profiles.status(prof)["locked"])
+            profiles.lock(prof)
+
+        seen = self.call_while_mounting(box, calls)
+        vault = profiles.unlock(prof, password=PASSWORD)
+        self.addCleanup(vault.lock)
+        self.assertEqual(seen, [0o700])
+        self.assertEqual(answers, [True])
+        self.assertTrue(box.mounted())
+        (prof.path / "prefs.js").write_text("inside")
+        profiles.lock(prof)
+        self.assertEqual(mode(prof.path), 0o500)
+        os.chmod(prof.path, 0o700)  # left writable, as by a crash between mount()'s fchmod and fusermount
+        self.assertTrue(profiles.status(prof)["locked"])
+        self.assertEqual(mode(prof.path), 0o500)
+
+    def test_an_unlock_that_fails_after_a_request_left_it_the_folder_leaves_the_folder_read_only(self):
+        # The request in the window leaves the folder writable to the unlock; an unlock whose fusermount then fails
+        # (here, raised at that moment) makes it 0500 again before it lets the state lock go: nothing is left
+        # writable for an engine started on the folder (V6, #792).
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+
+        def calls() -> None:
+            profiles.lock(prof)
+            self.assertEqual(mode(prof.path), 0o700)  # left to the unlock
+            raise storage.StorageError("storage-failed", "fusermount refused the mount")
+
+        self.call_while_mounting(box, calls)
+        with self.assertRaises(storage.StorageError) as ctx:
+            profiles.unlock(prof, password=PASSWORD)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertFalse(box.mounted())
+        self.assertEqual(mode(prof.path), 0o500)
+
+    def test_the_end_of_a_lock_request_while_an_unlock_mounts_leaves_the_folder_to_it(self):
+        # `nulavio vault lock` unmounts the open profile, and an unlock of it makes the bare folder writable for
+        # fusermount before the lock's last step, the end of its unmount, makes the folder 0500: that step finds the
+        # state lock held by the unlock and leaves the folder to it, and the unlock mounts (#792).
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertTrue(box.mounted())
+        unmounted, mounting = threading.Event(), threading.Event()
+        real = storage.Container._lock_bare_unless_busy
+        locker, failed = [], []
+
+        def lock_bare_unless_busy(container, *args, **kwargs):
+            if threading.get_ident() in locker and not unmounted.is_set():  # the end of the lock request's unmount
+                unmounted.set()
+                mounting.wait(20)
+            return real(container, *args, **kwargs)
+
+        def lock_request() -> None:
+            locker.append(threading.get_ident())
+            try:
+                profiles.lock(prof)
+            except BaseException as exc:  # reported by the assertion below
+                failed.append(f"{getattr(exc, 'code', type(exc).__name__)}: {exc}")
+
+        def in_the_window() -> None:
+            mounting.set()
+            request.join(30)  # the lock request ends here, with this unlock's state lock held
+
+        patcher = mock.patch.object(storage.Container, "_lock_bare_unless_busy", lock_bare_unless_busy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        seen = self.call_while_mounting(box, in_the_window)
+        request = threading.Thread(target=lock_request, daemon=True)
+        request.start()
+        self.assertTrue(unmounted.wait(30))
+        self.assertFalse(box.mounted())
+        vault = profiles.unlock(prof, password=PASSWORD)
+        self.addCleanup(vault.lock)
+        self.assertFalse(request.is_alive())
+        self.assertEqual(failed, [])
+        self.assertEqual(seen, [0o700])
+        self.assertTrue(box.mounted())
+        (prof.path / "prefs.js").write_text("inside")
+        profiles.lock(prof)
+        self.assertEqual(mode(prof.path), 0o500)
 
     def test_a_lock_under_the_state_lock_still_makes_the_folder_read_only(self):
         # The lock after an engine exits holds the state lock itself (profiles._unmount_unless_taken), and so does an
