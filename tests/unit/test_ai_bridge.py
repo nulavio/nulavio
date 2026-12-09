@@ -4609,12 +4609,10 @@ class PageTextMarkedTest(Home):
         engine = mock.Mock()
         engine.mark.return_value = 0
         engine.command.side_effect = command
-        engine.events = [
-            (1, {"method": "browsingContext.downloadWillBegin", "params": {
-                "navigation": "n1", "suggestedFilename": f"{s}.bin", "url": f"https://{s}.example/f"}}),
-            (2, {"method": "browsingContext.downloadEnd", "params": {
-                "navigation": "n1", "status": "complete", "filepath": str(self.home / f"{s}.bin")}}),
-        ]  # fmt: skip
+        engine.downloads.return_value = [(
+            {"navigation": "n1", "suggestedFilename": f"{s}.bin", "url": f"https://{s}.example/f"},
+            {"navigation": "n1", "status": "complete", "filepath": str(self.home / f"{s}.bin")},
+        )]  # fmt: skip
         target = mock.Mock(bidi=engine, process=None, downloads_dir=self.home / "downloads", uploads=True, uploads_dir=uploads)
         target.start.return_value = engine
         bridge.workspace = target
@@ -4743,6 +4741,8 @@ class OpenProfileTest(Home):
 
         engine = mock.Mock(events=[])
         engine.command.side_effect = command
+        engine.open_dialog.return_value = None  # no dialog open, no download (#679)
+        engine.downloads.return_value = []
         target = mock.Mock(bidi=engine, profile_dir=Path(self.PATH), granted=self.PATH, process=None)
         target.start.return_value = engine
         bridge.profiles["Trabalho"] = target
@@ -4833,9 +4833,8 @@ class OpenProfileTest(Home):
     def test_a_profiles_downloads_are_listed_only_where_acting_there_would_not_ask(self):
         agent, bridge, approver, target, _commands = self.opened(answer="deny")
         registry.grant(agent["id"], "files", "allow")
-        target.bidi.events = [
-            (1, {"method": "browsingContext.downloadWillBegin",
-                 "params": {"navigation": "n1", "url": "https://mail.example/a.pdf", "suggestedFilename": "salary.pdf"}}),
+        target.bidi.downloads.return_value = [
+            ({"navigation": "n1", "url": "https://mail.example/a.pdf", "suggestedFilename": "salary.pdf"}, None),
         ]  # fmt: skip
         self.assertNotIn("salary.pdf", json.dumps(bridge.call("downloads_list", {})))
         self.assertEqual(approver.asked, [])  # a list does not ask
@@ -8356,6 +8355,157 @@ class BidiEventsTest(unittest.TestCase):
             bidi_mod.Bidi(9)
         self.assertEqual(caught.exception.error, "session not created")
         self.assertEqual([s.closed for s in socket_class.made], [True])
+
+
+class EngineStateTest(Home):
+    """#679: an open dialog and a download are kept apart from the 500 events an engine keeps for waits, so the events
+    of other tabs (a busy page, a cross-site frame) cannot push them out. A closed tab's dialog goes, and the downloads
+    an engine keeps are capped, so that state stays bounded too."""
+
+    CHURN = 600  # more than the 500 events a connection keeps
+
+    def connection(self) -> bidi_mod.Bidi:
+        socket_class = type("Socket", (BidiEventsTest.Socket,), {"made": []})
+        with mock.patch.object(bidi_mod, "WebSocket", socket_class):
+            connection = bidi_mod.Bidi(9)
+        self.addCleanup(connection.ws.close)
+        return connection
+
+    def push(self, connection: bidi_mod.Bidi, events: list[tuple[str, object]], churn: int = 0) -> None:
+        """Send `events`, then `churn` navigation events from other tabs, and wait until the reader has read them all."""
+        mark = connection.mark()
+        frames = [{"type": "event", "method": method, "params": params} for method, params in events]
+        frames += [{"type": "event", "method": "browsingContext.navigationStarted", "params": {"context": f"o{n}"}}
+                   for n in range(churn)]  # fmt: skip
+        frames.append({"type": "event", "method": "browsingContext.load", "params": {"context": "last"}})
+        for frame in frames:
+            connection.ws.queue.put(json.dumps(frame))
+        self.assertIsNotNone(connection.wait_event("browsingContext.load", "last", mark, 5.0), "the reader read them all")
+        self.assertFalse(connection.disconnected)
+
+    def bridge(self, connection: bidi_mod.Bidi) -> tools.Bridge:
+        """A Bridge whose one engine, the AI Workspace, is `connection`; its agent may download files."""
+        agent, _ = registry.add(f"state-{len(registry.load()['agents'])}", "other", "assisted")
+        registry.grant(agent["id"], "files", "allow")
+        bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+        target = mock.Mock(bidi=connection, process=None, downloads_dir=self.home / "downloads")
+        target.start.return_value = connection
+        bridge.workspace = target
+        for name, how in (
+            ("bidi", {"return_value": connection}),
+            ("_engines", {"return_value": [("", target)]}),
+            ("_workspace", {"return_value": target}),
+            ("_sync_profiles", {"return_value": None}),
+            ("_sync_downloads", {"return_value": None}),
+            ("_sync_forms", {"return_value": None}),
+            ("_sync_network", {"return_value": None}),
+            ("_write_local", {"return_value": None}),
+        ):
+            self.enterContext(mock.patch.object(tools.Bridge, name, **how))
+        return bridge
+
+    def downloads(self, bridge: tools.Bridge) -> list[dict]:
+        listed = bridge.call("downloads_list", {})
+        self.assertFalse(listed["isError"], listed)
+        return listed["structuredContent"]["downloads"]
+
+    def test_an_open_dialog_is_still_seen_after_many_events_of_other_tabs(self):
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        opened = {"context": "t1", "type": "confirm", "message": "Send the form?"}
+        self.push(connection, [("browsingContext.userPromptOpened", opened)], churn=self.CHURN)
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "confirm", "message": "Send the form?"})
+        self.assertIsNone(bridge._open_dialog("o1"))  # another tab has none
+        # A dialog of another tab, opened and closed, does not touch this one.
+        self.push(connection, [("browsingContext.userPromptOpened", {"context": "t2", "type": "alert", "message": "x"}),
+                               ("browsingContext.userPromptClosed", {"context": "t2", "accepted": True})],
+                  churn=self.CHURN)  # fmt: skip
+        self.assertIsNone(bridge._open_dialog("t2"))
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "confirm", "message": "Send the form?"})
+        self.push(connection, [("browsingContext.userPromptClosed", {"context": "t1", "accepted": False})])
+        self.assertIsNone(bridge._open_dialog("t1"))
+        # A dialog's message is kept at its first 500 characters, as it is shown.
+        self.push(connection, [("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": "m" * 900})])
+        self.assertEqual(bridge._open_dialog("t1"), {"type": "alert", "message": "m" * 500})
+
+    def test_a_download_is_still_listed_after_many_events_of_other_tabs(self):
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        begun = {"context": "t1", "navigation": "n1", "url": "https://example.org/f/report.pdf",
+                 "suggestedFilename": "report.pdf"}  # fmt: skip
+        self.push(connection, [("browsingContext.downloadWillBegin", begun)], churn=self.CHURN)
+        self.assertEqual(self.downloads(bridge), [
+            {"file": "report.pdf", "from": "https://example.org", "status": "in progress", "path": None}])  # fmt: skip
+        ended = {"context": "t1", "navigation": "n1", "status": "complete", "filepath": "/d/report.pdf"}
+        self.push(connection, [("browsingContext.downloadEnd", ended)], churn=self.CHURN)
+        self.assertEqual(self.downloads(bridge), [
+            {"file": "report.pdf", "from": "https://example.org", "status": "complete", "path": "/d/report.pdf"}])  # fmt: skip
+
+    def test_downloads_with_no_navigation_are_each_listed(self):
+        """A download's navigation may be null: each such download is its own entry, and an end with no navigation is
+        the end of the oldest one still in progress."""
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        self.push(connection, [
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": None, "url": "https://a.example/1",
+                                                   "suggestedFilename": "one.bin"}),
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": None, "url": "https://a.example/2",
+                                                   "suggestedFilename": "two.bin"}),
+            ("browsingContext.downloadEnd", {"context": "t1", "navigation": None, "status": "canceled"}),
+        ])  # fmt: skip
+        self.assertEqual([(d["file"], d["status"]) for d in self.downloads(bridge)],
+                         [("one.bin", "canceled"), ("two.bin", "in progress")])  # fmt: skip
+
+    def test_a_closed_tabs_dialog_is_dropped(self):
+        """A tab closed with its dialog open, or with one open in a frame of it, keeps nothing (contextDestroyed)."""
+        from nulavio_launcher.ai import workspace as workspace_mod
+
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        self.push(connection, [
+            ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": "a"}),
+            ("browsingContext.userPromptOpened", {"context": "f1", "type": "alert", "message": "b"}),
+            ("browsingContext.userPromptOpened", {"context": "t2", "type": "alert", "message": "c"}),
+            ("browsingContext.contextDestroyed", {"context": "t1", "children": [{"context": "f1", "children": []}]}),
+        ])  # fmt: skip
+        self.assertIsNone(bridge._open_dialog("t1"))
+        self.assertIsNone(bridge._open_dialog("f1"))
+        self.assertEqual(bridge._open_dialog("t2"), {"type": "alert", "message": "c"})
+        self.assertIn("browsingContext.contextDestroyed", workspace_mod.EVENTS)  # the engines send it
+
+    def test_the_state_an_engine_keeps_is_bounded(self):
+        connection = self.connection()
+        self.push(connection, [
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": f"n{n}", "suggestedFilename": f"{n}.bin"})
+            for n in range(bidi_mod.Bidi.DOWNLOADS + 10)
+        ] + [
+            ("browsingContext.userPromptOpened", {"context": f"t{n}", "type": "alert", "message": "m"})
+            for n in range(bidi_mod.Bidi.DIALOGS + 10)
+        ])  # fmt: skip
+        downloads = connection.downloads()
+        self.assertEqual(len(downloads), bidi_mod.Bidi.DOWNLOADS)
+        self.assertEqual(downloads[-1][0]["suggestedFilename"], f"{bidi_mod.Bidi.DOWNLOADS + 9}.bin")  # the newest kept
+        self.assertIsNone(connection.open_dialog("t0"))  # the oldest dropped
+        self.assertIsNotNone(connection.open_dialog(f"t{bidi_mod.Bidi.DIALOGS + 9}"))
+
+    def test_an_event_of_another_shape_does_not_stop_the_reader(self):
+        """#1358's class: an event whose params or fields are not what the state expects is left out of it, and the
+        reader goes on (a TypeError there would end it with the connection not marked dropped)."""
+        connection = self.connection()
+        self.push(connection, [
+            ("browsingContext.userPromptOpened", ["not", "an", "object"]),
+            ("browsingContext.userPromptOpened", {"context": ["t1"], "type": "alert", "message": "m"}),
+            ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": {"x": 1}}),
+            ("browsingContext.userPromptClosed", {"context": {"t1": 1}}),
+            ("browsingContext.contextDestroyed", {"context": "t9", "children": "none"}),
+            ("browsingContext.contextDestroyed", {"context": "t9", "children": [["x"], {"context": ["y"]}]}),
+            ("browsingContext.downloadWillBegin", "x"),
+            ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": ["n1"]}),
+            ("browsingContext.downloadEnd", {"context": "t1", "navigation": {"n": 1}, "status": "complete"}),
+            ("browsingContext.downloadEnd", 7),
+        ])  # fmt: skip
+        self.assertEqual(connection.open_dialog("t1"), {"type": "alert", "message": "{'x': 1}"})
+        self.assertEqual(len(connection.downloads()), 0)
 
 
 class RepliesSocket:
