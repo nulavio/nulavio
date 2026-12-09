@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import fcntl
 import io
 import json
 import os
@@ -180,6 +181,44 @@ def escape_mount_field(field: bytes) -> bytes:
 def mount_field(path: Path) -> bytes:
     """A mount point's field in the mount table: the resolved path, escaped as the kernel does."""
     return escape_mount_field(os.fsencode(str(path.resolve())))
+
+
+# `nulavio vault encrypt --keyring`'s protection (vault.cli._protect) of <profile folder>, with the fake secret-tool
+# <tool>, stopped as <how> says: "wait-lock" says "waiting" just before it asks for the migration lock, then waits for
+# it; "kill-mid-copy" is a SIGKILL once its key file is saved and the copy into the volume has begun (#974).
+_PROTECT_WITH_KEYRING = """import os, shutil, signal, sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from nulavio_launcher import profile
+from nulavio_launcher.vault import cli, core, storage
+from nulavio_launcher.vault.providers import Keyring
+path, tool, how = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+cli.keyring = lambda: Keyring(tool)
+real_code = core.Vault.add_recovery_code
+core.Vault.add_recovery_code = lambda self, params=None: real_code(self, {"ops": 1, "mem": 8 * 1024 * 1024})
+real_lock = storage._migration_lock
+def waiting(*args, **kwargs):
+    if how == "wait-lock":
+        print("waiting", flush=True)
+    return real_lock(*args, **kwargs)
+storage._migration_lock = waiting
+real_copy = shutil.copy2
+def copy(*args, **kwargs):
+    if how == "kill-mid-copy":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return real_copy(*args, **kwargs)
+shutil.copy2 = copy
+cli._protect(profile.Profile(name=path.name, path=path), None, with_keyring=True)
+"""
+
+
+def waits_for_flock(pid: int) -> bool:
+    """Whether process `pid` is blocked waiting for a flock() (a "->" line of /proc/locks)."""
+    try:
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        return False
+    return any("->" in line.split() and "FLOCK" in line.split() and str(pid) in line.split() for line in lines)
 
 
 class StorageCase(unittest.TestCase):
@@ -977,11 +1016,11 @@ class VaultFolderTest(StorageCase):
         settle = storage.recover_interrupted
         refusals, looks, events, python_exists = [], [], [], []
 
-        def swapped_then_settled(path):
+        def swapped_then_settled(path, **kwargs):
             os.rename(box.root, aside)  # after container()'s own look, which it passed
             os.symlink(unsearchable, box.root)
             try:
-                return settle(path)
+                return settle(path, **kwargs)
             except storage.StorageError as exc:
                 refusals.append(type(exc))
                 raise
@@ -1378,6 +1417,62 @@ class VaultFolderTest(StorageCase):
         failing_lookup.stop()
         self.assertEqual(len(keyring.items), 1)
         profiles.unlock(prof, keyring=keyring).lock()
+        profiles.lock(prof)
+
+    # -- #974 ------------------------------------------------------------------------------------------------------
+
+    def test_a_protection_undone_before_another_saved_its_key_file_takes_back_its_own_entry(self):
+        # Two protections of one profile at once: this one saves its key file, fails, is undone and releases the
+        # migration lock; the other, which waited for it, saves its own key file before this one looks. That key file
+        # was taken for this one's, and the computer-login entry kept: it opens nothing. Looked at under the lock now.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        (prof.path / "prefs.js").write_text(MARKER)
+        box = storage.Container(prof.path)
+        real = storage.encrypt_existing
+        other: list[str] = []
+
+        def the_other_saves_once_the_lock_is_released(path, vault):
+            try:
+                real(path, vault)
+            finally:
+                self.assertFalse(box.root.exists())  # undone: the key file is gone
+                box.root.mkdir(mode=0o700)  # what the other request's _start_migration() makes
+                winner = Vault.create(box.vault_path)
+                winner.add_password(PASSWORD, FAST)
+                winner.save()
+                winner.lock()
+                other.append(winner.profile_id)
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=the_other_saves_once_the_lock_is_released),
+            mock.patch.object(storage.Container, "init", side_effect=OSError(errno.ENOSPC, "no space")),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(keyring.items, {})
+        self.assertEqual(Vault.load(box.vault_path).profile_id, other[0])  # the other's key file stays
+        self.assertEqual((prof.path / "prefs.js").read_text(), MARKER)
+
+    def test_a_protection_that_fails_once_its_receipt_is_written_keeps_its_entry(self):
+        # The receipt is in place, so only recovery decides, and it finishes the protection: the key file stays, and
+        # the entry opens the profile. Looked at under the lock, the key file is there: kept, never taken back.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        (prof.path / "prefs.js").write_text(MARKER)
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(storage, "_finish_migration", side_effect=OSError(errno.EIO, "input/output error")),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(len(keyring.items), 1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(profiles.is_encrypted(prof))  # finished
+        self.assertEqual(len(keyring.items), 1)
+        profiles.unlock(prof, keyring=keyring).lock()
+        self.assertEqual((prof.path / "prefs.js").read_text(), MARKER)
         profiles.lock(prof)
 
     def _own_volume_row(self, prof: profile.Profile, mount_id: bytes, parent: bytes) -> bytes:
@@ -4375,6 +4470,116 @@ class InterruptedMigrationTest(StorageCase):
 
     def staging(self, path: Path) -> Path:
         return path.with_name(path.name + ".plaintext-migrating")
+
+    def protect_with_keyring(self, path: Path, how: str, store: Path) -> subprocess.Popen:
+        tool = self.tmp / "secret-tool"
+        tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
+        tool.chmod(0o700)
+        script = self.tmp / "protect.py"
+        script.write_text(_PROTECT_WITH_KEYRING)
+        args = [sys.executable, "-I", str(script), str(ROOT / "launcher"), str(path), str(tool), how]
+        env = {**os.environ, "NV_FAKE_KEYRING": str(store)}
+        child = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: child.poll() is not None or (child.kill(), child.wait(10)))
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.stderr.close)
+        return child
+
+    def fake_keyring(self, store: Path) -> Keyring:
+        tool = self.tmp / "secret-tool"
+        if not tool.exists():
+            tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
+            tool.chmod(0o700)
+        return Keyring(str(tool))
+
+    def test_a_sigterm_while_another_process_holds_the_migration_lock_takes_back_the_entry(self):
+        # #974: the protection turned SIGTERM and SIGHUP into its clean-up only once it held the migration lock. One
+        # while it waited for it (or while the recovery code's key was derived) ended the process: the computer-login
+        # entry stayed in the keyring, with no key file. The clean-up takes it back now.
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        lock = os.open(path.with_name(path.name + ".migrating.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)  # another protection of the profile, in this process
+        child = self.protect_with_keyring(path, "wait-lock", store)
+        self.assertEqual(child.stdout.readline(), "waiting\n", child.stderr.read() if child.poll() is not None else "")
+        wait_for(lambda: waits_for_flock(child.pid))
+        self.assertEqual(len(json.loads(store.read_text())), 1)  # the entry is made
+        os.kill(child.pid, signal.SIGTERM)
+        child.wait(30)
+        self.assertEqual(json.loads(store.read_text()), [])
+        self.assertNotEqual(child.returncode, -signal.SIGTERM)
+        self.assertFalse(storage.Container(path).root.exists())
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(len(list(path.iterdir())), 10)
+
+    def test_the_undo_of_a_killed_protection_takes_back_its_computer_login_entry(self):
+        # #974, third case: a protection killed during the copy never ran its clean-up, and the next use of the
+        # profile undid it (recover_interrupted), removing the key file and leaving its computer-login entry, which
+        # then opened nothing. The entries the removed key file named are taken back after the undo.
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        child = self.protect_with_keyring(path, "kill-mid-copy", store)
+        child.wait(60)
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr.read())
+        self.assertTrue(storage.Container(path).vault_path.exists())
+        self.assertEqual(len(json.loads(store.read_text())), 1)
+        prof = profile.Profile(name="work", path=path)
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(vault_cli, "keyring", return_value=self.fake_keyring(store)),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertFalse(profiles.is_encrypted(prof))  # undone
+        self.assertEqual(json.loads(store.read_text()), [])
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_the_undo_of_a_killed_protection_keeps_an_entry_another_saved_key_file_names(self):
+        # A copy of another protected profile's key file put in the place of the killed protection's: the entry it
+        # names is the other profile's, which still opens with it. Kept; and when a key file beside it cannot be read,
+        # every entry stays, said in the log with its envelope.
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        child = self.protect_with_keyring(path, "kill-mid-copy", store)
+        child.wait(60)
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr.read())
+        own = json.loads(store.read_text())
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(vault_cli, "keyring", return_value=self.fake_keyring(store)),
+        ):
+            other, _ = self.encrypted_profile("other", keyring=self.fake_keyring(store))
+            others = [item for item in json.loads(store.read_text()) if item not in own]
+            self.assertEqual(len(others), 1)
+            box = storage.Container(path)
+            for name in ("vault.json", "vault.json.bak"):
+                shutil.copy2(storage.Container(other.path).root / name, box.root / name)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(profiles.is_encrypted(profile.Profile(name="work", path=path)))
+            self.assertEqual(json.loads(store.read_text()), own + others)  # the killed one's own entry: its key file
+            profiles.unlock(other, keyring=self.fake_keyring(store)).lock()  # was replaced, so nothing names it
+            profiles.lock(other)
+
+    def test_the_undo_keeps_every_entry_while_another_key_file_cannot_be_read(self):
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        child = self.protect_with_keyring(path, "kill-mid-copy", store)
+        child.wait(60)
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr.read())
+        own = json.loads(store.read_text())
+        unreadable = self.tmp / "else.vault"
+        unreadable.mkdir(mode=0o700)
+        os.mkfifo(unreadable / "vault.json", 0o600)  # never blocks the look, never read as naming nothing
+        events: list = []
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(vault_cli, "keyring", return_value=self.fake_keyring(store)),
+            mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertFalse(profiles.is_encrypted(profile.Profile(name="work", path=path)))
+        self.assertEqual(json.loads(store.read_text()), own)
+        self.assertIn(("vault.keyring-left", {"code": "in-use-unknown", "envelope": own[0]["attrs"]["nulavio-envelope"]}), events)
 
     def test_sigterm_is_cleaned_up_at_once(self):
         path = self.plain_profile()
