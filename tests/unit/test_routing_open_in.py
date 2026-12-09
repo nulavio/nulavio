@@ -101,6 +101,16 @@ class OpenInTest(unittest.TestCase):
         self.assertEqual(case["error"], "locked", case)
         self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
 
+    def test_a_profile_deleted_as_its_lock_is_read_again_gets_no_engine_started(self):
+        """#1106 review: nothing answered, and the profile is deleted in Settings (or its id given to a new profile)
+        while its lock state is read again before the start. That read still says "plain", so the profile is looked up
+        again too, as #reachable does: "invalid-profile", and no engine is started on the deleted profile's path."""
+        for name in ("deleted_before_start", "id_reused_before_start"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["error"], "invalid-profile", case)
+                self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
     def test_with_nothing_staged_the_vault_helper_is_never_asked(self):
         for name in ("running", "cold", "unlocked", "current", "locked", "agent", "not_web"):
             with self.subTest(name):
@@ -417,6 +427,16 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
         case = self.cases["locks_on_send"]
         self.assertEqual((case["started"], case["sent"], case["helper"]), ([], [], []), case)
         self.assertEqual(case["pages"], ["vault/unlock.html"], case)
+
+    def test_a_profile_deleted_as_its_lock_is_read_again_holds_the_link_as_missing(self):
+        """#1106 review: deleted, or its id given to a new profile, while the lock state is read again before the
+        start: held on the blocked page as for a destination that is gone, with no engine on its path."""
+        for name in ("deleted_before_start", "id_reused_before_start"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["helper"], [], case)
+                self.assert_held(case)
+                self.assertEqual(case["why"], ["missing"], case)
 
     def test_the_helper_settles_it_first(self):
         case = self.cases["staged_plain_undone"]

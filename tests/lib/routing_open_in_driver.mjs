@@ -34,6 +34,8 @@ import { pathToFileURL } from "node:url";
 // sent to it have failed (its start-up); null, it never does (the cases before #1093). booting: path -> the sends it
 // still fails; up: the paths whose started engine answers now. lockOnSend (#1106): the profile's engine exits as a
 // command line is sent to it, and its Vault locks the profile then (the lock state reads "locked" from that send on).
+// onLockRead (#1106 review): called with the count of lock-state reads so far as each read is made, before it
+// answers (a profile deleted in Settings while that read is pending); lockReads: that count.
 const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), settle: null, answersAfter: null, booting: new Map(), up: new Set() };
 
 // The group's profiles, as each case starts with them (reset): a case's `status` may delete one meanwhile.
@@ -139,7 +141,11 @@ const stand = {
     getPendingWindow: () => state.pendingWindow,
   },
   NulavioAgentNetwork: { driven: () => state.driven },
-  profileLockState: async () => state.lock,
+  profileLockState: async () => {
+    state.lockReads += 1;
+    state.onLockRead?.(state.lockReads);
+    return state.lock;
+  },
   SelectableProfileService: service,
   PrivateBrowsingUtils: { permanentPrivateBrowsing: false },
   vaultHelper: async request => {
@@ -484,7 +490,8 @@ function reset(conditions = {}) {
   PREFS["nulavio.routing.rules"] = rules;
   const defaults = { driven: false, lock: "plain", running: true, exitOnSend: false, lockOnSend: false, settle: null, runningPaths: null, answersAfter: null };
   Object.assign(state, { topWindow: null, pendingWindow: null, engineLines: [], engineDirs: [], newWindows: [] });
-  Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false }, rest, {
+  Object.assign(state, defaults, { startFails: false, onTool: null, lookupFails: false, onLockRead: null }, rest, {
+    lockReads: 0,
     booting: new Map(),
     up: new Set(),
     launched: [],
@@ -632,6 +639,10 @@ const results = {
   // #1106: read as unlocked, its engine exits as the link is sent and its Vault locks the profile: nothing answers,
   // and no engine is started on the locked folder.
   locks_on_send: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, lockOnSend: true }),
+  // #1106 review: read as plain, nothing answers, and the profile is deleted (or its id given to a new profile) while
+  // the lock state is read again before the start (the second read): that read still says "plain".
+  deleted_before_start: await openIn(2, "https://bank.example/page", { running: false, onLockRead: n => n === 2 && profiles.delete(2) }),
+  id_reused_before_start: await openIn(2, "https://bank.example/page", { running: false, onLockRead: n => n === 2 && profiles.set(2, HEIR) }),
 };
 // #1040: "Open link in profile" (and the ask, blocked and unlock pages) to a profile with an interrupted protection
 // beside it. Window 1 (#1023): stopped before P.vault was written, it reads as plain; window 2: a launcher killed
@@ -682,6 +693,8 @@ results.rule = {
   plain: await routed({ running: false }),
   locked: await routed({ lock: "locked" }),
   locks_on_send: await routed({ lock: "unlocked", running: false, lockOnSend: true }), // #1106
+  deleted_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.delete(2) }), // #1106 review
+  id_reused_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.set(2, HEIR) }),
   staged_plain_undone: await routed({ running: false, staged: true, settle: undone }),
   staged_unlocked_undone: await routed({ lock: "unlocked", staged: true, settle: undone }),
   staged_unlocked_finished: await routed({ lock: "unlocked", staged: true, settle: finished }),
