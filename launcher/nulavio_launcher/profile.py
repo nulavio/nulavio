@@ -29,6 +29,7 @@ import secrets
 import shutil
 import stat
 import struct
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -172,10 +173,45 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
     names an engine in this PID namespace, or none, it settles it instead of the lock's PID and time (#1083), before
     that lock is read: an engine starting there holds it before it makes the lock (#1142 review). Anything
     less certain (no profile named, a relative path, one that cannot be
-    read, a lock that names another process or is older than it, a time that cannot be read) is not."""
+    read, a lock that names another process or is older than it, a time that cannot be read) is not.
+
+    That folder is looked at in a thread of its own, for at most `ANOTHER_FOLDER_SECONDS` (#1086): on a network mount
+    whose server no longer answers (NFS `hard`, SSHFS), opening or reading it does not return, and the command (`vault
+    status`, with the protection's lock held) would wait as long. A look that does not end in time is not this process
+    either, the safe side; it is left to end by itself, and while it has not, the next look is not started and is not
+    this process at once, so one process never has more than one such thread."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
         return False
+    global _another_folder_look
+    with _another_folder_guard:
+        if _another_folder_look is not None and _another_folder_look.is_alive():
+            return False  # an earlier look still waits on a folder that does not answer
+        answer: list[bool] = []
+        look = threading.Thread(
+            target=lambda: answer.append(_another_profiles_folder(named, profile_dir, pid, started)),
+            name="another-profile-folder",
+            daemon=True,  # never holds the command's exit
+        )
+        try:
+            look.start()
+        except RuntimeError:
+            return False  # no thread could be started (a limit on threads): not looked at
+        _another_folder_look = look
+    look.join(ANOTHER_FOLDER_SECONDS)
+    return bool(answer) and answer[0]
+
+
+# How long `_another_profiles_engine` waits for its look at another profile's folder (#1086): a local folder answers in
+# well under a millisecond, a network mount that answers in a few.
+ANOTHER_FOLDER_SECONDS = 2.0
+_another_folder_guard = threading.Lock()
+_another_folder_look: threading.Thread | None = None
+
+
+def _another_profiles_folder(named: str, profile_dir: Path, pid: int, started: float) -> bool:
+    """The look at the folder `named` for `_another_profiles_engine`, in its own thread: what that says. An error
+    anywhere is not this process."""
     try:
         folder = os.open(named, os.O_PATH | os.O_DIRECTORY)
     except OSError:

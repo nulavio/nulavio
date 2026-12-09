@@ -3198,7 +3198,9 @@ class Issue1161Test(unittest.TestCase):
     """#1161: the folder is synced also when an interruption comes as the report is published (point 1), and where
     os.link fails with anything but EEXIST the report is written in place, as main, rather than renamed over an entry
     that appeared just before (point 2). Point 3, an interruption of the in-place write, is #1065's fix
-    (Issue1065EveryStepTest). Each test fails on 2c27942f, which skipped that sync and fell back to os.replace."""
+    (Issue1065EveryStepTest). Each test fails on 2c27942f, which skipped that sync and fell back to os.replace. What is
+    left of points 2 and 3 (no atomic publication without hard links, an existing report written in place) is
+    documented in write_atomically as known limits."""
 
     each_step = Issue1065EveryStepTest.each_step
     write = Issue1065EveryStepTest.write
@@ -3214,6 +3216,35 @@ class Issue1161Test(unittest.TestCase):
                 if linked:  # the report is published: its name is synced, also after an interruption of the sync
                     synced = [name for name, detail, done in steps.calls[linked[0] :] if detail == "folder" and done]
                     self.assertIn("fsync", synced, label)
+
+    def test_an_interruption_as_the_report_is_published_tries_the_folder_sync_once_and_returns_it(self):
+        # Point 1: the "already published" path goes through the same best-effort sync as the normal one. A folder that
+        # cannot be synced (EINVAL, as some file systems answer) is left so: the interruption is returned, not the
+        # OSError, and the published report stays. A plain sync_folder there raised that OSError as a failed write.
+        real_fstat = os.fstat
+
+        def folder_unsyncable(fd):
+            if stat.S_ISDIR(real_fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "Invalid argument")
+
+        faults = {"fsync": folder_unsyncable}
+        with tempfile.TemporaryDirectory() as tmp:
+            dry = Path(tmp) / "dry"
+            dry.mkdir()
+            steps = OneInterruption(faults=faults)
+            self.assertEqual(self.write(dry, steps), (None, None))
+            link = next(i for i, (name, _, _) in enumerate(steps.calls) if name == "link")
+            folder = Path(tmp) / "artifacts"
+            folder.mkdir()
+            steps = OneInterruption(link, "returning", faults)  # os.link has published the report
+            raised, returned = self.write(folder, steps)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["report.json"])
+            self.assertEqual((folder / "report.json").read_text(), self.NEW)
+        self.assertEqual(steps.fired, ("link", "returning"))
+        self.assertIsNone(raised)
+        self.assertIsInstance(returned, KeyboardInterrupt)  # for the caller to raise once the report is printed
+        tried = [detail for name, detail, _ in steps.calls[link + 1 :] if name == "fsync"]
+        self.assertEqual(tried, ["folder"])  # tried once: an OSError is not tried again
 
     def test_a_new_report_on_a_file_system_without_hard_links(self):
         for label, folder, raised, returned, steps in self.each_step(self.new_folder, {"link": no_hard_links}):
