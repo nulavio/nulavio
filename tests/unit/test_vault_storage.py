@@ -5111,8 +5111,11 @@ class InterruptedMigrationTest(StorageCase):
         prof = profile.Profile(name="work", path=path)
         events = []
         with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
-            for request in (lambda: profiles.container(prof, closing=True), lambda: profiles.lock(prof)):
-                request()
+            requests = ((lambda: profiles.container(prof, closing=True), False), (lambda: profiles.lock(prof), True))
+            for request, refused in requests:
+                # The lock request is refused since #1073 (bare-folder-in-use), not said to have locked the profile.
+                with self.assertRaises(profiles.EngineOnBareFolder) if refused else contextlib.nullcontext():
+                    request()
                 self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
                 self.assertEqual(written.read_text(), "written by the session")
                 self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
@@ -5124,6 +5127,167 @@ class InterruptedMigrationTest(StorageCase):
         with mock.patch.object(profiles, "recover_interrupted", return_value=None):  # the folder's mode alone
             box = profiles.container(prof, closing=True)
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
+
+    def engine_on_bare_folder(self) -> tuple[Path, Path, int]:
+        """#1073: #1054's state. A protection stopped after mount() made the bare folder P writable (0700) for
+        fusermount and before the volume was mounted, and an engine started on that P: its `+` lock link names it, and it
+        holds P/.parentlock. Returns P, a file the session wrote there in the clear, and the engine's PID."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        subprocess.run(["fusermount3", "-u", str(path)], check=True, capture_output=True)
+        os.chmod(path, 0o700)  # as mount() leaves it for fusermount, before the volume is there
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        pid, _end = hold_parentlock(self, path)  # the engine holds its .parentlock...
+        self.engine_on(path, pid)  # ...and its lock link names it, made after it started
+        return path, written, pid
+
+    def assert_bare_left(self, path: Path, written: Path, *, mode: int) -> None:
+        """Nothing undone in #1073's state: the session's file in P, the staged files, nothing mounted, and P's mode."""
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), mode)
+        self.assertEqual(written.read_text(), "written by the session")
+        self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+
+    def signals_sent(self) -> list:
+        """os.kill for the rest of the test, each signal still sent: the (PID, signal) of each one, not the 0 that only
+        asks whether a process is there."""
+        sent: list = []
+        real = os.kill
+
+        def kill(target, sig):
+            if sig != 0:
+                sent.append((target, sig))
+            return real(target, sig)
+
+        patcher = mock.patch.object(os, "kill", kill)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
+    def test_a_lock_request_on_the_bare_folder_of_a_live_engine_does_not_say_locked(self):
+        """#1073: `profiles.lock()` returned at its "not mounted" check, before any look at the engine's lock, so
+        `nulavio vault lock` and the helper's `lock` answered as for a locked profile while an engine wrote its profile
+        in P in the clear. It reads P/lock as for an open profile now, and refuses with "bare-folder-in-use": the
+        command says so in its own words and fails, the helper answers the code, and nothing is signalled, unmounted
+        or made read-only under that engine."""
+        path, written, pid = self.engine_on_bare_folder()
+        prof = profile.Profile(name="work", path=path)
+        signalled = self.signals_sent()
+        events = []
+        with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
+            with self.assertRaises(profiles.EngineOnBareFolder) as caught:
+                profiles.lock(prof)
+            self.assertEqual((caught.exception.code, caught.exception.pid), ("bare-folder-in-use", pid))
+            self.assert_bare_left(path, written, mode=0o700)
+
+            stderr, stdout = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+                contextlib.redirect_stderr(stderr),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = vault_cli.cmd(argparse.Namespace(vault_cmd="lock", name=None, path=str(path), force=False))
+            self.assertEqual((code, stdout.getvalue()), (1, ""))
+            self.assertEqual(stderr.getvalue(), f"nulavio: {vault_cli.MESSAGES['bare-folder-in-use']}\n")
+            self.assert_bare_left(path, written, mode=0o700)
+
+            out = io.StringIO()
+            request = io.StringIO(json.dumps({"op": "lock", "path": str(path)}))
+            with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+                vault_cli._api(argparse.Namespace())
+            self.assertEqual(json.loads(out.getvalue()), {"error": "bare-folder-in-use"})
+            self.assert_bare_left(path, written, mode=0o700)
+        self.assertEqual(signalled, [])
+        self.assertEqual(prof.running_pid(), pid)  # the engine still runs
+        self.assertEqual(events.count(("vault.lock-bare-folder-in-use", {"profile": "work"})), 3)
+        self.assertNotIn("vault.lock", [name for name, _fields in events])
+
+    def test_a_forced_lock_stops_the_engine_on_the_bare_folder_and_makes_it_read_only(self):
+        """#1073: `nulavio vault lock --force` stops that engine as it stops an open profile's (SIGTERM, only to the
+        process the engine's two marks name), then makes the bare folder read-only, as the end of an unmount does,
+        and says the profile is locked. What the session wrote stays in P, and the staged files stay."""
+        path, written, pid = self.engine_on_bare_folder()
+        prof = profile.Profile(name="work", path=path)
+        signalled = self.signals_sent()
+        events = []
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))),
+            mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = vault_cli.cmd(argparse.Namespace(vault_cmd="lock", name=None, path=str(path), force=True))
+        self.assertEqual((code, stdout.getvalue(), stderr.getvalue()), (0, "Profile 'work' is locked.\n", ""))
+        self.assertEqual(signalled, [(pid, signal.SIGTERM)])
+        self.assertIsNone(prof.running_pid())
+        self.assert_bare_left(path, written, mode=0o500)
+        self.assertIn(("vault.lock", {"profile": "work", "forced": True, "bare": True}), events)
+        self.assertNotIn("vault.lock-bare-folder-in-use", [name for name, _fields in events])
+
+    def test_a_forced_lock_signals_no_holder_the_engines_lock_link_does_not_name(self):
+        """#1073 with #1142 review: on the bare folder too, `--force` signals only the process both of the engine's
+        marks name. A holder of P/.parentlock that the `+` link does not name is refused as for an open profile, and
+        the folder stays as it is."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        subprocess.run(["fusermount3", "-u", str(path)], check=True, capture_output=True)
+        os.chmod(path, 0o700)
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        self.engine_on(path)  # names this test's process...
+        holder, _end = hold_parentlock(self, path)  # ...and another one holds the lock
+        prof = profile.Profile(name="work", path=path)
+        signalled = self.signals_sent()
+        with self.assertRaises(profile.ProfileInUse) as caught:
+            profiles.lock(prof, force=True)
+        self.assertIn(f"held by pid {holder}", str(caught.exception))
+        self.assertEqual(signalled, [])
+        self.assert_bare_left(path, written, mode=0o700)
+
+    def test_a_lock_request_on_a_locked_profile_with_no_engine_still_locks(self):
+        """#1073: the ordinary cases are as before. A locked profile with no engine lock, or only one a crash left
+        (its .parentlock held by nobody), is locked, with or without --force, and nothing is signalled; an open profile
+        whose engine runs is refused as open ("in-use" for the helper), not as an engine on the bare folder."""
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        signalled = self.signals_sent()
+        events: list = []
+        for crash in (False, True):
+            if crash:
+                os.chmod(prof.path, 0o700)
+                (prof.path / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # left by an engine that crashed...
+                (prof.path / ".parentlock").touch(0o600)  # ...whose .parentlock nobody holds now
+                os.chmod(prof.path, 0o500)
+            for force in (False, True):
+                with self.subTest(crash=crash, force=force):
+                    events.clear()
+                    with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
+                        self.assertIsNone(profiles.lock(prof, force=force))
+                    self.assertEqual(signalled, [])
+                    self.assertEqual(events, [])  # nothing to lock: no event, as before
+                    self.assertFalse(box.mounted())
+                    self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        os.chmod(prof.path, 0o700)
+        for name in ("lock", ".parentlock"):
+            (prof.path / name).unlink()
+        os.chmod(prof.path, 0o500)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.engine_on(prof.path)  # an engine on the open volume, this test's own process
+        with self.assertRaises(profile.ProfileInUse) as caught:
+            profiles.lock(prof)
+        self.assertNotIsInstance(caught.exception, storage.StorageError)
+        self.assertIn("is open", str(caught.exception))
+        out = io.StringIO()
+        request = io.StringIO(json.dumps({"op": "lock", "path": str(prof.path)}))
+        with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+            vault_cli._api(argparse.Namespace())
+        self.assertEqual(json.loads(out.getvalue()), {"error": "in-use"})
+        self.assertTrue(box.mounted())
+        (prof.path / "lock").unlink()
+        profiles.lock(prof)
+        self.assertFalse(box.mounted())
 
     def test_a_volume_whose_daemon_died_is_undone_as_before(self):
         """#1043 review, round 3: the protection's volume left mounted at P and its gocryptfs daemon gone, P/lock reads
