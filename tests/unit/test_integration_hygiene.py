@@ -73,6 +73,23 @@ class IntegrationHygieneTest(unittest.TestCase):
                     found.append(f"{module.relative_to(ROOT)}:{number}")
         self.assertEqual(found, [], "write document.documentElement?.dataset.ready")
 
+    def test_these_modules_open_a_private_window_through_the_harness(self):
+        """#1364: a module that opens a private window by itself took any new handle, or navigated before the window
+        had finished starting (#873). These go through harness.open_private_window, which waits for it and takes its
+        own window's handle."""
+        opens_one = re.compile(r"OpenBrowserWindow\(\s*\{\s*private\b")
+        self.assertTrue(opens_one.search("self.m.chrome('OpenBrowserWindow({ private: true });')"))
+        self.assertFalse(opens_one.search("const win = OpenBrowserWindow();"))
+        modules = ("test_passwords.py", "test_fingerprinting.py", "test_appearance.py", "test_held_links.py")
+        modules += ("test_newtab_ui.py", "test_assistant_ui.py", "test_search.py")
+        found = []
+        for name in modules:
+            for number, line in enumerate((ROOT / "tests" / "integration" / name).read_text(encoding="utf-8").splitlines(), 1):
+                if opens_one.search(line):
+                    found.append(f"{name}:{number}")
+        self.assertEqual(found, [], "open the private window with harness.open_private_window(self.m)")
+        self.assertIn("def open_private_window(", (ROOT / "tests" / "lib" / "harness.py").read_text(encoding="utf-8"))
+
     def test_a_protection_is_switched_off_only_where_that_is_what_the_test_shows(self):
         """I1: no test weakens a protection to get a page loaded or a step done. The one exception is a test whose
         subject is the browser's own answer to a protection that is off; those are named here, each on its

@@ -414,12 +414,7 @@ class HeldLinksTest(unittest.TestCase):
 
     def open_private_window(self) -> None:
         """Open a private window and leave it the window used last, where the link once opened."""
-        before = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        opened = harness.wait_until(lambda: set(self.m.window_handles()) - before, timeout=20)
-        self.assertTrue(opened, "no private window opened")
-        self.m.switch_to(next(iter(opened)))
-        self.assertTrue(harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20))
+        harness.open_private_window(self.m)
         self.m.chrome("window.focus();")
         self.assertTrue(harness.wait_until(lambda: self.m.chrome(TOP_IS_PRIVATE), timeout=10), self.windows())
 
@@ -439,6 +434,42 @@ class HeldLinksTest(unittest.TestCase):
     def tabs_showing(self, needle: str) -> list[tuple[bool, str]]:
         """(private, address) of every tab whose address contains `needle`."""
         return [(w["private"], u) for w in self.windows() for u in w["tabs"] if needle in u]
+
+    def test_07e_a_link_held_for_a_refusal_at_the_staging_path_says_it(self):
+        """#1389: routing holds a rule's or the default destination's link as "launch" (could not be opened) when its
+        profile is refused at `P.plaintext-migrating`, and the page said only that: the refusal's words came only from
+        "Try again", which fails the same way. The held link keeps the code of that refusal now (only the three codes
+        of the staging path), and the page says its words after its own lead."""
+        rule = self.call(
+            "return R.addRule({site: 'refused.example', match: 'host', action: 'open-in', profileId: args[0]});", self.other
+        )
+        hold = (
+            "return R.hold('routing/blocked.html',"
+            " {u: args[0], r: args[1], p: args[2], path: args[3], why: 'launch', by: args[4], code: args[5]});"
+        )
+        explain = "return document.getElementById('explain').textContent;"
+        word = "return browser.i18n.getMessage(arguments[0], arguments[1]);"
+        try:
+            path = self.paths[self.other]
+            for by, code, lead in (
+                (None, "staging-refused", "routingBlockedRefused"),
+                ("default", "staging-unproven", "routingBlockedRefusedDefault"),
+                (None, "migrating", "routingBlockedLaunch"),  # not kept: "could not be opened", as before
+            ):
+                with self.subTest(by=by, code=code):
+                    url = "https://refused.example/held"
+                    held = self.call(hold, url, None if by else rule, self.other, path, by, code)
+                    page = self.open_from_another_extension(f"routing/blocked.html?h={held}")
+                    words = self.m.execute(word, [lead, ["refused.example", "Bancos"]])
+                    if code != "migrating":
+                        words += " " + self.m.execute(word, [f"err_{code.replace('-', '_')}", []])
+                    self.assertEqual(self.m.execute(explain), words, page)
+                    self.assertIn("Bancos", page["buttons"][0][1], page)  # "Try again" stays
+                    self.m.switch_to(self.home)
+            self.assertEqual(self.calls(), [], "nothing was sent")
+        finally:
+            self.m.switch_to(self.home)
+            self.call("await R.removeRule(args[0]);", rule)
 
     def test_08_an_asked_link_from_another_app_is_asked_in_a_normal_window(self):
         rule = self.call(
