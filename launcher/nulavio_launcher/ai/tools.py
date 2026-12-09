@@ -1306,25 +1306,10 @@ class Bridge:
             target.bidi.command("browser.setDownloadBehavior", {"downloadBehavior": behavior})
             self._downloads_mode[label] = allowed
 
-    def _events(self, method: str, tab: str | None = None) -> list[dict]:
-        sources = [self.bidi(tab)] if tab is not None else [target.bidi for _, target in self._engines()]
-        out = []
-        for bidi in sources:
-            out += [
-                e["params"]
-                for _, e in list(bidi.events)
-                if e.get("method") == method and (tab is None or e["params"].get("context") == tab)
-            ]
-        return out
-
     def _open_dialog(self, tab: str) -> dict | None:
-        """The dialog a page has open in this tab, if any (type and message, from the engine's events)."""
-        opened = self._events("browsingContext.userPromptOpened", tab)
-        closed = self._events("browsingContext.userPromptClosed", tab)
-        if len(opened) <= len(closed):
-            return None
-        last = opened[-1]
-        return {"type": last.get("type"), "message": str(last.get("message", ""))[:500]}
+        """The dialog a page has open in this tab, if any (type and message), as the engine's events left it: kept
+        apart from the events the waits look at, so those of other tabs do not hide it (#679)."""
+        return self.bidi(tab).open_dialog(tab)
 
     def _tabs(self, cancel) -> list[dict]:
         """Tabs of every running engine, each with the profile it belongs to."""
@@ -2591,20 +2576,16 @@ class Bridge:
     def _t_downloads_list(self, args, cancel, checked):
         self.require("files", checked=checked)
         agent = self._agent() or {}
-        begun, ended = [], {}
+        downloads = []
         for label, target in self._engines():
             # A profile's downloads only when this agent acts there without asking, or was allowed to in this call.
             if label and not (self._quiet(agent, "authenticated_sessions", None, label) or
                               any(c == "authenticated_sessions" and p == label for c, _t, p in self._approved)):  # fmt: skip
                 continue
-            for _, event in list(target.bidi.events):
-                if event.get("method") == "browsingContext.downloadWillBegin":
-                    begun.append(event["params"])
-                elif event.get("method") == "browsingContext.downloadEnd":
-                    ended[event["params"].get("navigation")] = event["params"]
+            downloads += target.bidi.downloads()  # kept apart from the engine's other events (#679)
         items = []
-        for item in begun[-50:]:
-            end = ended.get(item.get("navigation"), {})
+        for item, end in downloads[-50:]:
+            end = end or {}
             path = end.get("filepath") if end.get("status") == "complete" else None
             items.append({"file": item.get("suggestedFilename"), "from": policy.origin(item.get("url")),
                           "status": end.get("status", "in progress"), "path": path})  # fmt: skip
