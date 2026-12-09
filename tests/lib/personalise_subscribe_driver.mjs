@@ -5,7 +5,7 @@
 // so the engine subscribes again each time the Shell's event page is suspended; a subscribe that called its listener by
 // itself would wake the page after every suspension. Prints, as JSON, what each step called. Used by
 // tests/unit/test_shell.py (PersonaliseSubscribeTest); the real engine is exercised by tests/integration/test_profiles.py
-// (test_14b).
+// (SuspendedShellInkTest).
 //
 //     node tests/lib/personalise_subscribe_driver.mjs <NulavioPersonalise module> <personalise parent.js> <options.json>
 

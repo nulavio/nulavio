@@ -488,7 +488,7 @@ class PersonalisePersistentEventTest(ProfilesPersistentEventTest):
     icon, was a plain EventManager too: a light/dark change made while the Shell's event page was suspended left the
     icon in the other scheme's ink until something else woke the page. It is persistent now, as nulavioProfiles' is
     (the same checks, on its own parent.js); PersonaliseSubscribeTest runs it over the real module
-    (tests/integration/test_profiles.py test_14b checks it on the engine)."""
+    (tests/integration/test_profiles.py SuspendedShellInkTest checks it on the engine)."""
 
     PARENT = SHELL / "experiments" / "personalise" / "parent.js"
     API = "nulavioPersonalise"

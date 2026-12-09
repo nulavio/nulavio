@@ -632,10 +632,12 @@ class SuspendedShellInkTest(unittest.TestCase):
             "Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK
         )
         self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_LIGHT), 10), drawn())
-        # Whatever would fire nulavioProfiles.onChanged from here on (a direct subscriber: no Shell page is involved).
+        # Whatever would fire nulavioProfiles.onChanged while the page is stopped, the only time it could wake the page
+        # (a direct subscriber: no Shell page is involved; the woken page's own reads come after the wake).
         watch = (
-            f"const P = {MODULE};"
-            " window.__nv1378 = { heard: 0 }; window.__nv1378.stop = P.subscribe(() => { window.__nv1378.heard += 1; });"
+            f"const P = {MODULE}; const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " window.__nv1378 = { heard: 0 };"
+            " window.__nv1378.stop = P.subscribe(() => { if (ext.backgroundState === 'stopped') window.__nv1378.heard += 1; });"
         )
         m.chrome(watch)
         self.addCleanup(m.chrome, "window.__nv1378?.stop(); delete window.__nv1378;")
@@ -654,7 +656,7 @@ class SuspendedShellInkTest(unittest.TestCase):
         m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK)  # toolbar dark
         self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_DARK), 10), drawn())
         # The page was woken by the appearance change, not by a profile change.
-        self.assertEqual(heard(), before, "nulavioProfiles.onChanged fired too: it may have woken the page")
+        self.assertEqual(heard(), before, "nulavioProfiles.onChanged fired while the page was stopped: it may have woken it")
 
 
 if __name__ == "__main__":
