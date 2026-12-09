@@ -414,12 +414,7 @@ class HeldLinksTest(unittest.TestCase):
 
     def open_private_window(self) -> None:
         """Open a private window and leave it the window used last, where the link once opened."""
-        before = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        opened = harness.wait_until(lambda: set(self.m.window_handles()) - before, timeout=20)
-        self.assertTrue(opened, "no private window opened")
-        self.m.switch_to(next(iter(opened)))
-        self.assertTrue(harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", timeout=20))
+        harness.open_private_window(self.m)
         self.m.chrome("window.focus();")
         self.assertTrue(harness.wait_until(lambda: self.m.chrome(TOP_IS_PRIVATE), timeout=10), self.windows())
 

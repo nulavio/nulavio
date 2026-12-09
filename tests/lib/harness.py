@@ -47,7 +47,7 @@ sys.path.insert(0, str(ROOT / "launcher"))
 os.environ.setdefault("NULAVIO_TEST_DISTRIBUTION_FIREFOX", "1")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from marionette import Marionette  # noqa: E402
+from marionette import Marionette, MarionetteError  # noqa: E402
 
 # Lets Marionette run privileged (chrome) code in the disposable test profiles. Firefox 159 removed
 # the --remote-allow-system-access flag; the variable works on 158 too. Never set by the launcher,
@@ -1540,3 +1540,99 @@ def wait_until(predicate, timeout: float = 15.0, interval: float = 0.25):
             return value
         time.sleep(interval)
     return predicate()
+
+
+# A private window that the test opened itself (#873, #1364). OpenBrowserWindow's own window, by its browsing context:
+# not "the new handle", since another tab or window can open meanwhile (an extension's page, a link held for a rule).
+# Its delayed start-up has finished, so the script waits for the engine's notice of that window when it is not yet.
+OPEN_PRIVATE_WINDOW = (
+    "const topic = 'browser-delayed-startup-finished'; let seen; let timer;"
+    "const win = OpenBrowserWindow({private: true});"
+    "try {"
+    " if (!win.gBrowserInit?.delayedStartupFinished) {"
+    "  const started = await Promise.race(["
+    "   new Promise(resolve => {"
+    "    seen = subject => { if (subject === win) resolve(true); }; Services.obs.addObserver(seen, topic); }),"
+    "   new Promise(resolve => { timer = setTimeout(() => resolve(false), args[0]); })]);"
+    "  if (!started) throw new Error('the private window never finished starting');"
+    " }"
+    " return String(win.browsingContext.id);"
+    "} finally { if (seen) Services.obs.removeObserver(seen, topic); clearTimeout(timer); }"
+)
+# Ready: started, on its start page, and that page done loading; a load still going could replace the test's own.
+PRIVATE_WINDOW_READY = (
+    "return Boolean(window.gBrowserInit && gBrowserInit.delayedStartupFinished)"
+    " && gBrowser.selectedBrowser.currentURI?.spec === 'about:privatebrowsing'"
+    " && !gBrowser.selectedBrowser.webProgress.isLoadingDocument;"
+)
+WINDOW_IS_PRIVATE = (
+    "return ChromeUtils.importESModule('resource://gre/modules/PrivateBrowsingUtils.sys.mjs')"
+    ".PrivateBrowsingUtils.isWindowPrivate(window);"
+)
+
+
+def _chrome_async(m: Marionette, body: str, args=()):
+    """Run `body` (an async function's body, `args` its arguments) in the chrome context: its value, or a failure."""
+    script = (
+        "const done = arguments[arguments.length - 1]; const args = Array.from(arguments).slice(0, -1);"
+        "(async () => {" + body + "})().then(v => done({ok: v ?? null}), e => done({error: e?.code ?? String(e)}));"
+    )
+    m.set_context("chrome")
+    try:
+        result = m.execute_async(script, list(args))
+    finally:
+        m.set_context("content")
+    if "error" in result:
+        raise AssertionError(result["error"])
+    return result["ok"]
+
+
+def open_private_window(m: Marionette, timeout: float = 20) -> str:
+    """Open a private window and wait until it is ready: the handle of its tab, which Marionette is then in.
+
+    Ready is what #873 found a test needs before it navigates there: the window finished its delayed start-up, its tab
+    shows about:privatebrowsing and is done loading it, and the window is private. A failure is an AssertionError (a
+    test failure), and Marionette is back in the tab it was in. `timeout` is seconds, for each of the waits; keep
+    it under Marionette's script timeout (30 s), which the first one runs within."""
+    try:
+        start = m.send("WebDriver:GetWindowHandle")["value"]
+    except MarionetteError:
+        start = None  # the tab Marionette was in has closed; its chrome window still runs the script below
+    try:
+        return _open_private_window(m, timeout)
+    except Exception:
+        if start:
+            try:
+                m.switch_to(start)
+            except MarionetteError:
+                pass  # that window is gone too: the failure above is the one to report
+        raise
+
+
+def _open_private_window(m: Marionette, timeout: float) -> str:
+    target = _chrome_async(m, OPEN_PRIVATE_WINDOW, [int(timeout * 1000)])
+
+    def find_window():
+        for handle in m.window_handles():
+            try:
+                m.switch_to(handle)
+                if m.chrome("return String(window.browsingContext.id) === arguments[0];", [target]):
+                    return handle
+            except MarionetteError as error:
+                if "no such window" not in str(error):  # a tab that closed meanwhile
+                    raise
+        return None
+
+    private = wait_until(find_window, timeout)
+    if not private:
+        raise AssertionError(f"no handle for the private window {target}")
+    m.switch_to(private)
+    if not wait_until(lambda: m.chrome(PRIVATE_WINDOW_READY), timeout):
+        raise AssertionError("the private window never started")
+    if not m.chrome(WINDOW_IS_PRIVATE):
+        raise AssertionError("the window opened is not private")
+    # The handle is the window's tab on its start page, not another tab in it.
+    url = m.current_url()
+    if url != "about:privatebrowsing":
+        raise AssertionError(f"the private window's tab shows {url!r}, not 'about:privatebrowsing'")
+    return private
