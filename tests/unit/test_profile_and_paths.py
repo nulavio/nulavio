@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -933,6 +934,44 @@ class ProfileTest(TempHome):
         self.assertFalse(profile._forked_without_exec(parent.pid))
         self.assertTrue(profile._forked_without_exec(child))
         self.assertFalse(profile._forked_without_exec(2**22 + 1))  # above pid_max's limit: no such process
+
+    def test_another_profiles_folder_that_does_not_answer_keeps_the_process_for_the_engine(self):
+        """#1086: the look at the folder another process's command line names (`_another_profiles_engine`) ran in the
+        command's own thread. On a network mount whose server no longer answers, opening that folder does not return,
+        and `nulavio vault status` waited as long with the protection's lock held. The look runs in a thread of its own
+        now, for at most ANOTHER_FOLDER_SECONDS: one that does not end in time is not another profile's engine, so the
+        process is kept for this profile's engine, the safe side. While it still waits, the next look starts no thread
+        and keeps the process at once; once it ends, looks answer again."""
+        base = Path(self._tmp.name)
+        mine, other = base / "mine", base / "other"
+        mine.mkdir()
+        other.mkdir()
+        (other / "lock").symlink_to("127.0.0.1:+4242")  # made by the engine of that profile, the process asked about
+        os.utime(other / "lock", (LOCK_FIXTURE_NOW,) * 2, follow_symlinks=False)
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        argv = ["nulavio-bin", "--profile", str(other)]
+        self.assertTrue(self.later_process(engine, argv, mine))  # it answers: another profile's engine, a later process
+        looked, answers = threading.Event(), threading.Event()
+        real_open = os.open
+
+        def hung_open(path, *args, **kwargs):
+            if os.fspath(path) == str(other):
+                looked.set()
+                answers.wait(60)  # a hard mount whose server does not answer
+            return real_open(path, *args, **kwargs)
+
+        self.addCleanup(answers.set)
+        with mock.patch.object(profile, "ANOTHER_FOLDER_SECONDS", 0.2), mock.patch.object(os, "open", hung_open):
+            began = time.monotonic()
+            self.assertFalse(self.later_process(engine, argv, mine))  # kept for this profile's engine
+            self.assertTrue(looked.is_set())
+            with mock.patch.object(profile.threading, "Thread", side_effect=AssertionError("a second look started")):
+                self.assertFalse(self.later_process(engine, argv, mine))
+            self.assertLess(time.monotonic() - began, 5)
+            answers.set()
+            profile._another_folder_look.join(10)
+        self.assertFalse(profile._another_folder_look.is_alive())
+        self.assertTrue(self.later_process(engine, argv, mine))
 
     def test_a_browser_of_another_profile_that_got_the_pid_is_not_the_engine(self):
         """#1052: a Firefox or Nulavio started after the lock was taken for this profile's engine whatever it ran, so a

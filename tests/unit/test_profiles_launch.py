@@ -282,6 +282,35 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
                 self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
 
+    def test_another_profile_on_a_mount_that_does_not_answer_is_not_looked_at(self):
+        """#1086: to tell whether a later process is another profile's engine, the Shell looked at the folder its
+        command line names (nsIFile, on the main thread). On a network mount whose server no longer answers, that look
+        does not return, and the window stopped responding while the menus read a staged profile's lock. That folder is
+        looked at now only on local file systems as the mount table shows them, with no link on the way: one on the
+        hung mount, a link that leads there, or a volume whose encrypted folder is there is not looked at, and the
+        process is kept for the engine (nothing started, as for any process that may be it); so it is when the mount
+        table cannot be read. One on a volume whose encrypted folder is local, or in a folder of the root file system,
+        is still another profile's engine, and the staged profile is settled."""
+        for name in (
+            "staged_plain_other_profile_hung_mount",
+            "staged_plain_other_profile_link_to_hung_mount",
+            "staged_plain_other_profile_on_hung_volume",
+            "staged_plain_other_profile_no_table",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("hungLooks", []), [], case)
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+        for name in ("staged_plain_other_profile_on_volume", "staged_plain_other_profile_on_local_folder"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case
+                )
+                self.assertEqual(case["started"], [WINDOW_STARTED], case)
+
 
 @requires_node
 class SwitchToTest(unittest.TestCase):
