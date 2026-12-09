@@ -1962,10 +1962,23 @@ class EngineStartedDuringPrepareTest(TempHome):
 
     def test_the_lock_holds_while_the_launcher_reads_the_engines_lock_itself(self):
         """The lock is an open-file-description one: `running_pid` opening and closing `.parentlock` in this process
-        (parentlock_holder) does not let it go, as it would a POSIX lock. Free again after the block."""
+        (parentlock_holder) does not let it go, as it would a POSIX lock. A crashed engine's `+` link is there, so
+        `running_pid` gets past the link to that read. Free again after the block."""
+        lock_link = self.prof.path / "lock"
+        os.symlink(f"127.0.0.1:+{gone_pid()}", lock_link)
+        read = []
+        real_holder = profile.parentlock_holder
+
+        def parentlock_holder(*args, **kw):
+            read.append(True)
+            return real_holder(*args, **kw)
+
         with profile.engine_lock(self.prof.path, "work") as held:
             self.assertTrue(held)
-            self.assertIsNone(self.prof.running_pid())
+            with mock.patch.object(profile, "parentlock_holder", parentlock_holder):
+                self.assertIsNone(self.prof.running_pid())
+            self.assertEqual(read, [True], "running_pid did not read the engine's lock")
+            lock_link.unlink()  # gone, as the stand-in makes its own
             self.assertEqual(engine_stand_in(self, self.prof.path)[1], "refused")
         engine, said = engine_stand_in(self, self.prof.path)
         self.assertEqual(said, "open")
