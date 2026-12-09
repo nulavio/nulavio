@@ -203,6 +203,13 @@ class NewTabSearchTest(unittest.TestCase):
             },
         )
 
+    def test_the_pages_window_is_found_by_either_name(self):
+        # Firefox 161 has no `ownerGlobal` (it is `documentGlobal`): read only by that name, no tab was found and every
+        # new-tab search was refused as "invalid-search" (#934, on the real engine). The 160 engine's name still works.
+        self.assertIsNone(self.out["same"]["refused"])
+        self.assertIsNone(self.out["olderEngine"]["refused"])
+        self.assertEqual([each["inPagesTab"] for each in self.out["olderEngine"]["sent"]], [True])
+
     def test_a_private_window_searches_its_own_default(self):
         self.assertEqual(self.out["privateShowsNormal"], {"refused": "search-engine-changed", "sent": []})
         self.assertIsNone(self.out["privateShowsPrivate"]["refused"])

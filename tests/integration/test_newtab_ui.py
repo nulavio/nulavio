@@ -504,6 +504,38 @@ return { shown: !row.hidden && row.checkVisibility(), checked: input.checked, di
             harness.wait_until(lambda: self.m.chrome("return gBrowser.selectedBrowser.currentURI.host;") == "nova.example", 15)
         )
 
+    def test_12_an_ordinary_search_goes_to_the_default_engine(self):
+        """#934: the search typed in the new tab goes to the default engine, in the page's own tab. On Firefox 161 the
+        page's tab was not found (an element's window is `documentGlobal` there) and every search was refused with
+        "Essa pesquisa não pôde ser enviada."; test_11 only reaches the refusal for another engine."""
+        add = f"return {SEARCH}.addCustom({{name: arguments[0], url: arguments[1]}});"
+        before = self.m.chrome(f"return {SEARCH}.list();")
+        normal = next(e for e in before if e["isDefault"])
+        private = next(e for e in before if e["isDefaultPrivate"])
+        self.addCleanup(
+            self.m.chrome,
+            f"return {SEARCH}.setDefault(arguments[0]).then(() => {SEARCH}.setDefault(arguments[1], {{private: true}}));",
+            [normal["id"], private["id"]],
+        )
+        engine = self.m.chrome(add, ["Busca Comum", "https://comum.example/?q=%s"])
+        self.assertIsInstance(engine, str, engine)
+        self.addCleanup(self.m.chrome, f"return {SEARCH}.remove(arguments[0]).catch(() => null);", [engine])
+        choose = f"return {SEARCH}.choose({{id: arguments[0], privateToo: true}}).then(() => true);"
+        self.assertTrue(self.m.chrome(choose, [engine]))
+        self.open()
+        said = self.message("chooseEngineHost", "comum.example")
+        self.assertTrue(harness.wait_until(lambda: self.m.execute(SEARCH_TO)["text"] == said, 10))
+        self.m.execute(
+            "const i = document.getElementById('search-input'); i.value = 'gatos';"
+            "document.getElementById('search').requestSubmit();"
+        )
+        here = "return gBrowser.selectedBrowser.currentURI.spec;"
+        landed = harness.wait_until(lambda: (lambda spec: spec if spec != self.url else None)(self.m.chrome(here)), 15)
+        if not landed:  # still the new tab: what it says (read only then, as the page is gone once the search went)
+            self.fail(self.m.execute(SEARCH_TO))
+        self.assertEqual(self.m.chrome("return gBrowser.selectedBrowser.currentURI.host;"), "comum.example")
+        self.assertIn("q=gatos", landed)
+
     # As the person does in about:addons: uBlock Origin is installed by the policy as normal_installed, so it can be
     # disabled; the test puts it back on (#945).
     UBLOCK_ON = (

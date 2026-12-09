@@ -230,9 +230,10 @@ stand.SearchUIUtils = { loadSearch: async options => void loads.push(options) };
 stand.PrivateBrowsingUtils = { isBrowserPrivate: browser => Boolean(browser.private) };
 const tab = { linkedBrowser: null };
 const win = { gBrowser: null };
-// The page's own browser element, in a tab of a window; `inTab: false` is one the window does not have as a tab.
-const page = ({ isPrivate = false, inTab = true } = {}) => {
-  const browser = { private: isPrivate, ownerGlobal: win };
+// The page's own browser element, in a tab of a window; `inTab: false` is one the window does not have as a tab. Its
+// window is `documentGlobal` as Firefox 161 names it (no `ownerGlobal` there, #934); `older` is the 160 engine's name.
+const page = ({ isPrivate = false, inTab = true, older = false } = {}) => {
+  const browser = { private: isPrivate, [older ? "ownerGlobal" : "documentGlobal"]: win };
   win.gBrowser = { getTabForBrowser: each => (inTab && each === browser ? tab : null) };
   tab.linkedBrowser = browser;
   return browser;
@@ -254,6 +255,7 @@ const send = async (shown, { browser = page(), from = principal } = {}) => {
 };
 out.newTabSearch = { ids: { shown: shownOne.id, other: otherOne.id } };
 out.newTabSearch.same = await send({ id: shownOne.id, host: "shown.example", text: "gatos" });
+out.newTabSearch.olderEngine = await send({ id: shownOne.id, host: "shown.example", text: "gatos" }, { browser: page({ older: true }) });
 // A private window's page shows the private default, and only that one is searched there.
 out.newTabSearch.privateShowsNormal = await send({ id: shownOne.id, host: "shown.example", text: "gatos" }, { browser: page({ isPrivate: true }) });
 out.newTabSearch.privateShowsPrivate = await send({ id: otherOne.id, host: "other.example", text: "gatos" }, { browser: page({ isPrivate: true }) });

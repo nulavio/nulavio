@@ -508,7 +508,8 @@ class NulavioSearchClass {
     ) {
       fail("invalid-search");
     }
-    const win = browser?.ownerGlobal;
+    // Firefox 161 names an element's window `documentGlobal` (`ownerGlobal` before): without it no tab is found.
+    const win = browser?.documentGlobal ?? browser?.ownerGlobal;
     const tab = win?.gBrowser?.getTabForBrowser(browser);
     if (!tab || !principal) {
       fail("invalid-search"); // not a page in a tab of a browser window
