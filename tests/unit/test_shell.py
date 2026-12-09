@@ -2116,6 +2116,121 @@ class RequestWatcherTest(unittest.TestCase):
         self.assertEqual(self.out["foreign"], {"opened": [], "left": ["notes.json"]})
 
 
+AGENT = "ag-0123456789ab"
+# What a bridge driving one of the user's profiles writes in it (launcher/nulavio_launcher/ai/workspace.py ProfileTarget).
+PROFILE_MARKS = {
+    "remote.prefs.recommended": False,
+    "nulavio.ai.workspace": f"{AGENT}:4242",
+    "nulavio.ai.target": "profile",
+    "nulavio.ai.target.label": "Pessoal",
+}
+WORKSPACE_MARK_CASES = {
+    # A bridge killed while it drove the profile: its marks stayed in prefs.js, and an ordinary start reads them.
+    "stale": {"prefs": PROFILE_MARKS, "alive": False},
+    # The same, with another process under the bridge's old PID (audit A13).
+    "stale_reused_pid": {"prefs": PROFILE_MARKS, "alive": True},
+    # The engine a live bridge started in that profile: its environment names the agent.
+    "driven_profile": {"env": f"{AGENT}:4242", "prefs": PROFILE_MARKS, "alive": True},
+    # An AI Workspace: the agent's own profile, its mark in its user.js for good.
+    "workspace": {"prefs": {"remote.prefs.recommended": False, "nulavio.ai.workspace": AGENT, "nulavio.ai.target": "workspace"}},
+    "ordinary": {},
+    # remote.prefs.recommended without an agent's mark is not the Bridge's to take away.
+    "recommended_only": {"prefs": {"remote.prefs.recommended": False}},
+}
+
+
+@requires_node
+class WorkspaceMarkReadersTest(unittest.TestCase):
+    """#827: the Shell's readers of "an agent drives this window" go by NulavioAI's test of the mark (the engine's
+    environment first; an "agent:pid" mark in one of the user's profiles counts only in the engine that bridge started),
+    never by the nulavio.ai.workspace pref alone; and an ordinary start of a profile a killed bridge left its marks in
+    takes them out (R36). Run under Node against stand-ins for the engine (tests/lib/workspace_mark_driver.mjs); the
+    real engine runs the quick actions in tests/integration/test_ai_bridge.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        driver = ROOT / "tests" / "lib" / "workspace_mark_driver.mjs"
+        cls.out = {}
+        for name, case in WORKSPACE_MARK_CASES.items():
+            done = subprocess.run(["node", str(driver), str(SHELL / "modules"), json.dumps(case)],
+                                  capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
+            cls.out[name] = json.loads(done.stdout)
+
+    STALE = ("stale", "stale_reused_pid")
+
+    def test_a_killed_bridges_mark_names_no_agent_and_no_target(self):
+        """NulavioAI.workspaceAgent() and workspaceTarget(): the target goes by the same mark."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertEqual((seen["agent"], seen["target"]), ("", None))
+
+    def test_a_killed_bridges_mark_leaves_the_first_run_interactive(self):
+        """NulavioPrivacy.firstRun()."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertTrue(seen["firstRun"], "first run counted as non-interactive")
+
+    def test_a_killed_bridges_mark_leaves_the_layout_card_offered(self):
+        """NulavioLayout.state()."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertTrue(seen["choiceCard"], "the layout's one-time card withheld")
+
+    def test_a_killed_bridges_mark_leaves_the_layout_adoption_interactive(self):
+        """NulavioLayout.adoptInitialLayout()."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertEqual((seen["adoption"], seen["adoptionCard"]), ("adopted", True))
+
+    def test_a_killed_bridges_mark_leaves_the_quick_actions_offered(self):
+        """NulavioWindow's quick actions: the assistant's, Nulavio settings and the others through workspace()."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertGreaterEqual(len(seen["quickActions"]), 7)
+                self.assertEqual([name for name, withheld in seen["quickActions"].items() if withheld], [])
+
+    def test_the_shells_start_takes_a_killed_bridges_marks_out(self):
+        """NulavioAI.clearStaleMarks(), at the Shell's start: all four, so the engine saves a prefs.js without them."""
+        for name in self.STALE:
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertEqual((seen["cleared"], seen["left"]), (True, []))
+
+    def assert_driven(self, seen: dict, target: dict) -> None:
+        self.assertEqual(seen["agent"], AGENT)
+        self.assertEqual(seen["target"], target)
+        self.assertFalse(seen["firstRun"])
+        self.assertFalse(seen["choiceCard"])
+        self.assertEqual((seen["adoption"], seen["adoptionCard"]), ("adopted", False))
+        self.assertGreaterEqual(len(seen["quickActions"]), 7)
+        self.assertEqual([name for name, withheld in seen["quickActions"].items() if not withheld], [])
+        self.assertFalse(seen["cleared"])
+
+    def test_an_engine_a_bridge_started_in_a_users_profile_is_the_agents(self):
+        seen = self.out["driven_profile"]
+        self.assert_driven(seen, {"kind": "profile", "profile": "Pessoal"})
+        self.assertEqual(seen["left"], list(PROFILE_MARKS))
+
+    def test_an_ai_workspace_is_the_agents_by_its_pref(self):
+        seen = self.out["workspace"]
+        self.assert_driven(seen, {"kind": "workspace", "profile": None})
+        self.assertEqual(seen["left"], ["remote.prefs.recommended", "nulavio.ai.workspace", "nulavio.ai.target"])
+
+    def test_an_ordinary_profile_stays_ordinary_and_keeps_what_is_not_an_agents_mark(self):
+        for name, left in (("ordinary", []), ("recommended_only", ["remote.prefs.recommended"])):
+            with self.subTest(name):
+                seen = self.out[name]
+                self.assertEqual((seen["agent"], seen["target"], seen["firstRun"], seen["choiceCard"]), ("", None, True, True))
+                self.assertEqual((seen["adoption"], seen["adoptionCard"]), ("adopted", True))
+                self.assertEqual([name for name, withheld in seen["quickActions"].items() if withheld], [])
+                self.assertEqual((seen["cleared"], seen["left"]), (False, left))
+
+
 class LayoutModuleTest(unittest.TestCase):
     """D-UX2 and UX3E: safe new-profile Lateral adoption, P3-1 listener safety and P3-2 window swap."""
 

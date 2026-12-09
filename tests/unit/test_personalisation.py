@@ -79,6 +79,9 @@ ALLOWED_BY_KIND = {"routing": {"nulavio.routing.fallbackProfile", "nulavio.routi
 # it appears. A new call anywhere, even one that reuses a pinned name, changes a count and fails here
 # until it is reviewed: an option could otherwise reach a protection through another module.
 PREF_WRITERS = {
+    # at the Shell's start, in an engine no bridge started: a killed bridge's four temporary values, only with its
+    # "agent:pid" mark (#827, R36; test_the_ai_module_clears_only_a_killed_bridges_temporary_values)
+    "NulavioAI.sys.mjs": {"clearUserPref(name)": 1},
     "NulavioAccountRules.sys.mjs": {"setStringPref(OFFERED_PREF)": 1},  # which services were offered here (#220)
     # in an engine an agent drives only: the engine's Local Network Access and restoring a backup, on the default branch
     # and locked, never saved to the profile (#243, LOCAL_NETWORK_PREFS and AGENT_ENGINE_PREFS;
@@ -507,6 +510,24 @@ class PrefWriterInventoryTest(unittest.TestCase):
         self.assertIn("if (Services.prefs.prefHasUserValue(name) && current === value) {", body)
         self.assertLess(body.index("current === value"), body.index("defaults.setBoolPref"))
         self.assertIn("return Boolean(Services.env.get(WORKSPACE_ENV));", source)
+
+    def test_the_ai_module_clears_only_a_killed_bridges_temporary_values(self):
+        """#827: the Shell clears what a bridge writes in one of the user's profiles (the launcher's TEMPORARY_PREFS) and
+        nothing else, never in an engine a bridge started, and never a value an enterprise policy locked."""
+        from nulavio_launcher.ai import workspace
+
+        source = (SHELL / "modules" / "NulavioAI.sys.mjs").read_text(encoding="utf-8")
+        constants = dict(re.findall(r'^const (\w+_PREF) = "([\w.]+)";', source, re.M))
+        listed = re.search(r"^const TEMPORARY_PREFS = \[(.*)\];$", source, re.M).group(1).split(", ")
+        names = {item.strip('"') if item.startswith('"') else constants[item] for item in listed}
+        self.assertEqual(names, set(workspace.TEMPORARY_PREFS))
+        body = source[source.index("  async clearStaleMarks() {") : source.index("  overview() {")]
+        self.assertIn("if (Services.env.get(WORKSPACE_ENV) || !Services.prefs.getStringPref(WORKSPACE_PREF, ", body)
+        self.assertIn('"").includes(":")', body)
+        self.assertIn("|| (await this.workspaceAgent())) {", body)
+        self.assertIn("for (const name of TEMPORARY_PREFS) {", body)
+        self.assertIn("if (Services.prefs.prefHasUserValue(name) && !Services.prefs.prefIsLocked(name)) {", body)
+        self.assertEqual(source.count("Services.prefs.clearUserPref("), 1)
 
     def test_the_meetings_module_writes_only_the_meeting_apps_switches(self):
         source = (SHELL / "modules" / "NulavioMeetings.sys.mjs").read_text(encoding="utf-8")

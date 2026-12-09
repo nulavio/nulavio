@@ -11,11 +11,14 @@ disable Safe Browsing, updates and the pop-up blocker for test automation.
 The endpoint listens on 127.0.0.1 on a random port; the engine refuses
 WebSocket upgrades that carry an Origin header (web pages) or a foreign Host.
 
-What the Shell in these windows reads (NulavioAI.sys.mjs): the prefs
-`nulavio.ai.workspace` (which agent drives the window) and `nulavio.ai.target`
-("workspace", or "profile" with `nulavio.ai.target.label` for one of the user's
-own profiles). NulavioAgentNetwork.sys.mjs reads the engine's environment
-(WORKSPACE_ENV, LOCAL_ENV) and checks the address each page loads from.
+What the Shell in these windows reads (NulavioAI.sys.mjs workspaceAgent()):
+WORKSPACE_ENV, else the pref `nulavio.ai.workspace`, for which agent drives the
+window: a bare agent id is an AI Workspace, "agent:pid" one of the user's own
+profiles (with `nulavio.ai.target.label` for its name), which counts only in
+the engine that bridge started and never by the pref alone (#827). The pref
+`nulavio.ai.target` is still written, though the Shell goes by the mark.
+NulavioAgentNetwork.sys.mjs reads the engine's environment (WORKSPACE_ENV,
+LOCAL_ENV) and checks the address each page loads from.
 """
 
 from __future__ import annotations
@@ -359,8 +362,9 @@ def die_with_parent() -> list[str]:
 
 TEMPORARY = "// nulavio-ai-temporary"
 # The prefs a ProfileTarget writes as TEMPORARY lines in a user's profile. The engine saves them in prefs.js too (#639):
-# remote.prefs.recommended there is a critical Guard finding (`nulavio run` refuses to start the profile), and the Shell
-# reads the nulavio.ai.* ones as "an agent drives this window".
+# remote.prefs.recommended there is a critical Guard finding (`nulavio run` refuses to start the profile). The Shell
+# reads the nulavio.ai.* ones as "an agent drives this window" only in the engine this bridge started (#827), and takes
+# what a killed bridge left out at the start of an engine no bridge started (NulavioAI.clearStaleMarks, the same four).
 TEMPORARY_PREFS = frozenset({"remote.prefs.recommended", "nulavio.ai.workspace", "nulavio.ai.target", "nulavio.ai.target.label"})
 
 
@@ -381,7 +385,9 @@ class ProfileTarget(Workspace):
     user values and saves them in prefs.js, so when the agent's session ends
     they are removed from both files once the engine has exited (#639). A bridge
     that is killed leaves them in both until the next agent session in that
-    profile, which removes them before it writes its own (R36).
+    profile, which removes them before it writes its own (R36); an ordinary
+    start of the profile meanwhile takes the values out of prefs.js through its
+    Shell (#827), and a `nulavio run` writes user.js anew.
     """
 
     # An engine of the user's profile that quits by itself (its connection closed) may be writing prefs.js, the session

@@ -1825,6 +1825,9 @@ class WindowUI {
       panel. Nothing is sent. Not offered in private windows or where an agent drives the browser. */
   #addQuickAction() {
     const top = () => Services.wm.getMostRecentBrowserWindow();
+    // Where an agent drives the browser, by NulavioAI's test of the mark: never the pref alone, which a killed bridge
+    // leaves behind in one of the user's profiles (#827). isUnsupported is asked synchronously.
+    const workspace = () => Boolean(lazy.NulavioAI.workspaceAgentNow());
     try {
       lazy.ActionsProviderQuickActions.addAction(QUICK_ACTION, {
         commands: ["assistente", "perguntar ao assistente", "assistant", "ask the assistant"],
@@ -1832,7 +1835,7 @@ class WindowUI {
         label: "nulavio-quickaction-assistant",
         isUnsupported: () => {
           const win = top();
-          return !win || lazy.PrivateBrowsingUtils.isWindowPrivate(win) || Boolean(Services.prefs.getStringPref("nulavio.ai.workspace", ""));
+          return !win || lazy.PrivateBrowsingUtils.isWindowPrivate(win) || workspace();
         },
         onPick: (_queryContext, controller) => {
           const win = controller?.browserWindow ?? top();
@@ -1844,7 +1847,6 @@ class WindowUI {
           return null;
         },
       });
-      const workspace = () => Boolean(Services.prefs.getStringPref("nulavio.ai.workspace", ""));
       lazy.ActionsProviderQuickActions.addAction("nulavio-settings", {
         commands: ["nulavio", "configurações do nulavio", "nulavio settings"],
         icon: WebExtensionPolicy.getByID(SHELL)?.getURL("shared/nulavio-symbol-mono.svg") ?? "",
