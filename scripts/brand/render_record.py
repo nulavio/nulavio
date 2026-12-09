@@ -4,7 +4,7 @@
 A PNG cannot be compared with its SVG the way a generated SVG is compared with its generator: its
 bytes depend on the host's rasteriser and fonts. So the generators that rasterise (build_icons.py,
 build_social.py) write, in docs/brand/assets/rendered.json, the SHA-256 of each picture they made
-and of every file it was made from, and tests/unit/test_brand_and_docs.py checks that the files in
+and of every file it was made from, and tests/unit/test_render_record.py checks that the files in
 the tree still have those hashes. A source changed without its picture being rendered again (an
 ICON_SCALE change with build_logo.py run but build_icons.py not, or build_social.py --svg-only),
 or a picture changed by hand, then fails a test that names the generator to run.
