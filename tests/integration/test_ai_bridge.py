@@ -30,7 +30,7 @@ from mcp_client import McpClient
 from test_window_band import BAND_PROBE, assert_band
 
 from nulavio_launcher import engine as engine_mod
-from nulavio_launcher import guard
+from nulavio_launcher import guard, prefs
 from nulavio_launcher.ai import audit, policy, registry, tools, workspace
 from nulavio_launcher.ai.bidi import Bidi, script_result
 from nulavio_launcher.vault import sodium, storage
@@ -1650,7 +1650,8 @@ class AiBridgeTest(unittest.TestCase):
         that profile (the Nulavio engine started as `nulavio run --allow-weakened` starts it, with no bridge)
         offers the quick actions even with that bridge's PID alive (audit A13: the mark counts only in the engine the
         bridge started), and its Shell takes the values out, so the engine saves a prefs.js without them: the next
-        `nulavio run` meets no critical Guard finding for them."""
+        `nulavio run` meets no critical Guard finding for them. (With the bridge's process gone, `nulavio run` takes
+        them out itself before its audit: tests/unit/test_profile_and_paths.py, KilledBridgeMarksTest.)"""
         work = self.home / "user-profiles" / "work"
         work.mkdir(parents=True)
         left = {
@@ -1674,8 +1675,11 @@ class AiBridgeTest(unittest.TestCase):
         saved = (work / "prefs.js").read_text(encoding="utf-8")
         self.assertIn('user_pref("termsofuse.acceptedVersion", 4);', saved)
         self.assertEqual([name for name in temporary if f'"{name}"' in saved], [])
-        critical = [f.pref for f in guard.audit(work) if f.severity == "critical" and f.pref in workspace.TEMPORARY_PREFS]
-        self.assertEqual(critical, [])
+        # prefs.js alone, as `nulavio run` audits it: it replaces user.js, where the harness wrote its own
+        # remote.prefs.recommended line (enable_marionette), before the audit.
+        saved_values = prefs.read_user_prefs(work / "prefs.js")
+        findings = guard.audit(work, effective=saved_values)
+        self.assertEqual([f.pref for f in findings if f.severity == "critical" and f.pref in workspace.TEMPORARY_PREFS], [])
 
 
 if __name__ == "__main__":
