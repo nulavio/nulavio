@@ -444,6 +444,42 @@ class Container:
         self.check_root()
         return Vault.load(self.vault_path)
 
+    def key_file_gone(self) -> bool:
+        """Whether neither vault.json nor its .bak is there, looked for without reading them and only once P.vault
+        itself is checked (#964 review, rounds 1 to 3). A refused P.vault, or a key file there in any form, is False:
+        the profile may be protected and open with it. So is a look-up that fails for any other reason than "not
+        there" (EIO, say)."""
+        try:
+            self.check_root()
+        except StorageError:
+            return False
+        for saved in (self.vault_path, self.vault_path.with_suffix(".json.bak")):
+            try:
+                os.lstat(saved)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            return False
+        return True
+
+    def keyring_entries(self) -> list[dict[str, str]]:
+        """The computer-login entries that this P.vault's key files name (vault.json and its .bak, both read), for
+        the deferred undo of an interrupted protection to take back once it has removed them (#974). Only what
+        add_os_keyring() writes counts: an os-keyring envelope whose attributes are exactly a Nulavio item's for the
+        profile that key file names, so no attributes a damaged or foreign file holds can name another program's
+        item. A key file that cannot be read gives none: what it names is not known, and its entries stay. The MAC is
+        not checked (no key is at hand); the caller checks that no other saved key file names an entry before it
+        takes it back (profiles._used_elsewhere). Called once check_root() has passed."""
+        found: list[dict[str, str]] = []
+        for saved in (self.vault_path, self.vault_path.with_suffix(".json.bak")):
+            try:
+                named = keyring_attributes_in(saved)
+            except ValueError:
+                continue
+            found += [attributes for attributes in named if attributes not in found]
+        return found
+
     def check_root(self) -> None:
         """P.vault itself, before anything in it is read, locked, mounted or written (#841, I9): a folder of this
         user's, not a link, and at most 0700. A broader mode (a backup put back by hand) is made 0700 first, through
@@ -630,9 +666,10 @@ class Container:
         self.new_volume = True
 
     def mount(self, vault: Vault, idle_minutes: int | None = None, cancelled=None) -> bool:
-        """`cancelled`: asked once the state lock is had, before anything else. When it answers true (the person
-        cancelled the phone session while this waited, for the auto-lock watcher closing the profile or another
-        unlock), this raises "cancelled" and opens nothing (#783 review, round 3).
+        """`cancelled`: asked while the state lock is waited for, and again once it is had, before anything else.
+        When it answers true (the person cancelled the phone session while this waited, for the auto-lock watcher
+        closing the profile or another unlock), this raises "cancelled" and opens nothing (#783 review, round 3),
+        at once rather than when the lock is let go (#832).
 
         Returns True when this call mounted the volume, and False when it found the volume open (another unlock
         mounted it, before this call or while it waited at the state lock). Only the unlock that mounted the volume
@@ -641,7 +678,7 @@ class Container:
         if not self.vault_path.exists():
             raise StorageError("not-encrypted")
         # The state lock before the volume is mounted: if it cannot be had, nothing is opened.
-        with self._state_lock():
+        with self._state_lock(cancelled=cancelled):
             if cancelled is not None and cancelled():
                 raise StorageError("cancelled", "the request was cancelled while it waited")
             # Checked only under the lock, and only then for files in the folder: another unlock of this profile (a
@@ -835,10 +872,13 @@ class Container:
             os.close(volume)
 
     @contextlib.contextmanager
-    def _state_lock(self, wait: float = 120.0):
+    def _state_lock(self, wait: float = 120.0, cancelled=None):
         """One process at a time checks and writes the generation, or changes the unlock methods:
         two that each started from the same key file would otherwise both save "the next"
         generation, and the second would bring back what the first removed.
+
+        `cancelled` (mount's): asked while the lock is held by another; when it answers true, StorageError
+        ("cancelled") and the lock is not taken (#832). Only a hint: the caller asks it again under the lock.
 
         P.vault is checked first (check_root), and the lock file must be a regular file of this user's with no
         other name: one put back with a broader mode is made 0600, as the phone request's lock is (#841, I9)."""
@@ -859,6 +899,8 @@ class Container:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
+                    if cancelled is not None and cancelled():
+                        raise StorageError("cancelled", "the request was cancelled while it waited") from None
                     if time.monotonic() >= deadline:
                         raise StorageError("busy", "another change to this profile is in progress") from None
                     time.sleep(0.2)
@@ -1169,6 +1211,9 @@ class Container:
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
 
+        A last attempt that fails past `wait` looks again first: a volume gone
+        meanwhile by other means ends as a lock, with the folder made 0500 (#1162).
+
         `strict`, for a lock and the watcher: every look at whether the volume
         is still mounted reads the mount table strictly, and one that cannot be
         read raises "storage-failed" (mount_check_failed), never read as
@@ -1205,6 +1250,12 @@ class Container:
             if result.returncode == 0:
                 break
             if time.monotonic() > deadline:
+                # The volume may have gone between this loop's look and that last attempt (unmounted by hand, or
+                # another lock won), and fusermount then fails as P is no longer a mount point. Nothing mounted now is
+                # a locked profile: on to the bare folder's repair below, not "busy", and no detach of a bare folder
+                # (#1162). Asked as every look here is (strictly for a lock), before the detach and its `unless`.
+                if not mounted():
+                    break
                 if lazy_after:
                     check()
                     subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
@@ -1230,6 +1281,60 @@ MIGRATION_ATTR = "user.nulavio.migration.v1"  # on the original directory and P.
 MIGRATED = "migrated"  # in P.vault/: the copy into the volume is complete
 
 
+KEY_FILE_LIMIT = 4 * 1024 * 1024  # far more than any key file Nulavio writes; a larger one is not read for entries
+
+
+def keyring_attributes_in(path: Path) -> list[dict[str, str]]:
+    """The Nulavio computer-login items a key file at `path` names (#974): each os-keyring envelope's attributes, when
+    they are exactly keyring_attributes(profile_id, envelope_id) for the profile the file names. A file that is not
+    there names none; one that cannot be read (not a regular file of the user's, a link, a FIFO, larger than any key
+    file, not JSON, not a key file's shape) raises ValueError, as what it names is not known."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ValueError(f"{path.name}: {type(exc).__name__}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > KEY_FILE_LIMIT:
+            raise ValueError(f"{path.name}: not a key file of the user's")
+        data = b""
+        while len(data) <= KEY_FILE_LIMIT:
+            chunk = os.read(fd, KEY_FILE_LIMIT + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError as exc:
+        raise ValueError(f"{path.name}: {type(exc).__name__}") from None
+    finally:
+        os.close(fd)
+    if len(data) > KEY_FILE_LIMIT:
+        raise ValueError(f"{path.name}: larger than any key file")
+    try:
+        meta = json.loads(data.decode("utf-8"))
+        profile_id = meta["profile_id"]
+        envelopes = meta["envelopes"]
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise ValueError(f"{path.name}: not a key file") from None
+    if not isinstance(profile_id, str) or not isinstance(envelopes, list):
+        raise ValueError(f"{path.name}: not a key file")
+    found = []
+    for envelope in envelopes:
+        if not isinstance(envelope, dict) or envelope.get("method") != "os-keyring":
+            continue
+        fields = envelope.get("data")
+        attributes = fields.get("attributes") if isinstance(fields, dict) else None
+        envelope_id = envelope.get("id")
+        if (
+            isinstance(envelope_id, str)
+            and envelope_id
+            and attributes == {"application": "nulavio", "nulavio-profile": profile_id, "nulavio-envelope": envelope_id}
+        ):
+            found.append(dict(attributes))
+    return found
+
+
 class _Interrupted(BaseException):
     pass
 
@@ -1252,6 +1357,13 @@ def _signals_as_exceptions():
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+
+
+def signals_as_exceptions():
+    """_signals_as_exceptions() for a caller outside this module: vault.cli._protect() holds it from before it makes
+    the computer-login entry until encrypt_existing() is done, so that a SIGTERM or SIGHUP while the recovery code's
+    key is derived or the migration lock is waited for reaches its clean-up, which takes the entry back (#974)."""
+    return _signals_as_exceptions()
 
 
 def _migration_lock(path: Path, *, wait: bool) -> int | None:
@@ -1524,8 +1636,12 @@ def _left_by_protection(path: Path, staging: Path) -> None:
         raise UnsafeStaging("a folder, while the profile's own folder holds files", staging)
 
 
-def recover_interrupted(path: Path) -> str | None:
+def recover_interrupted(path: Path, *, removed: list | None = None) -> str | None:
     """Finish or undo a migration that a crash, SIGKILL or power loss interrupted (audit V5).
+
+    `removed`, when given, gets the attributes of the computer-login entries that the key file an undo removed
+    named (Container.keyring_entries(), read under the migration lock before the undo), for the caller to take back
+    once no other saved key file names them (profiles.container, #974). Nothing is added unless it returns "undone".
 
     Without this the plaintext copy stayed next to the profile, unnoticed, while the
     profile was reported as protected. A complete copy is finished (the plaintext is
@@ -1626,7 +1742,12 @@ def recover_interrupted(path: Path) -> str | None:
         if not volume:  # with the protection's volume at P, P is that volume, whatever it holds
             _left_by_protection(path, staging)
         _require_migration(staging, root)
+        # The computer-login entries its key file names, read before the undo removes it (#974): the undo runs here,
+        # which knows nothing of the keyring, and those entries would be left with nothing they open.
+        entries = container.keyring_entries()
         _undo(path, staging)
+        if removed is not None:
+            removed += entries
         return "undone"
     finally:
         _release(path, fd)
@@ -1688,37 +1809,46 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
                     _abandon_start(path, container.root)
                 raise
             try:
-                # On disk before the key file is: a power cut must not keep the key file and lose the
-                # rename, which would be the very state this order exists to rule out.
-                _fsync_dir(path.parent)
-                vault.save()
-                container.init(vault)
-                container.mount(vault)
-                for item in staging.iterdir():
-                    target = path / item.name
-                    if item.is_dir() and not item.is_symlink():
-                        shutil.copytree(item, target, symlinks=True)
-                    else:
-                        shutil.copy2(item, target, follow_symlinks=False)
-                container.unmount()
-            except BaseException:
-                _undo(path, staging)
-                raise
-            try:
-                _mark_complete(container.root, operation)
-            except BaseException:
-                # Until the receipt is in place (the sync, its temporary file), a stop or a failure is undone at once,
-                # as before (#1206 review), which also clears a new computer-login entry
-                # (vault.profiles.entry_unused). Once it can be visible, only recovery may decide the outcome; one that
-                # cannot be looked up is not taken for none.
                 try:
-                    published = _present(container.root / MIGRATED)
-                except StorageError:
-                    published = True
-                if not published:
+                    # On disk before the key file is: a power cut must not keep the key file and lose the
+                    # rename, which would be the very state this order exists to rule out.
+                    _fsync_dir(path.parent)
+                    vault.save()
+                    container.init(vault)
+                    container.mount(vault)
+                    for item in staging.iterdir():
+                        target = path / item.name
+                        if item.is_dir() and not item.is_symlink():
+                            shutil.copytree(item, target, symlinks=True)
+                        else:
+                            shutil.copy2(item, target, follow_symlinks=False)
+                    container.unmount()
+                except BaseException:
                     _undo(path, staging)
+                    raise
+                try:
+                    _mark_complete(container.root, operation)
+                except BaseException:
+                    # Until the receipt is in place (the sync, its temporary file), a stop or a failure is undone at
+                    # once, as before (#1206 review), which also clears a new computer-login entry
+                    # (vault.profiles.entry_unused). Once it can be visible, only recovery may decide the outcome; one
+                    # that cannot be looked up is not taken for none.
+                    try:
+                        published = _present(container.root / MIGRATED)
+                    except StorageError:
+                        published = True
+                    if not published:
+                        _undo(path, staging)
+                    raise
+                _finish_migration(staging, container.root)
+            except BaseException:
+                # Whether this request's key file is gone, looked at here, under the migration lock (#974): once it is
+                # released, another protection of the profile that waited for it may save its own key file there,
+                # which the caller would take for this one and keep a computer-login entry that opens nothing. Any key
+                # file there now is this request's: none was there when the lock was taken (above).
+                if "generation" in vault.meta:  # set by save() before its first write
+                    vault.key_file_gone = container.key_file_gone()
                 raise
-            _finish_migration(staging, container.root)
     finally:
         _release(path, fd)
     return container

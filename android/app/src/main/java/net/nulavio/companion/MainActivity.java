@@ -531,6 +531,7 @@ public final class MainActivity extends Activity {
             case "bad-expiry": return getString(R.string.error_bad_expiry);
             case "not-for-this-phone": return getString(R.string.error_not_for_this_phone);
             case "unreachable": case "timeout": case "closed": return getString(R.string.error_unreachable);
+            case "cancelled": return getString(R.string.error_cancelled); // the computer ended the request (#832)
             case "sas-mismatch": return getString(R.string.pairing_cancelled);
             case "unsupported-version": return getString(R.string.error_version);
             case "bad-commitment": return getString(R.string.error_bad_commitment);

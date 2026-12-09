@@ -32,8 +32,11 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 // deletes (#1093 review): what the group's list says of the profile once the launches of a case have begun: null when
 // it is deleted meanwhile (its engine exited without answering, so its lock no longer kept it), or the directory of a
 // new profile that got its id; undefined, it stays. removed: true from then on.
+// mounts (#1086): the mount table's lines after the root file system's (a local one); null, it cannot be read. hung: a
+// folder on a mount whose server no longer answers: a look at it or below it, or through a link that leads there, would
+// not return in the engine, and here is recorded in hungLooks (and fails).
 const STALL_MS = 25000;
-const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false, failMs: 0, stalls: false, stalling: false, blocked: [], locks: [], lockReads: 0 };
+const state = { driven: false, lock: "plain", running: true, exitOnSend: false, files: new Map(), targets: new Map(), processes: new Map(), lockAges: new Map(), settle: null, answersAfter: null, booting: null, up: false, failMs: 0, stalls: false, stalling: false, blocked: [], locks: [], lockReads: 0, mounts: [], hung: null, hungLooks: [] };
 
 const service = {
   currentProfile: { id: "current" },
@@ -222,7 +225,12 @@ globalThis.IOUtils = {
   // without maxBytes, nothing comes back; with it, up to that many bytes.
   read: async (path, { maxBytes } = {}) => {
     let text;
-    if (path === "/proc/uptime") {
+    if (path === "/proc/self/mountinfo") {
+      if (state.mounts === null) {
+        throw new Error("Could not open the file at /proc/self/mountinfo");
+      }
+      text = ["22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw", ...state.mounts].map(line => `${line}\n`).join("");
+    } else if (path === "/proc/uptime") {
       text = `${BOOT_AGE / 1000} 1234.5\n`;
     } else {
       const { held, what } = proc(path);
@@ -240,6 +248,16 @@ globalThis.IOUtils = {
     return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
   },
 };
+// A look at `path` that would not return in the engine (#1086): at or below the hung folder, or, when the look
+// follows a link (`follows`), at a link that leads there.
+function hangs(path, follows) {
+  const under = at => state.hung !== null && (at === state.hung || at.startsWith(`${state.hung}/`));
+  const leads = follows && state.files.get(path) === "link" ? (state.targets.get(path) ?? "") : null;
+  if (under(path) || (leads !== null && under(leads))) {
+    state.hungLooks.push(path);
+    throw new Error(`a look at ${path} that does not return`);
+  }
+}
 globalThis.Ci = { nsIFile: {} };
 globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
@@ -253,9 +271,11 @@ globalThis.Cc = {
       // "unreadable": an entry whose look-up fails otherwise (EIO, a FUSE mount whose daemon is gone), access(F_OK) and
       // lstat alike.
       exists() {
+        hangs(this.path, true);
         return state.files.has(this.path) && !["dangling", "unreadable"].includes(state.files.get(this.path));
       },
       isSymlink() {
+        hangs(this.path, false); // lstat: the link itself
         state.onLook?.(this.path);
         if (!state.files.has(this.path)) {
           throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
@@ -266,16 +286,21 @@ globalThis.Cc = {
         return ["link", "dangling"].includes(state.files.get(this.path));
       },
       isDirectory() {
+        hangs(this.path, true);
         return ["folder", "link"].includes(state.files.get(this.path));
       },
-      normalize() {},
+      normalize() {
+        hangs(this.path, true);
+      },
       get target() {
         if (this.path.startsWith("/proc/")) {
           return proc(this.path).held.exe;
         }
+        hangs(this.path, true); // the engine's GetNativeTarget looks where it leads too
         return state.targets.get(this.path) ?? "";
       },
       get lastModifiedTimeOfLink() {
+        hangs(this.path, false);
         return FIXTURE_NOW - (state.lockAges.get(this.path) ?? LOCK_AGE);
       },
     }),
@@ -321,12 +346,19 @@ const PROCESSES = {
     argv: ["firefox", "--profile", "/profiles/personal"],
     holds: "/profiles/personal",
   },
+  // #1086: the engine of a profile whose folder is on a network mount, named directly or through a link to it there.
+  other_profile_nas: { comm: "firefox", state: "S", threads: 60, age: later, exe: "/usr/lib64/firefox/firefox", argv: ["firefox", "--profile", "/mnt/nas/personal"], holds: "/mnt/nas/personal" },
+  other_profile_via_nas: { comm: "firefox", state: "S", threads: 60, age: later, exe: "/usr/lib64/firefox/firefox", argv: ["firefox", "--profile", "/profiles/to-nas"], holds: "/mnt/nas/personal" },
   // A fork server's child: retitled, forked with no exec since (flags: PF_FORKNOEXEC).
   content: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [`${ENGINE} -contentproc -isForBrowser 4000 tab`], flags: 0x40 },
   // Later ones that may be on this profile stay its engine: one started without its profile in the command line
   // (the engine's start-up chooser).
   unnamed: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [ENGINE] },
 };
+
+// #1086: an NFS mount, and a gocryptfs volume at the other profile's folder whose encrypted folder is `source`.
+const NAS = "40 22 0:52 / /mnt/nas rw,relatime shared:30 - nfs4 nas:/export rw,vers=4.2,hard";
+const volume = source => `41 22 0:53 / /profiles/personal rw,nosuid,nodev,relatime shared:31 - fuse.gocryptfs ${source} rw,user_id=1000`;
 
 /** A launch through the engine's own path (its menus call service.launchInstance), in the given conditions. */
 // staged: true (a folder), "file" or "link" at P.plaintext-migrating. engine: "running" when an engine has the
@@ -346,12 +378,20 @@ function prepare(conditions) {
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
   Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false, onLook: conditions.onLook ?? null });
+  Object.assign(state, { mounts: conditions.mounts === undefined ? [] : conditions.mounts, hung: conditions.hung ?? null, hungLooks: [] });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
   state.processes = new Map();
   state.lockAges = new Map();
+  state.files.set("/profiles", "folder");
   state.files.set("/profiles/personal", "folder"); // another profile's folder
   state.files.set(PROFILE, "folder");
+  // #1086: a network mount's folders, a link to one of them, and volumes' encrypted folders.
+  for (const folder of ["/mnt", "/mnt/nas", "/mnt/nas/personal", "/mnt/nas/personal.cipher", "/profiles/personal.cipher"]) {
+    state.files.set(folder, "folder");
+  }
+  state.files.set("/profiles/to-nas", "link");
+  state.targets.set("/profiles/to-nas", "/mnt/nas/personal");
   if (engine) {
     state.files.set(`${PROFILE}/lock`, "link");
     state.targets.set(`${PROFILE}/lock`, "127.0.1.1:+4242");
@@ -393,6 +433,7 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
     helper: state.helper,
     staged: state.files.has(STAGING),
     ...(conditions.locks ? { lockReads: state.lockReads } : {}),
+    ...(conditions.hung ? { hungLooks: state.hungLooks } : {}),
   };
 }
 
@@ -546,6 +587,17 @@ const cases = {
   staged_plain_zombie: () => launch({ staged: true, settle: undone, engine: "zombie", running: false }),
   staged_moved_reused_pid: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "reused", running: false, urls: ["https://example.org/moved"] }),
   staged_locked_reused_pid: () => launch({ lock: "locked", staged: true, settle: finished, engine: "reused", urls: ["https://example.org/moved"] }),
+  // #1086: another profile's folder on a network mount whose server no longer answers is not looked at (a look would
+  // hold the Shell's main thread), named directly, through a link, or as a volume's encrypted folder: the process is
+  // kept for the engine. One on a volume whose encrypted folder is local is looked at, and is another profile's engine;
+  // so is one in a folder of that name on the root file system (no mount there). A mount table that cannot be read
+  // keeps it.
+  staged_plain_other_profile_hung_mount: () => launch({ staged: true, settle: undone, engine: "other_profile_nas", running: false, mounts: [NAS], hung: "/mnt/nas" }),
+  staged_plain_other_profile_link_to_hung_mount: () => launch({ staged: true, settle: undone, engine: "other_profile_via_nas", running: false, mounts: [NAS], hung: "/mnt/nas" }),
+  staged_plain_other_profile_on_hung_volume: () => launch({ staged: true, settle: undone, engine: "other_profile", running: false, mounts: [NAS, volume("/mnt/nas/personal.cipher")], hung: "/mnt/nas" }),
+  staged_plain_other_profile_on_volume: () => launch({ staged: true, settle: undone, engine: "other_profile", running: false, mounts: [volume("/profiles/personal.cipher")] }),
+  staged_plain_other_profile_on_local_folder: () => launch({ staged: true, settle: undone, engine: "other_profile_nas", running: false }),
+  staged_plain_other_profile_no_table: () => launch({ staged: true, settle: undone, engine: "other_profile", running: false, mounts: null }),
   // ...and one that may be its engine still holds it back when it does not answer.
   staged_plain_zombie_leader: () => launch({ staged: true, settle: undone, engine: "zombie_leader", running: false }),
   staged_plain_unnamed_engine: () => launch({ staged: true, settle: undone, engine: "unnamed", running: false }),
