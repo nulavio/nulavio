@@ -9863,7 +9863,7 @@ class HelperApiTest(StorageCase):
         killed = mock.patch.object(vault_cli, "_record", side_effect=SystemExit("killed"))
         with killed, self.assertRaises(SystemExit):
             vault_cli.api_request({"op": "new-recovery-code", "path": str(prof.path), "current": PASSWORD})
-        real_save, real_read = Vault.save, Path.read_text
+        real_save, real_open = Vault.save, open
         state = {"saved": False}
 
         def written_then_failed(vault, *args, **kwargs):
@@ -9872,13 +9872,61 @@ class HelperApiTest(StorageCase):
             raise OSError(5, "Input/output error")
 
         def unreadable_after(path, *args, **kwargs):
-            if state["saved"] and path.name == "vault.json":
+            if state["saved"] and isinstance(path, (str, os.PathLike)) and Path(path).name == "vault.json":
                 raise OSError(5, "Input/output error")
-            return real_read(path, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
 
         request = {"op": "unlock", "path": str(prof.path), "method": "recovery-code", "secret": old_code, "autolock": False}
-        with mock.patch.object(Vault, "save", written_then_failed), mock.patch.object(Path, "read_text", unreadable_after):
+        with mock.patch.object(Vault, "save", written_then_failed), mock.patch("builtins.open", unreadable_after):
             self.assertEqual(vault_cli.api_request(request), {"unlocked": True, "recovery_code": "unknown"})
+        profiles.lock(prof)
+
+    def test_a_settlement_whose_key_file_is_then_larger_than_any_is_not_known(self):
+        # #841 review: the save failed after the copy was written and left in vault.json a file larger than any key
+        # file (put there by hand; load() had taken the copy). It is read back up to the limit, as load() reads it,
+        # never whole, and says nothing: not known. Read whole, it parsed and said "undone".
+        from nulavio_launcher.vault import core
+
+        prof, old_code = self.encrypted_profile()
+        killed = mock.patch.object(vault_cli, "_record", side_effect=SystemExit("killed"))
+        with killed, self.assertRaises(SystemExit):
+            vault_cli.api_request({"op": "new-recovery-code", "path": str(prof.path), "current": PASSWORD})
+        real_save, real_open = Vault.save, open
+        state = {"saved": False}
+        reads = []
+
+        def written_then_failed(vault, *args, **kwargs):
+            real_save(vault, *args, **kwargs)
+            text = vault.path.read_text()
+            vault.path.write_text(text + " " * (core.KEY_FILE_READ_LIMIT + 1 - len(text.encode())))
+            state["saved"] = True
+            raise OSError(5, "Input/output error")
+
+        class Counted:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, size=-1):
+                data = self.handle.read(size)
+                reads.append(len(data))
+                return data
+
+        def counted_after(path, *args, **kwargs):
+            handle = real_open(path, *args, **kwargs)
+            named = isinstance(path, (str, os.PathLike)) and Path(path).name == "vault.json"
+            return Counted(handle) if state["saved"] and named else handle
+
+        request = {"op": "unlock", "path": str(prof.path), "method": "recovery-code", "secret": old_code, "autolock": False}
+        with mock.patch.object(Vault, "save", written_then_failed), mock.patch("builtins.open", counted_after):
+            self.assertEqual(vault_cli.api_request(request), {"unlocked": True, "recovery_code": "unknown"})
+        self.assertTrue(reads)
+        self.assertLessEqual(max(reads), core.KEY_FILE_READ_LIMIT + 1)
         profiles.lock(prof)
 
     def test_a_settlement_saved_but_not_recorded_says_so(self):

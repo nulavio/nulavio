@@ -79,6 +79,8 @@ Replay: `s` and `req_id` are one-shot; the desktop keeps the last 1024 request i
 
 Password + phone (`combined` envelope): the desktop stretches the password first, sends the request for that envelope, and opens it with `KDF(constant, "combined-kek", KEK_password, KEK_phone)`. Neither factor alone opens it, and a wrong password is only detected after the phone answered.
 
+The record of a profile's pending phone request (in the runtime folder, see Replay above) holds one session id, 22 characters. It is read up to 1 KiB: a longer one, put there by hand, names no session. A "replaced" notice is believed only when the record holds a session id: one that holds none (edited by hand) does not end the pending request, and that request still opens nothing while the record does not name it (#841).
+
 ### Transport (S11)
 
 The phone listens for one operation and announces it over mDNS; the desktop resolves that exact name through Avahi and connects out ([ADR 0005, transport amendment](../adr/0005-phone-profile-unlock.md#transport-amendment-2026-10-27)). Desktop side: `launcher/nulavio_launcher/vault/link.py` (canonical JSON lines of at most 16 KiB, instance names `nv1-p-…`/`nv1-u-…` from BLAKE2b of the invite or request id, `ResolveService` through `busctl` on the system bus) and `vault/phone_session.py`: each pairing or unlock runs in a short-lived helper (`nulavio vault phone-session`, request on stdin) that keeps the operation's secrets in memory only and is driven by the browser through a private UNIX socket in the runtime folder.
