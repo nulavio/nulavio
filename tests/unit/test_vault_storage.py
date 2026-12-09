@@ -3103,6 +3103,16 @@ class VaultFolderTest(StorageCase):
             box.mount(again)
         self.assertEqual(ctx.exception.code, "storage-failed")
         self.assertFalse(box.mounted())
+        # Nor is a record with a byte order mark or in UTF-16, which `json.loads` would take from bytes: it is decoded
+        # as UTF-8 first.
+        for name, encode in (("bom", lambda t: b"\xef\xbb\xbf" + t.encode("utf-8")), ("utf16", lambda t: t.encode("utf-16"))):
+            box, again = self._reopened(name)
+            box.state_path.write_bytes(encode(box.state_path.read_text(encoding="utf-8")))
+            box.unmount()
+            with self.subTest(name), self.assertRaises(storage.StorageError) as ctx:
+                box.mount(again)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertFalse(box.mounted())
 
     def _reopened(self, name: str) -> tuple[storage.Container, Vault]:
         """A real volume mounted once (its record written) and left open, and its key file read again and unlocked:
