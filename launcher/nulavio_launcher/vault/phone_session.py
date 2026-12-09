@@ -340,6 +340,8 @@ def _answer(channel: link.Channel, session: Session, deadline: float) -> dict:
         if session.cancelled.is_set():
             raise link.LinkError("cancelled")
         if session.decided.is_set() and not session.decision:
+            if session.cancelled.is_set():  # a cancel sets `decided` too, after `cancelled`: one between the reads
+                raise link.LinkError("cancelled")  # is a cancel, not digits that differ (#832)
             raise ProtocolError("sas-mismatch")
         try:
             return channel.recv(min(deadline, time.monotonic() + 0.5))
@@ -485,8 +487,12 @@ def unlock(session: Session, request: dict, emit, resolver: link.Resolver = link
                     session.set("waiting-for-phone")
                 else:
                     _send_quietly(channel, {"t": "error", "code": coordinator.error or "failed"})
-            except link.LinkError:
-                pass  # a stranger or a dropped connection: keep waiting for the phone
+            except link.LinkError as exc:
+                if exc.code == "cancelled":
+                    # The phone reads only once it has sent its answer: told now, it says "cancelled" then, not
+                    # "unreachable" (#832). The loop ends at the next connect, which sees the cancel.
+                    _send_quietly(channel, {"t": "error", "code": "cancelled"})
+                # Otherwise a stranger or a dropped connection: keep waiting for the phone.
             finally:
                 channel.close()
     except Exception:

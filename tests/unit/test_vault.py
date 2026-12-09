@@ -1959,6 +1959,38 @@ class KeyringTest(VaultTestCase):
         self.assertEqual(ctx.exception.code, "locked")
         self.assertEqual(self.items(), [])
 
+    def test_a_store_stopped_by_a_signal_takes_back_what_it_may_have_made(self):
+        # #974 review: a SIGTERM that signals_as_exceptions() raises (or a Ctrl-C) while secret-tool store runs stops
+        # it, maybe after the Secret Service made the item, which no envelope then holds. It is taken back, and one
+        # never made is no error and is not logged. A store that fails on its own is left as it was: no clear is run.
+        keyring = self.keyring_that()
+        real_store = Keyring.store
+        for made in (True, False):
+            with self.subTest(made=made):
+                self.keyring_store.unlink(missing_ok=True)
+                self.keyring_argv.unlink(missing_ok=True)
+                vault, _, _ = self.new_vault()
+                events, logged = self.events()
+
+                def stopped(ring, *args, made=made):
+                    if made:
+                        real_store(ring, *args)
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(Keyring, "store", stopped), logged, self.assertRaises(KeyboardInterrupt):
+                    add_os_keyring(vault, keyring)
+                self.assertEqual(self.items(), [])
+                self.assertEqual(events, [])
+                self.assertEqual(vault.envelopes("os-keyring"), [])
+                commands = [json.loads(line)[0] for line in self.keyring_argv.read_text().splitlines()]
+                self.assertEqual(commands, ["store", "clear", "lookup"] if made else ["clear", "lookup"])
+        self.keyring_argv.unlink()
+        vault, _, _ = self.new_vault()
+        with self.assertRaises(VaultError) as ctx:
+            add_os_keyring(vault, self.keyring_that(store="refuse"))
+        self.assertEqual(ctx.exception.code, "keyring-store-failed")
+        self.assertEqual([json.loads(line)[0] for line in self.keyring_argv.read_text().splitlines()], ["store"])
+
     def test_a_take_back_the_keyring_refuses_is_logged_and_the_first_error_is_the_one_raised(self):
         vault, _, _ = self.new_vault()
         for lookup, raised in (("hang", ("keyring-unavailable", "TimeoutExpired")),

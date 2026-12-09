@@ -275,6 +275,10 @@ class Vault:
         # leaves the profile open when its own auto-lock watcher cannot start, and does not lock it under the
         # unlock that opened it. False (lock again, fail closed) unless the mount said so.
         self.found_open = False
+        # A protection that saved this key file and then failed (storage.encrypt_existing(), #974): whether its key
+        # file was gone once it was done with it (undone, or refused before it was saved), looked at under the
+        # migration lock, before another protection of the profile can save its own there. None: not looked at.
+        self.key_file_gone: bool | None = None
 
     # -- persistence ---------------------------------------------------------------
 

@@ -17,6 +17,7 @@ import stat
 import struct
 import sys
 import time
+from pathlib import Path
 
 from .. import log, profile
 from . import storage
@@ -62,8 +63,9 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         # a maintenance mount): each would look through the link, and a failure there would stop the lock before
         # the unmount. The unmount makes the bare folder read-only itself (#964 review).
         return Container(prof.path)
+    removed: list[dict[str, str]] = []
     try:
-        outcome = recover_interrupted(prof.path)
+        outcome = recover_interrupted(prof.path, removed=removed)
     except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile) as exc:
         # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
         # Or what is at P.plaintext-migrating is not a protection's copy (a file, a link, another user's folder; #1032),
@@ -89,6 +91,7 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
         # Never stdout: a helper's protocol. The name in one line (#1070).
         print("nulavio: " + RECOVERED[outcome].format(name=printable(prof.name)), file=sys.stderr)
+        _take_back_removed(prof, removed)
     outcome = recover_rekey(prof.path)
     if outcome:
         log.event("vault.rekey-recovered", profile=prof.name, outcome=outcome)
@@ -146,25 +149,68 @@ def entry_unused(box: Container, vault: Vault) -> bool:
     """Whether a new protected profile or a protection that failed left nothing its computer-login entry opens (#964
     review, rounds 1 and 2; #1323). Its key file never saved (refused, another request's key file there, no method):
     nothing, and nothing on disk is looked at. Saved: create()'s clean-up and encrypt_existing()'s undo remove it, so
-    the entry goes only when neither vault.json nor its .bak is there, looked for without reading them and only once
-    P.vault itself is checked. A refused P.vault, or a key file there in any form, keeps the entry: the profile may be
-    protected and open with it. So does a look-up that fails for any other reason than "not there" (EIO, say):
-    os.path.lexists() read that as absent (round 3)."""
+    the entry goes only when neither vault.json nor its .bak is there (Container.key_file_gone(): a refused P.vault, a
+    key file there in any form, or a look-up that fails for any other reason than "not there" keeps the entry).
+
+    A protection's own look, made by encrypt_existing() under the migration lock (Vault.key_file_gone), decides when
+    there is one (#974): once the lock is released, another protection of the profile that waited for it may have
+    saved its own key file, which a look from here would take for this one's, keeping an entry that opens nothing."""
     if "generation" not in vault.meta:  # set by save() before its first write
         return True
-    try:
-        box.check_root()
-    except storage.StorageError:
-        return False
-    for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
+    if vault.key_file_gone is not None:
+        return vault.key_file_gone
+    return box.key_file_gone()
+
+
+def _used_elsewhere(prof: profile.Profile) -> list[dict[str, str]] | None:
+    """The computer-login entries that the saved key files of the profiles beside `prof` name (each `.vault` folder in
+    its parent and in the profiles folder: vault.json, its .bak, and a new key's staged ones under rekey/), or None
+    when one of them, or a folder, cannot be read: what it names is not known (#974)."""
+    from .. import paths
+
+    used: list[dict[str, str]] = []
+    folders = {prof.path.parent}
+    with contextlib.suppress(OSError):
+        folders.add(paths.profiles_root())
+    for folder in folders:
         try:
-            os.lstat(saved)
+            with os.scandir(folder) as entries:
+                roots = [Path(entry.path) for entry in entries if entry.name.endswith(".vault")]
         except FileNotFoundError:
             continue
         except OSError:
-            return False
-        return False
-    return True
+            return None
+        for root in roots:
+            if root == Container(prof.path).root:
+                continue
+            for saved in ("vault.json", "vault.json.bak", f"{storage.REKEY}/vault.json", f"{storage.REKEY}/vault.json.bak"):
+                try:
+                    used += storage.keyring_attributes_in(root / saved)
+                except ValueError:
+                    return None
+    return used
+
+
+def _take_back_removed(prof: profile.Profile, removed: list[dict[str, str]]) -> None:
+    """After an interrupted protection was undone (recover_interrupted() returned "undone"): the computer-login
+    entries its removed key file named open nothing, and go (#974). An entry that a saved key file of another profile
+    names (its key file copied there, say) stays: it may open that profile. When one of those key files cannot be
+    read, every entry stays, logged as vault.keyring-left with code "in-use-unknown" and its nulavio-envelope (a
+    random id, no secret). One the keyring keeps is logged by take_back(). Once the migration lock is released, so
+    that the keyring, which may prompt, never holds it."""
+    if not removed:
+        return
+    used = _used_elsewhere(prof)
+    if used is None:
+        for attributes in removed:
+            log.event("vault.keyring-left", code="in-use-unknown", envelope=attributes.get("nulavio-envelope"))
+        return
+    from .cli import keyring  # the same Secret Service access as every other computer-login change
+
+    store = keyring()
+    for attributes in removed:
+        if attributes not in used:
+            take_back(store, attributes)
 
 
 def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code: str | None = None,
@@ -223,6 +269,23 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
         # engine to end (#1127 review). Outside the `try` above: OtherFileSystem is a RuntimeError too.
         mounted = _volume_visible_or_refuse(box, prof)
     if not mounted:
+        # Nothing mounted at P, so an engine with its lock there runs on the bare folder, writing its profile in the
+        # clear: one started on P while a protection stopped between making it writable for fusermount and the mount had
+        # left it so (#1033, #1054). Its lock is read as for an open profile (Profile.running_pid), and the profile is
+        # not said to be locked then: refused with a code of its own, or, with `force`, that engine is stopped as an
+        # open profile's is and the folder made read-only (#1073). No engine there: locked, as before.
+        pid = prof.running_pid()
+        if not pid:
+            return
+        if not force:
+            log.event("vault.lock-bare-folder-in-use", profile=prof.name)
+            raise EngineOnBareFolder(prof.name, pid)
+        pid = _stop_engine(prof, pid, wait=wait)
+        # A repair, as the end of an unmount makes it (#1054): through a handle on P, and only with nothing mounted
+        # there and no engine on it any more.
+        with contextlib.suppress(OSError, RuntimeError, ValueError, storage.StorageError):
+            box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
+        log.event("vault.lock", profile=prof.name, forced=bool(pid), bare=True)
         return
 
     guard = _other_file_system_guard(box, prof) if refused else None
@@ -230,26 +293,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     if pid:
         if not force:
             raise profile.ProfileInUse(f"profile '{printable(prof.name)}' is open (pid {pid}); close it or use --force")
-        # Signalled only when the engine's two marks name it, the `.parentlock` holder and the `+` link the engine
-        # writes with its own PID, and /proc does not show a later process that got a crashed engine's PID
-        # (Profile.may_signal). Anything else (another tool that took a lock of the engine's shape over a crash's link,
-        # with that PID or another, or an engine starting, before it replaces that link) is left alone (#1142 review,
-        # rounds 2 and 3). The engine removes its link before it lets its lock go, so a look in between sees a holder
-        # and no link: the profile is looked at once more, and one no engine has any more is locked (round 3).
-        if not prof.may_signal(pid):
-            pid = prof.running_pid()
-            if pid and not prof.may_signal(pid):
-                raise profile.ProfileInUse(
-                    f"profile '{printable(prof.name)}' is held by pid {pid}, which is not the engine its lock link names; it was "
-                    "not signalled: close it, or try again in a moment"
-                )
-    if pid:
-        os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + wait
-        while prof.running_pid() and time.monotonic() < deadline:
-            time.sleep(0.3)
-        if prof.running_pid():
-            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' did not close in {wait:.0f} s")
+        pid = _stop_engine(prof, pid, wait=wait)
     if after_exit:
         engine = _Engine(prof, box, grace=AUTOLOCK_GRACE)
         budget = 60.0
@@ -284,6 +328,48 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     else:
         box.unmount(strict=True, unless=guard)
     log.event("vault.lock", profile=prof.name, forced=bool(pid))
+
+
+def _stop_engine(prof: profile.Profile, pid: int, *, wait: float) -> int | None:
+    """`force`: end the engine `pid` (from running_pid()) that has the profile, and wait `wait` seconds at most for it to
+    be gone. Returns the PID signalled, or None when no engine had the profile any more at a second look.
+
+    Signalled only when the engine's two marks name it, the `.parentlock` holder and the `+` link the engine writes
+    with its own PID, and /proc does not show a later process that got a crashed engine's PID (Profile.may_signal).
+    Anything else (another tool that took a lock of the engine's shape over a crash's link, with that PID or another,
+    or an engine starting, before it replaces that link) is left alone (#1142 review, rounds 2 and 3). The engine
+    removes its link before it lets its lock go, so a look in between sees a holder and no link: the profile is looked
+    at once more, and one no engine has any more is locked (round 3)."""
+    if not prof.may_signal(pid):
+        pid = prof.running_pid()
+        if pid and not prof.may_signal(pid):
+            raise profile.ProfileInUse(
+                f"profile '{printable(prof.name)}' is held by pid {pid}, which is not the engine its lock link names; it was "
+                "not signalled: close it, or try again in a moment"
+            )
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + wait
+        while prof.running_pid() and time.monotonic() < deadline:
+            time.sleep(0.3)
+        if prof.running_pid():
+            raise profile.ProfileInUse(f"profile '{printable(prof.name)}' did not close in {wait:.0f} s")
+    return pid
+
+
+class EngineOnBareFolder(storage.StorageError):
+    """A lock request on a protected profile with nothing mounted at its folder P while an engine runs on that bare
+    folder (#1073): its files are not decrypted, but that engine writes its profile in P in the clear, so the profile is
+    not said to be locked. "bare-folder-in-use", a code of its own: "in-use" says the profile is open, and the
+    profile reads as locked everywhere else (`status`). `--force` stops that engine instead (lock())."""
+
+    def __init__(self, name: str, pid: int):
+        super().__init__(
+            "bare-folder-in-use",
+            f"profile '{printable(name)}' is not unlocked, but an engine (pid {pid}) has its folder open without its "
+            "protection and writes there in the clear; it was not locked",
+        )
+        self.pid = pid
 
 
 class OtherFileSystem(storage.StorageError):
