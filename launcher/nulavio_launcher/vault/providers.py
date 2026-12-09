@@ -103,7 +103,16 @@ def add_os_keyring(vault: Vault, keyring: Keyring, label: str = "") -> Envelope:
     attributes = keyring_attributes(vault.profile_id, envelope_id)
     kek = sodium.random_bytes(sodium.KEY_BYTES)
     try:
-        keyring.store("Nulavio profile key", attributes, kek)
+        try:
+            keyring.store("Nulavio profile key", attributes, kek)
+        except BaseException as exc:
+            # Stopped while secret-tool store ran: a SIGTERM or SIGHUP that signals_as_exceptions() raises (#974),
+            # or a Ctrl-C. subprocess.run() killed secret-tool, and the Secret Service may have made the item before
+            # that. Its id is new and no envelope holds it, so it goes as below; one never made is no error and is
+            # not logged (#974 review). A store that failed on its own (an error, a timeout) is left as it was.
+            if not isinstance(exc, Exception):
+                take_back(keyring, attributes)
+            raise
         try:
             stored = keyring.lookup(attributes)
             try:

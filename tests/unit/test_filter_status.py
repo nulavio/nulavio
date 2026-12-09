@@ -61,6 +61,37 @@ for (const [name, state] of Object.entries(cases)) {
 console.log(JSON.stringify(out));
 """
 
+# NulavioPrivacy.firstRun()'s `privateUntold` (#1369) on stand-in prefs: the profile's own first run, an agent's
+# window or a temporary profile, and whether "filter-private" is recorded; firstRunDone() records it.
+FIRSTRUN = """
+let agent = null;
+globalThis.ChromeUtils = { defineESModuleGetters(lazy) {
+  Object.defineProperty(lazy, "NulavioAI", { value: { workspaceAgentNow: () => agent } });
+}, generateQI() { return () => {}; } };
+globalThis.Ci = { nsIDNSService: {} };
+const prefs = new Map();
+globalThis.Services = { prefs: {
+  getStringPref: (name, fallback) => prefs.get(name) ?? fallback,
+  getBoolPref: (name, fallback) => prefs.get(name) ?? fallback,
+  setStringPref: (name, value) => prefs.set(name, value),
+} };
+const { NulavioPrivacy } = await import(process.argv[1]);
+const cases = JSON.parse(process.argv[2]);
+const out = {};
+for (const [name, state] of Object.entries(cases)) {
+  prefs.clear();
+  for (const [pref, value] of Object.entries(state.prefs)) prefs.set(pref, value);
+  agent = state.agent ? { id: "a" } : null;
+  out[name] = NulavioPrivacy.firstRun();
+}
+prefs.clear();
+prefs.set("nulavio.startpage.shellFirstTab", true);
+prefs.set("nulavio.firstrun.done", "welcome,finished");
+out.recorded = NulavioPrivacy.firstRunDone(["filter-private"]);
+out.recorded_pref = prefs.get("nulavio.firstrun.done");
+console.log(JSON.stringify(out));
+"""
+
 # The new tab's own functions for the line (show, showFilter, readFilter, summarise), cut from newtab.js and run on a
 # small stand-in for its page: readings that end out of order, a person who closed the details, the first run's copy
 # of the line, its welcome row, and what the polite status line says (OpenCodeReview on #939, #945).
@@ -86,6 +117,10 @@ const doneNote = el("firstrunFilterPrivate");
 doneNote.hidden = true;
 byId["firstrun-filter-private"] = note;
 byId["firstrun-done-filter-private"] = doneNote;
+// The normal new tab's copy of it, under its one line of facts, until the line has been on screen (#1369).
+const hereNote = el("firstrunFilterPrivate");
+hereNote.hidden = true;
+byId["here-filter-private"] = hereNote;
 // The welcome's facts as drawn (its filter row among them), and "Tudo pronto"'s summary, drawn with its copy of the line.
 const lists = { "#status [data-status]": Object.values(rows), '[data-copy="filter"]': [copy], '[data-fact="filter"]': [welcome],
   "#firstrun-facts li": [welcome] };
@@ -93,7 +128,11 @@ const document = {
   getElementById: id => byId[id],
   querySelector: sel => rows[/data-status="(\w+)"/.exec(sel)[1]],
   querySelectorAll: sel => lists[sel] ?? [],
+  visibilityState: "visible",
 };
+// What the page records through NulavioPrivacy.firstRunDone (#1369: the private-window line has been on screen).
+const recorded = [];
+const browser = { nulavioPrivacy: { firstRunDone: async steps => { recorded.push(steps); } } };
 // Each reading takes the next answer; a case decides when each answer comes, so in which order readings end.
 const pending = [];
 let current;
@@ -101,9 +140,12 @@ const answer = () => { let done; const promise = new Promise(r => (done = r)); p
 const extension = () => { current = answer(); return current.then(a => a.ublock); };
 // NulavioPrivacy.filter() as the page reads it: whether it filters yet, and whether it runs in private windows (#1275).
 const filtering = () => current.then(a => ({ ready: a.ready, private: a.private ?? null, privateByPolicy: a.byPolicy === true }));
-const page = new Function("document", "t", "extension", "filtering", "setTimeout", "UBLOCK_ID",
-  `${code}\nreturn { show, readFilter, summarise, notePrivate, factsRead: () => { factsRead = true; } };`)(
-  document, (key, args = []) => [key, ...args].join(" "), extension, filtering, () => 1, "uBlock0@raymondhill.net");
+// start() is what firstRun() does with NulavioPrivacy.firstRun()'s answer, stage() what its show() does (#1369).
+const page = new Function("document", "t", "extension", "filtering", "setTimeout", "UBLOCK_ID", "browser",
+  `${code}\nreturn { show, readFilter, summarise, notePrivate, seePrivate, factsRead: () => { factsRead = true; },
+    start: (untold, active) => { privateUntold = untold; firstRunHere = active; notePrivate(); },
+    stage: step => { firstRunHere = Boolean(step); notePrivate(); }, seenOn: () => privateSeenOn };`)(
+  document, (key, args = []) => [key, ...args].join(" "), extension, filtering, () => 1, "uBlock0@raymondhill.net", browser);
 const ublock = { enabled: true, version: "1.77.4" };
 const settle = () => new Promise(r => setTimeout(r, 0));
 const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].textContent, copy: copy.textContent,
@@ -111,7 +153,9 @@ const state = () => ({ line: rows.filter.textContent, said: byId["filter-now"].t
   open: byId["here-details"].open,
   summary: byId["here-summary"].textContent, row: welcome.textContent, row_level: welcome.dataset.level,
   note_hidden: note.hidden, done_note_hidden: doneNote.hidden,
-  note_room: "keepRoom" in note.dataset, done_note_room: "keepRoom" in doneNote.dataset });
+  note_room: "keepRoom" in note.dataset, done_note_room: "keepRoom" in doneNote.dataset,
+  here_note_hidden: hereNote.hidden, here_note_room: "keepRoom" in hereNote.dataset, recorded: recorded.length,
+  seen_on: page.seenOn() });
 const out = {};
 """
 PAGE = (
@@ -329,6 +373,96 @@ console.log(JSON.stringify(out));
 """
 )
 
+# #1369: a person leaves the welcome before uBlock Origin is active ("Usar os padrões", or "Configurar em 1 minuto"
+# and "Começar a navegar" before it): the stage's cards are hidden, the normal new tab comes back, and uBlock Origin
+# arrives then. The new tab says the line under its facts, said with the filter's change in its status line, and
+# records it once.
+LEFT_EARLY = (
+    SETUP
+    + r"""
+lists['[data-fact="filter"]'] = [];
+lists["#firstrun-facts li"] = [];
+let reading = page.readFilter();
+pending.shift()({ ublock: null, ready: null, private: false, byPolicy: true });
+await reading;
+page.start(true, true); // NulavioPrivacy.firstRun(): active, the line not yet told
+lists["#firstrun-facts li"] = [el("firstrunNothingSent")];
+page.notePrivate();
+page.stage("welcome");
+out.early_welcome = state();
+note.closest = doneNote.closest = () => ({}); // leave(): the stage's cards are hidden
+page.stage(null);
+out.early_left = state();
+reading = page.readFilter(true); // management.onInstalled
+pending.shift()({ ublock, ready: false, private: "policy", byPolicy: true });
+await reading;
+out.early_loading = state();
+reading = page.readFilter();
+pending.shift()({ ublock, ready: true, private: "policy", byPolicy: true });
+await reading;
+out.early_active = state();
+reading = page.readFilter(); // read again: the line stays where it was said, and is not recorded again
+pending.shift()({ ublock, ready: true, private: "policy", byPolicy: true });
+await reading;
+out.early_again = state();
+console.log(JSON.stringify(out));
+"""
+)
+# #1369: the welcome showed the line (uBlock Origin active when it was drawn): that is recorded, and the normal new tab
+# that comes back in that tab once the person leaves does not say it again. While the stage is shown, the new tab's copy
+# is never shown.
+TOLD_IN_WELCOME = (
+    SETUP
+    + r"""
+lists["#firstrun-facts li"] = [];
+lists['[data-copy="filter"]'] = []; // "Tudo pronto" is not drawn
+let reading = page.readFilter();
+pending.shift()({ ublock, ready: true, private: "policy", byPolicy: true });
+await reading;
+page.start(true, true);
+out.told_before_drawn = state(); // the welcome is not drawn yet, and this tab is the stage
+lists["#firstrun-facts li"] = [welcome];
+note.closest = () => ({}); // drawn, but its card is not shown yet
+page.notePrivate();
+out.told_drawn_hidden = state();
+note.closest = () => null;
+page.stage("welcome");
+out.told_welcome = state();
+note.closest = doneNote.closest = () => ({});
+page.stage(null);
+out.told_left = state();
+console.log(JSON.stringify(out));
+"""
+)
+# #1369: a new tab after the line was told (or in a profile without a first run): nothing said, nothing recorded.
+TOLD_BEFORE = (
+    SETUP
+    + r"""
+page.start(false, false);
+const reading = page.readFilter();
+pending.shift()({ ublock, ready: true, private: "policy", byPolicy: true });
+await reading;
+out.told_already = state();
+console.log(JSON.stringify(out));
+"""
+)
+# #1369: a new tab opened in the background shows the line, and records it only once it is looked at.
+BACKGROUND = (
+    SETUP
+    + r"""
+document.visibilityState = "hidden";
+page.start(true, false);
+const reading = page.readFilter();
+pending.shift()({ ublock, ready: true, private: "policy", byPolicy: true });
+await reading;
+out.background = state();
+document.visibilityState = "visible";
+page.seePrivate(); // the page's visibilitychange listener
+out.background_shown = state();
+console.log(JSON.stringify(out));
+"""
+)
+
 # #985: the page's startup on its own refresh(), cut from newtab.js with the settings it reads (all on, one of them
 # answered when a case says), then what the startup does once refresh() ends: the summary, the ready mark and the
 # welcome's choice of rows (the filter's row only while its line says "active"). uBlock Origin is enabled while the new
@@ -521,6 +655,55 @@ class FilterReadyTest(unittest.TestCase):
 
 
 @requires_node
+class PrivateLineUntoldTest(unittest.TestCase):
+    """#1369: whether the normal new tab still has to say that uBlock Origin runs in private windows."""
+
+    @classmethod
+    def setUpClass(cls):
+        new = "nulavio.startpage.shellFirstTab"
+        cases = {
+            "new_profile": {"prefs": {new: True}},
+            "left_with_the_defaults": {"prefs": {new: True, "nulavio.firstrun.done": "welcome,finished"}},
+            "closed_the_welcome": {"prefs": {new: True, "nulavio.firstrun.done": ""}},
+            "closed_a_step": {"prefs": {new: True, "nulavio.firstrun.done": "welcome,layout"}},
+            "told": {"prefs": {new: True, "nulavio.firstrun.done": "finished,filter-private"}},
+            "told_during": {"prefs": {new: True, "nulavio.firstrun.done": "welcome,filter-private"}},
+            "older_profile": {"prefs": {}},
+            "temporary": {"prefs": {new: True, "nulavio.profile.temporary": True}},
+            "agent": {"prefs": {new: True}, "agent": True},
+        }
+        module = (SHELL / "modules" / "NulavioPrivacy.sys.mjs").as_uri()
+        done = subprocess.run(["node", "--input-type=module", "-e", FIRSTRUN, module, json.dumps(cases)],
+                              capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
+        cls.out = json.loads(done.stdout)
+
+    def test_said_after_the_first_run_until_told(self):
+        self.assertIs(self.out["new_profile"]["privateUntold"], True)
+        left = self.out["left_with_the_defaults"]
+        self.assertEqual((left["active"], left["privateUntold"]), (False, True), "the first run is over, not the line")
+        self.assertIs(self.out["told"]["privateUntold"], False)
+        told = self.out["told_during"]
+        self.assertEqual((told["active"], told["privateUntold"]), (True, False), "told in the welcome: the run goes on")
+
+    def test_closing_the_tab_is_not_a_way_out_of_the_first_run(self):
+        # #1369 (review of 1870bedf): closing the welcome or a step records nothing, so the next new tab is the first
+        # run's stage again, where the new tab's copy is not shown; the person is told there or after it.
+        for name in ("closed_the_welcome", "closed_a_step"):
+            start = self.out[name]
+            self.assertEqual((start["active"], start["privateUntold"]), (True, True), name)
+
+    def test_never_where_there_is_no_first_run(self):
+        for name in ("older_profile", "temporary", "agent"):
+            self.assertIs(self.out[name]["privateUntold"], False, name)
+
+    def test_recording_it_ends_nothing_else(self):
+        recorded = self.out["recorded"]
+        self.assertEqual(recorded["done"], ["welcome", "finished", "filter-private"])
+        self.assertIs(recorded["privateUntold"], False)
+        self.assertEqual(self.out["recorded_pref"], "welcome,finished,filter-private")
+
+
+@requires_node
 class FilterPrivateWindowsTest(unittest.TestCase):
     """#1275: the welcome says uBlock Origin runs in private windows only when the engine says the policy grants it."""
 
@@ -572,7 +755,8 @@ class FilterLineBehaviourTest(unittest.TestCase):
     def setUpClass(cls):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         cls.out = {}
-        for script in (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY, STARTUP):
+        scripts = (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY, STARTUP)
+        for script in (*scripts, LEFT_EARLY, TOLD_IN_WELCOME, TOLD_BEFORE, BACKGROUND):  # the last four: #1369
             done = subprocess.run(["node", "--input-type=module", "-e", script, newtab],
                                   capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
             cls.out.update(json.loads(done.stdout))
@@ -678,6 +862,50 @@ class FilterLineBehaviourTest(unittest.TestCase):
             self.assertIs(self.out[name]["note_room"], False, name)
             self.assertIs(self.out[name]["done_note_room"], False, name)
             self.assertIs(self.out[name]["note_hidden"], True, name)
+
+    def test_a_person_who_leaves_the_welcome_early_is_told_on_the_new_tab(self):
+        # #1369: the welcome and "Tudo pronto" said it only while they were shown; one who left the welcome before
+        # uBlock Origin was active saw neither. The normal new tab says it once uBlock Origin is active, until told.
+        welcome = self.out["early_welcome"]
+        self.assertEqual((welcome["note_hidden"], welcome["here_note_hidden"], welcome["recorded"]), (True, True, 0))
+        left = self.out["early_left"]
+        self.assertTrue(left["here_note_hidden"], "not before uBlock Origin is active (ADR 0010 item 5's rule)")
+        self.assertEqual(left["recorded"], 0)
+        self.assertFalse(left["here_note_room"], "the new tab keeps no room for it")
+        loading = self.out["early_loading"]
+        self.assertTrue(loading["here_note_hidden"], "not while it loads its lists")
+        self.assertEqual(loading["recorded"], 0)
+        active = self.out["early_active"]
+        self.assertFalse(active["here_note_hidden"], "the normal new tab says it once uBlock Origin is active")
+        self.assertEqual(active["said"], "Content filter: filterActive 1.77.4. firstrunFilterPrivate")
+        self.assertEqual((active["recorded"], active["seen_on"]), (1, "here-filter-private"))
+        again = self.out["early_again"]
+        self.assertFalse(again["here_note_hidden"], "the tab that said it keeps it")
+        self.assertEqual(again["recorded"], 1, "recorded once")
+
+    def test_a_line_told_in_the_welcome_is_not_said_again_on_the_new_tab(self):
+        # #1369: told on the stage, recorded there; the new tab that the same tab becomes does not repeat it.
+        before = self.out["told_before_drawn"]
+        self.assertTrue(before["here_note_hidden"], "never on the new tab while this tab is the first run's stage")
+        self.assertEqual(before["recorded"], 0)
+        self.assertEqual(self.out["told_drawn_hidden"]["recorded"], 0, "drawn in a card not shown: not told")
+        welcome = self.out["told_welcome"]
+        self.assertFalse(welcome["note_hidden"])
+        self.assertEqual((welcome["recorded"], welcome["seen_on"]), (1, "firstrun-filter-private"))
+        left = self.out["told_left"]
+        self.assertTrue(left["here_note_hidden"], "said in the welcome: not again")
+        self.assertEqual(left["recorded"], 1)
+
+    def test_once_told_the_new_tab_does_not_say_it(self):
+        told = self.out["told_already"]
+        self.assertTrue(told["here_note_hidden"])
+        self.assertEqual((told["recorded"], told["seen_on"]), (0, None))
+
+    def test_a_tab_in_the_background_records_it_once_it_is_looked_at(self):
+        background = self.out["background"]
+        self.assertFalse(background["here_note_hidden"])
+        self.assertEqual(background["recorded"], 0, "not told while nobody can see it")
+        self.assertEqual(self.out["background_shown"]["recorded"], 1)
 
     def test_a_private_windows_line_that_goes_is_no_longer_said(self):
         # #1275 (recheck): the status lines said the private-window line when it came. Once it is hidden, a status
@@ -843,6 +1071,28 @@ class FilterLineTest(unittest.TestCase):
         self.assertIn("notePrivate();", facts)
         summary = drawn.split("async function fillSummary()")[1].split('getElementById("firstrun-start")')[0]
         self.assertIn("notePrivate();", summary.split('getElementById("firstrun-summary").replaceChildren(')[1])
+
+    def test_the_new_tab_says_it_under_its_facts_until_told(self):
+        # #1369: outside the details (closed by default, they would hide it), before the polite status line that says
+        # it when it comes with the filter's change, and with the welcome's words.
+        html = (SHELL / "newtab" / "newtab.html").read_text(encoding="utf-8")
+        here = html.split('id="here"')[1].split("</section>")[0]
+        note = '<p class="hint" id="here-filter-private" data-i18n="firstrunFilterPrivate" hidden></p>'
+        self.assertIn(note, here)
+        self.assertLess(here.index(note), here.index('<details class="more here__details"'))
+        newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
+        self.assertIn('"filter-now": "here-filter-private"', newtab.split("const PRIVATE_NOTES = ")[1].split(";")[0])
+        drawn = newtab.split("async function firstRun()")[1]
+        start = drawn.split("if (!start?.active)")[0]
+        for line in ("privateUntold = start?.privateUntold === true;", "firstRunHere = Boolean(start?.active);",
+                     "notePrivate();"):  # fmt: skip
+            self.assertIn(line, start)
+        stage = drawn.split("const show = step => {")[1].split("\n  };")[0]
+        self.assertIn("firstRunHere = Boolean(step);\n    notePrivate();", stage)
+        self.assertIn('document.addEventListener("visibilitychange", () => seePrivate());', newtab)
+        # "Usar os padrões" does not count as told: only a line on screen does.
+        skip = drawn.split('getElementById("firstrun-skip")')[1].split("leave();")[0]
+        self.assertNotIn("filter-private", skip)
 
     def test_the_private_windows_line_keeps_its_room_while_hidden(self):
         # #1275 (recheck): a hidden line with data-keep-room keeps its box and is not seen or read (visibility), as
