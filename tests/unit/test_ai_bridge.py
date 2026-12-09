@@ -7116,9 +7116,12 @@ class WorkspaceTest(Home):
         folder.mkdir(parents=True)
         target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl",
                                engine=engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio"))  # fmt: skip
-        timeout = 1.0  # the first poll and its 0.2 s wait come well within it
+        timeout = 1.0
         ender = threading.Thread(target=target.stop, daemon=True)
-        in_wait, start_cleaning, launched, ending = (threading.Event() for _ in range(4))
+        in_wait, start_cleaning, launched, ending, passed = (threading.Event() for _ in range(5))
+        # The start's clock: it stands still until the end's stop waits for the engine, then is past the deadline, so
+        # however slow the machine, the end comes inside the start's loop and the deadline passes during that wait.
+        clock = SimpleNamespace(monotonic=lambda: timeout + 1.0 if passed.is_set() else 0.0, sleep=time.sleep)
         polled: list[object] = []  # the target's `process` at each poll of the start's loop
 
         class SlowEngine:
@@ -7153,7 +7156,7 @@ class WorkspaceTest(Home):
                 ending.set()
                 ender.start()
                 assert in_wait.wait(5), "the end's stop never waited for the engine"
-                time.sleep(timeout)  # the start's deadline passes while that stop waits
+                passed.set()  # the start's deadline passes while that stop waits
 
         stop_engine = ProfileTarget.stop_engine
 
@@ -7180,6 +7183,7 @@ class WorkspaceTest(Home):
             mock.patch.object(ProfileTarget, "stop_engine", stopping_engine),
             mock.patch.object(ProfileTarget, "_remove_temporary", removing),
             mock.patch.object(ProfileTarget, "_give_up_if_called_off", giving_up),
+            mock.patch.object(workspace, "time", clock),
         ):
             with self.assertRaises((bidi_mod.Cancelled, workspace.WorkspaceError)) as raised:
                 target.start(timeout=timeout)
