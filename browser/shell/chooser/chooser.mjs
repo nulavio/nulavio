@@ -107,16 +107,16 @@ const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
 
 /**
  * Whether this profile's own gocryptfs volume is mounted at `path`, with no other file system there
- * (/proc/self/mountinfo, whose paths escape spaces and the like), as the launcher's mount_kinds (#984) and
- * own_volume_refusal (#801; #1438 brings it to mount_kinds): another file system there (SSHFS, a bind mount), alone or
- * over or under a volume, is never the profile's open volume, and this throws. Neither is a volume of another encrypted
- * folder (another profile's, any other gocryptfs folder) mounted at P, which the type field alone took for it (#1455):
- * the volume visible at P, the one no other row at P is mounted over, must be served from this profile's own
- * P.vault/cipher, named as given or with its parent resolved (gocryptfs keeps the path it was given), the source
- * compared byte for byte after the table's escapes are undone, as the launcher's _serves_own(); otherwise this throws
- * too. So two volumes there read as open only when the one on top is the profile's own, as for `status` and
- * `nulavio run`; only the helper's undo of an interrupted protection asks for one alone (#1096 review, round 3). A
- * table that fills the bound, which may have been cut short, and one that cannot be read throw too.
+ * (/proc/self/mountinfo, whose paths escape spaces and the like), as the launcher's mount_kinds (#984) and an unlock's
+ * own_volume_refusal (#801): another file system there (SSHFS, a bind mount), alone or over or under a volume, is never
+ * the profile's open volume, and this throws. Neither is a volume of another encrypted folder (another profile's, any
+ * other gocryptfs folder) mounted at P, which the type field alone took for it (#1455): the volume visible at P, the
+ * one no other row at P is mounted over, must be served from this profile's own P.vault/cipher, named as given or with
+ * its parent resolved (gocryptfs keeps the path it was given), the source compared byte for byte after the table's
+ * escapes are undone, as the launcher's _serves_own(); otherwise this throws too. So two volumes there read as open
+ * only when the one on top is the profile's own; only the helper's undo of an interrupted protection asks for one alone
+ * (#1096 review, round 3). A table that fills the bound, which may have been cut short, and one that cannot be read
+ * throw too.
  */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
