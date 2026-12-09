@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "comment": "Pinned, hash-verified first-install sources. Firefox additionally verifies the Mozilla (AMO) signature and keeps the extension updated afterwards. Refresh with scripts/upstream/refresh_extensions_lock.py and review the diff.",
+  "comment": "Pinned first-install sources, each install checked against them: the launcher (extensions.py) by SHA-256 and size, the Shell's password-provider install and the Nulavio build's uBlock Origin policy (engine patch 0017, install_hash and install_version) by SHA-256 and version. Firefox additionally verifies the Mozilla (AMO) signature and keeps the extension updated afterwards. Refresh with scripts/upstream/refresh_extensions_lock.py and review the diff.",
   "verified_on": "2026-11-28",
   "extensions": [
     {

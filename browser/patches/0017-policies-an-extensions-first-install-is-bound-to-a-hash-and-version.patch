@@ -1,0 +1,66 @@
+Subject: [PATCH] policies: an extension's first install is bound to a hash and a version
+
+The packaged build installs uBlock Origin on a new profile through the
+ExtensionSettings policy (scripts/build/make_distribution.py). The engine's
+policy passes only the add-on's ID to the install, so the file served at the
+pinned addons.mozilla.org address was checked for Mozilla's signature and
+that ID, not against the SHA-256 and version that
+browser/distribution/extensions.lock.json records (#624, #643).
+
+With this patch an ExtensionSettings entry may carry `install_hash`
+("sha256:<64 lowercase hex>") and `install_version`. They are passed to
+installAddonFromURL, which hands them to AddonManager.getInstallForURL: a
+download whose SHA-256 or version differs is refused before anything is
+installed (ERROR_INCORRECT_HASH, ERROR_UNEXPECTED_ADDON_VERSION) and the
+failure is reported in about:policies like any other. The signature check
+and the expected ID stay as they are. Both keys are in the schema: the
+validator strips keys it does not know, so without them the hash would be
+dropped without a word. An `install_hash` of another form makes the whole
+entry invalid, and the validator drops it: nothing is installed.
+
+The policy runs this install on every start for an add-on whose source is
+not that address (one updated since), and the helper cancels a download
+that is not newer than what is installed, so an updated add-on is left as it
+is; the pin governs the first install only, and later updates come through
+the engine's normal, signed add-on updates.
+
+Owner: Nulavio maintainers
+Upstream: not filed. Chrome's ExtensionSettings has no such key either; a
+request upstream would name the same two keys.
+---
+--- a/browser/components/enterprisepolicies/Policies.sys.mjs
++++ b/browser/components/enterprisepolicies/Policies.sys.mjs
+@@ -1883,11 +1883,17 @@
+           ) {
+             const existingAddon = addons.get(extensionID);
+             if (extensionSettings[extensionID].install_url) {
++              // Nulavio: install_hash and install_version bind the install to
++              // one file. AddonManager refuses a download whose hash or version
++              // differs (nothing is installed), and the failure is reported
++              // like any other in about:policies.
+               lazy.installAddonFromURL(
+                 extensionSettings[extensionID].install_url,
+                 {
+                   id: extensionID,
+                   existingAddon,
++                  hash: extensionSettings[extensionID].install_hash,
++                  version: extensionSettings[extensionID].install_version,
+                 },
+                 "ExtensionSettings"
+               );
+--- a/browser/components/enterprisepolicies/schemas/policies-schema.json
++++ b/browser/components/enterprisepolicies/schemas/policies-schema.json
+@@ -2270,6 +2270,13 @@
+             "install_url": {
+               "type": "string"
+             },
++            "install_hash": {
++              "type": "string",
++              "pattern": "^sha256:[0-9a-f]{64}$"
++            },
++            "install_version": {
++              "type": "string"
++            },
+             "blocked_install_message": {
+               "type": "string"
+             },
