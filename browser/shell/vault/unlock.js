@@ -339,39 +339,10 @@ const isRefused = e => String(e?.message ?? e) === "invalid-profile";
     without a reload (#1062). The refusal is said unless it was the Open button's and the profile now reads as locked,
     which the page then shows: after an unlock (the profile locked again before it opened), it is said. Any other
     refusal of the window after an unlock (`unlocked` on the error, #1389) is said after the words that the profile is
-    unlocked, once it is read again and does not read as locked. */
+    unlocked, once it is read again and reads as not locked; when it cannot be read again, the page does not say that. */
 async function showFailure(e, state = "error") {
   if (e?.unlocked && !isLocked(e) && !isGone(e) && !isRefused(e)) {
-    // #1389: unlocked, then its window was refused. Read again: a profile that reads as not locked (or that cannot be
-    // read now, which the helper's unlock just reported unlocked) is shown as such, with its Open button and no field
-    // for a secret, and the page says it is unlocked before the refusal. One that reads as locked again says only
-    // the refusal, as the locked one does above.
-    const failed = await render().then(
-      () => null,
-      again => again
-    );
-    if (failed && isGone(failed)) {
-      unreadable(failed);
-      return;
-    }
-    if (failed) {
-      notLocked();
-    } else if (profile.encrypted && profile.locked) {
-      setState(state, errorText(e), "error", e);
-      return;
-    }
-    // Not "already open or not protected": the status line says what happened. The secret did its work: not kept.
-    byId("explain").textContent = "";
-    for (const id of ["password", "recovery"]) {
-      byId(id).value = "";
-    }
-    byId("alternatives").children[0]?.focus(); // its Open button, where the hidden form had the focus
-    const lead = t("vaultUnlockedNotOpened", [profile.name]);
-    // A refusal with no words of its own (an uncoded error, answered as "unexpected"; a code with no message) would read
-    // "Something went wrong. Nothing was changed.", untrue of an unlock that just changed the profile's state.
-    const said = errorText(e);
-    const why = said === t("err_unexpected") ? t("vaultNotOpenedUnexpected") : said;
-    setState(state, `${lead} ${why}${settledWords(e.unlocked.settled, e.unlocked.warning)}`, "error", e);
+    await refusedAfterUnlock(e, state);
     return;
   }
   if (isLocked(e)) {
@@ -407,6 +378,50 @@ async function showFailure(e, state = "error") {
     return;
   }
   setState(state, isRefused(e) ? errorText(e) : t("vaultMethodGone"), "error");
+}
+
+/* #1389: unlocked, then its window was refused. The profile is read again: one that reads as not locked is shown as
+   such, with its Open button and no field for a secret, and the page says it is unlocked before the refusal. One that
+   reads as locked again says only the refusal, as the locked one does in showFailure(); one that is gone says so. One
+   that cannot be read now (its `status` refused, say, by the same entry at the staging path, which a lock request goes
+   on past while it closes the profile) is not drawn in a state the engine did not report: neither "unlocked" with its
+   Open button nor locked with its fields. The page says that the unlock went through, that the window was refused and
+   that the profile could not be read again, and offers to read it again, which runs this again. */
+async function refusedAfterUnlock(e, state) {
+  const failed = await render().then(
+    () => null,
+    again => again
+  );
+  if (failed && isGone(failed)) {
+    unreadable(failed);
+    return;
+  }
+  if (!failed && profile.encrypted && profile.locked) {
+    setState(state, errorText(e), "error", e);
+    return;
+  }
+  // Not "already open or not protected" (nor "locked", when it cannot be read): the status line says what happened.
+  // The secret did its work: not kept.
+  byId("explain").textContent = "";
+  for (const id of ["password", "recovery"]) {
+    byId(id).value = "";
+  }
+  if (failed) {
+    byId("headline").textContent = t("vaultUnreadHeadline");
+    for (const id of ["password-form", "recovery-form", "phone-panel"]) {
+      byId(id).hidden = true;
+    }
+    const onclick = () => refusedAfterUnlock(e, state);
+    byId("alternatives").replaceChildren(h("button", { class: "button button--secondary", type: "button", text: t("vaultReadAgain"), onclick }));
+    byId("alternatives").hidden = false;
+  }
+  byId("alternatives").children[0]?.focus(); // its Open button, or "Check again", where the hidden form had the focus
+  const lead = t(failed ? "vaultUnlockedNotReadAgain" : "vaultUnlockedNotOpened", [profile.name]);
+  // A refusal with no words of its own (an uncoded error, answered as "unexpected"; a code with no message) would read
+  // "Something went wrong. Nothing was changed.", untrue of an unlock that just changed the profile's state.
+  const said = errorText(e);
+  const why = said === t("err_unexpected") ? t("vaultNotOpenedUnexpected") : said;
+  setState(state, `${lead} ${why}${settledWords(e.unlocked.settled, e.unlocked.warning)}`, "error", e);
 }
 
 /* The profile could not be read (it was deleted, or the read failed): the page says that, not

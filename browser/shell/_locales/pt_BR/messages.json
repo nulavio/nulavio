@@ -386,6 +386,8 @@
   "vaultUnlocked": {"message": "$PROFILE$ está desbloqueado e abrindo. Ele volta a bloquear quando você fechar a última janela dele.", "placeholders": {"profile": {"content": "$1"}}},
   "vaultUnlockedNotOpened": {"message": "$PROFILE$ está desbloqueado, mas a janela dele não foi aberta.", "placeholders": {"profile": {"content": "$1"}}},
   "vaultNotOpenedUnexpected": {"message": "Algo deu errado ao abri-la."},
+  "vaultUnlockedNotReadAgain": {"message": "$PROFILE$ foi desbloqueado, mas a janela dele não foi aberta, e o estado dele não pôde ser lido de novo.", "placeholders": {"profile": {"content": "$1"}}},
+  "vaultReadAgain": {"message": "Verificar de novo"},
   "vaultWrongPassword": {"message": "Essa senha não desbloqueou o perfil."},
   "vaultWrongRecovery": {"message": "Esse código de recuperação não desbloqueou o perfil."},
   "vaultRecoveryMalformed": {"message": "Um código de recuperação tem 28 letras e números, em 7 grupos de 4."},

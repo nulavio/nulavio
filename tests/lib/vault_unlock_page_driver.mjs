@@ -9,7 +9,8 @@
 //
 // #1389: an unlock (a typed password, the phone) whose window is refused afterwards. The Vault answers that refusal
 // (`refused`) instead of failing; each case says what the page then shows: its state, status line and level, headline,
-// the forms for a secret, the recovery guide, the alternatives' buttons and a field marked as refused.
+// the forms for a secret, the recovery guide, the alternatives' buttons and a field marked as refused. When the profile
+// cannot be read again after that, the page offers to read it again (its one alternative): the `again` cases press it.
 //
 // Used by tests/unit/test_shell.py; the real engine runs the page in tests/integration/test_vault_ui.py.
 //
@@ -193,7 +194,7 @@ const NO_WORDS = "no-words-here";
     Error is a refusal); `unlock` and `phoneOpen`, an answer or an Error; `phone`, what the phone session's status says. */
 async function open({ statuses = [LOCKED], unlock = null, phoneOpen = null, phone = { state: "waiting-for-phone" } } = {}) {
   const doc = makeDocument();
-  const log = { starts: [], polled: [], timers: [], unlocks: [], phoneOpens: [] };
+  const log = { starts: [], polled: [], timers: [], unlocks: [], phoneOpens: [], reads: 0, switches: 0 };
   globalThis.document = doc;
   globalThis.location = { search: "?p=3" };
   globalThis.console.error = () => {};
@@ -214,9 +215,17 @@ async function open({ statuses = [LOCKED], unlock = null, phoneOpen = null, phon
     },
     runtime: { sendMessage: async () => true },
     nulavioRouting: { held: async () => null },
+    // "Open" with no held link: counted, and left pending (the page would close its tab on an answer).
+    nulavioProfiles: {
+      switchTo: () => {
+        log.switches += 1;
+        return new Promise(() => {});
+      },
+    },
     nulavioVault: {
       capabilities: async () => ({ storage: true, sodium: true, phone: true }),
       status: async () => {
+        log.reads += 1;
         const read = statuses.length > 1 ? statuses.shift() : statuses[0];
         if (read instanceof Error) {
           throw read;
@@ -333,11 +342,13 @@ function seen(doc, log) {
     invalid: ["password", "recovery"].filter(id => byId[id].getAttribute("aria-invalid") === "true"),
     unlocks: log.unlocks.length,
     phoneOpens: log.phoneOpens.length,
+    reads: log.reads,
+    switches: log.switches,
   };
 }
 
 /** A password typed and sent, with these answers. */
-async function typed(answers) {
+async function typed(answers, { again = false } = {}) {
   const { doc, log } = await open(answers);
   doc.byId.password.value = "secret";
   for (const [type, listener] of doc.byId["password-form"].listeners) {
@@ -346,7 +357,14 @@ async function typed(answers) {
     }
   }
   await flush();
-  return seen(doc, log);
+  if (!again) {
+    return seen(doc, log);
+  }
+  // What the page offered once the profile could not be read again, then what pressing its first alternative showed.
+  const before = seen(doc, log);
+  doc.byId.alternatives.children[0]?.click();
+  await flush();
+  return { before, after: seen(doc, log) };
 }
 
 /** "Use phone", then the phone approves: the session reads as unlocked at the next poll. */
@@ -385,8 +403,28 @@ out.after_unlock = {
   }),
   // The page reads the profile again: locked again by then, the page says only the refusal, and shows its methods.
   relocked: await typed({ statuses: [LOCKED, LOCKED], unlock: refused("migrating") }),
-  // Its `status` refused too (the same entry at the staging path): shown as the helper's unlock left it, not locked.
+  // Its `status` refused too (the same entry at the staging path, which a lock request can go on past while it closes the
+  // profile): the page does not say the profile is unlocked now, nor offer "Open"; it says that the unlock went through,
+  // that the window was refused and that the profile could not be read again, and offers to read it again.
   status_refused: await typed({ statuses: [LOCKED, refusal("staging-refused")], unlock: refused("staging-refused") }),
+  phone_status_refused: await phoned({ statuses: [LOCKED, refusal("storage-failed")], phoneOpen: refused("staging-unproven") }),
+  // Read again: what it reads then says, as after an unlock whose profile could be read.
+  again_unlocked: await typed(
+    { statuses: [LOCKED, refusal("staging-refused"), UNLOCKED], unlock: refused("staging-refused") },
+    { again: true }
+  ),
+  again_locked: await typed(
+    { statuses: [LOCKED, refusal("staging-refused"), LOCKED], unlock: refused("staging-refused") },
+    { again: true }
+  ),
+  again_refused: await typed(
+    { statuses: [LOCKED, refusal("staging-refused"), refusal("staging-refused")], unlock: refused("staging-refused") },
+    { again: true }
+  ),
+  again_gone: await typed(
+    { statuses: [LOCKED, refusal("staging-refused"), refusal("not-found")], unlock: refused("staging-refused") },
+    { again: true }
+  ),
   // Gone meanwhile: the page says that, as for any failure after it loaded.
   gone: await typed({ statuses: [LOCKED, refusal("not-found")], unlock: refused("migrating") }),
   // The helper's own refusal is a failed unlock, as before.

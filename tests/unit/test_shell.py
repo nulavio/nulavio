@@ -869,7 +869,8 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         phone = self.assert_errortext_only_in("phone.js", ["readText", "failure"])
         self.assertIn('t("phoneMethodGone")', phone)
         self.assertIn('t("vaultGone")', phone)
-        unlock = self.assert_errortext_only_in("unlock.js", ["showFailure", "unreadable"])
+        # refusedAfterUnlock: showFailure's words for a window refused after an unlock (#1389), and its "Check again".
+        unlock = self.assert_errortext_only_in("unlock.js", ["showFailure", "refusedAfterUnlock", "unreadable"])
         self.assertIn('t("vaultMethodGone")', unlock)
         create = self.assert_errortext_only_in("create.js", ["failureText"])
         self.assertIn('t("vaultCreateGone")', create)
@@ -2141,7 +2142,7 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
     again, so the fields go, its Open button is there, and the recovery guide is offered for the staging path's codes.
     Run under Node on a stand-in document (tests/lib/vault_unlock_page_driver.mjs)."""
 
-    GUIDED = ("staging_refused", "staging_unproven", "profile_folder_refused", "status_refused", "phone_staging_unproven")
+    GUIDED = ("staging_refused", "staging_unproven", "profile_folder_refused", "phone_staging_unproven")
 
     @classmethod
     def setUpClass(cls):
@@ -2154,7 +2155,6 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
             ("profile_folder_refused", "profile_folder_refused"),
             ("migrating", "migrating"),
             ("agent_window", "agent_window"),
-            ("status_refused", "staging_refused"),
             ("phone_staging_unproven", "staging_unproven"),
         ):
             with self.subTest(name):
@@ -2199,6 +2199,50 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
         case = self.cases["gone"]
         self.assertEqual((case["status"], case["headline"], case["forms"]), ("vaultGone", "vaultGoneHeadline", []), case)
 
+    def test_a_profile_that_cannot_be_read_again_is_not_said_to_be_unlocked(self):
+        """Review of #1389: when the profile's `status` failed after the window was refused (the same entry at the
+        staging path, which a lock request can go on past while it closes the profile), the page drew it as not locked,
+        with its Open button and words that it is unlocked, a state the engine did not report. It now says what is
+        true: the unlock went through, the window was refused (in the refusal's own words, with the recovery guide for
+        the staging path's codes), and the profile could not be read again; it offers to read it again, not "Open"."""
+        for name, lead, code, guided in (
+            ("status_refused", "vaultUnlockedNotReadAgain Cofre", "err_staging_refused", True),
+            ("phone_status_refused", "vaultUnlockedNotReadAgain Cofre", "err_staging_unproven", True),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["status"], f"{lead} {code}", case)
+                self.assertNotIn("vaultUnlockedNotOpened", case["status"], case)
+                self.assertEqual((case["state"], case["level"]), ("error", "error"), case)
+                self.assertEqual((case["headline"], case["explain"]), ("vaultUnreadHeadline", ""), case)
+                self.assertEqual((case["forms"], case["invalid"], case["values"]), ([], [], []), case)
+                self.assertEqual(case["alternatives"], ["vaultReadAgain"], case)
+                self.assertNotIn("vaultOpenProfile Cofre", case["alternatives"], case)
+                self.assertEqual(case["guide"], guided, case)
+                self.assertEqual(case["focused"], "vaultReadAgain", case)
+
+    def test_reading_again_shows_what_the_profile_reads_as_then(self):
+        for name in ("again_unlocked", "again_locked", "again_refused", "again_gone"):
+            with self.subTest(name):
+                before = self.cases[name]["before"]
+                self.assertEqual(before["alternatives"], ["vaultReadAgain"], before)
+                self.assertEqual(before["reads"], 2, before)
+                self.assertEqual(self.cases[name]["after"]["reads"], 3, self.cases[name])
+                self.assertEqual(self.cases[name]["after"]["switches"], 0, self.cases[name])
+        after = self.cases["again_unlocked"]["after"]
+        self.assertEqual(after["status"], "vaultUnlockedNotOpened Cofre err_staging_refused", after)
+        self.assertEqual((after["headline"], after["forms"]), ("vaultNotLockedHeadline Cofre", []), after)
+        self.assertEqual((after["alternatives"], after["guide"]), (["vaultOpenProfile Cofre"], True), after)
+        after = self.cases["again_locked"]["after"]
+        self.assertEqual((after["status"], after["headline"]), ("err_staging_refused", "vaultLockedHeadline"), after)
+        self.assertEqual(after["forms"], ["password-form"], after)
+        after = self.cases["again_refused"]["after"]
+        self.assertEqual(after["status"], "vaultUnlockedNotReadAgain Cofre err_staging_refused", after)
+        self.assertEqual((after["headline"], after["forms"]), ("vaultUnreadHeadline", []), after)
+        self.assertEqual((after["alternatives"], after["focused"]), (["vaultReadAgain"], "vaultReadAgain"), after)
+        after = self.cases["again_gone"]["after"]
+        self.assertEqual((after["status"], after["headline"], after["forms"]), ("vaultGone", "vaultGoneHeadline", []), after)
+
     def test_an_opened_window_and_a_failed_unlock_are_said_as_before(self):
         for name in ("opened", "phone_opened"):
             with self.subTest(name):
@@ -2218,6 +2262,12 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
                 words = locale(name)["vaultNotOpenedUnexpected"]
                 self.assertNotIn("placeholders", words)
                 self.assertNotEqual(words["message"], locale(name)["err_unexpected"]["message"])
+                # When the profile could not be read again: not "is unlocked", and a button that reads it again.
+                entry = locale(name)["vaultUnlockedNotReadAgain"]
+                self.assertEqual(set(entry["placeholders"]), {"profile"})
+                self.assertIn("$PROFILE$", entry["message"])
+                self.assertNotEqual(entry["message"], locale(name)["vaultUnlockedNotOpened"]["message"])
+                self.assertNotIn("placeholders", locale(name)["vaultReadAgain"])
 
 
 @requires_node
