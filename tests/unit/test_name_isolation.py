@@ -40,7 +40,6 @@ SENTENCES = {
     "chooseDone": "panes",
     "chooseDoneBoth": "panes",
     "chooseUseNamed": "panes",
-    "searchAliasReserved": "panes",
     "searchWith": "newtab",
 }
 
@@ -116,15 +115,12 @@ class InSentenceTest(unittest.TestCase):
                     entry = messages[key]
                     # The name filled in as it is: the U+202E is open until the end of the sentence.
                     self.assertFalse(isolated(fill(entry, NAME)))
-                    value = self.out[NAME]
-                    if key == "searchAliasReserved":
-                        value = f"“{value}”"
-                    text = fill(entry, value)
+                    text = fill(entry, self.out[NAME])
                     self.assertTrue(isolated(text), ascii(text))
-                    self.assertEqual(CONTROLS.sub("", text), fill(entry, f"“{SHOWN}”" if key == "searchAliasReserved" else SHOWN))
+                    self.assertEqual(CONTROLS.sub("", text), fill(entry, SHOWN))
                     # The words after the name are the message's own, in the order written.
                     after = re.split(r"\$\w+\$", entry["message"], maxsplit=1)[1]
-                    self.assertTrue(text.endswith(PDI + ("”" if key == "searchAliasReserved" else "") + after), ascii(text))
+                    self.assertTrue(text.endswith(PDI + after), ascii(text))
 
 
 class CallersIsolateTest(unittest.TestCase):
@@ -135,17 +131,18 @@ class CallersIsolateTest(unittest.TestCase):
     def test_the_engine_helper_isolates_the_name(self):
         names = NAMES.read_text(encoding="utf-8")
         body = re.search(r"export function engineInSentence\(.*?\n\}", names, re.S).group(0)
-        self.assertIn("`“${inSentence(engine?.name)}”` : inSentence(engine?.name);", body)
+        self.assertIn("const name = inSentence(engine?.name);", body)
 
     def test_settings_isolates_each_engine_name(self):
         panes = (SHELL / "settings" / "native" / "panes.mjs").read_text(encoding="utf-8")
         self.assertRegex(
             panes, r"\bengineInSentence\b[^}]*\} = ChromeUtils\.importESModule\(\s*\"resource://[^\"]+/lib/names\.js\""
         )
-        self.assertRegex(panes, r"const named = \(engine, quoted = false\) =>\s+engineInSentence\(engine, ")
+        self.assertRegex(panes, r"const named = engine =>\s+engineInSentence\(engine, ")
         self.assertIn('msg("chooseUseNamed", rowInSentence(row))', panes)
         self.assertIn('"chooseDoneBoth" : "chooseDone", row.provider ? rowInSentence(row) : named(chosen))', panes)
-        self.assertIn('msg("searchAliasReserved", releasedNow().map(engine => named(engine, true)).join(", "))', panes)
+        # The engines that lost "@ia" are a list under the warning, one per item, each name isolated (#934).
+        self.assertIn("label: inSentence(engine.name),", panes)
         # The suggestions switch's accessible name carries the engine's name too, after its label.
         self.assertIn('"aria-label": `${msg("engineSuggestLabel")}: ${named(engine)}`', panes)
         self.assertNotRegex(panes, r"\$\{(engine|row)\.name\}")
@@ -156,9 +153,10 @@ class CallersIsolateTest(unittest.TestCase):
 
     def test_the_new_tab_isolates_the_engine_name(self):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
-        self.assertIn('import { engineInSentence } from "../lib/names.js";', newtab)
-        self.assertEqual(len(re.findall(r't\("searchWith", \[engineInSentence\(engine, ', newtab)), 1)
+        self.assertIn('import { engineHost, engineInSentence } from "../lib/names.js";', newtab)
+        self.assertEqual(len(re.findall(r"shownWords = shownEngine\s+\? engineInSentence\(shownEngine, ", newtab)), 1)
         self.assertEqual(len(re.findall(r't\("searchWith"', newtab)), 1)
+        self.assertIn('t("searchWith", [shownWords])', newtab)
 
 
 if __name__ == "__main__":
