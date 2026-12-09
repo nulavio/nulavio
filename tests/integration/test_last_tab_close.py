@@ -351,7 +351,7 @@ class LastTabCloseTest(unittest.TestCase):
             self.assertIsNotNone(outcome, f"the close was not decided: {self.m.chrome(WINDOW_TABS, [opened])}")
             self.assertEqual(outcome[0], "refused", f"the tab was removed while it loaded another page: {outcome[1]}")
             self.assertEqual(sorted(outcome[1]), sorted([self.base + page, other]), outcome[1])
-            # The load had started and was still held: the refusal came while the address was the Shell page's.
+            # The held page was asked for and the tab still shows the Shell page: the load had started and is held.
             self.assertTrue(harness.wait_until(server.asked.is_set, timeout=10), "the held page was never asked for")
             self.assertEqual(self.m.chrome(WINDOW_TABS, [opened]).count(self.base + page), 1)
         finally:
