@@ -388,7 +388,9 @@ function unlockDialog(document, profile, state, texts) {
       // state that cannot be read (a mount table that cannot be read or fills its bound, another file system at the
       // folder: lockState) is not "locked" (#1099): said as an error, under beforeLaunch's headline for it, with no
       // step to unlock it again, and not started. The note stays after it: the replacement was settled all the same,
-      // and "unexpected" ("Nothing was changed") in its place would say otherwise.
+      // and "unexpected" ("Nothing was changed") in its place would say otherwise. Locked again, the step to unlock it
+      // is offered again with the note after its words (#1398), said once firstStep has set the step up (its own words
+      // would clear the line): the next unlock does not repeat the note, as the replacement is settled now.
       const open = async () => {
         let now;
         try {
@@ -412,7 +414,7 @@ function unlockDialog(document, profile, state, texts) {
         }
         submit.type = "submit";
         firstStep();
-        say(t("locked-again"), "warn");
+        say(`${t("locked-again")} ${t(note)}${unrecorded}`, "warn");
       };
       submit.addEventListener("click", open);
       say(`${t(note)}${unrecorded}`, "warn");

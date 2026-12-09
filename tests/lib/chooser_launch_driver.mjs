@@ -722,10 +722,13 @@ const cases = {
   // Any other refusal of the unlock stays in the step, under its field, as before.
   unlock_refused_otherwise: () => launch({ lock: "locked", unlock: refused }),
   // #1099: the note's "Open" after an unlock that settled a recovery code replacement. Still unlocked: opened. Locked
-  // again meanwhile (the auto-lock): the step is offered again. A lock state that cannot be read (a mount table that
-  // cannot be read, fills its bound, or has another file system at the folder): an error, never the step again.
+  // again meanwhile (the auto-lock): the step is offered again, with the note after its words (#1398). A lock state
+  // that cannot be read (a mount table that cannot be read, fills its bound, or has another file system at the
+  // folder): an error, never the step again.
   note_open: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => {} }),
   note_locked_again: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.lock = "locked") }),
+  // ...and with its "not recorded" part too, the step to record the change (#1398).
+  note_undone_unrecorded_locked_again: () => launch({ lock: "locked", unlock: settled("undone", true), reopen: () => (state.lock = "locked") }),
   note_table_unreadable: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.unreadable = true) }),
   note_table_past_bound: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.filler = 4 * 1024 * 1024) }),
   note_foreign: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = ["fuse.sshfs"]) }),

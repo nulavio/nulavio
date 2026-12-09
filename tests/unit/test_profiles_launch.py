@@ -1002,23 +1002,32 @@ class ChooserLaunchTest(unittest.TestCase):
         secret a second time, for a profile not known to be locked (a mount table that cannot be read, fills its bound,
         or has another file system at the folder). That is an error now, said as one: "could not be read" in the step,
         no field to type a secret in, only "Back", and nothing is started; so is a profile whose files read as plain by
-        then. Still unlocked, it opens; locked again meanwhile, the step is offered again, as before."""
+        then. Still unlocked, it opens; locked again meanwhile, the step is offered again, with the note after its
+        words (#1398): it dropped the note, the one place that says which recovery code opens the profile now, and its
+        step to record the change, and the next unlock does not repeat them."""
         note = {"headline": "nulavio-chooser-headline", "password": True}
         case = self.cases["note_open"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, ["status", "unlock"], [note]), case)
         self.assertEqual((case["reopened"], case["leftOpen"]), ([], []), case)  # opened at once, nothing left up
-        case = self.cases["note_locked_again"]
-        self.assertEqual((case["answer"], case["helper"]), (False, ["status", "unlock"]), case)
         again = {
             "headline": "nulavio-chooser-headline",
-            "status": "nulavio-chooser-locked-again",
             "level": "warn",
             "password": True,
             "recovery": False,
             "submit": True,
             "back": True,
         }
-        self.assertEqual(case["reopened"], [again], case)
+        locked_again = {
+            "note_locked_again": "nulavio-chooser-locked-again nulavio-chooser-recovery-finished",
+            "note_undone_unrecorded_locked_again": (
+                "nulavio-chooser-locked-again nulavio-chooser-recovery-undone nulavio-chooser-not-recorded"
+            ),
+        }
+        for name, status in locked_again.items():
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
+                self.assertEqual(case["reopened"], [{**again, "status": status}], case)
         # The error comes first in the step's status line and the note stays after it (#1099 review): the replacement
         # was settled all the same, so never "unexpected", whose "Nothing was changed" would say it was not.
         unread = {

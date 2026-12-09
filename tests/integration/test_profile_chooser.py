@@ -505,7 +505,8 @@ class ProfileChooserTest(unittest.TestCase):
         )
         self.assertFalse(storage.Container(path).mounted())
         self.call("D().getElementById('nulavio-unlock-submit').click(); return true;")
-        again = self.word("locked-again")
+        # The note stays after the locked-again words, with its "not recorded" part if it had one (#1398).
+        again = f"{self.word('locked-again')} {note['status']}"
         self.assertTrue(harness.wait_until(lambda: (self.dialog() or {}).get("status") == again, timeout=20), self.dialog())
         step = self.dialog()
         self.assertTrue(step["password"])
