@@ -3714,6 +3714,115 @@ class OverlappingUnlockTest(StorageCase):
         (prof.path / "prefs.js").write_text("again")  # the profile's own folder still takes writes
         profiles.lock(prof)
 
+    def test_mount_says_whether_it_mounted_the_volume_or_found_it_open(self):
+        # #793, #802: only the unlock that mounted the volume locks it again when its own watcher cannot start.
+        box, vault = self.new_container()
+        self.assertIs(box.mount(vault), True)
+        second = box.load_vault()
+        second.unlock_password(PASSWORD)
+        self.addCleanup(second.lock)
+        self.assertIs(box.mount(second), False)
+        box.unmount()
+
+    def test_of_two_unlocks_at_once_one_mounted_the_profile_and_the_other_found_it_open(self):
+        # #793: the one that waited at the state lock while the other mounted knows it did not open the profile.
+        prof, _code = self.encrypted_profile()
+        self.hold_at_the_lock()
+        opened, failed = [], []
+
+        def unlock() -> None:
+            try:
+                opened.append(profiles.unlock(prof, password=PASSWORD))
+            except BaseException as exc:  # reported by the assertion below
+                failed.append(f"{getattr(exc, 'code', type(exc).__name__)}: {exc}")
+
+        threads = [threading.Thread(target=unlock, daemon=True) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        for vault in opened:
+            self.addCleanup(vault.lock)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(failed, [])
+        self.assertEqual(sorted(vault.found_open for vault in opened), [False, True])
+        profiles.lock(prof)
+
+    def unlock_request(self, prof: profile.Profile) -> dict:
+        return {"op": "unlock", "path": str(prof.path), "method": "password", "secret": PASSWORD}
+
+    def test_a_helper_unlock_whose_watcher_cannot_start_locks_the_profile_it_opened(self):
+        # Audit V7: no watcher would lock the profile once its browser closes, so the unlock that opened it fails
+        # closed. The helper answers the error (`failed`).
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        watcher = mock.patch.object(vault_cli, "spawn_autolock", side_effect=OSError(errno.EMFILE, "Too many open files"))
+        with watcher as spawn, self.assertRaises(OSError):
+            vault_cli.api_request(self.unlock_request(prof))
+        spawn.assert_called_once()
+        self.assertFalse(box.mounted())
+        self.assertEqual(mode(prof.path), 0o500)
+
+    def test_a_helper_unlock_that_found_the_profile_open_leaves_it_open_when_its_watcher_cannot_start(self):
+        # #793, #802: another unlock opened the profile and started its watcher; this one's watcher cannot start. It
+        # answers the error and does not lock the profile under the other unlock, which was told it is unlocked.
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        with mock.patch.object(vault_cli, "spawn_autolock") as first_watcher:
+            self.assertEqual(vault_cli.api_request(self.unlock_request(prof)), {"unlocked": True})
+        first_watcher.assert_called_once()
+        (prof.path / "prefs.js").write_text("inside")
+        watcher = mock.patch.object(vault_cli, "spawn_autolock", side_effect=OSError(errno.EMFILE, "Too many open files"))
+        with watcher as spawn, self.assertRaises(OSError):
+            vault_cli.api_request(self.unlock_request(prof))
+        spawn.assert_called_once()
+        self.assertTrue(box.mounted())
+        self.assertEqual((prof.path / "prefs.js").read_text(), "inside")
+        (prof.path / "prefs.js").write_text("again")  # still the open, writable profile
+        profiles.lock(prof)
+
+    def test_a_helper_unlock_that_waited_while_another_opened_the_profile_leaves_it_open_when_its_watcher_fails(self):
+        # #793 (since #783): this unlock passed what comes before the state lock with the profile locked, and waited
+        # there while another unlock mounted it. It found the profile open, so its watcher's failure locks nothing.
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        waiting, go = threading.Event(), threading.Event()
+        real_lock = storage.Container._state_lock
+
+        def lock(container, *args, **kwargs):
+            if threading.current_thread().name == "second-unlock":  # only its mount takes the lock on this path
+                waiting.set()
+                go.wait(20)
+            return real_lock(container, *args, **kwargs)
+
+        def spawn(_prof) -> None:
+            if threading.current_thread().name == "second-unlock":
+                raise OSError(errno.EMFILE, "Too many open files")
+
+        failed = []
+
+        def second() -> None:
+            try:
+                vault_cli.api_request(self.unlock_request(prof))
+            except OSError as exc:
+                failed.append(exc)
+
+        thread = threading.Thread(target=second, name="second-unlock", daemon=True)
+        with (
+            mock.patch.object(storage.Container, "_state_lock", lock),
+            mock.patch.object(vault_cli, "spawn_autolock", side_effect=spawn),
+        ):
+            thread.start()
+            self.assertTrue(waiting.wait(20))
+            self.assertFalse(box.mounted())
+            self.assertEqual(vault_cli.api_request(self.unlock_request(prof)), {"unlocked": True})  # the first one
+            go.set()
+            thread.join(60)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(failed), 1)
+        self.assertTrue(box.mounted())
+        profiles.lock(prof)
+
     def test_a_volume_mounted_while_this_unlock_waited_is_not_taken_for_plaintext(self):
         # The other request mounted the volume while this one waited for the state lock: the files in the folder are
         # the volume's own, not plaintext in a locked profile. Both checks are made under the lock, mounted first.

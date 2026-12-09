@@ -184,7 +184,7 @@ def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code:
         vault.lock()
         raise VaultError("metadata-tampered", "the profile's key file was changed outside Nulavio")
     try:
-        box.mount(vault, idle_minutes)
+        vault.found_open = box.mount(vault, idle_minutes) is False  # only an explicit "found it open" (#793)
     except BaseException:  # whatever stopped it: the key does not stay in memory
         vault.lock()
         raise

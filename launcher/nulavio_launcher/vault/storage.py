@@ -598,10 +598,15 @@ class Container:
         self._gocryptfs(["-init", "-q", "-xchacha", "-scryptn", "10", str(self.cipher)], storage_password(vault))
         self.new_volume = True
 
-    def mount(self, vault: Vault, idle_minutes: int | None = None, cancelled=None) -> None:
+    def mount(self, vault: Vault, idle_minutes: int | None = None, cancelled=None) -> bool:
         """`cancelled`: asked once the state lock is had, before anything else. When it answers true (the person
         cancelled the phone session while this waited, for the auto-lock watcher closing the profile or another
-        unlock), this raises "cancelled" and opens nothing (#783 review, round 3)."""
+        unlock), this raises "cancelled" and opens nothing (#783 review, round 3).
+
+        Returns True when this call mounted the volume, and False when it found the volume open (another unlock
+        mounted it, before this call or while it waited at the state lock). Only the unlock that mounted the volume
+        locks it again when its own auto-lock watcher cannot start: the one that found it open leaves it to the
+        watcher of the unlock that opened it (#793, #802)."""
         if not self.vault_path.exists():
             raise StorageError("not-encrypted")
         # The state lock before the volume is mounted: if it cannot be had, nothing is opened.
@@ -618,7 +623,7 @@ class Container:
             if self.mounted():
                 self._already_open(vault)
                 log.event("vault.already-unlocked")
-                return
+                return False
             if any(self.mountpoint.iterdir()):
                 raise StorageError("mountpoint-not-empty", "plaintext files appeared in a locked profile")
             # A new key that was interrupted is finished or undone first (ADR 0015): never the old volume
@@ -664,6 +669,7 @@ class Container:
                     raise StorageError("storage-failed", type(exc).__name__) from None
                 raise
             self._settle_recovery_code(vault)
+            return True
 
     def _already_open(self, vault: Vault) -> None:
         """Under the state lock, with something mounted at P: go on only when it is a gocryptfs volume alone, and only
