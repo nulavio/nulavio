@@ -9204,18 +9204,34 @@ class DisconnectTest(Home):
         is told the request is no longer waiting, not that it was answered."""
         agent, _ = registry.add("c", "other", "restricted")
         cancel = threading.Event()
-        real_write = registry.paths.write_private_file
+        real_write, real_sleep = registry.paths.write_private_file, time.sleep
+        # Together for the approver (#1404): it looks only while it holds `looking`, which it lets go of only while it
+        # sleeps between two looks, and the cancel and the answer arrive within one hold of it. A look sees neither or
+        # both, so it never takes an answer whose cancel is not set yet, nor sees a cancel with no answer.
+        looking, approver_thread = threading.Lock(), threading.current_thread()
 
         def write(path, *args, **kwargs):
-            real_write(path, *args, **kwargs)
-            if Path(path).suffix == ".answer":
+            if Path(path).suffix != ".answer":
+                return real_write(path, *args, **kwargs)
+            with looking:
                 cancel.set()  # the agent's client goes away as the answer lands
+                return real_write(path, *args, **kwargs)
+
+        def sleep(seconds):
+            if threading.current_thread() is not approver_thread:
+                return real_sleep(seconds)
+            looking.release()
+            try:
+                real_sleep(seconds)
+            finally:
+                looking.acquire()
 
         said: list[str] = []
         approver = registry.BrowserApprover(fallback=Approve("once"), notice=5, timeout=30, poll=0.05)
         with mock.patch.object(registry.paths, "write_private_file", write):
             thread = AutonomyControlsTest.answer_when_seen("once", said=said)
-            self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
+            with looking, mock.patch.object(registry.time, "sleep", sleep):
+                self.assertEqual(approver.ask(registry.get(agent["id"]), "interact", None, cancel=cancel), "deny")
             thread.join(10)
         self.assertEqual(said, ["no such request (expired?)"])
         self.assertEqual(list(registry.requests_dir().iterdir()), [])
