@@ -40,7 +40,7 @@ from pathlib import Path
 from .. import log, paths, profile
 from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
-from .core import Vault, VaultError, _generation, kdf, printable
+from .core import Vault, VaultError, _generation, kdf, printable, read_key_file
 
 LOCKED_MODE = 0o500
 # What reading or writing the record inside the volume can raise besides a StorageError: the
@@ -839,9 +839,10 @@ class Container:
                 vault.save()
             except (VaultError, OSError) as exc:
                 # A save can fail after the key file was already replaced (syncing its directory): what is said is
-                # what is on disk, read again, not what was meant (#187 review, round 3).
+                # what is on disk, read again, not what was meant (#187 review, round 3). Read up to the key file's limit,
+                # as load() reads it: one larger was put there by hand and is not known (#841).
                 try:
-                    disk = json.loads(vault.path.read_text(encoding="utf-8"))
+                    disk = json.loads(read_key_file(vault.path))
                 except (OSError, ValueError):
                     # Neither the save nor the file says what happened: not known, and said so (round 3).
                     vault.meta = before
