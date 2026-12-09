@@ -3008,7 +3008,13 @@ class VaultFolderTest(StorageCase):
     def test_an_unlock_refuses_a_record_nested_too_deep_to_read(self):
         # A record nested too deep made the JSON decoder raise RecursionError, which no storage error mapped: the
         # helper ended without its JSON answer. It is a damaged record now (`storage-failed`), for a fresh unlock as
-        # for one of an open profile (#1011 review, round 1), and the volume is unmounted.
+        # for one of an open profile (#1011 review, round 1), and the volume is unmounted. This record is longer than
+        # RECORD_READ_LIMIT, which every read of it keeps to since #1079 (refused as too large before it is parsed),
+        # and Python 3.15's decoder parses any nesting that fits in it: the bound is raised here so that the decoder's
+        # RecursionError, still mapped for a decoder that allows less nesting, is reached.
+        limit = mock.patch.object(storage, "RECORD_READ_LIMIT", 1 << 20)
+        limit.start()
+        self.addCleanup(limit.stop)
         for number, already_open in enumerate((False, True)):
             with self.subTest(already_open=already_open):
                 box, vault = self.new_container(f"deep-{number}")
@@ -3025,6 +3031,39 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual((ctx.exception.code, str(ctx.exception)), ("storage-failed", "RecursionError"))
                 self.assertFalse(box.mounted())
                 self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_an_unlock_refuses_a_record_larger_than_any_nulavio_writes(self):
+        # #1079: the unlock and mount paths read the volume's record whole (json.load), so a huge one there made an
+        # unlock allocate all of it, and a MemoryError ended it with a traceback. Every read of the record now stops at
+        # RECORD_READ_LIMIT, as `status`'s has since #1061, and a longer one is refused as damaged, with a message, on
+        # a fresh unlock and on one of an open profile; the volume is unmounted. The record padded here is valid JSON
+        # and in step with the key file: read whole, it opened the profile.
+        for number, already_open in enumerate((False, True)):
+            with self.subTest(already_open=already_open):
+                box, again = self._reopened(f"large-{number}")
+                record = box.state_path.read_text()
+                box.state_path.write_text(" " * storage.RECORD_READ_LIMIT + record)
+                if not already_open:
+                    box.unmount()
+                whole = AssertionError("the record was read whole")
+                with (
+                    mock.patch.object(storage.json, "load", side_effect=whole),
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    box.mount(again)
+                self.assertEqual(
+                    (ctx.exception.code, str(ctx.exception)),
+                    ("storage-failed", "the record is larger than any Nulavio writes"),
+                )
+                self.assertFalse(box.mounted())
+                self.assertEqual(mode(box.mountpoint), 0o500)
+        # A record of exactly the limit is still read: the bound refuses only what is longer.
+        box, again = self._reopened("at-limit")
+        record = box.state_path.read_text()
+        box.state_path.write_text(" " * (storage.RECORD_READ_LIMIT - len(record)) + record)
+        box.unmount()
+        box.mount(again)
+        self.assertTrue(box.gocryptfs_mounted())
 
     def _reopened(self, name: str) -> tuple[storage.Container, Vault]:
         """A real volume mounted once (its record written) and left open, and its key file read again and unlocked:
@@ -6152,6 +6191,23 @@ class RekeyTest(StorageCase):
         self.assertTrue(check["enough"] and check["locked"] and not check["running"], check)
         self.assertGreater(check["size"], 300_000)
 
+    def test_a_record_larger_than_any_nulavio_writes_is_refused_before_anything_changes(self):
+        # #1079: a new key read the old volume's record whole (Container._refuse_older with no bound). A record over
+        # RECORD_READ_LIMIT is refused now ("storage-failed", with a message), and what the new key made is removed.
+        prof, box = self.prof, profiles.container(self.prof)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        record = prof.path / storage.STATE_DIR / "state.json"
+        record.write_text(" " * (1 << 20) + record.read_text())  # valid JSON, in step with the key file
+        profiles.lock(prof)
+        key_file = box.vault_path.read_bytes()
+        with self.assertRaises(VaultError) as ctx:
+            self.api(prof, "rekey", current=PASSWORD)
+        too_large = ("storage-failed", "the record is larger than any Nulavio writes")
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), too_large)
+        self.assertEqual(box.vault_path.read_bytes(), key_file)
+        self.assertFalse((box.root / storage.REKEY).exists())
+        self.assertFalse(any(m.startswith(str(box.root)) for m in storage.mounted_paths()), "a volume stayed mounted")
+
     def interrupt(self, how: str) -> subprocess.CompletedProcess:
         script = self.tmp / "rekey.py"
         script.write_text(INTERRUPTED_REKEY)
@@ -6998,6 +7054,54 @@ class EncryptedProfileTest(StorageCase):
         json.loads(box_a.vault_path.read_text())
         methods = sorted(m["method"] for m in profiles.status(prof_a)["methods"])
         self.assertEqual(methods, ["password", "password", "recovery-code"])
+
+    def test_status_reads_a_damaged_key_file_with_an_empty_profile_id_as_naming_no_profile(self):
+        # #1079: a damaged vault.json with profile_id "" beside a well-formed copy with the same empty id loaded the
+        # copy as checked, and `nulavio vault status` listed its methods for the locked profile. No profile has an
+        # empty id, so it names no profile: the locked profile reads as unreadable, and the others are still listed.
+        prof_a, _ = self.encrypted_profile("a")
+        self.encrypted_profile("b")
+        box = storage.Container(prof_a.path)
+        meta = json.loads(box.vault_path.read_text())
+        box.vault_path.with_suffix(".json.bak").write_text(json.dumps(dict(meta, profile_id="")))
+        damaged = dict(meta, profile_id="")
+        del damaged["dek_check"]
+        box.vault_path.write_text(json.dumps(damaged))
+        with self.assertRaises(VaultError) as ctx:
+            profiles.status(prof_a)
+        self.assertEqual(ctx.exception.code, "unreadable")
+        answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "status", "path": str(prof_a.path)}))
+        self.assertEqual(json.loads(answer.stdout), {"error": "unreadable"}, answer.stderr)
+        listed = self.nulavio("vault", "status", "--json")
+        self.assertEqual(listed.returncode, 1, listed.stderr)
+        items = {item["profile"]: item for item in json.loads(listed.stdout)}
+        self.assertEqual(items["a"], {"profile": "a", "error": "unreadable"})
+        self.assertTrue(items["b"]["locked"])
+
+    def test_a_record_larger_than_any_nulavio_writes_is_refused_without_a_traceback(self):
+        # #1079: `nulavio vault unlock` of an open profile (_already_open), a fresh unlock and a change to the unlock
+        # methods of a locked profile (Container.recording) read the volume's record whole; a huge one could end them
+        # with a MemoryError and a traceback. Each now refuses it in one line ("storage-failed"), and changes nothing.
+        prof, _ = self.encrypted_profile("a")
+        box = storage.Container(prof.path)
+        opened = self.nulavio("vault", "unlock", "a", "--password-stdin", stdin=PASSWORD + "\n")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        record = prof.path / storage.STATE_DIR / "state.json"
+        record.write_text(" " * (1 << 20) + record.read_text())  # valid JSON, in step with the key file
+        key_file = box.vault_path.read_bytes()
+        for name, args, stdin in (
+            ("an unlock of the open profile", ("unlock", "a", "--password-stdin"), PASSWORD + "\n"),
+            ("a fresh unlock", ("unlock", "a", "--password-stdin"), PASSWORD + "\n"),
+            ("a change while locked", ("add-password", "a", "--password-stdin"), f"{PASSWORD}\nsecond password\n"),
+        ):
+            with self.subTest(name):
+                refused = self.nulavio("vault", *args, stdin=stdin)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertNotIn("Traceback", refused.stderr)
+                # storage-failed's line: the CLI prints no detail, which the tests in process check
+                self.assertIn("could not be opened or checked", refused.stderr)
+                self.assertFalse(box.mounted())
+                self.assertEqual(box.vault_path.read_bytes(), key_file)
 
     def test_status_shows_the_copy_of_an_open_profile_whose_volume_records_it(self):
         # #1061 review (OpenCodeReview round 1): with the profile open, the volume's record (S5) says which profile and
