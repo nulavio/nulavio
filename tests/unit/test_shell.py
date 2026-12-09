@@ -2204,7 +2204,7 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["state"], case["status"], case["level"]), ("unlocked", "vaultUnlocked Cofre", "ok"), case)
-        case = self.cases["wrong_password"]
+        case = self.cases["wrong_secret"]
         shown = (case["status"], case["invalid"], case["forms"])
         self.assertEqual(shown, ("vaultWrongPassword", ["password"], ["password-form"]), case)
 

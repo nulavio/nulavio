@@ -390,7 +390,7 @@ out.after_unlock = {
   // Gone meanwhile: the page says that, as for any failure after it loaded.
   gone: await typed({ statuses: [LOCKED, refusal("not-found")], unlock: refused("migrating") }),
   // The helper's own refusal is a failed unlock, as before.
-  wrong_password: await typed({ unlock: refusal("wrong-secret") }),
+  wrong_secret: await typed({ unlock: refusal("wrong-secret") }),
   phone_opened: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: { opened: "launched" } }),
   phone_staging_unproven: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: refused("staging-unproven") }),
   phone_migrating: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: refused("migrating"), phone: { settled: "finished" } }),
