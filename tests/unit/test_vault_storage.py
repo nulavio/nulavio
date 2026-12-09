@@ -43,6 +43,7 @@ from nulavio_launcher.vault.core import Vault, VaultError  # noqa: E402
 from nulavio_launcher.vault.providers import Keyring  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # run directly too, not only by tests/run.py
+from fuse_cleanup import unmount_under  # noqa: E402
 from vault_interrupt import INTERRUPTED_MIGRATION  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -191,9 +192,7 @@ class StorageCase(unittest.TestCase):
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
-        for mountpoint in sorted(storage.mounted_paths()):
-            if mountpoint.startswith(str(self.tmp)):
-                subprocess.run(["fusermount3", "-u", "-z", mountpoint], check=False, capture_output=True)
+        unmount_under(self.tmp, storage.mounted_paths())
         for dirpath, _dirs, _files in os.walk(self.tmp):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -512,12 +511,15 @@ class VaultFolderTest(StorageCase):
 
         self.assert_refused(take_state_lock)
         # The phone request's record and its lock are not written through the link either.
+        names_b = sorted(p.name for p in box_b.root.iterdir())
         with self.assertRaises(paths.UnsafePathError):
             phone_session.claim_request(box_a, "a-session")
         self.assertFalse(phone_session.is_replaced(box_a, "a-session"))
         self.assertFalse(phone_session.is_current_request(box_a, "a-session"))
-        self.assertFalse((box_b.root / phone_session.REQUEST_RECORD).exists())
-        self.assertFalse((box_b.root / f"{phone_session.REQUEST_RECORD}.lock").exists())
+        record_b = phone_session.request_record(box_b)
+        self.assertFalse(record_b.exists())
+        self.assertFalse(record_b.with_name(record_b.name + ".lock").exists())
+        self.assertEqual(sorted(p.name for p in box_b.root.iterdir()), names_b)
         self.assertEqual(os.stat(box_b.root / "state.lock"), lock_b)  # b's own files as they were
         # The helper's answer and `nulavio vault` say so, with nothing opened.
         answer = self.nulavio("vault", "api", stdin=json.dumps({"op": "unlock", "path": str(prof_a.path),

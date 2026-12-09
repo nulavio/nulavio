@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 from fake_avahi import FAKE_BUSCTL
+from fuse_cleanup import unmount_under
 from nulavio_launcher.vault import link, phone, phone_session, profiles, sodium, storage
 from nulavio_launcher.vault.core import b64e
 from phone_link_ref import LinkedPhone
@@ -157,6 +158,24 @@ class LinkTest(unittest.TestCase):
             self.assertIsNone(link.avahi_resolve("nv1-u-abc"))
 
 
+def request_lock(box: storage.Container) -> Path:
+    """The lock file beside the profile's record of its pending phone request (phone_session._request_lock)."""
+    record = phone_session.request_record(box)
+    return record.with_name(record.name + ".lock")
+
+
+class MountCleanupTest(unittest.TestCase):
+    """#844: a test detaches only the mounts inside its own temporary folder (tests/lib/fuse_cleanup.py)."""
+
+    def test_a_mount_beside_the_tests_folder_is_left_alone(self):
+        root = Path("/tmp/nv-phone-api-xyz")
+        mounted = [str(root / "cofre"), str(root), "/tmp/nv-phone-api-xyz-other/cofre", "/tmp/nv-phone-api-xyzcofre", "/tmp/nv"]
+        with mock.patch("fuse_cleanup.subprocess.run") as run:
+            unmount_under(root, mounted, "fusermount")
+        detached = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(detached, [["fusermount", "-u", "-z", str(root)], ["fusermount", "-u", "-z", str(root / "cofre")]])
+
+
 @unittest.skipUnless(sodium.available() and storage.tools_available(), "needs gocryptfs, FUSE and libsodium")
 class PhoneSessionTest(unittest.TestCase):
     def setUp(self):
@@ -170,9 +189,7 @@ class PhoneSessionTest(unittest.TestCase):
         self.addCleanup(self.phone.close)
 
     def _cleanup(self):
-        for mountpoint in sorted(storage.mounted_paths()):
-            if mountpoint.startswith(str(self.tmp)):
-                subprocess.run(["fusermount3", "-u", "-z", mountpoint], check=False, capture_output=True)
+        unmount_under(self.tmp, storage.mounted_paths())
         for dirpath, _dirs, _files in os.walk(self.tmp):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -531,16 +548,16 @@ class PhoneSessionTest(unittest.TestCase):
     def test_07d_a_request_lock_that_is_not_a_private_file_is_refused(self):
         # #823 review (I9): something other than this user's regular file at the lock's place is not used.
         box = profiles.container(self.prof)
-        os.mkfifo(box.root / f"{phone_session.REQUEST_RECORD}.lock", 0o600)
+        os.mkfifo(request_lock(box), 0o600)
         with self.assertRaises(phone_session.paths.UnsafePathError):
             phone_session.claim_request(box, "a-session")
         self.assertFalse(phone_session.is_current_request(box, "a-session"))
-        self.assertFalse((box.root / phone_session.REQUEST_RECORD).exists())
+        self.assertFalse((phone_session.request_record(box)).exists())
 
     def test_07e_a_request_lock_with_a_broader_mode_is_made_private(self):
-        # #823 review, round 2 (I9): a lock file put back with 0644, say from a backup, is 0600 once it is used.
+        # #823 review, round 2 (I9): a lock file left with 0644, say by hand, is 0600 once it is used.
         box = profiles.container(self.prof)
-        lock = box.root / f"{phone_session.REQUEST_RECORD}.lock"
+        lock = request_lock(box)
         lock.touch()
         os.chmod(lock, 0o644)  # not through the open's mode: the umask would narrow that one
         phone_session.claim_request(box, "a-session")
@@ -551,7 +568,7 @@ class PhoneSessionTest(unittest.TestCase):
         # ever. The last check gives up and opens nothing; the claim fails, so the start answers storage-failed.
         box = profiles.container(self.prof)
         phone_session.claim_request(box, "a-session")
-        held = os.open(box.root / f"{phone_session.REQUEST_RECORD}.lock", os.O_RDWR)
+        held = os.open(request_lock(box), os.O_RDWR)
         self.addCleanup(os.close, held)
         phone_session.fcntl.flock(held, phone_session.fcntl.LOCK_EX)
         answers = []
@@ -577,8 +594,8 @@ class PhoneSessionTest(unittest.TestCase):
         self.pair()
         session, first, thread = self.start("unlock", {"autolock": False})
         box = profiles.container(self.prof)
-        record = box.root / phone_session.REQUEST_RECORD
-        aside = box.root / "phone-request.aside"
+        record = phone_session.request_record(box)
+        aside = record.with_name("aside")
         os.rename(record, aside)
         os.symlink(aside, record)  # not read: a link is refused
         self.assertEqual(session.handle({"action": "replaced"}), {"error": "bad-state"})
@@ -609,6 +626,7 @@ class PhoneSessionTest(unittest.TestCase):
         # the earlier start could answer with a QR already replaced, which nothing on main does.
         self.pair()
         box = profiles.container(self.prof)
+        record = phone_session.request_record(box)
         session = phone_session.Session("unlock")
         later = threading.Thread(target=phone_session.claim_request, args=(box, "a-later-session"), daemon=True)
         seen = []
@@ -618,7 +636,7 @@ class PhoneSessionTest(unittest.TestCase):
             if not shown.is_set():
                 later.start()
                 later.join(1.0)  # well under REQUEST_LOCK_WAIT: the later claim is still waiting, or done
-                seen.append((message.get("session"), phone_session._recorded(box)))  # no lock: it is held here
+                seen.append((message.get("session"), phone_session._recorded(record)))  # no lock: it is held here
                 shown.set()
 
         args = (session, {"path": str(self.prof.path), "autolock": False}, emit, self.phone.resolver)
@@ -630,7 +648,7 @@ class PhoneSessionTest(unittest.TestCase):
         thread.join(10)
         self.assertEqual(seen, [(session.id, session.id)])
         self.assertFalse(later.is_alive())
-        self.assertEqual(phone_session._recorded(box), "a-later-session")  # the later start still took its place
+        self.assertEqual(phone_session._recorded(record), "a-later-session")  # the later start still took its place
         self.assertFalse(box.mounted())
 
     def test_07j_a_request_lock_with_another_name_is_refused_and_left_as_it_is(self):
@@ -641,12 +659,93 @@ class PhoneSessionTest(unittest.TestCase):
         outside = self.tmp / "outside.sh"
         outside.write_text("#!/bin/sh\n")
         os.chmod(outside, 0o755)
-        os.link(outside, box.root / f"{phone_session.REQUEST_RECORD}.lock")
+        os.link(outside, request_lock(box))
         with self.assertRaises(phone_session.paths.UnsafePathError):
             phone_session.claim_request(box, "a-session")
         self.assertFalse(phone_session.is_current_request(box, "a-session"))
         self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
-        self.assertFalse((box.root / phone_session.REQUEST_RECORD).exists())
+        self.assertFalse((phone_session.request_record(box)).exists())
+
+    def test_07l_one_profile_has_one_record_whichever_way_its_path_is_spelled(self):
+        # #844: the record is named after P.vault's resolved path, so a request made through a link to a folder above
+        # the profile (/home -> /var/home, say) replaces one made through the plain path, and the reverse.
+        box = profiles.container(self.prof)
+        linked = self.tmp / "linked-profiles"
+        os.symlink(box.root.parent, linked)
+        other = storage.Container(linked / self.prof.path.name)
+        self.assertEqual(phone_session.request_record(other), phone_session.request_record(box))
+        self.assertEqual(phone_session.claim_request(box, "a-session"), "")
+        self.assertEqual(phone_session.claim_request(other, "a-later-session"), "a-session")
+        self.assertFalse(phone_session.is_current_request(box, "a-session"))
+        self.assertTrue(phone_session.is_current_request(box, "a-later-session"))
+        self.assertNotIn(phone_session.request_record(box).parent, box.root.parents)  # not inside the profile's folders
+
+    def test_07m_a_qr_that_cannot_be_shown_puts_the_earlier_request_back(self):
+        # #844, item 5: a later start whose QR cannot be shown (the browser stopped reading the helper's answer) ends
+        # with storage-failed and no QR. The earlier request, still on the person's screen, is the pending one again:
+        # before, the record went on naming the start that failed, and approving the earlier QR opened nothing.
+        self.pair()
+        box = profiles.container(self.prof)
+        first_session, first, first_thread = self.start("unlock", {"autolock": False})
+        answers = []
+
+        def emit(message):
+            answers.append(message)
+            if "qr" in message:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        phone_session.unlock(phone_session.Session("unlock"), {"path": str(self.prof.path), "autolock": False}, emit,
+                             self.phone.resolver)  # fmt: skip
+        self.assertEqual([sorted(message) for message in answers], [["expiry", "qr", "session"], ["error"]])
+        self.assertEqual(answers[-1], {"error": "storage-failed"})
+        self.assertTrue(phone_session.is_current_request(box, first_session.id))
+
+        phone = self.phone.unlock(first["qr"])
+        first_thread.join(20)
+        phone.join(20)
+        self.assertEqual(first_session.state, "unlocked")
+        self.assertTrue(box.mounted())
+        profiles.lock(self.prof)
+
+    def test_07n_a_first_request_whose_qr_cannot_be_shown_leaves_no_record(self):
+        # #844, item 5: with no earlier request, the failed one's record is removed, not left naming it.
+        box = profiles.container(self.prof)
+
+        def publish():
+            raise BrokenPipeError(32, "Broken pipe")
+
+        with self.assertRaises(BrokenPipeError):
+            phone_session.claim_request(box, "a-session", publish)
+        self.assertFalse(phone_session.request_record(box).exists())
+        self.assertFalse(phone_session.is_current_request(box, "a-session"))
+
+    def test_07k_a_backup_put_back_does_not_revive_a_replaced_request(self):
+        # #844, item 1: a backup of the profile's folder taken while request A waits, then request B, whose notice
+        # to A's helper does not arrive (these sessions serve no control socket), then the backup put back over the
+        # same locked profile within A's time. Approving A's QR opens nothing: the record of the pending request is
+        # not in the folder a backup copies. B still unlocks.
+        self.pair()
+        box = profiles.container(self.prof)
+        first_session, first, first_thread = self.start("unlock", {"autolock": False})
+        backup = self.tmp / "backup.vault"
+        shutil.copytree(box.root, backup)
+        second_session, second, second_thread = self.start("unlock", {"autolock": False})
+        os.rename(box.root, self.tmp / "replaced.vault")
+        shutil.copytree(backup, box.root)  # the whole folder put back, as the docs ask
+        phone = self.phone.unlock(first["qr"])
+        first_thread.join(20)
+        phone.join(20)
+        self.assertFalse(first_thread.is_alive())
+        self.assertEqual(first_session.state, "cancelled")
+        self.assertEqual(self.phone.result, {"t": "error", "code": "cancelled"})
+        self.assertFalse(box.mounted())
+
+        phone = self.phone.unlock(second["qr"])
+        second_thread.join(20)
+        phone.join(20)
+        self.assertEqual(second_session.state, "unlocked")
+        self.assertTrue(box.mounted())
+        profiles.lock(self.prof)
 
 
 @unittest.skipUnless(sodium.available() and storage.tools_available(), "needs gocryptfs, FUSE and libsodium")
@@ -663,9 +762,7 @@ class PhoneApiTest(unittest.TestCase):
 
     def _cleanup(self):
         tool = shutil.which("fusermount3") or "fusermount"  # what storage.tools_available() accepts
-        for mountpoint in sorted(storage.mounted_paths()):
-            if mountpoint.startswith(str(self.tmp)):
-                subprocess.run([tool, "-u", "-z", mountpoint], check=False, capture_output=True)
+        unmount_under(self.tmp, storage.mounted_paths(), tool)
         for dirpath, _dirs, _files in os.walk(self.tmp):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)

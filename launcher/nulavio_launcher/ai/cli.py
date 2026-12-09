@@ -252,6 +252,12 @@ def _public(agent: dict, active: dict | None = None) -> dict:
     for key in ("grants", "session_grants"):
         if key in view:
             view[key] = {c: g for c, g in view[key].items() if c in policy.CAPABILITIES}
+    # "Allow until the agent disconnects" answers, by capability and then by session (#705); a record kept as before
+    # #705 holds none (policy.session_answer), and the UI does not see it.
+    if "session_grants" in view:
+        answers = {c: {s: a for s, a in g.items() if isinstance(a, dict)} for c, g in view["session_grants"].items()
+                   if isinstance(g, dict)}  # fmt: skip
+        view["session_grants"] = {c: by_session for c, by_session in answers.items() if by_session}
     view["active_sessions"] = (active or {}).get(agent["id"], [])
     return view
 

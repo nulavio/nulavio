@@ -166,10 +166,27 @@ async function phonePoll() {
   }
 }
 
+/* One start at a time (#844): each starts a helper whose request replaces the profile's earlier one, so a second
+   press while the first was pending showed whichever answer came last, maybe a QR already replaced. While a start is
+   pending, "Use phone" is aria-disabled and another press does nothing; it is not disabled, so the keyboard focus
+   stays on it (#836). Usable again once the start answers, either way. */
+let phoneStarting = false;
+
 async function startPhone() {
+  if (phoneStarting) {
+    return;
+  }
+  phoneStarting = true;
+  const button = byId("use-phone");
+  button?.setAttribute("aria-disabled", "true");
   setState("unlocking", t("vaultPhoneStarting"), "progress");
   try {
-    const started = await vault.phoneStart(profileId, "unlock", profilePath === undefined ? undefined : { path: profilePath });
+    const started = await vault
+      .phoneStart(profileId, "unlock", profilePath === undefined ? undefined : { path: profilePath })
+      .finally(() => {
+        phoneStarting = false;
+        button?.removeAttribute("aria-disabled");
+      });
     phoneSession = started.session;
     byId("phone-qr").replaceChildren(qrSvg(started.qr, t("phoneQrLabel"), started.code));
     byId("phone-qr").hidden = false;
