@@ -8639,14 +8639,15 @@ class BidiEventsTest(unittest.TestCase):
 
 
 class EngineStateTest(Home):
-    """#679: an open dialog and a download are kept apart from the 500 events an engine keeps for waits, so the events
-    of other tabs (a busy page, a cross-site frame) cannot push them out. A closed tab's dialog goes, and the downloads
-    an engine keeps are capped, so that state stays bounded too."""
+    """#679: an open dialog and a download are kept apart from the 500 events an engine keeps, so the events of other
+    tabs (a busy page, a cross-site frame) cannot push them out. A closed tab's dialog goes, and the downloads an engine
+    keeps are capped, so that state stays bounded too. #1400: so are the waits for an event, which see it however many
+    events came after it before they looked."""
 
     CHURN = 600  # more than the 500 events a connection keeps
 
-    def connection(self) -> bidi_mod.Bidi:
-        socket_class = type("Socket", (BidiEventsTest.Socket,), {"made": []})
+    def connection(self, **attributes) -> bidi_mod.Bidi:
+        socket_class = type("Socket", (BidiEventsTest.Socket,), {"made": [], **attributes})
         with mock.patch.object(bidi_mod, "WebSocket", socket_class):
             connection = bidi_mod.Bidi(9)
         self.addCleanup(connection.ws.close)
@@ -8787,6 +8788,80 @@ class EngineStateTest(Home):
         ])  # fmt: skip
         self.assertEqual(connection.open_dialog("t1"), {"type": "alert", "message": "{'x': 1}"})
         self.assertEqual(len(connection.downloads()), 0)
+
+    def churn(self, n: int = CHURN) -> list[tuple[str, object]]:
+        """`n` events of three other tabs (a busy page): more than the 500 a connection keeps, of few tabs."""
+        return [("browsingContext.load", {"context": f"o{i % 3}"}) for i in range(n)]
+
+    def test_a_wait_sees_its_event_after_more_than_500_others(self):
+        """#1400: the event a wait is for, followed by more than 500 others before the wait looks, is still seen."""
+        connection = self.connection()
+        bridge = self.bridge(connection)
+        mark = connection.mark()
+        self.push(connection, [("browsingContext.navigationStarted", {"context": "t1", "url": "https://a.example/"}),
+                               ("browsingContext.load", {"context": "t1"}), *self.churn()])  # fmt: skip
+        started = connection.wait_event("browsingContext.navigationStarted", "t1", mark, 1.0)
+        self.assertEqual(started, {"type": "event", "method": "browsingContext.navigationStarted",
+                                   "params": {"context": "t1"}})  # only what a wait needs is kept past the 500  # fmt: skip
+        self.assertTrue(bridge._settle("t1", mark, expected=False, cancel=None), "the click's navigation, and its load")
+        # Only an event after the mark counts, as before: none for another tab, nor before a mark taken since.
+        self.assertIsNone(connection.wait_event("browsingContext.navigationStarted", "t2", mark, 0.05))
+        self.assertIsNone(connection.wait_event("browsingContext.navigationStarted", "t1", connection.mark(), 0.05))
+        self.assertFalse(bridge._settle("t1", connection.mark(), expected=False, cancel=None))
+
+    def test_a_call_stopped_by_a_dialog_sees_it_after_more_than_500_others(self):
+        """#1400, `until`: a script that opens a dialog, followed by more than 500 events of other tabs before the call
+        looks, is reported as stopped by that dialog (_in_sandbox, as the forms' sending runs it), not as a timeout."""
+        test = self
+
+        def send_text(socket, text):
+            sent = json.loads(text)
+            if sent["method"] == "session.new":
+                socket.queue.put(json.dumps({**socket.session, "id": sent["id"]}))
+                return
+            # The engine opens the dialog and the other tabs go on, all before the command looks (it waits outside the
+            # lock while it sends): the reader has read them all when the send returns.
+            test.push(socket.connection, [("browsingContext.userPromptOpened", {"context": "t1", "type": "confirm",
+                                                                                "message": "Send?"}), *test.churn()])  # fmt: skip
+
+        connection = self.connection(send_text=send_text)
+        connection.ws.connection = connection
+        bridge = self.bridge(connection)
+        mark = connection.mark()
+        until = ("browsingContext.userPromptOpened", "t1", mark)
+        self.assertEqual(bridge._in_sandbox("t1", {"realm": "r1"}, "() => 1", None, timeout=2.0, until=until),
+                         (tools.DIALOG, ""))  # fmt: skip
+        self.assertEqual(connection._waiting, set())
+
+    def test_the_waits_view_is_bounded(self):
+        """What the waits read past the 500 events is the seq of the newest event per tab and method: a closed tab's
+        goes, with its frames', and at most WAIT_TABS tabs (or frames) with WAIT_METHODS methods each are kept, those
+        whose last event is the oldest going first."""
+        connection = self.connection()
+        mark = connection.mark()
+        self.push(connection, [
+            ("browsingContext.load", {"context": "t1"}),
+            ("browsingContext.load", {"context": "f1"}),
+            ("browsingContext.navigationStarted", {"context": "t2"}),
+            ("browsingContext.contextDestroyed", {"context": "t1", "children": [{"context": "f1", "children": []}]}),
+            *self.churn(),
+        ])  # fmt: skip
+        self.assertNotIn("t1", connection._latest)
+        self.assertNotIn("f1", connection._latest)
+        self.assertIsNone(connection.wait_event("browsingContext.load", "t1", mark, 0.05))  # its tab is closed
+        self.assertIsNotNone(connection.wait_event("browsingContext.navigationStarted", "t2", mark, 0.05))
+        self.assertEqual(connection._latest["o0"], {"browsingContext.load": connection.mark() - 3})  # its newest only
+        cap = bidi_mod.Bidi.WAIT_TABS
+        self.push(connection, [("browsingContext.load", {"context": f"n{i}"}) for i in range(cap + 10)])
+        self.assertEqual(len(connection._latest), cap)
+        self.assertNotIn("t2", connection._latest)  # the oldest dropped
+        self.assertIn(f"n{cap + 9}", connection._latest)
+        methods = bidi_mod.Bidi.WAIT_METHODS
+        self.push(connection, [(f"test.m{i}", {"context": "t4"}) for i in range(methods + 5)])
+        self.assertEqual(list(connection._latest["t4"]), [f"test.m{i}" for i in range(5, methods + 5)])
+        # An event of another shape is left out, and the reader goes on (#1358's class).
+        self.push(connection, [("browsingContext.load", {"context": ["t3"]}), ("browsingContext.load", ["t3"])])
+        self.assertFalse(connection.disconnected)
 
 
 class RepliesSocket:
