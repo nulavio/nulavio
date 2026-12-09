@@ -6914,6 +6914,79 @@ class WorkspaceTest(Home):
         self.assertIn("try again", outcome[0])
         self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
 
+    ENGINE_CHANGE = 'user_pref("browser.engine.saved", true);'
+
+    def test_an_engine_started_during_the_clean_up_opens_the_profile_only_after_it(self):
+        """#842: an engine started from outside the Bridge (the browser run directly, its profile menu) between the
+        clean-up's look at the profile and its replace of prefs.js fails to take the engine's own lock, which the
+        clean-up holds, and tries again (for up to 5 s); once the clean-up is done it opens it and saves over the clean
+        file."""
+        from nulavio_launcher import paths
+        from test_profile_and_paths import engine_saves, engine_stand_in
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / ".parentlock").touch(0o600)  # as the session's engine left it
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        real_write = paths.write_private_file
+        said = []
+
+        def write(path, data, **kw):
+            if Path(path).name == "prefs.js" and not said:
+                said.append(engine_stand_in(self, folder)[1])
+            return real_write(path, data, **kw)
+
+        with mock.patch.object(paths, "write_private_file", write):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        self.assertEqual(said, ["refused"])
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS)
+        engine, said_now = engine_stand_in(self, folder)
+        self.assertEqual(said_now, "open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.KEPT_PREFS + self.ENGINE_CHANGE + "\n")
+
+    def test_an_engine_that_opened_the_profile_after_the_look_is_left_its_prefs_js(self):
+        """#842: an engine that took the profile right after the clean-up's look (found by the engine's own lock, held
+        before its `+` link is made) is left prefs.js: the clean-up writes nothing, and the engine's save stays. The
+        values stay with it until the next agent session or `nulavio run` there (R36)."""
+        from nulavio_launcher import profile
+        from test_profile_and_paths import engine_saves, engine_stand_in
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / ".parentlock").touch(0o600)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        real_running_pid = profile.Profile.running_pid
+        engines = []
+
+        def running_pid(prof, **kw):
+            pid = real_running_pid(prof, **kw)
+            if pid is None and not engines:
+                engines.append(engine_stand_in(self, folder))
+            return pid
+
+        with mock.patch.object(profile.Profile, "running_pid", running_pid):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        engine, said = engines[0]
+        self.assertEqual(said, "open")
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS, "written while open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS + self.ENGINE_CHANGE + "\n")
+
+    def test_without_the_engines_lock_the_clean_up_looks_again_before_the_replace(self):
+        """#842: no `.parentlock` to lock (none is made) or a file system that does not lock: the profile is looked
+        at again right before the replace, and one opened by then is left as it is."""
+        from nulavio_launcher import profile
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        (folder / "prefs.js").write_text(self.ENGINE_PREFS, encoding="utf-8")
+        calls = iter([None])
+        with mock.patch.object(profile.Profile, "running_pid", lambda _self, **_: next(calls, 4242)):
+            ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")._remove_saved()
+        self.assertEqual((folder / "prefs.js").read_text(encoding="utf-8"), self.ENGINE_PREFS)
+        self.assertFalse((folder / ".parentlock").exists())
+
     def test_a_linked_profile_folder_shares_the_prefs_js_lock(self):
         """A profile given by a link to its folder takes the same lock as `nulavio run` on the folder itself, so the
         clean-up never puts back a copy from before that launch's change (review 3 of #826)."""
