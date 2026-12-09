@@ -130,11 +130,17 @@ ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
 # the browser (a new profile left alone) contacts no Nulavio server.": the site keeps them in one clause.
 # "So" and "então" part clauses with or without a comma, "and" and "e" after a comma only, and "as" not at
 # all: "The browser, as shipped and on its own, contacts no Nulavio server." would be refused (#1276).
+# ", e" is not "e.g.": "On its own, e.g. in a new profile, the browser contacts no Nulavio server." stays whole.
 # A clause opened by "because", "while", "uma vez que" and the like ends at its first comma, so a leading one
 # is a clause of its own: "Because there is no Nulavio server, the browser on its own contacts Mozilla." is
-# refused. The text up to that comma is the group that re.split keeps.
+# refused. The commas of "the browser, on its own," do not end it, so "Since the browser, on its own, contacts
+# no Nulavio server, nothing is collected." is accepted. The text up to that comma is the group that re.split keeps.
 _SUBORDINATE = r"\b(?:because|since|while|porque|pois|já que|uma vez que|visto que|enquanto)\b"
-CLAUSE = re.compile(rf"(?i)[;:](?=\s)|[()—–]|\s-\s|,\s*(?:and|e)\b|\b(?:so|então)\b|{_SUBORDINATE}([^,;:()—–]*),|{_SUBORDINATE}")
+_BROWSER_ASIDE = r"(?:(?<=browser)|(?<=navegador)),\s*(?:on its own|by itself|sozinho),"
+CLAUSE = re.compile(
+    rf"(?i)[;:](?=\s)|[()—–]|\s-\s|,\s*(?:and|e)\b(?!\.)|\b(?:so|então)\b"
+    rf"|{_SUBORDINATE}((?:[^,;:()—–]|{_BROWSER_ASIDE})*),|{_SUBORDINATE}"
+)
 
 
 def unqualified_server_claim(sentence: str) -> bool:
@@ -579,6 +585,10 @@ class SiteTest(unittest.TestCase):
             "Uma vez que não há servidor do Nulavio, o navegador sozinho acessa a Mozilla.",
             "Visto que não existe servidor do Nulavio, o navegador sozinho acessa a Mozilla.",
             "Enquanto não há servidor do Nulavio, o navegador sozinho acessa a Mozilla.",
+            # The commas of "the browser, on its own," keep the leading clause going to its next comma only.
+            "Because the browser, on its own, contacts Mozilla, there is no Nulavio server.",
+            "Enquanto o navegador, sozinho, acessa a Mozilla, não há servidor do Nulavio.",
+            "Because there is no Nulavio server, on its own, the browser contacts Mozilla.",
             # Other tenses and verbs of the passive data claim (#1276).
             "Nothing was sent to Nulavio.",
             "Nothing will be sent to Nulavio.",
@@ -645,6 +655,12 @@ class SiteTest(unittest.TestCase):
             "Uma vez que atualiza suas listas, o navegador sozinho não acessa nenhum servidor do Nulavio.",
             "Visto que só atualiza listas, o navegador sozinho não acessa nenhum servidor do Nulavio.",
             "Enquanto atualiza suas listas, o navegador sozinho não acessa nenhum servidor do Nulavio.",
+            # A leading clause with the house commas around the qualifier, and "e.g." after a comma (#1276).
+            "Since the browser, on its own, contacts no Nulavio server, nothing is collected.",
+            "Because the browser, on its own, contacts no Nulavio server, nothing is collected.",
+            "Porque o navegador, sozinho, não acessa nenhum servidor do Nulavio, nada é coletado.",
+            "On its own, e.g. in a new profile, the browser contacts no Nulavio server.",
+            "Sozinho, e.g. num perfil novo, o navegador não acessa nenhum servidor do Nulavio.",
             "Nothing was sent to Nulavio by the browser on its own.",
             "Nothing will be sent to Nulavio by the browser on its own.",
             "Nothing goes to Nulavio from the browser on its own.",
