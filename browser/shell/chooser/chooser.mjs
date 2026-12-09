@@ -108,34 +108,53 @@ function real(path) {
 const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
 
 /**
- * Whether a gocryptfs volume is mounted at `path`, with no other file system there (/proc/self/mountinfo, whose paths
- * escape spaces and the like), by the mount table's type field, as the launcher's mount_kinds (#984): another file
- * system there (SSHFS, a bind mount), alone or over or under a volume, is never the profile's open volume, and this
- * throws. Two volumes there read as open, as for `status` and `nulavio run`; only the helper's undo of an interrupted
- * protection asks for one alone (#1096 review, round 3). A table that fills the bound, which may have been cut short,
- * and one that cannot be read throw too.
+ * Whether this profile's own gocryptfs volume is mounted at `path`, with no other file system there
+ * (/proc/self/mountinfo, whose paths escape spaces and the like), as the launcher's mount_kinds (#984) and an unlock's
+ * own_volume_refusal (#801): another file system there (SSHFS, a bind mount), alone or over or under a volume, is never
+ * the profile's open volume, and this throws. Neither is a volume of another encrypted folder (another profile's, any
+ * other gocryptfs folder) mounted at P, which the type field alone took for it (#1455): the volume visible at P, the
+ * one no other row at P is mounted over, must be served from this profile's own P.vault/cipher, named as given or with
+ * its parent resolved (gocryptfs keeps the path it was given), the source compared byte for byte after the table's
+ * escapes are undone, as the launcher's _serves_own(); otherwise this throws too. So two volumes there read as open
+ * only when the one on top is the profile's own; only the helper's undo of an interrupted protection asks for one alone
+ * (#1096 review, round 3). A table that fills the bound, which may have been cut short, and one that cannot be read
+ * throw too.
  */
 async function mounted(path) {
   const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
   // Names compared byte for byte, as the launcher's (os.fsdecode): windows-1252 gives each of the 256 bytes its own
   // character, where UTF-8 would read a byte that is not UTF-8 as U+FFFD, as a name with U+FFFD in it (#1096 review).
   const bytewise = new TextDecoder("windows-1252");
-  const wanted = bytewise.decode(new TextEncoder().encode(real(path)));
+  const bytes = name => bytewise.decode(new TextEncoder().encode(name));
+  const wanted = bytes(real(path));
+  // The launcher's Container._own_source(): P.vault/cipher beside the folder as given, and beside its resolved parent.
+  const cipher = parent => PathUtils.join(parent, `${PathUtils.filename(path)}.vault`, "cipher");
+  const own = new Set([cipher(PathUtils.parent(path)), cipher(real(PathUtils.parent(path)))].map(bytes));
   const table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
   if (table.length >= MOUNT_TABLE_BYTES) {
     throw new Error("the mount table is larger than it is read");
   }
-  const kinds = [];
+  const rows = [];
   for (const line of bytewise.decode(table).split("\n")) {
     const [head, after = ""] = line.split(" - ");
-    if (unescape(head.split(" ")[4] ?? "") === wanted) {
-      kinds.push(after.split(" ")[0]);
+    const fields = head.split(" ");
+    if (unescape(fields[4] ?? "") === wanted) {
+      const [kind, source = ""] = after.split(" ");
+      rows.push({ mount: fields[0], parent: fields[1], kind, source });
     }
   }
-  if (kinds.some(kind => kind !== "fuse.gocryptfs")) {
+  if (rows.some(row => row.kind !== "fuse.gocryptfs")) {
     throw new Error("another file system is mounted at the profile's folder");
   }
-  return kinds.length > 0;
+  if (!rows.length) {
+    return false;
+  }
+  const covered = new Set(rows.map(row => row.parent));
+  const visible = rows.filter(row => !covered.has(row.mount));
+  if (!visible.length || !own.has(unescape(visible.at(-1).source))) {
+    throw new Error("a volume of another encrypted folder is mounted at the profile's folder");
+  }
+  return true;
 }
 
 /**
@@ -215,8 +234,9 @@ async function status(profile) {
 
 /**
  * id -> { protected, locked, label }, from each profile's files; one that could not be read is left out, except a
- * protected one whose mount table could not be read or has another file system at its folder: protected, its lock
- * state unknown (locked null, no label), so it still keeps the start-up checkbox from being a choice (mustChoose).
+ * protected one whose mount table could not be read or has another file system, or another encrypted folder's volume,
+ * at its folder (mounted): protected, its lock state unknown (locked null, no label), so it still keeps the start-up
+ * checkbox from being a choice (mustChoose).
  */
 export async function lockStates(profiles) {
   await loadWords().catch(e => console.error("Nulavio chooser: words", e)); // the cards are drawn either way

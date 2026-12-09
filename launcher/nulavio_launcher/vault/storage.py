@@ -40,7 +40,7 @@ from pathlib import Path
 from .. import log, paths, profile
 from ..paths import mountinfo_lines, unescape_mount_field
 from . import sodium
-from .core import Vault, VaultError, _generation, kdf, printable
+from .core import Vault, VaultError, _generation, kdf, printable, read_key_file
 
 LOCKED_MODE = 0o500
 # What reading or writing the record inside the volume can raise besides a StorageError: the
@@ -403,18 +403,24 @@ class Container:
         return [kind for _mount, _parent, kind, _source in self._mounts_at_mountpoint()] == [b"fuse.gocryptfs"]
 
     def mount_kinds(self, *, strict: bool = False) -> tuple[bool, bool]:
-        """From one read of the mount table, by its type field alone: (whether a gocryptfs volume is mounted at the
-        profile's directory, as gocryptfs_mounted(); whether a file system other than gocryptfs is, such as SSHFS, a
-        bind mount or a tmpfs, alone or over or under a volume there). One read, so the two never describe mounts
-        that were not there together (#1011 review). Another file system is never read as the profile's open volume:
-        `status` does not say unlocked for it alone, `nulavio run` starts no engine on it, and an unlock does not say
-        the profile is open (#984). `strict`, for `nulavio run`'s looks before it starts the engine: a mount table
-        that cannot be read raises its OSError instead of reading as an empty one (paths.mountinfo_lines), and a
-        directory that cannot be resolved (EACCES, ENOENT, a link loop) raises too, instead of being looked up as the
-        path given (#1050)."""
+        """From one read of the mount table: (whether a gocryptfs volume is mounted at the profile's directory, as
+        gocryptfs_mounted(); whether something other than the profile's own volume is, such as SSHFS, a bind mount or a
+        tmpfs, alone or over or under a volume there). One read, so the two never describe mounts that were not there
+        together (#1011 review). Another file system is never read as the profile's open volume: `status` does not say
+        unlocked for it alone, `nulavio run` starts no engine on it, and an unlock does not say the profile is open
+        (#984). Neither is gocryptfs alone at P whose visible volume is not served from this profile's own
+        P.vault/cipher, by the rule an unlock goes by (own_volume_refusal(), _serves_own(), #801): it reads as
+        (False, True), so `status` says locked with `other_mount`, and `nulavio run` and the AI Bridge start no engine
+        on it (#1438). With another file system at P too, the type field decides, as before. `strict`, for
+        `nulavio run`'s looks before it starts the engine: a mount table that cannot be read raises its OSError
+        instead of reading as an empty one (paths.mountinfo_lines), and a directory that cannot be resolved (EACCES,
+        ENOENT, a link loop) raises too, instead of being looked up as the path given (#1050)."""
         rows = self._mounts_at_mountpoint(strict_table=strict, strict_path=strict)
         kinds = [kind for _mount, _parent, kind, _source in rows]
-        return b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
+        gocryptfs, other = b"fuse.gocryptfs" in kinds, any(kind != b"fuse.gocryptfs" for kind in kinds)
+        if gocryptfs and not other and not self._serves_own(rows):
+            return False, True  # another encrypted folder's volume at P: never the open profile (#1438)
+        return gocryptfs, other
 
     def _mounts_at_mountpoint(
         self, *, strict_table: bool = False, strict_path: bool = False
@@ -840,9 +846,10 @@ class Container:
                 vault.save()
             except (VaultError, OSError) as exc:
                 # A save can fail after the key file was already replaced (syncing its directory): what is said is
-                # what is on disk, read again, not what was meant (#187 review, round 3).
+                # what is on disk, read again, not what was meant (#187 review, round 3). Read up to the key file's limit,
+                # as load() reads it: one larger was put there by hand and is not known (#841).
                 try:
-                    disk = json.loads(vault.path.read_text(encoding="utf-8"))
+                    disk = json.loads(read_key_file(vault.path))
                 except (OSError, ValueError):
                     # Neither the save nor the file says what happened: not known, and said so (round 3).
                     vault.meta = before
@@ -1546,8 +1553,33 @@ def _protection_volume(container: Container, *, strict: bool = False) -> bool:
     for the protection's (#1003); False with nothing there. Another file system at P, a second volume over the first,
     or a lone volume of another encrypted folder (its source is not P.vault/cipher, #801) refuses ("storage-failed"):
     see _undo. `strict` (_staged): a mount table that cannot be read raises its OSError instead of reading as nothing
-    at P."""
+    at P.
+
+    A link at P is never what a protection leaves (encrypt_existing() refuses one, #1068 review), and the mount table
+    names the folder it leads to, as _mounts_at_mountpoint() resolves P: a volume mounted there was taken for the
+    protection's own when its source was P.vault/cipher, and the undo tried to unmount it at P (#1189). fusermount
+    looks up P itself in the mount table, not where the link leads, so that failed ("busy", after the wait and the
+    detach) with nothing unmounted. So P is read with lstat before the table is: with a link there, nothing mounted
+    where it leads is the protection's. With anything mounted there, this refuses at once ("storage-failed"), as
+    for another file system at P, which a lock request and the watcher do not go on past: past
+    "profile-folder-refused" they would try to unmount it through the link, for that wait too. With
+    nothing mounted there, False: the caller refuses the link itself ("profile-folder-refused", #1192) once the
+    engine's lock is read, as before. Only a link: a real mount at P (a folder, or a file bind-mounted there) is read
+    from the table as before. A P that cannot be looked up is read from the table as before too (ENOTCONN at the
+    protection's own volume whose daemon is gone, which the undo detaches); a link's own entry is in P's parent."""
+    try:
+        link = stat.S_ISLNK(os.lstat(container.mountpoint).st_mode)
+    except OSError:
+        link = False
     rows = container._mounts_at_mountpoint(strict_table=strict)
+    if link:
+        if rows:
+            raise StorageError(
+                "storage-failed",
+                "the profile's folder is a link to a folder where a file system is mounted: the interrupted protection is "
+                "not undone",
+            )
+        return False
     kinds = [kind for _mount, _parent, kind, _source in rows]
     if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
         raise StorageError(
@@ -1667,6 +1699,10 @@ def recover_interrupted(path: Path, *, removed: list | None = None) -> str | Non
     and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
     is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review), once the
     engine's lock is read: an engine on P is "in-use" first, as on main (round 3).
+
+    A link at P is never read as the protection's volume (#1189, _protection_volume): with anything mounted where it
+    leads, "storage-failed" where another file system at P is refused, so that no lock request goes on to unmount it
+    through the link; with nothing, the link is refused as above once the engine's lock is read.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")

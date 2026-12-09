@@ -1978,6 +1978,48 @@ class VaultFolderTest(StorageCase):
                 self.assertIn(b"fuse.sshfs", table[-1])  # the user's SSHFS still mounted
                 self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o700)
 
+    def test_the_watcher_reads_whether_its_vault_folder_is_refused_again_before_it_unmounts(self):
+        # #1185: the watcher read whether P.vault is refused once, at its start. With P.vault in order then, and turned
+        # into a link while it followed the engine, it ran without #1129's guard: the volume replaced by another file
+        # system (or covered by one) meanwhile, that file system was unmounted, where a lock request would refuse. The
+        # refusal is read again before each unmount attempt, and the guard applies whenever it is refused then.
+        volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
+        sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
+        changes = {
+            "the volume replaced by SSHFS": lambda table, at: table.__setitem__(slice(None), [b"36 35 0:99 / " + at + sshfs]),
+            "SSHFS mounted over the volume": lambda table, at: table.append(b"41 40 0:99 / " + at + sshfs),
+        }
+        for number, (what, change) in enumerate(changes.items()):
+            with self.subTest(what):
+                prof, _ = self.encrypted_profile(f"flipped-{number}")
+                root = storage.Container(prof.path).root
+                self.assertFalse(profiles._refused(storage.Container(prof.path)))  # in order when the watcher starts
+                table = [b"40 35 0:98 / " + mount_field(prof.path) + volume]  # the volume alone, when the watcher starts
+                mode = stat.S_IMODE(os.stat(prof.path).st_mode)
+                looks = []
+
+                def running_pid(_prof, *, strict=False, table=table, looks=looks, change=change, prof=prof, root=root):
+                    looks.append(strict)
+                    if len(looks) == 1:
+                        return 4242  # the engine: the watcher follows it
+                    if len(looks) == 2:  # it exits; P.vault becomes a link and the stack at P changes before the unmount
+                        os.rename(root, root.with_name(root.name + ".aside"))
+                        os.symlink(self.tmp / "nowhere", root)
+                        change(table, mount_field(prof.path))
+                    return None
+
+                with (
+                    self._mount_table(live=table) as fusermount,
+                    mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+                ):
+                    outcome = profiles.autolock(prof, grace=5, poll=0.01)
+                self.assertGreaterEqual(len(looks), 2)  # the flip did happen, mid-watch
+                self.assertTrue(root.is_symlink())
+                self.assertEqual(outcome, "other-file-system")
+                self.assertEqual(fusermount, [])
+                self.assertIn(b"fuse.sshfs", table[-1])  # the user's SSHFS still mounted
+                self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
+
     def test_the_watcher_with_its_vault_folder_refused_stops_when_its_unmount_cannot_read_the_mount_table(self):
         # #1059: the watcher's unmount read the table leniently, so with it unreadable at that look (ENOMEM) no unmount
         # was tried and the watcher said it had locked the profile. That look is strict now. With P.vault refused, a
@@ -2008,6 +2050,58 @@ class VaultFolderTest(StorageCase):
                 self.assertRaises(storage.StorageError) as ctx,
             ):
                 profiles.autolock(prof, grace=0, poll=0.01)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+            self.assertEqual(fusermount, [])
+            self.assertEqual(storage.mountinfo_lines(), table)
+
+    def test_the_watcher_whose_vault_folder_is_refused_mid_watch_stops_when_its_unmount_cannot_read_the_mount_table(
+        self,
+    ):
+        # #1185 review: the unmount's "table cannot be read" handler reads the refusal again too, not only at the
+        # start. P.vault in order when the watcher starts, turned into a link while it follows the engine, and the
+        # unmount's first strict look meets ENOMEM: the watcher stops with storage-failed, as with P.vault refused from
+        # the start (#1129), where read once at the start it looked again and unmounted.
+        prof, _ = self.encrypted_profile("flipped-unreadable")
+        root = storage.Container(prof.path).root
+        self.assertFalse(profiles._refused(storage.Container(prof.path)))  # in order when the watcher starts
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+        real_unmount, armed, looks = storage.Container.unmount, [], []
+
+        def running_pid(_prof, *, strict=False):
+            looks.append(strict)
+            if len(looks) == 1:
+                return 4242  # the engine: the watcher follows it
+            if len(looks) == 2:  # it exits, and P.vault becomes a link before the unmount
+                os.rename(root, root.with_name(root.name + ".aside"))
+                os.symlink(self.tmp / "nowhere", root)
+            return None
+
+        def unmount(container, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(container, *args, **kwargs)
+
+        with self._mount_table(live=table) as fusermount:
+            faked = storage.mountinfo_lines
+
+            def mountinfo_lines(*, strict=False):
+                if armed and len(armed) == 1:
+                    armed.append(True)  # the unmount's first look only
+                    if strict:
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                    return []  # as paths.mountinfo_lines reads a table it cannot read, leniently
+                return faked(strict=strict)
+
+            with (
+                mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+                mock.patch.object(storage, "mountinfo_lines", side_effect=mountinfo_lines),
+                mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.autolock(prof, grace=5, poll=0.01)
+            self.assertGreaterEqual(len(looks), 2)  # the flip did happen, mid-watch
+            self.assertTrue(root.is_symlink())
+            self.assertGreaterEqual(len(armed), 2)  # the unmount's look met the unreadable table
             self.assertEqual(ctx.exception.code, "storage-failed")
             self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
             self.assertEqual(fusermount, [])
@@ -2189,6 +2283,102 @@ class VaultFolderTest(StorageCase):
                     message = stderr.getvalue().strip().splitlines()
                     self.assertEqual(len(message), 1, message)
                     self.assertIn("another file system is mounted", message[0])
+
+    def test_status_and_nulavio_run_never_take_another_folders_volume_at_a_profiles_folder_for_it(self):
+        # #1438, after #801: `status` and `nulavio run` went by the mount table's type alone (mount_kinds), so a lone
+        # gocryptfs volume of another encrypted folder mounted at P read as the profile unlocked, and `nulavio run`
+        # started the engine on it, which wrote into that folder's volume. By the rule an unlock goes by, only the
+        # profile's own volume (served from P.vault/cipher) is the open profile: anything else reads as locked with
+        # `other_mount`, and `nulavio run` starts nothing and says so in one line. Nothing is unmounted.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        for name, rows in self._foreign_volumes(prof).items():
+            stderr, out = io.StringIO(), io.StringIO()
+            with (
+                self.subTest(name),
+                mock.patch.dict(os.environ, self.fake_engine()),
+                self._mount_table(*rows) as fusermount,
+                mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                mock.patch.object(launcher_cli, "_run_encrypted", return_value=0) as run_encrypted,
+                contextlib.redirect_stderr(stderr),
+            ):
+                box = profiles.container(prof)
+                self.assertEqual(box.mount_kinds(), (False, True))
+                self.assertEqual(box.mount_kinds(strict=True), (False, True))
+                state = profiles.status(prof)
+                self.assertEqual((state["locked"], state["open_without_engine"], state["running"]), (True, False, False))
+                self.assertTrue(state.get("other_mount"), state)
+                with contextlib.redirect_stdout(out):
+                    vault_cli._status(argparse.Namespace(name=prof.name, path=None, json=False))
+                self.assertTrue(out.getvalue().startswith(f"{prof.name:16} locked"), out.getvalue())
+                self.assertIn(", other mount", out.getvalue())
+                code = launcher_cli.main(["run", "--profile", prof.name])
+                self.assertEqual((code, run.call_count, run_encrypted.call_count, fusermount), (1, 0, 0, []))
+                message = stderr.getvalue().strip().splitlines()
+                self.assertEqual(len(message), 1, message)
+                self.assertIn("nothing was started", message[0])
+        # The profile's own volume visible at P, over another folder's, is the open profile, as for an unlock.
+        under = self._foreign_volumes(prof)["another encrypted folder"][0]
+        own_over = [under, self._gocryptfs_row(prof, b"41", b"40")]
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            self._mount_table(*own_over),
+            mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+            mock.patch.object(launcher_cli, "_run_encrypted", return_value=0) as run_encrypted,
+        ):
+            self.assertIsNone(profiles.container(prof).own_volume_refusal())
+            self.assertEqual(profiles.container(prof).mount_kinds(strict=True), (True, False))
+            self.assertFalse(profiles.status(prof)["locked"])
+            self.assertEqual(launcher_cli.main(["run", "--profile", prof.name]), 0)
+            self.assertEqual((run.call_count, run_encrypted.call_count), (1, 0))
+
+    def test_nulavio_run_looks_again_for_another_folders_volume_before_it_starts_the_engine(self):
+        # #1438: the last look before the engine starts (#1013) went by the type alone too. The profile's own volume
+        # at P when `nulavio run` first looked, another encrypted folder's volume in its place once the Guard's audit
+        # is done: the start is refused in one line and no engine starts.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        elsewhere = self.tmp / "else where" / "cipher"
+        real_lines, real_guard = storage.mountinfo_lines, launcher_cli._guard_allows
+        audited, starts = [], []
+
+        def lines(**kwargs):
+            table = real_lines(**kwargs)
+            if not audited:
+                return table
+            swapped = []
+            for line in table:
+                before, _, after = line.partition(b" - ")
+                if before.split(b" ")[4:5] == [mount_field(prof.path)]:
+                    fields = after.split(b" ")
+                    line = before + b" - " + b" ".join([fields[0], mount_field(elsewhere), *fields[2:]])
+                swapped.append(line)
+            return swapped
+
+        def audit(*args, **kwargs):
+            allowed = real_guard(*args, **kwargs)
+            audited.append(True)
+            return allowed
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lines),
+            mock.patch.object(launcher_cli, "_guard_allows", side_effect=audit),
+            mock.patch.object(launcher_cli.os, "execve", side_effect=lambda _path, argv, _env: starts.append(list(argv))),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output"])
+            self.assertEqual(profiles.container(prof).mount_kinds(), (False, True))
+        self.assertEqual((code, starts, audited), (1, [], [True]))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn("nothing was started", message[0])
+        self.assertTrue(profiles.container(prof).serves_own_volume())  # nothing was unmounted
+        profiles.lock(prof)
 
     # -- #1013: `nulavio run` looks at the mount table again right before it starts the engine ---------------------
 
@@ -3186,7 +3376,7 @@ class VaultFolderTest(StorageCase):
         # between them gave `locked: false` with `other_mount: true`, a covered volume that was never there
         # (#1011 review, round 1). Both come from one read now: the first one here.
         prof, _ = self.encrypted_profile()
-        reads = iter([[(b"40", b"35", b"fuse.gocryptfs", b"cipher")]])
+        reads = iter([[(b"40", b"35", b"fuse.gocryptfs", mount_field(storage.Container(prof.path).cipher))]])
         with mock.patch.object(
             storage.Container,
             "_mounts_at_mountpoint",
@@ -6418,6 +6608,85 @@ class InterruptedMigrationTest(StorageCase):
                     self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o500)
                 self.assertTrue(staging.is_dir())
 
+    def test_a_link_at_the_profiles_folder_to_a_mounted_folder_is_refused_before_the_undo(self):
+        # #1189: the mount table names the folder a link at P leads to (_mounts_at_mountpoint resolves P). A gocryptfs
+        # volume mounted there from P.vault/cipher was taken for the protection's own, and the undo tried to unmount it
+        # at P (fusermount looks up P itself in the mount table, so it refused: "busy" after 15 s). A link at P is no
+        # protection's: what is mounted where it leads is refused at once ("storage-failed", the refusal of another
+        # file system at P), so a lock request does not go on past it to try that unmount either. No unmount is tried;
+        # P.vault, the staged folder, the link and the folder it leads to stay as they were. A real mount at P, a file
+        # bind-mounted there included, is still refused as another file system.
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-before-volume").returncode, -signal.SIGKILL)
+        box, staging = storage.Container(path), self.staging(path)
+        self.assertFalse(os.path.lexists(path))
+        key = box.vault_path.read_bytes()
+        staged = sorted((p.name, p.read_text()) for p in staging.iterdir())
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        (elsewhere / "kept.txt").write_text(MARKER)
+        own = b"fuse.gocryptfs " + escape_mount_field(os.fsencode(str(box.cipher)))
+        another = b"fuse.gocryptfs " + escape_mount_field(os.fsencode(str(self.tmp / "other.vault" / "cipher")))
+        cases = {  # what is at P, what is mounted, and where
+            ("a link", "a volume from this profile's P.vault/cipher"): (elsewhere, own),
+            ("a link", "a volume of another encrypted folder"): (elsewhere, another),
+            ("a link", "SSHFS"): (elsewhere, b"fuse.sshfs host:/home"),
+            ("a file", "a bind mount of a file"): (path, b"ext4 /dev/sda1"),
+        }
+        calls = {
+            "the settling itself": lambda: storage.recover_interrupted(path),
+            "the helper's status": lambda: vault_cli.api_request({"op": "status", "path": str(path)}),
+            "a lock request": lambda: profiles.lock(profile.Profile(name=path.name, path=path)),
+        }
+        real_run = subprocess.run
+        for (at_p, what), (mounted, fields) in cases.items():
+            for call_name, call in calls.items():
+                with self.subTest(at_p, mounted=what, call=call_name):
+                    if at_p == "a link":
+                        path.symlink_to(elsewhere)
+                        words = "is a link to a folder where a file system is mounted"
+                    else:
+                        path.write_text(MARKER)
+                        words = "another file system is mounted at the profile's folder"
+                    table = [b"40 35 0:98 / " + mount_field(mounted) + b" rw,nosuid - " + fields + b" rw"]
+                    unmounts = []
+
+                    def run(argv, *args, _real=real_run, _unmounts=unmounts, **kwargs):
+                        if Path(argv[0]).name.startswith("fusermount"):
+                            _unmounts.append(argv)
+                            return subprocess.CompletedProcess(argv, 0, b"", b"")
+                        return _real(argv, *args, **kwargs)
+
+                    try:
+                        with (
+                            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda _t=table, **_kw: list(_t)),
+                            mock.patch.object(storage.subprocess, "run", side_effect=run),
+                            contextlib.redirect_stderr(io.StringIO()),
+                            self.assertRaises(storage.StorageError) as ctx,
+                        ):
+                            call()
+                        self.assertEqual(ctx.exception.code, "storage-failed")
+                        self.assertIn(words, str(ctx.exception))
+                        self.assertEqual(unmounts, [])
+                        self.assertEqual(box.vault_path.read_bytes(), key)
+                        self.assertEqual(sorted((p.name, p.read_text()) for p in staging.iterdir()), staged)
+                        if at_p == "a link":
+                            self.assertEqual(os.readlink(path), str(elsewhere))
+                        else:
+                            self.assertEqual(path.read_text(), MARKER)
+                        self.assertEqual([p.name for p in elsewhere.iterdir()], ["kept.txt"])
+                        self.assertEqual(stat.S_IMODE(os.stat(elsewhere).st_mode), 0o700)
+                    finally:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(path)
+        # With nothing mounted where it leads, the link itself is refused, as before (#1192).
+        path.symlink_to(elsewhere)
+        with self.assertRaises(storage.UnsafeStaging) as ctx:
+            storage.recover_interrupted(path)
+        self.assertEqual((ctx.exception.code, ctx.exception.what), ("profile-folder-refused", "a link"))
+        self.assertEqual(box.vault_path.read_bytes(), key)
+        self.assertEqual(sorted((p.name, p.read_text()) for p in staging.iterdir()), staged)
+
     def test_an_empty_profile_folder_of_another_users_is_not_undone_over(self):
         # #1131 review, round 2: an empty P was taken for the mount point a protection leaves, whoever owned it. The
         # mount point is the launcher user's (Container.init() makes it), so an empty P of another user's (root's, put
@@ -8200,7 +8469,9 @@ class EncryptedProfileTest(StorageCase):
         os.chmod(prof_a.path, 0o700)
         box_b._gocryptfs(["-q", "-nosyslog", str(box_b.cipher), str(prof_a.path)], storage.storage_password(vault_b))
         self.addCleanup(subprocess.run, ["fusermount3", "-u", "-z", str(prof_a.path)], check=False, capture_output=True)
-        self.assertEqual(box_a.mount_kinds(), (True, False))
+        self.assertTrue(box_a.gocryptfs_mounted())
+        # Another profile's volume at P is not this profile open (#1438): locked, with another mount there.
+        self.assertEqual(box_a.mount_kinds(), (False, True))
         own = box_a.vault_path.read_text()
         box_a.vault_path.write_text(own[: len(own) // 2])
         box_a.vault_path.with_suffix(".json.bak").write_text(box_b.vault_path.read_text())
@@ -9671,7 +9942,7 @@ class HelperApiTest(StorageCase):
         killed = mock.patch.object(vault_cli, "_record", side_effect=SystemExit("killed"))
         with killed, self.assertRaises(SystemExit):
             vault_cli.api_request({"op": "new-recovery-code", "path": str(prof.path), "current": PASSWORD})
-        real_save, real_read = Vault.save, Path.read_text
+        real_save, real_open = Vault.save, open
         state = {"saved": False}
 
         def written_then_failed(vault, *args, **kwargs):
@@ -9680,13 +9951,61 @@ class HelperApiTest(StorageCase):
             raise OSError(5, "Input/output error")
 
         def unreadable_after(path, *args, **kwargs):
-            if state["saved"] and path.name == "vault.json":
+            if state["saved"] and isinstance(path, (str, os.PathLike)) and Path(path).name == "vault.json":
                 raise OSError(5, "Input/output error")
-            return real_read(path, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
 
         request = {"op": "unlock", "path": str(prof.path), "method": "recovery-code", "secret": old_code, "autolock": False}
-        with mock.patch.object(Vault, "save", written_then_failed), mock.patch.object(Path, "read_text", unreadable_after):
+        with mock.patch.object(Vault, "save", written_then_failed), mock.patch("builtins.open", unreadable_after):
             self.assertEqual(vault_cli.api_request(request), {"unlocked": True, "recovery_code": "unknown"})
+        profiles.lock(prof)
+
+    def test_a_settlement_whose_key_file_is_then_larger_than_any_is_not_known(self):
+        # #841 review: the save failed after the copy was written and left in vault.json a file larger than any key
+        # file (put there by hand; load() had taken the copy). It is read back up to the limit, as load() reads it,
+        # never whole, and says nothing: not known. Read whole, it parsed and said "undone".
+        from nulavio_launcher.vault import core
+
+        prof, old_code = self.encrypted_profile()
+        killed = mock.patch.object(vault_cli, "_record", side_effect=SystemExit("killed"))
+        with killed, self.assertRaises(SystemExit):
+            vault_cli.api_request({"op": "new-recovery-code", "path": str(prof.path), "current": PASSWORD})
+        real_save, real_open = Vault.save, open
+        state = {"saved": False}
+        reads = []
+
+        def written_then_failed(vault, *args, **kwargs):
+            real_save(vault, *args, **kwargs)
+            text = vault.path.read_text()
+            vault.path.write_text(text + " " * (core.KEY_FILE_READ_LIMIT + 1 - len(text.encode())))
+            state["saved"] = True
+            raise OSError(5, "Input/output error")
+
+        class Counted:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, size=-1):
+                data = self.handle.read(size)
+                reads.append(len(data))
+                return data
+
+        def counted_after(path, *args, **kwargs):
+            handle = real_open(path, *args, **kwargs)
+            named = isinstance(path, (str, os.PathLike)) and Path(path).name == "vault.json"
+            return Counted(handle) if state["saved"] and named else handle
+
+        request = {"op": "unlock", "path": str(prof.path), "method": "recovery-code", "secret": old_code, "autolock": False}
+        with mock.patch.object(Vault, "save", written_then_failed), mock.patch("builtins.open", counted_after):
+            self.assertEqual(vault_cli.api_request(request), {"unlocked": True, "recovery_code": "unknown"})
+        self.assertTrue(reads)
+        self.assertLessEqual(max(reads), core.KEY_FILE_READ_LIMIT + 1)
         profiles.lock(prof)
 
     def test_a_settlement_saved_but_not_recorded_says_so(self):

@@ -233,6 +233,22 @@ def _shown(value: Any) -> str:
     return type(value).__name__
 
 
+# Far more than any key file Nulavio writes, as storage.KEY_FILE_LIMIT: vault.json and its copy are read up to this
+# many bytes, never whole (#841). A 200 MiB file of spaces put there by hand grew the reading process by 400 MiB.
+KEY_FILE_READ_LIMIT = 4 * 1024 * 1024
+
+
+def read_key_file(path: Path) -> str:
+    """vault.json or its copy as text, read up to KEY_FILE_READ_LIMIT bytes and decoded as UTF-8. A longer one raises
+    ValueError, as one that does not parse does: it is damaged, and load() takes the copy in its place (#841). A file
+    that cannot be opened raises OSError, as read_text() did."""
+    with open(path, "rb") as handle:
+        data = handle.read(KEY_FILE_READ_LIMIT + 1)
+    if len(data) > KEY_FILE_READ_LIMIT:
+        raise ValueError(f"{path.name}: larger than any key file")
+    return data.decode("utf-8")
+
+
 def _drop_stale_backup(path: Path, meta: dict) -> None:
     """Remove a .bak older than vault.json: versions up to 160.0-0.1 kept the previous
     file there, with envelopes that had been removed or replaced (audit V2).
@@ -243,7 +259,7 @@ def _drop_stale_backup(path: Path, meta: dict) -> None:
     does not parse, or its generation is no whole number."""
     backup = path.with_suffix(path.suffix + ".bak")
     try:
-        old = json.loads(backup.read_text(encoding="utf-8"))
+        old = json.loads(read_key_file(backup))
         generation = _generation(old)
         if generation is not None and generation < _generation(meta):
             backup.unlink()
@@ -322,16 +338,16 @@ class Vault:
         A newer version or suite is refused, never "downgraded" to the backup. A damaged vault.json that names its
         profile takes only a copy of that profile, and one whose generation is known only a copy as new (#972 review).
         A vault.json nested too deep to parse takes no copy (#1024). One that says nothing of the profile it was (cut
-        short, not JSON, not a key file of this format, no profile id or one no profile has, such as an empty one,
-        #1079) still takes its copy, for an unlock, which checks it under the profile's key and against the volume's
-        record; `unchecked_copy` says so, and `status` shows it only while the profile is open and its volume's record
-        vouches for it (#1048, #1061 review).
+        short, not JSON, larger than any key file and not read whole (read_key_file, #841), not a key file of this
+        format, no profile id or one no profile has, such as an empty one, #1079) still takes its copy, for an unlock,
+        which checks it under the profile's key and against the volume's record; `unchecked_copy` says so, and `status`
+        shows it only while the profile is open and its volume's record vouches for it (#1048, #1061 review).
         """
         damaged = None  # the generation of a vault.json that reads but is damaged
         owner = None  # and the profile it names, when it names one
         for candidate in (path, path.with_suffix(path.suffix + ".bak")):
             try:
-                meta = json.loads(candidate.read_text(encoding="utf-8"))
+                meta = json.loads(read_key_file(candidate))
             except RecursionError:
                 # Nested too deep for the decoder (#1024): neither a crash nor save() writes such a vault.json, and
                 # nothing in it says which profile, generation or format it was, so no copy is checked against it to
@@ -416,7 +432,7 @@ class Vault:
         self._require_unlocked()
         backup = self.path.with_suffix(self.path.suffix + ".bak")
         try:
-            meta = json.loads(backup.read_text(encoding="utf-8"))
+            meta = json.loads(read_key_file(backup))
             if not (isinstance(meta, dict) and meta.get("format") == FORMAT and _well_formed(meta)):
                 return []
             if meta["profile_id"] != self.profile_id or (_generation(meta) or 0) <= (_generation(self.meta) or 0):

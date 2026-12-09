@@ -935,9 +935,21 @@ class NulavioProfilesClass {
    * at the staging path that is refused for what it is, read here or by the helper (#1069, #1186; their words say what
    * to do, as the chooser's do), "not-found" when the profile was deleted, or its id given to another, while it was
    * read; with the lock state's own error when that cannot be read.
+   *
+   * `path`: the directory of the profile the caller checked (the unlock page bound to it, the Vault's unlock of it), or
+   * null. With one, the profile is switched to by id and directory (#1169): a profile that has the id at another
+   * directory, a new one that got a deleted profile's id after the caller's check, fails with "not-found" before
+   * anything is read of it, started or brought forward. The comparison is made on the record the id names now, in the
+   * same turn as that lookup; #launchChecked compares it again after its own last wait, before anything is sent.
    */
-  async switchTo(id) {
+  async switchTo(id, path = null) {
+    if (path !== null && typeof path !== "string") {
+      fail("bad-request");
+    }
     const profile = await this.#profile(id);
+    if (path !== null && profile.path !== path) {
+      fail("not-found");
+    }
     if (profile.id === this.#service.currentProfile?.id) {
       return { action: "current" };
     }

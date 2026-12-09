@@ -220,6 +220,12 @@ globalThis.ChromeUtils = {
   },
   generateQI: () => () => {},
   now: () => clock.now,
+  importESModule(url) {
+    if (url !== "resource://gre/modules/ctypes.sys.mjs") {
+      throw new Error(`no stand-in for ${url}`);
+    }
+    return { ctypes };
+  },
 };
 
 globalThis.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 0 } };
@@ -272,17 +278,48 @@ globalThis.IOUtils = {
   },
 };
 // A look at `path` that would not return in the engine (#1086): at or below the hung folder, or, when the look
-// follows a link (`follows`), at a link that leads there.
+// follows a link (`follows`), at a link that leads there. A process's executable (/proc/<pid>/exe) leads to its
+// program's file (#1448).
 function hangs(path, follows) {
   const under = at => state.hung !== null && (at === state.hung || at.startsWith(`${state.hung}/`));
-  const leads = follows && state.files.get(path) === "link" ? (state.targets.get(path) ?? "") : null;
-  if (under(path) || (leads !== null && under(leads))) {
+  const exe = /^\/proc\/\d+\/exe$/.test(path) ? proc(path).held.exe : null;
+  const leads = follows && state.files.get(path) === "link" ? (state.targets.get(path) ?? "") : exe;
+  if (under(path) || (follows && leads !== null && under(leads))) {
     state.hungLooks.push(path);
     throw new Error(`a look at ${path} that does not return`);
   }
 }
+// readlink(2) from the C library through js-ctypes (#1448), as NulavioEngineLock declares it: a link's text, with no
+// look at where it leads (the kernel gives /proc/<pid>/exe's from the process). A ssize_t comes back as a
+// ctypes.Int64, which reads as a number through its text.
+const ctypes = {
+  default_abi: "default_abi",
+  ssize_t: "ssize_t",
+  size_t: "size_t",
+  char: { ptr: "char.ptr" },
+  open(name) {
+    if (name !== "a.out") {
+      throw new Error(`no stand-in for the library ${name}`);
+    }
+    return {
+      declare(symbol, ...types) {
+        if (symbol !== "readlink" || types.join() !== "default_abi,ssize_t,char.ptr,char.ptr,size_t") {
+          throw new Error(`no stand-in for ${symbol}(${types})`);
+        }
+        return (path, buffer, size) => {
+          const text = new TextEncoder().encode(proc(path).held.exe);
+          new Uint8Array(buffer).set(text.subarray(0, size));
+          return { toString: () => String(Math.min(text.length, size)) };
+        };
+      },
+    };
+  },
+};
+// A name over 255 bytes (NAME_MAX), which lstat refuses (ENAMETOOLONG) before it looks for it, as access(F_OK) does
+// (#1448).
+const tooLong = path => new TextEncoder().encode(path.split("/").pop()).length > 255;
 globalThis.Ci = { nsIFile: {} };
-globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
@@ -300,6 +337,9 @@ globalThis.Cc = {
       isSymlink() {
         hangs(this.path, false); // lstat: the link itself
         state.onLook?.(this.path);
+        if (tooLong(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NAME_TOO_LONG"), { result: 0x80520011 });
+        }
         if (!state.files.has(this.path)) {
           throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
         }
@@ -316,10 +356,10 @@ globalThis.Cc = {
         hangs(this.path, true);
       },
       get target() {
+        hangs(this.path, true); // the engine's GetNativeTarget looks where it leads too (lstat), /proc/<pid>/exe's too
         if (this.path.startsWith("/proc/")) {
           return proc(this.path).held.exe;
         }
-        hangs(this.path, true); // the engine's GetNativeTarget looks where it leads too
         return state.targets.get(this.path) ?? "";
       },
       get lastModifiedTimeOfLink() {
@@ -350,6 +390,13 @@ const STAGING = `${PROFILE}.plaintext-migrating`;
 // What can hold the PID the profile's lock names (#1052). age: how long ago it started, in ms (the lock was made
 // LOCK_AGE ago). The engine made the lock after it started; every other one started after the lock.
 const ENGINE = "/usr/lib64/nulavio/nulavio-bin";
+const NAS_ENGINE = "/mnt/nas/nulavio/nulavio-bin";
+const WHOLE_TITLE = [
+  `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27109 -prefMapHandle 1:301886 -jsInitHandle 2:161360`,
+  "-parentBuildID 20261127145149 -sandboxReporter 3 -chrootClient 4 -ipcHandle 5",
+  "-initialChannelId {cba1cac4-5f0e-4d1b-9a43-2c7e8b6d1f20} -parentPid 14362 -greomni /usr/lib64/nulavio/omni.ja",
+  "-appomni /usr/lib64/nulavio/browser/omni.ja -appDir /usr/lib64/nulavio/browser 2 tab",
+].join(" ");
 const later = LOCK_AGE - 60e3;
 const PROCESSES = {
   running: { comm: "nulavio-bin", state: "S", threads: 60, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", PROFILE] },
@@ -374,6 +421,13 @@ const PROCESSES = {
   other_profile_via_nas: { comm: "firefox", state: "S", threads: 60, age: later, exe: "/usr/lib64/firefox/firefox", argv: ["firefox", "--profile", "/profiles/to-nas"], holds: "/mnt/nas/personal" },
   // A fork server's child: retitled, forked with no exec since (flags: PF_FORKNOEXEC).
   content: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [`${ENGINE} -contentproc -isForBrowser 4000 tab`], flags: 0x40 },
+  // #1448 review: one with a whole title, as the engine gives it. From the executable's name to the next "/" (in
+  // -greomni's value) it is one entry of 268 bytes, too long to be a file's name.
+  content_whole_title: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [WHOLE_TITLE], flags: 0x40 },
+  // #1448: the engine program installed on a network mount: a fork server's child of it, and another profile's engine
+  // (its profile's folder on the root file system).
+  content_nas: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: NAS_ENGINE, argv: [`${NAS_ENGINE} -contentproc -isForBrowser 4000 tab`], flags: 0x40 },
+  other_profile_nas_engine: { comm: "firefox", state: "S", threads: 60, age: later, exe: NAS_ENGINE, argv: ["firefox", "--profile", "/profiles/personal"], holds: "/profiles/personal" },
   // Later ones that may be on this profile stay its engine: one started without its profile in the command line
   // (the engine's start-up chooser).
   unnamed: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [ENGINE] },
@@ -417,6 +471,10 @@ function prepare(conditions) {
   }
   state.files.set("/profiles/to-nas", "link");
   state.targets.set("/profiles/to-nas", "/mnt/nas/personal");
+  // The engine program's folders (#1448: a fork server's child's title is looked up one entry at a time).
+  for (const folder of ["/usr", "/usr/lib64", "/usr/lib64/nulavio"]) {
+    state.files.set(folder, "folder");
+  }
   if (engine) {
     state.files.set(`${PROFILE}/lock`, "link");
     state.targets.set(`${PROFILE}/lock`, "127.0.1.1:+4242");
@@ -624,6 +682,7 @@ const cases = {
   staged_plain_reused_pid: () => launch({ staged: true, settle: undone, engine: "reused", running: false }),
   staged_plain_other_profile: () => launch({ staged: true, settle: undone, engine: "other_profile", running: false }),
   staged_plain_content_process: () => launch({ staged: true, settle: undone, engine: "content", running: false }),
+  staged_plain_content_whole_title: () => launch({ staged: true, settle: undone, engine: "content_whole_title", running: false }),
   staged_plain_zombie: () => launch({ staged: true, settle: undone, engine: "zombie", running: false }),
   staged_moved_reused_pid: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "reused", running: false, urls: ["https://example.org/moved"] }),
   staged_locked_reused_pid: () => launch({ lock: "locked", staged: true, settle: finished, engine: "reused", urls: ["https://example.org/moved"] }),
@@ -638,6 +697,14 @@ const cases = {
   staged_plain_other_profile_on_volume: () => launch({ staged: true, settle: undone, engine: "other_profile", running: false, mounts: [volume("/profiles/personal.cipher")] }),
   staged_plain_other_profile_on_local_folder: () => launch({ staged: true, settle: undone, engine: "other_profile_nas", running: false }),
   staged_plain_other_profile_no_table: () => launch({ staged: true, settle: undone, engine: "other_profile", running: false, mounts: null }),
+  // #1448: the engine program itself on a network mount whose server no longer answers. Its path is read from
+  // /proc/<pid>/exe with no look at its file, and a fork server's child's title, which starts with it, is not looked
+  // up there: the child is kept for the engine, as it is on a mount that answers but is not local, and when the mount
+  // table cannot be read. Another profile's engine run from there, whose profile's folder is local, is still told apart.
+  staged_plain_content_on_hung_mount: () => launch({ staged: true, settle: undone, engine: "content_nas", running: false, mounts: [NAS], hung: "/mnt/nas" }),
+  staged_plain_content_on_network_mount: () => launch({ staged: true, settle: undone, engine: "content_nas", running: false, mounts: [NAS] }),
+  staged_plain_content_no_table: () => launch({ staged: true, settle: undone, engine: "content", running: false, mounts: null }),
+  staged_plain_other_profile_engine_on_hung_mount: () => launch({ staged: true, settle: undone, engine: "other_profile_nas_engine", running: false, mounts: [NAS], hung: "/mnt/nas" }),
   // ...and one that may be its engine still holds it back when it does not answer.
   staged_plain_zombie_leader: () => launch({ staged: true, settle: undone, engine: "zombie_leader", running: false }),
   staged_plain_unnamed_engine: () => launch({ staged: true, settle: undone, engine: "unnamed", running: false }),

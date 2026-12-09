@@ -2108,6 +2108,86 @@ class KeyringTest(VaultTestCase):
         self.assertEqual(len(self.items()), 2)  # both still there: what the lines name
 
 
+# #841: vault.json and its copy were read whole, so one put there by hand (a file of spaces around its JSON, say)
+# took as much memory as it was large. They are read up to KEY_FILE_READ_LIMIT; a longer one is damaged.
+class LargeKeyFileTest(VaultTestCase):
+    def padded(self, path: Path, text: str, size: int) -> None:
+        path.write_text(text + " " * (size - len(text.encode())))
+
+    def test_a_key_file_larger_than_the_limit_is_damaged_and_its_copy_opens_the_profile(self):
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        good = vault.path.read_text()
+        vault.lock()
+        self.padded(vault.path, good, core.KEY_FILE_READ_LIMIT)  # up to the limit: read as before
+        self.assertFalse(Vault.load(vault.path).from_backup)
+        self.padded(vault.path, good, core.KEY_FILE_READ_LIMIT + 1)
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        self.assertTrue(loaded.unchecked_copy)  # it says nothing of the profile it was, as one that does not parse
+        loaded.unlock_password(PASSWORD)
+        self.assertTrue(loaded.unlocked)
+        self.padded(vault.path.with_suffix(".json.bak"), good, core.KEY_FILE_READ_LIMIT + 1)
+        with self.assertRaises(VaultError) as ctx:
+            Vault.load(vault.path)
+        self.assertEqual(ctx.exception.code, "unreadable")
+
+    def test_it_is_never_read_whole(self):
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault()
+        vault.save()
+        vault.lock()
+        with open(vault.path, "r+b") as handle:  # sparse: no disk space taken
+            handle.truncate(16 * core.KEY_FILE_READ_LIMIT)
+        real_open = open
+        reads = []
+
+        class Counted:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, size=-1):
+                data = self.handle.read(size)
+                reads.append(len(data))
+                return data
+
+        def counted_open(path, *args, **kwargs):
+            handle = real_open(path, *args, **kwargs)
+            return Counted(handle) if Path(path) == vault.path else handle
+
+        with mock.patch("builtins.open", counted_open):
+            self.assertTrue(Vault.load(vault.path).from_backup)
+        self.assertTrue(reads)
+        self.assertLessEqual(max(reads), core.KEY_FILE_READ_LIMIT + 1)
+
+    def test_a_copy_larger_than_the_limit_is_left_alone_and_names_no_key(self):
+        # _drop_stale_backup removes an older copy it reads; one too large to read is damaged and left, as one that does
+        # not parse is. keyring_only_in_backup() finds nothing in it.
+        from nulavio_launcher.vault import core
+
+        vault, _, _ = self.new_vault()
+        vault.save()
+        older = vault.path.read_text()
+        vault.save()
+        backup = vault.path.with_suffix(".json.bak")
+        self.padded(backup, older, core.KEY_FILE_READ_LIMIT + 1)
+        self.assertFalse(Vault.load(vault.path).from_backup)
+        self.assertTrue(backup.exists())
+        self.assertEqual(vault.keyring_only_in_backup(), [])
+        backup.write_text(older)
+        Vault.load(vault.path)
+        self.assertFalse(backup.exists())  # an older copy that reads is still removed
+
+
 # #1339: a computer-login envelope that only vault.json.bak holds (a save of add-keyring that failed between its two
 # writes) is found before the next save, so its key can be taken back once that save has rewritten the copy. Only a
 # copy of this profile, newer than the key file, whose MAC checks under the profile's key, is read.

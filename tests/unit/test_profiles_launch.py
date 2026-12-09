@@ -251,11 +251,14 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         crashed engine's PID went to another process (not an engine, a browser of another profile, a browser's child
         process) or whose engine was not reaped yet (a zombie) was refused ("migrating") until that process exited.
         Read as the launcher reads it (NulavioEngineLock), such a lock is no engine: the profile is settled as one left
-        by a crash and started, and one that reads as locked once settled gets its unlock page."""
+        by a crash and started, and one that reads as locked once settled gets its unlock page. A fork server's child
+        with a whole title is one too: from the executable's name to the next "/" its title is longer than a file's
+        name can be (ENAMETOOLONG), which is no file either (#1448 review)."""
         for name in (
             "staged_plain_reused_pid",
             "staged_plain_other_profile",
             "staged_plain_content_process",
+            "staged_plain_content_whole_title",
             "staged_plain_zombie",
         ):
             with self.subTest(name):
@@ -353,6 +356,31 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         case = self.cases["unlocked_no_tools"]
         self.assertEqual((case["started"], case["unlockPages"], case["logged"]), ([WINDOW_STARTED], 0, []), case)
         self.assertEqual(len(case["holds"]), 1, case)
+
+    def test_an_engine_program_on_a_mount_that_does_not_answer_is_not_looked_at(self):
+        """#1448: two more looks went beyond /proc, at the engine program's own file system: nsIFile's `target` on
+        /proc/<pid>/exe also looks at the file it leads to, and a fork server's child's title, which starts with the
+        executable's path, was looked up as a file. For a program installed on a network mount whose server no longer
+        answers, neither returns, on the main thread. The executable's path is read now from the link's text alone,
+        and the title is looked up only as another profile's folder is (#1086): a child of a program on the hung mount,
+        on a network mount that answers, or with a mount table that cannot be read is kept for the engine, with no look
+        at that mount. Another profile's engine run from the hung mount, whose own folder is local, is still told
+        apart, and the staged profile is settled."""
+        for name in (
+            "staged_plain_content_on_hung_mount",
+            "staged_plain_content_on_network_mount",
+            "staged_plain_content_no_table",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("hungLooks", []), [], case)
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+        case = self.cases["staged_plain_other_profile_engine_on_hung_mount"]
+        self.assertEqual(case["hungLooks"], [], case)
+        self.assertEqual((case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case)
+        self.assertEqual(case["started"], [WINDOW_STARTED], case)
 
 
 @requires_node
@@ -813,10 +841,40 @@ class ChooserLaunchTest(unittest.TestCase):
 
     def test_two_volumes_at_the_folder_read_as_open_as_the_launcher_has_it(self):
         """#1096 review, round 3: one gocryptfs volume over another at P is open for the launcher's mount_kinds, so for
-        `status` and `nulavio run`; the chooser reads it so too. Only the undo of an interrupted protection asks for
-        one volume alone, and the helper enforces that itself."""
+        `status` and `nulavio run`; the chooser reads it so too, when the one on top is the profile's own (#1455). Only
+        the undo of an interrupted protection asks for one volume alone, and the helper enforces that itself."""
         case = self.cases["unlocked_two_volumes"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+
+    def test_another_encrypted_folder_s_volume_at_the_folder_is_never_taken_for_the_open_profile(self):
+        """#1455: the chooser took any gocryptfs volume alone at P for the profile's open volume, by the mount table's
+        type field alone, so a volume of another encrypted folder there (another profile's, any other gocryptfs
+        folder) with a copy of the volume's record in it was started, and the engine wrote into it. As the launcher's
+        own_volume_refusal (#801) and mount_kinds (#1438): only the volume seen at P, served from this profile's own
+        P.vault/cipher, is open. Another one alone there, or over the profile's own, is not started and not handed to
+        the helper, as another file system at P; under the profile's own it is hidden, and the profile is open. The
+        card still counts the profile as a protected one, without a lock."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in (
+            "unlocked_foreign_volume",
+            "unlocked_foreign_volume_over_own",
+            "unlocked_sibling_volume",
+            "unlocked_linked_parent_foreign",
+            "unlocked_spaced_foreign_volume",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+                self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+        case = self.cases["cards_foreign_volume"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        # The profile's own volume seen at P, whatever is under it, and named with its parent folder as given or
+        # resolved (gocryptfs keeps the path it was given): open, as the launcher's _own_source() reads it.
+        for name in ("unlocked_foreign_volume_under_own", "unlocked_linked_parent_as_given", "unlocked_linked_parent_resolved"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
 
     def test_a_folder_whose_name_has_a_space_is_found_and_settled_where_it_is(self):
         """#1096 review, round 3: the mount table escapes a space in a mount point (\\040); the driver wrote it raw, and
@@ -1001,8 +1059,14 @@ class ChooserLaunchTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
-        case = self.cases["staged_plain_fork_child"]
-        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
+        # A fork server's child, with a short title and with a whole one (#1448 review: an entry of it is longer than a
+        # file's name can be, which is no file either), the engine program's folders there.
+        for name in ("staged_plain_fork_child", "staged_plain_fork_child_whole_title"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
 
     def test_another_executable_is_dropped_only_when_it_names_no_profile_and_reads_whole(self):
         """#1074 review, round 4. On main the Shell took any live process for the engine. Another executable (a renamed
@@ -1179,7 +1243,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "submit": False,
             "back": True,
         }
-        for name in ("note_table_unreadable", "note_table_past_bound", "note_foreign"):
+        for name in ("note_table_unreadable", "note_table_past_bound", "note_foreign", "note_foreign_volume"):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)

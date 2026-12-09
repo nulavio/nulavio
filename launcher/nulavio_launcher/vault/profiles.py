@@ -627,6 +627,8 @@ def status(prof: profile.Profile) -> dict:
     # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
     # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
     # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.
+    # A lone gocryptfs volume not served from this profile's own P.vault/cipher (another encrypted folder's) reads
+    # as locked with `other_mount` too, by the rule an unlock goes by (#801, #1438).
     mounted, other = box.mount_kinds()  # one read of the mount table: never two flags from two moments (#1011 review)
     if vault.unchecked_copy and not (vouched and mounted and not other):
         vault.check_shown()
@@ -868,7 +870,9 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     The mount table is read strictly at each look, the unmount's own too (_MountTable, #1059): one that cannot be read
     is not taken for nothing mounted, nor for a volume still there; the watcher looks again after `poll`, for as long
     as that lasts, and goes on from what the table says once it reads. With P.vault refused, the looks at the stack
-    at P before an unmount attempt still stop it with storage-failed, as the lock's (#1129).
+    at P before an unmount attempt still stop it with storage-failed, as the lock's (#1129). Whether P.vault is refused
+    is read again before each unmount attempt and the detach, so a refusal that starts while the watcher follows the
+    engine gets that guard too (#1185).
     Returns what happened, for the log.
     """
     box = container(prof, closing=True)
@@ -877,7 +881,6 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
         time.sleep(poll)
     if plain:
         return "not-encrypted"  # nothing of this profile's to lock: another file system mounted at P stays (#970)
-    guard = None
     if _refused(box):
         # P.vault refused: the lock request's rule (#1111, option 2), the same look and the same guard (#1129). The
         # watcher goes on only while the mount visible at P is a gocryptfs volume (or nothing is mounted there); with
@@ -888,7 +891,13 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             _volume_visible_or_refuse(box, prof)
         except OtherFileSystem:
             return "other-file-system"
-        guard = _other_file_system_guard(box, prof)
+    other_file_system = _other_file_system_guard(box, prof)
+
+    def guard() -> bool:
+        # Whether P.vault is refused is read again before every unmount attempt and the detach, not only at the start:
+        # one refused only while the watcher follows the engine (a link put there) gets the same guard (#1185).
+        return _refused(box) and other_file_system()
+
     deadline = time.monotonic() + grace
     seen = _LockSeen(prof.path)
     engine = _Engine(prof, box, grace=min(AUTOLOCK_GRACE, grace))  # NaN: AUTOLOCK_GRACE
@@ -933,10 +942,11 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             # The unmount's own look could not read the table: read leniently, that skipped the unmount and logged the
             # profile as locked (#1059). Looked at again after `poll`, with what is left of the time for files still
             # held open. With P.vault refused, a table that cannot be read here still stops the watcher with
-            # storage-failed, as the stack's looks do (#1129), and so does a link loop met at P by this look
-            # (UnresolvedFolder, on every Python: no os_error, #1109); met at the watcher's own looks, a loop raises
-            # UnresolvedFolder, storage-failed too, which _MountTable does not catch.
-            if guard is not None or not exc.os_error:
+            # storage-failed, as the stack's looks do (#1129); refused then, read again here and not only at the start
+            # (#1185). So does a link loop met at P by this look (UnresolvedFolder, on every Python: no os_error,
+            # #1109); met at the watcher's own looks, a loop raises UnresolvedFolder, storage-failed too, which
+            # _MountTable does not catch.
+            if not exc.os_error or _refused(box):
                 raise
             table.unreadable(exc.errno)
             budget = max(0.0, budget - exc.spent)

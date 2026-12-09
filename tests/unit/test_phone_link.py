@@ -229,6 +229,61 @@ class MountCleanupTest(unittest.TestCase):
         self.assertEqual(detached, [["fusermount", "-u", "-z", str(root)], ["fusermount", "-u", "-z", str(root / "cofre")]])
 
 
+class RequestRecordTest(unittest.TestCase):
+    """#841: the record of a profile's pending phone request, as a file put there by hand leaves it. No volume is
+    needed: the record is looked for beside an empty P.vault."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-phone-record-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patcher = mock.patch.dict(os.environ, {"NULAVIO_HOME": str(self.tmp / "home")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        folder = self.tmp / "profiles" / "cofre"
+        folder.mkdir(parents=True)
+        folder.with_name("cofre.vault").mkdir(mode=0o700)
+        self.box = storage.Container(folder)
+        self.record = phone_session.request_record(self.box)
+        self.session = phone_session.Session("unlock")
+        self.session.superseded = lambda: phone_session.is_replaced(self.box, self.session.id)  # as unlock() sets it
+
+    def test_a_record_larger_than_any_nulavio_writes_names_no_session(self):
+        # Read whole before, so a large one took that much memory; its text, stripped, named this session. Past
+        # RECORD_LIMIT it is not read whole and names no session: this request is no longer the pending one, and a
+        # later start replaces it with no notice to send.
+        later = phone_session.Session("unlock")
+        for name, text in ((self.session.id, self.session.id), ("a later session", later.id)):
+            with self.subTest(names=name):
+                phone_session.paths.write_private_file(self.record, text + " " * phone_session.RECORD_LIMIT)
+                self.assertFalse(phone_session.is_current_request(self.box, text))
+                self.assertFalse(phone_session.is_replaced(self.box, self.session.id))
+                self.assertEqual(self.session.handle({"action": "replaced"}), {"error": "bad-state"})
+        self.assertFalse(self.session.cancelled.is_set())
+        self.assertEqual(phone_session.claim_request(self.box, self.session.id), "")
+        self.assertTrue(phone_session.is_current_request(self.box, self.session.id))
+        # Up to the limit it is read as before.
+        phone_session.paths.write_private_file(self.record, later.id.ljust(phone_session.RECORD_LIMIT))
+        self.assertTrue(phone_session.is_current_request(self.box, later.id))
+
+    def test_a_replaced_notice_is_not_believed_when_the_record_holds_no_session_id(self):
+        # A record edited by hand names no request, so no request replaced this one: a notice sent by a start on a copy
+        # of the folder (which still names this session) is not believed. This helper still opens nothing while the
+        # record does not name it.
+        for text in ("edited by hand", "a-later-session", "A" * 21, "A" * 23, self.session.id[:-1] + "=", "A" * 21 + "+"):
+            with self.subTest(record=text):
+                phone_session.paths.write_private_file(self.record, text)
+                self.assertFalse(phone_session.is_replaced(self.box, self.session.id))
+                self.assertEqual(self.session.handle({"action": "replaced"}), {"error": "bad-state"})
+                self.assertFalse(phone_session.is_current_request(self.box, self.session.id))
+        self.assertFalse(self.session.cancelled.is_set())
+        # A record that names a later request is still believed.
+        later = phone_session.Session("unlock")
+        self.assertTrue(phone_session.is_session_id(later.id))
+        phone_session.claim_request(self.box, later.id)
+        self.assertEqual(self.session.handle({"action": "replaced"}), {"cancelled": True})
+        self.assertTrue(self.session.cancelled.is_set())
+
+
 @unittest.skipUnless(sodium.available() and storage.tools_available(), "needs gocryptfs, FUSE and libsodium")
 class PhoneSessionTest(unittest.TestCase):
     def setUp(self):
@@ -671,8 +726,9 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertFalse(session.cancelled.is_set())
         self.assertEqual(session.state, "waiting-for-phone")
 
-        phone_session.claim_request(profiles.container(self.prof), "a-later-session")  # now it was replaced
-        phone_session._end_replaced(session.id, "a-later-session")
+        later = phone_session.Session("unlock").id  # a session id: a record that holds none is no replacement (#841)
+        phone_session.claim_request(profiles.container(self.prof), later)  # now it was replaced
+        phone_session._end_replaced(session.id, later)
         thread.join(10)
         self.assertFalse(thread.is_alive())
         self.assertEqual(session.state, "cancelled")
