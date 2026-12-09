@@ -1726,6 +1726,103 @@ class GuardAtLaunchTest(TempHome):
         self.assertIn("marionette.port", said)
 
 
+def gone_pid() -> int:
+    """The PID of a process that has exited and been reaped."""
+    child = subprocess.Popen([sys.executable, "-I", "-c", ""])
+    child.wait()
+    return child.pid
+
+
+class KilledBridgeMarksTest(TempHome):
+    """#827 (R36): a bridge killed while it drove one of the user's profiles left its four values in prefs.js. The next
+    `nulavio run` of that profile takes them out before its audit, so it starts without --allow-weakened; what is not
+    surely that bridge's is left, and the Guard refuses it as before."""
+
+    OTHER = 'user_pref("termsofuse.acceptedVersion", 4);\n// a comment the engine wrote\n'
+    TAIL = 'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.prefs_js = self.prof.path / "prefs.js"
+
+    def marks(self, mark: str | None) -> str:
+        lines = ['user_pref("remote.prefs.recommended", false);\n']
+        if mark is not None:
+            lines += [
+                f'user_pref("nulavio.ai.workspace", "{mark}");\n',
+                'user_pref("nulavio.ai.target", "profile");\n',
+                'user_pref("nulavio.ai.target.label", "Trabalho \\"casa\\"");\n',
+            ]
+        return "".join(lines)
+
+    def write(self, mark: str | None) -> bytes:
+        data = (self.OTHER + self.marks(mark) + self.TAIL).encode()
+        self.prefs_js.write_bytes(data)
+        return data
+
+    def run_cli(self, *extra: str) -> tuple[int, str]:
+        return GuardAtLaunchTest.run_cli(self, *extra)
+
+    def test_a_killed_bridges_marks_go_and_the_profile_starts(self):
+        self.write(f"ag-0123456789ab:{gone_pid()}")
+        code, said = self.run_cli()
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("remote.prefs.recommended", said)
+        # Every other line stays as the engine wrote it, in its place; the launcher's own block follows them.
+        self.assertTrue(self.prefs_js.read_text().startswith(self.OTHER + self.TAIL), self.prefs_js.read_text())
+        self.assertEqual(sorted(profile.AI_TEMPORARY_PREFS & prefs.read_user_prefs(self.prefs_js).keys()), [])
+        self.assertEqual([f.pref for f in guard.audit(self.prof.path) if f.severity == "critical"], [])
+
+    def test_what_is_not_surely_a_killed_bridges_stays_and_is_refused(self):
+        cases = {
+            "an AI Workspace's bare mark": "ag-0123456789ab",
+            "no mark": None,
+            "a mark whose bridge lives": f"ag-0123456789ab:{os.getpid()}",
+            "a process number no process can have": "ag-0123456789ab:99999999999999999999",
+            "a mark with no agent": f":{gone_pid()}",
+            "a mark that is not a process number": "ag-0123456789ab:12a",
+        }
+        for case, mark in cases.items():
+            with self.subTest(case):
+                data = self.write(mark)
+                code, said = self.run_cli()
+                self.assertEqual(code, 3, said)
+                self.assertIn("guard [critical] remote.prefs.recommended=False", said)
+                self.assertTrue(self.prefs_js.read_bytes().startswith(data))
+
+    def test_a_line_that_also_sets_another_pref_stays_whole(self):
+        both = 'user_pref("remote.prefs.recommended", false); user_pref("browser.startup.page", 1);\n'
+        self.prefs_js.write_text(self.marks(f"ag-0123456789ab:{gone_pid()}") + both)
+        profile.prepare_for_launch(self.prof, {"engine": "test"})
+        self.assertEqual(self.prefs_js.read_text().splitlines(keepends=True)[0], both)
+
+    def test_an_open_profile_is_left_as_it_is(self):
+        data = self.write(f"ag-0123456789ab:{gone_pid()}")
+        os.symlink(f"127.0.0.1:+{os.getpid()}", self.prof.path / "lock")
+        code, said = self.run_cli()
+        self.assertEqual(code, 3, said)
+        self.assertEqual(self.prefs_js.read_bytes(), data)
+
+    def test_a_prefs_js_that_is_a_link_is_not_followed(self):
+        elsewhere = self.home / "elsewhere.js"
+        data = (self.OTHER + self.marks(f"ag-0123456789ab:{gone_pid()}")).encode()
+        elsewhere.write_bytes(data)
+        os.symlink(elsewhere, self.prefs_js)
+        code, said = self.run_cli()
+        self.assertNotEqual(code, 0, said)
+        self.assertEqual(elsewhere.read_bytes(), data)
+        self.assertTrue(self.prefs_js.is_symlink())
+
+    def test_doctor_rates_the_start_as_run_does_and_writes_nothing(self):
+        for mark, rated in ((f"ag-0123456789ab:{gone_pid()}", None), (f"ag-0123456789ab:{os.getpid()}", "fail")):
+            with self.subTest(mark):
+                data = self.write(mark)
+                checks = dict((c.name, c.status) for c in doctor.check_profiles() if c.area == "guard")
+                self.assertEqual(checks.get("work: remote.prefs.recommended"), rated, checks)
+                self.assertEqual(self.prefs_js.read_bytes(), data)
+
+
 class DryRunCommandTest(TempHome):
     """#956: `nulavio run --dry-run` prints the engine command quoted for a POSIX shell, so that a path with a space
     in it reads back as one argument (the integration harness starts the engine from this line)."""
