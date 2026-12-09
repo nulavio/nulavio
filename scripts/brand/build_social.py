@@ -35,7 +35,13 @@ can leave some of them.
 
 Text is set in Noto Sans (SIL OFL; installed on most Linux desktops and in the Fedora build image),
 the brand's documented fallback while Inter is not bundled. The SVG files are deterministic
-(tests/unit/test_social_art.py compares them); the PNGs depend on the host's fonts and librsvg.
+(tests/unit/test_social_art.py compares them); the PNGs depend on the host's fonts and librsvg. Lines
+are measured with Noto Sans' own widths, so a run that rasterises first asks fontconfig (`fc-match`)
+for Noto Sans in each weight the art uses, and is refused before anything is written when the host
+would draw another font. Once a full run has made every picture, it records each one with the hashes
+of the files it was made from in docs/brand/assets/rendered.json (render_record.py), which a unit
+test compares with the tree: an SVG written by --svg-only, or changed by hand, fails it until the
+pictures are made again.
 Rasterising needs ImageMagick 7 (`magick`) with the librsvg delegate, as build_icons.py does; the
 GitHub card also needs a Q16 or an HDRI build of it (the usual one), which is checked first.
 
@@ -64,6 +70,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_logo as bl
+import render_record
 from contrast import flatten, resolve
 
 ROOT = bl.ROOT
@@ -456,6 +463,54 @@ def card_rasteriser() -> None:
         raise ValueError(f"ImageMagick is {found}: the GitHub card needs Q16 or an HDRI build to be dithered")
 
 
+# Fontconfig's weight for each CSS weight the art draws (fontconfig.h: FC_WEIGHT_REGULAR, _DEMIBOLD, _BOLD).
+FC_WEIGHTS = {400: 80, 600: 180, 700: 200}
+
+
+def font_family() -> str:
+    return FONT.split(",")[0].strip()
+
+
+def require_font() -> None:
+    """Refused unless fontconfig resolves Noto Sans, in each weight the lines are measured for, to Noto
+    Sans itself: on a host without it, librsvg draws the text in whatever fontconfig falls back to, which
+    the measured widths do not describe, and nothing else would say so."""
+    family = font_family()
+    if not shutil.which("fc-match"):
+        raise ValueError(f"no fc-match on this host: cannot tell whether {family!r} is installed; install fontconfig")
+    for css, fc in sorted(FC_WEIGHTS.items()):
+        said = subprocess.run(
+            ["fc-match", "--format=%{family}\n%{weight}", f"{family}:weight={fc}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        families, _, weight = said.partition("\n")
+        if family not in (name.strip() for name in families.split(",")):
+            found = repr(families) if families else "nothing"
+            raise ValueError(
+                f"{family!r} at weight {css} resolves to {found} here: the text would be drawn in a font its "
+                f"widths were not measured for; install {family} (google-noto-sans-fonts) or pass --svg-only"
+            )
+        if not _weight_covers(weight, fc):
+            raise ValueError(
+                f"{family!r} at weight {css} resolves to fontconfig weight {weight!r}, not {fc}: install its "
+                f"regular, semibold and bold faces (google-noto-sans-fonts) or pass --svg-only"
+            )
+
+
+def _weight_covers(said: str, wanted: int) -> bool:
+    """fc-match's weight: one number for a static face, "[low high]" for a variable one."""
+    said = said.strip()
+    try:
+        if said.startswith("[") and said.endswith("]"):
+            low, high = (float(value) for value in said[1:-1].split())
+            return low <= wanted <= high
+        return float(said) == wanted
+    except ValueError:
+        return False
+
+
 def write_card(source: Path, png: Path) -> None:
     """The GitHub card, drawn beside `png` and moved over it only when it is under GitHub's limit: a
     card that is refused leaves the one before it."""
@@ -662,9 +717,18 @@ def _png_size(path: Path) -> tuple[int, int]:
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
+def renders() -> dict[Path, list[Path]]:
+    """Every PNG a full run writes under OUT, with the files it is made from (render_record.py)."""
+    out = {(OUT / rel).with_suffix(".png"): [OUT / rel] for rel in all_svgs()}
+    out[OUT / "crop-check.png"] = [OUT / "profile" / "avatar.png", OUT / "profile" / "header-en.png"]
+    out[OUT / "link-previews.png"] = [OUT / "github" / "social-preview.png", *(ROOT / rel for rel in SITE_PREVIEWS)]
+    return out
+
+
 def write_all(svg_only: bool = False) -> list[Path]:
     if not svg_only:
         card_rasteriser()
+        require_font()
     written = []
     for rel, text_ in all_svgs().items():
         path = OUT / rel
@@ -682,6 +746,9 @@ def write_all(svg_only: bool = False) -> list[Path]:
         sheet = OUT / "link-previews.png"
         link_previews(OUT, sheet)
         written.append(sheet)
+        made = renders()
+        render_record.write({path: made[path] for path in written if path in made})
+        written.append(render_record.RECORD)
     return written
 
 
@@ -844,6 +911,8 @@ def main() -> int:
         parser.error("need ImageMagick 7 ('magick') with librsvg to rasterise; or pass --svg-only")
     if args.command == "post":
         try:
+            if not args.svg_only:
+                require_font()
             written = write_post(json.loads(args.text.read_text(encoding="utf-8")), args.out, args.svg_only)
         except (OSError, ValueError) as error:  # a file that cannot be read, JSON that is not, a post that is refused
             print(f"{args.text}: {error}", file=sys.stderr)
