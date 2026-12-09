@@ -13,14 +13,17 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SHELL = ROOT / "browser" / "shell"
 LIB = ROOT / "tests" / "lib"
 sys.path.insert(0, str(LIB))
 
+import first_start_record  # noqa: E402
 import trace_clock  # noqa: E402
 from node_tool import requires_node  # noqa: E402
 
@@ -1394,6 +1397,83 @@ class MeasurementTraceTest(unittest.TestCase):
         self.assertTrue(trace_clock.line_vs_toolbar(trace_clock.placed(active, [3.41, 3.56]), [])["line_opened_active"])
 
 
+class MeasurementRecordTest(unittest.TestCase):
+    """The measurement's startup sample and its record file (tests/lib/first_start_record.py, #913)."""
+
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="nulavio-record-unit-")))
+
+    def test_a_startup_sample_that_failed_is_an_error(self):
+        # FIRST_ANSWER stores {error: ...} when its promise rejects; such a run ended `complete: true` before.
+        self.assertEqual(first_start_record.startup_error({"error": "TypeError: x"}), "TypeError: x")
+        self.assertEqual(first_start_record.startup_error(None), "no reading: None")
+        self.assertIsNone(first_start_record.startup_error({"active": None, "installs": ["STATE_DOWNLOADING"]}))
+        self.assertIsNone(first_start_record.startup_error({"active": True, "installs": []}))
+
+    def test_active_at_the_first_answer_is_that_answer_s_time(self):
+        # #913: not the first poll of the add-on, after the first page's reading (up to ~30 s later).
+        at = first_start_record.active_at_first_answer
+        self.assertEqual(at({"active": True, "installs": []}, 1.84), 1.84)
+        for sample in ({"active": False, "installs": []}, {"active": None, "installs": []}, {"error": "x"}, None):
+            self.assertIsNone(at(sample, 1.84), sample)
+
+    def names(self) -> list[str]:
+        return sorted(p.name for p in self.dir.iterdir())
+
+    def test_the_record_is_saved_under_its_name_and_nothing_else(self):
+        name = first_start_record.save(self.dir, "link", "20261209T101500", {"complete": True, "case": "link"})
+        self.assertEqual(name, "first-start-filter-link-20261209T101500.json")
+        self.assertEqual(self.names(), [name], "no temporary file is left")
+        self.assertEqual(json.loads((self.dir / name).read_text(encoding="utf-8")), {"complete": True, "case": "link"})
+        plain = self.dir / "plain"
+        plain.write_text("x")
+        self.assertEqual((self.dir / name).stat().st_mode & 0o777, plain.stat().st_mode & 0o777, "as a plain write")
+
+    def test_two_runs_saving_in_the_same_second_keep_both_records(self):
+        # #913: the name had only the second, and the second run's record replaced the first's.
+        first = first_start_record.save(self.dir, "welcome", "20261209T101500", {"run": 1})
+        second = first_start_record.save(self.dir, "welcome", "20261209T101500", {"run": 2})
+        self.assertEqual((first, second), ("first-start-filter-welcome-20261209T101500.json",
+                                           "first-start-filter-welcome-20261209T101500-2.json"))  # fmt: skip
+        self.assertEqual([json.loads((self.dir / n).read_text(encoding="utf-8"))["run"] for n in (first, second)], [1, 2])
+
+    def test_a_write_that_fails_leaves_no_file_and_can_be_tried_again(self):
+        # #913: `save` marked the record saved before writing it, so the cleanup never tried again.
+        with mock.patch.object(first_start_record.os, "replace", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):  # fmt: skip
+            first_start_record.save(self.dir, "link", "20261209T101500", {"complete": True})
+        self.assertEqual(self.names(), [], "neither a half-written record nor the reserved name")
+        name = first_start_record.save(self.dir, "link", "20261209T101500", {"complete": True})
+        self.assertEqual(name, "first-start-filter-link-20261209T101500.json")
+        self.assertEqual(self.names(), [name])
+
+    def test_a_record_that_cannot_be_written_takes_no_name(self):
+        with self.assertRaises(TypeError):
+            first_start_record.save(self.dir, "link", "20261209T101500", {"odd": object()})
+        self.assertEqual(self.names(), [])
+
+    def test_the_measurement_uses_them(self):
+        # The integration module, which the unit suite cannot import (it looks for an engine): its wiring (#913).
+        source = MEASUREMENT.read_text(encoding="utf-8")
+
+        def method(name: str) -> str:
+            return source.split(f"\n    def {name}(")[1].split("\n    def ")[0]
+
+        save = method("save")
+        self.assertIn("self.saved = save(self.artifacts, case, ", save, "marked saved only by the write's return")
+        self.assertNotIn("write_text", save)
+        started = method("started")
+        self.assertIn('self.record["ublock_active_at"] = active_at_first_answer(sample, answered)', started)
+        self.assertIn("error = startup_error(sample)", started)
+        self.assertIn("raise AssertionError(", started.split("error = startup_error(sample)")[1])
+        self.assertIn('installed = self.record.get("ublock_active_at")', method("wait_for_the_filter"))
+        # The page given on the command line: its wait covers the longest hold measured (a control image at 31.0 s).
+        held = int(re.search(r"\nHELD = (\d+)\n", source).group(1))
+        self.assertGreaterEqual(held, 31)
+        link = method("test_01_a_link_from_another_app_that_starts_the_browser")
+        self.assertIn("self.server.count(control(n)) >= 1, timeout=HELD + READING)", link)
+
+
 class MeasurementClockTest(unittest.TestCase):
     """How the measurement places a browser trace on the test's clock and orders two times (tests/lib/trace_clock.py,
     #946)."""
@@ -1559,6 +1639,20 @@ class MeasurementClockTest(unittest.TestCase):
         self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(line, None), line),
                          "said 'active' with no start to set it against (line [2.4, 3.1])")  # fmt: skip
         self.assertEqual(trace_clock.said_active(trace_clock.line_vs_toolbar(loading, None), loading), "never said 'active'")
+
+    def test_the_stderr_line_says_a_start_that_never_showed_its_own_icon(self):
+        # #913 (OpenCodeReview round 3 on #1008): the Shell said "active" on the add-on manager's word, the button
+        # could not be read, and the start running then has no own icon: the line read "said 'active' None the own
+        # icon of start 1 (line [...], toolbar None; ...)".
+        line = [{"level": "ok", "after": 2.5, "at": [2.4, 3.1]}]
+        for icon in ("unreadable", "loading"):
+            toolbar = [{"start": 1, "icon": icon, "after": 1.0, "at": [0.9, 1.2]}]
+            c = trace_clock.line_vs_toolbar(line, toolbar)
+            self.assertEqual((c["own_icon_at"], c["line_active_is"]), (None, None), "the record is unchanged")
+            for said in (trace_clock.said_active(c, line), trace_clock.said_active(c["last"], line)):
+                self.assertEqual(said, "said 'active' with no own icon seen in start 1 (line [2.4, 3.1];"
+                                       " running then [1, 1], same start)", icon)  # fmt: skip
+                self.assertNotIn("None", said)
 
     def test_a_line_that_never_said_active_keeps_the_own_icon_of_the_last_start(self):
         # Round 3 on #1008 dropped what main kept for a line with no "active": the toolbar's own icon of the last
