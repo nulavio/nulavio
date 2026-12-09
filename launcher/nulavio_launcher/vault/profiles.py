@@ -580,6 +580,51 @@ def _unmount_unless_taken(
     return "locked", time.monotonic() - started
 
 
+# A Shell launch of an unlocked profile (#1108): how long the hold waits for the profile's state lock (a change, or the
+# watcher's own unmount, holds it meanwhile), and how long it then keeps the watcher off the profile while the engine
+# starts, at most: the Shell holds a start in flight that long (NulavioProfiles' START_WAIT_MS) before it looks again.
+LAUNCH_HOLD_WAIT = 10.0
+LAUNCH_HOLD = 15.0
+
+
+def hold_for_engine(prof: profile.Profile, *, ready, wait: float = LAUNCH_HOLD_WAIT, hold: float = LAUNCH_HOLD,
+                    poll: float = 0.1) -> str:  # fmt: skip
+    """The profile's state lock, from a look that finds its volume open until an engine holds the profile (#1108).
+
+    The Shell starts an engine on an unlocked profile (the chooser, the profile menus, routing) with nothing of the
+    launcher's in between: an auto-lock watcher whose grace period ended in that moment (or one closing the profile
+    whose engine had just exited) saw no engine and unmounted, and the engine then started on the bare, read-only
+    folder, where it cannot open the profile. The watcher unmounts under this lock and looks for an engine first
+    (_unmount_unless_taken), as for an agent's engine start (ai/workspace.py, ProfileTarget): an engine started while
+    this holds it is seen there and followed, and a watcher that came first has locked the profile, which this then
+    reads as such.
+
+    `ready()` is called under the lock once the volume is seen open, before the engine is started; this returns once a
+    live engine's lock is read ("taken") or after `hold` seconds ("unused": its start failed, or it was not started).
+    Refused before `ready()`: "locked" with no volume at the folder, "storage-failed" for another file system there
+    (alone, over or under the volume) or a mount table or folder that cannot be read, as `nulavio run`'s and the
+    agent's looks refuse them (#984, #1050), and "busy" when the lock cannot be had within `wait`."""
+    box = container(prof)
+    with box._state_lock(wait=wait):
+        try:
+            gocryptfs, other = box.mount_kinds(strict=True)
+        except (OSError, RuntimeError):  # a link loop at P is storage.UnresolvedFolder, a RuntimeError
+            raise storage.StorageError("storage-failed", "the profile's folder could not be checked") from None
+        if other:
+            raise storage.StorageError("storage-failed", "another file system is mounted at the profile's folder")
+        if not gocryptfs:
+            raise storage.StorageError("locked", "the profile is locked")
+        ready()
+        deadline = time.monotonic() + hold
+        while True:
+            if prof.running_pid():
+                return "taken"
+            if time.monotonic() >= deadline:
+                log.event("vault.launch-hold-unused", profile=prof.name)
+                return "unused"
+            time.sleep(poll)
+
+
 def status(prof: profile.Profile) -> dict:
     box = container(prof)
     if not box.vault_path.exists():
@@ -838,7 +883,9 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     The mount table is read strictly at each look, the unmount's own too (_MountTable, #1059): one that cannot be read
     is not taken for nothing mounted, nor for a volume still there; the watcher looks again after `poll`, for as long
     as that lasts, and goes on from what the table says once it reads. With P.vault refused, the looks at the stack
-    at P before an unmount attempt still stop it with storage-failed, as the lock's (#1129).
+    at P before an unmount attempt still stop it with storage-failed, as the lock's (#1129). Whether P.vault is refused
+    is read again before each unmount attempt and the detach, so a refusal that starts while the watcher follows the
+    engine gets that guard too (#1185).
     Returns what happened, for the log.
     """
     box = container(prof, closing=True)
@@ -847,7 +894,6 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
         time.sleep(poll)
     if plain:
         return "not-encrypted"  # nothing of this profile's to lock: another file system mounted at P stays (#970)
-    guard = None
     if _refused(box):
         # P.vault refused: the lock request's rule (#1111, option 2), the same look and the same guard (#1129). The
         # watcher goes on only while the mount visible at P is a gocryptfs volume (or nothing is mounted there); with
@@ -858,7 +904,13 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             _volume_visible_or_refuse(box, prof)
         except OtherFileSystem:
             return "other-file-system"
-        guard = _other_file_system_guard(box, prof)
+    other_file_system = _other_file_system_guard(box, prof)
+
+    def guard() -> bool:
+        # Whether P.vault is refused is read again before every unmount attempt and the detach, not only at the start:
+        # one refused only while the watcher follows the engine (a link put there) gets the same guard (#1185).
+        return _refused(box) and other_file_system()
+
     deadline = time.monotonic() + grace
     seen = _LockSeen(prof.path)
     engine = _Engine(prof, box, grace=min(AUTOLOCK_GRACE, grace))  # NaN: AUTOLOCK_GRACE
@@ -903,10 +955,11 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             # The unmount's own look could not read the table: read leniently, that skipped the unmount and logged the
             # profile as locked (#1059). Looked at again after `poll`, with what is left of the time for files still
             # held open. With P.vault refused, a table that cannot be read here still stops the watcher with
-            # storage-failed, as the stack's looks do (#1129), and so does a link loop met at P by this look
-            # (UnresolvedFolder, on every Python: no os_error, #1109); met at the watcher's own looks, a loop raises
-            # UnresolvedFolder, storage-failed too, which _MountTable does not catch.
-            if guard is not None or not exc.os_error:
+            # storage-failed, as the stack's looks do (#1129); refused then, read again here and not only at the start
+            # (#1185). So does a link loop met at P by this look (UnresolvedFolder, on every Python: no os_error,
+            # #1109); met at the watcher's own looks, a loop raises UnresolvedFolder, storage-failed too, which
+            # _MountTable does not catch.
+            if not exc.os_error or _refused(box):
                 raise
             table.unreadable(exc.errno)
             budget = max(0.0, budget - exc.spent)

@@ -30,6 +30,10 @@
                data-i18n-attr="placeholder:searchPlaceholder">
         <button class="button button--primary" type="submit" data-i18n="searchButton">Search</button>
       </form>
+      <!-- #934: where the searches of an engine that is not a curated provider go, on a line of its own under the field
+           (a placeholder can be cut and goes away once something is typed). Tied to the field by newtab.js while shown. -->
+      <p class="search__to" id="search-to" hidden></p>
+      <p class="form-error search__error" id="search-error" role="alert"></p>
       <p class="hero__hint"><span data-i18n="searchHint">or use the address bar</span> <kbd>Ctrl</kbd> <kbd>L</kbd>
         <a class="hero__link" id="search-settings" href="../settings/settings.html#search" data-settings="search" hidden data-i18n="searchSettingsLink">Search settings</a></p>
     </header>
