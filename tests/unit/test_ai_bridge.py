@@ -8292,8 +8292,9 @@ class EngineStateTest(Home):
         self.assertEqual(connection._waiting, set())
 
     def test_the_waits_view_is_bounded(self):
-        """What the waits read past the 500 events is one event per tab and method, the newest: a closed tab's goes,
-        with its frames', and at most WAIT_TABS tabs are kept, those whose last event is the oldest going first."""
+        """What the waits read past the 500 events is the seq of the newest event per tab and method: a closed tab's
+        goes, with its frames', and at most WAIT_TABS tabs (or frames) with WAIT_METHODS methods each are kept, those
+        whose last event is the oldest going first."""
         connection = self.connection()
         mark = connection.mark()
         self.push(connection, [
@@ -8313,6 +8314,9 @@ class EngineStateTest(Home):
         self.assertEqual(len(connection._latest), cap)
         self.assertNotIn("t2", connection._latest)  # the oldest dropped
         self.assertIn(f"n{cap + 9}", connection._latest)
+        methods = bidi_mod.Bidi.WAIT_METHODS
+        self.push(connection, [(f"test.m{i}", {"context": "t4"}) for i in range(methods + 5)])
+        self.assertEqual(list(connection._latest["t4"]), [f"test.m{i}" for i in range(5, methods + 5)])
         # An event of another shape is left out, and the reader goes on (#1358's class).
         self.push(connection, [("browsingContext.load", {"context": ["t3"]}), ("browsingContext.load", ["t3"])])
         self.assertFalse(connection.disconnected)

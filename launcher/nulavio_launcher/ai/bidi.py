@@ -46,7 +46,8 @@ class Cancelled(BidiError):
 class Bidi:
     DIALOGS = 256  # tabs with a dialog open that are kept; the oldest goes first
     DOWNLOADS = 50  # downloads kept, the newest (downloads_list lists 50)
-    WAIT_TABS = 1024  # tabs whose newest events the waits can read past the 500 kept; the least recent goes first
+    WAIT_TABS = 1024  # tabs and frames whose newest events the waits can read past the 500 kept; least recent first out
+    WAIT_METHODS = 16  # methods kept for each (the engines send six of them); the least recent goes first
 
     def __init__(self, port: int, timeout: float = 10.0):
         self.ws = WebSocket("127.0.0.1", port, "/session", timeout=timeout)
@@ -66,8 +67,8 @@ class Bidi:
         # (#679): read from here, not from `events`, which the events of other tabs push out after 500.
         self._dialogs: dict[str, dict] = {}
         # For each tab (context), the seq of the newest event of each method kept in `events` (#1400): a wait whose
-        # event those 500 no longer hold finds it here. Only the seq, whatever the event's size; a closed tab's go, and
-        # at most WAIT_TABS tabs are kept.
+        # event those 500 no longer hold finds it here. Only the seq, whatever the event's size; a closed tab's go (and
+        # its frames'), and at most WAIT_TABS contexts with WAIT_METHODS methods each are kept.
         self._latest: dict[str, dict[str, int]] = {}
         self._downloads: list[list] = []  # [downloadWillBegin params, downloadEnd params or None]
         # Events with a handler (on()) go to it, in order, on a thread of their own: a handler may send
@@ -187,7 +188,10 @@ class Bidi:
         if not isinstance(params, dict) or not isinstance(context := params.get("context"), str):
             return
         methods = self._latest.pop(context, {})  # the tab whose event is newest last, for the cap
+        methods.pop(method, None)  # and so the method
         methods[method] = self._seq
+        while len(methods) > self.WAIT_METHODS:
+            del methods[next(iter(methods))]
         self._latest[context] = methods
         while len(self._latest) > self.WAIT_TABS:
             del self._latest[next(iter(self._latest))]
@@ -279,7 +283,7 @@ class Bidi:
         """Wait for an event of this method for this tab after the mark `after`, and return it (only its method and tab
         once the last 500 events no longer hold it); None at the timeout, the cancel or a dropped connection. However
         many events of other tabs came after it, it is seen (#1400); once those 500 no longer hold it, not if its tab
-        was closed since or more than WAIT_TABS other tabs had an event since (`_latest`)."""
+        was closed since or more than WAIT_TABS other tabs and frames had an event since (`_latest`)."""
         deadline = time.monotonic() + timeout
         with self._lock:
             while True:
