@@ -50,6 +50,10 @@ MESSAGES = {
     # the code, which the Shell words as "that profile is open".
     "in-use": "protecting this profile was interrupted, and Nulavio has it open now: that is not undone while it is "
     "open, and nothing was changed. Close the profile's windows, then use it again",
+    # A folder set aside by a protection while another process holds its lock (storage.MigrationRunning, #1191): the
+    # chooser's words for "migrating", which the Shell's pages say too (err_migrating).
+    "migrating": "protecting this profile is not finished: its files are still set aside, and another Nulavio process "
+    "is protecting it or settling a protection that was stopped. Nothing was started or changed; try again once that is done",
     # A lock request while an engine runs on the bare folder of a protected profile, nothing mounted there
     # (profiles.EngineOnBareFolder, #1073): never "locked", nor "open", which `status` does not say of it.
     "bare-folder-in-use": "this profile's encrypted files are not open, but Nulavio has its folder open without its "
