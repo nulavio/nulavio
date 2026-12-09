@@ -2178,6 +2178,67 @@ class AuditTest(Home):
                     own = tools.BY_NAME[tool].capability
                     self.assertEqual(again.asked, [(own, "https://example.org")])
 
+    def test_a_held_forms_drop_that_finds_no_tab_keeps_the_refusal(self):
+        # #1385, left by #1367: _act_here drops a form held from an earlier action once submit_forms is refused before
+        # asking, and that drop looks the tab up again (bidi(tab)). A tab its owner no longer holds (close() after a stop
+        # turned off again before the drop) got _owner's "no tab t1; call tabs_list", which took the place of the
+        # person's refusal: the agent read no refusal, and the activity recorded a tool error for a call that was
+        # refused. A tab that is gone took its forms with it: the refusal is said, with its detail, and recorded.
+        cases = (
+            ("click", "restricted", {}),
+            ("type", "restricted", {"text": "abc"}),  # no submit: Enter's own submit_forms leaves the form held
+            ("upload", "assisted", {"file": "report.txt"}),
+        )
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "report.txt").write_text("artificial")
+        owner_lookup = tools.Bridge._owner  # the real one: upload's harness stands in for it
+        # How the tab is gone at the drop: _in_realms' own error for it (_GoneMidway, #1367), or the real lookup with
+        # the tab's owner forgotten, which makes a new AI Workspace whose engine does not hold the tab.
+        for (tool, level, extra), how in itertools.product(cases, ("gone midway", "owner lost")):
+            with self.subTest(tool=tool, how=how):
+                approver = Approve("session")
+                bridge, done, page = self.element_page(level, approver, self.FIELD, held=1,
+                                                       grants=(("submit_forms", "block"),))  # fmt: skip
+                bridge.workspace = mock.Mock(uploads=True, bidi=None)
+                fresh = mock.Mock(uploads=True)
+                fresh.start.return_value.command.return_value = {"contexts": []}
+                bridge.workspace_factory = lambda _agent, fresh=fresh: fresh
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def drop_finds_no_tab(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, how=how, done=done):
+                    if fn != tools.FORMS_DROP_FN:
+                        return real(bridge_, tab, realms, fn, cancel_, until=until)
+                    done.append("drop")
+                    if how == "gone midway":
+                        raise tools._GoneMidway(tools.ToolError(f"no tab {tab}; call tabs_list"), [])
+                    bridge_.owner.clear()
+                    bridge_.profiles.clear()
+                    bridge_.workspace = None
+                    try:
+                        owner_lookup(bridge_, tab)
+                    except tools.ToolError as gone:
+                        raise tools._GoneMidway(gone, []) from None
+                    self.fail("the tab was found")
+
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(tools.Bridge, "_in_realms", drop_finds_no_tab),
+                ):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra})
+                self.assert_refused_before_asking(result, approver, bridge, done, "submit_forms", "grant",
+                                                  "https://example.org")  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    " An earlier action was done; the form the page then tried to send was not sent."
+                ), text)  # fmt: skip
+                self.assertNotIn("no tab", text)
+                self.assertEqual((done.count("drop"), page["held"]), (1, 1))  # tried once; the stand-in kept it
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "denied")
+
     def test_a_form_held_from_an_earlier_action_is_still_asked_about_when_an_answer_can_allow_it(self):
         # I7: with submit_forms on ask, the held form is asked about after interact, and sent; nothing else is done.
         approver = Approve("once")
