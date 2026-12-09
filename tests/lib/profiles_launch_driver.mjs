@@ -595,6 +595,14 @@ const cases = {
   // The engine it started never answers: the moved tab waits until the deadline, then starts one itself.
   moved_while_window_never_answers: () =>
     together({ running: false }, [profileWindow, moveTab], { between: 0, steps: [14000, 2000] }),
+  // #1106: a launch that checks the profile before it starts an engine (routing reads its lock state again there),
+  // while a tab moved meanwhile starts it: no second start after the check, and that launch is sent to the engine.
+  checked_while_moved_starts: () =>
+    together(
+      { running: false, answersAfter: 1 },
+      [() => NulavioProfiles.sendOrStart(PROFILE, ["--checked"], true, () => new Promise(resolve => stand.setTimeout(resolve, 100))), moveTab],
+      { between: 0 }
+    ),
   // Its engine running already: the window is brought forward, and the moved tab is sent there at once.
   moved_after_window_running: () => together({ running: true }, [profileWindow, moveTab], { between: 0, steps: [] }),
   // #1334: its window brought forward from the menus or the profile panel (its engine running), the profile then

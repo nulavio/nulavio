@@ -2940,6 +2940,62 @@ class VaultFolderTest(StorageCase):
         self.assertTrue(profiles.container(prof).gocryptfs_mounted())
         profiles.lock(prof)
 
+    def _foreign_volumes(self, prof: profile.Profile) -> dict[str, list[bytes]]:
+        """A gocryptfs volume at P that is not served from this profile's own P.vault/cipher: another encrypted folder's
+        alone, another profile's, a folder beside P.vault's, and another folder's volume over the profile's own."""
+        target, root = mount_field(prof.path), storage.Container(prof.path).root
+
+        def row(source: Path, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+            fields = b" rw,nosuid - fuse.gocryptfs " + mount_field(source) + b" rw"
+            return mount_id + b" " + parent + b" 0:98 / " + target + fields
+
+        elsewhere = self.tmp / "else where" / "cipher"
+        elsewhere.mkdir(parents=True, exist_ok=True)
+        return {
+            "another encrypted folder": [row(elsewhere)],
+            "another profile's": [row(root.with_name("other.vault") / "cipher")],
+            "a folder beside the cipher": [row(root / "cipher-copy")],
+            "another folder's over the profile's own": [self._gocryptfs_row(prof), row(elsewhere, b"41", b"40")],
+        }
+
+    def test_an_unlock_never_says_a_profile_with_another_folders_volume_at_its_folder_is_open(self):
+        # #801: the shortcut went by the mount table's type alone, so a gocryptfs volume of another encrypted folder
+        # mounted at P was taken for the profile's open volume: the unlock opened it and checked the record found
+        # there (here there is none, and main said `record-missing`), and with one that passed it said the profile was
+        # open, and the engine wrote there. Only the profile's own volume (its source is P.vault/cipher) is the open
+        # profile now; anything else is refused (`storage-failed`), left mounted and never opened.
+        prof, _ = self.encrypted_profile()
+        opened, real_open = [], os.open
+
+        def opening(path, flags, *args, **kwargs):
+            if os.fspath(path) == os.fspath(prof.path) and flags & os.O_DIRECTORY and not flags & os.O_PATH:
+                opened.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        for name, rows in self._foreign_volumes(prof).items():
+            opened.clear()
+            with (
+                self.subTest(name),
+                self._mount_table(*rows) as fusermount,
+                mock.patch.object(storage.os, "open", side_effect=opening),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.unlock(prof, password=PASSWORD)
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn("another encrypted folder", str(ctx.exception))
+            self.assertEqual((opened, fusermount), ([], []))
+            self.assertEqual(list(prof.path.iterdir()), [])
+            self.assertEqual(mode(prof.path), 0o500)
+            with self._mount_table(*rows):
+                self.assertFalse(storage.Container(prof.path).serves_own_volume())
+                self.assertIsNotNone(storage.Container(prof.path).own_volume_refusal())
+        with self._mount_table(self._gocryptfs_row(prof)):  # the profile's own volume is still the open profile
+            self.assertIsNone(storage.Container(prof.path).own_volume_refusal())
+        profiles.unlock(prof, password=PASSWORD).lock()  # nothing mounted: a fresh unlock, as before
+        self.assertTrue(profiles.container(prof).serves_own_volume())
+        profiles.lock(prof)
+        self.assertFalse(profiles.container(prof).mounted())
+
     def test_an_unlock_of_an_open_profile_checks_its_volumes_generation_as_a_fresh_unlock_does(self):
         # A volume whose generation check failed and that the clean-up could not unmount (another file system covered
         # it for a moment) stayed mounted; once the cover was gone, the next unlock took the shortcut and said the
@@ -3403,6 +3459,46 @@ class VaultFolderTest(StorageCase):
                         self.assertEqual(storage._migration_id(root), storage._migration_id(staging))
                         self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
 
+    def test_settling_an_interrupted_protection_leaves_another_folders_volume_at_the_profiles_folder(self):
+        # #801 (from #1017's review, round 3): the undo took a lone gocryptfs volume at P for the protection's by the
+        # mount table's type alone, so the user's volume of another encrypted folder, mounted at a new folder P after
+        # the stop, was unmounted and the profile put back there. Its source is read now: only a volume served from
+        # this profile's own P.vault/cipher is the protection's; another one is refused ("storage-failed") as another
+        # file system is, and left mounted, with the staged files, P and P.vault as they are.
+        calls = {
+            "the settling itself": lambda prof: storage.recover_interrupted(prof.path),
+            "nulavio run, the chooser": lambda prof: profiles.is_encrypted(prof),
+            "a lock request": lambda prof: profiles.lock(prof),
+            "the watcher": lambda prof: profiles.autolock(prof, grace=0, poll=0.01),
+        }
+        number = 0
+        for key_file in (False, True):
+            for call_name, call in calls.items():
+                number += 1
+                prof, staging = self._interrupted_protection(f"foreign-{number}", key_file=key_file)
+                root = storage.Container(prof.path).root
+                rows = self._foreign_volumes(prof)["another encrypted folder"]
+                with self.subTest(call_name, key_file=key_file), self._mount_table(*rows) as fusermount:
+                    with self.assertRaises(storage.StorageError) as ctx:
+                        call(prof)
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    self.assertIn("another encrypted folder", str(ctx.exception))
+                    self.assertNotIn("could not check", str(ctx.exception))  # its own words, not a failed look
+                    self.assertEqual(fusermount, [])
+                    self.assertEqual(storage.mountinfo_lines(), rows)
+                    self.assertEqual((staging / "bookmarks.txt").read_text(), MARKER)
+                    self.assertTrue(prof.path.is_dir())
+                    self.assertTrue(root.is_dir())
+                    self.assertEqual(storage._migration_id(root), storage._migration_id(staging))
+                    self.assertEqual(storage.Container(prof.path).vault_path.exists(), key_file)
+        # The protection's own volume, alone at P, is still unmounted and the profile put back.
+        prof, staging = self._interrupted_protection("own-volume", key_file=True)
+        with self._mount_table(self._gocryptfs_row(prof)) as fusermount:
+            self.assertEqual(storage.recover_interrupted(prof.path), "undone")
+            self.assertEqual(len(fusermount), 1)
+        self.assertEqual((prof.path / "bookmarks.txt").read_text(), MARKER)
+        self.assertFalse(staging.exists())
+
     def test_another_file_system_at_the_profiles_folder_is_refused_before_its_engine_lock_is_read(self):
         # #1043 review: with another file system at P (the user's bind mount of another open profile, say), P/lock is
         # that profile's engine's. Read first, it made the settling refuse with "in-use", which a lock request goes on
@@ -3635,13 +3731,20 @@ class VaultFolderTest(StorageCase):
         # #1121 review, round 2: a file there now reads the mount table for its label first, and a read that fails
         # there is not "storage-failed". What a lock request goes on past (UnsafeStaging, profiles.container's
         # `closing`) is still decided by _staged's strict read of the table at P, as on main: past it only when that
-        # read succeeds and finds nothing, or the protection's volume, at P. A failed read there, or another file
-        # system at P, is "storage-failed" (StorageError), which nothing goes on past.
+        # read succeeds and finds nothing, or the protection's volume, at P. A failed read there, another file
+        # system at P, or a lone volume of another encrypted folder there (by its source, #801), is "storage-failed"
+        # (StorageError), which nothing goes on past.
         prof, staging = self._interrupted_protection("staging-file-reads", key_file=True)
         shutil.rmtree(staging)
         staging.write_text("a file a sync tool left")
-        for at_p, refused in (("nothing", storage.UnsafeStaging), ("unreadable", None), ("another file system", None)):
-            rows = [self._sshfs_row(prof)] if at_p == "another file system" else []
+        at_ps = {
+            "nothing": ([], storage.UnsafeStaging),
+            "the protection's volume": ([self._gocryptfs_row(prof)], storage.UnsafeStaging),
+            "unreadable": ([], None),
+            "another file system": ([self._sshfs_row(prof)], None),
+            "another encrypted folder's volume": (self._foreign_volumes(prof)["another encrypted folder"], None),
+        }
+        for at_p, (rows, refused) in at_ps.items():
             strict_reads = []
 
             def first_fails(*, strict=False, rows=rows, at_p=at_p, strict_reads=strict_reads):
@@ -4041,7 +4144,8 @@ class OverlappingUnlockTest(StorageCase):
         seen = []
 
         def gocryptfs(container, args, password, *rest, **kwargs):
-            if container is box and args[-1:] == [str(box.mountpoint)]:  # the mount, not -init
+            # The mount, not -init: by box's folder, also through a Container of its own (profiles.unlock makes one).
+            if container.mountpoint == box.mountpoint and args[-1:] == [str(box.mountpoint)]:
                 call()
                 seen.append(mode(box.mountpoint))
             return real(container, args, password, *rest, **kwargs)
@@ -4072,6 +4176,99 @@ class OverlappingUnlockTest(StorageCase):
         self.assertTrue(box.mounted())
         box.unmount()
         self.assertEqual(mode(box.mountpoint), 0o500)
+
+    def test_a_status_and_a_lock_request_while_an_unlock_mounts_leave_the_folder_to_it(self):
+        # Between mount()'s fchmod to 0700 and its fchmod back to 0500: a `status` (profiles.container, so
+        # secure_if_locked()) and a lock request (profiles.lock, which finds nothing mounted yet) on the same profile.
+        # Neither makes the folder 0500 under fusermount, and the unlock still mounts (#792). A folder left writable
+        # afterwards, nothing mounted, is still made 0500 by the next request (V6).
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        answers = []
+
+        def calls() -> None:
+            storage.Container(box.mountpoint).secure_if_locked()
+            answers.append(profiles.status(prof)["locked"])
+            profiles.lock(prof)
+
+        seen = self.call_while_mounting(box, calls)
+        vault = profiles.unlock(prof, password=PASSWORD)
+        self.addCleanup(vault.lock)
+        self.assertEqual(seen, [0o700])
+        self.assertEqual(answers, [True])
+        self.assertTrue(box.mounted())
+        (prof.path / "prefs.js").write_text("inside")
+        profiles.lock(prof)
+        self.assertEqual(mode(prof.path), 0o500)
+        os.chmod(prof.path, 0o700)  # left writable, as by a crash between mount()'s fchmod and fusermount
+        self.assertTrue(profiles.status(prof)["locked"])
+        self.assertEqual(mode(prof.path), 0o500)
+
+    def test_an_unlock_that_fails_after_a_request_left_it_the_folder_leaves_the_folder_read_only(self):
+        # The request in the window leaves the folder writable to the unlock; an unlock whose fusermount then fails
+        # (here, raised at that moment) makes it 0500 again before it lets the state lock go: nothing is left
+        # writable for an engine started on the folder (V6, #792).
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+
+        def calls() -> None:
+            profiles.lock(prof)
+            self.assertEqual(mode(prof.path), 0o700)  # left to the unlock
+            raise storage.StorageError("storage-failed", "fusermount refused the mount")
+
+        self.call_while_mounting(box, calls)
+        with self.assertRaises(storage.StorageError) as ctx:
+            profiles.unlock(prof, password=PASSWORD)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertFalse(box.mounted())
+        self.assertEqual(mode(prof.path), 0o500)
+
+    def test_the_end_of_a_lock_request_while_an_unlock_mounts_leaves_the_folder_to_it(self):
+        # `nulavio vault lock` unmounts the open profile, and an unlock of it makes the bare folder writable for
+        # fusermount before the lock's last step, the end of its unmount, makes the folder 0500: that step finds the
+        # state lock held by the unlock and leaves the folder to it, and the unlock mounts (#792).
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.assertTrue(box.mounted())
+        unmounted, mounting = threading.Event(), threading.Event()
+        real = storage.Container._lock_bare_unless_busy
+        locker, failed = [], []
+
+        def lock_bare_unless_busy(container, *args, **kwargs):
+            if threading.get_ident() in locker and not unmounted.is_set():  # the end of the lock request's unmount
+                unmounted.set()
+                mounting.wait(20)
+            return real(container, *args, **kwargs)
+
+        def lock_request() -> None:
+            locker.append(threading.get_ident())
+            try:
+                profiles.lock(prof)
+            except BaseException as exc:  # reported by the assertion below
+                failed.append(f"{getattr(exc, 'code', type(exc).__name__)}: {exc}")
+
+        def in_the_window() -> None:
+            mounting.set()
+            request.join(30)  # the lock request ends here, with this unlock's state lock held
+
+        patcher = mock.patch.object(storage.Container, "_lock_bare_unless_busy", lock_bare_unless_busy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        seen = self.call_while_mounting(box, in_the_window)
+        request = threading.Thread(target=lock_request, daemon=True)
+        request.start()
+        self.assertTrue(unmounted.wait(30))
+        self.assertFalse(box.mounted())
+        vault = profiles.unlock(prof, password=PASSWORD)
+        self.addCleanup(vault.lock)
+        self.assertFalse(request.is_alive())
+        self.assertEqual(failed, [])
+        self.assertEqual(seen, [0o700])
+        self.assertTrue(box.mounted())
+        (prof.path / "prefs.js").write_text("inside")
+        profiles.lock(prof)
+        self.assertEqual(mode(prof.path), 0o500)
 
     def test_a_lock_under_the_state_lock_still_makes_the_folder_read_only(self):
         # The lock after an engine exits holds the state lock itself (profiles._unmount_unless_taken), and so does an

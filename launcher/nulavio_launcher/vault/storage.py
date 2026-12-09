@@ -159,9 +159,10 @@ def _staged_folder(staging: Path) -> bool:
 def _staged(path: Path, staging: Path) -> bool:
     """_staged_folder(), read before the migration lock is asked for and again under it (#1068 review, round 1): an
     entry that is not a protection's is refused even while another run holds the lock, or when the lock itself cannot
-    be taken. A refusal reads the mount table first, by its type field alone (_protection_volume, #1017): with another
-    file system at P it stays "storage-failed" (StorageError), which a lock request does not go on past (#1043 review),
-    as the undo refuses it; UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P.
+    be taken. A refusal reads the mount table first, by its type field and, for a lone volume, its source
+    (_protection_volume, #1017, #801): with another file system, or a volume of another encrypted folder, at P it stays
+    "storage-failed" (StorageError), which a lock request does not go on past (#1043 review), as the undo refuses it;
+    UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P.
     That read is strict (#1068 review, round 2): a mount table that cannot be read is "storage-failed" too
     (mount_check_failed), never taken for nothing at P. So is a P that is a link loop, on every Python (resolved_folder:
     UnresolvedFolder, #1109): never an exception the helper's answer does not read (a RuntimeError on Python 3.11 and
@@ -357,11 +358,34 @@ class Container:
         round 2). gocryptfs keeps the encrypted directory's path as given, so the parent may be named resolved too.
         Only the mount visible at P counts: one mounted over the volume there (SSHFS on top) has the volume's row as its
         parent, and that hidden row is not enough (round 3)."""
-        sources = {str(self.cipher), str(self.root.parent.resolve() / self.root.name / self.cipher.name)}
-        at_target = self._mounts_at_mountpoint()
+        return self._serves_own(self._mounts_at_mountpoint())
+
+    def _serves_own(self, at_target: list[tuple[bytes, bytes, bytes, bytes]]) -> bool:
+        """serves_own_volume() on rows already read from the mount table at P (_mounts_at_mountpoint)."""
         covered = {parent for _mount, parent, _type, _source in at_target}
         visible = [row for row in at_target if row[0] not in covered]
-        return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and unescape_mount_field(visible[-1][3]) in sources
+        return bool(visible) and visible[-1][2] == b"fuse.gocryptfs" and self._own_source(visible[-1][3])
+
+    def _own_source(self, source: bytes) -> bool:
+        """Whether a mount table's source field names this profile's own P.vault/cipher, as given or with its parent
+        resolved (gocryptfs keeps the encrypted directory's path as it was given). Nothing in P.vault is read."""
+        sources = {str(self.cipher), str(self.root.parent.resolve() / self.root.name / self.cipher.name)}
+        return unescape_mount_field(source) in sources
+
+    def own_volume_refusal(self) -> str | None:
+        """From one read of the mount table: None when what is mounted at P is this profile's own volume (gocryptfs
+        alone at P, the mount visible there served from this profile's own P.vault/cipher, as serves_own_volume()
+        reads it), and otherwise why it is not. Another file system there, alone, over or under a volume, or nothing
+        any more, is never the open profile (#984); neither is a gocryptfs volume of another encrypted folder mounted
+        at P, which the type field alone took for it (#801): an unlock would have said the profile was open and the
+        engine written there."""
+        rows = self._mounts_at_mountpoint()
+        kinds = [kind for _mount, _parent, kind, _source in rows]
+        if not kinds or any(kind != b"fuse.gocryptfs" for kind in kinds):
+            return "another file system is mounted at the profile's folder"
+        if not self._serves_own(rows):
+            return "a volume of another encrypted folder is mounted at the profile's folder"
+        return None
 
     def gocryptfs_mounted(self, *, strict: bool = False) -> bool:
         """Whether a gocryptfs volume is mounted at the profile's directory, visible there or covered by another file
@@ -396,10 +420,11 @@ class Container:
         self, *, strict_table: bool = False, strict_path: bool = False
     ) -> list[tuple[bytes, bytes, bytes, bytes]]:
         """The mount table's rows at the profile's directory: (mount id, parent id, type, source), in its order. The
-        source is the table's field as it is, neither unescaped nor decoded: only serves_own_volume() compares it, and
-        gocryptfs_mounted() reads the type alone (#996 review, round 3). `strict_table`: a mount table that cannot be
-        read raises; `strict_path`: so does a directory that cannot be resolved (mount_kinds()). A link loop at the
-        directory raises UnresolvedFolder either way (resolved_folder, #1109)."""
+        source is the table's field as it is, neither unescaped nor decoded: only _own_source() compares it (for
+        serves_own_volume(), an unlock of the open profile and the undo of a protection, #801), and gocryptfs_mounted()
+        reads the type alone (#996 review, round 3). `strict_table`: a mount table that cannot be read raises;
+        `strict_path`: so does a directory that cannot be resolved (mount_kinds()). A link loop at the directory raises
+        UnresolvedFolder either way (resolved_folder, #1109)."""
         target = str(resolved_folder(self.mountpoint, strict=strict_path))
         at_target = []
         for line in mountinfo_lines(strict=strict_table):
@@ -672,34 +697,38 @@ class Container:
             return True
 
     def _already_open(self, vault: Vault) -> None:
-        """Under the state lock, with something mounted at P: go on only when it is a gocryptfs volume alone, and only
-        after the same generation check a fresh unlock makes (#984). Another file system there (SSHFS, alone or over
-        or under a volume) is refused and left alone: it is not the profile's volume, and its files are not read as
-        the volume's record. A volume whose check fails is refused too, and unmounted as a fresh unlock unmounts one,
-        but never detached: an engine that has files open in it keeps them, and the volume stays mounted then (an
-        unlock in an earlier version may have left a refused volume mounted under a cover, U-T21). `new_volume` is
-        never assumed here: a volume mounted by another request had its record written by that request.
+        """Under the state lock, with something mounted at P: go on only when it is this profile's own gocryptfs volume
+        alone, served from its own P.vault/cipher (own_volume_refusal: another encrypted folder's volume there is
+        refused as another file system is, #801), and only after the same generation check a fresh unlock makes
+        (#984). Another file system there (SSHFS, alone or over or under a volume) is refused and left alone: it is
+        not the profile's volume, and its files are not read as the volume's record. A volume whose check fails is
+        refused too, and unmounted as a fresh unlock unmounts one, but never detached: an engine that has files open
+        in it keeps them, and the volume stays mounted then (an unlock in an earlier version may have left a refused
+        volume mounted under a cover, U-T21). `new_volume` is never assumed here: a volume mounted by another request
+        had its record written by that request.
 
         The handle on P is taken before the mount table is read (#1011 review): a file system mounted over the
         volume before the handle is seen and refused, and one mounted after it is not what the handle reaches, so
         the check reads and writes the record in the volume or not at all. A volume whose folder cannot be opened
-        is not checked, so it is refused, and unmounted when gocryptfs alone is at P (#1011 review, round 2). The table
+        is not checked, so it is refused, and unmounted when the profile's own volume alone is at P (#1011 review,
+        round 2; its source too since #801). The table
         is read once before the handle too: another file system already at P is refused without opening it, so a FUSE
-        mount whose directory open never answers does not hold the state lock (round 3)."""
-        gocryptfs, other = self.mount_kinds()
-        if other or not gocryptfs:
-            raise StorageError("storage-failed", "another file system is mounted at the profile's folder")
+        mount whose directory open never answers does not hold the state lock (round 3). Another encrypted folder's
+        volume is refused and left mounted like another file system: it is not the profile's to unmount (#801)."""
+        refusal = self.own_volume_refusal()
+        if refusal:
+            raise StorageError("storage-failed", refusal)
         try:
             volume = os.open(self.mountpoint, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError as exc:
-            if self.mount_kinds() == (True, False):
+            if self.own_volume_refusal() is None:
                 with contextlib.suppress(StorageError, subprocess.SubprocessError, OSError):
                     self.unmount(wait=2.0)
             raise StorageError("storage-failed", type(exc).__name__) from None
         try:
-            gocryptfs, other = self.mount_kinds()
-            if other or not gocryptfs:
-                raise StorageError("storage-failed", "another file system is mounted at the profile's folder")
+            refusal = self.own_volume_refusal()
+            if refusal:
+                raise StorageError("storage-failed", refusal)
             self._refuse_changed(vault)
         except BaseException:
             os.close(volume)
@@ -971,8 +1000,8 @@ class Container:
         every read of it is: a larger one vouches for nothing, and is never read whole, which could end `nulavio vault
         status` for every profile with a MemoryError (round 3)."""
 
-        def own_volume() -> bool:
-            return self.mount_kinds() == (True, False) and self.serves_own_volume()
+        def own_volume() -> bool:  # one read of the mount table for both (#801)
+            return self.own_volume_refusal() is None
 
         if not own_volume():
             return False
@@ -1401,13 +1430,21 @@ def _finish_migration(staging: Path, root: Path) -> None:
 
 
 def _protection_volume(container: Container, *, strict: bool = False) -> bool:
-    """Whether a gocryptfs volume alone is mounted at P, which the undo takes for the protection's (#1003); False with
-    nothing there. Another file system at P, or a second volume over the first, refuses ("storage-failed"): see _undo.
-    `strict` (_staged): a mount table that cannot be read raises its OSError instead of reading as nothing at P."""
-    kinds = [kind for _mount, _parent, kind, _source in container._mounts_at_mountpoint(strict_table=strict)]
+    """Whether a gocryptfs volume alone is mounted at P from this profile's own P.vault/cipher, which the undo takes
+    for the protection's (#1003); False with nothing there. Another file system at P, a second volume over the first,
+    or a lone volume of another encrypted folder (its source is not P.vault/cipher, #801) refuses ("storage-failed"):
+    see _undo. `strict` (_staged): a mount table that cannot be read raises its OSError instead of reading as nothing
+    at P."""
+    rows = container._mounts_at_mountpoint(strict_table=strict)
+    kinds = [kind for _mount, _parent, kind, _source in rows]
     if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
         raise StorageError(
             "storage-failed", "another file system is mounted at the profile's folder: the interrupted protection is not undone"
+        )
+    if rows and not container._own_source(rows[0][3]):
+        raise StorageError(
+            "storage-failed",
+            "a volume of another encrypted folder is mounted at the profile's folder: the interrupted protection is not undone",
         )
     return bool(kinds)
 
@@ -1415,14 +1452,14 @@ def _protection_volume(container: Container, *, strict: bool = False) -> bool:
 def _undo(path: Path, staging: Path) -> None:
     """Put the profile back from staging: the new volume unmounted, P.vault and P removed, staging renamed to P.
 
-    Only a gocryptfs volume alone at P is unmounted, by the mount table's type field alone (#1003): it is taken for
-    the one the protection mounted there, and its source is not read, so a lone gocryptfs volume of another
-    encrypted folder mounted at P after the stop is unmounted too, as on main (telling them apart by source: #801).
-    Another file system at P (the user's SSHFS mounted at a new folder P after the stop,
-    alone or over a volume), or a second gocryptfs volume over the first (round 2), is not the protection's to
-    unmount: the profile cannot be put back while P is taken, so this refuses ("storage-failed") and leaves those
-    mounts, P, P.vault and the staged files as they are. Unmounting the top one of two would leave P's clean-up
-    deleting files through the one under it."""
+    Only a gocryptfs volume alone at P is unmounted (#1003), and only when its source is this profile's own
+    P.vault/cipher (#801): it is taken for the one the protection mounted there. A lone gocryptfs volume of another
+    encrypted folder mounted at P after the stop (unmounted too on main, and by the type field alone after #1003) is
+    refused ("storage-failed") and left mounted, as another file system is. Another file system at P (the user's
+    SSHFS mounted at a new folder P after the stop, alone or over a volume), or a second gocryptfs volume over the
+    first (round 2), is not the protection's to unmount: the profile cannot be put back while P is taken, so this
+    refuses ("storage-failed") and leaves those mounts, P, P.vault and the staged files as they are. Unmounting the top
+    one of two would leave P's clean-up deleting files through the one under it."""
     container = Container(path)
     if _protection_volume(container):  # one read of the mount table for the check and the unmount (#1011 review)
         container.unmount(lazy_after=True)
