@@ -329,6 +329,111 @@ console.log(JSON.stringify(out));
 """
 )
 
+# #985: the page's startup on its own refresh(), cut from newtab.js with the settings it reads (all on, one of them
+# answered when a case says), then what the startup does once refresh() ends: the summary, the ready mark and the
+# welcome's choice of rows (the filter's row only while its line says "active"). uBlock Origin is enabled while the new
+# tab reads its facts, then disabled from another window: the enable event's reading ends first and shows "active", the
+# disable event's is pending. Every timer the startup sets is kept, to fire the bound on the wait by hand.
+STARTUP = (
+    SETUP
+    + r"""
+lists['[data-fact="filter"]'] = [];
+const off = { enabled: false, version: "1.77.4" };
+const timers = [];
+const startupPage = slowTracking => {
+  let trackingAnswer;
+  const tracking = slowTracking ? new Promise(r => (trackingAnswer = r)) : Promise.resolve("always");
+  const on = value => ({ get: async () => ({ value: await value }) });
+  const browser = { privacy: { websites: { trackingProtectionMode: on(tracking) },
+    network: { httpsOnlyMode: on("always"), globalPrivacyControl: on(true) }, services: { passwordSavingEnabled: on(true) } } };
+  const other = { https: el("…", "HTTPS-Only"), passwords: el("…", "Passwords") };
+  const fact = sel => /data-status="(\w+)"/.exec(sel)[1];
+  const doc = { ...document, querySelector: sel => rows[fact(sel)] ?? other[fact(sel)] };
+  const code = [cut("function show(", "async function extension("), cut("let filterAgain", "// A tab opened before"),
+    cut("async function refresh(", "/* One line of facts"), cut("let warned", '// "Você está em')].join("\n");
+  const made = new Function("document", "t", "extension", "filtering", "setTimeout", "UBLOCK_ID", "browser", "PROVIDERS",
+    `${code}\nreturn { refresh, readFilter, summarise, factsRead: () => { factsRead = true; } };`)(
+    doc, (key, args = []) => [key, ...args].join(" "), extension, filtering, (f, ms) => timers.push({ f, ms }),
+    "uBlock0@raymondhill.net", browser, []);
+  return { ...made, answerTracking: () => trackingAnswer("always") };
+};
+// The startup once refresh() ends: the summary, then the welcome lists the filter's row only from an "active" line.
+const started = (tab, refreshed) => refreshed.then(() => {
+  tab.factsRead();
+  tab.summarise();
+  return { ...state(), welcome_lists_filter: rows.filter.dataset.level === "ok" };
+});
+const watch = promise => { const seen = { ended: false }; promise.then(() => (seen.ended = true)); return seen; };
+// A new tab for the next case: no line, summary or status line shown yet.
+const newTab = slowTracking => {
+  for (const row of Object.values(rows)) { row.textContent = "…"; delete row.dataset.level; }
+  for (const id of ["filter-now", "firstrun-welcome-filter-now", "firstrun-filter-now", "here-summary"]) {
+    byId[id].textContent = "";
+  }
+  byId["here-details"].open = false;
+  return startupPage(slowTracking);
+};
+
+// The issue's order: the page's reading starts, the enable event's ends first, the disable event's is still pending
+// when the page's reading ends (and is dropped).
+let tab = newTab(false);
+let refreshed = tab.refresh();
+let ended = watch(refreshed);
+let atStartup = started(tab, refreshed);
+const answerPage = pending.shift();
+let reading = tab.readFilter(true); // management.onEnabled
+pending.shift()({ ublock, ready: true });
+await reading;
+out.startup_enabled = state();
+const disabled = tab.readFilter(true); // management.onDisabled, from another window
+const answerDisabled = pending.shift();
+answerPage({ ublock, ready: true }); // sampled before the disable
+await settle();
+out.startup_page_dropped = { ...state(), ended: ended.ended };
+answerDisabled({ ublock: off, ready: true });
+await disabled;
+out.startup = await atStartup;
+
+// The page's reading ends first and shows "active"; the disable event comes while another fact is still being read.
+tab = newTab(true);
+refreshed = tab.refresh();
+ended = watch(refreshed);
+atStartup = started(tab, refreshed);
+pending.shift()({ ublock, ready: true });
+await settle();
+const late = tab.readFilter(true); // management.onDisabled
+const answerLate = pending.shift();
+tab.answerTracking(); // the last fact is read
+await settle();
+out.startup_late_waiting = { ...state(), ended: ended.ended };
+answerLate({ ublock: off, ready: true });
+await late;
+out.startup_late = await atStartup;
+
+// A disable reading whose answer never comes holds the startup only until its bound fires, and only once: the startup
+// waits again later (once every fact is read, the welcome, its passwords step), and does not wait for it again.
+timers.length = 0;
+tab = newTab(true);
+refreshed = tab.refresh();
+ended = watch(refreshed);
+pending.shift()({ ublock, ready: true });
+await settle();
+tab.readFilter(true); // management.onDisabled
+pending.shift(); // its answer never comes
+tab.answerTracking();
+await settle();
+out.startup_stuck = { ended: ended.ended, bounds: timers.map(timer => timer.ms) };
+for (const timer of timers) timer.f();
+await settle();
+out.startup_stuck_bound = { ended: ended.ended };
+const again = watch(tab.refresh());
+pending.shift()({ ublock, ready: true });
+await settle();
+out.startup_stuck_again = { ended: again.ended, bounds: timers.length };
+console.log(JSON.stringify(out));
+"""
+)
+
 
 def icon(flavour: str) -> dict:
     return {size: f"{BASE}icon_{size}{flavour}.png" for size in ("16", "32", "64")}
@@ -419,7 +524,7 @@ class FilterLineBehaviourTest(unittest.TestCase):
     def setUpClass(cls):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
         cls.out = {}
-        for script in (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY):
+        for script in (PAGE, EARLY, EVENT, EVENT_FIRST, NO_ROW, LATE, DRAWN, NO_POLICY, STARTUP):
             done = subprocess.run(["node", "--input-type=module", "-e", script, newtab],
                                   capture_output=True, text=True, timeout=60, check=True)  # fmt: skip
             cls.out.update(json.loads(done.stdout))
@@ -549,6 +654,40 @@ class FilterLineBehaviourTest(unittest.TestCase):
         self.assertEqual(shown["summary"], "protectionsAttention Content filter")
         self.assertTrue(shown["open"])
 
+    def test_the_startup_waits_for_a_pending_event_reading(self):
+        # #985: the enable event's reading showed "active"; the disable event's is pending when the page's reading
+        # ends. refresh() (so the summary, the ready mark and the welcome's rows) waits for it.
+        self.assertEqual(self.out["startup_enabled"]["line"], "filterActive 1.77.4")
+        dropped = self.out["startup_page_dropped"]
+        self.assertEqual(dropped["line"], "filterActive 1.77.4", "the page's own reading was dropped")
+        self.assertFalse(dropped["ended"], "refresh() ended while the disable event's reading was pending")
+        self.assertEqual(dropped["summary"], "", "no summary from the line the pending reading replaces")
+        startup = self.out["startup"]
+        self.assertEqual(startup["line"], "filterDisabled")
+        self.assertNotEqual(startup["summary"], "protectionsOn")
+        self.assertEqual(startup["summary"], "protectionsAttention Content filter")
+        self.assertFalse(startup["welcome_lists_filter"], "the welcome lists no filter row from the line before")
+        self.assertTrue(startup["open"])
+
+    def test_the_startup_checks_again_after_the_other_facts(self):
+        # #985: the disable event comes after the page's reading has shown "active", while another fact is read.
+        waiting = self.out["startup_late_waiting"]
+        self.assertEqual(waiting["line"], "filterActive 1.77.4")
+        self.assertFalse(waiting["ended"], "refresh() ended with the disable event's reading pending")
+        self.assertEqual(waiting["summary"], "")
+        late = self.out["startup_late"]
+        self.assertEqual(late["summary"], "protectionsAttention Content filter")
+        self.assertFalse(late["welcome_lists_filter"])
+
+    def test_the_startup_wait_for_an_event_reading_is_bounded(self):
+        stuck = self.out["startup_stuck"]
+        self.assertFalse(stuck["ended"], "the wait holds while the reading is pending")
+        self.assertEqual(stuck["bounds"], [1000], "one bound for the whole wait")
+        self.assertTrue(self.out["startup_stuck_bound"]["ended"], "a reading that never answers does not hold the startup")
+        again = self.out["startup_stuck_again"]
+        self.assertTrue(again["ended"], "a reading the startup gave up on is not waited for again")
+        self.assertEqual(again["bounds"], 1, "no second bound for the same reading")
+
     def test_a_welcome_without_the_filter_row_does_not_say_its_change(self):
         no_row = self.out["no_row"]
         self.assertEqual(no_row["line"], "filterActive 1.77.4")
@@ -586,6 +725,17 @@ class FilterLineTest(unittest.TestCase):
             self.assertIn(f'"{event}"', listen)
         self.assertIn("info?.id === UBLOCK_ID", listen)
         self.assertIn("readFilter(true)", listen, "an add-on event drops the readings that started before it (#945)")
+
+    def test_the_startup_and_the_welcome_wait_for_the_filter_line(self):
+        # #985: after every fact is read (the DNS too) the startup waits again before the summary; the welcome lists
+        # its rows right after waiting, with nothing awaited in between.
+        newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")
+        facts = newtab.split("const facts = Promise.allSettled([refresh(), showDns()])")[1].split("\n});\n")[0]
+        self.assertLess(facts.index("await filterSettled();"), facts.index("factsRead = true;"))
+        welcome = newtab.split("async function firstRun()")[1].split('getElementById("firstrun-facts").replaceChildren(')[0]
+        self.assertEqual(welcome.rsplit("await ", 1)[1].split("(")[0], "filterSettled")
+        refresh = newtab.split("async function refresh()")[1].split("\n}\n")[0]
+        self.assertTrue(refresh.rstrip().endswith("await filterSettled();"), "refresh() ends once the line is settled")
 
     def test_the_welcome_row_names_its_fact(self):
         newtab = (SHELL / "newtab" / "newtab.js").read_text(encoding="utf-8")

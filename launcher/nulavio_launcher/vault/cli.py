@@ -750,7 +750,11 @@ def api_request(request: dict) -> dict:
             try:
                 spawn_autolock(prof)
             except OSError:
-                profiles.lock(prof)  # no watcher would lock it again: fail closed (audit V7)
+                # No watcher would lock it again: fail closed (audit V7), when this unlock mounted the volume. One
+                # that found it open answers the error and leaves it open: locking it would undo the unlock that
+                # opened it, which keeps the watcher it started, if any (#793, #802).
+                if not vault.found_open:
+                    profiles.lock(prof)
                 raise
         return {"unlocked": True, **({"recovery_code": vault.settled} if vault.settled else {}),
                 **({"warning": vault.settle_warning} if vault.settle_warning else {})}  # fmt: skip

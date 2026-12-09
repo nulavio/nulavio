@@ -1530,6 +1530,10 @@ class LastTabCloseTest(unittest.TestCase):
 # `beforeQuery` runs once, as a count starts, and `afterQuery` once, right after one. A window left with no visible
 # tab closes, whether its last one was removed or dragged out. The module is read as a data: address, which is always a module,
 # so a node that does not tell a .js file's kind by its syntax runs it too.
+# Tab events (#1394) travel as the engine's do, on one ordered channel with the answers: an event for a change made
+# before a call's answer was read reaches the listeners before that answer; one for a change made after it comes
+# a turn later, after the closer has acted on the answer. `startLoading` starts a navigation whose address has not
+# changed yet; `reorder` moves a tab within its window.
 TAB_CLOSER = r"""
 const { readFileSync } = await import("node:fs");
 const source = readFileSync(process.argv[1], "utf8");
@@ -1544,8 +1548,21 @@ function world(windows) {
   const closed = [];
   const hold = new Map();
   const fail = new Set();
-  const w = { closed, hold, fail, beforeQuery: null, afterQuery: null, asCounted: null, afterCreate: null };
+  const w = { closed, hold, fail, beforeQuery: null, afterQuery: null, asCounted: null, afterCreate: null, looks: 0 };
   let next = 100;
+  const listeners = {};
+  const outbox = [];
+  const flush = () => {
+    for (const [name, args] of outbox.splice(0)) {
+      for (const listener of [...(listeners[name] ?? [])]) listener(...args);
+    }
+  };
+  const emit = (name, ...args) => { outbox.push([name, args]); setImmediate(flush); };
+  const event = name => ({
+    addListener(listener) { (listeners[name] ??= new Set()).add(listener); },
+    removeListener(listener) { listeners[name]?.delete(listener); },
+  });
+  w.listening = () => Object.values(listeners).reduce((n, set) => n + set.size, 0);
   const find = id => {
     for (const [windowId, list] of state) {
       const tab = list.find(t => t.id === id);
@@ -1554,13 +1571,17 @@ function world(windows) {
     throw new Error(`no tab ${id}`);
   };
   w.tabs = {
-    async get(id) { await later(); const f = find(id); return { id, windowId: f.windowId, url: f.tab.url }; },
+    onUpdated: event("onUpdated"), onAttached: event("onAttached"), onDetached: event("onDetached"),
+    onMoved: event("onMoved"), onRemoved: event("onRemoved"),
+    async get(id) { await later(); flush(); const f = find(id); return { id, windowId: f.windowId, url: f.tab.url }; },
     async query({ windowId, hidden }) {
       const first = w.beforeQuery;
       w.beforeQuery = null;
       first?.();
       await later();
+      w.looks++;
       w.asCounted?.(); // not cleared: lands after a tabs.get issued with this query has read, before this reads
+      flush();
       const found = (state.get(windowId) ?? [])
         .filter(t => hidden === undefined || Boolean(t.hidden) === hidden)
         .map(t => ({ id: t.id, windowId, url: t.url, hidden: Boolean(t.hidden) }));
@@ -1571,6 +1592,7 @@ function world(windows) {
     },
     async create({ windowId }) {
       await later();
+      flush();
       const list = state.get(windowId);
       if (!list) throw new Error(`no window ${windowId}`);
       const tab = { id: next++, url: "new", fresh: true };
@@ -1582,8 +1604,10 @@ function world(windows) {
       await later();
       await hold.get(id);
       if (fail.delete(id)) throw new Error("the engine refused");
+      flush();
       const { windowId, list, tab } = find(id);
       list.splice(list.indexOf(tab), 1);
+      emit("onRemoved", id, { windowId, isWindowClosing: false });
       emptied(windowId, list);
     },
   };
@@ -1593,12 +1617,35 @@ function world(windows) {
   };
   w.move = (id, to) => {
     const { windowId, list, tab } = find(id);
-    list.splice(list.indexOf(tab), 1);
+    const oldPosition = list.indexOf(tab);
+    list.splice(oldPosition, 1);
+    emit("onDetached", id, { oldWindowId: windowId, oldPosition });
     state.get(to).push(tab);
+    emit("onAttached", id, { newWindowId: to, newPosition: state.get(to).length - 1 });
     emptied(windowId, list);
   };
-  w.drop = id => { const { list, tab } = find(id); list.splice(list.indexOf(tab), 1); }; // the person closes it
-  w.navigate = (id, url) => { find(id).tab.url = url; };
+  w.drop = id => { // the person closes it
+    const { windowId, list, tab } = find(id);
+    list.splice(list.indexOf(tab), 1);
+    emit("onRemoved", id, { windowId, isWindowClosing: false });
+  };
+  const info = (id, windowId, tab) => ({ id, windowId, url: tab.url, hidden: Boolean(tab.hidden) });
+  w.navigate = (id, url) => {
+    const { windowId, tab } = find(id);
+    tab.url = url;
+    emit("onUpdated", id, { status: "loading", url }, info(id, windowId, tab));
+  };
+  w.startLoading = id => {
+    const { windowId, tab } = find(id);
+    emit("onUpdated", id, { status: "loading" }, info(id, windowId, tab));
+  };
+  w.reorder = id => {
+    const { windowId, list, tab } = find(id);
+    const fromIndex = list.indexOf(tab);
+    list.splice(fromIndex, 1);
+    list.unshift(tab);
+    emit("onMoved", id, { windowId, fromIndex, toIndex: 0 });
+  };
   return w;
 }
 
@@ -1747,6 +1794,56 @@ const out = {};
   const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
   out.refusedAfterReplacement = { answer, closed: w.closed, one: w.tabsOf(1) };
 }
+{ // #1394: a navigation started in the tab before the last count, its address not changed yet: never removed.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  let looks = 0;
+  w.asCounted = () => { if (++looks === 2) w.startLoading(1); };
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.loadingAsCounted = { left, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
+{ // #1394: a navigation started while the close waited behind the one before it in its window: never removed.
+  const w = world({ 1: [{ id: 1 }, { id: 2 }, { id: 3 }] });
+  let release;
+  w.hold.set(1, new Promise(resolve => (release = resolve)));
+  const close = tabCloser(w.tabs);
+  const first = close(1, page(1));
+  await pause(20);
+  const second = close(2, page(2));
+  await pause(20);
+  w.startLoading(2);
+  release();
+  await first;
+  const left = await second.then(() => "removed", e => String(e.message));
+  out.loadingWhileQueued = { left, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
+{ // #1394: alone in its window, a navigation starts right after the closer opened a new tab for it: the tab stays,
+  // and the new tab goes again.
+  const w = world({ 1: [{ id: 1 }] });
+  w.afterCreate = () => w.startLoading(1);
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.loadingAfterReplacement = { left, closed: w.closed, one: w.tabsOf(1) };
+}
+{ // #1394: dragged within its tab strip as it was counted: looked at once more before it is removed.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  let looks = 0;
+  w.asCounted = () => { if (++looks === 2) w.reorder(1); };
+  const answer = await tabCloser(w.tabs)(1, page(1));
+  out.reorderedAsCounted = { answer, looks: w.looks, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
+{ // #1394: the engine reports the window changing as the new tab is counted to be closed again: it stays.
+  const w = world({ 1: [{ id: 1 }] });
+  w.afterCreate = () => w.navigate(1, "https://work.example/");
+  let looks = 0;
+  w.asCounted = () => { if (++looks === 3) w.reorder(1); }; // the third count is takeBack's
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.changedAsTakenBack = { left, looks: w.looks, closed: w.closed, one: w.tabsOf(1) };
+}
+{ // #1394: a tab moved again as every count is taken: the close is refused, and the tab stays.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  w.asCounted = () => w.reorder(1);
+  const answer = await tabCloser(w.tabs)(1, page(1)).then(String, e => String(e.message));
+  out.keptChanging = { answer, looks: w.looks, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
 console.log(JSON.stringify(out));
 """
 
@@ -1829,6 +1926,35 @@ class TabCloserTest(unittest.TestCase):
     def test_a_new_tab_stays_once_the_removal_was_sent(self):
         expected = {"answer": "the engine refused", "closed": [], "one": [1, "new"]}
         self.assertEqual(self.out["refusedAfterReplacement"], expected)
+
+    def test_a_tab_whose_navigation_has_started_is_never_removed(self):
+        # #1394: the engine reports the load before the address changes, which no count can see yet.
+        left = "the page that asked left its tab"
+        self.assertEqual(self.out["loadingAsCounted"], {"left": left, "closed": [], "one": [1, 3], "listening": 0})
+        self.assertEqual(self.out["loadingWhileQueued"], {"left": left, "closed": [], "one": [2, 3], "listening": 0})
+        self.assertEqual(self.out["loadingAfterReplacement"], {"left": left, "closed": [], "one": [1]})
+
+    def test_a_tab_moved_as_it_was_counted_is_counted_again_before_it_is_removed(self):
+        # #1394: two counts to decide, and one more because the engine reported the move before the second answer.
+        expected = {"answer": True, "looks": 3, "closed": [], "one": [3], "listening": 0}
+        self.assertEqual(self.out["reorderedAsCounted"], expected)
+
+    def test_a_new_tab_is_left_open_when_the_window_changed_as_it_was_counted(self):
+        # #1394: the takeBack count (the third) came with a reported change, so the new tab is not closed again.
+        left = "the page that asked left its tab"
+        expected = {"left": left, "looks": 3, "closed": [], "one": [1, "new"]}
+        self.assertEqual(self.out["changedAsTakenBack"], expected)
+
+    def test_a_window_that_keeps_changing_refuses_the_close(self):
+        # #1394: two counts, then three more after reported changes (AGAIN), then refused with the tab kept.
+        expected = {
+            "answer": "the window kept changing while the tab closed",
+            "looks": 5,
+            "closed": [],
+            "one": [1, 3],
+            "listening": 0,
+        }
+        self.assertEqual(self.out["keptChanging"], expected)
 
 
 class PasswordsTest(unittest.TestCase):
