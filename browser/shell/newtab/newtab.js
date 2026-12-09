@@ -120,8 +120,9 @@ function notePrivate() {
    not said (SPA-23). The first run's welcome and "Tudo pronto" have their own status lines: the details' card is
    hidden meanwhile; the welcome says it only when it lists the filter's row. A reading for an add-on event (`newer`)
    drops every reading that started before it, also one that ends first: that one may have seen uBlock Origin before
-   it was disabled or removed (#945). A dropped reading ends only once a line is shown, so the page's own reading
-   (refresh(), then the summary, the ready mark and the welcome) never ends with the line unread (#977). The newest
+   it was disabled or removed (#945). A dropped reading ends once a line is shown, so the page's own reading
+   (refresh(), then the summary, the ready mark and the welcome) waits for the line (#977), for at most FILTER_WAIT
+   as filterSettled() does: an event's reading that never answers does not hold them (#1422). The newest
    event's reading is `eventReading` until its answer comes: the line it is about to show replaces the one shown now,
    so the page's startup waits for it (filterSettled(), #985). */
 let factsRead = false;
@@ -144,7 +145,12 @@ async function readFilter(newer = false) {
     eventReading = null;
   }
   if (read < filterShown) {
-    return firstLine;
+    // The page's own reading, dropped before any line was shown: wait for the one the newest event's reading shows,
+    // for as long as filterSettled() waits for it (FILTER_WAIT), then go on without it; that reading still shows it
+    // when it ends (#1422). Nobody waits for an event's dropped reading, so it starts no bound: one it started would
+    // count from its own drop and end the page's wait early. Once a line is shown there is nothing to wait for.
+    const unread = !newer && !document.querySelector('[data-status="filter"]').dataset.level;
+    return unread ? Promise.race([firstLine, filterSettled()]) : firstLine;
   }
   filterShown = read;
   const line = document.querySelector('[data-status="filter"]');

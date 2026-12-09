@@ -81,21 +81,11 @@ class WindowTitleTest(unittest.TestCase):
 
     def test_03_a_private_window_follows_the_same_switch(self):
         self.set(True)
-        handles = set(self.m.window_handles())
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, timeout=20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        # The new window is ready for a navigation once this returns: its delayed start-up has run and its first page
+        # has loaded; a navigation sent before that can be replaced by the window's own first page (#1364, #1418).
+        harness.open_private_window(self.m)
         try:
-            # The new window is ready for a navigation once its delayed start-up has run and its first page has
-            # loaded; a navigation sent before that can be replaced by the window's own first page.
-            ready = (
-                "return Boolean(window.gBrowserInit && gBrowserInit.delayedStartupFinished)"
-                " && gBrowser.selectedBrowser.currentURI?.spec === 'about:privatebrowsing'"
-                " && !gBrowser.selectedBrowser.webProgress.isLoadingDocument;"
-            )
-            self.assertTrue(harness.wait_until(lambda: self.m.chrome(ready), 20), "the private window never started")
             self.m.navigate(self.server.url("/page/Privada-secreta"))
             page = "return [document.title, location.href];"
             self.assertTrue(harness.wait_until(lambda: self.m.execute(page)[0] == "Privada-secreta", 10), self.m.execute(page))

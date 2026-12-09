@@ -495,6 +495,16 @@ class OneStartInFlightTest(unittest.TestCase):
                 self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
         self.assertEqual(self.cases["switch_while_starting"]["answers"][1], {"action": "launched"})
 
+    def test_a_start_begun_while_a_launch_checks_the_profile_is_not_started_again(self):
+        """#1106: routing's launch reads the lock state again after nothing answered and before it starts an engine
+        (sendOrStart's beforeStart). A tab moved to the profile meanwhile starts it: once its check is done, routing's
+        launch waits for that engine and is sent there, rather than start a second one."""
+        case = self.cases["checked_while_moved_starts"]
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *self.MOVED]], case)
+        self.assertEqual([s["args"] for s in case["sent"]], [["--checked"]], case)
+        self.assertEqual(case["answers"], ["delivered", "launched"], case)
+        self.assertEqual((case["started_at"], case["launched"], case["logged"]), ([1, 1], 0, []), case)
+
     def test_an_engine_that_never_answers_holds_the_next_launch_until_the_deadline_only(self):
         case = self.cases["moved_twice_never_answers"]
         self.assertEqual(case["started_at"], [1, 1, 2], case)  # after 14 s still one; after the 15 s deadline, two
