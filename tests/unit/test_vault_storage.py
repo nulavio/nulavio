@@ -2776,6 +2776,30 @@ class VaultFolderTest(StorageCase):
                 self.assertEqual(json.loads(done.stdout), {"error": "storage-failed"}, done.stderr)
             self.assertEqual(os.path.lexists(staging), beside == "a file")
 
+    def test_the_look_for_a_profiles_own_volume_meets_a_link_loop_at_its_folder_as_storage_failed(self):
+        # #1372, the audit of the resolves of P: serves_own_volume() resolves P.vault's parent itself, which is P's
+        # parent and not P, and looks for P through _mounts_at_mountpoint(), that is resolved_folder(). A link loop at P
+        # is UnresolvedFolder there on every Python (3.11 and 3.12 faked in the "py312" shape), never "not served".
+        prof, _ = self.encrypted_profile()
+        os.chmod(prof.path, 0o700)
+        prof.path.rmdir()
+        prof.path.symlink_to(prof.path.name)  # P -> P
+        real_resolve = Path.resolve
+
+        def resolve(target, *args, **kwargs):  # as Python 3.11 and 3.12, strictly or not
+            if target == prof.path or prof.path in target.parents:
+                raise RuntimeError(f"Symlink loop from {str(target)!r}")
+            return real_resolve(target, *args, **kwargs)
+
+        for shape in ("host", "py312"):
+            with self.subTest(shape=shape):
+                patch = mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve)
+                with patch if shape == "py312" else contextlib.nullcontext(), self.assertRaises(storage.UnresolvedFolder) as ctx:
+                    storage.Container(prof.path).serves_own_volume()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+        self.assertTrue(storage.Container(prof.path).vault_path.exists())
+
     def test_a_lock_still_unmounts_a_volume_whose_daemon_is_gone(self):
         # #1109: P is resolved strictly enough for a link loop to be refused, but not every failed resolve is: the
         # profile's volume with its gocryptfs daemon gone (ENOTCONN at P) is still unmounted by a lock, as before.
@@ -3712,6 +3736,115 @@ class OverlappingUnlockTest(StorageCase):
         profiles.unlock(prof, password=PASSWORD).lock()
         self.assertEqual((prof.path / "prefs.js").read_text(), "inside")
         (prof.path / "prefs.js").write_text("again")  # the profile's own folder still takes writes
+        profiles.lock(prof)
+
+    def test_mount_says_whether_it_mounted_the_volume_or_found_it_open(self):
+        # #793, #802: only the unlock that mounted the volume locks it again when its own watcher cannot start.
+        box, vault = self.new_container()
+        self.assertIs(box.mount(vault), True)
+        second = box.load_vault()
+        second.unlock_password(PASSWORD)
+        self.addCleanup(second.lock)
+        self.assertIs(box.mount(second), False)
+        box.unmount()
+
+    def test_of_two_unlocks_at_once_one_mounted_the_profile_and_the_other_found_it_open(self):
+        # #793: the one that waited at the state lock while the other mounted knows it did not open the profile.
+        prof, _code = self.encrypted_profile()
+        self.hold_at_the_lock()
+        opened, failed = [], []
+
+        def unlock() -> None:
+            try:
+                opened.append(profiles.unlock(prof, password=PASSWORD))
+            except BaseException as exc:  # reported by the assertion below
+                failed.append(f"{getattr(exc, 'code', type(exc).__name__)}: {exc}")
+
+        threads = [threading.Thread(target=unlock, daemon=True) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        for vault in opened:
+            self.addCleanup(vault.lock)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(failed, [])
+        self.assertEqual(sorted(vault.found_open for vault in opened), [False, True])
+        profiles.lock(prof)
+
+    def unlock_request(self, prof: profile.Profile) -> dict:
+        return {"op": "unlock", "path": str(prof.path), "method": "password", "secret": PASSWORD}
+
+    def test_a_helper_unlock_whose_watcher_cannot_start_locks_the_profile_it_opened(self):
+        # Audit V7: no watcher would lock the profile once its browser closes, so the unlock that opened it fails
+        # closed. The helper answers the error (`failed`).
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        watcher = mock.patch.object(vault_cli, "spawn_autolock", side_effect=OSError(errno.EMFILE, "Too many open files"))
+        with watcher as spawn, self.assertRaises(OSError):
+            vault_cli.api_request(self.unlock_request(prof))
+        spawn.assert_called_once()
+        self.assertFalse(box.mounted())
+        self.assertEqual(mode(prof.path), 0o500)
+
+    def test_a_helper_unlock_that_found_the_profile_open_leaves_it_open_when_its_watcher_cannot_start(self):
+        # #793, #802: another unlock opened the profile and started its watcher; this one's watcher cannot start. It
+        # answers the error and does not lock the profile under the other unlock, which was told it is unlocked.
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        with mock.patch.object(vault_cli, "spawn_autolock") as first_watcher:
+            self.assertEqual(vault_cli.api_request(self.unlock_request(prof)), {"unlocked": True})
+        first_watcher.assert_called_once()
+        (prof.path / "prefs.js").write_text("inside")
+        watcher = mock.patch.object(vault_cli, "spawn_autolock", side_effect=OSError(errno.EMFILE, "Too many open files"))
+        with watcher as spawn, self.assertRaises(OSError):
+            vault_cli.api_request(self.unlock_request(prof))
+        spawn.assert_called_once()
+        self.assertTrue(box.mounted())
+        self.assertEqual((prof.path / "prefs.js").read_text(), "inside")
+        (prof.path / "prefs.js").write_text("again")  # still the open, writable profile
+        profiles.lock(prof)
+
+    def test_a_helper_unlock_that_waited_while_another_opened_the_profile_leaves_it_open_when_its_watcher_fails(self):
+        # #793 (since #783): this unlock passed what comes before the state lock with the profile locked, and waited
+        # there while another unlock mounted it. It found the profile open, so its watcher's failure locks nothing.
+        prof, _code = self.encrypted_profile()
+        box = profiles.container(prof)
+        waiting, go = threading.Event(), threading.Event()
+        real_lock = storage.Container._state_lock
+
+        def lock(container, *args, **kwargs):
+            if threading.current_thread().name == "second-unlock":  # only its mount takes the lock on this path
+                waiting.set()
+                go.wait(20)
+            return real_lock(container, *args, **kwargs)
+
+        def spawn(_prof) -> None:
+            if threading.current_thread().name == "second-unlock":
+                raise OSError(errno.EMFILE, "Too many open files")
+
+        failed = []
+
+        def second() -> None:
+            try:
+                vault_cli.api_request(self.unlock_request(prof))
+            except OSError as exc:
+                failed.append(exc)
+
+        thread = threading.Thread(target=second, name="second-unlock", daemon=True)
+        with (
+            mock.patch.object(storage.Container, "_state_lock", lock),
+            mock.patch.object(vault_cli, "spawn_autolock", side_effect=spawn),
+        ):
+            thread.start()
+            self.assertTrue(waiting.wait(20))
+            self.assertFalse(box.mounted())
+            self.assertEqual(vault_cli.api_request(self.unlock_request(prof)), {"unlocked": True})  # the first one
+            go.set()
+            thread.join(60)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(failed), 1)
+        self.assertTrue(box.mounted())
         profiles.lock(prof)
 
     def test_a_volume_mounted_while_this_unlock_waited_is_not_taken_for_plaintext(self):
@@ -4914,6 +5047,62 @@ class InterruptedMigrationTest(StorageCase):
                 self.assertFalse(os.path.lexists(storage.Container(path).root))
                 self.assertEqual(path.is_symlink(), kind == "link")
                 self.assertEqual((folder / "file0.txt").read_text(), MARKER)
+
+    def test_a_profile_folder_that_becomes_a_link_loop_is_refused_before_anything_is_made(self):
+        # #1372: _start_migration() looked for P in the mount table through a lenient Path.resolve(). encrypt_existing()
+        # refuses a link at P with lstat first (the "already" subtest), so only a loop made after that look reaches it:
+        # here P is swapped for a real link to itself right after it, as the user's own process could (TB6). Python
+        # 3.11 and 3.12 raise RuntimeError from that resolve (faked in the "py312" shape), which left the helper's
+        # `encrypt` with no answer; from 3.13 it returns P as given, which no mount names, and P.vault was made before
+        # the record on P failed. P is resolved by resolved_folder() now: "storage-failed" (UnresolvedFolder) on every
+        # Python, before P.vault is made, the folder's files kept where they were moved.
+        real_resolve = Path.resolve
+        for when in ("already", "after the look"):
+            for shape in ("host", "py312"):
+                with self.subTest(when=when, shape=shape):
+                    path = self.tmp / f"loop-{when[:5]}-{shape}"
+                    path.mkdir()
+                    (path / "file0.txt").write_text(MARKER)
+                    aside = path.with_name(path.name + "-aside")
+
+                    def swap(_path=path, _aside=aside):
+                        os.rename(_path, _aside)
+                        _path.symlink_to(_path.name)  # P -> P
+
+                    def resolve(target, *args, _path=path, _shape=shape, **kwargs):  # as 3.11 and 3.12, strict or not
+                        if _shape == "py312" and (target == _path or _path in target.parents):
+                            raise RuntimeError(f"Symlink loop from {str(target)!r}")
+                        return real_resolve(target, *args, **kwargs)
+
+                    real_signals = storage._signals_as_exceptions
+
+                    @contextlib.contextmanager
+                    def signals(_swap=swap, _real=real_signals):
+                        _swap()  # past encrypt_existing()'s lstat, before _start_migration()
+                        with _real():
+                            yield
+
+                    if when == "already":
+                        swap()
+                    vault = Vault.create(storage.Container(path).vault_path)
+                    vault.add_password(PASSWORD, FAST)
+                    with (
+                        mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve),
+                        mock.patch.object(storage, "_signals_as_exceptions", signals if when != "already" else real_signals),
+                        mock.patch.object(storage.Path, "mkdir", autospec=True, side_effect=Path.mkdir) as mkdir,
+                        self.assertRaises(storage.StorageError) as ctx,
+                    ):
+                        storage.encrypt_existing(path, vault)
+                    vault.lock()
+                    self.assertEqual(ctx.exception.code, "storage-failed")
+                    if when != "already":
+                        self.assertIsInstance(ctx.exception, storage.UnresolvedFolder)
+                        self.assertIn(f"could not check whether profile '{path.name}' is mounted", str(ctx.exception))
+                    self.assertNotIn(storage.Container(path).root, [call.args[0] for call in mkdir.call_args_list])
+                    self.assertFalse(os.path.lexists(storage.Container(path).root))
+                    self.assertFalse(os.path.lexists(self.staging(path)))
+                    self.assertTrue(path.is_symlink())
+                    self.assertEqual((aside / "file0.txt").read_text(), MARKER)
 
     def test_an_unmarked_staged_folder_alone_is_kept_for_manual_recovery(self):
         path = self.plain_profile()

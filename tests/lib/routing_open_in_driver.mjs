@@ -320,6 +320,7 @@ const window = {
     const id = page.searchParams.get("h"); // why the link is held there (the blocked page's reason), if it is
     const held = id ? NulavioRouting.held(id, page.pathname.slice(1)) : null;
     state.why.push(held?.why ?? null);
+    state.codes.push(held?.code ?? null); // the refusal the blocked page says (#1389), if it holds one
     state.holds.push(held ? { p: held.p, path: held.path ?? null } : null); // the profile the page is bound to
   },
 };
@@ -493,6 +494,7 @@ function reset(conditions = {}) {
     helper: [],
     pages: [],
     why: [],
+    codes: [],
     holds: [],
     tool: [],
     logged: [],
@@ -524,6 +526,7 @@ function outcome() {
     helper: state.helper,
     pages: state.pages,
     why: state.why,
+    codes: state.codes,
     holds: state.holds,
     tool: state.tool,
     logged: state.logged,
@@ -683,6 +686,8 @@ results.rule = {
   staged_link_locked: await routed({ staged: "link", lock: "locked" }),
   staged_folder_refused: await routed({ staged: true, settle: helperRefuses("staging-refused") }),
   staged_folder_refused_locked: await routed({ staged: true, lock: "locked", settle: helperRefuses("staging-refused") }),
+  staged_folder_unproven: await routed({ staged: true, settle: helperRefuses("staging-unproven") }),
+  staged_profile_folder_refused: await routed({ staged: true, settle: helperRefuses("profile-folder-refused") }),
   staged_open: await routed({ lock: "unlocked", staged: true, settle: undone, engine: "running" }),
   staged_open_silent: await routed({ staged: true, settle: undone, engine: "running", running: false }),
   staged_open_exits_finished: await routed({ staged: true, settle: finished, engine: "running", running: false, exitOnSend: true }),
@@ -955,6 +960,72 @@ results.vault = {
   phone_start_reused: await vault({ reused: true }, V => V.phoneStart(2, "unlock", { path: PROFILE })),
   phone_open_reused: await vault({ running: false, reused: true }, V => V.phoneOpen(2, bank, PROFILE)),
 };
+// #1389: the helper unlocked the profile, and the window after it (openIn with the held link, switchTo() without one,
+// and the same after the phone's unlock) was refused. The Vault answers that refusal, not a failed unlock; the helper's
+// own refusal still fails it.
+const STAGING_CODES = ["staging-refused", "staging-unproven", "profile-folder-refused"];
+const unlockThen = (conditions, url) => vault({ running: false, ...conditions }, V => V.unlock(2, "password", "secret", url, url ? PROFILE : null));
+const phoneThen = (conditions, url) => vault({ running: false, ...conditions }, V => V.phoneOpen(2, url, url ? PROFILE : null));
+// Without a link the window is switchTo()'s, whose own refusals run in tests/unit/test_profiles_launch.py with the
+// stand-ins its group store needs: here it is played, refusing with the code the case gives (null: it launches).
+async function switched(code, run) {
+  stand.NulavioProfiles.switchTo = async () => {
+    if (code === null) {
+      return { action: "launched" };
+    }
+    throw Object.assign(new Error(code), { code });
+  };
+  try {
+    return await run();
+  } finally {
+    delete stand.NulavioProfiles.switchTo; // the real module's method again
+  }
+}
+results.after_unlock = {};
+for (const code of STAGING_CODES) {
+  const name = code.replaceAll("-", "_");
+  const conditions = { staged: true, settle: helperRefuses(code) };
+  results.after_unlock[`unlock_link_${name}`] = await unlockThen(conditions, bank);
+  results.after_unlock[`phone_link_${name}`] = await phoneThen(conditions, bank);
+}
+for (const code of [...STAGING_CODES, "migrating", "agent-window", "locked", "not-found"]) {
+  const name = code.replaceAll("-", "_");
+  results.after_unlock[`unlock_${name}`] = await switched(code, () => unlockThen({}, null));
+  results.after_unlock[`phone_${name}`] = await switched(code, () => phoneThen({}, null));
+}
+Object.assign(results.after_unlock, {
+  unlock_launched: await switched(null, () => unlockThen({}, null)),
+  phone_launched: await switched(null, () => phoneThen({}, null)),
+  // A protection that cannot be settled now (another run holds its lock): "migrating".
+  unlock_link_migrating: await unlockThen({ staged: true, settle: left }, bank),
+  phone_link_migrating: await phoneThen({ staged: true, settle: left }, bank),
+  // In an engine an agent drives: routing's own refusal.
+  unlock_link_agent: await unlockThen({ driven: true }, bank),
+  // What the unlock settled is still answered with the refusal (the page says both).
+  unlock_settled_then_refused: await unlockThen(
+    { staged: true, settle: helperRefuses("staging-refused"), onTool: () => ({ recovery_code: "undone", warning: "not-recorded" }) },
+    bank
+  ),
+  // The helper's own refusal fails the unlock as before, and nothing is opened.
+  unlock_wrong_secret: await unlockThen(
+    {
+      staged: true,
+      settle: helperRefuses("staging-refused"),
+      onTool: () => {
+        throw Object.assign(new Error("wrong"), { code: "wrong-secret" });
+      },
+    },
+    bank
+  ),
+  // A refusal with no code of the Shell's is "unexpected", as the experiment passes it on.
+  unlock_uncoded: await unlockThen({ startFails: true }, bank),
+});
+// #1389: a rule's held link keeps a refusal at the staging path for its blocked page, and nothing else.
+reset();
+const heldCode = code => NulavioRouting.held(NulavioRouting.hold("routing/blocked.html", { u: bank, why: "launch", code }), "routing/blocked.html").code;
+results.held_codes = Object.fromEntries(
+  [...STAGING_CODES, "migrating", "locked", "launch-failed", "<b>", 7, null].map(code => [String(code), heldCode(code)])
+);
 // The held-link store keeps the newest 64 links (HELD_MAX). An unlock page with no link but a directory (the engine's
 // menus) holds that directory, and on main it held nothing: it must not push a link out, and it has a budget of its
 // own (OpenCodeReview round 3 on #1130). `after`: what is done once the store is full of links.

@@ -5,8 +5,14 @@
 //
 // Each start begins a helper whose request replaces the profile's earlier one (#669), so a page that started two
 // showed whichever answer came last: when that was the first start's, its QR was already replaced. The answers come
-// here in the order the case says. Used by tests/unit/test_shell.py; the real engine runs the page in
-// tests/integration/test_vault_ui.py.
+// here in the order the case says.
+//
+// #1389: an unlock (a typed password, the phone) whose window is refused afterwards. The Vault answers that refusal
+// (`refused`) instead of failing; each case says what the page then shows: its state, status line and level, headline,
+// the forms for a secret, the recovery guide, the alternatives' buttons and a field marked as refused. When the profile
+// cannot be read again after that, the page offers to read it again (its one alternative): the `again` cases press it.
+//
+// Used by tests/unit/test_shell.py; the real engine runs the page in tests/integration/test_vault_ui.py.
 //
 //     node tests/lib/vault_unlock_page_driver.mjs <unlock.js>
 
@@ -177,9 +183,18 @@ function held() {
 
 let run = 0;
 
-async function open() {
+const LOCKED = {
+  name: "Cofre", color: "sky", encrypted: true, locked: true,
+  methods: [{ method: "password" }, { method: "phone" }, { method: "recovery-code" }],
+};
+const UNLOCKED = { ...LOCKED, locked: false };
+const NO_WORDS = "no-words-here";
+
+/** The page with these Vault answers: `statuses`, what each `status` reads in turn (the last one again after that; an
+    Error is a refusal); `unlock` and `phoneOpen`, an answer or an Error; `phone`, what the phone session's status says. */
+async function open({ statuses = [LOCKED], unlock = null, phoneOpen = null, phone = { state: "waiting-for-phone" } } = {}) {
   const doc = makeDocument();
-  const log = { starts: [], polled: [], timers: [] };
+  const log = { starts: [], polled: [], timers: [], unlocks: [], phoneOpens: [], reads: 0, switches: 0 };
   globalThis.document = doc;
   globalThis.location = { search: "?p=3" };
   globalThis.console.error = () => {};
@@ -193,15 +208,44 @@ async function open() {
     }
   };
   globalThis.browser = {
-    i18n: { getMessage: (key, args = []) => [key, ...[args].flat()].join(" "), getUILanguage: () => "en" },
+    // Every key has words here but NO_WORDS, a refusal code the Shell has none for (errorText: err_unexpected).
+    i18n: {
+      getMessage: (key, args = []) => (key === `err_${NO_WORDS.replaceAll("-", "_")}` ? "" : [key, ...[args].flat()].join(" ")),
+      getUILanguage: () => "en",
+    },
     runtime: { sendMessage: async () => true },
     nulavioRouting: { held: async () => null },
+    // "Open" with no held link: counted, and left pending (the page would close its tab on an answer).
+    nulavioProfiles: {
+      switchTo: () => {
+        log.switches += 1;
+        return new Promise(() => {});
+      },
+    },
     nulavioVault: {
       capabilities: async () => ({ storage: true, sodium: true, phone: true }),
-      status: async () => ({
-        name: "Cofre", color: "sky", encrypted: true, locked: true,
-        methods: [{ method: "password" }, { method: "phone" }, { method: "recovery-code" }],
-      }),
+      status: async () => {
+        log.reads += 1;
+        const read = statuses.length > 1 ? statuses.shift() : statuses[0];
+        if (read instanceof Error) {
+          throw read;
+        }
+        return structuredClone(read);
+      },
+      unlock: async (...args) => {
+        log.unlocks.push(args);
+        if (unlock instanceof Error) {
+          throw unlock;
+        }
+        return unlock;
+      },
+      phoneOpen: async (...args) => {
+        log.phoneOpens.push(args);
+        if (phoneOpen instanceof Error) {
+          throw phoneOpen;
+        }
+        return phoneOpen;
+      },
       phoneStart: (...args) => {
         const start = held();
         log.starts.push({ args, ...start });
@@ -209,7 +253,7 @@ async function open() {
       },
       phoneSession: async (session, action) => {
         log.polled.push([session, action]);
-        return { session, state: "waiting-for-phone" };
+        return { session, ...phone };
       },
     },
   };
@@ -279,7 +323,114 @@ async function failedThenAgain() {
   return { failed, ...shown(doc, log) };
 }
 
+const refusal = code => Object.assign(new Error(code), { code });
+
+/** What the page shows now (#1389). */
+function seen(doc, log) {
+  const byId = doc.byId;
+  return {
+    state: doc.body.dataset.state,
+    status: byId.status.textContent,
+    level: byId.status.dataset.level ?? null,
+    headline: byId.headline.textContent,
+    explain: byId.explain.textContent,
+    values: ["password", "recovery"].map(id => byId[id].value).filter(Boolean),
+    focused: doc.activeElement === doc.body ? null : doc.activeElement.textContent || doc.activeElement.id,
+    forms: ["password-form", "recovery-form", "phone-panel"].filter(id => !byId[id].hidden),
+    guide: !byId["recovery-guide"].hidden,
+    alternatives: byId.alternatives.hidden ? [] : byId.alternatives.children.map(c => c.textContent),
+    invalid: ["password", "recovery"].filter(id => byId[id].getAttribute("aria-invalid") === "true"),
+    unlocks: log.unlocks.length,
+    phoneOpens: log.phoneOpens.length,
+    reads: log.reads,
+    switches: log.switches,
+  };
+}
+
+/** A password typed and sent, with these answers. */
+async function typed(answers, { again = false } = {}) {
+  const { doc, log } = await open(answers);
+  doc.byId.password.value = "secret";
+  for (const [type, listener] of doc.byId["password-form"].listeners) {
+    if (type === "submit") {
+      listener({ preventDefault() {} });
+    }
+  }
+  await flush();
+  if (!again) {
+    return seen(doc, log);
+  }
+  // What the page offered once the profile could not be read again, then what pressing its first alternative showed.
+  const before = seen(doc, log);
+  doc.byId.alternatives.children[0]?.click();
+  await flush();
+  return { before, after: seen(doc, log) };
+}
+
+/** "Use phone", then the phone approves: the session reads as unlocked at the next poll. */
+async function phoned(answers) {
+  const { doc, log } = await open({ ...answers, phone: { state: "unlocked", ...answers.phone } });
+  doc.getElementById("use-phone").click();
+  await flush();
+  log.starts[0].resolve(answer(1));
+  await flush();
+  for (const tick of log.timers.filter(Boolean)) {
+    tick();
+  }
+  await flush();
+  return seen(doc, log);
+}
+
 const out = {};
 out.double_click = await doubleClick();
 out.failed_then_again = await failedThenAgain();
+const refused = code => ({ opened: null, refused: code });
+out.after_unlock = {
+  opened: await typed({ statuses: [LOCKED, UNLOCKED], unlock: { opened: "launched" } }),
+  staging_refused: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("staging-refused") }),
+  staging_unproven: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("staging-unproven") }),
+  profile_folder_refused: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("profile-folder-refused") }),
+  migrating: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("migrating") }),
+  agent_window: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("agent-window") }),
+  // A refusal with no words of its own (the Vault answers an uncoded error as "unexpected"; a code the Shell has no
+  // message for): the generic message says that nothing was changed, which the unlock just did.
+  unexpected: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused("unexpected") }),
+  no_words: await typed({ statuses: [LOCKED, UNLOCKED], unlock: refused(NO_WORDS) }),
+  phone_unexpected: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: refused("unexpected") }),
+  settled: await typed({
+    statuses: [LOCKED, UNLOCKED],
+    unlock: { ...refused("migrating"), settled: "undone", warning: "not-recorded" },
+  }),
+  // The page reads the profile again: locked again by then, the page says only the refusal, and shows its methods.
+  relocked: await typed({ statuses: [LOCKED, LOCKED], unlock: refused("migrating") }),
+  // Its `status` refused too (the same entry at the staging path, which a lock request can go on past while it closes the
+  // profile): the page does not say the profile is unlocked now, nor offer "Open"; it says that the unlock went through,
+  // that the window was refused and that the profile could not be read again, and offers to read it again.
+  status_refused: await typed({ statuses: [LOCKED, refusal("staging-refused")], unlock: refused("staging-refused") }),
+  phone_status_refused: await phoned({ statuses: [LOCKED, refusal("storage-failed")], phoneOpen: refused("staging-unproven") }),
+  // Read again: what it reads then says, as after an unlock whose profile could be read.
+  again_unlocked: await typed(
+    { statuses: [LOCKED, refusal("staging-refused"), UNLOCKED], unlock: refused("staging-refused") },
+    { again: true }
+  ),
+  again_locked: await typed(
+    { statuses: [LOCKED, refusal("staging-refused"), LOCKED], unlock: refused("staging-refused") },
+    { again: true }
+  ),
+  again_refused: await typed(
+    { statuses: [LOCKED, refusal("staging-refused"), refusal("staging-refused")], unlock: refused("staging-refused") },
+    { again: true }
+  ),
+  again_gone: await typed(
+    { statuses: [LOCKED, refusal("staging-refused"), refusal("not-found")], unlock: refused("staging-refused") },
+    { again: true }
+  ),
+  // Gone meanwhile: the page says that, as for any failure after it loaded.
+  gone: await typed({ statuses: [LOCKED, refusal("not-found")], unlock: refused("migrating") }),
+  // The helper's own refusal is a failed unlock, as before.
+  wrong_secret: await typed({ unlock: refusal("wrong-secret") }),
+  phone_opened: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: { opened: "launched" } }),
+  phone_staging_unproven: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: refused("staging-unproven") }),
+  phone_migrating: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: refused("migrating"), phone: { settled: "finished" } }),
+};
 console.log(JSON.stringify(out));
