@@ -17,6 +17,7 @@ import stat
 import struct
 import sys
 import time
+from pathlib import Path
 
 from .. import log, profile
 from . import storage
@@ -62,8 +63,9 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         # a maintenance mount): each would look through the link, and a failure there would stop the lock before
         # the unmount. The unmount makes the bare folder read-only itself (#964 review).
         return Container(prof.path)
+    removed: list[dict[str, str]] = []
     try:
-        outcome = recover_interrupted(prof.path)
+        outcome = recover_interrupted(prof.path, removed=removed)
     except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile) as exc:
         # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
         # Or what is at P.plaintext-migrating is not a protection's copy (a file, a link, another user's folder; #1032),
@@ -89,6 +91,7 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         log.event("vault.migration-recovered", profile=prof.name, outcome=outcome)
         # Never stdout: a helper's protocol. The name in one line (#1070).
         print("nulavio: " + RECOVERED[outcome].format(name=printable(prof.name)), file=sys.stderr)
+        _take_back_removed(prof, removed)
     outcome = recover_rekey(prof.path)
     if outcome:
         log.event("vault.rekey-recovered", profile=prof.name, outcome=outcome)
@@ -146,25 +149,68 @@ def entry_unused(box: Container, vault: Vault) -> bool:
     """Whether a new protected profile or a protection that failed left nothing its computer-login entry opens (#964
     review, rounds 1 and 2; #1323). Its key file never saved (refused, another request's key file there, no method):
     nothing, and nothing on disk is looked at. Saved: create()'s clean-up and encrypt_existing()'s undo remove it, so
-    the entry goes only when neither vault.json nor its .bak is there, looked for without reading them and only once
-    P.vault itself is checked. A refused P.vault, or a key file there in any form, keeps the entry: the profile may be
-    protected and open with it. So does a look-up that fails for any other reason than "not there" (EIO, say):
-    os.path.lexists() read that as absent (round 3)."""
+    the entry goes only when neither vault.json nor its .bak is there (Container.key_file_gone(): a refused P.vault, a
+    key file there in any form, or a look-up that fails for any other reason than "not there" keeps the entry).
+
+    A protection's own look, made by encrypt_existing() under the migration lock (Vault.key_file_gone), decides when
+    there is one (#974): once the lock is released, another protection of the profile that waited for it may have
+    saved its own key file, which a look from here would take for this one's, keeping an entry that opens nothing."""
     if "generation" not in vault.meta:  # set by save() before its first write
         return True
-    try:
-        box.check_root()
-    except storage.StorageError:
-        return False
-    for saved in (box.vault_path, box.vault_path.with_suffix(".json.bak")):
+    if vault.key_file_gone is not None:
+        return vault.key_file_gone
+    return box.key_file_gone()
+
+
+def _used_elsewhere(prof: profile.Profile) -> list[dict[str, str]] | None:
+    """The computer-login entries that the saved key files of the profiles beside `prof` name (each `.vault` folder in
+    its parent and in the profiles folder: vault.json, its .bak, and a new key's staged ones under rekey/), or None
+    when one of them, or a folder, cannot be read: what it names is not known (#974)."""
+    from .. import paths
+
+    used: list[dict[str, str]] = []
+    folders = {prof.path.parent}
+    with contextlib.suppress(OSError):
+        folders.add(paths.profiles_root())
+    for folder in folders:
         try:
-            os.lstat(saved)
+            with os.scandir(folder) as entries:
+                roots = [Path(entry.path) for entry in entries if entry.name.endswith(".vault")]
         except FileNotFoundError:
             continue
         except OSError:
-            return False
-        return False
-    return True
+            return None
+        for root in roots:
+            if root == Container(prof.path).root:
+                continue
+            for saved in ("vault.json", "vault.json.bak", f"{storage.REKEY}/vault.json", f"{storage.REKEY}/vault.json.bak"):
+                try:
+                    used += storage.keyring_attributes_in(root / saved)
+                except ValueError:
+                    return None
+    return used
+
+
+def _take_back_removed(prof: profile.Profile, removed: list[dict[str, str]]) -> None:
+    """After an interrupted protection was undone (recover_interrupted() returned "undone"): the computer-login
+    entries its removed key file named open nothing, and go (#974). An entry that a saved key file of another profile
+    names (its key file copied there, say) stays: it may open that profile. When one of those key files cannot be
+    read, every entry stays, logged as vault.keyring-left with code "in-use-unknown" and its nulavio-envelope (a
+    random id, no secret). One the keyring keeps is logged by take_back(). Once the migration lock is released, so
+    that the keyring, which may prompt, never holds it."""
+    if not removed:
+        return
+    used = _used_elsewhere(prof)
+    if used is None:
+        for attributes in removed:
+            log.event("vault.keyring-left", code="in-use-unknown", envelope=attributes.get("nulavio-envelope"))
+        return
+    from .cli import keyring  # the same Secret Service access as every other computer-login change
+
+    store = keyring()
+    for attributes in removed:
+        if attributes not in used:
+            take_back(store, attributes)
 
 
 def unlock(prof: profile.Profile, *, password: str | None = None, recovery_code: str | None = None,

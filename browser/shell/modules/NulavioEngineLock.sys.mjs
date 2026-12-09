@@ -30,7 +30,12 @@
    its default profile) cannot be told apart from one of another profile, so either stays this profile's engine.
    Another executable that names no profile, every argument decoded, is the one case dropped on what its command
    line lacks: a program that got the crashed engine's PID (#1052). A renamed engine on its default profile, or one
-   started by a profile's name (`-P`), reads so too: `-P` is not looked for, as any program's `-p` would match it. */
+   started by a profile's name (`-P`), reads so too: `-P` is not looked for, as any program's `-p` would match it.
+
+   The other profile's folder is looked at only on local file systems and with no link on the way (#1086): the
+   Shell's looks run on the main thread, and one on a network mount that no longer answers would not return. One
+   elsewhere is not looked at, and the process is kept for the engine; the launcher looks at it in a thread of its
+   own, bounded in time, so it still tells such an engine apart when its server answers. */
 
 /** The executable names of the engine, as the launcher's ENGINE_NAMES. */
 const ENGINE_NAMES = new Set(["nulavio", "nulavio-bin", "firefox", "firefox-bin"]);
@@ -160,6 +165,122 @@ function profileArgument(argv) {
   return null;
 }
 
+/* The file systems on which the Shell looks at a folder that another process's command line names (#1086). Its
+   looks (nsIFile) are synchronous, on the main thread: on a network file system whose server no longer answers (NFS
+   mounted `hard`, SMB, SSHFS and other FUSE file systems) they do not return, nor on an automount point (autofs) that
+   would mount one, and the window would stop responding. A folder on any other type, or under one, is not looked at.
+   A gocryptfs volume (a protected profile) is looked at when its encrypted folder could be (`walk`). */
+const LOCAL_FILE_SYSTEMS = new Set([
+  "btrfs",
+  "bcachefs",
+  "erofs",
+  "exfat",
+  "ext2",
+  "ext3",
+  "ext4",
+  "f2fs",
+  "hfsplus",
+  "jfs",
+  "nilfs2",
+  "ntfs3",
+  "overlay",
+  "ramfs",
+  "reiserfs",
+  "rootfs",
+  "squashfs",
+  "tmpfs",
+  "vfat",
+  "xfs",
+  "zfs",
+]);
+const VOLUME = "fuse.gocryptfs";
+/* A mount table line is about 100 bytes, a container's overlay a few thousand: room for thousands of mounts. */
+const MOUNT_TABLE_BYTES = 4 * 1024 * 1024;
+/* The mount table's names are compared byte for byte, as the chooser's (`mounted`): windows-1252 gives each of the 256
+   bytes its own character. BYTE_OF turns such a string back into its bytes. */
+const BYTEWISE = new TextDecoder("windows-1252");
+const BYTE_OF = new Map(Array.from({ length: 256 }, (_, b) => [BYTEWISE.decode(Uint8Array.of(b)), b]));
+const bytewise = path => BYTEWISE.decode(new TextEncoder().encode(path));
+
+/** The mounts of /proc/self/mountinfo: each one's mount point, type and source, names byte-wise and unescaped (the
+    kernel writes a space, tab, newline or backslash as \ooo). Null when the table cannot be read whole. */
+async function mountTable() {
+  let table;
+  try {
+    table = await IOUtils.read("/proc/self/mountinfo", { maxBytes: MOUNT_TABLE_BYTES });
+  } catch {
+    return null;
+  }
+  if (table.length >= MOUNT_TABLE_BYTES) {
+    return null; // it may have been cut short
+  }
+  const unescape = field => field.replace(/\\([0-7]{3})/g, (_m, octal) => String.fromCharCode(parseInt(octal, 8)));
+  const mounts = [];
+  for (const line of BYTEWISE.decode(table).split("\n")) {
+    const separator = line.indexOf(" - ");
+    const fields = line.slice(0, separator).split(" ");
+    if (separator < 0 || fields.length < 5) {
+      continue;
+    }
+    const [kind, source = ""] = line.slice(separator + 3).split(" ");
+    mounts.push({ point: unescape(fields[4]), kind, source: unescape(source) });
+  }
+  return mounts;
+}
+
+/** Whether `path` (absolute, with no "." or ".." left) is on local file systems only: a mount holds it, and every
+    mount that holds it (its mount point is `path` or above it, hidden or not) is of a type above, or is a gocryptfs
+    volume whose encrypted folder is on them (`depth`: volumes looked through). */
+function onLocalFileSystems(path, mounts, depth) {
+  const at = bytewise(path);
+  const holding = mounts.filter(({ point }) => point === "/" || at === point || at.startsWith(`${point}/`));
+  return (
+    holding.length > 0 &&
+    holding.every(({ kind, source }) => {
+      if (kind !== VOLUME) {
+        return LOCAL_FILE_SYSTEMS.has(kind);
+      }
+      let folder;
+      try {
+        folder = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(source, c => BYTE_OF.get(c)));
+      } catch {
+        return false;
+      }
+      return depth < 2 && walk(folder, mounts, depth + 1) !== null;
+    })
+  );
+}
+
+/** `path` (absolute) with "." and ".." taken out, when it can be looked at on the main thread (#1086): each folder on
+    the way to it, and itself, is on local file systems (`onLocalFileSystems`), is there, and is not a link; null
+    otherwise. Each is checked before it is looked at, from the root down, so no look reaches another file system. A
+    link is not followed: nsIFile reads where one leads only by looking there (`target`), and `normalize` follows every
+    link on the way. */
+function walk(path, mounts, depth = 0) {
+  if (!path.startsWith("/")) {
+    return null;
+  }
+  let walked = "";
+  try {
+    for (const part of path.split("/")) {
+      if (part === "" || part === ".") {
+        continue;
+      }
+      if (part === "..") {
+        walked = walked.slice(0, walked.lastIndexOf("/")); // not a link: its parent is the one above it
+        continue;
+      }
+      walked = `${walked}/${part}`;
+      if (!onLocalFileSystems(walked, mounts, depth) || file(walked).isSymlink()) {
+        return null;
+      }
+    }
+  } catch {
+    return null; // not there, or it cannot be looked up
+  }
+  return walked || "/";
+}
+
 /** The path with links followed, or null when it cannot be (it is not there). */
 function real(path) {
   try {
@@ -182,13 +303,22 @@ function real(path) {
     may be a stale one, made by the crashed process that had the PID before (#1074 review). The lock's time is read
     before and after its PID, each time afresh, and must be the same: a lock replaced meanwhile would give the PID of
     the old one and the time of the new one, which neither has alone (the launcher compares the inode too; nsIFile does
-    not give it). Anything less certain, and a time that cannot be read, is not. */
-function anotherProfilesEngine(argv, path, pid, started) {
+    not give it). Anything less certain, and a time that cannot be read, is not.
+
+    That folder is looked at only when it can be on the main thread (`walk`, #1086): on local file systems, as the
+    mount table says, and with no link on the way. One elsewhere (a network mount, which may not answer) or through a
+    link is not, and the process is kept for the engine, as for anything that cannot be read. */
+async function anotherProfilesEngine(argv, path, pid, started) {
   const named = profileArgument(argv);
   if (!named?.startsWith("/")) {
     return false;
   }
-  const there = real(named);
+  const mounts = await mountTable();
+  const walked = mounts && walk(named, mounts);
+  if (!walked) {
+    return false;
+  }
+  const there = real(walked);
   const mine = real(path);
   if (!there || !mine || there === mine) {
     return false;
@@ -231,7 +361,7 @@ async function laterProcess(pid, path, started, fields) {
   const exe = executablePath(file(`/proc/${pid}/exe`).target);
   const argv = await commandLine(pid);
   if (ENGINE_NAMES.has(PathUtils.filename(exe))) {
-    return engineChild(argv, exe, fields[6]) || anotherProfilesEngine(argv, path, pid, started);
+    return engineChild(argv, exe, fields[6]) || (await anotherProfilesEngine(argv, path, pid, started));
   }
   return !argv.includes(null) && !argv.includes(path) && profileArgument(argv) === null;
 }
