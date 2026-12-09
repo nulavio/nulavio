@@ -83,6 +83,36 @@ export async function helper(request, timeoutMs = TIMEOUT_MS) {
   }
 }
 
+// Without these the Vault's tools are not there to hold a profile: it is started as before #1108, unheld.
+const NO_TOOLS = new Set(["tools-missing", "storage-unavailable"]);
+
+/**
+ * Before an engine is started on a protected profile read as unlocked (#1108): the Vault's tools keep its auto-lock
+ * watcher off it until that engine holds it (the helper's `hold-for-engine`, under the profile's state lock, which the
+ * watcher unmounts under). Without it, a watcher whose grace period ended between the Shell's look and the engine's
+ * start, or one closing the profile whose engine had just exited, unmounted the volume, and the engine started on the
+ * bare, read-only folder. Resolves "held", or "unheld" when the tools are not there (tools-missing,
+ * storage-unavailable), which never stopped an unlocked profile from starting. Throws VaultError: "locked" when the
+ * volume is gone by now (the caller turns the launch into an unlock), or the helper's refusal ("busy",
+ * "storage-failed", "failed", "helper-failed"; "hold-failed" for an answer that is no hold), and nothing may be started
+ * then.
+ */
+export async function holdForStart(path) {
+  let answer;
+  try {
+    answer = await helper({ op: "hold-for-engine", path });
+  } catch (e) {
+    if (NO_TOOLS.has(e?.code)) {
+      return "unheld";
+    }
+    throw e;
+  }
+  if (answer?.held !== true) {
+    fail("hold-failed"); // an answer that is no hold: nothing is started
+  }
+  return "held";
+}
+
 class Vault {
   #capabilities = null;
 
@@ -116,14 +146,33 @@ class Vault {
     return { profile, path: profile.path, isCurrent: profile.id === service.currentProfile?.id };
   }
 
-  /** What the unlock page needs: name, colour, methods (ids and kinds only), lock state. */
+  /**
+   * Fails with "not-found" when the id no longer names the profile at `path`: deleted, or its id given to a new profile
+   * at another directory, while the caller waited (#1169). Read after the caller's last wait.
+   */
+  async #still(profileId, path) {
+    const now = await lazy.SelectableProfileService.getProfile(Number(profileId));
+    if (now?.path !== path) {
+      fail("not-found");
+    }
+  }
+
+  /**
+   * What the unlock page needs: name, colour, methods (ids and kinds only), lock state. The profile is read again after
+   * the list and the helper (#1169): one deleted meanwhile, whose missing vault directory the helper reads as not
+   * protected, or whose id a new profile got, is "not-found", which the page shows as gone, never as one to "Open".
+   * `path`: the directory read and checked here. The page opened with none (a bare id: the popup, Settings, a new
+   * profile) binds itself to it on its first read, so its unlock, its phone and its "Open" go only to that profile.
+   */
   async status(profileId, expected = null) {
     const { profile, path, isCurrent } = await this.#path(profileId, expected);
     // Its colour from the list by id and directory: never a newer profile's that got the id meanwhile (#1105).
     const listed = (await lazy.NulavioProfiles.list()).profiles.find(p => p.id === profile.id && p.path === path);
     const state = await helper({ op: "status", path });
+    await this.#still(profile.id, path);
     return {
       id: profile.id,
+      path,
       name: profile.name,
       avatar: profile.avatar,
       color: listed?.color ?? null,
@@ -171,16 +220,18 @@ class Vault {
   }
 
   /**
-   * The window after an unlock: the profile, with the held-back address if any (only to `expected`, #1105). Answers
-   * `{ opened }`, or `{ opened: null, refused }` with the code of the refusal (routing's openIn, switchTo(): the
-   * staging path's codes, "migrating", "locked", "invalid-profile", "not-found", "agent-window", ...), which is the
-   * window's and not the unlock's (#1389).
+   * The window after an unlock: the profile, with the held-back address if any, only to `expected` (#1105), and without
+   * one by id and directory too (#1169): a profile that got the id while the helper unlocked, or the phone was asked, is
+   * not started or brought forward ("not-found", which the page shows as gone). Answers `{ opened }`, or
+   * `{ opened: null, refused }` with the code of the refusal (routing's openIn, switchTo(): the staging path's codes,
+   * "migrating", "locked", "invalid-profile", "not-found", "agent-window", ...), which is the window's and not the
+   * unlock's (#1389).
    */
   async #openAfterUnlock(profileId, url, expected) {
     try {
       const done = url
         ? await lazy.NulavioRouting.openIn(Number(profileId), url, expected)
-        : await lazy.NulavioProfiles.switchTo(Number(profileId));
+        : await lazy.NulavioProfiles.switchTo(Number(profileId), expected);
       return { opened: done.action };
     } catch (e) {
       const coded = typeof e?.code === "string" && REFUSAL_CODE.test(e.code);
@@ -323,7 +374,8 @@ class Vault {
   }
 
   /**
-   * After an unlock with the phone: open the profile, with the held-back address if any (only to `expected`, #1105).
+   * After an unlock with the phone: open the profile, with the held-back address if any, only the one at `expected`
+   * when the page is bound to a directory, with a link or not (#1105, #1169).
    * A refusal is answered as `refused`, as unlock() answers it (#1389): the page already knows the phone unlocked it.
    */
   async phoneOpen(profileId, url = null, expected = null) {

@@ -20,6 +20,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   callTool: "resource://builtin-addons/nulavio-shell/modules/NulavioTools.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   engineOnProfile: "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs",
+  holdForStart: "resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
   PENDING_FILE: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
   validatePending: "resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs",
@@ -934,9 +935,21 @@ class NulavioProfilesClass {
    * at the staging path that is refused for what it is, read here or by the helper (#1069, #1186; their words say what
    * to do, as the chooser's do), "not-found" when the profile was deleted, or its id given to another, while it was
    * read; with the lock state's own error when that cannot be read.
+   *
+   * `path`: the directory of the profile the caller checked (the unlock page bound to it, the Vault's unlock of it), or
+   * null. With one, the profile is switched to by id and directory (#1169): a profile that has the id at another
+   * directory, a new one that got a deleted profile's id after the caller's check, fails with "not-found" before
+   * anything is read of it, started or brought forward. The comparison is made on the record the id names now, in the
+   * same turn as that lookup; #launchChecked compares it again after its own last wait, before anything is sent.
    */
-  async switchTo(id) {
+  async switchTo(id, path = null) {
+    if (path !== null && typeof path !== "string") {
+      fail("bad-request");
+    }
     const profile = await this.#profile(id);
+    if (path !== null && profile.path !== path) {
+      fail("not-found");
+    }
     if (profile.id === this.#service.currentProfile?.id) {
       return { action: "current" };
     }
@@ -1104,7 +1117,9 @@ class NulavioProfilesClass {
    *
    * `beforeStart`: an async check run after nothing answered and before an engine is started, when one would be
    * (#1106): routing reads the profile's lock state again there, since its engine may have exited and its Vault locked
-   * the profile while the link was sent. What it throws is thrown, and nothing is started or held. A start that
+   * the profile while the link was sent; routing and the menus have the Vault's tools hold an unlocked profile there,
+   * until the engine started next has it (holdForStart, #1108). What it throws is thrown, and nothing is started or
+   * held. A start that
    * another launch began while it ran is waited for, as by any launch that finds one in flight.
    */
   async sendOrStart(path, args, start = true, beforeStart = null) {
@@ -1253,13 +1268,29 @@ class NulavioProfilesClass {
       const args = urls?.length
         ? [`--${lazy.ROUTED_FLAG}`, `--${lazy.ROUTE_BY_FLAG}`, "explicit", ...urls.flatMap(url => ["-new-tab", url])]
         : [`--${ACTIVATE_FLAG}`];
-      const done = await this.sendOrStart(profile.path, args, settled === "start");
+      // An unlocked profile is held by the Vault's tools from just before its engine is started until that engine has
+      // it (#1108): its auto-lock watcher, whose grace period may end meanwhile, or which may be closing the profile
+      // whose engine has just exited, would otherwise unmount it under the new engine, which then starts on the bare,
+      // read-only folder. Its volume gone by then ("locked"), nothing is started and the launch is an unlock, below.
+      const hold = state === "unlocked" ? () => lazy.holdForStart(profile.path) : null;
+      let done;
+      try {
+        done = await this.sendOrStart(profile.path, args, settled === "start", hold);
+      } catch (e) {
+        if (e?.code !== "locked") {
+          throw e;
+        }
+        console.error("Nulavio profiles: locked before its start", e);
+        state = "locked";
+      }
       if (done === "delivered" || done === "started") {
         return "launched";
       }
-      // Nothing answered: an engine taken for open did not (it exited, or its remote service is not there), or a start
-      // in flight ended without its engine answering. Read again before anything starts.
-      return this.#launchChecked(profile, urls, { again: settled === "reuse", panel });
+      if (state !== "locked") {
+        // Nothing answered: an engine taken for open did not (it exited, or its remote service is not there), or a
+        // start in flight ended without its engine answering. Read again before anything starts.
+        return this.#launchChecked(profile, urls, { again: settled === "reuse", panel });
+      }
     }
     if (settled === "reuse") {
       // An open engine runs on a plain or unlocked profile only: this lock names some other process. No unlock page,

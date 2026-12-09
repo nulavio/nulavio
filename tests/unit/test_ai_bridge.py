@@ -7751,6 +7751,83 @@ class WorkspaceTest(Home):
             # the user's choice, as for `nulavio run`.
             ProfileTarget("ag-1", "Plain", plain, downloads_dir=self.home / "dl").check()
 
+    def foreign_volume_rows(self, folder: Path) -> dict[str, list[bytes]]:
+        """A gocryptfs volume at the profile's folder that is not served from its own `<name>.vault/cipher`: another
+        encrypted folder's alone, another profile's, a folder beside the cipher, and another folder's over the
+        profile's own (as test_vault_storage's _foreign_volumes for #801)."""
+        root = folder.with_name(folder.name + ".vault")
+
+        def row(source: Path, mount_id: bytes = b"40", parent: bytes = b"35") -> bytes:
+            return self.mount_row(folder, mount_id, parent, b"fuse.gocryptfs", os.fsencode(str(source)).replace(b" ", b"\\040"))
+
+        elsewhere = self.home / "else where" / "cipher"
+        return {
+            "another encrypted folder": [row(elsewhere)],
+            "another profile's": [row(root.with_name("other.vault") / "cipher")],
+            "a folder beside the cipher": [row(root / "cipher-copy")],
+            "another folder's over the profile's own": [self.volume_row(folder), row(elsewhere, b"41", b"40")],
+        }
+
+    def test_a_protected_profile_with_another_folders_volume_at_its_folder_is_not_open(self):
+        """#1438, after #801: check() and the last look before the engine starts went by the mount table's type alone,
+        so a gocryptfs volume of another encrypted folder alone at the profile's folder read as the open profile and
+        the agent's engine wrote into that folder's volume. By the rule an unlock goes by, only the profile's own
+        volume (served from its `<name>.vault/cipher`) is the open profile; anything else is refused as another mount
+        (`profile-other-mount`), and nothing is written into the folder."""
+        from nulavio_launcher.ai.workspace import TargetError
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        target = ProfileTarget("ag-1", "Trabalho", folder, downloads_dir=self.home / "dl")
+        for case, table in self.foreign_volume_rows(folder).items():
+            with self.subTest(case), self.faked_mounts(table), self.assertRaises(TargetError) as refused:
+                target.check()
+            self.assertEqual(refused.exception.code, "profile-other-mount", case)
+            self.assertEqual(list(folder.iterdir()), [], case)
+        # The last look too: the profile's own volume when check() looked, another folder's in its place right before
+        # the engine would start.
+        table = [self.volume_row(folder)]
+        with self.faked_mounts(table):
+            target.check()
+            for case, rows in self.foreign_volume_rows(folder).items():
+                table[:] = rows
+                with self.subTest(f"last look: {case}"), self.assertRaises(TargetError) as refused:
+                    target._before_launch()
+                self.assertEqual(refused.exception.code, "profile-other-mount", case)
+        under = self.foreign_volume_rows(folder)["another encrypted folder"][0]
+        with self.faked_mounts([under, self.volume_row(folder, b"41", b"40")]):
+            target.check()  # the profile's own volume visible over another folder's: open, as for an unlock
+            target._before_launch()
+
+    def test_an_agent_is_refused_a_protected_profile_with_another_folders_volume_at_its_folder(self):
+        """#1438: the agent's call says why in the Bridge's words, naming the profile and no path, and no engine starts."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        folder = self.home / "profiles" / "work"
+        folder.mkdir(parents=True)
+        self.protected(folder)
+        bridge = self.protected_bridge(folder)
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+        for case, table in self.foreign_volume_rows(folder).items():
+            with (
+                self.subTest(case),
+                self.faked_mounts(table),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-other-mount"], text)
+                self.assertNotIn(str(self.home), text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(list(folder.iterdir()), [])
+
     def protected_bridge(self, folder: Path):
         """A Bridge whose agent may use the protected profile "Trabalho" at `folder` without asking."""
         agent, _ = registry.add("profiles", "other", "autonomous")

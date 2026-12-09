@@ -101,6 +101,18 @@ class OpenInTest(unittest.TestCase):
         self.assertEqual(case["error"], "locked", case)
         self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
 
+    def test_an_unlocked_profile_is_held_and_one_the_watcher_unmounts_before_its_start_gets_no_engine(self):
+        """#1108: read as unlocked, with nothing answering, an engine was started on the profile with nothing of the
+        Vault's in between: an auto-lock watcher that unmounted the volume meanwhile left it the bare, read-only folder.
+        The Vault's tools hold it now before the start (`hold-for-engine`), and a volume gone by then is "locked": no
+        engine, and its callers open the unlock page."""
+        case = self.cases["unlocked_cold"]
+        self.assertEqual((case["answer"], case["tool"]), ({"action": "started"}, ["hold-for-engine"]), case)
+        self.assertEqual(case["started"], [["--profile", "/profiles/other", *EXPLICIT, *LINK]], case)
+        case = self.cases["unmounted_before_start"]
+        self.assertEqual((case["error"], case["tool"]), ("locked", ["hold-for-engine"]), case)
+        self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
     def test_a_profile_deleted_as_its_lock_is_read_again_gets_no_engine_started(self):
         """#1106 review: nothing answered, and the profile is deleted in Settings (or its id given to a new profile)
         while its lock state is read again before the start. That read still says "plain", so the profile is looked up
@@ -426,6 +438,15 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
         since: no engine on its locked folder, the unlock page as for a profile that read as locked."""
         case = self.cases["locks_on_send"]
         self.assertEqual((case["started"], case["sent"], case["helper"]), ([], [], []), case)
+        self.assertEqual(case["pages"], ["vault/unlock.html"], case)
+
+    def test_an_unlocked_profile_the_watcher_unmounts_before_its_start_offers_the_unlock_page(self):
+        """#1108: the rule's launch holds an unlocked profile through the Vault's tools before it starts an engine; the
+        watcher unmounted it before that start: no engine on the bare folder, the unlock page instead."""
+        case = self.cases["unlocked_cold"]
+        self.assertEqual((case["started"], case["pages"], case["tool"]), ([STARTED_BY_RULE], [], ["hold-for-engine"]), case)
+        case = self.cases["unmounted_before_start"]
+        self.assertEqual((case["started"], case["sent"], case["tool"]), ([], [], ["hold-for-engine"]), case)
         self.assertEqual(case["pages"], ["vault/unlock.html"], case)
 
     def test_a_profile_deleted_as_its_lock_is_read_again_holds_the_link_as_missing(self):
@@ -775,6 +796,85 @@ class ListedProfileIdentityTest(unittest.TestCase):
         self.assertEqual(self.cases["status_listed"]["answer"]["color"], "sky")
         case = self.cases["status_replaced_meanwhile"]
         self.assertEqual((case["error"], case["answer"]["color"]), (None, None), case)
+
+
+@requires_node
+class BoundSwitchTest(unittest.TestCase):
+    """#1169: the unlock page's window with no link went by the id alone at the end: the Vault's unlock checked the
+    directory before its helper and then called switchTo(id), phoneOpen() switched by id, and so did the page's "Open"
+    (tests/unit/test_shell.py, VaultUnlockOpenButtonTest). A profile deleted, and its id given to a new one, while the
+    helper unlocked, the phone was asked or before the click had the new profile started or brought forward. switchTo()
+    takes the directory its caller checked now and refuses another profile with the id as "not-found"; the Vault passes
+    it. The Vault's `status` read the profile only before the list and the helper, which reads a missing vault directory
+    as not protected, so the page could offer "Open" for a profile that was gone: it reads the profile again after them.
+    The real NulavioProfiles and NulavioVault run here."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["bound_switch"]
+        # The profile's window alone, brought forward on the profile at the directory checked.
+        cls.ACTIVATE = [{"path": "/profiles/other", "args": ["--profiles-activate"], "activate": True}]
+
+    def assert_nothing_opened(self, case: dict) -> None:
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+
+    def test_switch_to_with_a_directory_opens_only_the_profile_there(self):
+        case = self.cases["switch_checked"]
+        self.assertEqual((case["error"], case["answer"], case["sent"]), (None, {"action": "launched"}, self.ACTIVATE), case)
+        for name in ("switch_reused", "switch_current_reused", "switch_deleted"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), ("not-found", None), case)
+                self.assert_nothing_opened(case)
+        case = self.cases["switch_bad_path"]
+        self.assertEqual(case["error"], "bad-request", case)
+        self.assert_nothing_opened(case)
+
+    def test_switch_to_without_a_directory_goes_by_the_id_as_before(self):
+        """The profile panel and Settings name a profile from the list they just read: no directory, as before."""
+        case = self.cases["switch_unchecked_reused"]
+        self.assertEqual((case["error"], case["answer"]), (None, {"action": "launched"}), case)
+        self.assertEqual([sent["path"] for sent in case["sent"]], [HEIR], case)
+
+    def test_the_window_after_an_unlock_with_no_link_is_only_the_profile_unlocked(self):
+        for name in ("unlock_no_link", "phone_open_no_link"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), (None, {"opened": "launched"}), case)
+                self.assertEqual(case["sent"], self.ACTIVATE, case)
+        # Replaced while the helper unlocked (Argon2id, mounting), or before the phone's approval was read: the unlock is
+        # answered, its window is refused as gone (#1389), and the new profile is neither started nor brought forward.
+        for name, tool in (
+            ("unlock_no_link_replaced_meanwhile", ["unlock"]),
+            ("unlock_no_link_unchecked_replaced_meanwhile", ["unlock"]),
+            ("phone_open_no_link_reused", []),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), (None, {"opened": None, "refused": "not-found"}), case)
+                self.assertEqual(case["tool"], tool, case)
+                self.assert_nothing_opened(case)
+        # The phone's window asked with no directory: by id, as before. The unlock page no longer asks so: one opened
+        # with a bare `p` binds itself to the directory its first `status` read (#1169 review; test_shell.py).
+        case = self.cases["phone_open_no_link_unchecked_reused"]
+        self.assertEqual([sent["path"] for sent in case["sent"]], [HEIR], case)
+
+    def test_status_reads_the_profile_again_after_its_waits(self):
+        case = self.cases["status_checked"]
+        self.assertEqual((case["error"], case["answer"]["id"], case["answer"]["color"]), (None, 2, "sky"), case)
+        # The directory read and checked: a page opened with a bare id binds itself to it (#1169 review).
+        self.assertEqual(case["answer"]["path"], "/profiles/other", case)
+        for name in (
+            "status_replaced_during_helper",
+            "status_deleted_during_helper",
+            "status_unchecked_deleted_during_helper",
+            "status_replaced_during_list",
+            "status_deleted_during_list",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), ("not-found", None), case)
+                self.assert_nothing_opened(case)
 
 
 @requires_node

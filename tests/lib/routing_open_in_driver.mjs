@@ -221,7 +221,7 @@ globalThis.Ci = {
   nsICommandLineHandler: {},
   nsIBrowserDOMWindow: { OPEN_NEWTAB: 3, OPEN_EXTERNAL: 2 },
 };
-globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 // Cu.createCommandLine: the command line the module hands to the browser's own handler (#1377), as the engine makes it.
 // engineDirs: the working directory it was given (its path), against which the engine resolves a relative value.
 globalThis.Cu = {
@@ -441,7 +441,10 @@ try {
   ({ NulavioRouting } = await import(`data:text/javascript;base64,${Buffer.from(loaded).toString("base64")}`));
   stand.NulavioRouting = NulavioRouting;
   // The Vault module has lazy imports only: loaded as it is, with the stand-ins above.
-  ({ NulavioVault } = await import(`data:text/javascript;base64,${readFileSync(process.argv[5]).toString("base64")}`));
+  const vaultModule = await import(`data:text/javascript;base64,${readFileSync(process.argv[5]).toString("base64")}`);
+  ({ NulavioVault } = vaultModule);
+  // Routing holds an unlocked profile through it before an engine is started (#1108): its helper is `callTool` too.
+  stand.holdForStart = vaultModule.holdForStart;
 } catch (e) {
   // A stack here would print the whole module as its address.
   process.stderr.write(`NulavioRouting or NulavioVault did not load: ${e?.name}: ${e?.message}\n`);
@@ -628,8 +631,27 @@ function receive(args) {
   };
 }
 
+// The Vault's tools as they answer the hold before an engine is started on an unlocked profile (#1108): held while the
+// volume is open (here, while the profile's files read as unlocked), "locked" once it is gone. unmountedWhileHeldBack:
+// the auto-lock watcher, which held the state lock the hold waits for, has unmounted the volume by the time the hold
+// has it: after routing read the profile as unlocked, and before an engine is started on it.
+const holdAnswers = request => {
+  if (request.op === "hold-for-engine" && state.lock === "unlocked") {
+    return { held: true };
+  }
+  throw Object.assign(new Error("the profile is locked"), { code: "locked" });
+};
+const unmountedWhileHeldBack = request => {
+  state.lock = "locked";
+  return holdAnswers(request);
+};
+
 const results = {
   running: await openIn(2, "https://bank.example/page"),
+  // #1108: read as unlocked and not running: held by the Vault's tools before its engine is started; unmounted by the
+  // watcher before that start, nothing is started, and the unlock page is offered.
+  unlocked_cold: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdAnswers }),
+  unmounted_before_start: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
   cold: await openIn(2, "https://bank.example/page", { running: false }),
   unlocked: await openIn(2, "https://bank.example/page", { lock: "unlocked" }),
   current: await openIn(1, "https://bank.example/page"),
@@ -693,6 +715,8 @@ results.rule = {
   plain: await routed({ running: false }),
   locked: await routed({ lock: "locked" }),
   locks_on_send: await routed({ lock: "unlocked", running: false, lockOnSend: true }), // #1106
+  unlocked_cold: await routed({ lock: "unlocked", running: false, onTool: holdAnswers }), // #1108
+  unmounted_before_start: await routed({ lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
   deleted_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.delete(2) }), // #1106 review
   id_reused_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.set(2, HEIR) }),
   staged_plain_undone: await routed({ running: false, staged: true, settle: undone }),
@@ -1110,6 +1134,71 @@ results.listed = {
   // Replaced between the Vault's own read of the profile and the list's.
   status_replaced_meanwhile: await vault({}, V => withList([NEW], () => V.status(2, PROFILE))),
   status_listed: await vault({}, V => withList([OTHER], () => V.status(2, PROFILE))),
+};
+// #1169: the unlock page's final switch with no link (the Vault's unlock and phoneOpen, the page's "Open") went by the id
+// alone, and the Vault's `status` read the profile only before its waits. switchTo() now takes the directory its
+// caller checked, and `status` reads the profile again after the list and the helper. The real NulavioProfiles runs
+// switchTo() here, with the group's store played as available (the engine's; nothing to set up).
+async function withSwitch(call) {
+  const P = stand.NulavioProfiles;
+  P.availability = () => ({ available: true, reason: null });
+  P.ensureStore = async () => {};
+  try {
+    return await call();
+  } finally {
+    delete P.availability;
+    delete P.ensureStore;
+  }
+}
+const switchTo = (conditions, ...args) => withSwitch(() => vault(conditions, () => stand.NulavioProfiles.switchTo(...args)));
+const noLink = (conditions, expected) =>
+  withSwitch(() => vault(conditions, V => V.unlock(2, "password", "secret", null, expected)));
+const phoneNoLink = (conditions, expected) => withSwitch(() => vault(conditions, V => V.phoneOpen(2, null, expected)));
+// What the helper's `status` does while the profile is deleted (and its id given to a new one) in Settings: it reads
+// the missing vault directory as not protected.
+const duringStatus = change => request => {
+  if (request.op === "status") {
+    change();
+  }
+  return { encrypted: false };
+};
+const replaceIt = () => profiles.set(2, HEIR);
+const deleteIt = () => profiles.delete(2);
+async function statusWhileListed(change, expected) {
+  return vault({}, V => {
+    const P = stand.NulavioProfiles;
+    P.availability = () => ({ available: true, reason: null });
+    P.list = async () => {
+      change(); // deleted, or replaced, while the group's list is read
+      return { available: true, reason: null, profiles: [OTHER] };
+    };
+    return V.status(2, expected).finally(() => {
+      delete P.availability;
+      delete P.list;
+    });
+  });
+}
+results.bound_switch = {
+  switch_checked: await switchTo({}, 2, PROFILE),
+  switch_reused: await switchTo({ reused: true }, 2, PROFILE),
+  switch_unchecked_reused: await switchTo({ reused: true }, 2),
+  switch_current_reused: await switchTo({}, 1, "/profiles/deleted"),
+  switch_deleted: await switchTo({}, 9, PROFILE),
+  switch_bad_path: await switchTo({}, 2, 7),
+  unlock_no_link: await noLink({}, PROFILE),
+  unlock_no_link_replaced_meanwhile: await noLink({ onTool: replaceDuringUnlock }, PROFILE),
+  // A page with no directory: the Vault binds the switch to the directory it unlocked.
+  unlock_no_link_unchecked_replaced_meanwhile: await noLink({ onTool: replaceDuringUnlock }, null),
+  phone_open_no_link: await phoneNoLink({}, PROFILE),
+  phone_open_no_link_reused: await phoneNoLink({ reused: true }, PROFILE),
+  // A page with no directory, after the phone: by id, as before (the page named no other).
+  phone_open_no_link_unchecked_reused: await phoneNoLink({ reused: true }, null),
+  status_checked: await vault({ onTool: duringStatus(() => {}) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_replaced_during_helper: await vault({ onTool: duringStatus(replaceIt) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_deleted_during_helper: await vault({ onTool: duringStatus(deleteIt) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_unchecked_deleted_during_helper: await vault({ onTool: duringStatus(deleteIt) }, V => withList([OTHER], () => V.status(2))),
+  status_replaced_during_list: await statusWhileListed(replaceIt, PROFILE),
+  status_deleted_during_list: await statusWhileListed(deleteIt, null),
 };
 // #1128: this profile (1, /profiles/current) got the id of a deleted profile that a rule still names. bank.example's rule
 // was made for that deleted profile (its directory); mail.example's for this one; news.example's was stored before
