@@ -1127,6 +1127,9 @@ class Container:
         raises "in-use", with the volume still mounted: the profile is then in
         use, and reads as unlocked.
 
+        A last attempt that fails past `wait` looks again first: a volume gone
+        meanwhile by other means ends as a lock, with the folder made 0500 (#1162).
+
         `strict`, for a lock and the watcher: every look at whether the volume
         is still mounted reads the mount table strictly, and one that cannot be
         read raises "storage-failed" (mount_check_failed), never read as
@@ -1163,6 +1166,12 @@ class Container:
             if result.returncode == 0:
                 break
             if time.monotonic() > deadline:
+                # The volume may have gone between this loop's look and that last attempt (unmounted by hand, or
+                # another lock won), and fusermount then fails as P is no longer a mount point. Nothing mounted now is
+                # a locked profile: on to the bare folder's repair below, not "busy", and no detach of a bare folder
+                # (#1162). Asked as every look here is (strictly for a lock), before the detach and its `unless`.
+                if not mounted():
+                    break
                 if lazy_after:
                     check()
                     subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
