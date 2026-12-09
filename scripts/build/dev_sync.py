@@ -25,6 +25,12 @@ in one of three ways, and the last line printed says which:
               the build's own
   left alone  with --no-branding: the build's own branding, on any host
 
+The manifest lines of content/jar.mn (`% override ...`, the `content branding` registration) go with
+the branding: a package built before a line was added to jar.mn gets it in chrome/chrome.manifest,
+or a file synced into it would be packed and never used. Every line whose branding files the
+package will hold is written, and only those; a package with no chrome/chrome.manifest is refused.
+With --no-branding nothing is written to the manifest.
+
 --reset puts omni.ja and the window icons back from their .orig copies. The
 distribution files and the tools are generated in place and are not put back:
 unpack the package again for those, into an empty directory (or delete the
@@ -81,6 +87,20 @@ ICON_NAMES = tuple(f"default{size}.png" for size in (16, 32, 48, 64, 128))
 RENDERED, TEXT_ONLY, LEFT_ALONE = "rendered", "text only", "left alone"
 
 
+# Where browser.jar's lines go in the package, and what a `%` path in jar.mn stands for there: the
+# build writes `% content branding %content/branding/` as `content branding browser/content/branding/`
+# in chrome/chrome.manifest, which the omni.ja's root chrome.manifest names.
+MANIFEST = "chrome/chrome.manifest"
+JAR_BASE = "browser/"
+JAR_MANIFEST = re.compile(r"^%\s+(\S.*?)\s*$", re.M)
+BRANDING_URL = re.compile(r"chrome://branding/content/([^\s?#]+)")
+BRANDING_ENTRY = "chrome/browser/content/branding/"
+
+
+class Refused(ValueError):
+    """The package cannot take what this sync would put in it; nothing has been written."""
+
+
 def have_magick() -> bool:
     return shutil.which("magick") is not None
 
@@ -92,6 +112,51 @@ def jar_entries(content: Path) -> dict[str, Path]:
         name, source = match.group(1), match.group(2) or match.group(1)
         out[f"chrome/browser/content/branding/{name}"] = (content / source).resolve()
     return out
+
+
+def jar_manifest(content: Path) -> list[tuple[str, frozenset[str]]]:
+    """The manifest lines content/jar.mn gives the package, as the build writes them, each with the
+    omni.ja entries of the branding files it points at (chrome://branding/content/<name>)."""
+    out = []
+    for match in JAR_MANIFEST.finditer((content / "jar.mn").read_text(encoding="utf-8")):
+        words = [JAR_BASE + word[1:] if word.startswith("%") else word for word in match.group(1).split()]
+        line = " ".join(words)
+        out.append((line, frozenset(BRANDING_ENTRY + name for name in BRANDING_URL.findall(line))))
+    return out
+
+
+def manifest_additions(names: set[str], manifest: str | None, lines: list[tuple[str, frozenset[str]]]) -> list[str]:
+    """The lines of `lines` that a package holding the entries `names`, with `manifest` as its chrome
+    manifest, does not have yet: only those whose branding files it holds (a line that points at a file
+    the package does not have would point at nothing). Refused when the package has no manifest for them."""
+    wanted = [line for line, entries in lines if entries <= names]
+    if manifest is None:
+        if wanted:
+            raise Refused(
+                f"the package has no {MANIFEST}, where the {len(wanted)} manifest lines of jar.mn go; "
+                "nothing was changed: sync a package made by scripts/build/build_nulavio.sh, or pass --no-branding"
+            )
+        return []
+    present = {" ".join(line.split()) for line in manifest.splitlines()}  # as the engine reads it: words
+    out = []
+    for line in wanted:
+        if line not in present:
+            present.add(line)
+            out.append(line)
+    return out
+
+
+def with_manifest(source: Path, new: dict[str, bytes]) -> int:
+    """Add to `new` the chrome manifest of the package `source` with the lines of jar.mn it lacks for the
+    entries it will hold once `new` is written; returns how many lines were added."""
+    with zipfile.ZipFile(source) as package:
+        names = set(package.namelist())
+        manifest = package.read(MANIFEST).decode("utf-8") if MANIFEST in names else None
+    missing = manifest_additions(names | set(new), manifest, jar_manifest(BRANDING / "content"))
+    if missing:
+        text = manifest if manifest.endswith("\n") or not manifest else manifest + "\n"
+        new[MANIFEST] = (text + "".join(line + "\n" for line in missing)).encode("utf-8")
+    return len(missing)
 
 
 def rendered_branding(work: Path) -> tuple[dict[str, bytes], dict[str, bytes]]:
@@ -261,10 +326,19 @@ def main() -> int:
         elif mode == TEXT_ONLY:
             branding = text_branding()
         new.update(branding)
+        lines = 0
+        if mode != LEFT_ALONE:
+            built = original_of(omni)
+            try:
+                lines = with_manifest(built if built.is_file() else omni, new)
+            except Refused as refused:
+                parser.error(f"{omni}: {refused}")
         replaced, added = rewrite(omni, new)
     icon_count = sync_icons(icon_dir, icons)
     refresh(install)
     print(f"synced {install}: {replaced} entries replaced, {added} added; distribution and tools refreshed")
+    if lines:
+        print(f"manifest: {lines} lines of jar.mn added to {MANIFEST}, which this package was built without")
     if shell_provenance.STAMP in new:
         record = json.loads(new[shell_provenance.STAMP])
         print(f"shell: stamped {record['commit'][:12]}" + ("" if record["worktree_clean"] else ", tree with changes"))
