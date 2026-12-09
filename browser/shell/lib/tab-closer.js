@@ -8,22 +8,33 @@
    neither opened a new tab, and the second removal closed the window. Here a close in a window waits for the
    one before it there, so it counts after that removal took effect.
 
-   What is left open (#774): the engine has no check-and-remove in one step, so a removal follows a look that is
-   at least one round trip old when it lands. A tab navigated or dragged after the last look, or while its
-   removal is on its way, is still removed: a navigated tab with the page it now shows, and a tab dragged to a
-   window where it is the only visible one with that window. Each look reads the tab and the count in one call,
-   so the time from that read to the removal is as short as the engine allows. Closing that gap would take the
-   page removing its own tab once the background has decided (#774 says how); not done.
+   The engine has no check-and-remove in one step, so a removal follows a look that is at least one round trip
+   old when it lands (#774). Each look reads the tab and the count in one call, so the time from that read to
+   the removal is as short as the engine allows. While a close runs, the closer also listens to the engine's tab
+   events (#1394): a navigation that has started in the tab (it is loading, though its address has not changed
+   yet, so no look can see it) refuses the close, and a tab that is dragged, leaves the window or is hidden there
+   sends the close back to look again before anything is removed. A new tab it opened and then closes again
+   (takeBack) is left open when the engine reports a tab leaving, closed or hidden in that window as it counts.
+
+   What is left open: an event reaches the background one message after the engine sent it, and a removal
+   reaches the engine one message after the background sent it. A navigation that starts, or a drag that
+   lands, in that one round trip before the removal arrives is still not seen: a navigated tab is removed with
+   the page it now shows, and a tab dragged to a window where it is the only visible one closes that window
+   (takeBack's removal has the same gap). Closing it would take the page removing its own tab once the
+   background has decided (option 1 of #1394), which brings back what #753 removed: a page that never answers
+   leaves its tab. Not done.
 
    No imports and no `browser` global: `tabs` is the extension's `browser.tabs`, or a fake in the unit tests. */
 
 const MOVED = Symbol("moved");
 const LEFT = "the page that asked left its tab";
 const OPENS = 3; // new tabs one close may open, each looked at once it is open, when the person closes them
+const AGAIN = 3; // looks one close may take again because the window changed after one (#1394)
 
 /** Returns `close(tabId, url)`: closes that tab, leaving its window open on a new tab when it is the last visible
     one, as long as the tab still shows `url` (the page that asked). Resolves when the tab was removed; rejects
-    with the engine's error, or when the tab no longer shows that page, and the tab then stays. */
+    with the engine's error, or when the tab no longer shows that page or started loading another, and the tab
+    then stays. */
 export function tabCloser(tabs) {
   const last = new Map(); // window id -> the last close queued in that window
 
@@ -53,17 +64,77 @@ export function tabCloser(tabs) {
     return all.some(other => other.id !== tabId && !other.hidden);
   }
 
-  // A removal follows only a look that found another visible tab and came after an earlier look: a tab moved,
-  // navigated or left alone while it was counted is decided again, and nothing is opened or removed for a tab
-  // that left the page. A look always follows a new tab this close opened, so the person closing it is seen;
-  // after OPENS of them the close is refused, and every one the person closed is gone, so none is left over.
-  async function closeIn(windowId, tabId, url) {
+  // What the engine reports while one close runs (#1394), from the moment it is asked, the wait behind the
+  // closes before it in its window included. `left`: the tab started loading another document, or shows
+  // another address, which a look sees only once the new page is there. `changed`: since the last look began,
+  // the tab was dragged or moved, or a tab left the window the close counts in (`windowId`), was closed there
+  // or hidden, so that look's count may no longer hold. Listened to only while the close runs.
+  function watch(tabId, url) {
+    const seen = { left: false, changed: false, windowId: null };
+    const updated = (id, change, tab) => {
+      if (id === tabId && (change.status === "loading" || (change.url !== undefined && change.url !== url))) {
+        seen.left = true;
+      } else if (change.hidden === true && tab?.windowId === seen.windowId) {
+        seen.changed = true;
+      }
+    };
+    const moved = id => {
+      if (id === tabId) {
+        seen.changed = true;
+      }
+    };
+    const detached = (id, info) => {
+      if (id === tabId || info?.oldWindowId === seen.windowId) {
+        seen.changed = true;
+      }
+    };
+    const removed = (id, info) => {
+      if (info?.windowId === seen.windowId) {
+        seen.changed = true;
+      }
+    };
+    const listeners = [
+      [tabs.onUpdated, updated],
+      [tabs.onAttached, moved],
+      [tabs.onMoved, moved],
+      [tabs.onDetached, detached],
+      [tabs.onRemoved, removed],
+    ];
+    for (const [event, listener] of listeners) {
+      event.addListener(listener);
+    }
+    seen.stop = () => {
+      for (const [event, listener] of listeners) {
+        event.removeListener(listener);
+      }
+    };
+    return seen;
+  }
+
+  // A removal follows only a look that found another visible tab and came after an earlier look, with nothing
+  // reported since that look began: a tab moved, navigated or left alone while it was counted is decided again
+  // (up to AGAIN times), and nothing is opened or removed for a tab that left the page or started to. A look
+  // always follows a new tab this close opened, so the person closing it is seen; after OPENS of them the close
+  // is refused, and every one the person closed is gone, so none is left over.
+  async function closeIn(windowId, tabId, url, seen) {
     let opened = null; // the last new tab this close opened
+    seen.windowId = windowId;
     try {
-      for (let look = 0, opens = 0; ; look++) {
+      for (let look = 0, opens = 0, again = 0; ; look++) {
+        seen.changed = false;
         const others = await lookIn(windowId, tabId, url);
         if (others === MOVED) {
           return MOVED; // dragged to another window: counted there, after the closes queued there
+        }
+        if (seen.left) {
+          throw new Error(LEFT); // loading another page: what it shows next is never removed for this one
+        }
+        if (others && look > 0 && seen.changed) {
+          if (again === AGAIN) {
+            throw new Error("the window kept changing while the tab closed");
+          }
+          again++;
+          continue; // the window changed after the look began: look again
         }
         if (others && look > 0) {
           opened = null; // kept from here on: it keeps the window open, and a refused removal may come late
@@ -88,18 +159,24 @@ export function tabCloser(tabs) {
       }
     } finally {
       if (opened) {
-        await takeBack(opened.id, windowId);
+        await takeBack(opened.id, windowId, seen);
       }
     }
   }
 
   // The tab stays and its removal was never sent (it left the page, moved, or the close gave up): the new tab
   // opened for it goes again, so the window is as it was, but only when this read finds another visible tab
-  // there, so it is not what closes the window (the same one-round-trip gap as above). It opened a look or two
+  // there, so it is not what closes the window, and only when the engine reported no tab leaving, closed or
+  // hidden in that window while it read (#1394; the same one-round-trip gap as above). It opened a look or two
   // before, too soon to be the person's. Anything that fails here leaves it open, as before #774.
-  async function takeBack(newTab, windowId) {
+  async function takeBack(newTab, windowId, seen) {
     try {
+      seen.windowId = windowId;
+      seen.changed = false;
       const visible = (await tabs.query({ windowId })).filter(tab => !tab.hidden);
+      if (seen.changed) {
+        return; // left open: the count it read may no longer hold
+      }
       if (visible.some(tab => tab.id === newTab) && visible.some(tab => tab.id !== newTab)) {
         await tabs.remove(newTab);
       }
@@ -111,10 +188,10 @@ export function tabCloser(tabs) {
   // A close waits for the whole of the one before it in its window, however long that takes: a removal that asks
   // first (a page that warns before it is left) is still pending while the person answers, and a close counted
   // before that answer would count that tab as staying.
-  return async function close(tabId, url) {
+  async function closeWatched(tabId, url, seen) {
     const windowId = await where(tabId, url);
     const before = last.get(windowId) ?? Promise.resolve();
-    const mine = before.catch(() => {}).then(() => closeIn(windowId, tabId, url));
+    const mine = before.catch(() => {}).then(() => closeIn(windowId, tabId, url, seen));
     last.set(windowId, mine);
     const done = () => {
       if (last.get(windowId) === mine) {
@@ -122,6 +199,15 @@ export function tabCloser(tabs) {
       }
     };
     mine.then(done, done);
-    return (await mine) === MOVED ? close(tabId, url) : true;
+    return (await mine) === MOVED ? closeWatched(tabId, url, seen) : true;
+  }
+
+  return async function close(tabId, url) {
+    const seen = watch(tabId, url);
+    try {
+      return await closeWatched(tabId, url, seen);
+    } finally {
+      seen.stop();
+    }
   };
 }
