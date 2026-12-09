@@ -20,10 +20,12 @@ Two Shell pages that are a window's only tabs and close at the same moment (a pa
 used to count each other from their own documents, and the window closed (#741). The background now decides
 every close, one at a time per window: the window stays, on one new tab.
 
-A Shell page whose tab has started loading another page when its close is decided keeps its tab (#1394, #1433):
-the closer watches the engine's tab events while it closes, and a load that has started, though its address has
-not changed yet, refuses the close. The fixture holds that load before its headers, so the address stays the Shell
-page's while the close runs; without the watch, the tab was removed with the load in it.
+A Shell page whose tab has started loading another page when its close is decided keeps its tab (#1394, #1433): a
+load that has started, though its address has not changed yet, refuses the close. The fixture holds that load
+before its headers, so the address stays the Shell page's while the close runs. The engine reports that load to the
+background before the page's close message arrives, so the closer's look has to see the tab loading: with #1431's
+event watch alone (it listens from the moment the close is asked), or before it, the tab was removed with the load
+in it.
 """
 
 from __future__ import annotations
@@ -289,7 +291,8 @@ class LastTabCloseTest(unittest.TestCase):
     def test_04_a_close_refused_while_the_tab_starts_loading_another_page_keeps_the_tab(self):
         """#1433: the page sets its address and clicks Close in one script, in a window with one other tab, while
         the new page's response is held before its headers. The close is refused, the tab stays in its window, and
-        it loads the new page once the response is let through. Without #1431's watch the tab is removed."""
+        it loads the new page once the response is let through. With #1431's tab-closer.js, or the one before it, the
+        tab is removed."""
         page, _, button = PAGES[0]  # guard/review.html, #close
         server = HeldServer().__enter__()
         self.addCleanup(server.__exit__, None, None, None)

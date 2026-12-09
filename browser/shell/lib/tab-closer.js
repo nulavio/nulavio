@@ -10,11 +10,15 @@
 
    The engine has no check-and-remove in one step, so a removal follows a look that is at least one round trip
    old when it lands (#774). Each look reads the tab and the count in one call, so the time from that read to
-   the removal is as short as the engine allows. While a close runs, the closer also listens to the engine's tab
-   events (#1394): a navigation that has started in the tab (it is loading, though its address has not changed
-   yet, so no look can see it) refuses the close, and a tab that is dragged, leaves the window or is hidden there
-   sends the close back to look again before anything is removed. A new tab it opened and then closes again
-   (takeBack) is left open when the engine reports a tab leaving, closed or hidden in that window as it counts.
+   the removal is as short as the engine allows. A navigation that has started in the tab, though its address
+   has not changed yet, refuses the close (#1394): a look reads whether the tab is loading with its address, and
+   while a close runs the closer also listens to the engine's tab events, from the moment it is asked. A load that
+   started before that (a page that sets its address and asks to close in one script, #1433) was reported to the
+   background before the close was asked, so only a look sees it. A page asks to close only once its own document
+   has loaded (lib/tabs.js), so a load a look finds is never that page's own. A tab that is dragged, leaves the
+   window or is hidden there while a close runs sends the close back to look again before anything is removed.
+   A new tab it opened and then closes again (takeBack) is left open when the engine reports a tab leaving,
+   closed or hidden in that window as it counts.
 
    What is left open: an event reaches the background one message after the engine sent it, and a removal
    reaches the engine one message after the background sent it. A navigation that starts, or a drag that
@@ -38,11 +42,14 @@ const AGAIN = 3; // looks one close may take again because the window changed af
 export function tabCloser(tabs) {
   const last = new Map(); // window id -> the last close queued in that window
 
-  // Where the tab is now, refused when it no longer shows the page that asked: a tab navigated to another page
-  // while its close waited holds that page now, and is never removed for the one that left.
+  // Whether the tab still shows the page that asked, and is not loading another one: a tab navigated to another
+  // page holds that page now, or will once its load commits, and is never removed for the one that left.
+  const stays = (tab, url) => tab.url === url && tab.status !== "loading";
+
+  // Where the tab is now, refused when it no longer shows the page that asked or started to leave it.
   async function where(tabId, url) {
     const tab = await tabs.get(tabId);
-    if (tab.url !== url) {
+    if (!stays(tab, url)) {
       throw new Error(LEFT);
     }
     return tab.windowId;
@@ -58,7 +65,7 @@ export function tabCloser(tabs) {
       await where(tabId, url); // left the page, or gone: refused; anywhere else: counted where it is now
       return MOVED;
     }
-    if (tab.url !== url) {
+    if (!stays(tab, url)) {
       throw new Error(LEFT);
     }
     return all.some(other => other.id !== tabId && !other.hidden);
@@ -66,7 +73,7 @@ export function tabCloser(tabs) {
 
   // What the engine reports while one close runs (#1394), from the moment it is asked, the wait behind the
   // closes before it in its window included. `left`: the tab started loading another document, or shows
-  // another address, which a look sees only once the new page is there. `changed`: since the last look began,
+  // another address, which a look sees too, unless the load started and ended between two looks. `changed`: since the last look began,
   // the tab was dragged or moved, or a tab left the window the close counts in (`windowId`), was closed there
   // or hidden, so that look's count may no longer hold. Listened to only while the close runs.
   function watch(tabId, url) {
