@@ -5621,6 +5621,36 @@ class OpenProfileTest(Home):
                 entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
                 self.assertEqual(entry["reason"], reason)
                 self.assertIn(blocked, entry["capability"].split(","))
+        # The page's site taken off the agent's list while the link's navigate question, for another of its sites, is
+        # open: submit_forms was allowed at a site the agent may no longer use, and navigate's own answer, for the
+        # link's site, does not see it.
+        for answer in ("once", "session"):
+            with self.subTest(tool="click", change="site removed", answer=answer):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer=answer)
+                registry.set_domains(agent["id"], ["mail.example", "docs.example"])
+                for capability in ("submit_forms", "navigate"):
+                    registry.grant(agent["id"], capability, "ask")
+
+                def removed(agent_id=agent["id"], approver=approver):
+                    if approver.asked[-1][0] == "navigate":
+                        registry.set_domains(agent_id, ["docs.example"])
+
+                approver.meanwhile = removed
+                info = {"connected": True, "submits": True, "href": "https://docs.example/sent"}
+                with (
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value=info),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertTrue(result["isError"], result)
+                self.assertEqual([c for c, _ in approver.asked], ["submit_forms", "navigate"])
+                self.assertEqual(approver.asked[-1], ("navigate", "https://docs.example"))
+                self.assertFalse(self.ACTS & set(commands), commands)
+                self.assertIn("outside the sites this agent may use", result["content"][0]["text"])
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["reason"], "out-of-scope")
+                self.assertIn("submit_forms", entry["capability"].split(","))
 
     def test_a_yes_given_earlier_in_the_call_is_reused_after_a_later_question(self):
         # I7: the look after a question refuses only what is blocked now. A yes given earlier in the call is not asked
