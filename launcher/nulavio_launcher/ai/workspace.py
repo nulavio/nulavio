@@ -120,7 +120,7 @@ def workspaces_root() -> Path:
 def held_elsewhere(agent_id: str) -> bool:
     """Another session holds this agent's persistent AI Workspace now (Workspace.claim, #705): a look the Bridge takes
     before a call's first question, so a call that can only be refused asks nothing first. It writes nothing: no
-    folder, no lock file. It takes the lock for an instant and lets it go, which claim() waits out (CLAIM_WAIT). Only
+    folder, no lock file. It takes the lock, shared, for an instant and lets it go, which claim() waits out (CLAIM_WAIT). Only
     a look: claim() decides. Never asked by the session that holds it (a second descriptor of one process is refused
     too)."""
     try:
@@ -129,7 +129,7 @@ def held_elsewhere(agent_id: str) -> bool:
     except OSError:
         return False  # none yet (no session started there), or one that claim() refuses itself
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # shared: two looks at once never refuse each other
     except BlockingIOError:
         return True
     except OSError:

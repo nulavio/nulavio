@@ -8073,20 +8073,21 @@ class WorkspaceTest(Home):
         with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(started)), \
                 mock.patch.object(workspace, "Bidi"):  # fmt: skip
             first.start()
-            self.assertTrue(first.claimed)
-            self.assertFalse(os.get_inheritable(first._session_fd))  # the engine and other children never get it
             files = {name: (first.profile_dir / name).read_bytes()
                      for name in ("user.js", "WebDriverBiDiServer.json", workspace.GUARD_READY)}  # fmt: skip
             (first.profile_dir / workspace.OLD_RAW_MARKER).write_text("{}")  # a start removes it: this one must not
-            with self.assertRaises(workspace.WorkspaceInUse) as refused:
+            with self.assertRaises(workspace.WorkspaceError) as refused:
                 second.start()
-            self.assertNotIn(str(self.home), str(refused.exception))
             self.assertEqual(len(started), 1)
-            self.assertFalse(second.claimed)
             self.assertIsNone(second.process)
             for name, data in files.items():
                 self.assertEqual((first.profile_dir / name).read_bytes(), data, name)
             self.assertTrue((first.profile_dir / workspace.OLD_RAW_MARKER).exists())
+            self.assertIsInstance(refused.exception, workspace.WorkspaceInUse)
+            self.assertNotIn(str(self.home), str(refused.exception))
+            self.assertTrue(first.claimed)
+            self.assertFalse(second.claimed)
+            self.assertFalse(os.get_inheritable(first._session_fd))  # the engine and other children never get it
             self.assertTrue(workspace.held_elsewhere("ag-1"))
             # The hold lasts the Workspace's life: an engine that ended and is started again (#640) keeps it.
             first.stop_engine()
@@ -8180,9 +8181,13 @@ class WorkspaceTest(Home):
         agent, _ = registry.add("Pesquisa", "other", "restricted")
         registry.grant(agent["id"], "read_pages", "ask")
         engine = mock.Mock(path=Path("/opt/engine/nulavio"), vendor="Nulavio")
-        holder = Workspace(agent["id"], engine=engine, headless=True)  # the first session's
-        holder.claim()
+        holder = Workspace(agent["id"], engine=engine, headless=True)  # the first session's, its engine running
+        first: list = []
+        with mock.patch.object(workspace.subprocess, "Popen", side_effect=self._engine_popen(first)), \
+                mock.patch.object(workspace, "Bidi"):  # fmt: skip
+            holder.start()
         self.addCleanup(holder.stop)
+        user_js = (holder.profile_dir / "user.js").read_bytes()
 
         def factory(_agent):
             ws = Workspace(agent["id"], engine=engine, headless=True)
@@ -8208,7 +8213,8 @@ class WorkspaceTest(Home):
             self.assertEqual(result["content"][0]["text"], text)
             self.assertEqual(approver.asked, [("read_pages", None)])
             popen.assert_not_called()
-        self.assertFalse((holder.profile_dir / "user.js").exists())
+        self.assertEqual((holder.profile_dir / "user.js").read_bytes(), user_js)
+        self.assertTrue((holder.profile_dir / "WebDriverBiDiServer.json").exists())
         # Tools that never use the AI Workspace still answer, and once the first session ends the second one may use it.
         self.assertFalse(bridge.call("profiles_list", {})["isError"])
         holder.stop()
