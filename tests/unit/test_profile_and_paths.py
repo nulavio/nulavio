@@ -1759,6 +1759,19 @@ class GuardAtLaunchTest(TempHome):
         self.assertEqual(code, 3, said)  # prepared: the protective user.js line is gone, the weakened value counts
         self.assertIn("guard [critical] security.sandbox.content.level=0", said)
 
+    def test_a_profile_that_closes_during_an_open_profile_audit_that_refused_it_is_prepared(self):
+        # #805: the open-profile audit finds a critical user.js line, and the engine exits during it. Preparing
+        # replaces that user.js, so the start is not refused on it: the stopped-profile audit decides.
+        self.prof.path.joinpath("prefs.js").write_text("")
+        self.prof.path.joinpath("user.js").write_text(self.WEAK)
+        calls = iter([os.getpid()])
+        with mock.patch.object(profile.Profile, "running_pid", lambda _self: next(calls, None)):
+            code, said = self.run_cli()
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("refusing to start", said)
+        self.assertNotIn("security.sandbox.content.level", said)
+        self.assertNotIn("security.sandbox.content.level", prefs.read_user_prefs(self.prof.path / "user.js"))
+
     def test_confinement_is_set_up_only_after_the_guard_allows_the_start(self):
         for effect in (lambda command, **_: command, confine.ConfineError("not starting: no bubblewrap")):
             with self.subTest(effect), mock.patch.object(confine, "wrap", side_effect=effect) as wrap:
@@ -1903,6 +1916,179 @@ class KilledBridgeMarksTest(TempHome):
                 checks = dict((c.name, c.status) for c in doctor.check_profiles() if c.area == "guard")
                 self.assertEqual(checks.get("work: remote.prefs.recommended"), rated, checks)
                 self.assertEqual(self.prefs_js.read_bytes(), data)
+
+
+ENGINE_STAND_IN = """\
+import fcntl, os, sys
+folder = sys.argv[1]
+fd = os.open(os.path.join(folder, ".parentlock"), os.O_WRONLY | os.O_CREAT, 0o600)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # F_SETLK over the whole file, as nsProfileLock::LockWithFcntl
+except OSError:
+    print("refused", flush=True)  # one try: the engine tries again for up to 5 s (LockProfile), the test starts it again
+    sys.exit(0)
+link = os.path.join(folder, "lock")
+os.symlink(f"127.0.0.1:+{os.getpid()}", link)  # after the lock, as the engine makes it
+path = os.path.join(folder, "prefs.js")
+try:
+    with open(path, "rb") as f:
+        loaded = f.read()  # the engine loads prefs.js once it has the profile
+except FileNotFoundError:
+    loaded = b""
+print("open", flush=True)
+change = sys.stdin.readline().rstrip("\\n")
+with open(path + ".new", "wb") as f:
+    f.write(loaded + change.encode() + b"\\n")  # it saves what it loaded, with its own change
+os.replace(path + ".new", path)
+os.unlink(link)
+print("saved", flush=True)
+sys.stdin.read()
+"""
+
+
+def engine_stand_in(test: unittest.TestCase, folder: Path) -> tuple[subprocess.Popen, str]:
+    """An engine started on `folder` from outside the launcher (#842): a child process that takes the fcntl lock of
+    the folder's `.parentlock` as the engine does (F_SETLK, which does not wait), and only then makes its `+` link and
+    loads prefs.js. Gives the child and what it said: "refused" when the lock was held (one try; the engine tries again
+    every 100 ms for up to 5 s, which a test does by starting it again), "open" when it has the profile; then a line
+    on its stdin is its change, saved over prefs.js as the engine saves it (what it loaded, with that change), and it
+    says "saved"."""
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", ENGINE_STAND_IN, str(folder)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    test.addCleanup(child.stdout.close)
+    test.addCleanup(child.wait, 10)
+    test.addCleanup(child.stdin.close)
+    return child, child.stdout.readline().strip()
+
+
+def engine_saves(child: subprocess.Popen, change: str) -> None:
+    child.stdin.write(change + "\n")
+    child.stdin.flush()
+    assert child.stdout.readline().strip() == "saved"
+
+
+class EngineStartedDuringPrepareTest(TempHome):
+    """#842: `nulavio run` replaces prefs.js only while no engine uses the profile, and an engine started from outside
+    the launcher (the packaged browser run directly, its own profile menu) does not take prefs_js_lock. The launcher
+    holds the engine's own lock from its look at the profile to the end of the replace: such an engine started in
+    between opens the profile only once the launcher is done, and one that took the profile first is left its
+    prefs.js."""
+
+    ENGINE_CHANGE = 'user_pref("browser.engine.saved", true);'
+
+    def setUp(self):
+        super().setUp()
+        self.prof = profile.create("work")
+        self.prefs_js = self.prof.path / "prefs.js"
+        (self.prof.path / ".parentlock").touch(0o600)  # as an engine that opened the profile before left it
+
+    def test_an_engine_started_during_the_replace_opens_the_profile_only_after_it(self):
+        self.prefs_js.write_text('user_pref("termsofuse.acceptedVersion", 4);\n')
+        real_write = paths.write_private_file
+        said = []
+
+        def write(path, data, **kw):
+            if Path(path).name == "prefs.js" and not said:
+                said.append(engine_stand_in(self, self.prof.path)[1])  # after the look, before the replace
+            return real_write(path, data, **kw)
+
+        with mock.patch.object(paths, "write_private_file", write):
+            written = profile.prepare_for_launch(self.prof, {"engine": "test"})
+        self.assertTrue(written, "nothing to append: the replace was not reached")
+        self.assertEqual(said, ["refused"])
+        replaced = self.prefs_js.read_text()
+        self.assertIn("Nulavio launcher: applied", replaced)
+        # Once the launcher is done, the engine opens the profile, loads the replaced file and saves over it.
+        engine, said_now = engine_stand_in(self, self.prof.path)
+        self.assertEqual(said_now, "open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual(self.prefs_js.read_text(), replaced + self.ENGINE_CHANGE + "\n")
+
+    def test_an_engine_that_opened_the_profile_after_the_look_is_left_its_prefs_js(self):
+        # A killed bridge's marks: before #842 they were taken out right after the look, with no look again before.
+        original = (
+            'user_pref("termsofuse.acceptedVersion", 4);\n'
+            'user_pref("remote.prefs.recommended", false);\n'
+            f'user_pref("nulavio.ai.workspace", "ag-0123456789ab:{gone_pid()}");\n'
+        ).encode()
+        self.prefs_js.write_bytes(original)
+        real_running_pid = profile.Profile.running_pid
+        engines = []
+
+        def running_pid(prof, **kw):
+            pid = real_running_pid(prof, **kw)
+            if pid is None and not engines:
+                engines.append(engine_stand_in(self, prof.path))  # right after the launcher's look
+            return pid
+
+        with mock.patch.object(profile.Profile, "running_pid", running_pid), self.assertRaises(profile.ProfileInUse):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+        engine, said = engines[0]
+        self.assertEqual(said, "open")
+        self.assertEqual(self.prefs_js.read_bytes(), original, "the launcher wrote into a profile an engine has open")
+        engine_saves(engine, self.ENGINE_CHANGE)
+        self.assertEqual(self.prefs_js.read_bytes(), original + self.ENGINE_CHANGE.encode() + b"\n")
+        self.assertNotIn("pending_seed_write", self.prof.load_settings())
+
+    def test_the_lock_holds_while_the_launcher_reads_the_engines_lock_itself(self):
+        """The lock is an open-file-description one: `running_pid` opening and closing `.parentlock` in this process
+        (parentlock_holder) does not let it go, as it would a POSIX lock. A crashed engine's `+` link is there, so
+        `running_pid` gets past the link to that read. Free again after the block."""
+        lock_link = self.prof.path / "lock"
+        os.symlink(f"127.0.0.1:+{gone_pid()}", lock_link)
+        read = []
+        real_holder = profile.parentlock_holder
+
+        def parentlock_holder(*args, **kw):
+            read.append(True)
+            return real_holder(*args, **kw)
+
+        with profile.engine_lock(self.prof.path, "work") as held:
+            self.assertTrue(held)
+            with mock.patch.object(profile, "parentlock_holder", parentlock_holder):
+                self.assertIsNone(self.prof.running_pid())
+            self.assertEqual(read, [True], "running_pid did not read the engine's lock")
+            lock_link.unlink()  # gone, as the stand-in makes its own
+            self.assertEqual(engine_stand_in(self, self.prof.path)[1], "refused")
+        engine, said = engine_stand_in(self, self.prof.path)
+        self.assertEqual(said, "open")
+        with self.assertRaises(profile.ProfileInUse), profile.engine_lock(self.prof.path, "work"):
+            self.fail("the engine's lock was taken while the engine held it")
+        engine_saves(engine, self.ENGINE_CHANGE)
+
+    def test_no_lock_is_taken_where_it_is_not_the_profiles_own(self):
+        """No `.parentlock` (none is made), a link, a hard link from another profile, or a file system that does not
+        lock: no lock, and the caller looks again right before the replace, as before #842."""
+        lock = self.prof.path / ".parentlock"
+        lock.unlink()
+        with profile.engine_lock(self.prof.path, "work") as held:
+            self.assertFalse(held)
+        self.assertFalse(os.path.lexists(lock))
+        other = self.home / "other.parentlock"
+        other.touch(0o600)
+        for make in (lambda: os.symlink(other, lock), lambda: os.link(other, lock)):
+            with self.subTest(make):
+                make()
+                try:
+                    with profile.engine_lock(self.prof.path, "work") as held:
+                        self.assertFalse(held)
+                finally:
+                    lock.unlink()
+        lock.touch(0o600)
+        no_locks = OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+        with mock.patch.object(profile.fcntl, "fcntl", side_effect=no_locks), profile.engine_lock(self.prof.path, "w") as held:
+            self.assertFalse(held)
+
+    def test_without_the_engines_lock_the_profile_is_looked_at_again_before_the_replace(self):
+        (self.prof.path / ".parentlock").unlink()
+        calls = iter([None])  # the first look finds no engine; the one right before the replace finds one
+        with (
+            mock.patch.object(profile.Profile, "running_pid", lambda _self, **_: next(calls, 4242)),
+            self.assertRaises(profile.ProfileInUse),
+        ):
+            profile.prepare_for_launch(self.prof, {"engine": "test"})
+        self.assertFalse(self.prefs_js.exists())
 
 
 class DryRunCommandTest(TempHome):
