@@ -3,7 +3,7 @@
 
 import { localize, t } from "../lib/i18n.js";
 import { keyElements, nulavioKeys } from "../lib/keys.js";
-import { engineInSentence } from "../lib/names.js";
+import { engineHost, engineInSentence } from "../lib/names.js";
 import { providerName, providerStatus } from "../lib/providers.js";
 import { wireSettingsLinks } from "../lib/settings.js";
 import { chip, confirmDialog, errorText, h, settleRadioChanges, stateBadge } from "../lib/ui.js";
@@ -316,7 +316,11 @@ async function showHere() {
 // UX3G N5: the label and the search use the same engine. The engine is read
 // only after the profile's first-run search migration has settled, and a
 // search made before then waits for it instead of guessing.
+// #934: the engine as the page shows it: with Nulavio Search its id, name, provider and the host its searches go to,
+// as `state()` gives them; without it, its name only.
 let shownEngine = null;
+// The engine in a sentence, as the placeholder names it.
+let shownWords = "";
 
 // The engine the search goes to, and the keys of the curated providers: an engine that is not one of them is named
 // with the host its searches go to (#828).
@@ -337,14 +341,26 @@ async function defaultEngine() {
 
 async function showEngine() {
   const { engine, curated } = await defaultEngine();
-  // The search goes to the engine by the name the engine stores, never by the text shown.
-  shownEngine = engine?.name ?? null;
+  shownEngine = engine ?? null;
   const input = document.getElementById("search-input");
   // The engine names itself: isolated, so direction controls in its name do not reorder the words (#796), and with its
   // host when it is not a curated provider, so two engines whose names read the same are told apart (#828).
-  input.placeholder = shownEngine
-    ? t("searchWith", [engineInSentence(engine, { curated, withHost: (name, host) => t("engineNamedHost", [name, host]) })])
-    : t("searchPlaceholder");
+  shownWords = shownEngine
+    ? engineInSentence(shownEngine, { curated, withHost: (name, host) => t("engineNamedHost", [name, host]) })
+    : "";
+  input.placeholder = shownEngine ? t("searchWith", [shownWords]) : t("searchPlaceholder");
+  // #934: that host also on a line of its own under the field, tied to it: the placeholder can be cut where the form is
+  // narrow, and it goes away once something is typed. Not described by the line while it is hidden (a hidden element
+  // named by aria-describedby is still read).
+  const to = document.getElementById("search-to");
+  const host = shownEngine ? engineHost(shownEngine, curated) : "";
+  to.textContent = host ? t("chooseEngineHost", [host]) : "";
+  to.hidden = !host;
+  if (host) {
+    input.setAttribute("aria-describedby", "search-to");
+  } else {
+    input.removeAttribute("aria-describedby");
+  }
 }
 const engineShown = showEngine().catch(() => {});
 
@@ -355,8 +371,25 @@ document.getElementById("search").addEventListener("submit", async event => {
     return;
   }
   await engineShown;
-  if (shownEngine) {
-    browser.search.search({ query: text, engine: shownEngine, disposition: "CURRENT_TAB" });
+  const error = document.getElementById("search-error");
+  error.textContent = "";
+  const shown = shownEngine;
+  if (browser.nulavioSearch && shown?.id) {
+    // #934: by the engine's id and the host shown, in the one privileged call that sends the search: it is sent only
+    // while the default engine is still that one, at that host. A search by name would go to whatever engine holds the
+    // name by then (replaced in another window, or its address changed).
+    try {
+      await browser.nulavioSearch.search({ id: String(shown.id), host: String(shown.host ?? ""), text });
+    } catch (e) {
+      // Nothing was sent. The label and the line are read again, and the words say where a search goes now; the text
+      // stays in the field, sent only when the person searches again.
+      await showEngine().catch(() => {});
+      const changed = /search-engine-changed/.test(String(e?.message)) && shownEngine;
+      error.textContent = changed ? t("searchEngineChanged", [shownWords]) : errorText(e);
+    }
+  } else if (shown) {
+    // Without Nulavio Search: the engine by the name the engine stores, never by the text shown.
+    browser.search.search({ query: text, engine: shown.name, disposition: "CURRENT_TAB" });
   } else {
     browser.search.query({ text, disposition: "CURRENT_TAB" });
   }

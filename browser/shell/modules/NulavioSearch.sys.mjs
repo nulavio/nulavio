@@ -14,7 +14,9 @@
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   ConfigSearchEngine: "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
+  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
+  SearchUIUtils: "moz-src:///browser/components/search/SearchUIUtils.sys.mjs",
   SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   UserSearchEngine: "moz-src:///toolkit/components/search/UserSearchEngine.sys.mjs",
 });
@@ -27,6 +29,8 @@ const PREF_SUGGEST = "browser.search.suggest.enabled";
 const PREF_SUGGEST_PRIVATE = "browser.search.suggest.enabled.private";
 const MIGRATION_VERSION = 1;
 const MAX_URL_LENGTH = 2048;
+/** The longest text the new tab's search sends (#934): far more than anyone types, so only a page's mistake is refused. */
+const MAX_QUERY_LENGTH = 65536;
 const SUGGEST_TYPE = "application/x-suggestions+json";
 
 /* Providers Nulavio offers by name. URLs come from each provider's own
@@ -481,6 +485,51 @@ class NulavioSearchClass {
   namedOf(id) {
     const engine = lazy.SearchService.getEngineById(String(id));
     return engine && !engine.hidden ? { id: engine.id, name: engine.name, host: engine.searchUrlDomain, provider: this.#providerKey(engine) } : null;
+  }
+
+  /**
+   * #934: the new tab's search, sent only to the engine the page shows. `id` and `host` are the default engine and the
+   * host its searches go to as the page last read them (`state()`), `text` what the person typed. The default is read
+   * here, at the moment of sending, for the kind of window the page's tab is in (the private default in a private
+   * window), and the search is made with that very engine, in the page's own tab. When the default is another engine,
+   * or its searches now go to another host (replaced in another window under the same name, or its address changed),
+   * nothing is sent ("search-engine-changed"): the page reads the engine again and says where a search would go before
+   * the person sends it again. A search by name, as the WebExtension `search.search()` makes it, would go to whatever
+   * engine holds that name then. `browser` and `principal` are the calling page's, from the experiment's context.
+   */
+  async search({ id, host, text } = {}, { browser = null, principal = null } = {}) {
+    if (
+      typeof id !== "string" ||
+      !id ||
+      typeof host !== "string" || // "" only for an engine whose search address has no host, as `list()` gives it
+      typeof text !== "string" ||
+      !text.trim() ||
+      text.length > MAX_QUERY_LENGTH
+    ) {
+      fail("invalid-search");
+    }
+    const win = browser?.ownerGlobal;
+    const tab = win?.gBrowser?.getTabForBrowser(browser);
+    if (!tab || !principal) {
+      fail("invalid-search"); // not a page in a tab of a browser window
+    }
+    await lazy.SearchService.init();
+    const engine = lazy.PrivateBrowsingUtils.isBrowserPrivate(browser)
+      ? await lazy.SearchService.getDefaultPrivate()
+      : await lazy.SearchService.getDefault();
+    if (!engine || engine.id !== id || engine.searchUrlDomain !== host) {
+      fail("search-engine-changed");
+    }
+    // The engine's own way to search (what `search.search()` calls), with this engine and this tab named.
+    await lazy.SearchUIUtils.loadSearch({
+      window: win,
+      searchText: text,
+      where: "current",
+      engine,
+      tab,
+      triggeringPrincipal: principal,
+      sapSource: "webextension",
+    });
   }
 
   /**

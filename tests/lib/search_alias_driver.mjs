@@ -2,7 +2,9 @@
 // releaseReservedAliases in browser/shell/modules/NulavioSearch.sys.mjs) against a stand-in for the engine's search
 // service, and prints, as JSON, what each case did. The stand-in notifies a change to an engine the way the engine's
 // SearchUtils.notifyAction does: synchronously, from the alias setter. Used by tests/unit/test_search_alias.py; the
-// real engine is exercised by tests/integration/test_search.py (05b, 08).
+// real engine is exercised by tests/integration/test_search.py (05b, 08). It also runs the new tab's search (#934:
+// `search()`, sent only to the default engine the page shows) against stand-ins for the engine's defaults, its private
+// browsing check and SearchUIUtils.loadSearch, which records what would have been loaded.
 //
 //     node tests/lib/search_alias_driver.mjs <NulavioSearch module>
 
@@ -215,5 +217,71 @@ ddg.hidden = true;
 const hiddenNamed = NulavioSearch.namedOf(ddg.id);
 ddg.hidden = false;
 out.namedOf = { was, now, gone: NulavioSearch.namedOf("user-none"), hidden: hiddenNamed, back: NulavioSearch.namedOf(ddg.id) };
+
+// #934: the new tab's search goes only to the default engine the page shows, by its id and the host its searches go to.
+const shownOne = await add("Shown", "");
+const otherOne = await add("Other", "");
+let normalDefault = shownOne;
+let privateDefault = otherOne;
+SearchService.getDefault = async () => normalDefault;
+SearchService.getDefaultPrivate = async () => privateDefault;
+const loads = [];
+stand.SearchUIUtils = { loadSearch: async options => void loads.push(options) };
+stand.PrivateBrowsingUtils = { isBrowserPrivate: browser => Boolean(browser.private) };
+const tab = { linkedBrowser: null };
+const win = { gBrowser: null };
+// The page's own browser element, in a tab of a window; `inTab: false` is one the window does not have as a tab.
+const page = ({ isPrivate = false, inTab = true } = {}) => {
+  const browser = { private: isPrivate, ownerGlobal: win };
+  win.gBrowser = { getTabForBrowser: each => (inTab && each === browser ? tab : null) };
+  tab.linkedBrowser = browser;
+  return browser;
+};
+const principal = { origin: "moz-extension://shell" };
+const send = async (shown, { browser = page(), from = principal } = {}) => {
+  const before = loads.length;
+  const refused = await code(() => NulavioSearch.search(shown, { browser, principal: from }));
+  const sent = loads.slice(before).map(each => ({
+    engine: each.engine.id,
+    host: each.engine.searchUrlDomain,
+    text: each.searchText,
+    where: each.where,
+    inPagesTab: each.tab === tab && each.window === win,
+    principal: each.triggeringPrincipal === principal,
+    sapSource: each.sapSource,
+  }));
+  return { refused, sent };
+};
+out.newTabSearch = { ids: { shown: shownOne.id, other: otherOne.id } };
+out.newTabSearch.same = await send({ id: shownOne.id, host: "shown.example", text: "gatos" });
+// A private window's page shows the private default, and only that one is searched there.
+out.newTabSearch.privateShowsNormal = await send({ id: shownOne.id, host: "shown.example", text: "gatos" }, { browser: page({ isPrivate: true }) });
+out.newTabSearch.privateShowsPrivate = await send({ id: otherOne.id, host: "other.example", text: "gatos" }, { browser: page({ isPrivate: true }) });
+// Replaced in another window: removed and added again under the same name, elsewhere.
+const replacement = new UserSearchEngine({ id: `user-${nextId++}`, name: "Shown", url: "https://elsewhere.example/?q={searchTerms}" });
+engines.splice(engines.indexOf(shownOne), 1, replacement);
+normalDefault = replacement;
+out.newTabSearch.replaced = await send({ id: shownOne.id, host: "shown.example", text: "gatos" });
+out.newTabSearch.replacedReadAgain = await send({ id: replacement.id, host: "elsewhere.example", text: "gatos" });
+// The same engine, its address changed.
+replacement.url = "https://moved-again.example/?q={searchTerms}";
+out.newTabSearch.addressChanged = await send({ id: replacement.id, host: "elsewhere.example", text: "gatos" });
+// What a page sends that is not a search, and a call from anything but a page in a tab.
+const valid = { id: replacement.id, host: "moved-again.example", text: "gatos" };
+out.newTabSearch.invalid = {};
+for (const [name, shown, options] of [
+  ["blank", { ...valid, text: "   " }],
+  ["textNotString", { ...valid, text: 5 }],
+  ["tooLong", { ...valid, text: "a".repeat(65537) }],
+  ["noId", { host: valid.host, text: valid.text }],
+  ["hostNotString", { ...valid, host: null }],
+  ["nothing", undefined],
+  ["notInATab", valid, { browser: page({ inTab: false }) }],
+  ["noBrowser", valid, { browser: null }],
+  ["noPrincipal", valid, { from: null }],
+]) {
+  out.newTabSearch.invalid[name] = await send(shown, options);
+}
+out.newTabSearch.longest = (await send({ ...valid, text: "a".repeat(65536) })).sent.length;
 
 process.stdout.write(JSON.stringify(out));
