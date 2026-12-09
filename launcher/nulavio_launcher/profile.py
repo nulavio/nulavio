@@ -432,7 +432,14 @@ class Profile:
         fcntl lock cannot be read, or a lock held there is not the one this folder's engine takes (#1142 review).
 
         `strict`: a lock that is there and cannot be read (an I/O error, no permission) raises that OSError instead of
-        being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none.
+        being taken for no lock; no lock, or a "lock" that is no link (an engine on Linux makes a link), is still none,
+        unless `.parentlock` is held (#1168). An engine takes that lock before it makes its link (nsProfileLock::Lock:
+        LockWithFcntl, then LockWithSymlink), so one started outside the launcher holds it with no link for a moment,
+        and the strict readers (an interrupted protection's undo, the watcher and "lock on exit", the AI Bridge's
+        clean-up) would read it as no engine and delete or unmount what it opens. Held by an engine's lock with a PID
+        this process can see, that PID is the engine's; any other lock held there (an engine in a PID namespace this
+        process cannot see, a lock of another shape) raises OSError(EBUSY), as a lock that cannot be read. Without
+        `strict` nothing changes: a missing link is no engine.
         """
         lock = self.path / "lock"
         # The link and the engine's lock are read in the same folder, through one handle: a folder moved to P in
@@ -446,11 +453,19 @@ class Profile:
             folder = None
         try:
             pid = self._link_pid(folder, strict=strict)
-            held = parentlock_holder(folder) if pid is not None and folder is not None else None
+            held = parentlock_holder(folder) if (pid is not None or strict) and folder is not None else None
         finally:
             if folder is not None:
                 os.close(folder)
         if pid is None:
+            # Strict, no link (#1168): an engine starting holds `.parentlock` before it makes its link. Its PID when
+            # the lock is of the engine's shape and the kernel names the holder; any other held lock cannot be read as
+            # an engine's or as none, so it is a lock that cannot be read, as `strict` raises one.
+            if held is not None and held[0]:
+                if held[1]:
+                    return held[1]
+                unnamed = "the engine's .parentlock is held by a process that cannot be named"
+                raise OSError(errno.EBUSY, unnamed, str(self.path / ".parentlock"))
             return None
         # The engine's own lock answers first (#1083): nobody holds P/.parentlock, so no engine has this profile,
         # whatever process got the PID and whatever its command line says; someone does, so an engine has it, whatever

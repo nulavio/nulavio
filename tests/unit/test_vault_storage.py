@@ -5062,6 +5062,28 @@ class InterruptedMigrationTest(StorageCase):
         self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
         self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
 
+    def test_a_protection_killed_during_its_copy_is_not_undone_under_an_engine_with_no_link_yet(self):
+        """#1168: an engine takes its .parentlock lock before it makes its lock link (nsProfileLock::Lock), so one
+        started outside the launcher on the half-copied volume at P has it with no link for a moment. running_pid()
+        read the missing link as no engine, and the undo unmounted the volume under it and deleted P.vault and P. The
+        undo reads the held lock as an engine now: "in-use", and everything is left as it is. Once that engine is gone
+        (its lock free, still no link), the undo runs as before."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        written = path / "session.txt"  # in the volume
+        written.write_text("written by the session")
+        _pid, engine_ends = hold_parentlock(self, path)  # the engine holds its .parentlock, and has made no link yet
+        self.assertFalse(os.path.lexists(path / "lock"))
+        with self.assertRaises(storage.EngineOnProfile) as ctx:
+            storage.recover_interrupted(path)
+        self.assertEqual(ctx.exception.code, "in-use")
+        self.assert_left(path, written, mounted=True)
+        self.assertFalse(path.with_name(path.name + ".migrating.lock").exists())  # the migration lock is let go
+        engine_ends()
+        self.assertEqual(storage.recover_interrupted(path), "undone")
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
     def test_an_engine_lock_that_cannot_be_read_is_not_taken_for_none(self):
         """#1043 review: an I/O error reading P/lock (a damaged volume, say) made Profile.running_pid() answer as for no
         lock, and the undo ran under whatever engine had P open. A lock that is there and cannot be read now refuses
