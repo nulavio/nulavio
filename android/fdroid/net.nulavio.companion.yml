@@ -1,8 +1,9 @@
 # The recipe as submitted to fdroiddata (metadata/net.nulavio.companion.yml) on 2026-11-11, for tag
 # companion-v0.1.0 (ADR 0005, decision D4: F-Droid first); 0.2.0 (pairing version 2) added for the tag
-# companion-v0.2.0, 0.2.1 (the malformed-QR fix, #769, and the new icon, #858) for companion-v0.2.1, and 0.2.2
-# (Bouncy Castle 1.87, built with Gradle 9.9.2 and the Android Gradle plugin 9.5.3) for companion-v0.2.2, each tag made
-# with the release that ships it. Localized metadata is mirrored in
+# companion-v0.2.0, 0.2.1 (the malformed-QR fix, #769, and the new icon, #858) for companion-v0.2.1, 0.2.2
+# (Bouncy Castle 1.87, built with Gradle 9.9.2 and the Android Gradle plugin 9.5.3) for companion-v0.2.2, and 0.2.3
+# (a message for a request the computer cancelled, #832) for companion-v0.2.3, each tag made with the release that
+# ships it. Localized metadata is mirrored in
 # net.nulavio.companion/<locale>/ next to this file. Checked by tests/unit/test_companion_build.py.
 Categories:
   - Security
@@ -46,7 +47,14 @@ Builds:
     gradle:
       - yes
 
+  - versionName: 0.2.3
+    versionCode: 5
+    commit: companion-v0.2.3
+    subdir: android/app
+    gradle:
+      - yes
+
 AutoUpdateMode: Version
 UpdateCheckMode: Tags ^companion-v.*$
-CurrentVersion: 0.2.2
-CurrentVersionCode: 4
+CurrentVersion: 0.2.3
+CurrentVersionCode: 5
