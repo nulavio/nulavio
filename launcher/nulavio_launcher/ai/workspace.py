@@ -11,11 +11,14 @@ disable Safe Browsing, updates and the pop-up blocker for test automation.
 The endpoint listens on 127.0.0.1 on a random port; the engine refuses
 WebSocket upgrades that carry an Origin header (web pages) or a foreign Host.
 
-What the Shell in these windows reads (NulavioAI.sys.mjs): the prefs
-`nulavio.ai.workspace` (which agent drives the window) and `nulavio.ai.target`
-("workspace", or "profile" with `nulavio.ai.target.label` for one of the user's
-own profiles). NulavioAgentNetwork.sys.mjs reads the engine's environment
-(WORKSPACE_ENV, LOCAL_ENV) and checks the address each page loads from.
+What the Shell in these windows reads (NulavioAI.sys.mjs workspaceAgent()):
+WORKSPACE_ENV, else the pref `nulavio.ai.workspace`, for which agent drives the
+window: a bare agent id is an AI Workspace, "agent:pid" one of the user's own
+profiles (with `nulavio.ai.target.label` for its name), which counts only in
+the engine that bridge started and never by the pref alone (#827). The pref
+`nulavio.ai.target` is still written, though the Shell goes by the mark.
+NulavioAgentNetwork.sys.mjs reads the engine's environment (WORKSPACE_ENV,
+LOCAL_ENV) and checks the address each page loads from.
 """
 
 from __future__ import annotations
@@ -25,7 +28,6 @@ import errno
 import fcntl
 import json
 import os
-import re
 import shutil
 import signal
 import stat
@@ -465,9 +467,12 @@ def die_with_parent() -> list[str]:
 
 TEMPORARY = "// nulavio-ai-temporary"
 # The prefs a ProfileTarget writes as TEMPORARY lines in a user's profile. The engine saves them in prefs.js too (#639):
-# remote.prefs.recommended there is a critical Guard finding (`nulavio run` refuses to start the profile), and the Shell
-# reads the nulavio.ai.* ones as "an agent drives this window".
-TEMPORARY_PREFS = frozenset({"remote.prefs.recommended", "nulavio.ai.workspace", "nulavio.ai.target", "nulavio.ai.target.label"})
+# remote.prefs.recommended there is a critical Guard finding. `nulavio run` takes the four out of prefs.js before its
+# audit when the mark's bridge process is gone (profile.without_killed_bridge_marks, #827), and refuses the start
+# otherwise. The Shell reads the nulavio.ai.* ones as "an agent drives this window" only in the engine this bridge
+# started (#827), and takes what a killed bridge left out at the start of an engine no bridge started
+# (NulavioAI.clearStaleMarks, the same four).
+TEMPORARY_PREFS = profile.AI_TEMPORARY_PREFS
 
 
 class TargetError(WorkspaceError):
@@ -487,7 +492,10 @@ class ProfileTarget(Workspace):
     user values and saves them in prefs.js, so when the agent's session ends
     they are removed from both files once the engine has exited (#639). A bridge
     that is killed leaves them in both until the next agent session in that
-    profile, which removes them before it writes its own (R36).
+    profile, which removes them before it writes its own (R36). Meanwhile a
+    `nulavio run` writes user.js anew and, once this process is gone, takes the
+    values out of prefs.js before its audit; the Shell of an engine no bridge
+    started takes them out of its prefs at its start (#827).
     """
 
     # An engine of the user's profile that quits by itself (its connection closed) may be writing prefs.js, the session
@@ -774,11 +782,6 @@ class ProfileTarget(Workspace):
                 pass
 
 
-# One user_pref() of one literal value, as the engine writes prefs.js, and nothing else on the line: a line that also
-# sets another pref stays whole (review 2 of #826).
-_SAVED_LINE = re.compile(r'^\s*user_pref\(\s*"([\w.]+)"\s*,\s*(?:true|false|-?\d+|"(?:[^"\\]|\\.)*")\s*\)\s*;\s*$')
-
-
 def _read_user_js(user_js: Path) -> str | None:
     """A profile's user.js as text, None when there is none. Read as prefs.js is (paths.read_private_file: the last
     component never followed, a FIFO never waited on, a regular file of the user's only, else UnsafePathError); a
@@ -794,6 +797,6 @@ def _read_user_js(user_js: Path) -> str | None:
         raise
 
 
-def _sets_temporary(line: bytes) -> bool:
-    match = _SAVED_LINE.match(line.decode("utf-8", errors="replace").rstrip("\r\n"))
-    return bool(match) and match.group(1) in TEMPORARY_PREFS
+# One user_pref() of one literal value, as the engine writes prefs.js, and nothing else on the line: a line that also
+# sets another pref stays whole (review 2 of #826). The same test as `nulavio run`'s clean-up (#827).
+_sets_temporary = profile.sets_ai_temporary
