@@ -1400,6 +1400,21 @@ class AuditTest(Home):
         self.assertLess(steps.index("inspect"), steps.index(self.INPUT))
         self.assertEqual(steps.count("send"), 1)
 
+    def test_a_permission_blocked_while_a_forms_question_is_open_sends_nothing(self):
+        # #743: the click was done and its form held; interact, allowed for the click, was blocked in Settings while
+        # submit_forms was asked. The form is not sent but dropped, and the refusal says the click was done.
+        approver = Approve("once")
+        bridge, steps = self.acting("assisted", approver, held=[0, 1])
+        approver.meanwhile = lambda: registry.grant(bridge.agent_id, "interact", "block")
+        result = bridge.call(*self.CLICK)
+        self.assertTrue(result["isError"], result)
+        self.assertIn(f"'{policy.CAPABILITIES['interact']}' is blocked", result["content"][0]["text"])
+        self.assertIn("The click was done; the form the page then tried to send was not sent.", result["content"][0]["text"])
+        self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+        self.assertEqual((steps.count(self.INPUT), steps[-1], "send" in steps), (1, "drop", False))
+        entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+        self.assertEqual((entry["decision"], entry["reason"]), ("deny", "grant"))
+
     def test_a_form_the_page_sent_later_is_settled_before_the_next_action(self):
         # A timer, or the answer to a dialog, sent it after the call returned: it is still held.
         bridge, steps = self.acting("assisted", registry.Approver(), held=[2])
@@ -5566,19 +5581,29 @@ class OpenProfileTest(Home):
             ("evaluate", {"execute_js": "allow", "cookies_storage": "ask", "local_resources": "ask"},
              "local_resources", "cookies_storage", True),
         )  # fmt: skip
-        for tool, grants, open_, blocked, turns_local in cases:
-            with self.subTest(tool=tool, blocked=blocked):
-                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer="once")
+        # Blocked in Settings, or the grant taken away (cookies_storage goes back to Autonomous's block); after an
+        # answer "once" or "until the agent disconnects", which the block replaces (registry.grant).
+        changes = (("block", "grant"), ("withdrawn", "preset:autonomous"))
+        for (tool, grants, open_, blocked, turns_local), (change, reason), answer in itertools.product(
+            cases, changes, ("once", "session")
+        ):
+            if change == "withdrawn" and blocked != "cookies_storage":
+                continue  # the other presets ask: taking their grant away does not block them
+            with self.subTest(tool=tool, blocked=blocked, change=change, answer=answer):
+                agent, bridge, approver, _target, commands = self.opened(level="autonomous", answer=answer)
                 for capability, mode in grants.items():
                     registry.grant(agent["id"], capability, mode)
                 state = {"local": False}
 
                 def meanwhile(agent_id=agent["id"], open_=open_, blocked=blocked, state=state, approver=approver,
-                              turns_local=turns_local):  # fmt: skip
+                              turns_local=turns_local, change=change):  # fmt: skip
                     if approver.asked[-1][0] == "cookies_storage":
                         state["local"] = turns_local
                     if approver.asked[-1][0] == open_:
-                        registry.grant(agent_id, blocked, "block")
+                        if change == "block":
+                            registry.grant(agent_id, blocked, "block")
+                        else:
+                            registry.clear_grant(agent_id, blocked)
 
                 approver.meanwhile = meanwhile
                 with (
@@ -5594,16 +5619,18 @@ class OpenProfileTest(Home):
                 self.read.assert_not_called()
                 self.assertIn(f"'{policy.CAPABILITIES[blocked]}' is blocked", result["content"][0]["text"])
                 entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
-                self.assertEqual(entry["reason"], "grant")
+                self.assertEqual(entry["reason"], reason)
                 self.assertIn(blocked, entry["capability"].split(","))
 
     def test_a_yes_given_earlier_in_the_call_is_reused_after_a_later_question(self):
         # I7: the look after a question refuses only what is blocked now. A yes given earlier in the call is not asked
         # again, and a permission that turned to ask meanwhile does not stop the call.
-        for change in (None, "ask"):
-            with self.subTest(change=change):
+        # (execute_js as it starts, what it is set to while cookies_storage is asked, the questions asked)
+        for start, change, asked in (("ask", None, ["execute_js", "cookies_storage"]),
+                                     ("allow", "ask", ["cookies_storage"])):  # fmt: skip
+            with self.subTest(start=start, change=change):
                 agent, bridge, approver, _target, _commands = self.opened(level="autonomous", answer="once")
-                registry.grant(agent["id"], "execute_js", "ask")
+                registry.grant(agent["id"], "execute_js", start)
                 registry.grant(agent["id"], "cookies_storage", "ask")
 
                 def meanwhile(agent_id=agent["id"], change=change, approver=approver):
@@ -5613,7 +5640,7 @@ class OpenProfileTest(Home):
                 approver.meanwhile = meanwhile
                 result = bridge.call("evaluate", {"tab": "w1", "expression": "1"})
                 self.assertFalse(result["isError"], result)
-                self.assertEqual([c for c, _ in approver.asked], ["execute_js", "cookies_storage"])
+                self.assertEqual([c for c, _ in approver.asked], asked)
                 self.read.assert_called_once()
 
     def test_a_tabs_second_question_is_not_asked_after_it_moved(self):
