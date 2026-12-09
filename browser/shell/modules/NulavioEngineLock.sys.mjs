@@ -35,7 +35,9 @@
    The other profile's folder is looked at only on local file systems and with no link on the way (#1086): the
    Shell's looks run on the main thread, and one on a network mount that no longer answers would not return. One
    elsewhere is not looked at, and the process is kept for the engine; the launcher looks at it in a thread of its
-   own, bounded in time, so it still tells such an engine apart when its server answers. */
+   own, bounded in time, so it still tells such an engine apart when its server answers. The same goes for the engine
+   program itself (#1448): its path is read from /proc/<pid>/exe's text alone (`linkText`), and a fork server's child's
+   title, which starts with that path, is looked up only as that folder is (`engineChild`). */
 
 /** The executable names of the engine, as the launcher's ENGINE_NAMES. */
 const ENGINE_NAMES = new Set(["nulavio", "nulavio-bin", "firefox", "firefox-bin"]);
@@ -118,8 +120,14 @@ async function commandLine(pid) {
     run by another path (a relative one, one whose folder's name holds " -contentproc ") is none (#1074 review). The
     title alone is not enough: an engine run with no argument by a file of that very name, removed since or a link that
     leads nowhere now, shows the same one string. A fork server's child was forked and ran no exec since (`flags`,
-    field 9 of /proc/<pid>/stat); an engine that holds a lock ran one (#1074 review, round 3). */
-function engineChild(argv, exe, flags) {
+    field 9 of /proc/<pid>/stat); an engine that holds a lock ran one (#1074 review, round 3).
+
+    That the title is no file is looked up as `walk` looks (#1448): it starts with the executable's path, so the look
+    goes through the executable's folder, which may be on a network mount that no longer answers. Looked up only on
+    local file systems with no link on the way (`mounts`, the mount table), it is no file when an entry on the way is
+    not there, or is a name too long to be one (a whole title has one); anything else (a link, a mount elsewhere, a
+    table that cannot be read) is not a child, and the process stays the engine. */
+function engineChild(argv, exe, flags, mounts) {
   if (argv.length > 1 && argv[1] === "-contentproc") {
     return true;
   }
@@ -128,18 +136,10 @@ function engineChild(argv, exe, flags) {
     typeof title === "string" &&
     `${title} `.startsWith(`${exe} -contentproc `) &&
     argv.slice(1).every(arg => arg === "") &&
-    !isFile(title) &&
-    (Number(flags) & FORKED_NO_EXEC) !== 0 // not a number: 0, and the process stays the engine
+    (Number(flags) & FORKED_NO_EXEC) !== 0 && // not a number: 0, and the process stays the engine
+    mounts !== null &&
+    walk(title, mounts, 0, NOT_THERE) === NOT_THERE
   );
-}
-
-/** Whether there is a file at `path`; a path that is not absolute is not looked up, and is none. */
-function isFile(path) {
-  try {
-    return file(path).exists();
-  } catch {
-    return false;
-  }
 }
 
 /** The folder an engine's command line opens, as the engine reads it (CheckArg): the first `-profile` or
@@ -251,12 +251,18 @@ function onLocalFileSystems(path, mounts, depth) {
   );
 }
 
+/** What `walk` gives, when asked to, for a path an entry on the way to which is not there (#1448). */
+const NOT_THERE = Symbol("not there");
+
 /** `path` (absolute) with "." and ".." taken out, when it can be looked at on the main thread (#1086): each folder on
     the way to it, and itself, is on local file systems (`onLocalFileSystems`), is there, and is not a link; null
     otherwise. Each is checked before it is looked at, from the root down, so no look reaches another file system. A
     link is not followed: nsIFile reads where one leads only by looking there (`target`), and `normalize` follows every
-    link on the way. */
-function walk(path, mounts, depth = 0) {
+    link on the way. `missing` is what an entry on the way that is not there gives (null unless asked, #1448): one
+    checked as the others were, so nothing below it is either. A name too long for its file system (ENAMETOOLONG,
+    over 255 bytes on most) is not there either: a fork server's child's title has one, from the executable's name to
+    the next "/" in its arguments. */
+function walk(path, mounts, depth = 0, missing = null) {
   if (!path.startsWith("/")) {
     return null;
   }
@@ -275,8 +281,9 @@ function walk(path, mounts, depth = 0) {
         return null;
       }
     }
-  } catch {
-    return null; // not there, or it cannot be looked up
+  } catch (e) {
+    const absent = e?.result === Cr.NS_ERROR_FILE_NOT_FOUND || e?.result === Cr.NS_ERROR_FILE_NAME_TOO_LONG;
+    return absent && e.result !== undefined ? missing : null; // not there, or it cannot be looked up
   }
   return walked || "/";
 }
@@ -308,12 +315,11 @@ function real(path) {
     That folder is looked at only when it can be on the main thread (`walk`, #1086): on local file systems, as the
     mount table says, and with no link on the way. One elsewhere (a network mount, which may not answer) or through a
     link is not, and the process is kept for the engine, as for anything that cannot be read. */
-async function anotherProfilesEngine(argv, path, pid, started) {
+function anotherProfilesEngine(argv, path, pid, started, mounts) {
   const named = profileArgument(argv);
   if (!named?.startsWith("/")) {
     return false;
   }
-  const mounts = await mountTable();
   const walked = mounts && walk(named, mounts);
   if (!walked) {
     return false;
@@ -351,6 +357,31 @@ function executablePath(target) {
   return target.endsWith(DELETED) ? target.slice(0, -DELETED.length) : target;
 }
 
+/* The longest link text read (PATH_MAX): a longer one may have been cut, and is not read. */
+const LINK_BYTES = 4096;
+let libcReadlink = null;
+
+/** The text of the symbolic link at `path` (readlink(2)), looking nowhere else (#1448). nsIFile's `target` also looks
+    at the path the link leads to (GetNativeTarget's lstat), and for /proc/<pid>/exe that is the executable's own file:
+    for a program installed on a network mount that no longer answers, that look would not return, on the main thread.
+    The kernel gives /proc/<pid>/exe's text from what it keeps of the process, without that file system. Through the C
+    library, opened as the engine's own Subprocess opens it ("a.out"). Text that is not UTF-8, that may have been cut,
+    or that cannot be read throws: the process is kept for the engine. */
+function linkText(path) {
+  if (!libcReadlink) {
+    const { ctypes } = ChromeUtils.importESModule("resource://gre/modules/ctypes.sys.mjs");
+    const libc = ctypes.open("a.out");
+    const { default_abi, ssize_t, char, size_t } = ctypes;
+    libcReadlink = libc.declare("readlink", default_abi, ssize_t, char.ptr, char.ptr, size_t); // path, buffer, its size
+  }
+  const buffer = new ArrayBuffer(LINK_BYTES);
+  const length = Number(String(libcReadlink(path, buffer, LINK_BYTES))); // ssize_t comes back as a ctypes.Int64
+  if (!(length >= 0 && length < LINK_BYTES)) {
+    throw new Error(`the link ${path} could not be read whole`);
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(buffer, 0, length));
+}
+
 /** Whether a process that started after the lock was made (at `started`, in ms) is a later one: not this profile's
     engine. `fields`: its /proc/<pid>/stat (statFields). Any other executable is a later one only on positive evidence
     that it is not this profile's engine: every argument decoded, and none names a profile. One that names this folder
@@ -358,10 +389,12 @@ function executablePath(target) {
     profile, or has an argument that is not UTF-8 stays the engine, as any live process did on main (#1074 review,
     round 4). The launcher's `_reused_pid` still compares the folder literally, as on main (#1083). */
 async function laterProcess(pid, path, started, fields) {
-  const exe = executablePath(file(`/proc/${pid}/exe`).target);
+  const exe = executablePath(linkText(`/proc/${pid}/exe`));
   const argv = await commandLine(pid);
   if (ENGINE_NAMES.has(PathUtils.filename(exe))) {
-    return engineChild(argv, exe, fields[6]) || (await anotherProfilesEngine(argv, path, pid, started));
+    // Both looks beyond /proc go only where the mount table says it is safe (`walk`, #1086, #1448).
+    const mounts = await mountTable();
+    return engineChild(argv, exe, fields[6], mounts) || anotherProfilesEngine(argv, path, pid, started, mounts);
   }
   return !argv.includes(null) && !argv.includes(path) && profileArgument(argv) === null;
 }

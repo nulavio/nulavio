@@ -910,6 +910,24 @@ class ProfileTest(TempHome):
         # A child started as `<executable> -contentproc ...` (its second argument) is one whatever its flags.
         with self.subTest("a content process"):
             self.assertTrue(self.later_process(engine, [engine, "-contentproc", "4242", "tab"], mine, forked=False))
+        # #1448 review: a whole title, the executable's folder there. From the executable's name to the next "/" (in
+        # -greomni's value) it is one entry longer than a file's name can be (ENAMETOOLONG): no file, so a child.
+        installed = base / "engine"
+        installed.mkdir()
+        engine = str(installed / "nulavio-bin")
+        whole = " ".join(
+            [
+                f"{engine} -contentproc -isForBrowser -prefsHandle 0:27109 -prefMapHandle 1:301886",
+                "-jsInitHandle 2:161360 -parentBuildID 20261127145149 -sandboxReporter 3 -chrootClient 4 -ipcHandle 5",
+                "-initialChannelId {cba1cac4-5f0e-4d1b-9a43-2c7e8b6d1f20} -parentPid 14362",
+                f"-greomni {installed}/omni.ja -appomni {installed}/browser/omni.ja -appDir {installed}/browser 2 tab",
+            ]
+        )
+        self.assertGreater(len(os.fsencode(whole[len(str(installed)) + 1 :].split("/")[0])), 255)
+        with self.subTest("a fork server's child with a whole title"):
+            self.assertTrue(self.later_process(engine, [whole], mine, forked=True))
+        with self.subTest("an engine run by a file of that name"):
+            self.assertFalse(self.later_process(engine, [whole], mine, forked=False))
 
     def test_forked_without_exec_reads_the_kernels_flag(self):
         """_forked_without_exec on real processes: a process started by exec is not, its child forked with no exec is
@@ -939,7 +957,7 @@ class ProfileTest(TempHome):
         """#1086: the look at the folder another process's command line names (`_another_profiles_engine`) ran in the
         command's own thread. On a network mount whose server no longer answers, opening that folder does not return,
         and `nulavio vault status` waited as long with the protection's lock held. The look runs in a thread of its own
-        now, for at most ANOTHER_FOLDER_SECONDS: one that does not end in time is not another profile's engine, so the
+        now, for at most LOOK_SECONDS: one that does not end in time is not another profile's engine, so the
         process is kept for this profile's engine, the safe side. While it still waits, the next look starts no thread
         and keeps the process at once; once it ends, looks answer again."""
         base = Path(self._tmp.name)
@@ -961,7 +979,7 @@ class ProfileTest(TempHome):
             return real_open(path, *args, **kwargs)
 
         self.addCleanup(answers.set)
-        with mock.patch.object(profile, "ANOTHER_FOLDER_SECONDS", 0.2), mock.patch.object(os, "open", hung_open):
+        with mock.patch.object(profile, "LOOK_SECONDS", 0.2), mock.patch.object(os, "open", hung_open):
             began = time.monotonic()
             self.assertFalse(self.later_process(engine, argv, mine))  # kept for this profile's engine
             self.assertTrue(looked.is_set())
@@ -969,9 +987,61 @@ class ProfileTest(TempHome):
                 self.assertFalse(self.later_process(engine, argv, mine))
             self.assertLess(time.monotonic() - began, 5)
             answers.set()
-            profile._another_folder_look.join(10)
-        self.assertFalse(profile._another_folder_look.is_alive())
+            profile._pending_look.join(10)
+        self.assertFalse(profile._pending_look.is_alive())
         self.assertTrue(self.later_process(engine, argv, mine))
+
+    def test_an_engine_program_on_a_mount_that_does_not_answer_keeps_the_process_for_the_engine(self):
+        """#1448: two more looks ran in the command's own thread, at the engine program's own file system: whether a
+        fork server's child's title, which starts with the executable's path, is a file (`_engine_child`), and, for an
+        executable an update replaced, whether the file of the literal " (deleted)" name is the process's executable
+        (`_executable_path`). For a program installed on a network mount whose server no longer answers, neither
+        returned. Both are bounded looks now (`_bounded_look`, as the one at another profile's folder, #1086): one that
+        does not end in time keeps the process for this profile's engine, the safe side; once the mount answers, they
+        answer again."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        mine.mkdir()
+        hung = "/mnt/nas/"  # a network mount whose server does not answer
+        engine = f"{hung}nulavio/nulavio-bin"
+        title = [f"{engine} -contentproc -childID 3 -isForBrowser 4242 tab"]  # a fork server's child, retitled
+        child = [engine, "-contentproc", "-childID", "3", "4242", "tab"]
+        looked, answers = threading.Event(), threading.Event()
+        real_stat, real_lstat = os.stat, os.lstat
+
+        def hangs(real):
+            def look(path, *args, **kwargs):
+                if os.fspath(path).startswith(hung):
+                    looked.set()
+                    answers.wait(10)
+                    raise FileNotFoundError(path)  # once it answers: no such file there
+                return real(path, *args, **kwargs)
+
+            return look
+
+        self.addCleanup(answers.set)
+        cases = {
+            "a fork server's child's title": (engine, title),
+            "a replaced executable's literal name": (f"{engine} (deleted)", child),
+        }
+        for name, (exe, argv) in cases.items():
+            with self.subTest(name):
+                looked.clear()
+                answers.clear()
+                with (
+                    mock.patch.object(profile, "LOOK_SECONDS", 0.2),
+                    mock.patch.object(os, "stat", hangs(real_stat)),
+                    mock.patch.object(os, "lstat", hangs(real_lstat)),
+                ):
+                    began = time.monotonic()
+                    self.assertFalse(self.later_process(exe, argv, mine, exe_file=engine))  # kept for the engine
+                    self.assertLess(time.monotonic() - began, 5)
+                    self.assertTrue(looked.is_set())
+                    answers.set()
+                    profile._pending_look.join(10)
+                    self.assertFalse(profile._pending_look.is_alive())
+                    # It answers now: a browser's child, a later process.
+                    self.assertTrue(self.later_process(exe, argv, mine, exe_file=engine))
 
     def test_a_browser_of_another_profile_that_got_the_pid_is_not_the_engine(self):
         """#1052: a Firefox or Nulavio started after the lock was taken for this profile's engine whatever it ran, so a
@@ -1411,6 +1481,38 @@ class ProfileTest(TempHome):
 
         with mock.patch.object(profile.fcntl, "fcntl", getlk):
             self.assertEqual(prof.running_pid(), 999999999)
+
+    def test_a_strict_look_sees_an_engine_that_holds_parentlock_before_its_link(self):
+        """#1168: an engine takes its .parentlock lock before it makes its lock link (nsProfileLock::Lock), so one
+        started outside the launcher has the profile with no link for a moment. running_pid() returned None as soon as
+        the link was missing, and an interrupted protection's undo (strict) removed P under it. A strict look now gives
+        the holder; any other lock held there with no link is a lock that cannot be read (EBUSY). A look that is not
+        strict, and one with nothing held, are unchanged."""
+        prof = self.make()
+        self.assertFalse(os.path.lexists(prof.path / "lock"))
+        engine = self.hold_parentlock(prof.path)
+        self.assertEqual(prof.running_pid(strict=True), engine.pid)
+        self.assertIsNone(prof.running_pid())  # not strict: as before
+        engine.stdin.close()
+        engine.wait(10)
+        self.assertIsNone(prof.running_pid(strict=True))  # free, no link: no engine
+        ofd = "fcntl.fcntl(fd, fcntl.F_OFD_SETLK, struct.pack('hhqqi', fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b'\\0'))"
+        tool = self.hold_parentlock(prof.path, take=ofd)  # a lock whose holder the kernel does not name
+        try:
+            with self.assertRaises(OSError) as caught:
+                prof.running_pid(strict=True)
+            self.assertEqual(caught.exception.errno, errno.EBUSY)
+            self.assertIsNone(prof.running_pid())
+        finally:
+            tool.stdin.close()
+            tool.wait(10)
+
+        def getlk(fd, command, arg):  # a holder in a PID namespace this process cannot see: PID 0
+            return struct.pack("hhqqi", profile.fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(len(arg), b"\0")
+
+        with mock.patch.object(profile.fcntl, "fcntl", getlk), self.assertRaises(OSError) as caught:
+            prof.running_pid(strict=True)
+        self.assertEqual(caught.exception.errno, errno.EBUSY)
 
     def test_an_engine_lock_that_cannot_be_read_falls_back_to_proc(self):
         """#1083: when .parentlock cannot answer (no POSIX locks on that file system: F_GETLK fails; or it is not a
