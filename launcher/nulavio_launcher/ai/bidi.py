@@ -58,8 +58,9 @@ class Bidi:
         self._closed: str | None = None
         # Why the connection dropped: the reader refused what the engine sent (a message over the limit, a masked frame,
         # an unknown opcode, text that is not JSON, JSON that is not an object or is nested past the parser's limit, an
-        # event whose method is not a string), while the engine may still run, rather than the engine closing its end,
-        # as one that quits by itself does (#1350, #1358).
+        # event whose method is not a string or whose params are not an object, an error reply whose error or message
+        # is not a string, a success reply whose result is not an object), while the engine may still run, rather than
+        # the engine closing its end, as one that quits by itself does (#1350, #1358, #1384).
         self._refused = False
         self._seq = 0
         self.events: list[tuple[int, dict]] = []
@@ -118,15 +119,25 @@ class Bidi:
                 # the message: it reaches the callers' errors.
                 if not isinstance(message, dict):
                     raise ValueError("a message that is not a JSON object")
-                if message.get("type") == "event" and not isinstance(message.get("method", ""), str):
+                kind = message.get("type")
+                if kind == "event" and not isinstance(message.get("method", ""), str):
                     raise ValueError("an event whose method is not a string")
+                # Nor what the waits and the callers read (#1384): kept, it failed later in the caller's thread, outside
+                # BidiError, or was returned as is, and a `"result": null` read as the `until` event that came first.
+                # Absent stays allowed, as {} and "" below.
+                if kind == "event" and not isinstance(message.get("params", {}), dict):
+                    raise ValueError("an event whose params are not an object")
+                if kind == "error" and not all(isinstance(message.get(key, ""), str) for key in ("error", "message")):
+                    raise ValueError("an error reply whose error or message is not a string")
+                if kind == "success" and not isinstance(message.get("result", {}), dict):
+                    raise ValueError("a success reply whose result is not an object")
                 with self._lock:
-                    if "id" in message and message.get("type") in ("success", "error"):
+                    if "id" in message and kind in ("success", "error"):
                         # Only for a command that still waits: one that stopped waiting (a timeout, a cancel, `until`)
                         # would never take it, and the connection would keep it until it closed (#765).
                         if isinstance(message["id"], int) and message["id"] in self._waiting:
                             self._results[message["id"]] = message
-                    elif message.get("type") == "event":
+                    elif kind == "event":
                         method = message.get("method", "")
                         self._keep(method, message.get("params"))
                         handler = self._handlers.get(method)
@@ -142,7 +153,8 @@ class Bidi:
             self._disconnect(exc)
         except (WebSocketError, ValueError, RecursionError) as exc:
             # A frame or a text refused. ValueError: not JSON, not UTF-8, not an object, an event's method that is not a
-            # string; RecursionError: JSON nested deeper than the parser goes, which is not a ValueError (#1358).
+            # string, a reply or an event of a shape the callers cannot use (#1384); RecursionError: JSON nested deeper
+            # than the parser goes, which is not a ValueError (#1358).
             self._disconnect(exc, refused=True)
         self._handled.put(None)
 
@@ -269,8 +281,11 @@ class Bidi:
             with self._lock:  # it waits no more, whatever ended the wait: a later result is dropped (#765)
                 self._waiting.discard(command_id)
                 self._results.pop(command_id, None)
+        # The reader let through only a string error and message, and a result that is an object (#1384), so None
+        # stays what `until` alone returns. The error is capped too: it is the engine's code, and the activity
+        # records it (`error:<code>`).
         if message["type"] == "error":
-            raise BidiError(message.get("error", "unknown error"), message.get("message", "")[:300])
+            raise BidiError(message.get("error", "unknown error")[:100], message.get("message", "")[:300])
         return message.get("result", {})
 
     def mark(self) -> int:
