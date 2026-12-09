@@ -422,6 +422,7 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), (["status"], True), case)
                 self.assert_held(case)
+                self.assertEqual(case["codes"], [None], "no refusal at the staging path: none is held (#1389)")
         for name in (
             "staged_file",
             "staged_link",
@@ -434,12 +435,19 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"]), ([], True), case)
                 self.assert_held(case)
-        # #1186: a folder the helper refuses there, locked or not: held too, never the unlock page.
-        for name in ("staged_folder_refused", "staged_folder_refused_locked"):
+        # #1186: a folder the helper refuses there, locked or not: held too, never the unlock page. #1389: with the
+        # helper's code, which the blocked page says.
+        for name, code in (
+            ("staged_folder_refused", "staging-refused"),
+            ("staged_folder_refused_locked", "staging-refused"),
+            ("staged_folder_unproven", "staging-unproven"),
+            ("staged_profile_folder_refused", "profile-folder-refused"),
+        ):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["helper"], case["staged"], case["why"]), (["status"], True, ["launch"]), case)
                 self.assert_held(case)
+                self.assertEqual(case["codes"], [code], case)
 
     def test_a_profile_that_is_open_already_gets_the_link_without_the_helper(self):
         case = self.cases["staged_open"]
@@ -625,11 +633,84 @@ class UnlockPageIdentityTest(unittest.TestCase):
         case = self.cases["unlock_checked"]
         self.assertEqual((case["tool"], case["error"], case["started"]), (["unlock"], None, [STARTED_EXPLICIT]), case)
         self.assertEqual(case["answer"], {"opened": "started"}, case)
+        # The unlock worked; the link's send is refused, and that refusal is answered, not a failed unlock (#1389).
         for name in ("unlock_replaced_meanwhile", "unlock_unchecked_replaced_meanwhile", "phone_open_reused"):
             with self.subTest(name):
                 case = self.cases[name]
-                self.assertEqual(case["error"], "invalid-profile", case)
+                self.assertEqual((case["error"], case["answer"]), (None, {"opened": None, "refused": "invalid-profile"}), case)
                 self.assertEqual((case["sent"], case["started"]), ([], []), case)
+
+
+@requires_node
+class RefusedAfterUnlockTest(unittest.TestCase):
+    """#1389: NulavioVault.unlock ran the helper's unlock and then, in the same call, the window (routing's openIn with
+    a held link, switchTo() without one); the phone's unlock does the same in two steps (phoneOpen). A refusal of that
+    window failed the call as a failed unlock does, so the unlock page could not say the profile was unlocked. The
+    window's refusal is answered now (`refused`, with no `opened`), and the helper's own refusal fails as before."""
+
+    STAGING = ("staging-refused", "staging-unproven", "profile-folder-refused")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["after_unlock"]
+
+    def assert_refused(self, name: str, code: str, unlocked: bool) -> None:
+        case = self.cases[name]
+        self.assertEqual((case["error"], case["answer"]), (None, {"opened": None, "refused": code}), case)
+        self.assertEqual(case["tool"], ["unlock"] if unlocked else [], case)  # phoneOpen: the phone unlocked it
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+
+    def test_a_refusal_at_the_staging_path_after_the_unlock_is_answered(self):
+        for code in self.STAGING:
+            name = code.replace("-", "_")
+            for call, unlocked in (("unlock", True), ("phone", False)):
+                for link in ("_link", ""):
+                    with self.subTest(f"{call}{link}_{name}"):
+                        self.assert_refused(f"{call}{link}_{name}", code, unlocked)
+
+    def test_the_other_refusals_of_the_window_are_answered_too(self):
+        for call, unlocked in (("unlock", True), ("phone", False)):
+            for name, code in (
+                ("link_migrating", "migrating"),
+                ("migrating", "migrating"),
+                ("agent_window", "agent-window"),
+                ("locked", "locked"),
+                ("not_found", "not-found"),
+            ):
+                with self.subTest(f"{call}_{name}"):
+                    self.assert_refused(f"{call}_{name}", code, unlocked)
+        self.assert_refused("unlock_link_agent", "agent-route", True)
+        # A failure with no code of the Shell's (here the engine's start) is "unexpected", as the experiment passes it.
+        self.assert_refused("unlock_uncoded", "unexpected", True)
+
+    def test_an_opened_window_is_answered_as_before(self):
+        for name in ("unlock_launched", "phone_launched"):
+            with self.subTest(name):
+                self.assertEqual((self.cases[name]["error"], self.cases[name]["answer"]), (None, {"opened": "launched"}))
+
+    def test_what_the_unlock_settled_is_answered_with_the_refusal(self):
+        case = self.cases["unlock_settled_then_refused"]
+        expected = {"opened": None, "refused": "staging-refused", "settled": "undone", "warning": "not-recorded"}
+        self.assertEqual((case["error"], case["answer"]), (None, expected), case)
+
+    def test_the_helpers_own_refusal_still_fails_the_unlock(self):
+        case = self.cases["unlock_wrong_secret"]
+        self.assertEqual((case["error"], case["answer"], case["tool"]), ("wrong-secret", None, ["unlock"]), case)
+        self.assertEqual((case["helper"], case["sent"], case["started"], case["pages"]), ([], [], [], []), case)
+
+
+@requires_node
+class HeldRefusalCodeTest(unittest.TestCase):
+    """#1389: a rule's held link keeps the code of a refusal at the staging path for its blocked page, and hold() drops
+    any other code, so the page says only words for a refusal that waits for the person."""
+
+    def test_only_a_refusal_at_the_staging_path_is_kept(self):
+        codes = drive()["held_codes"]
+        kept = ("staging-refused", "staging-unproven", "profile-folder-refused")
+        self.assertEqual({code: codes[code] for code in kept}, {code: code for code in kept})
+        for code in ("migrating", "locked", "launch-failed", "<b>", "7", "null"):
+            with self.subTest(code):
+                self.assertIsNone(codes[code])
 
 
 @requires_node
@@ -1297,6 +1378,43 @@ class HeldLinkPageDestinationGoneTest(unittest.TestCase):
             )
             with self.subTest(locale):
                 self.assertIn("$HOST$", messages["routingAskMissing"]["message"])
+
+
+@requires_node
+class HeldRefusalPageTest(unittest.TestCase):
+    """#1389: a rule's or the default destination's link held because its profile was refused at the staging path
+    (`why=launch`) said only that the profile could not be opened; the refusal's own words (what is there, what to
+    do) came only from "Try again", which fails the same way. The page says them now, after its own lead."""
+
+    def test_the_blocked_page_says_the_held_refusal(self):
+        shown = drive_page("blocked_staging_refused")["drawn"]
+        self.assertEqual(shown["explain"], "routingBlockedRefused bank.example Bancos err_staging_refused", shown)
+        before = drive_page("blocked_launch")["drawn"]
+        self.assertEqual(before["explain"], "routingBlockedLaunch bank.example Bancos", before)
+        # "Try again" stays: the words say what to do, and then the profile can be tried again from here.
+        self.assertEqual(shown["buttons"], before["buttons"], shown)
+
+    def test_the_default_destinations_page_says_it_too(self):
+        shown = drive_page("default_staging_unproven")["drawn"]
+        self.assertEqual(shown["explain"], "routingBlockedRefusedDefault bank.example Bancos err_staging_unproven", shown)
+        before = drive_page("default_launch")["drawn"]
+        self.assertEqual(before["explain"], "routingBlockedLaunchDefault bank.example Bancos", before)
+        self.assertEqual(shown["buttons"], before["buttons"], shown)
+
+    def test_a_code_is_said_only_for_a_link_held_as_launch_on_the_blocked_page(self):
+        self.assertEqual(drive_page("blocked_locked_with_code")["drawn"]["explain"], "routingBlockedLocked bank.example Bancos")
+        self.assertNotIn("err_", drive_page("ask_with_code")["drawn"]["explain"])
+
+    def test_its_words_exist_in_both_locales(self):
+        for locale in ("en", "pt_BR"):
+            messages = json.loads(
+                (ROOT / "browser" / "shell" / "_locales" / locale / "messages.json").read_text(encoding="utf-8")
+            )
+            for key in ("routingBlockedRefused", "routingBlockedRefusedDefault"):
+                with self.subTest(locale=locale, key=key):
+                    self.assertEqual(set(messages[key]["placeholders"]), {"host", "profile"})
+                    self.assertIn("$HOST$", messages[key]["message"])
+                    self.assertIn("$PROFILE$", messages[key]["message"])
 
 
 class LinkMenuSourceTest(unittest.TestCase):
