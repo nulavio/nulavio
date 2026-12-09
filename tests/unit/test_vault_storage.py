@@ -3731,13 +3731,20 @@ class VaultFolderTest(StorageCase):
         # #1121 review, round 2: a file there now reads the mount table for its label first, and a read that fails
         # there is not "storage-failed". What a lock request goes on past (UnsafeStaging, profiles.container's
         # `closing`) is still decided by _staged's strict read of the table at P, as on main: past it only when that
-        # read succeeds and finds nothing, or the protection's volume, at P. A failed read there, or another file
-        # system at P, is "storage-failed" (StorageError), which nothing goes on past.
+        # read succeeds and finds nothing, or the protection's volume, at P. A failed read there, another file
+        # system at P, or a lone volume of another encrypted folder there (by its source, #801), is "storage-failed"
+        # (StorageError), which nothing goes on past.
         prof, staging = self._interrupted_protection("staging-file-reads", key_file=True)
         shutil.rmtree(staging)
         staging.write_text("a file a sync tool left")
-        for at_p, refused in (("nothing", storage.UnsafeStaging), ("unreadable", None), ("another file system", None)):
-            rows = [self._sshfs_row(prof)] if at_p == "another file system" else []
+        at_ps = {
+            "nothing": ([], storage.UnsafeStaging),
+            "the protection's volume": ([self._gocryptfs_row(prof)], storage.UnsafeStaging),
+            "unreadable": ([], None),
+            "another file system": ([self._sshfs_row(prof)], None),
+            "another encrypted folder's volume": (self._foreign_volumes(prof)["another encrypted folder"], None),
+        }
+        for at_p, (rows, refused) in at_ps.items():
             strict_reads = []
 
             def first_fails(*, strict=False, rows=rows, at_p=at_p, strict_reads=strict_reads):

@@ -159,9 +159,10 @@ def _staged_folder(staging: Path) -> bool:
 def _staged(path: Path, staging: Path) -> bool:
     """_staged_folder(), read before the migration lock is asked for and again under it (#1068 review, round 1): an
     entry that is not a protection's is refused even while another run holds the lock, or when the lock itself cannot
-    be taken. A refusal reads the mount table first, by its type field alone (_protection_volume, #1017): with another
-    file system at P it stays "storage-failed" (StorageError), which a lock request does not go on past (#1043 review),
-    as the undo refuses it; UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P.
+    be taken. A refusal reads the mount table first, by its type field and, for a lone volume, its source
+    (_protection_volume, #1017, #801): with another file system, or a volume of another encrypted folder, at P it stays
+    "storage-failed" (StorageError), which a lock request does not go on past (#1043 review), as the undo refuses it;
+    UnsafeStaging, which it goes on past, only with nothing or the protection's volume at P.
     That read is strict (#1068 review, round 2): a mount table that cannot be read is "storage-failed" too
     (mount_check_failed), never taken for nothing at P. So is a P that is a link loop, on every Python (resolved_folder:
     UnresolvedFolder, #1109): never an exception the helper's answer does not read (a RuntimeError on Python 3.11 and
