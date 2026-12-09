@@ -67,6 +67,28 @@ return {
 """
 
 
+# The toolbar's profile button as drawn: its most opaque pixel (the glyph, not its 14 % tile) and the toolbar's scheme.
+INK_READ = """
+const done = arguments[arguments.length - 1];
+const button = document.getElementById(arguments[0]);
+const url = getComputedStyle(button).getPropertyValue('--webextension-toolbar-image').match(/url\\("?([^")]+)"?\\)/)?.[1];
+if (!url) { done(null); return; }
+const image = new Image();
+image.onload = () => {
+  const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext('2d');
+  ctx.drawImage(image, 0, 0);
+  const px = ctx.getImageData(0, 0, image.width, image.height).data;
+  let best = null;  // the most opaque pixel: the glyph, not its 14 % tile
+  for (let i = 0; i < px.length; i += 4) if (!best || px[i + 3] > best[3]) best = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+  done({ ink: best.slice(0, 3), dark: matchMedia('(prefers-color-scheme: dark)').matches });
+};
+image.onerror = () => done(null);
+image.src = url;
+"""
+INK_LIGHT, INK_DARK = [0x23, 0x49, 0x5A], [0xBF, 0xD0, 0xD6]  # lib/profile-icon.js TOOLBAR_INK
+ANNOUNCE_LOOK = "Services.obs.notifyObservers(null, 'look-and-feel-changed');"  # as the desktop announces a change
+
+
 @unittest.skipUnless(harness.nulavio_engine(), "engine profiles need the Nulavio build (NULAVIO_ENGINE)")
 class ProfilesTest(unittest.TestCase):
     @classmethod
@@ -113,6 +135,20 @@ class ProfilesTest(unittest.TestCase):
         launch()
         self.assertTrue(harness.wait_until(lambda: self.session.processes_for(path), timeout=60), "no instance started")
         return harness.GeckoProfileSession.connect(path, timeout=90)
+
+    def drawn_ink(self):
+        """The ink of the toolbar's profile button as drawn now, and the toolbar's scheme (chrome only: wakes nothing)."""
+        self.m.set_context("chrome")
+        try:
+            return self.m.execute_async(INK_READ, [ACTION_BUTTON])
+        finally:
+            self.m.set_context("content")
+
+    @staticmethod
+    def is_ink(read, want) -> bool:
+        # The glyph's most opaque pixel is not always fully opaque, and taking the transparency back out
+        # rounds: a release run read 189, 207, 213 for 191, 208, 214. The two inks are 100 apart or more.
+        return all(abs(a - b) <= 3 for a, b in zip(read, want, strict=True))
 
     def close_instance(self, client, path: Path) -> None:
         client.quit()
@@ -550,48 +586,45 @@ class ProfilesTest(unittest.TestCase):
         scheme change reached the browser window but not the page's own matchMedia, so the button kept the other scheme's
         ink (1.78:1 on KDE). Here the toolbar is dark and the pages light (a setting people choose too), and the
         appearance change is announced as the desktop announces it; the ink must be the toolbar's. Then both turn light."""
-        ink = """
-const done = arguments[arguments.length - 1];
-const button = document.getElementById(arguments[0]);
-const url = getComputedStyle(button).getPropertyValue('--webextension-toolbar-image').match(/url\\("?([^")]+)"?\\)/)?.[1];
-if (!url) { done(null); return; }
-const image = new Image();
-image.onload = () => {
-  const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext('2d');
-  ctx.drawImage(image, 0, 0);
-  const px = ctx.getImageData(0, 0, image.width, image.height).data;
-  let best = null;  // the most opaque pixel: the glyph, not its 14 % tile
-  for (let i = 0; i < px.length; i += 4) if (!best || px[i + 3] > best[3]) best = [px[i], px[i + 1], px[i + 2], px[i + 3]];
-  done({ ink: best.slice(0, 3), dark: matchMedia('(prefers-color-scheme: dark)').matches });
-};
-image.onerror = () => done(null);
-image.src = url;
-"""
-
-        def drawn():
-            self.m.set_context("chrome")
-            try:
-                return self.m.execute_async(ink, [ACTION_BUTTON])
-            finally:
-                self.m.set_context("content")
-
-        light, dark = [0x23, 0x49, 0x5A], [0xBF, 0xD0, 0xD6]  # lib/profile-icon.js TOOLBAR_INK
-        announce = "Services.obs.notifyObservers(null, 'look-and-feel-changed');"
+        drawn, is_ink = self.drawn_ink, self.is_ink
         for pref in ("browser.theme.toolbar-theme", "browser.theme.content-theme"):
-            self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + announce)
+            self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
         self.m.chrome(
             "Services.prefs.setIntPref('browser.theme.content-theme', 1);"  # pages light
-            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + announce  # toolbar dark
+            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK  # toolbar dark
         )
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and d["dark"] and is_ink(d["ink"], INK_DARK), 10), drawn())
+        self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK)
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and not d["dark"] and is_ink(d["ink"], INK_LIGHT), 10), drawn())
 
-        def is_ink(read, want):
-            # The glyph's most opaque pixel is not always fully opaque, and taking the transparency back out
-            # rounds: a release run read 189, 207, 213 for 191, 208, 214. The two inks are 100 apart or more.
-            return all(abs(a - b) <= 3 for a, b in zip(read, want, strict=True))
-
-        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and d["dark"] and is_ink(d["ink"], dark), 10), drawn())
-        self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + announce)
-        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and not d["dark"] and is_ink(d["ink"], light), 10), drawn())
+    def test_14b_the_buttons_ink_follows_a_scheme_change_while_the_shell_page_is_suspended(self):
+        """#1378: the ink follows nulavioPersonalise.onChanged, and the Shell's background is an event page, which the
+        engine suspends after 30 s idle. The event's listener went with the page: a light/dark change made while it was
+        suspended reached nothing, and the button kept the other scheme's ink until something else woke the page. Here
+        the engine's own suspension is called first, and after it only chrome reads run before the change: a call into
+        NulavioProfiles (whose onChanged is persistent, #1376) or a Shell page would wake the page and redraw the ink
+        without the event."""
+        drawn, is_ink = self.drawn_ink, self.is_ink
+        for pref in ("browser.theme.toolbar-theme", "browser.theme.content-theme"):
+            self.addCleanup(self.m.chrome, f"Services.prefs.clearUserPref('{pref}');" + ANNOUNCE_LOOK)
+        # Toolbar and pages light, drawn by the live page.
+        self.m.chrome(
+            "Services.prefs.setIntPref('browser.theme.content-theme', 1);"
+            "Services.prefs.setIntPref('browser.theme.toolbar-theme', 1);" + ANNOUNCE_LOOK
+        )
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_LIGHT), 10), drawn())
+        state = "return WebExtensionPolicy.getByID('shell@nulavio.net').extension.backgroundState;"
+        stop = (
+            "const ext = WebExtensionPolicy.getByID('shell@nulavio.net').extension;"
+            " if (ext.backgroundState !== 'stopped') { await ext.terminateBackground(); } return ext.backgroundState;"
+        )
+        # The engine's own idle suspension, called now: it declines while a listener's answer is pending, once.
+        self.assertTrue(harness.wait_until(lambda: chrome_async(self.m, stop).get("ok") == "stopped", timeout=20))
+        self.assertTrue((d := drawn()) and is_ink(d["ink"], INK_LIGHT), d)
+        # Otherwise something else woke the page, and this test would check nothing.
+        self.assertEqual(self.m.chrome(state), "stopped", "the Shell's page was woken before the scheme changed")
+        self.m.chrome("Services.prefs.setIntPref('browser.theme.toolbar-theme', 0);" + ANNOUNCE_LOOK)  # toolbar dark
+        self.assertTrue(harness.wait_until(lambda: (d := drawn()) and is_ink(d["ink"], INK_DARK), 10), drawn())
 
 
 if __name__ == "__main__":
