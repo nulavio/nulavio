@@ -251,11 +251,14 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         crashed engine's PID went to another process (not an engine, a browser of another profile, a browser's child
         process) or whose engine was not reaped yet (a zombie) was refused ("migrating") until that process exited.
         Read as the launcher reads it (NulavioEngineLock), such a lock is no engine: the profile is settled as one left
-        by a crash and started, and one that reads as locked once settled gets its unlock page."""
+        by a crash and started, and one that reads as locked once settled gets its unlock page. A fork server's child
+        with a whole title is one too: from the executable's name to the next "/" its title is longer than a file's
+        name can be (ENAMETOOLONG), which is no file either (#1448 review)."""
         for name in (
             "staged_plain_reused_pid",
             "staged_plain_other_profile",
             "staged_plain_content_process",
+            "staged_plain_content_whole_title",
             "staged_plain_zombie",
         ):
             with self.subTest(name):
@@ -310,6 +313,31 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                     (case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case
                 )
                 self.assertEqual(case["started"], [WINDOW_STARTED], case)
+
+    def test_an_engine_program_on_a_mount_that_does_not_answer_is_not_looked_at(self):
+        """#1448: two more looks went beyond /proc, at the engine program's own file system: nsIFile's `target` on
+        /proc/<pid>/exe also looks at the file it leads to, and a fork server's child's title, which starts with the
+        executable's path, was looked up as a file. For a program installed on a network mount whose server no longer
+        answers, neither returns, on the main thread. The executable's path is read now from the link's text alone,
+        and the title is looked up only as another profile's folder is (#1086): a child of a program on the hung mount,
+        on a network mount that answers, or with a mount table that cannot be read is kept for the engine, with no look
+        at that mount. Another profile's engine run from the hung mount, whose own folder is local, is still told
+        apart, and the staged profile is settled."""
+        for name in (
+            "staged_plain_content_on_hung_mount",
+            "staged_plain_content_on_network_mount",
+            "staged_plain_content_no_table",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("hungLooks", []), [], case)
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+        case = self.cases["staged_plain_other_profile_engine_on_hung_mount"]
+        self.assertEqual(case["hungLooks"], [], case)
+        self.assertEqual((case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case)
+        self.assertEqual(case["started"], [WINDOW_STARTED], case)
 
 
 @requires_node
@@ -931,8 +959,14 @@ class ChooserLaunchTest(unittest.TestCase):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, [], True, []), case)
-        case = self.cases["staged_plain_fork_child"]
-        self.assertEqual((case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case)
+        # A fork server's child, with a short title and with a whole one (#1448 review: an entry of it is longer than a
+        # file's name can be, which is no file either), the engine program's folders there.
+        for name in ("staged_plain_fork_child", "staged_plain_fork_child_whole_title"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(
+                    (case["answer"], case["helper"], case["staged"], case["dialogs"]), (True, ["status"], False, []), case
+                )
 
     def test_another_executable_is_dropped_only_when_it_names_no_profile_and_reads_whole(self):
         """#1074 review, round 4. On main the Shell took any live process for the engine. Another executable (a renamed

@@ -226,6 +226,33 @@ const engineLock = await import(new URL("../modules/NulavioEngineLock.sys.mjs", 
 
 const modules = {
   "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs": engineLock,
+  // readlink(2) from the C library through js-ctypes, as NulavioEngineLock declares it (#1448): /proc/<pid>/exe's
+  // text. A ssize_t comes back as a ctypes.Int64, which reads as a number through its text.
+  "resource://gre/modules/ctypes.sys.mjs": {
+    ctypes: {
+      default_abi: "default_abi",
+      ssize_t: "ssize_t",
+      size_t: "size_t",
+      char: { ptr: "char.ptr" },
+      open(name) {
+        if (name !== "a.out") {
+          throw new Error(`no stand-in for the library ${name}`);
+        }
+        return {
+          declare(symbol, ...types) {
+            if (symbol !== "readlink" || types.join() !== "default_abi,ssize_t,char.ptr,char.ptr,size_t") {
+              throw new Error(`no stand-in for ${symbol}(${types})`);
+            }
+            return (path, buffer, size) => {
+              const text = new TextEncoder().encode(proc(path).held.exe);
+              new Uint8Array(buffer).set(text.subarray(0, size));
+              return { toString: () => String(Math.min(text.length, size)) };
+            };
+          },
+        };
+      },
+    },
+  },
   "resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs": {
     helper: async request => {
       state.helper.push(request.op);
@@ -375,7 +402,10 @@ function replaceAfter(path, what) {
   }
 }
 globalThis.Ci = { nsIFile: {} };
-globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+// A name over 255 bytes (NAME_MAX), which lstat refuses (ENAMETOOLONG) before it looks for it, as access(F_OK) does
+// (#1448).
+const tooLong = path => new TextEncoder().encode(path.split("/").pop()).length > 255;
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
@@ -393,6 +423,9 @@ globalThis.Cc = {
         return state.files.has(this.path) && !["dangling", "unreadable"].includes(state.files.get(this.path));
       },
       isSymlink() {
+        if (tooLong(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NAME_TOO_LONG"), { result: 0x80520011 });
+        }
         if (!state.files.has(this.path)) {
           throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
         }
@@ -466,6 +499,14 @@ const later = LOCK_AGE - 60e3;
 const INSTALLED = "/opt/my -contentproc build/nulavio-bin";
 const REMOVED = "/opt/old -contentproc build/nulavio-bin"; // an engine's executable that an update removed
 const TITLE = `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27103 -parentBuildID 20261127145149 4000 tab`;
+// #1448 review: a whole title, as the engine gives it. From the executable's name to the next "/" (in -greomni's value)
+// it is one entry of 268 bytes, too long to be a file's name.
+const WHOLE_TITLE = [
+  `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27109 -prefMapHandle 1:301886 -jsInitHandle 2:161360`,
+  "-parentBuildID 20261127145149 -sandboxReporter 3 -chrootClient 4 -ipcHandle 5",
+  "-initialChannelId {cba1cac4-5f0e-4d1b-9a43-2c7e8b6d1f20} -parentPid 14362 -greomni /usr/lib64/nulavio/omni.ja",
+  "-appomni /usr/lib64/nulavio/browser/omni.ja -appDir /usr/lib64/nulavio/browser 2 tab",
+].join(" ");
 const PERSONAL_LOSSY = "/profiles/personal\uFFFD";
 const RENAMED = "/opt/custom/mybrowser"; // an engine built or installed under another executable name
 const BIDI_PATH = "/home/me/data\u202eatad/other"; // a right-to-left override in the parent folder (#1164)
@@ -544,6 +585,7 @@ const PROCESSES = {
   // executable's path, forked with no exec since (flags: PF_FORKNOEXEC): a browser's child. The same string that is a
   // file: an engine run by that path, kept.
   fork_child: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [TITLE], flags: 0x40 },
+  fork_child_whole_title: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [WHOLE_TITLE], flags: 0x40 },
   title_file: { comm: "nulavio-bin", state: "S", threads: 60, age: later, exe: ENGINE, argv: [TITLE], flags: 0x40 },
   // #1074 round 3. The same string, no file now (an engine run with no argument by a file of that name, removed
   // since), from a process that ran exec: an engine, kept.
@@ -649,6 +691,11 @@ async function launch({
         if (replacedOnTime) {
           state.replaced.set(`${holds}/lock`, { after: "time", target: replacedOnTime, age: LOCK_AGE + 60e3 });
         }
+      }
+      // The engine program's folders (#1448: a fork server's child's title is looked up one entry at a time), and
+      // a file named as its title.
+      for (const folder of ["/usr", "/usr/lib64", "/usr/lib64/nulavio"]) {
+        state.files.set(folder, "folder");
       }
       if (engine === "title_file") {
         state.files.set(TITLE, "file");
@@ -890,6 +937,7 @@ const cases = {
   staged_plain_reaped: () => launch({ staged: true, settle: undone, engine: "reaped" }),
   // #1074 round 2.
   staged_plain_fork_child: () => launch({ staged: true, settle: undone, engine: "fork_child" }),
+  staged_plain_fork_child_whole_title: () => launch({ staged: true, settle: undone, engine: "fork_child_whole_title" }),
   staged_plain_title_file: () => launch({ staged: true, settle: undone, engine: "title_file" }),
   staged_plain_title_exec: () => launch({ staged: true, settle: undone, engine: "title_exec" }),
   staged_plain_relative_title: () => launch({ staged: true, settle: undone, engine: "relative_title" }),

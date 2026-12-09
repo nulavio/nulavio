@@ -221,7 +221,7 @@ globalThis.Ci = {
   nsICommandLineHandler: {},
   nsIBrowserDOMWindow: { OPEN_NEWTAB: 3, OPEN_EXTERNAL: 2 },
 };
-globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 // Cu.createCommandLine: the command line the module hands to the browser's own handler (#1377), as the engine makes it.
 // engineDirs: the working directory it was given (its path), against which the engine resolves a relative value.
 globalThis.Cu = {
