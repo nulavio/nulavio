@@ -1255,17 +1255,20 @@ class Container:
         def volume() -> bool:  # a gocryptfs volume at P, visible or covered: this profile's to unmount
             return look(self.gocryptfs_mounted)
 
-        attempted = late_success = False
+        attempted = late_success = succeeded = False
         while mounted():
             # The first attempt takes the mount visible at P, as before. Each later one only while a gocryptfs volume is
             # still there: another file system alone at P by then (the volume unmounted by hand and that one mounted
             # there, P.vault moved aside) is not this profile's, and the profile is locked (#1101).
             if attempted and not volume():
                 break
+            if succeeded:  # a success that left a volume pauses too: one mounted again as fast as it goes is not a spin
+                time.sleep(0.3)
             check()
             result = subprocess.run([tool, "-u", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
             attempted, late = True, time.monotonic() > deadline
-            if result.returncode == 0 and not (late and late_success):
+            succeeded = result.returncode == 0
+            if succeeded and not (late and late_success):
                 # It took the mount visible at P, and a volume may still be under it (SSHFS mounted over it): on down to
                 # it, never "locked" with a gocryptfs volume left at P (#1001). Past the deadline, one more attempt
                 # only: a stack that never ends (mounted again as fast as it goes) is "busy" below, not a loop.
@@ -1299,6 +1302,15 @@ class Container:
         self.check_root()
         if self.mounted():
             self.unmount()
+            # The unmount stops, as locked, with only another file system left at P (under the volume, or mounted there
+            # once the volume went): the user's, never walked, made writable or deleted through. Read strictly: a table
+            # that cannot be read is not nothing mounted (#1001 review).
+            try:
+                left = self.mounted(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise mount_check_failed(self.mountpoint.name, exc) from None
+            if left:
+                raise StorageError("busy", "another file system is still mounted at the profile's folder")
         for top in (self.mountpoint, self.root):
             if top.exists():
                 for dirpath, _dirs, _files in os.walk(top):

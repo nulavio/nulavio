@@ -14,6 +14,7 @@ import contextlib
 import errno
 import fcntl
 import io
+import itertools
 import json
 import os
 import re
@@ -2094,6 +2095,74 @@ class VaultFolderTest(StorageCase):
                                 self.assertEqual(ctx.exception.code, "busy")
                         self.assertEqual(fusermount, [["-u", str(prof.path)], ["-u", "-z", str(prof.path)]])
                         self.assertEqual(table, [sshfs] if detaches else [sshfs, volume])
+
+    def test_an_unmount_whose_volume_is_mounted_again_at_once_pauses_between_attempts(self):
+        # #1001 review: every `fusermount3 -u P` succeeds, and a volume is mounted at P again at once (a process that
+        # mounts there as fast as it is unmounted). A success that left a volume went straight to the next attempt, with
+        # no pause: tens of thousands of fusermount calls in the 60 s for files held open. Now it pauses as after a
+        # failed attempt, and still ends as "busy" once that time is out. Storage's clock moves only with its pauses and
+        # with each call's own (small) cost, so the loop without pauses ends too, after a thousand calls.
+        prof, _ = self.encrypted_profile("remounted")
+        table = [self._own_volume_row(prof, b"40", b"35")]
+        now, events, real = [0.0], [], subprocess.run
+
+        def run(argv, *args, **kwargs):
+            if not Path(argv[0]).name.startswith("fusermount"):
+                return real(argv, *args, **kwargs)
+            events.append(("fusermount", *map(str, argv[1:])))
+            now[0] += 0.001
+            return subprocess.CompletedProcess(argv, 0, b"", b"")  # it went, and the volume is there again at once
+
+        def sleep(seconds):
+            events.append(("sleep", seconds))
+            now[0] += seconds
+
+        clock = mock.Mock(wraps=time)  # storage's clock only
+        clock.monotonic.side_effect = lambda: now[0]
+        clock.sleep.side_effect = sleep
+        with (
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda **_kw: list(table)),
+            mock.patch.object(storage.subprocess, "run", side_effect=run),
+            mock.patch.object(storage, "time", clock),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            storage.Container(prof.path).unmount(wait=1.0)
+        self.assertEqual(ctx.exception.code, "busy")
+        attempts = [event for event in events if event[0] == "fusermount"]
+        self.assertEqual(set(attempts), {("fusermount", "-u", str(prof.path))})
+        self.assertLessEqual(len(attempts), 7, f"{len(attempts)} fusermount calls in 1 s")  # one per 0.3 s, and one more
+        for first, second in itertools.pairwise(events):
+            self.assertFalse(first[0] == second[0] == "fusermount", "two attempts with no pause between them")
+        self.assertEqual(table, [self._own_volume_row(prof, b"40", b"35")])
+
+    def test_deleting_a_profile_whose_folder_still_has_another_file_system_after_the_unmount_deletes_nothing(self):
+        # #1001 review: Container.destroy() (the clean-up of a protection that failed in profiles.create) unmounts, then
+        # walks the profile's folder P, makes every directory writable and deletes it. The unmount now stops, as locked,
+        # when only another file system is left at P (#1101): under the volume, or mounted there once the volume went
+        # between two attempts. destroy() went on through that file system and deleted the user's files in it. It now
+        # looks again, strictly, after the unmount: anything still mounted at P is "busy", and nothing is deleted.
+        cases = {
+            "SSHFS under the volume": (lambda prof, sshfs: [sshfs, self._own_volume_row(prof, b"40", b"36")], False),
+            "the volume replaced by SSHFS between attempts": (lambda prof, _: [self._own_volume_row(prof, b"40", b"35")], True),
+        }
+        for number, (what, (rows, replaced)) in enumerate(cases.items()):
+            with self.subTest(what):
+                prof, _ = self.encrypted_profile(f"destroyed-{number}")
+                box = storage.Container(prof.path)
+                sshfs = self._sshfs_at(prof, b"36", b"35")
+                table = rows(prof, sshfs)
+                # Replaced: the first attempt fails as busy, and meanwhile the volume is unmounted and SSHFS mounted at P.
+                how = {"busy": {b"fuse.gocryptfs"}, "swap": lambda table, sshfs=sshfs: table.__setitem__(slice(None), [sshfs])}
+                with (
+                    self._stack_at_folder(prof, table, **(how if replaced else {})) as fusermount,
+                    self.assertRaises(storage.StorageError) as ctx,
+                ):
+                    box.destroy()
+                self.assertEqual(ctx.exception.code, "busy")
+                self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                self.assertEqual(table, [sshfs])  # the user's SSHFS still mounted
+                self.assertTrue(prof.path.is_dir())
+                self.assertTrue((box.cipher / "gocryptfs.conf").is_file())  # nothing deleted
 
     def test_the_watcher_with_its_vault_folder_refused_unmounts_only_a_gocryptfs_volume_visible_at_its_folder(self):
         # #1129: `nulavio vault autolock` on a profile whose P.vault is refused went on past the refusal and unmounted
