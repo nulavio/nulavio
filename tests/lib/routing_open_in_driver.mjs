@@ -1111,6 +1111,71 @@ results.listed = {
   status_replaced_meanwhile: await vault({}, V => withList([NEW], () => V.status(2, PROFILE))),
   status_listed: await vault({}, V => withList([OTHER], () => V.status(2, PROFILE))),
 };
+// #1169: the unlock page's final switch with no link (the Vault's unlock and phoneOpen, the page's "Open") went by the id
+// alone, and the Vault's `status` read the profile only before its waits. switchTo() now takes the directory its
+// caller checked, and `status` reads the profile again after the list and the helper. The real NulavioProfiles runs
+// switchTo() here, with the group's store played as available (the engine's; nothing to set up).
+async function withSwitch(call) {
+  const P = stand.NulavioProfiles;
+  P.availability = () => ({ available: true, reason: null });
+  P.ensureStore = async () => {};
+  try {
+    return await call();
+  } finally {
+    delete P.availability;
+    delete P.ensureStore;
+  }
+}
+const switchTo = (conditions, ...args) => withSwitch(() => vault(conditions, () => stand.NulavioProfiles.switchTo(...args)));
+const noLink = (conditions, expected) =>
+  withSwitch(() => vault(conditions, V => V.unlock(2, "password", "secret", null, expected)));
+const phoneNoLink = (conditions, expected) => withSwitch(() => vault(conditions, V => V.phoneOpen(2, null, expected)));
+// What the helper's `status` does while the profile is deleted (and its id given to a new one) in Settings: it reads
+// the missing vault directory as not protected.
+const duringStatus = change => request => {
+  if (request.op === "status") {
+    change();
+  }
+  return { encrypted: false };
+};
+const replaceIt = () => profiles.set(2, HEIR);
+const deleteIt = () => profiles.delete(2);
+async function statusWhileListed(change, expected) {
+  return vault({}, V => {
+    const P = stand.NulavioProfiles;
+    P.availability = () => ({ available: true, reason: null });
+    P.list = async () => {
+      change(); // deleted, or replaced, while the group's list is read
+      return { available: true, reason: null, profiles: [OTHER] };
+    };
+    return V.status(2, expected).finally(() => {
+      delete P.availability;
+      delete P.list;
+    });
+  });
+}
+results.bound_switch = {
+  switch_checked: await switchTo({}, 2, PROFILE),
+  switch_reused: await switchTo({ reused: true }, 2, PROFILE),
+  switch_unchecked_reused: await switchTo({ reused: true }, 2),
+  switch_current_reused: await switchTo({}, 1, "/profiles/deleted"),
+  switch_deleted: await switchTo({}, 9, PROFILE),
+  switch_bad_path: await switchTo({}, 2, 7),
+  unlock_no_link: await noLink({}, PROFILE),
+  unlock_no_link_replaced_meanwhile: await noLink({ onTool: replaceDuringUnlock }, PROFILE),
+  // A page with no directory: the Vault binds the switch to the directory it unlocked.
+  unlock_no_link_unchecked_replaced_meanwhile: await noLink({ onTool: replaceDuringUnlock }, null),
+  phone_open_no_link: await phoneNoLink({}, PROFILE),
+  phone_open_no_link_reused: await phoneNoLink({ reused: true }, PROFILE),
+  // A page with no directory, after the phone: by id, as before (the page named no other).
+  phone_open_no_link_unchecked_reused: await phoneNoLink({ reused: true }, null),
+  status_checked: await vault({ onTool: duringStatus(() => {}) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_replaced_during_helper: await vault({ onTool: duringStatus(replaceIt) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_deleted_during_helper: await vault({ onTool: duringStatus(deleteIt) }, V => withList([OTHER], () => V.status(2, PROFILE))),
+  status_unchecked_deleted_during_helper: await vault({ onTool: duringStatus(deleteIt) }, V => withList([OTHER], () => V.status(2))),
+  status_replaced_during_list: await statusWhileListed(replaceIt, PROFILE),
+  status_deleted_during_list: await statusWhileListed(deleteIt, null),
+};
 // #1128: this profile (1, /profiles/current) got the id of a deleted profile that a rule still names. bank.example's rule
 // was made for that deleted profile (its directory); mail.example's for this one; news.example's was stored before
 // #1105, with no directory, and names whichever profile has the id, as before. ask.example's is an "ask" rule made for
