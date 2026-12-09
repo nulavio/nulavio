@@ -600,10 +600,7 @@ class NulavioRoutingClass {
     }
     const locked = (await lazy.profileLockState(profile.path)) === "locked";
     // The last wait before the caller sends, starts or opens the unlock page: the profile is still the one resolved.
-    const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => null);
-    if (now?.path !== profile.path) {
-      fail("invalid-profile");
-    }
+    await this.#stillThere(profile);
     if (locked) {
       if (settled === "reuse") {
         fail("migrating");
@@ -614,13 +611,29 @@ class NulavioRoutingClass {
   }
 
   /**
+   * Fails with "invalid-profile" when the profile was deleted, or its id now names a profile at another directory, or
+   * the group's list cannot be read: read after the last wait before anything is sent, started or offered for it.
+   */
+  async #stillThere(profile) {
+    const now = await lazy.SelectableProfileService.getProfile(profile.id).catch(() => null);
+    if (now?.path !== profile.path) {
+      fail("invalid-profile");
+    }
+  }
+
+  /**
    * `by`: null for a rule, "default" for the default destination (UX6), "explicit" for the person's choice. `reach`:
    * what #reachable answered for the profile just before. Fails with "locked" for a profile that reads as locked when
    * it is read again.
    *
    * Sent to the running instance, or a new one started (argument list, no shell), through NulavioProfiles.sendOrStart,
    * which the engine's menus use too: while a start of this profile is in flight, from here or from them, the link
-   * waits for that engine to answer instead of starting a second one (#1093).
+   * waits for that engine to answer instead of starting a second one (#1093). Its lock state is read again just before
+   * an engine is started: its engine may have exited as the link was sent, and its Vault locked it then. Locked, nothing
+   * is started on its locked folder, where the engine would make a new, empty profile outside the group (#68), and this
+   * fails with "locked": the link menu and the pages open the unlock page, as a rule does (#1106). The profile is
+   * looked up again after that read, as #reachable does: deleted meanwhile (a plain one still reads "plain"), or its id
+   * given to a new profile, this fails with "invalid-profile" and nothing is started on its path (#1106 review).
    */
   async #launchRouted(profile, url, by, reach) {
     refuseInAgentEngine();
@@ -629,7 +642,14 @@ class NulavioRoutingClass {
     }
     const marker = by === "default" || by === "explicit" ? [`--${ROUTE_BY_FLAG}`, by] : [];
     const args = [`--${ROUTED_FLAG}`, ...marker, "-new-tab", url];
-    const done = await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start");
+    const relocked = async () => {
+      const locked = (await lazy.profileLockState(profile.path)) === "locked";
+      await this.#stillThere(profile);
+      if (locked) {
+        fail("locked");
+      }
+    };
+    const done = await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start", relocked);
     if (done === "delivered" || done === "started") {
       return done;
     }

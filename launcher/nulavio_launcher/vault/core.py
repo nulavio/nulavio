@@ -301,7 +301,19 @@ class Vault:
 
     @classmethod
     def load(cls, path: Path) -> Vault:
-        """Read vault.json, falling back to vault.json.bak if the main file is damaged.
+        """Read vault.json, falling back to vault.json.bak if the main file is damaged (`as_on_disk`), and remove a
+        .bak older than the vault.json read (_drop_stale_backup)."""
+        vault = cls.as_on_disk(path)
+        if not vault.from_backup:
+            _drop_stale_backup(path, vault.meta)
+        return vault
+
+    @classmethod
+    def as_on_disk(cls, path: Path) -> Vault:
+        """What load() reads now, and from which file (`from_backup`), changing nothing on disk: a request checks under
+        the profile's state lock that this is still the file and the content it authenticated against (#806).
+
+        Read vault.json, falling back to vault.json.bak if the main file is damaged.
 
         A newer version or suite is refused, never "downgraded" to the backup. A damaged vault.json that names its
         profile takes only a copy of that profile, and one whose generation is known only a copy as new (#972 review).
@@ -344,8 +356,6 @@ class Vault:
             vault = cls(path, meta)
             vault.from_backup = candidate != path
             vault.unchecked_copy = vault.from_backup and owner is None
-            if not vault.from_backup:
-                _drop_stale_backup(path, meta)
             return vault
         raise VaultError("unreadable", printable(str(path)))
 

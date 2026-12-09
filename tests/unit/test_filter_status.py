@@ -430,6 +430,54 @@ const again = watch(tab.refresh());
 pending.shift()({ ublock, ready: true });
 await settle();
 out.startup_stuck_again = { ended: again.ended, bounds: timers.length };
+
+// #1422: the page's own reading is dropped for an event's reading before any line is shown, and that reading does not
+// answer: the startup waits for the line only until the bound fires, then goes on without it (the summary stays
+// pending, the welcome lists no filter row); the line still comes when the reading ends.
+timers.length = 0;
+tab = newTab(false);
+refreshed = tab.refresh();
+ended = watch(refreshed);
+const startup = { state: null };
+started(tab, refreshed).then(seen => (startup.state = seen));
+const answerUnread = pending.shift();
+tab.readFilter(true); // management.onDisabled
+const answerSilent = pending.shift(); // no answer until the bound has fired
+answerUnread({ ublock, ready: true }); // sampled before the disable: dropped
+await settle();
+out.unread_waiting = { ...state(), ended: ended.ended, bounds: timers.map(timer => timer.ms) };
+for (const timer of timers) timer.f();
+await settle();
+out.unread_bound = { ...(startup.state ?? state()), ran: startup.state !== null, ended: ended.ended,
+  bounds: timers.length };
+answerSilent({ ublock: off, ready: true });
+await settle();
+out.unread_late = state();
+
+// #1422: an event's reading that is dropped before any line is shown starts no bound: nobody waits for it, and a bound it
+// started would cut the page's own wait short. Disabled, then enabled from another window: the disable event's reading
+// ends first (dropped for the enable's), then the page's own (dropped too); the page's bound starts only then, and the
+// startup waits within it for the enable event's reading.
+timers.length = 0;
+tab = newTab(false);
+refreshed = tab.refresh();
+ended = watch(refreshed);
+const twoEvents = { state: null };
+started(tab, refreshed).then(seen => (twoEvents.state = seen));
+const answerOwn = pending.shift();
+tab.readFilter(true); // management.onDisabled
+const answerFirstEvent = pending.shift();
+tab.readFilter(true); // management.onEnabled
+const answerSecondEvent = pending.shift();
+answerFirstEvent({ ublock: off, ready: true }); // dropped for the enable's reading
+await settle();
+out.event_dropped = { ...state(), ended: ended.ended, bounds: timers.map(timer => timer.ms) };
+answerOwn({ ublock, ready: true }); // dropped too
+await settle();
+out.own_dropped = { ...state(), ended: ended.ended, bounds: timers.map(timer => timer.ms) };
+answerSecondEvent({ ublock, ready: true });
+await settle();
+out.second_event = { ...(twoEvents.state ?? state()), ran: twoEvents.state !== null, ended: ended.ended };
 console.log(JSON.stringify(out));
 """
 )
@@ -687,6 +735,43 @@ class FilterLineBehaviourTest(unittest.TestCase):
         again = self.out["startup_stuck_again"]
         self.assertTrue(again["ended"], "a reading the startup gave up on is not waited for again")
         self.assertEqual(again["bounds"], 1, "no second bound for the same reading")
+
+    def test_a_dropped_reading_waits_for_the_first_line_within_the_bound(self):
+        # #1422: the page's reading is dropped before any line is shown, for an event's reading that does not answer.
+        waiting = self.out["unread_waiting"]
+        self.assertEqual(waiting["line"], "…", "no line shown yet")
+        self.assertFalse(waiting["ended"], "the startup waits for the line while the bound has not fired")
+        self.assertEqual(waiting["bounds"], [1000], "the wait for the first line is bounded")
+        bound = self.out["unread_bound"]
+        self.assertTrue(bound["ended"], "the startup goes on once the bound fires (the ready mark waits on it)")
+        self.assertTrue(bound["ran"], "the summary and the welcome's rows are drawn after the bound")
+        self.assertEqual(bound["bounds"], 1, "one bound for the whole startup")
+        self.assertEqual(bound["line"], "…")
+        # The summary step runs, and keeps the summary pending without the line: never "protectionsOn" (#945).
+        self.assertEqual(bound["summary"], "", "a fact not shown yet keeps the summary pending")
+        self.assertFalse(bound["welcome_lists_filter"], "the welcome lists no filter row without a line")
+        late = self.out["unread_late"]
+        self.assertEqual(late["line"], "filterDisabled", "the line comes when the reading ends")
+        self.assertEqual(late["said"], "", "the first line shown is not a change (SPA-23)")
+        self.assertEqual(late["summary"], "protectionsAttention Content filter")
+        self.assertTrue(late["open"])
+
+    def test_a_dropped_event_reading_starts_no_bound(self):
+        # #1422: only the page's own reading waits for the first line; an event's dropped reading starts no bound that
+        # would end the page's wait before it began.
+        dropped = self.out["event_dropped"]
+        self.assertEqual(dropped["line"], "…", "no line shown yet")
+        self.assertFalse(dropped["ended"])
+        self.assertEqual(dropped["bounds"], [], "an event's dropped reading starts no bound")
+        own = self.out["own_dropped"]
+        self.assertEqual(own["line"], "…")
+        self.assertFalse(own["ended"], "the page waits for the enable event's reading")
+        self.assertEqual(own["bounds"], [1000], "the bound starts with the page's own wait")
+        second = self.out["second_event"]
+        self.assertTrue(second["ended"])
+        self.assertTrue(second["ran"])
+        self.assertEqual(second["line"], "filterActive 1.77.4")
+        self.assertTrue(second["welcome_lists_filter"], "the welcome is drawn from the line the startup waited for")
 
     def test_a_welcome_without_the_filter_row_does_not_say_its_change(self):
         no_row = self.out["no_row"]
