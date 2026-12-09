@@ -582,6 +582,8 @@ def status(prof: profile.Profile) -> dict:
     # Unlocked only when a gocryptfs volume is mounted at P, by the mount table's type field (#984): another file
     # system there alone (SSHFS, say) is not the profile's volume, and the profile reads as locked, with
     # `other_mount` saying what is there. A volume covered by another file system is still decrypted, so unlocked.
+    # A lone gocryptfs volume not served from this profile's own P.vault/cipher (another encrypted folder's) reads
+    # as locked with `other_mount` too, by the rule an unlock goes by (#801, #1438).
     mounted, other = box.mount_kinds()  # one read of the mount table: never two flags from two moments (#1011 review)
     if vault.unchecked_copy and not (vouched and mounted and not other):
         vault.check_shown()

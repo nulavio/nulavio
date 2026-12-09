@@ -2190,6 +2190,102 @@ class VaultFolderTest(StorageCase):
                     self.assertEqual(len(message), 1, message)
                     self.assertIn("another file system is mounted", message[0])
 
+    def test_status_and_nulavio_run_never_take_another_folders_volume_at_a_profiles_folder_for_it(self):
+        # #1438, after #801: `status` and `nulavio run` went by the mount table's type alone (mount_kinds), so a lone
+        # gocryptfs volume of another encrypted folder mounted at P read as the profile unlocked, and `nulavio run`
+        # started the engine on it, which wrote into that folder's volume. By the rule an unlock goes by, only the
+        # profile's own volume (served from P.vault/cipher) is the open profile: anything else reads as locked with
+        # `other_mount`, and `nulavio run` starts nothing and says so in one line. Nothing is unmounted.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        for name, rows in self._foreign_volumes(prof).items():
+            stderr, out = io.StringIO(), io.StringIO()
+            with (
+                self.subTest(name),
+                mock.patch.dict(os.environ, self.fake_engine()),
+                self._mount_table(*rows) as fusermount,
+                mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                mock.patch.object(launcher_cli, "_run_encrypted", return_value=0) as run_encrypted,
+                contextlib.redirect_stderr(stderr),
+            ):
+                box = profiles.container(prof)
+                self.assertEqual(box.mount_kinds(), (False, True))
+                self.assertEqual(box.mount_kinds(strict=True), (False, True))
+                state = profiles.status(prof)
+                self.assertEqual((state["locked"], state["open_without_engine"], state["running"]), (True, False, False))
+                self.assertTrue(state.get("other_mount"), state)
+                with contextlib.redirect_stdout(out):
+                    vault_cli._status(argparse.Namespace(name=prof.name, path=None, json=False))
+                self.assertTrue(out.getvalue().startswith(f"{prof.name:16} locked"), out.getvalue())
+                self.assertIn(", other mount", out.getvalue())
+                code = launcher_cli.main(["run", "--profile", prof.name])
+                self.assertEqual((code, run.call_count, run_encrypted.call_count, fusermount), (1, 0, 0, []))
+                message = stderr.getvalue().strip().splitlines()
+                self.assertEqual(len(message), 1, message)
+                self.assertIn("nothing was started", message[0])
+        # The profile's own volume visible at P, over another folder's, is the open profile, as for an unlock.
+        under = self._foreign_volumes(prof)["another encrypted folder"][0]
+        own_over = [under, self._gocryptfs_row(prof, b"41", b"40")]
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            self._mount_table(*own_over),
+            mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+            mock.patch.object(launcher_cli, "_run_encrypted", return_value=0) as run_encrypted,
+        ):
+            self.assertIsNone(profiles.container(prof).own_volume_refusal())
+            self.assertEqual(profiles.container(prof).mount_kinds(strict=True), (True, False))
+            self.assertFalse(profiles.status(prof)["locked"])
+            self.assertEqual(launcher_cli.main(["run", "--profile", prof.name]), 0)
+            self.assertEqual((run.call_count, run_encrypted.call_count), (1, 0))
+
+    def test_nulavio_run_looks_again_for_another_folders_volume_before_it_starts_the_engine(self):
+        # #1438: the last look before the engine starts (#1013) went by the type alone too. The profile's own volume
+        # at P when `nulavio run` first looked, another encrypted folder's volume in its place once the Guard's audit
+        # is done: the start is refused in one line and no engine starts.
+        from nulavio_launcher import cli as launcher_cli
+
+        prof, _ = self.encrypted_profile()
+        profiles.unlock(prof, password=PASSWORD).lock()  # open, as `nulavio vault unlock` leaves it
+        elsewhere = self.tmp / "else where" / "cipher"
+        real_lines, real_guard = storage.mountinfo_lines, launcher_cli._guard_allows
+        audited, starts = [], []
+
+        def lines(**kwargs):
+            table = real_lines(**kwargs)
+            if not audited:
+                return table
+            swapped = []
+            for line in table:
+                before, _, after = line.partition(b" - ")
+                if before.split(b" ")[4:5] == [mount_field(prof.path)]:
+                    fields = after.split(b" ")
+                    line = before + b" - " + b" ".join([fields[0], mount_field(elsewhere), *fields[2:]])
+                swapped.append(line)
+            return swapped
+
+        def audit(*args, **kwargs):
+            allowed = real_guard(*args, **kwargs)
+            audited.append(True)
+            return allowed
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            mock.patch.object(storage, "mountinfo_lines", side_effect=lines),
+            mock.patch.object(launcher_cli, "_guard_allows", side_effect=audit),
+            mock.patch.object(launcher_cli.os, "execve", side_effect=lambda _path, argv, _env: starts.append(list(argv))),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = launcher_cli.main(["run", "--profile", prof.name, "--engine-output"])
+            self.assertEqual(profiles.container(prof).mount_kinds(), (False, True))
+        self.assertEqual((code, starts, audited), (1, [], [True]))
+        message = stderr.getvalue().strip().splitlines()
+        self.assertEqual(len(message), 1, message)
+        self.assertIn("nothing was started", message[0])
+        self.assertTrue(profiles.container(prof).serves_own_volume())  # nothing was unmounted
+        profiles.lock(prof)
+
     # -- #1013: `nulavio run` looks at the mount table again right before it starts the engine ---------------------
 
     @contextlib.contextmanager
@@ -3186,7 +3282,7 @@ class VaultFolderTest(StorageCase):
         # between them gave `locked: false` with `other_mount: true`, a covered volume that was never there
         # (#1011 review, round 1). Both come from one read now: the first one here.
         prof, _ = self.encrypted_profile()
-        reads = iter([[(b"40", b"35", b"fuse.gocryptfs", b"cipher")]])
+        reads = iter([[(b"40", b"35", b"fuse.gocryptfs", mount_field(storage.Container(prof.path).cipher))]])
         with mock.patch.object(
             storage.Container,
             "_mounts_at_mountpoint",
@@ -8200,7 +8296,9 @@ class EncryptedProfileTest(StorageCase):
         os.chmod(prof_a.path, 0o700)
         box_b._gocryptfs(["-q", "-nosyslog", str(box_b.cipher), str(prof_a.path)], storage.storage_password(vault_b))
         self.addCleanup(subprocess.run, ["fusermount3", "-u", "-z", str(prof_a.path)], check=False, capture_output=True)
-        self.assertEqual(box_a.mount_kinds(), (True, False))
+        self.assertTrue(box_a.gocryptfs_mounted())
+        # Another profile's volume at P is not this profile open (#1438): locked, with another mount there.
+        self.assertEqual(box_a.mount_kinds(), (False, True))
         own = box_a.vault_path.read_text()
         box_a.vault_path.write_text(own[: len(own) // 2])
         box_a.vault_path.with_suffix(".json.bak").write_text(box_b.vault_path.read_text())
