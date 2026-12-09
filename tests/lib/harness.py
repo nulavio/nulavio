@@ -1616,12 +1616,12 @@ def open_private_window(m: Marionette, timeout: float = 20) -> str:
         if start:
             try:
                 m.switch_to(start)
-            except MarionetteError:
+            except (MarionetteError, OSError):  # OSError: the connection to Marionette is lost or timed out
                 pass  # that window is gone too
         if target is not None:
             try:
                 m.chrome(CLOSE_WINDOW, [target])
-            except MarionetteError:
+            except (MarionetteError, OSError):
                 pass  # closed already, or Marionette was in it and lost its context
         raise
 

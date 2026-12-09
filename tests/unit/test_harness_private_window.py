@@ -149,6 +149,29 @@ class OpenPrivateWindowTest(unittest.TestCase):
             harness.open_private_window(m, timeout=0.3)
         self.assertEqual(m.current, "main")
 
+    def test_a_lost_connection_in_the_cleanup_does_not_hide_the_failure(self):
+        m = FakeMarionette()
+        m.windows["7"]["private"] = False
+
+        def lost(*_args):
+            raise ConnectionError("Marionette closed the connection")
+
+        # The helper's own steps run; once they fail, the cleanup meets a lost connection.
+        original = harness._ready_private_window
+
+        def ready_then_lose(*args):
+            try:
+                return original(*args)
+            finally:
+                m.switch_to = m.chrome = lost
+
+        harness._ready_private_window = ready_then_lose
+        try:
+            with self.assertRaisesRegex(AssertionError, "not private"):
+                harness.open_private_window(m, timeout=0.3)
+        finally:
+            harness._ready_private_window = original
+
     def test_a_failure_to_switch_back_still_closes_the_window(self):
         m = FakeMarionette()
         m.windows["7"]["private"] = False
