@@ -29,6 +29,7 @@ from .storage import (
     encrypt_existing,
     rekey_space,
     resolved_folder,
+    signals_as_exceptions,
     tools_available,
 )
 
@@ -345,26 +346,33 @@ def _protect(prof: profile.Profile, password: str | None, *, with_keyring: bool)
     """Protect an existing profile (`nulavio vault encrypt`, the helper's `encrypt`); returns the recovery code.
     The caller has asked is_encrypted() first, which refuses a P.vault that is a link or not a folder before any
     keyring entry is made (#954). A computer-login entry made here is taken back when the profile did not end up
-    protected (profiles.entry_unused())."""
+    protected (profiles.entry_unused()).
+
+    SIGTERM and SIGHUP raise from the start (storage.signals_as_exceptions(), #974): encrypt_existing() turns them into
+    exceptions only once it holds the migration lock, so one while the recovery code's key was derived or the lock
+    waited for ended the process with the entry made and no key file. A second one during the clean-up still ends it
+    there. A stop the process cannot catch (SIGKILL) leaves the entry to the next use of the profile, whose undo of the
+    protection takes it back (profiles.container), or to no one when it came before the key file was saved."""
     box = Container(prof.path)
-    vault = Vault.create(box.vault_path)
-    made = None
-    try:
-        if password:
-            vault.add_password(password)
-        if with_keyring:
-            store = keyring()
-            made = add_os_keyring(vault, store, label="computer login")
-        if not vault.envelopes():
-            raise VaultError("no-method", "choose a password, the OS keyring, or both")
-        code = vault.add_recovery_code()
-        encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
-    except BaseException:
-        if made is not None and profiles.entry_unused(box, vault):
-            take_back(store, made.data["attributes"])  # logged with its envelope when the keyring keeps it (#1323)
-        raise
-    finally:
-        vault.lock()
+    with signals_as_exceptions():
+        vault = Vault.create(box.vault_path)
+        made = None
+        try:
+            if password:
+                vault.add_password(password)
+            if with_keyring:
+                store = keyring()
+                made = add_os_keyring(vault, store, label="computer login")
+            if not vault.envelopes():
+                raise VaultError("no-method", "choose a password, the OS keyring, or both")
+            code = vault.add_recovery_code()
+            encrypt_existing(prof.path, vault)  # saves the key file itself, once a stop can be undone (#411)
+        except BaseException:
+            if made is not None and profiles.entry_unused(box, vault):
+                take_back(store, made.data["attributes"])  # logged with its envelope when the keyring keeps it (#1323)
+            raise
+        finally:
+            vault.lock()
     return code
 
 
