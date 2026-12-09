@@ -51,6 +51,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   NulavioAgentNetwork: "resource://builtin-addons/nulavio-shell/modules/NulavioAgentNetwork.sys.mjs",
   NulavioProfiles: "resource://builtin-addons/nulavio-shell/modules/NulavioProfiles.sys.mjs",
+  holdForStart: "resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   profileLockState: "resource://builtin-addons/nulavio-shell/modules/NulavioVaultState.sys.mjs",
   SelectableProfileService: "resource:///modules/profiles/SelectableProfileService.sys.mjs",
@@ -629,7 +630,8 @@ class NulavioRoutingClass {
    * Sent to the running instance, or a new one started (argument list, no shell), through NulavioProfiles.sendOrStart,
    * which the engine's menus use too: while a start of this profile is in flight, from here or from them, the link
    * waits for that engine to answer instead of starting a second one (#1093). Its lock state is read again just before
-   * an engine is started: its engine may have exited as the link was sent, and its Vault locked it then. Locked, nothing
+   * an engine is started: its engine may have exited as the link was sent, and its Vault locked it then; unlocked, it is
+   * held by the Vault's tools until the engine started has it (NulavioVault's holdForStart, #1108). Locked, nothing
    * is started on its locked folder, where the engine would make a new, empty profile outside the group (#68), and this
    * fails with "locked": the link menu and the pages open the unlock page, as a rule does (#1106). The profile is
    * looked up again after that read, as #reachable does: deleted meanwhile (a plain one still reads "plain"), or its id
@@ -643,10 +645,22 @@ class NulavioRoutingClass {
     const marker = by === "default" || by === "explicit" ? [`--${ROUTE_BY_FLAG}`, by] : [];
     const args = [`--${ROUTED_FLAG}`, ...marker, "-new-tab", url];
     const relocked = async () => {
-      const locked = (await lazy.profileLockState(profile.path)) === "locked";
+      const lock = await lazy.profileLockState(profile.path);
       await this.#stillThere(profile);
-      if (locked) {
+      if (lock === "locked") {
         fail("locked");
+      }
+      if (lock === "unlocked") {
+        // Held by the Vault's tools until the engine started next has it, so its auto-lock watcher does not unmount it
+        // under that engine (#1108); its volume gone by now, it is locked. Any other refusal of the hold starts nothing.
+        try {
+          await lazy.holdForStart(profile.path);
+        } catch (e) {
+          if (e?.code === "locked") {
+            fail("locked");
+          }
+          throw e;
+        }
       }
     };
     const done = await lazy.NulavioProfiles.sendOrStart(profile.path, args, reach === "start", relocked);
