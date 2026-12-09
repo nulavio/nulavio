@@ -933,10 +933,17 @@ def next_launch_prefs(profile: Profile, settings: dict[str, Any] | None) -> dict
     except UnicodeEncodeError:
         # A value in prefs.js that is not text, such as an escaped lone surrogate: the launch stops on its digest.
         raise ProfileError(f"{target} has a value that cannot be written as UTF-8") from None
+    # Without what a killed bridge left, which that launch takes out before its audit (#827).
     if appended:
-        values = prefs.parse_user_prefs(_appended_text(_read_prefs_js(target), appended))
+        existing = without_killed_bridge_marks(_read_prefs_js(target).encode("utf-8")).decode("utf-8")
+        values = prefs.parse_user_prefs(_appended_text(existing, appended))
     else:
-        values = prefs.read_user_prefs(target)
+        try:
+            data = paths.read_private_file(target)
+        except FileNotFoundError:
+            data = b""
+        # As prefs.read_user_prefs reads it.
+        values = prefs.parse_user_prefs(without_killed_bridge_marks(data).decode("utf-8", errors="replace"))
     values.update(prefs.parse_user_prefs(prefs.render(_enforced_prefs(profile), USER_JS_HEADER)))
     return values
 
@@ -968,6 +975,7 @@ def _profile_write_lock(profile: Profile):
 
 def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
     profile.require_not_running()
+    _remove_killed_bridge_marks(profile)
     settings = profile.load_settings()
     previous = settings.pop("pending_seed_write", None)
     if previous:
@@ -1096,6 +1104,66 @@ def _appended_text(existing: str, items: list[tuple[str, prefs.PrefValue]]) -> s
     if existing and not existing.endswith("\n"):
         existing += "\n"
     return existing + "\n".join(block) + "\n"
+
+
+# The prefs an AI Bridge session writes as temporary lines in one of the user's profiles while its agent drives it
+# (ai/workspace.py ProfileTarget, which takes them from here). The engine saves them in prefs.js too (#639):
+# remote.prefs.recommended there is a critical Guard finding, and the Shell reads the nulavio.ai.* ones.
+AI_TEMPORARY_PREFS = frozenset(
+    {"remote.prefs.recommended", "nulavio.ai.workspace", "nulavio.ai.target", "nulavio.ai.target.label"}
+)
+# The mark of a bridge's session in one of the user's profiles: "agent:pid", the bridge's process (ProfileTarget.marker).
+_AI_PROFILE_MARK = re.compile(r"[\w-]+:([1-9][0-9]{0,9})", re.ASCII)
+# One user_pref() of one literal value, as the engine writes prefs.js, and nothing else on the line: a line that also
+# sets another pref stays whole (review 2 of #826).
+_SAVED_LINE = re.compile(r'^\s*user_pref\(\s*"([\w.]+)"\s*,\s*(?:true|false|-?\d+|"(?:[^"\\]|\\.)*")\s*\)\s*;\s*$')
+
+
+def sets_ai_temporary(line: bytes) -> bool:
+    """Whether a line of prefs.js is the engine's saved value of one of AI_TEMPORARY_PREFS, and nothing else."""
+    match = _SAVED_LINE.match(line.decode("utf-8", errors="replace").rstrip("\r\n"))
+    return bool(match) and match.group(1) in AI_TEMPORARY_PREFS
+
+
+def without_killed_bridge_marks(data: bytes) -> bytes:
+    """prefs.js without the lines of AI_TEMPORARY_PREFS when its mark is a bridge session's ("agent:pid") whose
+    process is gone: that bridge was killed while it drove this profile, and left them (R36, #827). Else `data` as it
+    is: an AI Workspace's bare mark, remote.prefs.recommended with no mark, and a mark whose process lives (that bridge
+    still cleans up after its engine, or another process took the number) are not surely a killed bridge's, and the
+    Guard goes on refusing them. Only the lines sets_ai_temporary() matches go; every other line stays as it is."""
+    mark = prefs.parse_user_prefs(data.decode("utf-8", errors="replace")).get("nulavio.ai.workspace")
+    match = _AI_PROFILE_MARK.fullmatch(mark) if isinstance(mark, str) else None
+    if match is None or _process_exists(int(match.group(1))):
+        return data
+    return b"".join(line for line in data.splitlines(keepends=True) if not sets_ai_temporary(line))
+
+
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True  # another user's (EPERM), or a number that cannot be asked about: not taken for gone
+    return True
+
+
+def _remove_killed_bridge_marks(profile: Profile) -> None:
+    """What a bridge killed while it drove this profile left in its prefs.js (without_killed_bridge_marks), taken out
+    before the launch's audit, so the next `nulavio run` starts the profile without --allow-weakened (#827). Under
+    prefs_js_lock, which the AI Bridge's own clean-up takes too, with the profile not running: no engine writes
+    prefs.js meanwhile. A prefs.js that is a link or another user's file, or one that cannot be read or replaced, is
+    left as it is (I9), and the Guard refuses the start as before."""
+    target = profile.path / "prefs.js"
+    try:
+        data = paths.read_private_file(target)
+        kept = without_killed_bridge_marks(data)
+        if kept == data:
+            return
+        paths.write_private_file(target, kept)
+    except (OSError, paths.UnsafePathError):
+        return
+    log.event("profile.ai_marks_removed", profile=profile.name)
 
 
 PREVIEW_THEME_MARKER = "Nulavio Preview chrome theme (Track A, userChrome.css)"

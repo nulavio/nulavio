@@ -30,14 +30,14 @@ from mcp_client import McpClient
 from test_window_band import BAND_PROBE, assert_band
 
 from nulavio_launcher import engine as engine_mod
-from nulavio_launcher import guard
+from nulavio_launcher import guard, prefs
 from nulavio_launcher.ai import audit, policy, registry, tools, workspace
 from nulavio_launcher.ai.bidi import Bidi, script_result
 from nulavio_launcher.vault import sodium, storage
 from nulavio_launcher.vault.core import Vault
 
 
-# Quick actions an agent's window withholds by the nulavio.ai.workspace pref alone (#639): an ordinary one offers them.
+# Quick actions an agent's window withholds (#639): an ordinary one offers them, also with a killed bridge's mark (#827).
 ORDINARY_QUICK_ACTIONS = ["nulavio-assistant", "nulavio-settings", "nulavio-immersive"]
 
 
@@ -393,6 +393,13 @@ class AiBridgeTest(unittest.TestCase):
 
     def ordinary_window_quick_actions(self, profile_dir: Path) -> dict[str, bool]:
         """Start the profile as the user would (no bridge), and say which Nulavio quick actions it withholds."""
+        return self.ordinary_window(profile_dir)[1]
+
+    def ordinary_window(
+        self, profile_dir: Path, *, marks_left: bool = False
+    ) -> tuple[harness.GeckoProfileSession, dict[str, bool]]:
+        """ordinary_window_quick_actions, with the session, which the test may stop to read what the engine saved.
+        `marks_left`: the profile starts with a killed bridge's marks, which its Shell takes out at its start (#827)."""
         session = harness.GeckoProfileSession()  # only its throwaway HOME and engine environment
         self.addCleanup(session.cleanup)
         harness.GeckoProfileSession.enable_marionette(profile_dir)  # test-only lines, after the checks above
@@ -411,9 +418,14 @@ class AiBridgeTest(unittest.TestCase):
         )
         registered = actions + "return arguments[0].every(a => Q.getAction(a));"
         self.assertTrue(harness.wait_until(lambda: m.chrome(registered, [ORDINARY_QUICK_ACTIONS]), 30))
-        self.assertEqual(m.chrome("return Services.prefs.getStringPref('nulavio.ai.workspace', '');"), "")
+        workspace_pref = "return Services.prefs.getStringPref('nulavio.ai.workspace', '');"
+        if not marks_left:
+            self.assertEqual(m.chrome(workspace_pref), "")
         withheld = m.chrome(actions + "return arguments[0].map(a => Q.getAction(a).isUnsupported());", [ORDINARY_QUICK_ACTIONS])
-        return dict(zip(ORDINARY_QUICK_ACTIONS, withheld, strict=True))
+        if marks_left:
+            # Read with the mark possibly still there: the quick actions do not wait for the Shell's clean-up.
+            self.assertTrue(harness.wait_until(lambda: m.chrome(workspace_pref) == "", 10))
+        return session, dict(zip(ORDINARY_QUICK_ACTIONS, withheld, strict=True))
 
     def test_18_profiles_the_agent_may_not_use(self):
         agent, env = self.agent("full_control")
@@ -1631,6 +1643,43 @@ class AiBridgeTest(unittest.TestCase):
         bridge.close()
         self.assertFalse(local_file.exists())
         self.assertEqual((work / "user.js").read_text(), own_prefs)
+
+    @unittest.skipUnless(harness.nulavio_engine(), "the quick actions and the clean-up are the Nulavio Shell's")
+    def test_37_a_killed_bridges_marks_leave_an_ordinary_window_and_go_at_its_start(self):
+        """#827 (R36): a bridge killed while it drove the profile left its four values in prefs.js. An ordinary start of
+        that profile (the Nulavio engine started as `nulavio run --allow-weakened` starts it, with no bridge)
+        offers the quick actions even with that bridge's PID alive (audit A13: the mark counts only in the engine the
+        bridge started), and its Shell takes the values out, so the engine saves a prefs.js without them: the next
+        `nulavio run` meets no critical Guard finding for them. (With the bridge's process gone, `nulavio run` takes
+        them out itself before its audit: tests/unit/test_profile_and_paths.py, KilledBridgeMarksTest.)"""
+        work = self.home / "user-profiles" / "work"
+        work.mkdir(parents=True)
+        left = {
+            "termsofuse.acceptedVersion": 4,
+            "termsofuse.acceptedDate": "1761436800000",
+            "browser.shell.checkDefaultBrowser": False,
+            "remote.prefs.recommended": False,
+            "nulavio.ai.workspace": f"ag-0123456789ab:{os.getpid()}",  # a live PID, not the engine's bridge
+            "nulavio.ai.target": "profile",
+            "nulavio.ai.target.label": "Trabalho",
+        }
+        (work / "prefs.js").write_text(prefs_lines(left))
+        critical = [f.pref for f in guard.audit(work) if f.severity == "critical"]
+        self.assertEqual(critical, ["remote.prefs.recommended"])  # what `nulavio run` refuses without --allow-weakened
+        session, withheld = self.ordinary_window(work, marks_left=True)
+        self.assertEqual(withheld, {name: False for name in ORDINARY_QUICK_ACTIONS})
+        temporary = sorted(workspace.TEMPORARY_PREFS)
+        kept = "return arguments[0].filter(name => Services.prefs.prefHasUserValue(name));"
+        self.assertEqual(session.client.chrome(kept, [temporary]), [])
+        session.stop()  # a clean quit: the engine writes prefs.js
+        saved = (work / "prefs.js").read_text(encoding="utf-8")
+        self.assertIn('user_pref("termsofuse.acceptedVersion", 4);', saved)
+        self.assertEqual([name for name in temporary if f'"{name}"' in saved], [])
+        # prefs.js alone, as `nulavio run` audits it: it replaces user.js, where the harness wrote its own
+        # remote.prefs.recommended line (enable_marionette), before the audit.
+        saved_values = prefs.read_user_prefs(work / "prefs.js")
+        findings = guard.audit(work, effective=saved_values)
+        self.assertEqual([f.pref for f in findings if f.severity == "critical" and f.pref in workspace.TEMPORARY_PREFS], [])
 
 
 if __name__ == "__main__":
