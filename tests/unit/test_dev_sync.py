@@ -20,8 +20,17 @@ import make_branding  # noqa: E402
 import shell_provenance  # noqa: E402
 
 BRANDING = "chrome/browser/content/branding/"
+JAR_MN = ROOT / "browser" / "branding" / "nulavio" / "content" / "jar.mn"
+# The chrome manifest of a package built before jar.mn had its overrides (#870): the branding's own
+# registration, and lines of the engine's that are not the branding's.
+BUILT_MANIFEST = (
+    b"content branding browser/content/branding/ contentaccessible=yes\n"
+    b"content browser browser/content/browser/ contentaccessible=yes\n"
+    b"override chrome://browser/skin/canvas.svg chrome://global/skin/icons/canvas.svg\n"
+)
 # What the fake package holds before any sync: the build's own files.
 BUILT = {
+    dev_sync.MANIFEST: BUILT_MANIFEST,
     BRANDING + "aboutDialog.css": b"the build's css",
     BRANDING + "illustration-shield-ok.svg": b"the build's shield",
     BRANDING + "about-wordmark.svg": b"the build's name",
@@ -203,6 +212,115 @@ class DevSyncTest(unittest.TestCase):
         said = self.sync(magick=True)
         self.assertIn("4 window icons replaced", said)
         self.assertFalse((self.icons / "default128.png").exists())  # nothing --reset could not take back
+
+    def manifest(self) -> list[str]:
+        return self.entries()[dev_sync.MANIFEST].decode("utf-8").splitlines()
+
+    def jar_mn_lines(self) -> list[str]:
+        """jar.mn's manifest lines as the build writes them, read here independently of dev_sync."""
+        out = []
+        for line in JAR_MN.read_text(encoding="utf-8").splitlines():
+            if line.startswith("% "):
+                words = line[2:].split()
+                out.append(" ".join("browser/" + w[1:] if w.startswith("%") else w for w in words))
+        return out
+
+    def test_an_entry_added_to_an_older_package_comes_with_its_manifest_lines(self):
+        # #870: the promo artwork is new to this package; without its overrides it would be packed and never shown.
+        for magick in (False, True):
+            with self.subTest(magick=magick):
+                said = self.sync(magick=magick)
+                now = self.entries()
+                self.assertIn(BRANDING + "illustration-promo.svg", now)
+                self.assertNotIn(BRANDING + "illustration-promo.svg", BUILT)
+                manifest = self.manifest()
+                self.assertEqual(manifest[:3], BUILT_MANIFEST.decode().splitlines())  # the build's own lines first, as they were
+                expected = self.jar_mn_lines()
+                promo = "chrome://branding/content/illustration-promo.svg"
+                self.assertIn(f"override chrome://global/skin/illustrations/kit-happy.svg {promo}", expected)
+                for line in expected:
+                    self.assertEqual(manifest.count(line), 1, line)  # each once: the registration the build had is not repeated
+                self.assertEqual(len(manifest), 3 + len(expected) - 1)
+                self.assertTrue(now[dev_sync.MANIFEST].endswith(b"\n"))
+                self.assertIn(f"manifest: {len(expected) - 1} lines of jar.mn added to chrome/chrome.manifest", said)
+
+    def test_a_second_sync_does_not_repeat_the_lines(self):
+        self.sync(magick=False)
+        first = self.entries()[dev_sync.MANIFEST]
+        self.sync(magick=False)  # rewritten from omni.ja.orig, so from the build's manifest again
+        self.assertEqual(self.entries()[dev_sync.MANIFEST], first)
+        self.sync("--reset", magick=False)
+        self.assertEqual(self.entries()[dev_sync.MANIFEST], BUILT_MANIFEST)
+
+    def test_a_package_that_has_every_line_keeps_its_manifest_as_it_is(self):
+        complete = BUILT_MANIFEST + "".join(line + "\n" for line in self.jar_mn_lines()[1:]).encode()
+        with zipfile.ZipFile(self.omni, "w") as package:
+            for name, data in {**BUILT, dev_sync.MANIFEST: complete}.items():
+                package.writestr(name, data)
+        said = self.sync(magick=False)
+        self.assertEqual(self.entries()[dev_sync.MANIFEST], complete)
+        self.assertNotIn("manifest:", said)
+
+    def test_no_branding_writes_nothing_to_the_manifest(self):
+        said = self.sync("--no-branding", magick=False)
+        self.assertEqual(self.entries()[dev_sync.MANIFEST], BUILT_MANIFEST)
+        self.assertNotIn("manifest:", said)
+
+    def test_a_package_without_a_chrome_manifest_is_refused_before_anything_is_written(self):
+        with zipfile.ZipFile(self.omni, "w") as package:
+            for name, data in BUILT.items():
+                if name != dev_sync.MANIFEST:
+                    package.writestr(name, data)
+        before = self.omni.read_bytes()
+        said = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(sys, "argv", ["dev_sync.py", "--install", str(self.install)]))
+            stack.enter_context(mock.patch.object(dev_sync, "have_magick", lambda: False))
+            refresh = stack.enter_context(mock.patch.object(dev_sync, "refresh"))
+            stack.enter_context(contextlib.redirect_stderr(said))
+            with self.assertRaises(SystemExit) as raised:
+                dev_sync.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("has no chrome/chrome.manifest", said.getvalue())
+        self.assertEqual(refresh.call_count, 0)
+        self.assertEqual(self.omni.read_bytes(), before)
+        self.assertFalse(self.omni.with_name("omni.ja.orig").exists())
+        self.assertEqual(self.icon_files(), self.built_icons())
+
+
+class ManifestLinesTest(unittest.TestCase):
+    """Which of jar.mn's lines a package gets, on lines made up for the case."""
+
+    LINES = (
+        ("content branding browser/content/branding/ contentaccessible=yes", frozenset()),
+        ("override chrome://a/skin/x.svg chrome://branding/content/x.svg", frozenset({BRANDING + "x.svg"})),
+        ("override chrome://a/skin/y.png chrome://branding/content/y.png", frozenset({BRANDING + "y.png"})),
+    )
+
+    def test_a_line_whose_file_the_package_will_not_hold_is_left_out(self):
+        # The text-only sync packs no PNG: a line pointing at one the package lacks would point at nothing.
+        manifest = "content branding browser/content/branding/ contentaccessible=yes\n"
+        added = dev_sync.manifest_additions({BRANDING + "x.svg"}, manifest, list(self.LINES))
+        self.assertEqual(added, ["override chrome://a/skin/x.svg chrome://branding/content/x.svg"])
+
+    def test_a_line_already_there_is_not_added_whatever_its_spacing(self):
+        manifest = "content  branding\tbrowser/content/branding/ contentaccessible=yes  \r\n"
+        self.assertEqual(dev_sync.manifest_additions(set(), manifest, list(self.LINES)), [])
+
+    def test_no_manifest_is_refused_only_when_a_line_would_go_in_it(self):
+        with self.assertRaisesRegex(dev_sync.Refused, "has no chrome/chrome.manifest"):
+            dev_sync.manifest_additions(set(), None, list(self.LINES))
+        self.assertEqual(dev_sync.manifest_additions(set(), None, []), [])
+
+    def test_jar_mn_paths_are_written_as_the_build_writes_them(self):
+        lines = dict(dev_sync.jar_manifest(JAR_MN.parent))
+        self.assertEqual(lines["content branding browser/content/branding/ contentaccessible=yes"], frozenset())
+        line = "override chrome://browser/skin/privatebrowsing/favicon.svg chrome://branding/content/private-favicon.svg"
+        self.assertEqual(lines[line], frozenset({BRANDING + "private-favicon.svg"}))
+        # Every branding file a line points at is one jar.mn packs.
+        packed = set(dev_sync.jar_entries(JAR_MN.parent))
+        for line, entries in lines.items():
+            self.assertLessEqual(entries, packed, line)
 
 
 class IntoPlaceTest(unittest.TestCase):
