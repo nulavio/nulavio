@@ -25,8 +25,7 @@ is; the pin governs the first install only, and later updates come through
 the engine's normal, signed add-on updates.
 
 Owner: Nulavio maintainers
-Upstream: not filed. Chrome's ExtensionSettings has no such key either; a
-request upstream would name the same two keys.
+Upstream: not filed.
 ---
 --- a/browser/components/enterprisepolicies/Policies.sys.mjs
 +++ b/browser/components/enterprisepolicies/Policies.sys.mjs

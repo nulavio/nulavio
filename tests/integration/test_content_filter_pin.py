@@ -99,15 +99,20 @@ class ContentFilterPinTest(unittest.TestCase):
     def state(self, m) -> dict:
         return chrome_async(m, STATE, [UBLOCK])
 
-    def wait_for_failure(self, m) -> list[str]:
-        harness.wait_until(lambda: self.state(m)["failures"], timeout=120, interval=1.0)
-        return self.state(m)["failures"]
+    def wait_for_failure_or_install(self, m) -> dict:
+        """The state once the policy's install ended: a failure recorded, or the add-on installed."""
+        harness.wait_until(lambda: (lambda s: s["failures"] or s["installed"])(self.state(m)), timeout=120, interval=1.0)
+        return self.state(m)
 
     def test_01_a_file_other_than_the_pinned_one_is_not_installed(self):
         ublock = self.shipped["policies"]["ExtensionSettings"][UBLOCK]
         self.write_policy(install_hash=other_hash(ublock["install_hash"]))
         m = self.session.start()
-        failures = self.wait_for_failure(m)
+        state = self.wait_for_failure_or_install(m)
+        # An engine that does not pass install_hash to the install (no patch 0017) installs the file: that fails here,
+        # it is not a skip.
+        self.assertFalse(state["installed"], f"a file that is not the lock's was installed: {state}")
+        failures = state["failures"]
         if not any("ERROR_INCORRECT_HASH" in message for message in failures):
             no_network(f"the policy's download did not complete in two minutes (no network?): {failures}")
         state = self.state(m)
@@ -126,9 +131,11 @@ class ContentFilterPinTest(unittest.TestCase):
         moved = ublock["install_url"] + "?nulavio-pin-test=1"
         self.write_policy(install_url=moved, install_hash=other_hash(ublock["install_hash"]))
         m = self.session.restart()
-        failures = self.wait_for_failure(m)
-        if not any("ERROR_INCORRECT_HASH" in message for message in failures):
-            no_network(f"the policy's download did not complete in two minutes (no network?): {failures}")
+        # The first start downloaded the file, so the network is there: a download that is not refused for its hash
+        # fails, it is not a skip.
+        harness.wait_until(lambda: self.state(m)["failures"], timeout=120, interval=1.0)
+        failures = self.state(m)["failures"]
+        self.assertTrue(any("ERROR_INCORRECT_HASH" in message for message in failures), failures)
         state = self.state(m)
         self.assertTrue(state["active"], "the installed uBlock Origin must stay installed and on")
         self.assertEqual(state["version"], installed)
