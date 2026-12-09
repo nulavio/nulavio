@@ -34,7 +34,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from . import log, paths, prefs
 
@@ -79,8 +79,7 @@ def _reused_pid(pid: int, lock: Path, profile_dir: Path) -> bool:
         return False
     try:
         exe = _executable_path(pid)
-        # Read as paths are: a profile directory whose name is not UTF-8 keeps its bytes (#942).
-        argv = os.fsdecode(Path(f"/proc/{pid}/cmdline").read_bytes()).split("\0")
+        argv = _command_line(pid)
     except OSError:
         return False
     if Path(exe).name in ENGINE_NAMES:
@@ -109,6 +108,30 @@ def _executable_path(pid: int) -> str:
             raise TimeoutError(f"the executable of {pid} did not answer")
         return target if same else target.removesuffix(_DELETED)
     return target
+
+
+def _command_line(pid: int) -> list[str]:
+    """Process `pid`'s command line, one string per argument, read as paths are: a profile directory whose name is not
+    UTF-8 keeps its bytes (#942).
+
+    To give /proc/<pid>/cmdline, the kernel reads the process's memory under its mmap lock, which a process stuck
+    faulting on a network mount whose server no longer answers (its program installed there, say) holds as long
+    (#1463). That read is a bounded look (`_bounded_look`), and one that is not done in time raises TimeoutError, an
+    OSError, so the process is kept for the engine. An error of the read (the process gone, another user's) is raised
+    here, in the caller's thread, as before."""
+
+    def read() -> bytes | OSError:
+        try:
+            return Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError as error:
+            return error  # not raised in the look's thread, where it would only be printed
+
+    raw = _bounded_look(read)
+    if raw is None:
+        raise TimeoutError(f"the command line of {pid} could not be read in time")
+    if isinstance(raw, OSError):
+        raise raw
+    return os.fsdecode(raw).split("\0")
 
 
 def _same_file(literal: str, exe: str) -> bool:
@@ -200,20 +223,24 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
     return _bounded_look(lambda: _another_profiles_folder(named, profile_dir, pid, started)) is True
 
 
-def _bounded_look(look: Callable[[], bool]) -> bool | None:
+_Answer = TypeVar("_Answer")
+
+
+def _bounded_look(look: Callable[[], _Answer]) -> _Answer | None:
     """What `look` answers, run in a thread of its own for at most `LOOK_SECONDS`; None when it does not end in time.
 
     The looks at files that reading an engine's lock makes beyond /proc (another profile's folder, #1086; the
     executable's file and a fork server's child's title, #1448) may be on a network mount whose server no longer
     answers (NFS `hard`, SSHFS), where they do not return, and the command (`vault status`, with the protection's lock
-    held) would wait as long. Each caller reads None as the safe side: the process is kept for the engine. A look that
+    held) would wait as long; so may the read of the process's command line, which waits on the process's mmap lock
+    (#1463). Each caller reads None as the safe side: the process is kept for the engine. A look that
     did not end is left to end by itself, and while it has not, the next one is not started and is None at once, so a
     process never has more than one such thread. None too when no thread can be started (a limit on threads)."""
     global _pending_look
     with _look_guard:
         if _pending_look is not None and _pending_look.is_alive():
             return None  # an earlier look still waits on a file system that does not answer
-        answer: list[bool] = []
+        answer: list[_Answer] = []
         # A daemon: it never holds the command's exit.
         thread = threading.Thread(target=lambda: answer.append(look()), name="bounded-look", daemon=True)
         try:
