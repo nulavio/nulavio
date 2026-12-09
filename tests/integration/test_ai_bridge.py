@@ -17,7 +17,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from contextlib import closing
@@ -25,6 +24,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import engine_port
 import harness
 from mcp_client import McpClient
 from test_window_band import BAND_PROBE, assert_band
@@ -820,8 +820,7 @@ class AiBridgeTest(unittest.TestCase):
             def log_message(self, *_args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Public)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server = engine_port.serve("127.0.0.2", Public)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         public = f"http://127.0.0.2:{server.server_address[1]}/moved"
@@ -891,8 +890,7 @@ class AiBridgeTest(unittest.TestCase):
             def log_message(self, *_args):
                 pass
 
-        local = http.server.ThreadingHTTPServer(("127.0.0.3", 0), Local)
-        threading.Thread(target=local.serve_forever, daemon=True).start()
+        local = engine_port.serve("127.0.0.3", Local)
         self.addCleanup(local.server_close)
         self.addCleanup(local.shutdown)
         secret = f"http://127.0.0.3:{local.server_address[1]}/secret"
@@ -919,8 +917,8 @@ class AiBridgeTest(unittest.TestCase):
             def log_message(self, *_args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.2", 0), Public)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # Both servers hold their ports from the engine's own listeners, which it refuses to connect to (#1411).
+        server = engine_port.serve("127.0.0.2", Public)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         port = server.server_address[1]
@@ -944,20 +942,22 @@ class AiBridgeTest(unittest.TestCase):
         bridge = tools.Bridge(agent["id"], "s-rebind", approver=registry.Approver(), headless=True)
         self.addCleanup(bridge.close)
         opened = bridge.call("tab_new", {"url": f"http://127.0.0.2:{port}/page"})
-        self.assertFalse(opened["isError"], opened)
+        # The ports go in every message: a refused port (#1411) is then told apart from the engine's other refusals.
+        bidi = getattr(bridge.workspace, "port", None)
+        ports = f"public 127.0.0.2:{port}, local 127.0.0.3:{local.server_address[1]}, the engine's BiDi port {bidi}"
+        self.assertFalse(opened["isError"], f"{opened} ({ports})")
         # Both reports arrive once the page has run. A prompt left waiting would never answer, so a generous wait still
         # tells that apart from a loaded machine (#571: 10 s was too short once, on the shared test machine).
-        self.assertTrue(harness.wait_until(lambda: len(ran) == 2, timeout=45), ran)
-        self.assertEqual(sorted(ran), ["/ran?fetch=refused", "/ran?popup=opened"])
+        self.assertTrue(harness.wait_until(lambda: len(ran) == 2, timeout=45), f"{ran} ({ports})")
+        self.assertEqual(sorted(ran), ["/ran?fetch=refused", "/ran?popup=opened"], ports)
         time.sleep(2)
-        self.assertEqual(hits, [])
+        self.assertEqual(hits, [], ports)
         # The Bridge let 127.0.0.3 through (it read a public address): what refused it was the engine.
         logged = [json.loads(line) for line in audit.audit_path().read_text().splitlines()]
         self.assertEqual([e for e in logged if "127.0.0.3" in str(e.get("target"))], [])
 
     def serve(self, address: str, handler) -> int:
-        server = http.server.ThreadingHTTPServer((address, 0), handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server = engine_port.serve(address, handler)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1]
