@@ -1264,6 +1264,8 @@ class Container:
                 break
             if succeeded:  # a success that left a volume pauses too: one mounted again as fast as it goes is not a spin
                 time.sleep(0.3)
+                if not volume():  # asked again after the pause, right before the attempt: gone meanwhile, locked (#1101)
+                    break
             check()
             result = subprocess.run([tool, "-u", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
             attempted, late = True, time.monotonic() > deadline
