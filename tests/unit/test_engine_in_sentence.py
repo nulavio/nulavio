@@ -309,9 +309,10 @@ class CallersNameTheHostTest(unittest.TestCase):
         body = submit.group(1)
         self.assertIn("await engineShown;", body)
         self.assertIn('await browser.nulavioSearch.search({ id: String(shown.id), host: String(shown.host ?? ""), text });', body)
-        self.assertRegex(body, r"\} catch \(e\) \{\s*(//[^\n]*\n\s*)*await showEngine\(\)")
+        self.assertRegex(body, r"\} catch \(e\) \{\s*(//[^\n]*\n\s*)*const read = await showEngine\(\)")
         self.assertIn("saidEngineChanged = /search-engine-changed/.test(String(e?.message));", body)
-        self.assertIn("error.textContent = saidEngineChanged ? engineChangedText() : errorText(e);", body)
+        self.assertIn('error.textContent = read ? engineChangedText() : t("err_search_engine_changed");', body)
+        self.assertIn("error.textContent = errorText(e);", body)
         # The search by name is only the fallback without Nulavio Search.
         self.assertLess(body.index("browser.nulavioSearch.search("), body.index("browser.search.search("))
         self.assertIn("} else if (shown) {", body)
@@ -353,6 +354,8 @@ class CallersNameTheHostTest(unittest.TestCase):
         self.assertRegex(body, r'error\.textContent = "";\s*saidEngineChanged = false;')
         self.assertLess(body.index("saidEngineChanged = false;"), body.index("browser.nulavioSearch.search("))
         self.assertLess(body.index("await showEngine()"), body.index("saidEngineChanged = /search-engine-changed/"))
+        # A read that fails after a refusal leaves the refused engine shown: the words then name no engine.
+        self.assertRegex(body, r"const read = await showEngine\(\)\.then\(\s*\(\) => true,\s*\(\) => false\s*\);")
 
 
 if __name__ == "__main__":

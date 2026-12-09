@@ -400,10 +400,15 @@ document.getElementById("search").addEventListener("submit", async event => {
       await browser.nulavioSearch.search({ id: String(shown.id), host: String(shown.host ?? ""), text });
     } catch (e) {
       // Nothing was sent. The label and the line are read again, and the words say where a search goes now; the text
-      // stays in the field, sent only when the person searches again.
-      await showEngine().catch(() => {});
+      // stays in the field, sent only when the person searches again. When that read fails, the page still shows the
+      // engine just refused, so the words say only that the engine changed, without naming one.
+      const read = await showEngine().then(() => true, () => false);
       saidEngineChanged = /search-engine-changed/.test(String(e?.message));
-      error.textContent = saidEngineChanged ? engineChangedText() : errorText(e);
+      if (!saidEngineChanged) {
+        error.textContent = errorText(e);
+      } else {
+        error.textContent = read ? engineChangedText() : t("err_search_engine_changed");
+      }
     }
   } else if (shown) {
     // Without Nulavio Search: the engine by the name the engine stores, never by the text shown.
