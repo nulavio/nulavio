@@ -1101,8 +1101,13 @@ class NulavioProfilesClass {
    * there fails at once or reaches the engine meanwhile (nothing there holds the name without answering), and a launch
    * whose wait ended at the deadline sends nothing more itself (its caller reads the profile again, and that send is
    * the next one).
+   *
+   * `beforeStart`: an async check run after nothing answered and before an engine is started, when one would be
+   * (#1106): routing reads the profile's lock state again there, since its engine may have exited and its Vault locked
+   * the profile while the link was sent. What it throws is thrown, and nothing is started or held. A start that
+   * another launch began while it ran is waited for, as by any launch that finds one in flight.
    */
-  async sendOrStart(path, args, start = true) {
+  async sendOrStart(path, args, start = true, beforeStart = null) {
     const service = this.#service;
     const quiet = () => ChromeUtils.now() < (this.#stalled.get(path) ?? 0);
     const send = () => {
@@ -1151,7 +1156,14 @@ class NulavioProfilesClass {
     if (!start) {
       return null;
     }
-    // In flight from here, in the same turn as the failed send above: no other launch runs in between.
+    if (beforeStart) {
+      await beforeStart();
+      if (this.#starts.has(path)) {
+        return this.sendOrStart(path, args, start, beforeStart); // another launch started it meanwhile: wait for that
+      }
+    }
+    // In flight from here, in the same turn as the failed send above, or as the look for a start in flight after the
+    // check: no other launch runs in between.
     this.#startHeld(path, () => service.execProcess(["--profile", path, ...args]));
     return "started";
   }

@@ -1591,6 +1591,25 @@ class ProfileTest(TempHome):
         self.assertFalse(prof.path.exists())
         self.assertTrue(paths.profiles_root().exists())
 
+    def test_delete_of_a_profile_folder_that_is_a_link_loop_deletes_nothing(self):
+        # #1372, the audit of the resolves of P: delete() resolves P only after P.exists(), which is False for a link
+        # loop on every Python (3.11 and 3.12 take ELOOP for "not there", 3.13 and later any OSError), so the loop never
+        # reaches that resolve, faked here to raise as 3.11 and 3.12 do, and nothing is deleted.
+        paths.profiles_root().mkdir(parents=True, exist_ok=True)
+        prof = profile.get("work")
+        prof.path.symlink_to(prof.path.name)  # P -> P
+        real_resolve = Path.resolve
+
+        def resolve(target, *args, **kwargs):
+            if target == prof.path:
+                raise RuntimeError(f"Symlink loop from {str(target)!r}")
+            return real_resolve(target, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve), self.assertRaises(profile.ProfileError):
+            profile.delete(prof)
+        self.assertTrue(prof.path.is_symlink())
+        self.assertTrue(paths.profiles_root().is_dir())
+
 
 class GuardAtLaunchTest(TempHome):
     """#704: `nulavio run` audits the prefs the engine loads, after the launcher has written prefs.js and user.js."""
@@ -1700,6 +1719,19 @@ class GuardAtLaunchTest(TempHome):
             code, said = self.run_cli()
         self.assertEqual(code, 3, said)  # prepared: the protective user.js line is gone, the weakened value counts
         self.assertIn("guard [critical] security.sandbox.content.level=0", said)
+
+    def test_a_profile_that_closes_during_an_open_profile_audit_that_refused_it_is_prepared(self):
+        # #805: the open-profile audit finds a critical user.js line, and the engine exits during it. Preparing
+        # replaces that user.js, so the start is not refused on it: the stopped-profile audit decides.
+        self.prof.path.joinpath("prefs.js").write_text("")
+        self.prof.path.joinpath("user.js").write_text(self.WEAK)
+        calls = iter([os.getpid()])
+        with mock.patch.object(profile.Profile, "running_pid", lambda _self: next(calls, None)):
+            code, said = self.run_cli()
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("refusing to start", said)
+        self.assertNotIn("security.sandbox.content.level", said)
+        self.assertNotIn("security.sandbox.content.level", prefs.read_user_prefs(self.prof.path / "user.js"))
 
     def test_confinement_is_set_up_only_after_the_guard_allows_the_start(self):
         for effect in (lambda command, **_: command, confine.ConfineError("not starting: no bubblewrap")):

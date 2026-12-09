@@ -271,6 +271,10 @@ class Vault:
         # but could not record that inside the volume (#187).
         self.settled: str | None = None
         self.settle_warning: str | None = None
+        # The last unlock found the volume open, mounted by another request (profiles.unlock(), #793): its caller
+        # leaves the profile open when its own auto-lock watcher cannot start, and does not lock it under the
+        # unlock that opened it. False (lock again, fail closed) unless the mount said so.
+        self.found_open = False
 
     # -- persistence ---------------------------------------------------------------
 

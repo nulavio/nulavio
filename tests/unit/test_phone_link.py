@@ -266,6 +266,58 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertNotEqual(session.state, "unlocked")
         self.assertFalse(profiles.container(self.prof).mounted())
 
+    def test_01aa_an_unlock_that_found_the_profile_open_leaves_it_open_when_its_watcher_cannot_start(self):
+        # #793, #802: another unlock opened the profile, and its watcher runs. This one's watcher cannot start: the
+        # session fails, and the profile is not locked under the unlock that opened it.
+        self.pair()
+        profiles.unlock(self.prof, password=PASSWORD).lock()  # the other unlock
+        errors = []
+        spawn = mock.patch("nulavio_launcher.vault.cli.spawn_autolock", side_effect=OSError(24, "Too many open files"))
+        hook = mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_type))
+        with spawn, hook:
+            session, first, thread = self.start("unlock", {})
+            phone = self.phone.unlock(first["qr"])
+            thread.join(20)
+            phone.join(20)
+        self.assertEqual(errors, [OSError])
+        self.assertNotEqual(session.state, "unlocked")
+        self.assertTrue(profiles.container(self.prof).mounted())
+        profiles.lock(self.prof)
+
+    def test_01ab_an_unlock_that_waited_while_another_opened_the_profile_leaves_it_open_when_its_watcher_fails(self):
+        # #793 (since #783): the phone approved while the profile was locked, and the helper's mount waited at the
+        # state lock while another unlock opened it. It found the profile open: its watcher's failure locks nothing.
+        self.pair()
+        box = profiles.container(self.prof)
+        here = threading.current_thread()
+        armed, waiting, go = threading.Event(), threading.Event(), threading.Event()
+        real_lock = storage.Container._state_lock
+
+        def lock(container, *args, **kwargs):
+            if armed.is_set() and threading.current_thread() is not here:  # the helper's mount
+                waiting.set()
+                go.wait(20)
+            return real_lock(container, *args, **kwargs)
+
+        errors = []
+        spawn = mock.patch("nulavio_launcher.vault.cli.spawn_autolock", side_effect=OSError(24, "Too many open files"))
+        hook = mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_type))
+        with mock.patch.object(storage.Container, "_state_lock", lock), spawn, hook:
+            session, first, thread = self.start("unlock", {})
+            armed.set()
+            phone = self.phone.unlock(first["qr"])
+            self.assertTrue(waiting.wait(20))
+            self.assertFalse(box.mounted())
+            profiles.unlock(self.prof, password=PASSWORD).lock()  # the other unlock, in this thread
+            go.set()
+            thread.join(30)
+            phone.join(20)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [OSError])
+        self.assertNotEqual(session.state, "unlocked")
+        self.assertTrue(box.mounted())
+        profiles.lock(self.prof)
+
     def test_01b_a_pairing_saved_but_not_recorded_says_so(self):
         # #177: the phone is paired (the key file is saved); the record inside the profile failed.
         with mock.patch("nulavio_launcher.vault.cli._record", return_value=True):
