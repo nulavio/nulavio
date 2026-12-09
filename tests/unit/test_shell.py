@@ -2095,6 +2095,9 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
                 self.assertEqual((case["forms"], case["invalid"]), ([], []), case)
                 self.assertEqual(case["alternatives"], ["vaultOpenProfile Cofre"], case)
                 self.assertEqual(case["guide"], name in self.GUIDED, case)
+                # Not "already open or not protected"; the secret that worked is not kept; the keyboard is on "Open".
+                self.assertEqual((case["explain"], case["values"]), ("", []), case)
+                self.assertEqual(case["focused"], "vaultOpenProfile Cofre", case)
 
     def test_what_the_unlock_settled_is_still_said(self):
         self.assertEqual(

@@ -360,6 +360,12 @@ async function showFailure(e, state = "error") {
       setState(state, errorText(e), "error", e);
       return;
     }
+    // Not "already open or not protected": the status line says what happened. The secret did its work: not kept.
+    byId("explain").textContent = "";
+    for (const id of ["password", "recovery"]) {
+      byId(id).value = "";
+    }
+    byId("alternatives").children[0]?.focus(); // its Open button, where the hidden form had the focus
     const lead = t("vaultUnlockedNotOpened", [profile.name]);
     setState(state, `${lead} ${errorText(e)}${settledWords(e.unlocked.settled, e.unlocked.warning)}`, "error", e);
     return;
