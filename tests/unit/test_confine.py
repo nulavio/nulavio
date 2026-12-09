@@ -734,6 +734,41 @@ class WrapTest(unittest.TestCase):
                 self.assertIn(f"over {real.resolve() / 'tmp'}", str(refused.exception))
                 self.assertIn("confined mode hides or puts back on its own", str(refused.exception))
 
+    def test_a_hidden_folder_reached_through_a_link_in_another_hidden_folder_is_emptied_where_it_leads(self):
+        # #798: `mnt` and `var/tmp` stand in for /mnt and /var/tmp. Emptied as spelled, `var/tmp` after `mnt` goes
+        # through a link that is no longer there inside, and bubblewrap stops ("Can't mkdir parents").
+        layouts = {
+            "a link in the other hidden folder": "var-link",
+            "a plain folder in the other hidden folder": "var-real",
+            "a link outside the hidden folders, as before": None,
+        }
+        for layout, name in layouts.items():
+            with self.subTest(layout):
+                root = Path(tempfile.mkdtemp(prefix="nv-confine-798-", dir=self.tmp))
+                mnt, srv = root / "mnt", root / "srv"
+                (srv / "tmp").mkdir(parents=True)
+                mnt.mkdir()
+                if name == "var-link":
+                    (mnt / name).symlink_to(srv)
+                elif name == "var-real":
+                    (mnt / name / "tmp").mkdir(parents=True)
+                (root / "var").symlink_to(mnt / name if name else srv)
+                place = (root / "var/tmp").resolve()
+                self.assertNotEqual(place, root / "var/tmp")
+                with mock.patch.object(confine, "EMPTY_DIRS", (str(mnt), str(root / "var/tmp"))):
+                    args = self.wrap()
+                emptied = self.pairs(args, "--tmpfs")
+                self.assertIn(str(mnt), emptied)
+                self.assertIn(str(place), emptied, "emptied where it leads, with no link on the way")
+                self.assertNotIn(str(root / "var/tmp"), emptied)
+                self.assertLess(emptied.index(str(mnt)), emptied.index(str(place)), "a folder before those inside it")
+                # Still counted as hidden there: an engine's folder put back over that place is refused, as since #779.
+                with mock.patch.object(confine, "EMPTY_DIRS", (str(mnt), str(root / "var/tmp"))), \
+                        self.assertRaises(confine.ConfineError) as refused:  # fmt: skip
+                    confine.wrap(["/engine/nulavio"], profile_dir=self.profile, engine_dir=place, home=self.home,
+                                 binary="/usr/bin/bwrap")  # fmt: skip
+                self.assertIn(f"would be put back read-only over {place},", str(refused.exception))
+
     def test_an_engine_folder_inside_the_home_folder_is_put_back_read_only(self):
         engine = self.home / "nulavio"
         engine.mkdir()
@@ -1420,6 +1455,34 @@ class RealBubblewrapTest(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(run.stdout.split(), ["profile-ok", "downloads-ok"])
                 self.assertTrue((downloads.resolve() / "written").exists())
+
+    def test_a_hidden_folder_reached_through_a_link_in_another_hidden_folder_starts_and_stays_hidden(self):
+        # #798, as reproduced: `mnt` and `var/tmp` stand in for /mnt and /var/tmp, with var -> mnt/<name>. Emptied as
+        # spelled, bubblewrap stopped with "Can't mkdir parents". The host's files where var/tmp leads stay hidden.
+        for name in ("var-link", "var-real"):
+            with self.subTest(name):
+                tmp = self.mkdtemp(prefix="nv-confine-798-")
+                mnt, srv, home = tmp / "mnt", tmp / "srv", tmp / "home"
+                (home / "p").mkdir(parents=True)
+                (srv / "tmp").mkdir(parents=True)
+                mnt.mkdir()
+                if name == "var-link":
+                    (mnt / name).symlink_to(srv)
+                else:
+                    (mnt / name / "tmp").mkdir(parents=True)
+                (tmp / "var").symlink_to(mnt / name)
+                place = (tmp / "var/tmp").resolve()
+                (place / "host-file").write_text("artificial\n")
+                (mnt / "host-file").write_text("artificial\n")
+                # A fixed script, the paths as its arguments (I4, #953).
+                script = 'for f in "$@"; do test -e "$f/host-file" && echo "visible $f"; done; echo started'
+                command = ["/bin/sh", "-c", script, "sh", str(place), str(mnt), str(tmp / "var/tmp")]
+                with mock.patch.object(confine, "EMPTY_DIRS", (str(mnt), str(tmp / "var/tmp"))):
+                    args = confine.wrap(command, profile_dir=home / "p", engine_dir=Path("/usr/bin"), home=home,
+                                        binary=confine.bwrap())  # fmt: skip
+                run = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout.split("\n"), ["started", ""], "nothing hidden is visible")
 
 
 class RealBubblewrapFixtureTest(unittest.TestCase):
