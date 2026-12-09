@@ -66,6 +66,10 @@ const REFUSAL_WAIT_MS = 5000; // how long a link menu refusal waits for its tab'
 // it cannot settle now, or an entry at the staging path refused for what it is, whose words say what to do. Anything
 // else it might answer is "migrating", never "locked", which would offer the unlock page for a refused profile.
 const SETTLE_REFUSALS = new Set(["migrating", "staging-refused", "staging-unproven", "profile-folder-refused"]);
+// The refusals a rule's held link keeps for its blocked page to say (#1389): an entry refused at the staging path, which
+// waits for the person, and whose words say what to do. Not "migrating", which may clear by itself ("could not be
+// opened" and "Try again" say enough), nor anything else; hold() drops any other code.
+const HELD_REFUSALS = new Set(["staging-refused", "staging-unproven", "profile-folder-refused"]);
 
 function fail(code, message) {
   throw new RoutingError(code, message);
@@ -424,9 +428,9 @@ class NulavioRoutingClass {
    * with held(); no link, rule or profile it offers comes from its own address, which any
    * installed extension can open with parameters of its choosing. Kept in memory for this run of
    * the browser, the newest HELD_MAX links, and apart from them the newest HELD_MAX unlock pages
-   * bound to a profile with no link (bindingOnly).
+   * bound to a profile with no link (bindingOnly). `code`: why profile `p` was refused, one of HELD_REFUSALS, or none.
    */
-  hold(page, { u, r = null, p = null, path = null, why = null, by = null, src = null }) {
+  hold(page, { u, r = null, p = null, path = null, why = null, by = null, src = null, code = null }) {
     if (!HELD_PAGES.has(page)) {
       fail("bad-request");
     }
@@ -449,6 +453,7 @@ class NulavioRoutingClass {
         why: text(why),
         by: text(by),
         src: text(src),
+        code: HELD_REFUSALS.has(code) ? code : null,
       })
     );
     const kind = bindingOnly(this.#held.get(id));
@@ -1346,6 +1351,9 @@ class NulavioRoutingClass {
     }
     console.error("Nulavio routing: could not open the target profile", failed);
     const params = { u: url, r: decision.ruleId, why: "launch", src: source, by, p: profile.id, path: profile.path };
+    if (failed instanceof RoutingError && HELD_REFUSALS.has(failed.code)) {
+      params.code = failed.code; // the blocked page says it, not only "could not be opened" (#1389)
+    }
     return { page: "routing/blocked.html", params };
   }
 

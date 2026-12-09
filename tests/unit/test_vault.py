@@ -1362,6 +1362,7 @@ class UpgradeTest(VaultTestCase):
             "a list": "[]",
             "another format": json.dumps(dict(meta, format="nulavio-vault-2")),
             "damaged, with no profile id": json.dumps({k: v for k, v in meta.items() if k != "profile_id"}),
+            "damaged, with an empty profile id": json.dumps(dict(meta, profile_id="", envelopes="none")),
         }
 
     def assert_copy_not_shown(self, path: Path) -> Vault | None:
@@ -1452,6 +1453,38 @@ class UpgradeTest(VaultTestCase):
         self.assertTrue(loaded.from_backup)
         loaded.check_shown()
         self.assertEqual(loaded.profile_id, meta["profile_id"])
+
+    def test_a_damaged_key_file_whose_profile_id_is_no_profiles_names_no_profile(self):
+        # #1079: a damaged vault.json took any string as the profile it names, so one with an empty profile_id beside a
+        # well-formed copy with the same empty id loaded that copy as checked, and `status` listed its methods. No
+        # profile has such an id (Vault.create() makes a uuid's 32 hex digits, and a new key keeps it), so a copy
+        # checked against it is checked against nothing: it names no profile, its copy is unchecked and not shown, and
+        # an unlock still tries it (the profile's key, the MAC and the volume's record decide there).
+        vault, _, _ = self.new_vault(recovery=True)
+        vault.save()
+        meta = json.loads(vault.path.read_text())
+        own = meta["profile_id"]
+        self.assertRegex(own, r"\A[0-9a-f]{32}\Z")
+        backup = vault.path.with_suffix(".json.bak")
+        for value in ("", " ", "x", own.upper(), own + "\n", own[:-1], own + "0"):
+            with self.subTest(profile_id=value):
+                damaged = dict(meta, profile_id=value)
+                del damaged["dek_check"]
+                vault.path.write_text(json.dumps(damaged))
+                backup.write_text(json.dumps(dict(meta, profile_id=value)))
+                loaded = self.assert_copy_not_shown(vault.path)
+                self.assertIsNotNone(loaded)
+                self.assertTrue(loaded.unchecked_copy)
+                self.assertEqual(loaded.profile_id, value)
+        # The profile's own id still names it: a damaged key file with it shows its own copy, as before.
+        damaged = dict(meta)
+        del damaged["dek_check"]
+        vault.path.write_text(json.dumps(damaged))
+        backup.write_text(json.dumps(meta))
+        loaded = Vault.load(vault.path)
+        self.assertTrue(loaded.from_backup)
+        self.assertFalse(loaded.unchecked_copy)
+        loaded.check_shown()
 
     def test_a_copy_with_no_whole_generation_is_kept_next_to_a_good_key_file(self):
         # #1024 review, round 1: with a good vault.json, load drops a .bak older than it (audit V2), comparing with

@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import secrets
 import time
 import uuid
@@ -158,6 +159,13 @@ def new_id() -> str:
     return uuid.uuid4().hex
 
 
+def _names_a_profile(value: Any) -> bool:
+    """Whether a key file's `profile_id` can be a profile's: the 32 lowercase hex digits of the uuid Vault.create()
+    makes, which a new key keeps. Asked only of a damaged vault.json, whose copy is checked against the profile it
+    names: an empty id, or any other no profile has, names none, and its copy is unchecked (#1079)."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -253,7 +261,7 @@ class Vault:
         self.tampered = False
         self.from_backup = False
         # The copy stood in for a vault.json that says nothing of the profile it was (it does not parse, is no key
-        # file of this format, or names no profile): nothing checked that the copy is this profile's, or as new as
+        # file of this format, or names no profile, #1079): nothing checked that the copy is this profile's, or as new as
         # vault.json was. An unlock still tries it; `status` does not show it (check_shown, #1048).
         self.unchecked_copy = False
         self.opened_with: str | None = None  # the envelope the last unlock opened
@@ -294,9 +302,10 @@ class Vault:
         A newer version or suite is refused, never "downgraded" to the backup. A damaged vault.json that names its
         profile takes only a copy of that profile, and one whose generation is known only a copy as new (#972 review).
         A vault.json nested too deep to parse takes no copy (#1024). One that says nothing of the profile it was (cut
-        short, not JSON, not a key file of this format, no profile id) still takes its copy, for an unlock, which
-        checks it under the profile's key and against the volume's record; `unchecked_copy` says so, and
-        `status` shows it only while the profile is open and its volume's record vouches for it (#1048, #1061 review).
+        short, not JSON, not a key file of this format, no profile id or one no profile has, such as an empty one,
+        #1079) still takes its copy, for an unlock, which checks it under the profile's key and against the volume's
+        record; `unchecked_copy` says so, and `status` shows it only while the profile is open and its volume's record
+        vouches for it (#1048, #1061 review).
         """
         damaged = None  # the generation of a vault.json that reads but is damaged
         owner = None  # and the profile it names, when it names one
@@ -319,7 +328,7 @@ class Vault:
             if not _well_formed(meta):
                 if candidate == path:
                     damaged = _generation(meta)
-                    owner = meta.get("profile_id") if isinstance(meta.get("profile_id"), str) else None
+                    owner = meta.get("profile_id") if _names_a_profile(meta.get("profile_id")) else None
                 continue
             # Another profile's key file put back as the copy is never shown as this profile's methods (#972 review).
             if candidate != path and owner is not None and meta["profile_id"] != owner:

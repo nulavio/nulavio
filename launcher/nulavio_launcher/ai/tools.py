@@ -2398,8 +2398,11 @@ class Bridge:
             if held and denied.decision.capability == "submit_forms" and "submit_forms" not in then:
                 # A session ended meanwhile (a stop, a revocation, a new key) has no engine any more (_forms_settle).
                 # A call cancelled meanwhile sends nothing more to the page: the form stays for the next call.
+                # A tab that is gone (bidi(tab)) took its forms with it, and its "no tab" does not take the place of
+                # the refusal (#1385, as in _forms_settle, #1367).
                 if not self._held() and not cancel.is_set():
-                    self._in_realms(tab, held, FORMS_DROP_FN, cancel)  # the documents counted, and no other
+                    with contextlib.suppress(ToolError):
+                        self._in_realms(tab, held, FORMS_DROP_FN, cancel)  # the documents counted, and no other
                 denied.detail = "An earlier action was done; the form the page then tried to send was not sent."
             raise
 
