@@ -479,11 +479,18 @@ return { shown: !row.hidden && row.checkVisibility(), checked: input.checked, di
         self.assertIsInstance(new, str, new)
         self.addCleanup(self.m.chrome, f"return {SEARCH}.remove(arguments[0]);", [new])
         self.assertTrue(self.m.chrome(f"return {SEARCH}.choose({{id: arguments[0], privateToo: true}}).then(() => true);", [new]))
-        # The page's reads after the change (nulavioSearch.onChanged) land, with the list as it was.
+        # The page's reads after the change (nulavioSearch.onChanged) land, with the list as it was. They stay held until
+        # the search is refused: a late read can only give the list as it was, so the page still shows the old engine
+        # when the search is made. The refusal puts the live reads back before the page reads the engine again.
         self.assertTrue(harness.wait_until(lambda: self.m.chrome(f"return {SEARCH}.heldReads;"), 10))
-        time.sleep(1)
         self.assertEqual(self.m.execute(SEARCH_TO)["text"], said)
-        self.m.chrome(f"delete {SEARCH}.state;")
+        refusing = (
+            f"const S = {SEARCH}; const search = S.search.bind(S);"
+            "S.search = async (...a) => { try { return await search(...a); } catch (e) { delete S.state; throw e; } };"
+            "return true;"
+        )
+        self.assertIs(self.m.chrome(refusing), True)
+        self.addCleanup(self.m.chrome, f"delete {SEARCH}.search;")
         submit = (
             "const i = document.getElementById('search-input'); i.value = 'gatos';"
             "document.getElementById('search').requestSubmit();"
