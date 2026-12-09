@@ -20,6 +20,18 @@ PROFILES = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/
 ROUTING = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioRouting.sys.mjs").NulavioRouting'
 SEARCH = 'ChromeUtils.importESModule("resource://builtin-addons/nulavio-shell/modules/NulavioSearch.sys.mjs").NulavioSearch'
 UBLOCK = "uBlock0@raymondhill.net"
+# #934: the line under the search field that says where an engine that is not curated sends searches.
+SEARCH_TO = """
+const input = document.getElementById('search-input');
+const to = document.getElementById('search-to');
+return {
+  text: to.hidden ? null : to.textContent,
+  shown: !to.hidden && to.getBoundingClientRect().height > 0,
+  cut: to.scrollWidth > to.clientWidth,
+  describedBy: input.getAttribute('aria-describedby'),
+  error: document.getElementById('search-error').textContent,
+};
+"""
 
 STATE = """
 const who = document.getElementById('here-who');
@@ -394,9 +406,11 @@ return { shown: !row.hidden && row.checkVisibility(), checked: input.checked, di
         before = self.m.chrome(engines)
         normal = next(e for e in before if e["isDefault"])
         private = next(e for e in before if e["isDefaultPrivate"])
-        # A new profile starts with a curated provider: its name alone.
+        # A new profile starts with a curated provider: its name alone, and no line under the field.
         self.assertTrue(normal["provider"], normal)
         self.assertEqual(shown(), self.message("searchWith", f"\u2068{normal['name']}\u2069"))
+        line = self.m.execute(SEARCH_TO)
+        self.assertEqual((line["text"], line["describedBy"]), (None, None))
         add = f"return {SEARCH}.addCustom({{name: arguments[0], url: arguments[1]}});"
         one = self.m.chrome(add, ["Busca Igual", "https://busca.example/?q=%s"])
         self.addCleanup(self.m.chrome, f"return {SEARCH}.remove(arguments[0]);", [one])
@@ -417,8 +431,117 @@ return { shown: !row.hidden && row.checkVisibility(), checked: input.checked, di
                 self.assertEqual(seen[engine], self.message("searchWith", words))
                 # Both locales put the host after the isolated name.
                 self.assertIn(f"\u2068{name}\u2069 ({host})", seen[engine])
+                # #934: and on a line of its own under the field, tied to it, which typing does not hide.
+                line = self.m.execute(SEARCH_TO)
+                self.assertEqual(
+                    (line["text"], line["shown"], line["cut"], line["describedBy"]),
+                    (self.message("chooseEngineHost", host), True, False, "search-to"),
+                )
+                self.m.execute(
+                    "const i = document.getElementById('search-input'); i.value = 'gatos';"
+                    "i.dispatchEvent(new Event('input', {bubbles: true}));"
+                )
+                self.assertTrue(self.m.execute(SEARCH_TO)["shown"])
         self.assertNotEqual(seen[one].replace("\u200b", ""), seen[two].replace("\u200b", ""))
         self.shoot("search-host")
+
+    def test_11_a_search_goes_only_to_the_engine_shown(self):
+        """#934, item 4: the page names the default engine from a read of the list. Replaced in another window (removed
+        and added again under the same name, elsewhere) before the page reads it again, a search made then is not sent:
+        the line says the new host and the words say nothing was sent; the next search goes to the engine shown.
+        tests/unit/test_search_alias.py (NewTabSearchTest) runs the module's check under Node."""
+        add = f"return {SEARCH}.addCustom({{name: arguments[0], url: arguments[1]}});"
+        before = self.m.chrome(f"return {SEARCH}.list();")
+        normal = next(e for e in before if e["isDefault"])
+        private = next(e for e in before if e["isDefaultPrivate"])
+        self.addCleanup(
+            self.m.chrome,
+            f"return {SEARCH}.setDefault(arguments[0]).then(() => {SEARCH}.setDefault(arguments[1], {{private: true}}));",
+            [normal["id"], private["id"]],
+        )
+        old = self.m.chrome(add, ["Busca Trocada", "https://antiga.example/?q=%s"])
+        self.assertIsInstance(old, str, old)
+        self.assertTrue(self.m.chrome(f"return {SEARCH}.choose({{id: arguments[0], privateToo: true}}).then(() => true);", [old]))
+        self.open()
+        said = self.message("chooseEngineHost", "antiga.example")
+        self.assertTrue(harness.wait_until(lambda: self.m.execute(SEARCH_TO)["text"] == said, 10))
+        # The page's next read of the list is held back, as when it comes after the search: it gets the list as it was.
+        held = (
+            f"const S = {SEARCH}; const state = S.state.bind(S); const stale = await state();"
+            "S.heldReads = 0; S.state = async () => { S.heldReads++; return stale; }; return true;"
+        )
+        self.assertIs(self.chrome_async(held), True)
+        self.addCleanup(self.m.chrome, f"delete {SEARCH}.state; delete {SEARCH}.heldReads;")
+        self.addCleanup(self.m.chrome, f"return {SEARCH}.remove(arguments[0]).catch(() => null);", [old])
+        # Replaced in another window: removed, and added again under the same name at another host.
+        self.m.chrome(f"return {SEARCH}.remove(arguments[0]);", [old])
+        new = self.m.chrome(add, ["Busca Trocada", "https://nova.example/?q=%s"])
+        self.assertIsInstance(new, str, new)
+        self.addCleanup(self.m.chrome, f"return {SEARCH}.remove(arguments[0]);", [new])
+        self.assertTrue(self.m.chrome(f"return {SEARCH}.choose({{id: arguments[0], privateToo: true}}).then(() => true);", [new]))
+        # The page's reads after the change (nulavioSearch.onChanged) land, with the list as it was. They stay held until
+        # the search is refused: a late read can only give the list as it was, so the page still shows the old engine
+        # when the search is made. The refusal puts the live reads back before the page reads the engine again.
+        self.assertTrue(harness.wait_until(lambda: self.m.chrome(f"return {SEARCH}.heldReads;"), 10))
+        self.assertEqual(self.m.execute(SEARCH_TO)["text"], said)
+        refusing = (
+            f"const S = {SEARCH}; const search = S.search.bind(S);"
+            "S.search = async (...a) => { try { return await search(...a); } catch (e) { delete S.state; throw e; } };"
+            "return true;"
+        )
+        self.assertIs(self.m.chrome(refusing), True)
+        self.addCleanup(self.m.chrome, f"delete {SEARCH}.search;")
+        submit = (
+            "const i = document.getElementById('search-input'); i.value = 'gatos';"
+            "document.getElementById('search').requestSubmit();"
+        )
+        self.m.execute(submit)
+        refused = harness.wait_until(lambda: (lambda now: now if now["error"] else None)(self.m.execute(SEARCH_TO)), 10)
+        self.assertTrue(refused, self.m.execute(SEARCH_TO))
+        # Nothing was sent: the tab is still the new tab, the field keeps the text, and the line says the new host.
+        self.assertEqual(self.m.chrome("return gBrowser.selectedBrowser.currentURI.spec;"), self.url)
+        self.assertEqual(self.m.execute("return document.getElementById('search-input').value;"), "gatos")
+        self.assertEqual(refused["text"], self.message("chooseEngineHost", "nova.example"))
+        words = self.message("engineNamedHost", "\u2068Busca Trocada\u2069", "nova.example")
+        self.assertEqual(refused["error"], self.message("searchEngineChanged", words))
+        self.shoot("search-engine-changed")
+        # Searched again, the search goes to the engine the page shows now.
+        self.m.execute("document.getElementById('search').requestSubmit();")
+        self.assertTrue(
+            harness.wait_until(lambda: self.m.chrome("return gBrowser.selectedBrowser.currentURI.host;") == "nova.example", 15)
+        )
+
+    def test_12_an_ordinary_search_goes_to_the_default_engine(self):
+        """#934: the search typed in the new tab goes to the default engine, in the page's own tab. On Firefox 161 the
+        page's tab was not found (an element's window is `documentGlobal` there) and every search was refused with
+        "Essa pesquisa não pôde ser enviada."; test_11 only reaches the refusal for another engine."""
+        add = f"return {SEARCH}.addCustom({{name: arguments[0], url: arguments[1]}});"
+        before = self.m.chrome(f"return {SEARCH}.list();")
+        normal = next(e for e in before if e["isDefault"])
+        private = next(e for e in before if e["isDefaultPrivate"])
+        self.addCleanup(
+            self.m.chrome,
+            f"return {SEARCH}.setDefault(arguments[0]).then(() => {SEARCH}.setDefault(arguments[1], {{private: true}}));",
+            [normal["id"], private["id"]],
+        )
+        engine = self.m.chrome(add, ["Busca Comum", "https://comum.example/?q=%s"])
+        self.assertIsInstance(engine, str, engine)
+        self.addCleanup(self.m.chrome, f"return {SEARCH}.remove(arguments[0]).catch(() => null);", [engine])
+        choose = f"return {SEARCH}.choose({{id: arguments[0], privateToo: true}}).then(() => true);"
+        self.assertTrue(self.m.chrome(choose, [engine]))
+        self.open()
+        said = self.message("chooseEngineHost", "comum.example")
+        self.assertTrue(harness.wait_until(lambda: self.m.execute(SEARCH_TO)["text"] == said, 10))
+        self.m.execute(
+            "const i = document.getElementById('search-input'); i.value = 'gatos';"
+            "document.getElementById('search').requestSubmit();"
+        )
+        here = "return gBrowser.selectedBrowser.currentURI.spec;"
+        landed = harness.wait_until(lambda: (lambda spec: spec if spec != self.url else None)(self.m.chrome(here)), 15)
+        if not landed:  # still the new tab: what it says (read only then, as the page is gone once the search went)
+            self.fail(self.m.execute(SEARCH_TO))
+        self.assertEqual(self.m.chrome("return gBrowser.selectedBrowser.currentURI.host;"), "comum.example")
+        self.assertIn("q=gatos", landed)
 
     # As the person does in about:addons: uBlock Origin is installed by the policy as normal_installed, so it can be
     # disabled; the test puts it back on (#945).
