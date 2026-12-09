@@ -5755,6 +5755,31 @@ class OpenProfileTest(Home):
                 self.assertNotIn("192.168.1.5", json.dumps(result))
                 self.assertNotIn("news.example", json.dumps(result))
                 self.assertNotIn("Inbox", json.dumps(result))
+        # tab_new, which asks the session question entering its tab first: local_resources is still the last question,
+        # and where the tab went meanwhile is not described.
+        with self.subTest(tool="tab_new"):
+            agent, bridge, approver, _target, _commands = self.opened(answer="once")
+            registry.grant(agent["id"], "local_resources", "ask")
+            self.redirects["https://mail.example/x"] = local
+
+            def moves(approver=approver):
+                if approver.asked[-1][0] == "local_resources":
+                    self.tabs["w2"] = "https://news.example/"  # the new tab (move_on moves w1)
+
+            approver.meanwhile = moves
+            with (
+                mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                mock.patch.object(tools.Bridge, "_forms_settle", return_value=False) as settle,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho", "url": "https://mail.example/x"})
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(approver.asked[-1], ("local_resources", "http://192.168.1.5"))
+            settle.assert_not_called()
+            where = result["structuredContent"]
+            self.assertEqual((where["tab"], where["url"], where["title"]), ("w2", None, None))
+            self.assertIn("authenticated_sessions", where.get("needs_permission", []))
+            self.assertNotIn("192.168.1.5", json.dumps(result))
+            self.assertNotIn("news.example", json.dumps(result))
 
     def test_where_a_click_took_the_tab_is_not_asked_about_after_it_left(self):
         # _forms_settle asked what the address a click took the tab to needs, before its form, in a row: the local
