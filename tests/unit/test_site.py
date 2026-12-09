@@ -111,12 +111,14 @@ NO_NULAVIO_SERVER = re.compile(
     rf"(?i)\b(no (nulavio )?{_SERVER}|there (is|are) no (nulavio )?{_SERVER}|has no {_SERVER}"
     rf"|sem {_SERVIDOR}|não (existe|há|tem) (nenhum )?{_SERVIDOR}|nenhum {_SERVIDOR})"
 )
-# The passive forms take "ever"/"nunca", "gets", "no data"/"nenhum dado" and "para o"/"aos servidores do"; the
-# closing \b keeps "nothing to users" or "sent to user accounts" out.
+# The passive forms take "ever"/"nunca", "gets", "no data"/"nenhum dado" and "para o"/"aos servidores do", in the
+# past and the future too, and "goes"/"vai" or "mandado" for "sent" (#1276); the closing \b keeps "nothing to
+# users" or "sent to user accounts" out, and the place after the verb keeps "nothing goes to a search engine" out.
 NO_DATA_TO_NULAVIO = re.compile(
     r"(?i)\b(no data to nulavio|não \w+ dados a servidores do nulavio|no service that receives data|nothing to us|nada para nós"
-    r"|(nothing|no data) (ever )?(is|gets) (ever )?sent to (the )?(nulavio|us)"
-    r"|(nada|nenhum dado) (jamais |nunca )?é enviado (a|ao|aos|para|para o|para os) (servidores do )?(nulavio|nós))\b"
+    r"|(nothing|no data) (ever )?((is|was|gets|got) (ever )?sent|will (ever )?be sent|goes) to (the )?(nulavio|us)"
+    r"|(nada|nenhum dado) (jamais |nunca )?((é|foi|será|vai ser) (enviado|mandado)|vai)"
+    r" (a|ao|aos|para|para o|para os) (servidores do )?(nulavio|nós))\b"
 )
 THE_BROWSER = re.compile(r"(?i)\b(browser|navegador)")
 ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
@@ -126,15 +128,19 @@ ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
 # browser contacts Mozilla)." is refused. So is any sentence with an aside, a dash or "since" between the
 # qualifier and the denial, such as "The browser (on its own) contacts no Nulavio server." or "On its own,
 # the browser (a new profile left alone) contacts no Nulavio server.": the site keeps them in one clause.
-# "So" and "então" part clauses after a comma only, and "as" not at all: "The browser, as shipped and on
-# its own, contacts no Nulavio server." would be refused.
-CLAUSE = re.compile(r"(?i)[;:](?=\s)|[()—–]|\s-\s|\b(?:because|since|porque|pois|já que)\b|,\s*(?:so|então)\b")
+# "So" and "então" part clauses with or without a comma, "and" and "e" after a comma only, and "as" not at
+# all: "The browser, as shipped and on its own, contacts no Nulavio server." would be refused (#1276).
+# A clause opened by "because", "while", "uma vez que" and the like ends at its first comma, so a leading one
+# is a clause of its own: "Because there is no Nulavio server, the browser on its own contacts Mozilla." is
+# refused. The text up to that comma is the group that re.split keeps.
+_SUBORDINATE = r"\b(?:because|since|while|porque|pois|já que|uma vez que|visto que|enquanto)\b"
+CLAUSE = re.compile(rf"(?i)[;:](?=\s)|[()—–]|\s-\s|,\s*(?:and|e)\b|\b(?:so|então)\b|{_SUBORDINATE}([^,;:()—–]*),|{_SUBORDINATE}")
 
 
 def unqualified_server_claim(sentence: str) -> bool:
     """True when a clause of the sentence denies a Nulavio server or data sent to one without saying, in that same
     clause, "the browser, on its own"."""
-    for clause in CLAUSE.split(sentence):
+    for clause in filter(None, CLAUSE.split(sentence)):
         if NO_NULAVIO_SERVER.search(clause) and not THE_BROWSER.search(clause):
             return True
         if (NO_NULAVIO_SERVER.search(clause) or NO_DATA_TO_NULAVIO.search(clause)) and not ON_ITS_OWN.search(clause):
@@ -556,6 +562,34 @@ class SiteTest(unittest.TestCase):
             "No data is sent to the Nulavio servers.",
             # A feature that needs no server does not excuse a denial next to it (#904).
             "No server is needed because there is no Nulavio server.",
+            # More joins (#1276): ", and", "while", "so" and "então" without a comma, "uma vez que", "visto que".
+            "On its own, the browser contacts Mozilla, and there is no Nulavio server.",
+            "Sozinho, o navegador acessa a Mozilla, e não há servidor do Nulavio.",
+            "On its own, the browser contacts Mozilla while there is no Nulavio server.",
+            "Sozinho, o navegador acessa a Mozilla enquanto não há servidor do Nulavio.",
+            "On its own, the browser contacts Mozilla so there is no Nulavio server.",
+            "Sozinho, o navegador acessa a Mozilla então não há servidor do Nulavio.",
+            "Sozinho, o navegador acessa a Mozilla uma vez que não há servidor do Nulavio.",
+            "Sozinho, o navegador acessa a Mozilla visto que não existe servidor do Nulavio.",
+            # A leading clause ends at its comma (#1276).
+            "Because there is no Nulavio server, the browser on its own contacts Mozilla.",
+            "Since there is no Nulavio server, the browser on its own contacts Mozilla.",
+            "While there is no Nulavio server, the browser on its own contacts Mozilla.",
+            "Porque não há servidor do Nulavio, o navegador sozinho acessa a Mozilla.",
+            "Uma vez que não há servidor do Nulavio, o navegador sozinho acessa a Mozilla.",
+            "Visto que não existe servidor do Nulavio, o navegador sozinho acessa a Mozilla.",
+            "Enquanto não há servidor do Nulavio, o navegador sozinho acessa a Mozilla.",
+            # Other tenses and verbs of the passive data claim (#1276).
+            "Nothing was sent to Nulavio.",
+            "Nothing will be sent to Nulavio.",
+            "Nothing will ever be sent to Nulavio.",
+            "Nothing goes to Nulavio.",
+            "No data goes to the Nulavio servers.",
+            "Nada vai para o Nulavio.",
+            "Nada foi enviado ao Nulavio.",
+            "Nada será enviado ao Nulavio.",
+            "Nada é mandado ao Nulavio.",
+            "Nenhum dado é mandado aos servidores do Nulavio.",
         ]
         accepted = [
             "No telemetry, no account, and on its own the browser contacts no Nulavio server.",
@@ -594,6 +628,34 @@ class SiteTest(unittest.TestCase):
             "Nenhum servidor é exigido para destravar um perfil protegido.",
             "Nenhum servidor precisa estar no ar para destravar um perfil protegido.",
             "Destrava um perfil protegido sem precisar de servidor.",
+            # The same joins with the qualifier in the denial's clause (#1276).
+            "It updates its lists, and on its own the browser contacts no Nulavio server.",
+            "Sem telemetria, sem conta, e o navegador, sozinho, não acessa nenhum servidor do Nulavio.",
+            "The browser on its own contacts no Nulavio server while you browse.",
+            "O navegador sozinho não acessa nenhum servidor do Nulavio enquanto você navega.",
+            "So «on its own, the browser sends no data to Nulavio servers» does not mean «the browser never connects».",
+            "On its own, the browser contacts no Nulavio server so nothing reaches the project.",
+            "Então, sozinho, o navegador não acessa nenhum servidor do Nulavio.",
+            "Sozinho, o navegador não acessa nenhum servidor do Nulavio então nada chega ao projeto.",
+            "O navegador sozinho não acessa nenhum servidor do Nulavio, uma vez que só atualiza listas.",
+            "O navegador sozinho não acessa nenhum servidor do Nulavio, visto que só atualiza listas.",
+            "Because it ships no updater, the browser on its own contacts no Nulavio server.",
+            "While it updates its lists, the browser on its own contacts no Nulavio server.",
+            "Porque não tem atualizador, o navegador sozinho não acessa nenhum servidor do Nulavio.",
+            "Uma vez que atualiza suas listas, o navegador sozinho não acessa nenhum servidor do Nulavio.",
+            "Visto que só atualiza listas, o navegador sozinho não acessa nenhum servidor do Nulavio.",
+            "Enquanto atualiza suas listas, o navegador sozinho não acessa nenhum servidor do Nulavio.",
+            "Nothing was sent to Nulavio by the browser on its own.",
+            "Nothing will be sent to Nulavio by the browser on its own.",
+            "Nothing goes to Nulavio from the browser on its own.",
+            "Pelo navegador sozinho, nada vai para o Nulavio.",
+            "Pelo navegador sozinho, nada foi enviado ao Nulavio.",
+            "Pelo navegador sozinho, nada será enviado ao Nulavio.",
+            "Pelo navegador sozinho, nada é mandado ao Nulavio.",
+            # "Goes", "vai" and "mandado" deny something only when Nulavio follows them.
+            "Nothing goes to a search engine while you type, unless you turn suggestions on.",
+            "No Nulavio, nada vai antes do Enter, a não ser que você ligue sugestões.",
+            "Um relato de teste mandado de um endereço de fora chegou e foi respondido.",
         ]
         self.assertEqual([s for s in refused if not unqualified_server_claim(s)], [])
         self.assertEqual([s for s in accepted if unqualified_server_claim(s)], [])
