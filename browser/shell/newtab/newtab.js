@@ -3,7 +3,7 @@
 
 import { localize, t } from "../lib/i18n.js";
 import { keyElements, nulavioKeys } from "../lib/keys.js";
-import { engineInSentence } from "../lib/names.js";
+import { engineHost, engineInSentence } from "../lib/names.js";
 import { providerName, providerStatus } from "../lib/providers.js";
 import { wireSettingsLinks } from "../lib/settings.js";
 import { chip, confirmDialog, errorText, h, settleRadioChanges, stateBadge } from "../lib/ui.js";
@@ -97,10 +97,23 @@ function showFilter(ublock, ready) {
    Where the build's policy grants it (`privateByPolicy`, read before uBlock Origin is installed), the line keeps its
    room while it is hidden (data-keep-room, pages.css), from the card's first frame: it comes in place, and nothing
    around it moves in a card the person may be reading (ADR 0010, item 5). Once read, that room stays: the policy
-   does not change while the browser runs, and a reading that fails does not take it back. */
+   does not change while the browser runs, and a reading that fails does not take it back.
+   The normal new tab says it too (#1369), under its one line of facts, while the line has not yet been on screen in
+   this profile (`privateUntold`, NulavioPrivacy.firstRun()): a person who leaves the welcome before uBlock Origin is
+   active ("Usar os padrões", "Configurar em 1 minuto" and "Começar a navegar" before it) meets it there, as every
+   way out of the first run ends on the normal new tab. Closing the tab records nothing, so the next new tab is the
+   first run's stage again, and the normal new tab says it once the person leaves that. Not while this tab is the
+   first run's stage (`firstRunHere`), and not in a tab that has already shown it in the welcome or "Tudo pronto". It
+   keeps no room: the new tab's line and details change with the filter's line anyway. Once a line is on screen in a
+   tab that is shown, that is recorded (seePrivate()), and the new tabs opened after it no longer say it; the one that
+   said it keeps it. */
 let filterPrivate = null;
 let filterPrivateRoom = false;
-const PRIVATE_NOTES = { "firstrun-welcome-filter-now": "firstrun-filter-private", "firstrun-filter-now": "firstrun-done-filter-private" };
+let privateUntold = false;
+let firstRunHere = false;
+let privateSeenOn = null;
+const PRIVATE_NOTES = { "firstrun-welcome-filter-now": "firstrun-filter-private", "firstrun-filter-now": "firstrun-done-filter-private",
+  "filter-now": "here-filter-private" };
 function notePrivate() {
   const on = filterPrivate === "policy" && document.querySelector('[data-status="filter"]').dataset.level === "ok";
   const drawn = { "firstrun-filter-private": "#firstrun-facts li", "firstrun-done-filter-private": '[data-copy="filter"]' };
@@ -110,6 +123,26 @@ function notePrivate() {
     if (filterPrivateRoom) {
       note.dataset.keepRoom = "";
     }
+  }
+  const here = privateUntold && !firstRunHere && (privateSeenOn === null || privateSeenOn === "here-filter-private");
+  document.getElementById("here-filter-private").hidden = !(on && here);
+  seePrivate();
+}
+
+/* The line counts as told once one of its copies is shown in a card on screen, in a tab the person is looking at
+   (#1369): recorded once per tab, never taken back. A tab in the background records it when it is shown (the
+   visibilitychange listener below). */
+function seePrivate() {
+  if (!privateUntold || privateSeenOn !== null || document.visibilityState !== "visible") {
+    return;
+  }
+  const shown = Object.values(PRIVATE_NOTES).find(id => {
+    const note = document.getElementById(id);
+    return !note.hidden && !note.closest("[hidden]");
+  });
+  if (shown) {
+    privateSeenOn = shown;
+    browser.nulavioPrivacy?.firstRunDone(["filter-private"]).catch(() => {});
   }
 }
 
@@ -227,6 +260,9 @@ for (const event of ["onInstalled", "onEnabled", "onDisabled", "onUninstalled"])
   });
 }
 
+// A tab opened in the background tells the private-window line once it is looked at (#1369).
+document.addEventListener("visibilitychange", () => seePrivate());
+
 async function refresh() {
   // Every new tab reads these; they are independent, so they go out together
   // (one round trip of latency instead of eight). Display order is unchanged.
@@ -322,7 +358,18 @@ async function showHere() {
 // UX3G N5: the label and the search use the same engine. The engine is read
 // only after the profile's first-run search migration has settled, and a
 // search made before then waits for it instead of guessing.
+// #934: the engine as the page shows it: with Nulavio Search its id, name, provider and the host its searches go to,
+// as `state()` gives them; without it, its name only.
 let shownEngine = null;
+// The engine in a sentence, as the placeholder names it.
+let shownWords = "";
+// #934: whether #search-error says that a search was refused because the engine changed, and so where searches go now.
+let saidEngineChanged = false;
+
+// Where searches go now, after a search was refused because the engine changed.
+function engineChangedText() {
+  return shownEngine ? t("searchEngineChanged", [shownWords]) : t("err_search_engine_changed");
+}
 
 // The engine the search goes to, and the keys of the curated providers: an engine that is not one of them is named
 // with the host its searches go to (#828).
@@ -343,14 +390,36 @@ async function defaultEngine() {
 
 async function showEngine() {
   const { engine, curated } = await defaultEngine();
-  // The search goes to the engine by the name the engine stores, never by the text shown.
-  shownEngine = engine?.name ?? null;
+  shownEngine = engine ?? null;
   const input = document.getElementById("search-input");
   // The engine names itself: isolated, so direction controls in its name do not reorder the words (#796), and with its
   // host when it is not a curated provider, so two engines whose names read the same are told apart (#828).
-  input.placeholder = shownEngine
-    ? t("searchWith", [engineInSentence(engine, { curated, withHost: (name, host) => t("engineNamedHost", [name, host]) })])
-    : t("searchPlaceholder");
+  shownWords = shownEngine
+    ? engineInSentence(shownEngine, { curated, withHost: (name, host) => t("engineNamedHost", [name, host]) })
+    : "";
+  input.placeholder = shownEngine ? t("searchWith", [shownWords]) : t("searchPlaceholder");
+  // #934: that host also on a line of its own under the field, tied to it: the placeholder can be cut where the form is
+  // narrow, and it goes away once something is typed. Not described by the line while it is hidden (a hidden element
+  // named by aria-describedby is still read).
+  const to = document.getElementById("search-to");
+  const host = shownEngine ? engineHost(shownEngine, curated) : "";
+  to.textContent = host ? t("chooseEngineHost", [host]) : "";
+  to.hidden = !host;
+  if (host) {
+    input.setAttribute("aria-describedby", "search-to");
+  } else {
+    input.removeAttribute("aria-describedby");
+  }
+  // #934: once a refused search said where searches go now, the engine changing again (in another window) rewrites
+  // that sentence with the line, so it never names an engine that searches no longer go to. The same words are not
+  // written again, so the alert is not read out again for nothing.
+  if (saidEngineChanged) {
+    const error = document.getElementById("search-error");
+    const said = engineChangedText();
+    if (error.textContent !== said) {
+      error.textContent = said;
+    }
+  }
 }
 const engineShown = showEngine().catch(() => {});
 
@@ -361,8 +430,31 @@ document.getElementById("search").addEventListener("submit", async event => {
     return;
   }
   await engineShown;
-  if (shownEngine) {
-    browser.search.search({ query: text, engine: shownEngine, disposition: "CURRENT_TAB" });
+  const error = document.getElementById("search-error");
+  error.textContent = "";
+  saidEngineChanged = false;
+  const shown = shownEngine;
+  if (browser.nulavioSearch && shown?.id) {
+    // #934: by the engine's id and the host shown, in the one privileged call that sends the search: it is sent only
+    // while the default engine is still that one, at that host. A search by name would go to whatever engine holds the
+    // name by then (replaced in another window, or its address changed).
+    try {
+      await browser.nulavioSearch.search({ id: String(shown.id), host: String(shown.host ?? ""), text });
+    } catch (e) {
+      // Nothing was sent. The label and the line are read again, and the words say where a search goes now; the text
+      // stays in the field, sent only when the person searches again. When that read fails, the page still shows the
+      // engine just refused, so the words say only that the engine changed, without naming one.
+      const read = await showEngine().then(() => true, () => false);
+      saidEngineChanged = /search-engine-changed/.test(String(e?.message));
+      if (!saidEngineChanged) {
+        error.textContent = errorText(e);
+      } else {
+        error.textContent = read ? engineChangedText() : t("err_search_engine_changed");
+      }
+    }
+  } else if (shown) {
+    // Without Nulavio Search: the engine by the name the engine stores, never by the text shown.
+    browser.search.search({ query: text, engine: shown.name, disposition: "CURRENT_TAB" });
   } else {
     browser.search.query({ text, disposition: "CURRENT_TAB" });
   }
@@ -761,6 +853,11 @@ async function firstRun() {
     return;
   }
   const start = await privacy.firstRun().catch(() => null);
+  // Whether the private-window line is still to be said (#1369): by the stage's cards while this tab is the first run,
+  // and by the normal new tab once it is not.
+  privateUntold = start?.privateUntold === true;
+  firstRunHere = Boolean(start?.active);
+  notePrivate();
   if (!start?.active) {
     return;
   }
@@ -835,6 +932,9 @@ async function firstRun() {
     // While a first-run card is the page's question, the search is not its main action.
     searchButton.classList.toggle("button--primary", !step);
     searchButton.classList.toggle("button--secondary", Boolean(step));
+    // The private-window line: told once a card that shows it is on screen; the normal new tab's copy once it ends.
+    firstRunHere = Boolean(step);
+    notePrivate();
   };
   const leave = () => {
     // A card shown again by "Voltar" and left as it was is not a question any more.
