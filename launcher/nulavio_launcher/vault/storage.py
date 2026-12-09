@@ -924,9 +924,10 @@ class Container:
         vault that is another profile's, or older than the record, or one whose record is missing
         (`_refuse_missing`). Returns the record read, None when there is none. A record that is not a regular file
         (a FIFO, a folder) is refused without waiting on it (#1011 review, round 2) and without keeping a handle on
-        it, which would keep the volume busy (round 3). At most RECORD_READ_LIMIT characters are read, and a longer
+        it, which would keep the volume busy (round 3). At most RECORD_READ_LIMIT bytes are read, and a longer
         record is refused ("storage-failed"), on every path: `status` (#1061 review, round 3), and the unlock, the
-        mount, a change to the unlock methods and a new key, which read it whole before (#1079)."""
+        mount, a change to the unlock methods and a new key, which read it whole before (#1079). The bound counts
+        bytes, not decoded characters (#1079 review), and only then is the record decoded, as UTF-8."""
         flags = os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open("state.json", os.O_RDONLY | flags, dir_fd=state_dir)
@@ -936,15 +937,15 @@ class Container:
         try:  # checked before it is wrapped: fdopen() of a folder raises and leaves the handle open (round 3)
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise StorageError("storage-failed", "the record is not a regular file")
-            handle = os.fdopen(fd, encoding="utf-8")
+            handle = os.fdopen(fd, "rb")
         except BaseException:
             os.close(fd)
             raise
         with handle:
-            text = handle.read(RECORD_READ_LIMIT + 1)
-        if len(text) > RECORD_READ_LIMIT:
+            data = handle.read(RECORD_READ_LIMIT + 1)
+        if len(data) > RECORD_READ_LIMIT:
             raise StorageError("storage-failed", "the record is larger than any Nulavio writes")
-        state = json.loads(text)
+        state = json.loads(data.decode("utf-8"))  # never the bytes: json.loads() would also take UTF-16, 32 and a BOM
         if state.get("profile_id") != vault.profile_id:
             raise StorageError("wrong-container")
         if int(state.get("generation", 0)) > int(vault.meta.get("generation", 0)):

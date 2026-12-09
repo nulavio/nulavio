@@ -3065,6 +3065,45 @@ class VaultFolderTest(StorageCase):
         box.mount(again)
         self.assertTrue(box.gocryptfs_mounted())
 
+    def test_the_record_bound_counts_bytes_on_disk_not_characters(self):
+        # #1079 review: the bound was counted in decoded characters (a text handle's read(n)), so a record of 60,000
+        # "é" (two bytes each in UTF-8) was over 64 KiB on disk and still opened the profile, while the docs say every
+        # read of it stops at 64 KiB. The bound is in bytes now, and what is under it is decoded as UTF-8, as before.
+        box, again = self._reopened("wide")
+        state = json.loads(box.state_path.read_text(encoding="utf-8"))
+        wide = json.dumps({**state, "pad": "é" * 60_000}, ensure_ascii=False)
+        data = wide.encode("utf-8")
+        self.assertLessEqual(len(wide), storage.RECORD_READ_LIMIT)
+        self.assertLess(storage.RECORD_READ_LIMIT, len(data))
+        box.state_path.write_bytes(data)
+        box.unmount()
+        with self.assertRaises(storage.StorageError) as ctx:
+            box.mount(again)
+        too_large = ("storage-failed", "the record is larger than any Nulavio writes")
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), too_large)
+        self.assertFalse(box.mounted())
+        self.assertEqual(mode(box.mountpoint), 0o500)
+        # A record of exactly the limit in bytes, with characters of more than one byte, is still read and opens.
+        box, again = self._reopened("wide-at-limit")
+        state = json.loads(box.state_path.read_text(encoding="utf-8"))
+        head = json.dumps({**state, "pad": ""}, ensure_ascii=False).encode("utf-8")
+        room = storage.RECORD_READ_LIMIT - len(head)
+        pad = "é" * (room // 2) + " " * (room % 2)
+        data = json.dumps({**state, "pad": pad}, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(len(data), storage.RECORD_READ_LIMIT)
+        box.state_path.write_bytes(data)
+        box.unmount()
+        box.mount(again)
+        self.assertTrue(box.gocryptfs_mounted())
+        # A record that is not UTF-8 is still damaged (`storage-failed`), as it was through the text handle.
+        box, again = self._reopened("not-utf8")
+        box.state_path.write_bytes(b'{"profile_id": "\xff"}')
+        box.unmount()
+        with self.assertRaises(storage.StorageError) as ctx:
+            box.mount(again)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertFalse(box.mounted())
+
     def _reopened(self, name: str) -> tuple[storage.Container, Vault]:
         """A real volume mounted once (its record written) and left open, and its key file read again and unlocked:
         what a second unlock request holds."""
