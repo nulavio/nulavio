@@ -30,7 +30,11 @@ again (#1065). That write is not atomic: it can still leave a report.json that
 does not parse when an interruption ends every attempt, when the write made
 after one fails, when the disk fills up partway, or when the process is killed
 (SIGKILL, a SIGTERM left to its default) or the machine stops during it. The
-printed report is whole either way.
+printed report is whole either way. Both in-place cases are known limits
+(#1161): an atomic publication without hard links that never replaces a late
+entry needs a no-clobber rename, which Python does not expose, and an atomic
+rewrite of a report already there would lose what the in-place write keeps (its
+owner, mode, ACL, label, links); write_atomically says more.
 """
 
 from __future__ import annotations
@@ -816,7 +820,19 @@ def write_atomically(path: Path, text: str) -> BaseException | None:
 
     The link publishes the report. An interruption once it is done (found by `path` now being the temporary file's
     inode), or once the report is written in place, is returned, not raised: the caller raises it after printing the
-    report, which is not a failed write. So is one that comes as the folder's descriptor is closed (#1065)."""
+    report, which is not a failed write. So is one that comes as the folder's descriptor is closed (#1065).
+
+    Known limits (#1161, points 2 and 3), kept on purpose for a CI research artefact whose printed report is whole in
+    every case:
+    - Where os.link fails with anything but EEXIST (no hard links, or a policy that denies the link), a new report is
+      not published atomically: it is written in place, so a kill, a full disk or a crash during that write can leave
+      it partial. An atomic publication there that never replaces an entry appearing just before needs a no-clobber
+      rename (renameat2 with RENAME_NOREPLACE), which Python's standard library does not expose; os.replace, #1118's
+      earlier fallback, replaced such an entry.
+    - A report already there is written in place, not atomically, as main did (write_existing says when it can still
+      be left partial). Replacing it atomically means a new inode, which loses or changes what the in-place write keeps
+      (owner, group, mode, ACL, SELinux label, extended attributes, hard links, a bind mount); the rounds of #1118 that
+      tried to carry all of it over did not converge."""
     data = text.encode("utf-8")  # before any file exists: an encoding error leaves nothing behind
     # O_PATH needs no read permission on the folder, as the in-place write did not.
     folder = os.open(path.parent, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC)
