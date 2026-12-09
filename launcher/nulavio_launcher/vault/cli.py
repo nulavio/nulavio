@@ -19,7 +19,7 @@ from pathlib import Path
 from .. import log, profile
 from ..log import event as log_event
 from . import profiles, sodium
-from .core import Vault, VaultError, normalize_recovery_code, printable
+from .core import Vault, VaultError, normalize_recovery_code, printable, read_key_file
 from .providers import Keyring, add_os_keyring, keyring_attributes, remove_os_keyring, take_back
 from .storage import (
     REKEY,
@@ -632,7 +632,7 @@ def _taken_back(vault: Vault, attributes: dict[str, str], envelope_id: str) -> s
     random id, no secret). The next change saved here takes it back (_backup_keys_taken_back(), #1339)."""
     for path in (vault.path, vault.path.with_suffix(vault.path.suffix + ".bak")):
         try:
-            held = envelope_id in [e["id"] for e in json.loads(path.read_text(encoding="utf-8"))["envelopes"]]
+            held = envelope_id in [e["id"] for e in json.loads(read_key_file(path))["envelopes"]]
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             held = True
         if held:

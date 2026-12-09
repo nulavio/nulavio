@@ -47,6 +47,8 @@ REQUEST_LIMIT = 8192
 LINGER = 30  # seconds the final state stays readable
 CONTROL_LIMIT = 1024
 REQUEST_LOCK_WAIT = 5.0  # seconds to wait for the record's lock; it is held only to read or write that small file
+# The record holds one session id (22 characters); a larger one, put there by hand, is never read whole (#841).
+RECORD_LIMIT = 1024
 
 
 def sessions_dir() -> Path:
@@ -134,6 +136,11 @@ class Session:
             self.decided.set()
             return {"cancelled": True}
         return {"error": "bad-request"}
+
+
+def is_session_id(text: str) -> bool:
+    """Whether `text` has the shape of a Session.id: 16 random bytes in URL-safe base64, unpadded (22 characters)."""
+    return len(text) == 22 and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" for c in text)
 
 
 def socket_path(session_id: str) -> Path:
@@ -246,9 +253,11 @@ def _request_lock(box: storage.Container, wait: float | None = None):
 
 
 def _recorded(record: Path) -> str:
+    """The session the record names: "" when there is no record, or one larger than any Nulavio writes, which is
+    not read whole (RECORD_LIMIT, #841)."""
     try:
-        return paths.read_private_file(record).decode("ascii").strip()
-    except FileNotFoundError:
+        return paths.read_private_file(record, RECORD_LIMIT).decode("ascii").strip()
+    except (FileNotFoundError, paths.FileTooLargeError):
         return ""
 
 
@@ -289,13 +298,15 @@ def _put_back(record: Path, previous: str) -> None:
 
 def is_replaced(box: storage.Container, session_id: str) -> bool:
     """Whether the profile's record, read, names another session: what a "replaced" notice needs to be believed.
-    Briefly, for the helper's control loop; a record that cannot be read or the lock not had in time is "no"."""
+    Briefly, for the helper's control loop; a record that cannot be read or the lock not had in time is "no". So is
+    one that holds no session id (edited by hand, say, #841): no request wrote it, so none replaced this one. This
+    helper still opens nothing while the record does not name it (is_current_request)."""
     try:
         with _request_lock(box, wait=1.0) as record:
             recorded = _recorded(record)
     except (OSError, UnicodeDecodeError, paths.UnsafePathError, storage.StorageError):
         return False
-    return bool(recorded) and not secrets.compare_digest(recorded, session_id)
+    return is_session_id(recorded) and not secrets.compare_digest(recorded, session_id)
 
 
 def is_current_request(box: storage.Container, session_id: str) -> bool:
