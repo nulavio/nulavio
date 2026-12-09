@@ -158,6 +158,59 @@ class LinkTest(unittest.TestCase):
             self.assertIsNone(link.avahi_resolve("nv1-u-abc"))
 
 
+class CancelBetweenReads(threading.Event):
+    """A session's `cancelled` whose first look from _answer() lets the control thread's cancel (or "replaced") run
+    right after it: _answer() then finds `decided` set with no decision (#832, third case)."""
+
+    def __init__(self, session: phone_session.Session, action: str, when=lambda: True):
+        super().__init__()
+        self.session, self.action, self.when, self.fired = session, action, when, False
+
+    def is_set(self) -> bool:
+        answer = super().is_set()
+        if not answer and not self.fired and self.when():
+            self.fired = True
+            self.session.handle({"action": self.action})
+        return answer
+
+
+def read_line(conn: socket.socket, timeout: float = 5.0) -> bytes:
+    """What the desktop sent on a connection before it closed it: one line, or b"" when it sent nothing."""
+    conn.settimeout(timeout)
+    data = b""
+    while b"\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+class AnswerTest(unittest.TestCase):
+    """_answer(), the unlock and pairing helpers' wait for the phone's next message."""
+
+    def test_a_cancel_between_its_two_reads_is_a_cancel_not_digits_that_differ(self):
+        # #832, third case: handle() sets `cancelled`, then `decided`. A cancel that lands after _answer() looked at
+        # `cancelled` and before it looked at `decided` ended the unlock as failed/sas-mismatch, not cancelled.
+        for action in ("cancel", "replaced"):
+            with self.subTest(action=action):
+                session = phone_session.Session("unlock")
+                session.superseded = lambda: True  # "replaced" is believed: the record names another session
+                session.cancelled = CancelBetweenReads(session, action)
+                with self.assertRaises(link.LinkError) as caught:
+                    phone_session._answer(mock.Mock(spec=link.Channel), session, time.monotonic() + 5)
+                self.assertEqual(caught.exception.code, "cancelled")
+                self.assertTrue(session.cancelled.fired)
+
+    def test_digits_said_to_differ_on_the_desktop_still_end_the_pairing(self):
+        session = phone_session.Session("pair")
+        session.state = "compare"
+        session.handle({"action": "confirm", "match": False})
+        with self.assertRaises(phone.ProtocolError) as caught:
+            phone_session._answer(mock.Mock(spec=link.Channel), session, time.monotonic() + 5)
+        self.assertEqual(caught.exception.code, "sas-mismatch")
+
+
 def request_lock(box: storage.Container) -> Path:
     """The lock file beside the profile's record of its pending phone request (phone_session._request_lock)."""
     record = phone_session.request_record(box)
@@ -249,8 +302,10 @@ class PhoneSessionTest(unittest.TestCase):
             os.chmod(dirpath, 0o700)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def start(self, kind: str, request: dict, resolver=None) -> tuple[phone_session.Session, dict, threading.Thread]:
-        session = phone_session.Session(kind)
+    def start(
+        self, kind: str, request: dict, resolver=None, session=None
+    ) -> tuple[phone_session.Session, dict, threading.Thread]:
+        session = session or phone_session.Session(kind)
         first: dict = {}
         ready = threading.Event()
 
@@ -524,6 +579,34 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(session.state, "cancelled")
         self.assertFalse(profiles.container(self.prof).mounted())
+        # #832: the phone is told before the desktop closes, so after the person approves it reads "cancelled",
+        # not a closed connection ("unreachable").
+        self.assertEqual(json.loads(read_line(conn) or b"null"), {"t": "error", "code": "cancelled"})
+
+    def test_06b_a_cancel_landing_between_the_two_reads_of_the_answer_wait_is_a_cancel(self):
+        # #832, third case, through unlock(): the helper ends "cancelled" and tells the phone, never failed with
+        # sas-mismatch.
+        self.pair()
+        holder = socket.socket()
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        self.addCleanup(holder.close)
+        address = ("127.0.0.1", holder.getsockname()[1])
+        session = phone_session.Session("unlock")
+        # set just before _answer(): its first look at `cancelled` is the next one
+        session.cancelled = CancelBetweenReads(session, "cancel", lambda: session.state == "approve-on-phone")
+        errors = []
+        with mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_value)):
+            session, _first, thread = self.start("unlock", {"autolock": False}, lambda name: address, session)
+            conn, _ = holder.accept()  # connected, never answers
+            self.addCleanup(conn.close)
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(session.cancelled.fired)
+        self.assertEqual(errors, [])
+        self.assertEqual(session.state, "cancelled")
+        self.assertEqual(json.loads(read_line(conn) or b"null"), {"t": "error", "code": "cancelled"})
+        self.assertFalse(profiles.container(self.prof).mounted())
 
     def test_06a_a_cancel_while_the_approved_unlock_waits_for_the_state_lock_opens_nothing(self):
         # #783 review, round 3: the phone approves while the profile is open and its auto-lock watcher is closing
@@ -563,6 +646,46 @@ class PhoneSessionTest(unittest.TestCase):
         self.assertEqual(session.state, "cancelled")
         self.assertEqual(self.phone.result, {"t": "error", "code": "cancelled"})
         self.assertFalse(profiles.container(self.prof).mounted())
+
+    def test_06c_a_cancel_while_the_approved_unlock_waits_for_the_state_lock_ends_it_at_once(self):
+        # #832, first case: the phone approves while a rekey or the auto-lock watcher holds the state lock. A cancel
+        # on the desktop ends the wait at once ("cancelled", the phone told), not when the lock is let go or after
+        # the mount's 120 s wait (failed/busy).
+        self.pair()
+        box = profiles.container(self.prof)
+        held, release, waiting = threading.Event(), threading.Event(), threading.Event()
+
+        def holder() -> None:
+            with box._state_lock():
+                held.set()
+                release.wait(60)
+
+        holding = threading.Thread(target=holder, daemon=True)
+        holding.start()
+        self.addCleanup(holding.join, 10)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(20))
+        real_lock = storage.Container._state_lock
+
+        def lock(container, *args, **kwargs):
+            if sys._getframe(1).f_code.co_name == "mount":
+                waiting.set()  # the helper's mount, the phone's approval had, at the state lock the other thread holds
+            return real_lock(container, *args, **kwargs)
+
+        with mock.patch.object(storage.Container, "_state_lock", lock):
+            session, first, thread = self.start("unlock", {"autolock": False})
+            phone = self.phone.unlock(first["qr"])
+            self.assertTrue(waiting.wait(20))
+            started = time.monotonic()
+            session.handle({"action": "cancel"})
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertLess(time.monotonic() - started, 5)
+            phone.join(20)
+        self.assertTrue(holding.is_alive())  # the lock is still held: the wait ended on the cancel
+        self.assertEqual(session.state, "cancelled")
+        self.assertEqual(self.phone.result, {"t": "error", "code": "cancelled"})
+        self.assertFalse(box.mounted())
 
     def test_07_a_second_unlock_request_leaves_the_first_unable_to_open_the_profile(self):
         # #669 (U-T19): one pending phone request per profile. These sessions serve no control socket, so the new

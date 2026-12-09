@@ -50,6 +50,11 @@ MESSAGES = {
     # the code, which the Shell words as "that profile is open".
     "in-use": "protecting this profile was interrupted, and Nulavio has it open now: that is not undone while it is "
     "open, and nothing was changed. Close the profile's windows, then use it again",
+    # A lock request while an engine runs on the bare folder of a protected profile, nothing mounted there
+    # (profiles.EngineOnBareFolder, #1073): never "locked", nor "open", which `status` does not say of it.
+    "bare-folder-in-use": "this profile's encrypted files are not open, but Nulavio has its folder open without its "
+    "protection, and what it writes there now is not encrypted; it was not locked. Close the profile's windows, then "
+    "lock it again (`nulavio vault lock --force` closes them)",
     "changed": "the profile's key file changed while this was being done (another change?); nothing was done, try again",
     "storage-failed": "the profile's encrypted storage could not be opened or checked; nothing was changed",
     # A file system without user extended attributes, where a protection cannot record its progress (storage, #1181):
