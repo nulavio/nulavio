@@ -55,6 +55,11 @@ export const PREF_START_CHOOSER = "nulavio.profiles.startChooserAdopted";
 export const PREF_START_PROFILE = "nulavio.profiles.startProfile";
 // On SelectableProfileService.launchInstance once Nulavio's lock check stands in front of it: the engine's own method.
 const GUARDED = Symbol.for("nulavio.profiles.launchGuard");
+// The bar that says why a launch from the engine's menus started nothing (#1464), in the words the profile panel and
+// Settings show for that refusal.
+const REFUSED_BAR = "nulavio-launch-refused";
+// How long a refusal's bar waits for the one before it to be in place, so that it replaces that one (#1464).
+const REFUSAL_WAIT_MS = 5000;
 // The Vault helper's refusals of what is at `P.plaintext-migrating` for what it is (the launcher's vault.cli
 // STAGING_CODES): each has words of its own (err_*, the chooser's notices) that say what to do, which no wait helps.
 // Passed on as they are by #settled (#1186); any other code of the helper's there is "migrating".
@@ -213,6 +218,11 @@ export function startingProfileName(toolkitName) {
   return WebExtensionPolicy.getByID("shell@nulavio.net")?.extension?.localizeMessage("templatePersonal") || "Personal";
 }
 
+/** The Shell's own message `key` (its _locales), or "" when it has none or the Shell is not there. */
+function shellMessage(key) {
+  return WebExtensionPolicy.getByID("shell@nulavio.net")?.extension?.localizeMessage(key) || "";
+}
+
 function checkColor(color) {
   if (!COLORS.includes(color)) {
     fail("invalid-color");
@@ -244,6 +254,8 @@ class NulavioProfilesClass {
   // Profile directory -> the time before which nothing is sent there while a start is in flight (STALL_FACTOR); gone once
   // something shows that no engine there holds the name without answering.
   #stalled = new Map();
+  // The menus' refusal bars, one at a time in the order they came (#1464): what the next one waits for.
+  #refusals = Promise.resolve();
 
   get #service() {
     return lazy.SelectableProfileService;
@@ -991,6 +1003,8 @@ class NulavioProfilesClass {
    * is settled first, as the chooser does, or nothing is started (#settled, #1033). The state is read at each launch,
    * from the profile's files, as switchTo() and routing read it. Of several addresses meant for a locked profile, the
    * unlock page carries the first. In an engine an agent drives, they start nothing (agent-window, as switchTo()).
+   * A launch refused for any other reason (the hold's refusals, an interrupted protection, an entry refused at the
+   * staging path, a profile gone) starts nothing and says why in a bar of the window (#1464), where it was only logged.
    */
   guardLaunches() {
     const service = this.#service;
@@ -998,10 +1012,57 @@ class NulavioProfilesClass {
       return;
     }
     const guarded = (profile, urls) => {
-      this.#launchChecked(profile, urls).catch(e => console.error("Nulavio profiles: launch", e));
+      this.#launchChecked(profile, urls).then(
+        done => {
+          if (done !== "launched" && done !== "unlock") {
+            this.#sayRefused(done); // logged where it was decided
+          }
+        },
+        e => {
+          console.error("Nulavio profiles: launch", e);
+          this.#sayRefused(e?.code);
+        }
+      );
     };
     guarded[GUARDED] = service.launchInstance;
     service.launchInstance = guarded;
+  }
+
+  /**
+   * Why a launch from the engine's menus started nothing (#1464): a bar in the browser window used last (the one whose
+   * menus the person chose from, or that opened the profile chooser), in the words the profile panel and Settings show
+   * for the same refusal: the Shell's `err_<code>` message, or err_unexpected for a code it has no message for (as
+   * lib/ui.js errorText). A later refusal replaces it. Bars are shown one at a time, in the order the refusals came: the
+   * engine's appendNotification waits before it puts a window's first bar in place, and a refusal meanwhile would not
+   * see that bar to replace it (as NulavioRouting.showRefusal, #1167); the next one waits for that for REFUSAL_WAIT_MS
+   * at most. With no browser window, or without the Shell's messages, nothing is shown, and the refusal stays logged.
+   */
+  #sayRefused(code) {
+    const turn = this.#refusals.then(() => {
+      const win = Services.wm.getMostRecentWindow("navigator:browser");
+      const box = win && !win.closed ? win.gNotificationBox : null;
+      const key = typeof code === "string" && /^[a-z][a-z-]{0,63}$/.test(code) ? `err_${code.replaceAll("-", "_")}` : null;
+      const label = (key && shellMessage(key)) || shellMessage("err_unexpected");
+      if (!box || !label) {
+        return null;
+      }
+      box.getNotificationWithValue(REFUSED_BAR)?.close();
+      return { appended: box.appendNotification(REFUSED_BAR, { label, priority: box.PRIORITY_WARNING_MEDIUM }, []) };
+    });
+    this.#refusals = turn
+      .then(async shown => {
+        if (!shown) {
+          return;
+        }
+        let timer;
+        try {
+          await Promise.race([shown.appended, new Promise(resolve => (timer = lazy.setTimeout(resolve, REFUSAL_WAIT_MS)))]);
+        } finally {
+          lazy.clearTimeout(timer);
+        }
+      })
+      .catch(() => {});
+    turn.catch(e => console.error("Nulavio profiles: refusal bar", e));
   }
 
   /** The engine's own launchInstance again (the Shell stopped without the application). */
@@ -1049,7 +1110,7 @@ class NulavioProfilesClass {
    * folder of another user's or a mount, one beside a P that holds files, an unproven protected copy, a profile folder
    * that is a file, a link or another user's); "migrating" for anything else (an entry that cannot be looked up, which
    * may be the protection's own folder, a helper that failed otherwise, staged files still there). The engine's menus
-   * show no notice for it (the chooser does); switchTo() and routing fail with that reason, whose words say what to do.
+   * say it in a bar (#1464), and switchTo() and routing fail with it, in the same words, which say what to do.
    */
   async #settled(profile) {
     let staged;
