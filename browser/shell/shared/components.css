@@ -50,6 +50,16 @@ kbd {
   border-radius: var(--nv-radius-md);
 }
 .search__input::placeholder { color: var(--nv-color-text-muted); }
+/* #934: the host an engine that is not curated sends searches to, under the field: as wide as the form, wrapped
+   anywhere, never cut. */
+.search__to,
+.search__error {
+  width: min(40rem, 100%);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.search__to { color: var(--nv-color-text-secondary); font-size: var(--nv-type-label-size); }
+.search__to[hidden] { display: none; }
 
 /* Buttons */
 .button {

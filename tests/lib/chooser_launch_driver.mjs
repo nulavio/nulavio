@@ -15,7 +15,10 @@ import { pathToFileURL } from "node:url";
 // targets: a link's path -> what it points to (the engine's lock, "<ip>:+<pid>"). onRead: run once, just after the
 // mount table is read. filler: how many bytes of other mounts come before the profile's in the mount table. at: the
 // file system types mounted at the profile's folder, in the table's order (the last one is the one seen there); null for
-// a gocryptfs volume while the profile's files read as unlocked, and nothing otherwise. twin: the types mounted at the
+// a gocryptfs volume while the profile's files read as unlocked, and nothing otherwise. A type alone is served from the
+// profile's own P.vault/cipher; [type, source] names its source (another encrypted folder's, #1455). realPaths: a path
+// -> where it leads with its links followed (nsIFile's normalize), for a profile whose parent folder is a link; the
+// mount table names the profile's folder there. twin: the types mounted at the
 // profile's path with its U+FFFD written as the byte 0xFF, which is not UTF-8 (another folder). unreadable: the mount
 // table's read fails. processes: pid -> what /proc says of it (see PROCESSES), read by the real NulavioEngineLock.
 const state = {
@@ -36,6 +39,7 @@ const state = {
   onRead: null,
   filler: 0,
   at: null,
+  realPaths: new Map(),
   twin: [],
   unreadable: false,
   unlock: null,
@@ -336,9 +340,14 @@ globalThis.IOUtils = {
     const line = "37 25 0:41 / /mnt/other rw - tmpfs tmpfs rw\n";
     const other = line.repeat(Math.ceil(state.filler / line.length));
     const at = state.at ?? (state.lock === "unlocked" ? ["fuse.gocryptfs"] : []);
-    // The mount point escaped as the kernel writes it (show_path: a space, tab, newline or backslash as \ooo).
-    const point = profile.path.replace(/[ \t\n\\]/g, c => `\\${c.charCodeAt(0).toString(8).padStart(3, "0")}`);
-    const rows = (kinds, from) => kinds.map((kind, i) => `${from + i} ${i ? from - 1 + i : 25} 0:${from + 4 + i} / ${point} rw - ${kind} /x rw\n`);
+    // The mount point and the source escaped as the kernel writes them (show_path, mangle: a space, tab, newline or
+    // backslash as \ooo). The mount point is the profile's folder with its links followed, as the kernel has it.
+    const escape = name => name.replace(/[ \t\n\\]/g, c => `\\${c.charCodeAt(0).toString(8).padStart(3, "0")}`);
+    const point = escape(state.realPaths.get(profile.path) ?? profile.path);
+    // A gocryptfs volume is served from the profile's own P.vault/cipher unless the case names another source.
+    const served = kind => (Array.isArray(kind) ? kind : [kind, kind === "fuse.gocryptfs" ? `${profile.path}.vault/cipher` : "/x"]);
+    const rows = (kinds, from) =>
+      kinds.map(served).map(([kind, source], i) => `${from + i} ${i ? from - 1 + i : 25} 0:${from + 4 + i} / ${point} rw - ${kind} ${escape(source)} rw\n`);
     const twin = rows(state.twin, 60).flatMap(row => row.split("\uFFFD").flatMap((part, i) => [...(i ? [0xff] : []), ...new TextEncoder().encode(part)]));
     const head = new TextEncoder().encode(ROOT_MOUNT + other + rows(at, 36).join(""));
     const table = new Uint8Array(head.length + twin.length);
@@ -373,7 +382,9 @@ globalThis.Cc = {
       initWithPath(path) {
         this.path = path;
       },
-      normalize() {},
+      normalize() {
+        this.path = state.realPaths.get(this.path) ?? this.path;
+      },
       // As the engine's nsLocalFileUnix: exists() is access(F_OK), which follows a link (one that leads nowhere is
       // not found); isSymlink() is lstat, which reads the link itself and throws when nothing is there.
       // "unreadable": an entry whose look-up fails otherwise (EIO, a FUSE mount whose daemon is gone), access(F_OK) and
@@ -438,6 +449,7 @@ const staging = () => `${profile.path}.plaintext-migrating`;
 /** The cards of a group whose one profile is this one (lockStates), and what the chooser says of its checkbox. */
 async function cards({ lock = "plain", filler = 0, at = null, unreadable = false } = {}) {
   Object.assign(state, { driven: false, lock, reads: 0, tables: 0, helper: [], dialogs: [], formatted: [], logged: [], settle: null, onRead: null, filler, at, twin: [], unreadable });
+  state.realPaths = new Map();
   profile.path = PATH;
   state.files = new Map();
   state.targets = new Map();
@@ -467,6 +479,16 @@ const PRINTABLE_PATH = "/home/me/caf\u00e9 \u{1f600} \u05d0/other";
 // written as its own value, not as the launcher's \xNN for a PEP 383 byte.
 const SURROGATE_PATH = "/home/me/a\ud800b\udc80c\udfff\udbffd/other";
 const LINK_TO_PATH = "/home/me/work-profile"; // a link to the profile's folder
+// #1455: a gocryptfs volume of another encrypted folder, its source as the mount table has it.
+const FOREIGN_VOLUME = ["fuse.gocryptfs", "/home/me/Private.vault/cipher"];
+// A profile under a parent folder that is a link (/home/me/profiles -> /data/profiles).
+const LINKED_PARENT = {
+  path: "/home/me/profiles/other",
+  realPaths: [
+    ["/home/me/profiles", "/data/profiles"],
+    ["/home/me/profiles/other", "/data/profiles/other"],
+  ],
+};
 const PROCESSES_OTHER = () => ({
   comm: "nulavio-bin",
   state: "S",
@@ -573,7 +595,7 @@ const PROCESSES = {
 /** One launch from the chooser, in the given conditions. */
 // engine: "running" when an engine has the profile open (its lock names a process that is there), "gone" when the
 // lock was left by a crash (it names a process that is not), or another name of PROCESSES for what holds that PID.
-// path: the profile's folder, when not the usual one; twin and unreadable as in `state`.
+// path: the profile's folder, when not the usual one; realPaths, twin and unreadable as in `state` (realPaths as entries).
 async function launch({
   driven = false,
   lock = "plain",
@@ -586,13 +608,14 @@ async function launch({
   filler = 0,
   at = null,
   path = PATH,
+  realPaths = [],
   twin = [],
   unreadable = false,
   unlock = null,
   reopen = null,
 } = {}) {
   Object.assign(state, { driven, lock, reads: 0, helper: [], dialogs: [], described: [], formatted: [], logged: [], settle, onRead, lockTimeFails, filler, at, twin, unreadable });
-  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [] });
+  Object.assign(state, { unlock, reopen, reopened: [], tables: 0, beneath: [], leftOpen: [], realPaths: new Map(realPaths) });
   profile.path = path;
   state.files = new Map(staged ? [[staging(), staged === true ? "folder" : staged]] : []);
   state.targets = new Map();
@@ -735,6 +758,7 @@ const cases = {
   note_table_unreadable: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.unreadable = true) }),
   note_table_past_bound: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.filler = 4 * 1024 * 1024) }),
   note_foreign: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = ["fuse.sshfs"]) }),
+  note_foreign_volume: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.at = [FOREIGN_VOLUME]) }),
   // Its files read as plain by then (the protection removed meanwhile): not locked either, so no step to unlock it again.
   note_plain: () => launch({ lock: "locked", unlock: settledReplacement, reopen: () => (state.lock = "plain") }),
   // The note stays after that error, with what it says of the replacement and of its record (#1099 review): what
@@ -762,6 +786,22 @@ const cases = {
   // Two gocryptfs volumes at the folder, one over the other: open, as the launcher's mount_kinds and `status` have it
   // (#1096 review, round 3). Only the helper's undo of an interrupted protection asks for one volume alone.
   unlocked_two_volumes: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", "fuse.gocryptfs"] }),
+  // #1455: a volume of another encrypted folder at the profile's folder, with a copy of the volume's record in it: alone,
+  // over the profile's own volume (seen there) or under it (the profile's own seen there). As the launcher's
+  // own_volume_refusal (#801) and mount_kinds (#1438): only the volume seen at P, served from P.vault/cipher, is open.
+  unlocked_foreign_volume: () => launch({ lock: "unlocked", at: [FOREIGN_VOLUME] }),
+  unlocked_foreign_volume_over_own: () => launch({ lock: "unlocked", at: ["fuse.gocryptfs", FOREIGN_VOLUME] }),
+  unlocked_foreign_volume_under_own: () => launch({ lock: "unlocked", at: [FOREIGN_VOLUME, "fuse.gocryptfs"] }),
+  // Another profile's, beside it: a name that only starts as this one's P.vault/cipher.
+  unlocked_sibling_volume: () => launch({ lock: "unlocked", at: [["fuse.gocryptfs", `${PATH}2.vault/cipher`]] }),
+  cards_foreign_volume: () => cards({ lock: "unlocked", at: [FOREIGN_VOLUME] }),
+  // The profile's own volume named through a link in its parent folder, as given or resolved (gocryptfs keeps the
+  // path it was given): open either way. Another folder's volume there is not, whichever name it has.
+  unlocked_linked_parent_as_given: () => launch({ lock: "unlocked", ...LINKED_PARENT }),
+  unlocked_linked_parent_resolved: () => launch({ lock: "unlocked", ...LINKED_PARENT, at: [["fuse.gocryptfs", "/data/profiles/other.vault/cipher"]] }),
+  unlocked_linked_parent_foreign: () => launch({ lock: "unlocked", ...LINKED_PARENT, at: [["fuse.gocryptfs", "/data/profiles/other2.vault/cipher"]] }),
+  // A source whose name has a space, escaped in the table (\040): read back before it is compared.
+  unlocked_spaced_foreign_volume: () => launch({ lock: "unlocked", path: "/profiles/my other", at: [["fuse.gocryptfs", "/profiles/my other2.vault/cipher"]] }),
   // A folder whose name has a space: the mount table escapes it (\040), and the chooser reads it back (round 3).
   unlocked_spaced: () => launch({ lock: "unlocked", path: "/profiles/my other" }),
   staged_spaced_refused: () => launch({ staged: true, settle: refused, path: "/profiles/my other" }),

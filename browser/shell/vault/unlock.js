@@ -7,7 +7,8 @@
    and its profile back from the routing module, with the directory that
    profile had when the link was held: every Vault call here carries it, so a
    new profile that got the id since is refused as gone (#1105). A bare `p`
-   names a profile to unlock, with no link. States are on
+   names a profile to unlock, with no link: the page binds itself to the
+   directory its first read of that profile found (#1169). States are on
    <body data-state>: loading, idle, unlocking, unlocked, error,
    device-unavailable, recovery-required, storage-unavailable, not-locked. */
 
@@ -21,7 +22,9 @@ const vault = browser.nulavioVault;
 const params = new URLSearchParams(location.search);
 let profileId = Number(params.get("p"));
 let url = null;
-let profilePath; // the held profile's directory (#1105); undefined with no held link, as the Vault's calls take it
+// The held profile's directory (#1105), or with no held link the one the first `status` read (#1169): every Vault call
+// and "Open" carry it. Undefined only until that first read, as the Vault's calls take it.
+let profilePath;
 const byId = id => document.getElementById(id);
 
 let profile = null;
@@ -243,6 +246,13 @@ async function render() {
     return;
   }
   profile = await vault.status(profileId, profilePath);
+  // A bare `p` (the popup, Settings, a new profile) names a profile by id alone: the page binds itself to the directory
+  // this first read found (#1169). A profile deleted, and its id given to a new one, after that (while the helper
+  // unlocks, the phone is asked, or before "Open" is pressed) is then refused as "not-found" and shown as gone, never
+  // as the new profile, not locked, with its "Open".
+  if (profilePath === undefined && typeof profile.path === "string") {
+    profilePath = profile.path;
+  }
   byId("who").replaceChildren(chip(profile, "lg"), h("span", { class: "popup__name", text: profile.name }));
   if (url) {
     byId("url").textContent = url.href;
@@ -291,9 +301,10 @@ function notLocked() {
   }
   // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043),
   // with the code of an entry refused at the staging path (#1186; the recovery guide is offered for it),
-  // and with "locked" for a profile locked since this was shown, whose methods the page then shows (#1062).
+  // and with "locked" for a profile locked since this was shown, whose methods the page then shows (#1062). Bound to a
+  // directory, with no link too: a profile that got the id since is refused as "not-found", and shown as gone (#1169).
   const open = () =>
-    (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId)).then(
+    (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId, profilePath)).then(
       closeSoon,
       e => showFailure(e)
     );

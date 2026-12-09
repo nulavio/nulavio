@@ -713,10 +713,40 @@ class ChooserLaunchTest(unittest.TestCase):
 
     def test_two_volumes_at_the_folder_read_as_open_as_the_launcher_has_it(self):
         """#1096 review, round 3: one gocryptfs volume over another at P is open for the launcher's mount_kinds, so for
-        `status` and `nulavio run`; the chooser reads it so too. Only the undo of an interrupted protection asks for
-        one volume alone, and the helper enforces that itself."""
+        `status` and `nulavio run`; the chooser reads it so too, when the one on top is the profile's own (#1455). Only
+        the undo of an interrupted protection asks for one volume alone, and the helper enforces that itself."""
         case = self.cases["unlocked_two_volumes"]
         self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (True, [], []), case)
+
+    def test_another_encrypted_folder_s_volume_at_the_folder_is_never_taken_for_the_open_profile(self):
+        """#1455: the chooser took any gocryptfs volume alone at P for the profile's open volume, by the mount table's
+        type field alone, so a volume of another encrypted folder there (another profile's, any other gocryptfs
+        folder) with a copy of the volume's record in it was started, and the engine wrote into it. As the launcher's
+        own_volume_refusal (#801) and mount_kinds (#1438): only the volume seen at P, served from this profile's own
+        P.vault/cipher, is open. Another one alone there, or over the profile's own, is not started and not handed to
+        the helper, as another file system at P; under the profile's own it is hidden, and the profile is open. The
+        card still counts the profile as a protected one, without a lock."""
+        unread = [{"headline": "nulavio-chooser-unread-headline", "password": False}]
+        for name in (
+            "unlocked_foreign_volume",
+            "unlocked_foreign_volume_over_own",
+            "unlocked_sibling_volume",
+            "unlocked_linked_parent_foreign",
+            "unlocked_spaced_foreign_volume",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, [], unread), case)
+                self.assertEqual(case["logged"], ["Nulavio chooser: lock state Error: its folder could not be checked"], case)
+        case = self.cases["cards_foreign_volume"]
+        self.assertEqual(case["states"], {"other": {"protected": True, "locked": None, "label": None}}, case)
+        self.assertEqual(case["mustChoose"], "nulavio-chooser-must-choose", case)
+        # The profile's own volume seen at P, whatever is under it, and named with its parent folder as given or
+        # resolved (gocryptfs keeps the path it was given): open, as the launcher's _own_source() reads it.
+        for name in ("unlocked_foreign_volume_under_own", "unlocked_linked_parent_as_given", "unlocked_linked_parent_resolved"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["answer"], case["helper"], case["dialogs"], case["logged"]), (True, [], [], []), case)
 
     def test_a_folder_whose_name_has_a_space_is_found_and_settled_where_it_is(self):
         """#1096 review, round 3: the mount table escapes a space in a mount point (\\040); the driver wrote it raw, and
@@ -1079,7 +1109,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "submit": False,
             "back": True,
         }
-        for name in ("note_table_unreadable", "note_table_past_bound", "note_foreign"):
+        for name in ("note_table_unreadable", "note_table_past_bound", "note_foreign", "note_foreign_volume"):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case["answer"], case["helper"], case["dialogs"]), (False, ["status", "unlock"], [note]), case)
