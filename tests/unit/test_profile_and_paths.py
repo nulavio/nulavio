@@ -1720,6 +1720,19 @@ class GuardAtLaunchTest(TempHome):
         self.assertEqual(code, 3, said)  # prepared: the protective user.js line is gone, the weakened value counts
         self.assertIn("guard [critical] security.sandbox.content.level=0", said)
 
+    def test_a_profile_that_closes_during_an_open_profile_audit_that_refused_it_is_prepared(self):
+        # #805: the open-profile audit finds a critical user.js line, and the engine exits during it. Preparing
+        # replaces that user.js, so the start is not refused on it: the stopped-profile audit decides.
+        self.prof.path.joinpath("prefs.js").write_text("")
+        self.prof.path.joinpath("user.js").write_text(self.WEAK)
+        calls = iter([os.getpid()])
+        with mock.patch.object(profile.Profile, "running_pid", lambda _self: next(calls, None)):
+            code, said = self.run_cli()
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("refusing to start", said)
+        self.assertNotIn("security.sandbox.content.level", said)
+        self.assertNotIn("security.sandbox.content.level", prefs.read_user_prefs(self.prof.path / "user.js"))
+
     def test_confinement_is_set_up_only_after_the_guard_allows_the_start(self):
         for effect in (lambda command, **_: command, confine.ConfineError("not starting: no bubblewrap")):
             with self.subTest(effect), mock.patch.object(confine, "wrap", side_effect=effect) as wrap:
