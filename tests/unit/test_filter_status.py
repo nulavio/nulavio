@@ -430,6 +430,29 @@ const again = watch(tab.refresh());
 pending.shift()({ ublock, ready: true });
 await settle();
 out.startup_stuck_again = { ended: again.ended, bounds: timers.length };
+
+// #1422: the page's own reading is dropped for an event's reading before any line is shown, and that reading does not
+// answer: the startup waits for the line only until the bound fires, then goes on without it (the summary stays
+// pending, the welcome lists no filter row); the line still comes when the reading ends.
+timers.length = 0;
+tab = newTab(false);
+refreshed = tab.refresh();
+ended = watch(refreshed);
+const startup = { state: null };
+started(tab, refreshed).then(seen => (startup.state = seen));
+const answerUnread = pending.shift();
+tab.readFilter(true); // management.onDisabled
+const answerSilent = pending.shift(); // no answer until the bound has fired
+answerUnread({ ublock, ready: true }); // sampled before the disable: dropped
+await settle();
+out.unread_waiting = { ...state(), ended: ended.ended, bounds: timers.map(timer => timer.ms) };
+for (const timer of timers) timer.f();
+await settle();
+out.unread_bound = { ...(startup.state ?? state()), ran: startup.state !== null, ended: ended.ended,
+  bounds: timers.length };
+answerSilent({ ublock: off, ready: true });
+await settle();
+out.unread_late = state();
 console.log(JSON.stringify(out));
 """
 )
@@ -687,6 +710,26 @@ class FilterLineBehaviourTest(unittest.TestCase):
         again = self.out["startup_stuck_again"]
         self.assertTrue(again["ended"], "a reading the startup gave up on is not waited for again")
         self.assertEqual(again["bounds"], 1, "no second bound for the same reading")
+
+    def test_a_dropped_reading_waits_for_the_first_line_within_the_bound(self):
+        # #1422: the page's reading is dropped before any line is shown, for an event's reading that does not answer.
+        waiting = self.out["unread_waiting"]
+        self.assertEqual(waiting["line"], "…", "no line shown yet")
+        self.assertFalse(waiting["ended"], "the startup waits for the line while the bound has not fired")
+        self.assertEqual(waiting["bounds"], [1000], "the wait for the first line is bounded")
+        bound = self.out["unread_bound"]
+        self.assertTrue(bound["ended"], "the startup goes on once the bound fires (the ready mark waits on it)")
+        self.assertTrue(bound["ran"], "the summary and the welcome's rows are drawn after the bound")
+        self.assertEqual(bound["bounds"], 1, "one bound for the whole startup")
+        self.assertEqual(bound["line"], "…")
+        # The summary step runs, and keeps the summary pending without the line: never "protectionsOn" (#945).
+        self.assertEqual(bound["summary"], "", "a fact not shown yet keeps the summary pending")
+        self.assertFalse(bound["welcome_lists_filter"], "the welcome lists no filter row without a line")
+        late = self.out["unread_late"]
+        self.assertEqual(late["line"], "filterDisabled", "the line comes when the reading ends")
+        self.assertEqual(late["said"], "", "the first line shown is not a change (SPA-23)")
+        self.assertEqual(late["summary"], "protectionsAttention Content filter")
+        self.assertTrue(late["open"])
 
     def test_a_welcome_without_the_filter_row_does_not_say_its_change(self):
         no_row = self.out["no_row"]
