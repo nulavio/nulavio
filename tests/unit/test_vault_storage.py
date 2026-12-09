@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import fcntl
 import io
 import json
 import os
@@ -180,6 +181,44 @@ def escape_mount_field(field: bytes) -> bytes:
 def mount_field(path: Path) -> bytes:
     """A mount point's field in the mount table: the resolved path, escaped as the kernel does."""
     return escape_mount_field(os.fsencode(str(path.resolve())))
+
+
+# `nulavio vault encrypt --keyring`'s protection (vault.cli._protect) of <profile folder>, with the fake secret-tool
+# <tool>, stopped as <how> says: "wait-lock" says "waiting" just before it asks for the migration lock, then waits for
+# it; "kill-mid-copy" is a SIGKILL once its key file is saved and the copy into the volume has begun (#974).
+_PROTECT_WITH_KEYRING = """import os, shutil, signal, sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from nulavio_launcher import profile
+from nulavio_launcher.vault import cli, core, storage
+from nulavio_launcher.vault.providers import Keyring
+path, tool, how = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+cli.keyring = lambda: Keyring(tool)
+real_code = core.Vault.add_recovery_code
+core.Vault.add_recovery_code = lambda self, params=None: real_code(self, {"ops": 1, "mem": 8 * 1024 * 1024})
+real_lock = storage._migration_lock
+def waiting(*args, **kwargs):
+    if how == "wait-lock":
+        print("waiting", flush=True)
+    return real_lock(*args, **kwargs)
+storage._migration_lock = waiting
+real_copy = shutil.copy2
+def copy(*args, **kwargs):
+    if how == "kill-mid-copy":
+        os.kill(os.getpid(), signal.SIGKILL)
+    return real_copy(*args, **kwargs)
+shutil.copy2 = copy
+cli._protect(profile.Profile(name=path.name, path=path), None, with_keyring=True)
+"""
+
+
+def waits_for_flock(pid: int) -> bool:
+    """Whether process `pid` is blocked waiting for a flock() (a "->" line of /proc/locks)."""
+    try:
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        return False
+    return any("->" in line.split() and "FLOCK" in line.split() and str(pid) in line.split() for line in lines)
 
 
 class StorageCase(unittest.TestCase):
@@ -977,11 +1016,11 @@ class VaultFolderTest(StorageCase):
         settle = storage.recover_interrupted
         refusals, looks, events, python_exists = [], [], [], []
 
-        def swapped_then_settled(path):
+        def swapped_then_settled(path, **kwargs):
             os.rename(box.root, aside)  # after container()'s own look, which it passed
             os.symlink(unsearchable, box.root)
             try:
-                return settle(path)
+                return settle(path, **kwargs)
             except storage.StorageError as exc:
                 refusals.append(type(exc))
                 raise
@@ -1378,6 +1417,62 @@ class VaultFolderTest(StorageCase):
         failing_lookup.stop()
         self.assertEqual(len(keyring.items), 1)
         profiles.unlock(prof, keyring=keyring).lock()
+        profiles.lock(prof)
+
+    # -- #974 ------------------------------------------------------------------------------------------------------
+
+    def test_a_protection_undone_before_another_saved_its_key_file_takes_back_its_own_entry(self):
+        # Two protections of one profile at once: this one saves its key file, fails, is undone and releases the
+        # migration lock; the other, which waited for it, saves its own key file before this one looks. That key file
+        # was taken for this one's, and the computer-login entry kept: it opens nothing. Looked at under the lock now.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        (prof.path / "prefs.js").write_text(MARKER)
+        box = storage.Container(prof.path)
+        real = storage.encrypt_existing
+        other: list[str] = []
+
+        def the_other_saves_once_the_lock_is_released(path, vault):
+            try:
+                real(path, vault)
+            finally:
+                self.assertFalse(box.root.exists())  # undone: the key file is gone
+                box.root.mkdir(mode=0o700)  # what the other request's _start_migration() makes
+                winner = Vault.create(box.vault_path)
+                winner.add_password(PASSWORD, FAST)
+                winner.save()
+                winner.lock()
+                other.append(winner.profile_id)
+
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(vault_cli, "encrypt_existing", side_effect=the_other_saves_once_the_lock_is_released),
+            mock.patch.object(storage.Container, "init", side_effect=OSError(errno.ENOSPC, "no space")),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(keyring.items, {})
+        self.assertEqual(Vault.load(box.vault_path).profile_id, other[0])  # the other's key file stays
+        self.assertEqual((prof.path / "prefs.js").read_text(), MARKER)
+
+    def test_a_protection_that_fails_once_its_receipt_is_written_keeps_its_entry(self):
+        # The receipt is in place, so only recovery decides, and it finishes the protection: the key file stays, and
+        # the entry opens the profile. Looked at under the lock, the key file is there: kept, never taken back.
+        keyring = MemoryKeyring()
+        prof = profile.create("work")
+        (prof.path / "prefs.js").write_text(MARKER)
+        with (
+            mock.patch.object(vault_cli, "keyring", return_value=keyring),
+            mock.patch.object(storage, "_finish_migration", side_effect=OSError(errno.EIO, "input/output error")),
+            self.assertRaises(OSError),
+        ):
+            vault_cli._protect(prof, None, with_keyring=True)
+        self.assertEqual(len(keyring.items), 1)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(profiles.is_encrypted(prof))  # finished
+        self.assertEqual(len(keyring.items), 1)
+        profiles.unlock(prof, keyring=keyring).lock()
+        self.assertEqual((prof.path / "prefs.js").read_text(), MARKER)
         profiles.lock(prof)
 
     def _own_volume_row(self, prof: profile.Profile, mount_id: bytes, parent: bytes) -> bytes:
@@ -4561,6 +4656,153 @@ class InterruptedMigrationTest(StorageCase):
     def staging(self, path: Path) -> Path:
         return path.with_name(path.name + ".plaintext-migrating")
 
+    def protect_with_keyring(self, path: Path, how: str, store: Path, *, slow_store: bool = False) -> subprocess.Popen:
+        tool = self.tmp / "secret-tool"
+        tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
+        tool.chmod(0o700)
+        if slow_store:
+            # A secret-tool store that makes the item and then does not return: as one stopped after the Secret
+            # Service made it and before it answered. Every other command is FAKE_SECRET_TOOL's own.
+            slow = self.tmp / "secret-tool-slow-store"
+            slow.write_text(
+                f"#!{sys.executable} -I\n"
+                "import subprocess, sys, time\n"
+                f"done = subprocess.run([{str(tool)!r}, *sys.argv[1:]]).returncode\n"
+                "if sys.argv[1] == 'store':\n"
+                "    time.sleep(60)\n"
+                "sys.exit(done)\n"
+            )
+            slow.chmod(0o700)
+            tool = slow
+        script = self.tmp / "protect.py"
+        script.write_text(_PROTECT_WITH_KEYRING)
+        args = [sys.executable, "-I", str(script), str(ROOT / "launcher"), str(path), str(tool), how]
+        env = {**os.environ, "NV_FAKE_KEYRING": str(store)}
+        child = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: child.poll() is not None or (child.kill(), child.wait(10)))
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.stderr.close)
+        return child
+
+    def fake_keyring(self, store: Path) -> Keyring:
+        tool = self.tmp / "secret-tool"
+        if not tool.exists():
+            tool.write_text(FAKE_SECRET_TOOL.format(python=sys.executable))
+            tool.chmod(0o700)
+        return Keyring(str(tool))
+
+    def test_a_sigterm_while_another_process_holds_the_migration_lock_takes_back_the_entry(self):
+        # #974: the protection turned SIGTERM and SIGHUP into its clean-up only once it held the migration lock. One
+        # while it waited for it (or while the recovery code's key was derived) ended the process: the computer-login
+        # entry stayed in the keyring, with no key file. The clean-up takes it back now.
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        lock = os.open(path.with_name(path.name + ".migrating.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)  # another protection of the profile, in this process
+        child = self.protect_with_keyring(path, "wait-lock", store)
+        self.assertEqual(child.stdout.readline(), "waiting\n", child.stderr.read() if child.poll() is not None else "")
+        wait_for(lambda: waits_for_flock(child.pid))
+        self.assertEqual(len(json.loads(store.read_text())), 1)  # the entry is made
+        os.kill(child.pid, signal.SIGTERM)
+        child.wait(30)
+        self.assertEqual(json.loads(store.read_text()), [])
+        self.assertNotEqual(child.returncode, -signal.SIGTERM)
+        self.assertFalse(storage.Container(path).root.exists())
+        self.assertFalse(self.staging(path).exists())
+        self.assertEqual(len(list(path.iterdir())), 10)
+
+    def test_a_sigterm_while_secret_tool_store_runs_takes_back_the_entry_it_made(self):
+        # #974 review: a SIGTERM while `secret-tool store` ran was raised inside subprocess.run(), which killed it,
+        # after the Secret Service may have made the item; nothing named it (add_os_keyring() had not returned), and it
+        # stayed in the keyring. It is taken back now.
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        child = self.protect_with_keyring(path, "none", store, slow_store=True)
+
+        def made() -> bool:  # the fake secret-tool writes the file in place: read it once it is whole
+            try:
+                return len(json.loads(store.read_text())) == 1
+            except (OSError, ValueError):
+                return False
+
+        wait_for(made)  # the item is made, and secret-tool store still runs
+        os.kill(child.pid, signal.SIGTERM)
+        child.wait(30)
+        self.assertNotEqual(child.returncode, -signal.SIGTERM)
+        self.assertIn("_Interrupted: SIGTERM", child.stderr.read())
+        self.assertEqual(json.loads(store.read_text()), [])
+        self.assertFalse(storage.Container(path).root.exists())
+        self.assertEqual(len(list(path.iterdir())), 10)
+
+    def test_the_undo_of_a_killed_protection_takes_back_its_computer_login_entry(self):
+        # #974, third case: a protection killed during the copy never ran its clean-up, and the next use of the
+        # profile undid it (recover_interrupted), removing the key file and leaving its computer-login entry, which
+        # then opened nothing. The entries the removed key file named are taken back after the undo.
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        child = self.protect_with_keyring(path, "kill-mid-copy", store)
+        child.wait(60)
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr.read())
+        self.assertTrue(storage.Container(path).vault_path.exists())
+        self.assertEqual(len(json.loads(store.read_text())), 1)
+        prof = profile.Profile(name="work", path=path)
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(vault_cli, "keyring", return_value=self.fake_keyring(store)),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertFalse(profiles.is_encrypted(prof))  # undone
+        self.assertEqual(json.loads(store.read_text()), [])
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_the_undo_of_a_killed_protection_keeps_an_entry_another_saved_key_file_names(self):
+        # A copy of another protected profile's key file put in the place of the killed protection's: the entry it
+        # names is the other profile's, which still opens with it. Kept; and when a key file beside it cannot be read,
+        # every entry stays, said in the log with its envelope.
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        child = self.protect_with_keyring(path, "kill-mid-copy", store)
+        child.wait(60)
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr.read())
+        own = json.loads(store.read_text())
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(vault_cli, "keyring", return_value=self.fake_keyring(store)),
+        ):
+            other, _ = self.encrypted_profile("other", keyring=self.fake_keyring(store))
+            others = [item for item in json.loads(store.read_text()) if item not in own]
+            self.assertEqual(len(others), 1)
+            box = storage.Container(path)
+            for name in ("vault.json", "vault.json.bak"):
+                shutil.copy2(storage.Container(other.path).root / name, box.root / name)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(profiles.is_encrypted(profile.Profile(name="work", path=path)))
+            self.assertEqual(json.loads(store.read_text()), own + others)  # the killed one's own entry: its key file
+            profiles.unlock(other, keyring=self.fake_keyring(store)).lock()  # was replaced, so nothing names it
+            profiles.lock(other)
+
+    def test_the_undo_keeps_every_entry_while_another_key_file_cannot_be_read(self):
+        path = self.plain_profile()
+        store = self.tmp / "keyring.json"
+        child = self.protect_with_keyring(path, "kill-mid-copy", store)
+        child.wait(60)
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr.read())
+        own = json.loads(store.read_text())
+        unreadable = self.tmp / "else.vault"
+        unreadable.mkdir(mode=0o700)
+        os.mkfifo(unreadable / "vault.json", 0o600)  # never blocks the look, never read as naming nothing
+        events: list = []
+        with (
+            mock.patch.dict(os.environ, {"NV_FAKE_KEYRING": str(store)}),
+            mock.patch.object(vault_cli, "keyring", return_value=self.fake_keyring(store)),
+            mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertFalse(profiles.is_encrypted(profile.Profile(name="work", path=path)))
+        self.assertEqual(json.loads(store.read_text()), own)
+        self.assertIn(("vault.keyring-left", {"code": "in-use-unknown", "envelope": own[0]["attrs"]["nulavio-envelope"]}), events)
+
     def test_sigterm_is_cleaned_up_at_once(self):
         path = self.plain_profile()
         self.assertNotEqual(self.interrupt(path, "term-mid-copy").returncode, 0)
@@ -4869,8 +5111,11 @@ class InterruptedMigrationTest(StorageCase):
         prof = profile.Profile(name="work", path=path)
         events = []
         with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
-            for request in (lambda: profiles.container(prof, closing=True), lambda: profiles.lock(prof)):
-                request()
+            requests = ((lambda: profiles.container(prof, closing=True), False), (lambda: profiles.lock(prof), True))
+            for request, refused in requests:
+                # The lock request is refused since #1073 (bare-folder-in-use), not said to have locked the profile.
+                with self.assertRaises(profiles.EngineOnBareFolder) if refused else contextlib.nullcontext():
+                    request()
                 self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
                 self.assertEqual(written.read_text(), "written by the session")
                 self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
@@ -4882,6 +5127,167 @@ class InterruptedMigrationTest(StorageCase):
         with mock.patch.object(profiles, "recover_interrupted", return_value=None):  # the folder's mode alone
             box = profiles.container(prof, closing=True)
         self.assertEqual(stat.S_IMODE(os.stat(box.mountpoint).st_mode), 0o500)
+
+    def engine_on_bare_folder(self) -> tuple[Path, Path, int]:
+        """#1073: #1054's state. A protection stopped after mount() made the bare folder P writable (0700) for
+        fusermount and before the volume was mounted, and an engine started on that P: its `+` lock link names it, and it
+        holds P/.parentlock. Returns P, a file the session wrote there in the clear, and the engine's PID."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        subprocess.run(["fusermount3", "-u", str(path)], check=True, capture_output=True)
+        os.chmod(path, 0o700)  # as mount() leaves it for fusermount, before the volume is there
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        pid, _end = hold_parentlock(self, path)  # the engine holds its .parentlock...
+        self.engine_on(path, pid)  # ...and its lock link names it, made after it started
+        return path, written, pid
+
+    def assert_bare_left(self, path: Path, written: Path, *, mode: int) -> None:
+        """Nothing undone in #1073's state: the session's file in P, the staged files, nothing mounted, and P's mode."""
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), mode)
+        self.assertEqual(written.read_text(), "written by the session")
+        self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+        self.assertEqual(storage.Container(path).mount_kinds(), (False, False))
+
+    def signals_sent(self) -> list:
+        """os.kill for the rest of the test, each signal still sent: the (PID, signal) of each one, not the 0 that only
+        asks whether a process is there."""
+        sent: list = []
+        real = os.kill
+
+        def kill(target, sig):
+            if sig != 0:
+                sent.append((target, sig))
+            return real(target, sig)
+
+        patcher = mock.patch.object(os, "kill", kill)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
+    def test_a_lock_request_on_the_bare_folder_of_a_live_engine_does_not_say_locked(self):
+        """#1073: `profiles.lock()` returned at its "not mounted" check, before any look at the engine's lock, so
+        `nulavio vault lock` and the helper's `lock` answered as for a locked profile while an engine wrote its profile
+        in P in the clear. It reads P/lock as for an open profile now, and refuses with "bare-folder-in-use": the
+        command says so in its own words and fails, the helper answers the code, and nothing is signalled, unmounted
+        or made read-only under that engine."""
+        path, written, pid = self.engine_on_bare_folder()
+        prof = profile.Profile(name="work", path=path)
+        signalled = self.signals_sent()
+        events = []
+        with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
+            with self.assertRaises(profiles.EngineOnBareFolder) as caught:
+                profiles.lock(prof)
+            self.assertEqual((caught.exception.code, caught.exception.pid), ("bare-folder-in-use", pid))
+            self.assert_bare_left(path, written, mode=0o700)
+
+            stderr, stdout = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+                contextlib.redirect_stderr(stderr),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = vault_cli.cmd(argparse.Namespace(vault_cmd="lock", name=None, path=str(path), force=False))
+            self.assertEqual((code, stdout.getvalue()), (1, ""))
+            self.assertEqual(stderr.getvalue(), f"nulavio: {vault_cli.MESSAGES['bare-folder-in-use']}\n")
+            self.assert_bare_left(path, written, mode=0o700)
+
+            out = io.StringIO()
+            request = io.StringIO(json.dumps({"op": "lock", "path": str(path)}))
+            with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+                vault_cli._api(argparse.Namespace())
+            self.assertEqual(json.loads(out.getvalue()), {"error": "bare-folder-in-use"})
+            self.assert_bare_left(path, written, mode=0o700)
+        self.assertEqual(signalled, [])
+        self.assertEqual(prof.running_pid(), pid)  # the engine still runs
+        self.assertEqual(events.count(("vault.lock-bare-folder-in-use", {"profile": "work"})), 3)
+        self.assertNotIn("vault.lock", [name for name, _fields in events])
+
+    def test_a_forced_lock_stops_the_engine_on_the_bare_folder_and_makes_it_read_only(self):
+        """#1073: `nulavio vault lock --force` stops that engine as it stops an open profile's (SIGTERM, only to the
+        process the engine's two marks name), then makes the bare folder read-only, as the end of an unmount does,
+        and says the profile is locked. What the session wrote stays in P, and the staged files stay."""
+        path, written, pid = self.engine_on_bare_folder()
+        prof = profile.Profile(name="work", path=path)
+        signalled = self.signals_sent()
+        events = []
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))),
+            mock.patch.object(vault_cli, "no_core_dumps"),  # this test process, not a `nulavio vault` one
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = vault_cli.cmd(argparse.Namespace(vault_cmd="lock", name=None, path=str(path), force=True))
+        self.assertEqual((code, stdout.getvalue(), stderr.getvalue()), (0, "Profile 'work' is locked.\n", ""))
+        self.assertEqual(signalled, [(pid, signal.SIGTERM)])
+        self.assertIsNone(prof.running_pid())
+        self.assert_bare_left(path, written, mode=0o500)
+        self.assertIn(("vault.lock", {"profile": "work", "forced": True, "bare": True}), events)
+        self.assertNotIn("vault.lock-bare-folder-in-use", [name for name, _fields in events])
+
+    def test_a_forced_lock_signals_no_holder_the_engines_lock_link_does_not_name(self):
+        """#1073 with #1142 review: on the bare folder too, `--force` signals only the process both of the engine's
+        marks name. A holder of P/.parentlock that the `+` link does not name is refused as for an open profile, and
+        the folder stays as it is."""
+        path = self.plain_profile()
+        self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
+        subprocess.run(["fusermount3", "-u", str(path)], check=True, capture_output=True)
+        os.chmod(path, 0o700)
+        written = path / "session.txt"
+        written.write_text("written by the session")
+        self.engine_on(path)  # names this test's process...
+        holder, _end = hold_parentlock(self, path)  # ...and another one holds the lock
+        prof = profile.Profile(name="work", path=path)
+        signalled = self.signals_sent()
+        with self.assertRaises(profile.ProfileInUse) as caught:
+            profiles.lock(prof, force=True)
+        self.assertIn(f"held by pid {holder}", str(caught.exception))
+        self.assertEqual(signalled, [])
+        self.assert_bare_left(path, written, mode=0o700)
+
+    def test_a_lock_request_on_a_locked_profile_with_no_engine_still_locks(self):
+        """#1073: the ordinary cases are as before. A locked profile with no engine lock, or only one a crash left
+        (its .parentlock held by nobody), is locked, with or without --force, and nothing is signalled; an open profile
+        whose engine runs is refused as open ("in-use" for the helper), not as an engine on the bare folder."""
+        prof, _ = self.encrypted_profile()
+        box = storage.Container(prof.path)
+        signalled = self.signals_sent()
+        events: list = []
+        for crash in (False, True):
+            if crash:
+                os.chmod(prof.path, 0o700)
+                (prof.path / "lock").symlink_to(f"127.0.1.1:+{os.getpid()}")  # left by an engine that crashed...
+                (prof.path / ".parentlock").touch(0o600)  # ...whose .parentlock nobody holds now
+                os.chmod(prof.path, 0o500)
+            for force in (False, True):
+                with self.subTest(crash=crash, force=force):
+                    events.clear()
+                    with mock.patch.object(log, "event", lambda name, **fields: events.append((name, fields))):
+                        self.assertIsNone(profiles.lock(prof, force=force))
+                    self.assertEqual(signalled, [])
+                    self.assertEqual(events, [])  # nothing to lock: no event, as before
+                    self.assertFalse(box.mounted())
+                    self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), 0o500)
+        os.chmod(prof.path, 0o700)
+        for name in ("lock", ".parentlock"):
+            (prof.path / name).unlink()
+        os.chmod(prof.path, 0o500)
+        profiles.unlock(prof, password=PASSWORD).lock()
+        self.engine_on(prof.path)  # an engine on the open volume, this test's own process
+        with self.assertRaises(profile.ProfileInUse) as caught:
+            profiles.lock(prof)
+        self.assertNotIsInstance(caught.exception, storage.StorageError)
+        self.assertIn("is open", str(caught.exception))
+        out = io.StringIO()
+        request = io.StringIO(json.dumps({"op": "lock", "path": str(prof.path)}))
+        with mock.patch.object(sys, "stdin", request), contextlib.redirect_stdout(out):
+            vault_cli._api(argparse.Namespace())
+        self.assertEqual(json.loads(out.getvalue()), {"error": "in-use"})
+        self.assertTrue(box.mounted())
+        (prof.path / "lock").unlink()
+        profiles.lock(prof)
+        self.assertFalse(box.mounted())
 
     def test_a_volume_whose_daemon_died_is_undone_as_before(self):
         """#1043 review, round 3: the protection's volume left mounted at P and its gocryptfs daemon gone, P/lock reads
