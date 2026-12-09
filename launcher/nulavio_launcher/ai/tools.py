@@ -26,7 +26,7 @@ from .. import paths
 from ..engine import EngineError
 from . import audit, policy, registry
 from .bidi import Bidi, BidiError, Cancelled, Node, PageError, script_result
-from .workspace import ProfileTarget, TargetError, Workspace, WorkspaceError
+from .workspace import ProfileTarget, TargetError, Workspace, WorkspaceError, WorkspaceInUse, held_elsewhere
 
 TAB = {"type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$", "description": "Tab id from tabs_list or tab_new"}
 ELEMENT = {"type": "string", "pattern": "^e[0-9]{1,5}$", "description": "Element id from page_snapshot (e.g. e12)"}
@@ -233,6 +233,18 @@ LOCAL_REFUSED_NOTED = 20  # places a session's refused requests are listed for i
 HOSTLESS_SCHEMES = frozenset({"data", "blob", "about", "moz-extension", "resource", "chrome", "moz-icon",
                               "page-icon", "cached-favicon", "moz-page-thumb", "moz-src"})  # fmt: skip
 LOOKUPS_AT_ONCE = 32  # names being looked up at once; while that many are out, a new name counts as local
+# What the agent reads when its AI Workspace itself is refused (workspace.WorkspaceInUse.code, #705): the agent's name
+# ({name}), never a path. Two clients that use one agent's key each run a Bridge session, and only one of them may use
+# that agent's persistent AI Workspace at a time.
+WORKSPACE_REFUSALS = {
+    "workspace-in-use": (
+        "the AI Workspace of the agent {name} is in use by another session of this agent (another client connected"
+        " with its key); nothing was started or changed there. End that session first, or give each client an agent"
+        " of its own in Nulavio"
+    ),
+}
+# Tools that never start or use the AI Workspace's engine: they need no hold on it (Bridge._acts_in_workspace).
+NO_WORKSPACE_TOOLS = frozenset({"session_state", "profiles_list", "downloads_list"})
 NET_WAITING_MAX = 256  # held requests waiting for a name; past that a new one is failed
 
 
@@ -937,6 +949,8 @@ class Bridge:
                     self._sync_downloads()
                     self._sync_forms()
                     self._sync_network()
+                    if self._acts_in_workspace(name):
+                        self._refuse_if_workspace_taken()  # before the call's first question (#705)
                     result, target_url = getattr(self, "_t_" + name)(arguments, cancel, checked)
                 finally:
                     self._local_ok = set()  # what the user allowed for this call ends with it
@@ -1035,6 +1049,31 @@ class Bridge:
             raise Cancelled()
         return self.workspace
 
+    def _acts_in_workspace(self, name: str) -> bool:
+        """The call may start or use the AI Workspace's engine (#705): it acts there (Bridge._place), or it looks for
+        an unknown tab, or lists tabs, while no engine runs, which starts it (_owner, _tabs)."""
+        if name in NO_WORKSPACE_TOOLS:
+            return False
+        tab = self._args.get("tab")
+        if name == "tabs_list" or (isinstance(tab, str) and tab not in self.owner):
+            return not self._engines()
+        return self._place() == ""
+
+    def _refuse_if_workspace_taken(self) -> None:
+        """A call that would start or use the AI Workspace while another session of this agent holds it is refused
+        before its first question, in the agent's words (#705): a question would only end in that refusal. A look only
+        (workspace.held_elsewhere, which makes no AI Workspace for a call that may be cancelled, #646); the engine's
+        start claims it (Workspace.claim) and is refused there too (_start)."""
+        if self.workspace is not None and self.workspace.claimed:
+            return  # this session's own
+        agent = self._agent() or {}
+        if agent.get("workspace") != "disposable" and held_elsewhere(self.agent_id):
+            raise ToolError(self._workspace_refusal(WorkspaceInUse()))
+
+    def _workspace_refusal(self, exc: WorkspaceInUse) -> str:
+        agent = self._agent() or {}
+        return WORKSPACE_REFUSALS[exc.code].format(name=agent.get("name") or self.agent_id)
+
     def _called_off(self) -> bool:
         """The client went away (end()), or the current call was cancelled (its client's cancel, or the end of stdin)."""
         return self._ended or (self._cancel is not None and self._cancel.is_set())
@@ -1048,7 +1087,10 @@ class Bridge:
         it then stops at the cancel, as an engine command does)."""
         if self._ended or (target.bidi is None and self._called_off()):
             raise Cancelled()
-        engine = target.start()
+        try:
+            engine = target.start()
+        except WorkspaceInUse as exc:  # another session of this agent holds its AI Workspace (#705)
+            raise ToolError(self._workspace_refusal(exc)) from None
         with self._closing:  # one stop at a time: end() may be closing the same engines on the server's thread
             if self._ended:
                 # One stop for each engine: close() stops a target it still holds. One it let go of while the engine
@@ -1352,8 +1394,8 @@ class Bridge:
     def _session_places(self) -> dict[str, frozenset[tuple[str, int]]]:
         """The places (host, port) answers "until the agent disconnects" allowed local_resources for, by place."""
         agent = self._agent() or {}
-        held = (agent.get("session_grants") or {}).get("local_resources") or {}
-        if held.get("session") != self.session_id:
+        held = policy.session_answer(agent, "local_resources", self.session_id)
+        if held is None:
             return {}
         out: dict[str, set[tuple[str, int]]] = {}
         for item in held.get("scopes") or []:

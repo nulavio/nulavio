@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -53,6 +55,10 @@ WORKSPACE_ENV = "NULAVIO_AI_WORKSPACE"
 LOCAL_ENV = "NULAVIO_AI_LOCAL"
 # The Shell writes this file in the profile once that check is on; until then the Bridge does not use the engine.
 GUARD_READY = "nulavio-ai-guard"
+# Held (flock) by the one Bridge session that uses an agent's persistent AI Workspace, in the agent's folder beside its
+# profile, from its first start until the workspace stops (#705). Never removed: a session that waited for it would
+# otherwise hold a lock on a file no other session opens (the #434 trap of storage._migration_lock).
+SESSION_LOCK = "session.lock"
 # Left in a workspace's profile by a version that had raw automation (removed in #463); deleted when it starts.
 OLD_RAW_MARKER = "nulavio-raw.json"
 WORKSPACE_PREFS: dict[str, object] = {
@@ -97,8 +103,40 @@ class WorkspaceError(RuntimeError):
     pass
 
 
+class WorkspaceInUse(WorkspaceError):
+    """Another Bridge session of the same agent holds its AI Workspace (#705). The words the agent reads are the
+    Bridge's (tools.WORKSPACE_REFUSALS); this one names no path."""
+
+    code = "workspace-in-use"
+
+    def __init__(self) -> None:
+        super().__init__("the AI Workspace is in use by another session of this agent")
+
+
 def workspaces_root() -> Path:
     return paths.data_home() / "ai" / "workspaces"
+
+
+def held_elsewhere(agent_id: str) -> bool:
+    """Another session holds this agent's persistent AI Workspace now (Workspace.claim, #705): a look the Bridge takes
+    before a call's first question, so a call that can only be refused asks nothing first. It writes nothing: no
+    folder, no lock file. It takes the lock for an instant and lets it go, which claim() waits out (CLAIM_WAIT). Only
+    a look: claim() decides. Never asked by the session that holds it (a second descriptor of one process is refused
+    too)."""
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK  # a FIFO there never holds the call
+        fd = os.open(workspaces_root() / agent_id / SESSION_LOCK, flags)
+    except OSError:
+        return False  # none yet (no session started there), or one that claim() refuses itself
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
 
 
 class Workspace:
@@ -111,6 +149,15 @@ class Workspace:
     # clean quit. The AI Workspace's engine gets the 5 s every other SIGTERM gets; one of the user's profiles gets more
     # (ProfileTarget).
     TERM_QUIT_WAIT = 5.0
+    # The descriptor holding SESSION_LOCK, from claim() until stop(); a class default, so ProfileTarget (whose
+    # __init__ is its own) has it too, and never takes one (#705).
+    _session_fd: int | None = None
+    CLAIM_WAIT = 0.5  # seconds claim() waits out a look (held_elsewhere) or a session that is letting the lock go
+
+    @property
+    def claimed(self) -> bool:
+        """This workspace holds its agent's AI Workspace for its session (claim)."""
+        return self._session_fd is not None
 
     def __init__(self, agent_id: str, *, disposable: bool = False, headless: bool = False, engine=None,
                  uploads: bool = False):  # fmt: skip
@@ -192,6 +239,7 @@ class Workspace:
         if self.bidi is not None:
             return self.bidi
         self._give_up_if_called_off()
+        self.claim()  # before anything of this workspace is written or removed: another session's engine may use it
         if self.engine is None:
             self.engine = engine_mod.find_engine()
             engine_mod.check_supported(self.engine)
@@ -256,6 +304,60 @@ class Workspace:
                 raise Cancelled() from exc  # what the stop or the end did to the start (a folder removed under it)
             raise
 
+    def claim(self) -> None:
+        """This session's hold on the agent's persistent AI Workspace (#705): an exclusive flock on SESSION_LOCK in the
+        agent's folder, kept from start() until stop(), across the engines started there meanwhile (#640), and let go
+        by the kernel when the process dies. Another session of the same agent that holds it (two clients with one
+        agent's key) gets WorkspaceInUse, after CLAIM_WAIT and before anything of this workspace is written or removed:
+        its profile, port file and Shell's check are the other session's engine's. A disposable workspace is a folder
+        of its own and needs none; one of the user's profiles is kept by its engine's own lock (ProfileTarget.check).
+        The wait is outside the engine's lock, so it never holds up a stop() on another thread (#864); the hold is kept
+        under that lock, after a last look at stop(): a stop() either comes first and the hold goes at once, or lets
+        this one go once the engine has exited.
+
+        A lock file that is a link, not a regular file, not this user's or with another name too is refused
+        (WorkspaceError), as I9 asks. A file system that does not lock (flock fails otherwise) leaves the workspace
+        unheld, as before #705."""
+        if self.disposable or self._session_fd is not None:
+            return
+        self._give_up_if_called_off()
+        try:
+            fd = os.open(self.dir / SESSION_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, paths.PRIVATE_FILE_MODE)
+        except OSError as exc:
+            raise WorkspaceError(f"the AI Workspace's session lock cannot be opened ({exc.strerror})") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                raise WorkspaceError("the AI Workspace's session lock is not a private regular file")
+            if stat.S_IMODE(st.st_mode) & ~paths.PRIVATE_FILE_MODE:
+                os.fchmod(fd, paths.PRIVATE_FILE_MODE)
+            deadline = time.monotonic() + self.CLAIM_WAIT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise WorkspaceInUse() from None
+                    self._give_up_if_called_off()
+                    time.sleep(0.05)
+                except OSError:
+                    os.close(fd)  # a file system that does not lock: as before #705
+                    return
+            with self._engine_lock:
+                self._give_up_if_called_off()  # stop() came while the lock was taken: it lets go of none
+                self._session_fd = fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _let_go(self) -> None:
+        """The end of this session's hold (claim), once its engine has exited."""
+        with self._engine_lock:
+            fd, self._session_fd = self._session_fd, None
+        if fd is not None:
+            os.close(fd)  # the kernel lets the flock go; the file stays (SESSION_LOCK)
+
     def _before_launch(self) -> None:
         """The last look before the engine is launched, once its profile is prepared. Nothing for an AI Workspace; one
         of the user's protected profiles looks at its folder again (ProfileTarget)."""
@@ -276,11 +378,14 @@ class Workspace:
         return getattr(self.engine, "vendor", None) == "Nulavio"
 
     def stop(self) -> None:
-        """The end of this workspace: its engine stops, a start in progress gives up (#864), and a disposable
-        workspace's folder goes. It starts no engine afterwards."""
+        """The end of this workspace: its engine stops, a start in progress gives up (#864), the session's hold on it
+        goes (claim, #705), and a disposable workspace's folder goes. It starts no engine afterwards."""
         with self._engine_lock:
             self._closed = True
-        self.stop_engine()
+        try:
+            self.stop_engine()
+        finally:
+            self._let_go()  # only once the engine has exited: another session may then write its profile (#705)
         if self.disposable:
             shutil.rmtree(self.dir, ignore_errors=True)
 
@@ -463,6 +568,10 @@ class ProfileTarget(Workspace):
             self._check_volume(self.vault_box)
         if Profile(name=self.label, path=self.profile_dir).running_pid():
             raise TargetError("profile-in-use", self.label)
+
+    def claim(self) -> None:
+        """Nothing: the engine's own profile lock and check() keep a second engine out of one of the user's profiles,
+        and no file of the Bridge's goes into it (#705)."""
 
     def _check_volume(self, box) -> None:
         """A protected profile is open only with its gocryptfs volume at its folder P, by the mount table's type field
