@@ -665,24 +665,34 @@ class ProfileTarget(Workspace):
         """The lines of prefs.js that set one of TEMPORARY_PREFS; every other line stays as the engine wrote it.
 
         Under prefs_js_lock, which `nulavio run` holds while it appends to prefs.js: what it wrote meanwhile stays.
-        A prefs.js that cannot be read or replaced, or a lock still held after PREFS_WAIT, leaves the file as it is:
-        the next agent session clears it (R36), and this one starts or ends all the same (review 2 of #826)."""
+        And under the engine's own lock on the profile from the look at its engine to the replace (profile.engine_lock,
+        #842): an engine started meanwhile from outside the Bridge (the browser run directly, its profile menu) cannot
+        open the profile, so it neither loads the old file nor saves over the new one; one that took it first is
+        found, and the file is left to it. A prefs.js that cannot be read or replaced, or a lock still held after
+        PREFS_WAIT, leaves the file as it is: the next agent session clears it (R36), and this one starts or ends all
+        the same (review 2 of #826)."""
         prefs_js = self.profile_dir / "prefs.js"
         try:
             with profile.prefs_js_lock(self.profile_dir, wait=self.PREFS_WAIT):
-                if profile.Profile(name=self.label, path=self.profile_dir).running_pid():
+                target = profile.Profile(name=self.label, path=self.profile_dir)
+                if target.running_pid():
                     return  # opened again meanwhile: that engine owns prefs.js now, and the next agent session clears it
-                try:
-                    data = paths.read_private_file(prefs_js)
-                except paths.UnsafePathError:
-                    return  # a link or a file not the user's: never followed or replaced (I9)
-                lines = data.splitlines(keepends=True)
-                kept = [line for line in lines if not _sets_temporary(line)]
-                if len(kept) != len(lines):
+                with profile.engine_lock(self.profile_dir, self.label) as engine_locked:
+                    try:
+                        data = paths.read_private_file(prefs_js)
+                    except paths.UnsafePathError:
+                        return  # a link or a file not the user's: never followed or replaced (I9)
+                    lines = data.splitlines(keepends=True)
+                    kept = [line for line in lines if not _sets_temporary(line)]
+                    if len(kept) == len(lines):
+                        return
+                    if not engine_locked and target.running_pid():
+                        return  # no engine lock here (engine_lock): looked at again right before the replace
                     paths.write_private_file(prefs_js, b"".join(kept))
-        except OSError:
+        except (OSError, profile.ProfileInUse):
             # None (FileNotFoundError); one that cannot even be opened (another user's) or replaced (an immutable
-            # file); or the lock held too long (profile.PrefsJsBusy).
+            # file); the lock held too long (profile.PrefsJsBusy); or an engine that took the profile's own lock
+            # between the look and the lock (ProfileInUse, #842): that engine owns prefs.js now.
             return
 
     def start(self, timeout: float = 60.0) -> Bidi:

@@ -958,7 +958,11 @@ def prepare_for_launch(profile: Profile, context: dict[str, str]) -> list[str]:
     were newly written into prefs.js.
     """
     with _profile_write_lock(profile):
-        return _prepare_locked(profile, context)
+        profile.require_not_running()
+        # From that look until the profile is prepared, the engine's own lock keeps out an engine started meanwhile by
+        # anything but this launcher, which would load prefs.js before it is replaced or save over it (#842).
+        with engine_lock(profile.path, profile.name) as engine_locked:
+            return _prepare_locked(profile, context, engine_locked)
 
 
 @contextlib.contextmanager
@@ -973,8 +977,7 @@ def _profile_write_lock(profile: Profile):
         ) from None
 
 
-def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
-    profile.require_not_running()
+def _prepare_locked(profile: Profile, context: dict[str, str], engine_locked: bool) -> list[str]:
     _remove_killed_bridge_marks(profile)
     settings = profile.load_settings()
     previous = settings.pop("pending_seed_write", None)
@@ -1023,7 +1026,7 @@ def _prepare_locked(profile: Profile, context: dict[str, str]) -> list[str]:
         except OSError:
             staged.unlink()
             raise
-        _append_locked(profile, profile.path / "prefs.js", to_write, staged)
+        _append_locked(profile, profile.path / "prefs.js", to_write, staged, engine_locked=engine_locked)
     settings.update(completed)
     settings["pending_prefs"] = {}
 
@@ -1076,10 +1079,58 @@ def prefs_js_lock(profile_dir: Path, *, wait: float | None = None):
         os.close(fd)  # releases the lock
 
 
-def _append_locked(profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]], staged: Path) -> None:
-    # Checked again under the lock, which may have been waited for behind the AI Bridge: a profile an engine
-    # opened meanwhile is that engine's (review 2 of #826).
-    profile.require_not_running()
+@contextlib.contextmanager
+def engine_lock(profile_dir: Path, name: str):
+    """The engine's own lock on a profile, held by the launcher while it reads and then replaces the profile's prefs.js
+    (#842): a write lock over the whole of its `.parentlock`, the lock an engine must take before it opens the profile
+    (nsProfileLock::LockWithFcntl, F_SETLK, before its `+` lock link and before it reads prefs.js). An engine started
+    meanwhile, from anywhere (the packaged browser run directly, the engine's own profile menu), fails to take it and
+    does not open the profile, so it neither loads the file the launcher is about to replace nor saves over it.
+
+    Taken after the caller's own look (`running_pid`) and under prefs_js_lock, as an open-file-description lock: it
+    conflicts with the engine's POSIX lock, and it is not let go when this process closes another handle on that file
+    (`parentlock_holder` does, and a POSIX lock would go with it). Never waited for: an engine that holds it has the
+    profile, and ProfileInUse is raised, so nothing is changed. No `.parentlock` (no engine has opened the profile
+    yet: the launcher adds no file of the engine's, which `running_pid` would then read as a free lock), one that is
+    not a regular file of this user's, one that has another name too (a hard link from another profile, whose engine
+    it would keep out), or a file system that does not lock gives False and no lock: the caller then looks again
+    right before it replaces the file, as before, which narrows the gap and does not close it. Yields True while the
+    lock is held; it goes when the block ends."""
+    held: int | None
+    try:
+        held = os.open(
+            Path(profile_dir) / ".parentlock", os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+        )
+    except OSError:
+        held = None  # none, a link, a FIFO with no reader, one this user cannot write: no lock
+    if held is not None:
+        try:
+            status = os.fstat(held)
+            if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid() or status.st_nlink != 1:
+                raise OSError(errno.EINVAL, "not the profile's own lock file")
+            # struct flock as parentlock_holder packs it; an open-file-description lock names no process (l_pid 0).
+            lock = struct.pack("hhqqi", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b"\0")
+            fcntl.fcntl(held, getattr(fcntl, "F_OFD_SETLK", -1), lock)
+        except OSError as exc:
+            os.close(held)
+            held = None
+            if exc.errno in (errno.EAGAIN, errno.EACCES):  # F_OFD_SETLK: another holds a lock on it
+                raise ProfileInUse(f"profile '{name}' is open; close Nulavio first") from None
+    try:
+        yield held is not None
+    finally:
+        if held is not None:
+            os.close(held)  # lets the lock go
+
+
+def _append_locked(
+    profile: Profile, target: Path, items: list[tuple[str, prefs.PrefValue]], staged: Path, *, engine_locked: bool
+) -> None:
+    # Without the engine's lock (engine_lock gave False), checked again under prefs_js_lock, which may have been
+    # waited for behind the AI Bridge: a profile an engine opened meanwhile is that engine's (review 2 of #826). With
+    # it, no engine can have opened the profile since the caller's look (#842).
+    if not engine_locked:
+        profile.require_not_running()
     text = _appended_text(_read_prefs_js(target), items)
     paths.write_private_file(target, text, via=staged)
 
@@ -1151,9 +1202,9 @@ def _process_exists(pid: int) -> bool:
 def _remove_killed_bridge_marks(profile: Profile) -> None:
     """What a bridge killed while it drove this profile left in its prefs.js (without_killed_bridge_marks), taken out
     before the launch's audit, so the next `nulavio run` starts the profile without --allow-weakened (#827). Under
-    prefs_js_lock, which the AI Bridge's own clean-up takes too, with the profile not running: no engine writes
-    prefs.js meanwhile. A prefs.js that is a link or another user's file, or one that cannot be read or replaced, is
-    left as it is (I9), and the Guard refuses the start as before."""
+    prefs_js_lock, which the AI Bridge's own clean-up takes too, and the engine's own lock (engine_lock, #842), with
+    the profile not running: no engine writes prefs.js meanwhile. A prefs.js that is a link or another user's file, or
+    one that cannot be read or replaced, is left as it is (I9), and the Guard refuses the start as before."""
     target = profile.path / "prefs.js"
     try:
         data = paths.read_private_file(target)
