@@ -145,10 +145,11 @@ async function readFilter(newer = false) {
     eventReading = null;
   }
   if (read < filterShown) {
-    // Dropped before any line was shown: wait for the one the newest event's reading shows, for as long as
-    // filterSettled() waits for it (FILTER_WAIT), then go on without it; that reading still shows it when it ends
-    // (#1422). Once a line is shown there is nothing to wait for.
-    const unread = !document.querySelector('[data-status="filter"]').dataset.level;
+    // The page's own reading, dropped before any line was shown: wait for the one the newest event's reading shows,
+    // for as long as filterSettled() waits for it (FILTER_WAIT), then go on without it; that reading still shows it
+    // when it ends (#1422). Nobody waits for an event's dropped reading, so it starts no bound: one it started would
+    // count from its own drop and end the page's wait early. Once a line is shown there is nothing to wait for.
+    const unread = !newer && !document.querySelector('[data-status="filter"]').dataset.level;
     return unread ? Promise.race([firstLine, filterSettled()]) : firstLine;
   }
   filterShown = read;
