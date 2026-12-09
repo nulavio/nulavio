@@ -222,6 +222,33 @@ const engineLock = await import(new URL("../modules/NulavioEngineLock.sys.mjs", 
 
 const modules = {
   "resource://builtin-addons/nulavio-shell/modules/NulavioEngineLock.sys.mjs": engineLock,
+  // readlink(2) from the C library through js-ctypes, as NulavioEngineLock declares it (#1448): /proc/<pid>/exe's
+  // text. A ssize_t comes back as a ctypes.Int64, which reads as a number through its text.
+  "resource://gre/modules/ctypes.sys.mjs": {
+    ctypes: {
+      default_abi: "default_abi",
+      ssize_t: "ssize_t",
+      size_t: "size_t",
+      char: { ptr: "char.ptr" },
+      open(name) {
+        if (name !== "a.out") {
+          throw new Error(`no stand-in for the library ${name}`);
+        }
+        return {
+          declare(symbol, ...types) {
+            if (symbol !== "readlink" || types.join() !== "default_abi,ssize_t,char.ptr,char.ptr,size_t") {
+              throw new Error(`no stand-in for ${symbol}(${types})`);
+            }
+            return (path, buffer, size) => {
+              const text = new TextEncoder().encode(proc(path).held.exe);
+              new Uint8Array(buffer).set(text.subarray(0, size));
+              return { toString: () => String(Math.min(text.length, size)) };
+            };
+          },
+        };
+      },
+    },
+  },
   "resource://builtin-addons/nulavio-shell/modules/NulavioVault.sys.mjs": {
     helper: async request => {
       state.helper.push(request.op);
@@ -628,6 +655,10 @@ async function launch({
         }
       }
       if (engine === "title_file") {
+        // The file, and the folders on the way to it (#1448: the title is looked up one entry at a time).
+        for (const folder of ["/usr", "/usr/lib64", "/usr/lib64/nulavio"]) {
+          state.files.set(folder, "folder");
+        }
         state.files.set(TITLE, "file");
       }
     }

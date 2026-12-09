@@ -31,6 +31,7 @@ import stat
 import struct
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -95,18 +96,28 @@ def _executable_path(pid: int) -> str:
     """The path of process `pid`'s executable, from /proc/<pid>/exe's target. " (deleted)" ends it when the executable
     was replaced (a package update) while the process ran, and is taken off, unless the file of that literal name is
     the process's executable (compared as files): an executable whose own name ends so. A file of that name beside a
-    replaced executable is not (#1074 review)."""
+    replaced executable is not (#1074 review).
+
+    Reading the link looks nowhere else, but comparing the files looks at the executable's own file system, which may
+    be a network mount whose server no longer answers (#1448): that comparison is a bounded look (`_bounded_look`),
+    and one that is not done in time raises TimeoutError, an OSError, so the process is kept for the engine."""
     exe = f"/proc/{pid}/exe"
     target = os.readlink(exe)
     if target.endswith(_DELETED):
-        try:
-            literal, running = os.stat(target), os.stat(exe)
-            if (literal.st_dev, literal.st_ino) == (running.st_dev, running.st_ino):
-                return target
-        except OSError:
-            pass
-        return target.removesuffix(_DELETED)
+        same = _bounded_look(lambda: _same_file(target, exe))
+        if same is None:
+            raise TimeoutError(f"the executable of {pid} did not answer")
+        return target if same else target.removesuffix(_DELETED)
     return target
+
+
+def _same_file(literal: str, exe: str) -> bool:
+    """Whether the file at `literal` is the one `exe` leads to (/proc/<pid>/exe); not when either cannot be read."""
+    try:
+        there, running = os.stat(literal), os.stat(exe)
+    except OSError:
+        return False
+    return (there.st_dev, there.st_ino) == (running.st_dev, running.st_ino)
 
 
 def _engine_child(argv: list[str], exe: str, pid: int) -> bool:
@@ -117,15 +128,19 @@ def _engine_child(argv: list[str], exe: str, pid: int) -> bool:
     with `exe`, the process's executable, and " -contentproc ": an engine run by another path (relative, removed, in a
     folder whose name holds " -contentproc ") is not one (#1074 review). The title alone is not enough: an engine run
     with no argument by a file of that very name, removed since, shows the same one string. A fork server's child was
-    forked and never ran exec (`_forked_without_exec`); an engine that holds a lock ran it (#1074 review, round 3)."""
+    forked and never ran exec (`_forked_without_exec`); an engine that holds a lock ran it (#1074 review, round 3).
+
+    Whether the title is a file is looked up in the executable's folder, which may be on a network mount whose server
+    no longer answers (#1448): that is a bounded look (`_bounded_look`), and one that is not done in time is not a
+    child, so the process is kept for the engine."""
     if len(argv) > 1 and argv[1] == "-contentproc":
         return True
     title = argv[0]
     return (
         f"{title} ".startswith(f"{exe} -contentproc ")
         and not any(argv[1:])
-        and not os.path.lexists(title)
         and _forked_without_exec(pid)
+        and _bounded_look(lambda: not os.path.lexists(title)) is True
     )
 
 
@@ -175,38 +190,46 @@ def _another_profiles_engine(argv: list[str], profile_dir: Path, pid: int, start
     less certain (no profile named, a relative path, one that cannot be
     read, a lock that names another process or is older than it, a time that cannot be read) is not.
 
-    That folder is looked at in a thread of its own, for at most `ANOTHER_FOLDER_SECONDS` (#1086): on a network mount
-    whose server no longer answers (NFS `hard`, SSHFS), opening or reading it does not return, and the command (`vault
-    status`, with the protection's lock held) would wait as long. A look that does not end in time is not this process
-    either, the safe side; it is left to end by itself, and while it has not, the next look is not started and is not
-    this process at once, so one process never has more than one such thread."""
+    That folder is looked at in a thread of its own, for at most `LOOK_SECONDS` (`_bounded_look`, #1086): on a network
+    mount whose server no longer answers (NFS `hard`, SSHFS), opening or reading it does not return, and the command
+    (`vault status`, with the protection's lock held) would wait as long. A look that does not end in time is not this
+    process either, the safe side."""
     named = _profile_argument(argv)
     if not named or not os.path.isabs(named):
         return False
-    global _another_folder_look
-    with _another_folder_guard:
-        if _another_folder_look is not None and _another_folder_look.is_alive():
-            return False  # an earlier look still waits on a folder that does not answer
+    return _bounded_look(lambda: _another_profiles_folder(named, profile_dir, pid, started)) is True
+
+
+def _bounded_look(look: Callable[[], bool]) -> bool | None:
+    """What `look` answers, run in a thread of its own for at most `LOOK_SECONDS`; None when it does not end in time.
+
+    The looks at files that reading an engine's lock makes beyond /proc (another profile's folder, #1086; the
+    executable's file and a fork server's child's title, #1448) may be on a network mount whose server no longer
+    answers (NFS `hard`, SSHFS), where they do not return, and the command (`vault status`, with the protection's lock
+    held) would wait as long. Each caller reads None as the safe side: the process is kept for the engine. A look that
+    did not end is left to end by itself, and while it has not, the next one is not started and is None at once, so a
+    process never has more than one such thread. None too when no thread can be started (a limit on threads)."""
+    global _pending_look
+    with _look_guard:
+        if _pending_look is not None and _pending_look.is_alive():
+            return None  # an earlier look still waits on a file system that does not answer
         answer: list[bool] = []
-        look = threading.Thread(
-            target=lambda: answer.append(_another_profiles_folder(named, profile_dir, pid, started)),
-            name="another-profile-folder",
-            daemon=True,  # never holds the command's exit
-        )
+        # A daemon: it never holds the command's exit.
+        thread = threading.Thread(target=lambda: answer.append(look()), name="bounded-look", daemon=True)
         try:
-            look.start()
+            thread.start()
         except RuntimeError:
-            return False  # no thread could be started (a limit on threads): not looked at
-        _another_folder_look = look
-    look.join(ANOTHER_FOLDER_SECONDS)
-    return bool(answer) and answer[0]
+            return None  # not looked at
+        _pending_look = thread
+    thread.join(LOOK_SECONDS)
+    return answer[0] if answer else None
 
 
-# How long `_another_profiles_engine` waits for its look at another profile's folder (#1086): a local folder answers in
-# well under a millisecond, a network mount that answers in a few.
-ANOTHER_FOLDER_SECONDS = 2.0
-_another_folder_guard = threading.Lock()
-_another_folder_look: threading.Thread | None = None
+# How long `_bounded_look` waits (#1086): a local file system answers in well under a millisecond, a network mount
+# that answers in a few.
+LOOK_SECONDS = 2.0
+_look_guard = threading.Lock()
+_pending_look: threading.Thread | None = None
 
 
 def _another_profiles_folder(named: str, profile_dir: Path, pid: int, started: float) -> bool:

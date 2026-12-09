@@ -311,6 +311,31 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
                 )
                 self.assertEqual(case["started"], [WINDOW_STARTED], case)
 
+    def test_an_engine_program_on_a_mount_that_does_not_answer_is_not_looked_at(self):
+        """#1448: two more looks went beyond /proc, at the engine program's own file system: nsIFile's `target` on
+        /proc/<pid>/exe also looks at the file it leads to, and a fork server's child's title, which starts with the
+        executable's path, was looked up as a file. For a program installed on a network mount whose server no longer
+        answers, neither returns, on the main thread. The executable's path is read now from the link's text alone,
+        and the title is looked up only as another profile's folder is (#1086): a child of a program on the hung mount,
+        on a network mount that answers, or with a mount table that cannot be read is kept for the engine, with no look
+        at that mount. Another profile's engine run from the hung mount, whose own folder is local, is still told
+        apart, and the staged profile is settled."""
+        for name in (
+            "staged_plain_content_on_hung_mount",
+            "staged_plain_content_on_network_mount",
+            "staged_plain_content_no_table",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case.get("hungLooks", []), [], case)
+                self.assert_nothing_started(case)
+                self.assertEqual((case["helper"], case["staged"], case["unlockPages"]), ([], True, 0), case)
+                self.assertEqual(case["logged"], ["Nulavio profiles: interrupted protection migrating"], case)
+        case = self.cases["staged_plain_other_profile_engine_on_hung_mount"]
+        self.assertEqual(case["hungLooks"], [], case)
+        self.assertEqual((case["helper"], case["staged"], case["launched"], case["logged"]), (["status"], False, 0, []), case)
+        self.assertEqual(case["started"], [WINDOW_STARTED], case)
+
 
 @requires_node
 class SwitchToTest(unittest.TestCase):
