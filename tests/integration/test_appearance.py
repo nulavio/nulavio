@@ -424,13 +424,8 @@ class AppearanceTest(unittest.TestCase):
         self.assertIn("blur", on["blur"])
         self.shoot("newtab-ambience")
         main = self.m.send("WebDriver:GetWindowHandle")["value"]
-        handles = set(self.m.window_handles())
-        self.m.chrome("OpenBrowserWindow({private: true});")
-        self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - handles, 20))
-        private = (set(self.m.window_handles()) - handles).pop()
-        self.m.switch_to(private)
+        harness.open_private_window(self.m)
         try:
-            harness.wait_until(lambda: self.m.current_url() == "about:privatebrowsing", 20)
             self.m.navigate(self.base + "newtab/newtab.html")
             loaded = "return document.readyState === 'complete' && Boolean(document.querySelector('.card'));"
             self.assertTrue(harness.wait_until(lambda: self.m.execute(loaded), 20))

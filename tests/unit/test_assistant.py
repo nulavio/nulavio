@@ -2121,6 +2121,100 @@ await release();
 out.otherTabReads = reads;
 out.otherTabOffered = $("include-page").textContent;
 
+// #835, order 1: a page item is drawn, and "Resumir" is cancelled by a mode change while the page is read. The browser
+// stores the new page, which replaces the one drawn (one page per message), and the panel removes the new one: the
+// panel then draws what the browser keeps, and a Send names no item the browser no longer has.
+const sendable = (sent, kept) => sent.every(chipId => kept.includes(chipId));
+selected = tab;
+kept = [];
+$("allow-profile").fire("click");
+await idle();
+$("include-page").fire("click");
+await idle();
+out.cancelledPageBefore = shown();
+holdInclude = true;
+$("summarize").fire("click");
+await idle();
+$("ask").fire("change", { target: { name: "mode" } }); // while the page is read
+holdInclude = false;
+includeHeld.splice(0).forEach(answer => answer()); // the browser stores it, in place of the page drawn
+await idle();
+out.cancelledPageKept = kept.map(c => c.chipId);
+out.cancelledPageShown = shown();
+let keptAtSend = kept.map(c => c.chipId);
+await send("Pergunta 25b");
+out.cancelledPageSent = starts.at(-1).chips;
+out.cancelledPageSendable = sendable(out.cancelledPageSent, keptAtSend);
+await finish();
+// The same when two Includes end in reverse order: the newer one is drawn, then the older one's store replaces it in
+// the browser and the panel removes the older one.
+holdInclude = true;
+$("include-page").fire("click");
+await idle();
+$("include-page").fire("click");
+await idle();
+includeHeld.pop()(); // the newer one ends first
+await idle();
+out.reverseIncludeDrawn = shown();
+holdInclude = false;
+includeHeld.splice(0).forEach(answer => answer()); // then the older one
+await idle();
+out.reverseIncludeKept = kept.map(c => c.chipId);
+out.reverseIncludeShown = shown();
+keptAtSend = kept.map(c => c.chipId);
+await send("Pergunta 25c");
+out.reverseIncludeSent = starts.at(-1).chips;
+out.reverseIncludeSendable = sendable(out.reverseIncludeSent, keptAtSend);
+await finish();
+// #835, order 2: an item of tab 1 is drawn. Two deliveries that change no item start their checks: the older one reads
+// tab 2, the newer one tab 1 after the person came back, before either tab event reaches the panel. The newer reply
+// comes first and draws nothing new; the older one, read before it, is read again instead of dropping the item.
+kept = [item("c33", "Trigésima terceira")];
+$("allow-profile").fire("click");
+await idle();
+out.olderCheckBefore = shown();
+let removedBefore = removed.length;
+hold = true;
+selected = otherTab;
+offer = { focus: true, chipId: null };
+await emit({ type: "offer", items: false });
+selected = tab;
+offer = { focus: true, chipId: null };
+await emit({ type: "offer", items: false });
+held.pop()(); // the newer check: tab 1, the items as drawn
+await idle();
+held.shift()(); // the older one, which read tab 2
+await idle();
+await release();
+out.olderCheckShown = shown();
+out.olderCheckRemoved = removed.slice(removedBefore);
+out.olderCheckDrift = $("drift").hidden ? null : $("drift-text").textContent;
+await send("Pergunta 25d");
+out.olderCheckSent = starts.at(-1).chips;
+await finish();
+// The same with a tab event's check: it reads tab 2, then a delivery reads tab 1 after the person came back, and the
+// delivery's reply comes first. The tab event's reply, read before it, does not drop the item (the event of the
+// return to tab 1 has not reached the panel yet).
+kept = [item("c34", "Trigésima quarta")];
+$("allow-profile").fire("click");
+await idle();
+removedBefore = removed.length;
+holdPage = true;
+selected = otherTab;
+activated.forEach(listener => listener({ tabId: otherTab.tabId, windowId: 1 }));
+await idle();
+holdPage = false;
+selected = tab;
+offer = { focus: true, chipId: null };
+await emit({ type: "offer", items: false }); // its check reads tab 1 and is drawn
+pageHeld.splice(0).forEach(answer => answer()); // the tab event's reply, read on tab 2
+await idle();
+out.olderEventShown = shown();
+out.olderEventRemoved = removed.slice(removedBefore);
+await send("Pergunta 25e");
+out.olderEventSent = starts.at(-1).chips;
+await finish();
+
 // #816: another tab is selected while the panel shows an item, and Send is pressed before the panel's check of the
 // selected tab comes back. Send waits for that check, so the item leaves first and the question goes without it; a
 // second press meanwhile starts nothing more.
@@ -3137,6 +3231,35 @@ class PanelChipsTest(unittest.TestCase):
         # Another tab read by one of them: the other is read again and the panel offers the tab selected now.
         self.assertEqual(out["otherTabReads"], 3)
         self.assertIn("assistantIncludePage|Outra", out["otherTabOffered"])
+
+    def test_a_cancelled_include_leaves_the_panel_drawing_what_the_browser_keeps(self):
+        out = self._run()  # #835, order 1: storing it replaced the page drawn, in the browser
+        self.assertEqual(len(out["cancelledPageBefore"]), 1)
+        self.assertEqual(out["cancelledPageKept"], [])
+        self.assertEqual(out["cancelledPageShown"], out["cancelledPageKept"])
+        self.assertTrue(out["cancelledPageSendable"], out["cancelledPageSent"])  # not refused with page-changed
+        self.assertEqual(out["cancelledPageSent"], [])
+
+    def test_two_includes_that_end_in_reverse_order_leave_the_panel_drawing_what_the_browser_keeps(self):
+        out = self._run()  # #835, order 1
+        self.assertEqual(len(out["reverseIncludeDrawn"]), 1)
+        self.assertEqual(out["reverseIncludeShown"], out["reverseIncludeKept"])
+        self.assertTrue(out["reverseIncludeSendable"], out["reverseIncludeSent"])
+        self.assertEqual(out["reverseIncludeSent"], out["reverseIncludeShown"])
+
+    def test_an_older_check_does_not_drop_an_item_a_newer_check_kept(self):
+        out = self._run()  # #835, order 2
+        self.assertEqual(out["olderCheckBefore"], ["c33"])
+        self.assertEqual(out["olderCheckShown"], ["c33"])
+        self.assertEqual(out["olderCheckRemoved"], [])
+        self.assertIsNone(out["olderCheckDrift"])  # no "era de outra aba" notice
+        self.assertEqual(out["olderCheckSent"], ["c33"])  # the person is on tab 1: the item goes
+
+    def test_an_older_tab_event_check_does_not_drop_an_item_a_newer_check_kept(self):
+        out = self._run()  # #835, order 2, with a tab event's check as the older one
+        self.assertEqual(out["olderEventShown"], ["c34"])
+        self.assertEqual(out["olderEventRemoved"], [])
+        self.assertEqual(out["olderEventSent"], ["c34"])
 
     def test_a_send_waits_for_the_check_of_a_tab_selected_meanwhile(self):
         out = self._run()  # #816: another tab selected, Send pressed before the panel's check of it comes back

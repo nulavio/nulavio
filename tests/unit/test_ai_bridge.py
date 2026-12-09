@@ -1358,6 +1358,7 @@ class AuditTest(Home):
         agent, _ = registry.add(f"forms-{level}-{len(registry.load()['agents'])}", "other", level)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = level != "autonomous"  # its documents got the guard when the engine started
         steps, answers = [], list(held)
         engine = mock.Mock()
@@ -1607,6 +1608,7 @@ class AuditTest(Home):
         agent, _ = registry.add(f"page-{len(registry.load()['agents'])}", "other", "assisted", domains=domains)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = True
         page = mock.Mock(url="https://example.org/cart", realm="realm-1", held=0, sent=[], dropped=[], fails=None)
         page.click = page.landed = lambda: None
@@ -2045,6 +2047,7 @@ class AuditTest(Home):
             registry.grant(agent["id"], name, mode)
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge.elements["t1"] = {"e1": "shared-1"}
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         bridge._forms_ever = level != "autonomous"
         done, page = [], {"held": held}
         engine = mock.Mock()
@@ -2236,6 +2239,64 @@ class AuditTest(Home):
                 ), text)  # fmt: skip
                 self.assertNotIn("no tab", text)
                 self.assertEqual((done.count("drop"), page["held"]), (1, 1))  # tried once; the stand-in kept it
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "denied")
+
+    def test_a_held_forms_drop_starts_no_engine_for_a_tab_its_owner_no_longer_holds(self):
+        # #1414, left by #1385: the drop of a held form after submit_forms was refused looked the tab up again
+        # (bidi(tab), _owner). With the tab no longer in the owner's list and no engine running (the AI Workspace's
+        # engine ended, _stop_workspace_engine), that lookup started an AI Workspace engine, only to find no tab in it.
+        # The drop is skipped then: no engine starts, and the refusal is the same.
+        cases = (
+            ("click", "restricted", {}),
+            ("type", "restricted", {"text": "abc"}),
+            ("upload", "assisted", {"file": "report.txt"}),
+        )
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "report.txt").write_text("artificial")
+        owner_lookup = tools.Bridge._owner  # the real one, which bidi(tab) begins with: upload's harness stands in for it
+        for tool, level, extra in cases:
+            with self.subTest(tool=tool):
+                approver = Approve("session")
+                bridge, done, page = self.element_page(level, approver, self.FIELD, held=1,
+                                                       grants=(("submit_forms", "block"),))  # fmt: skip
+                del bridge.owner["t1"]  # the owner no longer holds the tab
+                # Its engine is not running (upload reads the workspace's own setting): a lookup would start it. With no
+                # workspace kept, it would make one first (workspace_factory) and start that one's engine.
+                bridge.workspace = workspace = mock.Mock(uploads=True, bidi=None)
+                workspace.start.return_value.command.return_value = {"contexts": []}
+                bridge.workspace_factory = factory = mock.Mock()
+                factory.return_value.start.return_value.command.return_value = {"contexts": []}
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def drop_looks_the_tab_up(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, done=done):
+                    if fn != tools.FORMS_DROP_FN:
+                        return real(bridge_, tab, realms, fn, cancel_, until=until)
+                    done.append("drop")
+                    try:
+                        owner_lookup(bridge_, tab)  # what bidi(tab) does first, as _in_sandbox calls it
+                    except tools.ToolError as gone:
+                        raise tools._GoneMidway(gone, []) from None
+                    self.fail("the tab was found")
+
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(tools.Bridge, "_in_realms", drop_looks_the_tab_up),
+                ):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra})
+                workspace.start.assert_not_called()
+                factory.assert_not_called()
+                self.assert_refused_before_asking(result, approver, bridge, done, "submit_forms", "grant",
+                                                  "https://example.org")  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    " An earlier action was done; the form the page then tried to send was not sent."
+                ), text)  # fmt: skip
+                self.assertNotIn("no tab", text)
+                self.assertEqual((done.count("drop"), page["held"]), (0, 1))
                 entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
                 self.assertEqual(entry["outcome"], "denied")
 
@@ -9111,6 +9172,7 @@ class FormsDropWhenCancelledTest(Home):
         bridge = tools.Bridge(agent["id"], "s-1", approver=approver)
         bridge._cancel = cancel
         bridge._forms_ever = True
+        bridge.owner["t1"] = ""  # what the tab's lookup (bidi(tab), _owner) records: the stand-in for bidi does not
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         for name, how in (
@@ -9132,6 +9194,46 @@ class FormsDropWhenCancelledTest(Home):
         with self.assertRaises(bidi_mod.Cancelled):
             bridge._in_realms("t1", ["realm-1"], tools.FORMS_SEND_FN, cancel)
         self.assertEqual(len(connection.ws.sent), 1)
+
+
+class FormsDropOfATabGoneTest(Home):
+    """#1414, left by #1367: a form refused after an action (a navigation, a click) is dropped in the tab, and that drop
+    looked the tab up again (bidi(tab), _owner). When the AI Workspace's engine ended while the person was asked, the
+    tab is no longer in the owner's list, and that lookup started a new engine, only to find no tab in it. The drop
+    is skipped then: no engine starts, and the refusal says what it said."""
+
+    CART = "https://example.org/cart"
+
+    def test_the_drop_starts_no_engine_and_the_refusal_is_the_same(self):
+        for what, let_go in (("The navigation", False), ("The navigation", True), ("The click", False)):
+            with self.subTest(what=what, let_go=let_go):
+                agent, _ = registry.add(f"forms-gone-{len(registry.load()['agents'])}", "other", "assisted")
+                bridge = tools.Bridge(agent["id"], "s-1", approver=registry.Approver())
+                bridge._forms_ever = True
+                bridge.owner["t1"] = ""  # what the tab's lookup recorded before the question
+                bridge.workspace = mock.Mock()  # its engine runs
+                bridge.workspace_factory = factory = mock.Mock()
+                factory.return_value.start.return_value.command.return_value = {"contexts": []}
+
+                def engine_ends(bridge=bridge):  # while the person is asked (close() after a stop that was turned off again)
+                    bridge.owner.clear()
+                    bridge.elements.clear()
+                    bridge.workspace = None  # a lookup would make another AI Workspace and start its engine
+
+                approver = Approve("deny", meanwhile=engine_ends)
+                bridge.approver = approver
+                with (
+                    mock.patch.object(tools.Bridge, "_url_of", return_value=self.CART),
+                    mock.patch.object(tools.Bridge, "_forms_where", return_value=["realm-1"]),
+                    self.assertRaises(tools.Denied) as caught,
+                ):
+                    bridge._forms_settle("t1", self.CART, what, [], threading.Event(), let_go=let_go)
+                factory.assert_not_called()
+                factory.return_value.start.assert_not_called()
+                self.assertEqual(approver.asked, [("submit_forms", "https://example.org")])
+                page = "the page it led to" if let_go else "the page"
+                self.assertEqual(caught.exception.detail,
+                                 f"{tools._done(what, let_go)}; the form {page} then tried to send was not sent.")  # fmt: skip
 
 
 class WebSocketTest(unittest.TestCase):
