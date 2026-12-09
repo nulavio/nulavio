@@ -912,7 +912,7 @@ class VaultOtherPagesErrorsTest(unittest.TestCase):
         unlock = (SHELL / "vault" / "unlock.js").read_text(encoding="utf-8")
         start = unlock.index("const open = () =>")
         handler = unlock[start : unlock.index(";\n", start)]
-        self.assertIn("browser.nulavioProfiles.switchTo(profileId)", handler)
+        self.assertIn("browser.nulavioProfiles.switchTo(profileId, profilePath)", handler)  # bound to it (#1169)
         self.assertIn('async function showFailure(e, state = "error")', unlock)
         self.assertIn('setState(state, errorText(e), "error", e)', unlock)
         refused = r"e => showFailure\(e\)"
@@ -2394,6 +2394,84 @@ class VaultUnlockRefusedAfterUnlockTest(unittest.TestCase):
                 self.assertIn("$PROFILE$", entry["message"])
                 self.assertNotEqual(entry["message"], locale(name)["vaultUnlockedNotOpened"]["message"])
                 self.assertNotIn("placeholders", locale(name)["vaultReadAgain"])
+
+
+@requires_node
+class VaultUnlockOpenButtonTest(unittest.TestCase):
+    """#1169: the unlock page the engine's menus open is bound to the directory whose lock they read, with no link too
+    (#1130), and its "Open" for a profile that reads as not locked switched by id alone, so a profile that got the id
+    between the page drawing and the click was started or brought forward. "Open" passes the directory now, switchTo()
+    refuses another profile with the id as "not-found" (tests/unit/test_routing_open_in.py runs the module), and the
+    page reads itself again and says the profile is gone, with nothing left to press. Run under Node on a stand-in
+    document (tests/lib/vault_unlock_page_driver.mjs)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = run_unlock_page_driver()["open_button"]
+
+    def test_open_passes_the_directory_the_page_is_bound_to(self):
+        for name in ("bound", "bound_gone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["before"], "vaultOpenProfile Cofre", case)
+                self.assertEqual(case["switched"], [[3, "/profiles/three"]], case)
+                self.assertEqual(case["statusArgs"][0], [3, "/profiles/three"], case)
+
+    def test_a_profile_that_got_the_id_since_is_shown_as_gone(self):
+        case = self.cases["bound_gone"]
+        self.assertEqual((case["status"], case["headline"], case["level"]), ("vaultGone", "vaultGoneHeadline", "error"), case)
+        self.assertEqual((case["alternatives"], case["forms"]), ([], []), case)
+        self.assertEqual(case["reads"], 2, case)  # read again, bound to the same directory
+        self.assertEqual(case["statusArgs"][1], [3, "/profiles/three"], case)
+
+    def test_a_page_with_no_directory_opens_by_id_as_before(self):
+        """Only while no read has named a directory: the stand-in's read here names none."""
+        case = self.cases["unbound"]
+        self.assertEqual(case["switched"], [[3, None]], case)
+        self.assertEqual(case["headline"], "vaultNotLockedHeadline Cofre", case)
+        self.assertEqual(case["alternatives"], ["vaultOpenProfile Cofre"], case)
+
+    def test_a_bare_id_binds_the_page_to_the_directory_its_first_read_found(self):
+        """#1169 review: the popup, Settings and a new profile open the page with a bare `p`. Its first `status` is asked
+        by id alone; the page then binds itself to the directory that read found, so "Open" passes it, and a profile that
+        got the id since is shown as gone, with nothing left to press."""
+        case = self.cases["first_read"]
+        self.assertEqual(case["statusArgs"], [[3, None]], case)
+        self.assertEqual(case["switched"], [[3, "/profiles/three"]], case)
+        case = self.cases["first_read_gone"]
+        self.assertEqual(case["statusArgs"], [[3, None], [3, "/profiles/three"]], case)
+        self.assertEqual(case["switched"], [[3, "/profiles/three"]], case)
+        self.assertEqual((case["status"], case["headline"], case["level"]), ("vaultGone", "vaultGoneHeadline", "error"), case)
+        self.assertEqual((case["alternatives"], case["forms"]), ([], []), case)
+
+
+@requires_node
+class VaultUnlockReplacedWhileUnlockingTest(unittest.TestCase):
+    """#1169 review: on a page opened with a bare `p`, a profile deleted and its id given to a new profile at another
+    directory while the helper unlocked (or the phone was asked) was refused by the Vault's window ("not-found"), and
+    the page read the new profile again by id alone: it showed it as not locked, said "That way of unlocking is no longer
+    there" (vaultMethodGone) and offered "Open" for it, which switched by id. Bound to the directory its first read
+    found, the page sends that directory with the unlock, the phone's start and its window, reads again with it, and says
+    the profile is gone, with nothing to press. Run under Node on a stand-in document."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = run_unlock_page_driver()["replaced_while_unlocking"]
+
+    def test_the_unlock_and_the_phone_carry_the_directory_first_read(self):
+        self.assertEqual(self.cases["typed"]["unlockArgs"], [[3, "password", "secret", None, "/profiles/three"]])
+        phone = self.cases["phone"]
+        self.assertEqual(phone["phoneStartArgs"], [[3, "unlock", {"path": "/profiles/three"}]], phone)
+        self.assertEqual(phone["phoneOpenArgs"], [[3, None, "/profiles/three"]], phone)
+
+    def test_the_page_says_the_profile_is_gone(self):
+        for name in ("typed", "phone"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual(case["statusArgs"], [[3, None], [3, "/profiles/three"]], case)
+                shown = (case["status"], case["headline"], case["level"])
+                self.assertEqual(shown, ("vaultGone", "vaultGoneHeadline", "error"), case)
+                self.assertEqual((case["alternatives"], case["forms"], case["switches"]), ([], [], 0), case)
 
 
 @requires_node
