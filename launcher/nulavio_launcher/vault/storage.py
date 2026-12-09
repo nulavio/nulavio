@@ -1531,8 +1531,31 @@ def _protection_volume(container: Container, *, strict: bool = False) -> bool:
     for the protection's (#1003); False with nothing there. Another file system at P, a second volume over the first,
     or a lone volume of another encrypted folder (its source is not P.vault/cipher, #801) refuses ("storage-failed"):
     see _undo. `strict` (_staged): a mount table that cannot be read raises its OSError instead of reading as nothing
-    at P."""
+    at P.
+
+    A link at P is never what a protection leaves (encrypt_existing() refuses one, #1068 review), and the mount table
+    names the folder it leads to, as _mounts_at_mountpoint() resolves P: a volume mounted there was taken for the
+    protection's own when its source was P.vault/cipher, and the undo unmounted it through the link (#1189). So P is
+    read with lstat before the table is: with a link there, nothing mounted where it leads is the protection's. With
+    anything mounted there, this refuses ("storage-failed"), as for another file system at P, which a lock request
+    and the watcher do not go on past: past "profile-folder-refused" they would unmount it through the link. With
+    nothing mounted there, False: the caller refuses the link itself ("profile-folder-refused", #1192) once the
+    engine's lock is read, as before. Only a link: a real mount at P (a folder, or a file bind-mounted there) is read
+    from the table as before. A P that cannot be looked up is read from the table as before too (ENOTCONN at the
+    protection's own volume whose daemon is gone, which the undo detaches); a link's own entry is in P's parent."""
+    try:
+        link = stat.S_ISLNK(os.lstat(container.mountpoint).st_mode)
+    except OSError:
+        link = False
     rows = container._mounts_at_mountpoint(strict_table=strict)
+    if link:
+        if rows:
+            raise StorageError(
+                "storage-failed",
+                "the profile's folder is a link to a folder where a file system is mounted: the interrupted protection is "
+                "not undone",
+            )
+        return False
     kinds = [kind for _mount, _parent, kind, _source in rows]
     if len(kinds) > 1 or any(kind != b"fuse.gocryptfs" for kind in kinds):
         raise StorageError(
@@ -1652,6 +1675,10 @@ def recover_interrupted(path: Path, *, removed: list | None = None) -> str | Non
     and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
     is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review), once the
     engine's lock is read: an engine on P is "in-use" first, as on main (round 3).
+
+    A link at P is never read as the protection's volume (#1189, _protection_volume): with anything mounted where it
+    leads, "storage-failed" where another file system at P is refused, so that no lock request goes on to unmount it
+    through the link; with nothing, the link is refused as above once the engine's lock is read.
     """
     path = Path(path)
     staging = path.with_name(path.name + ".plaintext-migrating")
