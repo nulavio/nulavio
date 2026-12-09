@@ -1892,7 +1892,9 @@ class Bridge:
                 # the call's cancel, so a refusal that came from a cancel (the question closed as the call was
                 # cancelled) still drops the forms, in every document counted. With the cancel, Bidi.command would no
                 # longer send it (#831); each document's drop still has its own time limit.
-                if not self._held():
+                # A tab its owner no longer holds is not looked up again: that lookup (bidi(tab), _owner) could start a
+                # new AI Workspace engine that does not hold it either (#1414).
+                if not self._held() and tab in self.owner:
                     # One that cannot be dropped stays held. A tab that is gone (bidi(tab)) took its forms with it,
                     # and its "no tab" does not take the place of the refusal (#1367).
                     with contextlib.suppress(ToolError):
@@ -2399,8 +2401,9 @@ class Bridge:
                 # A session ended meanwhile (a stop, a revocation, a new key) has no engine any more (_forms_settle).
                 # A call cancelled meanwhile sends nothing more to the page: the form stays for the next call.
                 # A tab that is gone (bidi(tab)) took its forms with it, and its "no tab" does not take the place of
-                # the refusal (#1385, as in _forms_settle, #1367).
-                if not self._held() and not cancel.is_set():
+                # the refusal (#1385, as in _forms_settle, #1367); one its owner no longer holds is not looked up again,
+                # which could start a new AI Workspace engine for nothing (#1414).
+                if not self._held() and not cancel.is_set() and tab in self.owner:
                     with contextlib.suppress(ToolError):
                         self._in_realms(tab, held, FORMS_DROP_FN, cancel)  # the documents counted, and no other
                 denied.detail = "An earlier action was done; the form the page then tried to send was not sent."
