@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import os
+import secrets
 import stat
 from pathlib import Path
 
@@ -185,9 +186,13 @@ def read_private_file(path: Path) -> bytes:
 
 def write_private_file(path: Path, data: str | bytes, *, via: Path | None = None) -> None:
     """Atomically replace path with a 0600 file. For a journaled write, consume the caller's empty
-    staging marker in the final rename. Leave it empty on failure, even on a full filesystem."""
+    staging marker in the final rename. Leave it empty on failure, even on a full filesystem.
+
+    The temporary file's name is random, not the PID: a writer killed before its rename leaves its file, and a later
+    process that got the same PID could not write here at all (#844). It is still opened with O_EXCL and O_NOFOLLOW,
+    so nothing already at that name, a link included, is written through."""
     path = Path(path)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp = path.with_name(f".{path.name}.tmp-{secrets.token_hex(8)}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp, flags, PRIVATE_FILE_MODE)
     try:
