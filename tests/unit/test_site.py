@@ -135,11 +135,15 @@ ON_ITS_OWN = re.compile(r"(?i)\b(on its own|by itself|sozinho)\b")
 # is a clause of its own: "Because there is no Nulavio server, the browser on its own contacts Mozilla." is
 # refused. The commas of "the browser, on its own," do not end it, so "Since the browser, on its own, contacts
 # no Nulavio server, nothing is collected." is accepted. The text up to that comma is the group that re.split keeps.
+# Every other join ends it before the comma: " - ", "so"/"então" or a second "because"/"pois" and the like, so
+# "Because the browser on its own contacts Mozilla since there is no Nulavio server, nothing is collected." is
+# refused (#1276); the leading word then stands alone and the join splits the rest as it would anywhere.
 _SUBORDINATE = r"\b(?:because|since|while|porque|pois|já que|uma vez que|visto que|enquanto)\b"
 _BROWSER_ASIDE = r"(?:(?<=browser)|(?<=navegador)),\s*(?:on its own|by itself|sozinho),"
+_OTHER_JOIN = rf"\s-\s|\b(?:so|então)\b|{_SUBORDINATE}"
 CLAUSE = re.compile(
     rf"(?i)[;:](?=\s)|[()—–]|\s-\s|,\s*(?:and|e)\b(?!\.)|\b(?:so|então)\b"
-    rf"|{_SUBORDINATE}((?:[^,;:()—–]|{_BROWSER_ASIDE})*),|{_SUBORDINATE}"
+    rf"|{_SUBORDINATE}((?:(?!{_OTHER_JOIN})[^,;:()—–]|{_BROWSER_ASIDE})*),|{_SUBORDINATE}"
 )
 
 
@@ -589,6 +593,26 @@ class SiteTest(unittest.TestCase):
             "Because the browser, on its own, contacts Mozilla, there is no Nulavio server.",
             "Enquanto o navegador, sozinho, acessa a Mozilla, não há servidor do Nulavio.",
             "Because there is no Nulavio server, on its own, the browser contacts Mozilla.",
+            # Any other join ends the leading clause before its comma (#1276).
+            "Because the browser on its own contacts Mozilla since there is no Nulavio server, nothing is collected.",
+            "Because the browser on its own contacts Mozilla - there is no Nulavio server, nothing is collected.",
+            "Because the browser on its own contacts Mozilla so there is no Nulavio server, nothing is collected.",
+            "Because the browser on its own contacts Mozilla while there is no Nulavio server, nothing is collected.",
+            "Because the browser, on its own, contacts Mozilla since there is no Nulavio server, nothing is collected.",
+            "Because the browser, on its own, contacts Mozilla - there is no Nulavio server, nothing is collected.",
+            "Because the browser, on its own, contacts Mozilla so there is no Nulavio server, nothing is collected.",
+            "Because the browser, on its own, contacts Mozilla while there is no Nulavio server, nothing is collected.",
+            "Porque o navegador sozinho acessa a Mozilla porque não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador sozinho acessa a Mozilla pois não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador sozinho acessa a Mozilla então não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador sozinho acessa a Mozilla enquanto não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador sozinho acessa a Mozilla visto que não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador sozinho acessa a Mozilla - não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador, sozinho, acessa a Mozilla pois não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador, sozinho, acessa a Mozilla então não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador, sozinho, acessa a Mozilla enquanto não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador, sozinho, acessa a Mozilla visto que não há servidor do Nulavio, nada é coletado.",
+            "Porque o navegador, sozinho, acessa a Mozilla - não há servidor do Nulavio, nada é coletado.",
             # Other tenses and verbs of the passive data claim (#1276).
             "Nothing was sent to Nulavio.",
             "Nothing will be sent to Nulavio.",
@@ -600,6 +624,7 @@ class SiteTest(unittest.TestCase):
             "Nada será enviado ao Nulavio.",
             "Nada é mandado ao Nulavio.",
             "Nenhum dado é mandado aos servidores do Nulavio.",
+            "Nada vai ser enviado ao Nulavio.",
         ]
         accepted = [
             "No telemetry, no account, and on its own the browser contacts no Nulavio server.",
@@ -668,6 +693,7 @@ class SiteTest(unittest.TestCase):
             "Pelo navegador sozinho, nada foi enviado ao Nulavio.",
             "Pelo navegador sozinho, nada será enviado ao Nulavio.",
             "Pelo navegador sozinho, nada é mandado ao Nulavio.",
+            "Pelo navegador sozinho, nada vai ser enviado ao Nulavio.",
             # "Goes", "vai" and "mandado" deny something only when Nulavio follows them.
             "Nothing goes to a search engine while you type, unless you turn suggestions on.",
             "No Nulavio, nada vai antes do Enter, a não ser que você ligue sugestões.",
