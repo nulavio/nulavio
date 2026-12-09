@@ -93,6 +93,14 @@ class OpenInTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual((self.cases[name]["sent"], self.cases[name]["started"]), ([], []), self.cases[name])
 
+    def test_a_profile_that_locks_as_the_link_is_sent_gets_no_engine_started(self):
+        """#1106: read as unlocked, its engine exits as the link is sent and its Vault locks the profile. Its lock state
+        is read again before an engine is started: openIn answers "locked" (its callers open the unlock page), and no
+        engine is started on the locked folder."""
+        case = self.cases["locks_on_send"]
+        self.assertEqual(case["error"], "locked", case)
+        self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
     def test_with_nothing_staged_the_vault_helper_is_never_asked(self):
         for name in ("running", "cold", "unlocked", "current", "locked", "agent", "not_web"):
             with self.subTest(name):
@@ -400,6 +408,13 @@ class RuleLaunchInterruptedProtectionTest(unittest.TestCase):
         case = self.cases["plain"]
         self.assertEqual((case["started"], case["pages"], case["helper"]), ([STARTED_BY_RULE], [], []), case)
         case = self.cases["locked"]
+        self.assertEqual((case["started"], case["sent"], case["helper"]), ([], [], []), case)
+        self.assertEqual(case["pages"], ["vault/unlock.html"], case)
+
+    def test_a_profile_that_locks_as_the_link_is_sent_offers_the_unlock_page(self):
+        """#1106: the rule's launch reads the lock state again before it starts an engine, and the profile locked
+        since: no engine on its locked folder, the unlock page as for a profile that read as locked."""
+        case = self.cases["locks_on_send"]
         self.assertEqual((case["started"], case["sent"], case["helper"]), ([], [], []), case)
         self.assertEqual(case["pages"], ["vault/unlock.html"], case)
 
