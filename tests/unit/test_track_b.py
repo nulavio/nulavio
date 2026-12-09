@@ -516,6 +516,26 @@ class DistributionTest(unittest.TestCase):
         lock = json.loads((ROOT / "browser" / "distribution" / "extensions.lock.json").read_text(encoding="utf-8"))
         self.assertIn("install_hash", lock["comment"])
 
+    def test_the_documents_agree_on_whether_the_pin_was_seen_on_a_build(self):
+        # The engine's refusal of a file that differs was read in the Firefox source; test_content_filter_pin is
+        # what sees it on a build. Each line that names that test says the same about whether it has run, so that
+        # one document does not state as seen what another says is not yet verified.
+        not_run = re.compile(r"(?i)not yet (?:been )?run|not verified on a build yet")
+        said = {}
+        for name in (
+            "docs/security/changelog.md",
+            "docs/architecture/extension-model.md",
+            "docs/security/threat-model.md",
+            "docs/security/hardening.md",
+            "docs/security/residual-risks.md",
+        ):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            for number, line in enumerate(text.splitlines(), 1):
+                if "test_content_filter_pin" in line:
+                    said[f"{name}:{number}"] = bool(not_run.search(line))
+        self.assertEqual(len(said), 5, said)
+        self.assertEqual(len(set(said.values())), 1, said)
+
     UBLOCK = "uBlock0@raymondhill.net"
     # What Helium switches on, of uBlock Origin's own lists: cookie, newsletter and notification notices, uBlock's
     # annoyances, AdGuard's ads list and tracking parameters in addresses.
