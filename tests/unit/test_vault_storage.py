@@ -1914,6 +1914,58 @@ class VaultFolderTest(StorageCase):
             self.assertEqual(fusermount, [])
             self.assertEqual(storage.mountinfo_lines(), table)
 
+    def test_the_watcher_whose_vault_folder_is_refused_mid_watch_stops_when_its_unmount_cannot_read_the_mount_table(
+        self,
+    ):
+        # #1185 review: the unmount's "table cannot be read" handler reads the refusal again too, not only at the
+        # start. P.vault in order when the watcher starts, turned into a link while it follows the engine, and the
+        # unmount's first strict look meets ENOMEM: the watcher stops with storage-failed, as with P.vault refused from
+        # the start (#1129), where read once at the start it looked again and unmounted.
+        prof, _ = self.encrypted_profile("flipped-unreadable")
+        root = storage.Container(prof.path).root
+        self.assertFalse(profiles._refused(storage.Container(prof.path)))  # in order when the watcher starts
+        table = [b"40 35 0:98 / " + mount_field(prof.path) + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+        real_unmount, armed, looks = storage.Container.unmount, [], []
+
+        def running_pid(_prof, *, strict=False):
+            looks.append(strict)
+            if len(looks) == 1:
+                return 4242  # the engine: the watcher follows it
+            if len(looks) == 2:  # it exits, and P.vault becomes a link before the unmount
+                os.rename(root, root.with_name(root.name + ".aside"))
+                os.symlink(self.tmp / "nowhere", root)
+            return None
+
+        def unmount(container, *args, **kwargs):
+            armed.append(True)
+            return real_unmount(container, *args, **kwargs)
+
+        with self._mount_table(live=table) as fusermount:
+            faked = storage.mountinfo_lines
+
+            def mountinfo_lines(*, strict=False):
+                if armed and len(armed) == 1:
+                    armed.append(True)  # the unmount's first look only
+                    if strict:
+                        raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM), "/proc/self/mountinfo")
+                    return []  # as paths.mountinfo_lines reads a table it cannot read, leniently
+                return faked(strict=strict)
+
+            with (
+                mock.patch.object(profile.Profile, "running_pid", autospec=True, side_effect=running_pid),
+                mock.patch.object(storage, "mountinfo_lines", side_effect=mountinfo_lines),
+                mock.patch.object(storage.Container, "unmount", autospec=True, side_effect=unmount),
+                self.assertRaises(storage.StorageError) as ctx,
+            ):
+                profiles.autolock(prof, grace=5, poll=0.01)
+            self.assertGreaterEqual(len(looks), 2)  # the flip did happen, mid-watch
+            self.assertTrue(root.is_symlink())
+            self.assertGreaterEqual(len(armed), 2)  # the unmount's look met the unreadable table
+            self.assertEqual(ctx.exception.code, "storage-failed")
+            self.assertIn(f"could not check whether profile '{prof.name}' is mounted", str(ctx.exception))
+            self.assertEqual(fusermount, [])
+            self.assertEqual(storage.mountinfo_lines(), table)
+
     def test_nulavio_vault_lock_names_the_file_system_it_leaves_at_a_folder_whose_vault_folder_is_refused(self):
         # `nulavio vault lock` says every storage-failed in one generic line; this refusal names what is mounted at P,
         # so that the user can unmount it themselves (#1111). A type the table holds is said in printable ASCII only.
