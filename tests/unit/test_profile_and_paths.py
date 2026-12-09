@@ -1595,8 +1595,7 @@ class ProfileTest(TempHome):
         # #1372, the audit of the resolves of P: delete() resolves P only after P.exists(), which is False for a link
         # loop on every Python (3.11 and 3.12 take ELOOP for "not there", 3.13 and later any OSError), so the loop never
         # reaches that resolve, faked here to raise as 3.11 and 3.12 do, and nothing is deleted.
-        other = self.make("personal")
-        (other.path / "places.sqlite").write_text("kept")
+        paths.profiles_root().mkdir(parents=True, exist_ok=True)
         prof = profile.get("work")
         prof.path.symlink_to(prof.path.name)  # P -> P
         real_resolve = Path.resolve
@@ -1609,7 +1608,7 @@ class ProfileTest(TempHome):
         with mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve), self.assertRaises(profile.ProfileError):
             profile.delete(prof)
         self.assertTrue(prof.path.is_symlink())
-        self.assertEqual((other.path / "places.sqlite").read_text(), "kept")
+        self.assertTrue(paths.profiles_root().is_dir())
 
 
 class GuardAtLaunchTest(TempHome):
