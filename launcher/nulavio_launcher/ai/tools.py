@@ -792,6 +792,16 @@ class Bridge:
             self.require("authenticated_sessions", site, checked=checked, place=place)
         return one and self._questions != asked
 
+    def _needs_where_it_went(self, tab: str, url: str, checked: list[str], cancel) -> bool:
+        """require_needs for where an action took the tab (a redirect, a page that moved on, where a form went: _arrived
+        and _forms_settle), a question at a time (#743): after each one the person answered, the tab is read again,
+        and when it is no longer at `url`'s site nothing more is asked about the page it left. That page is then not
+        described, and its forms are not sent; the tab is followed, not refused for moving. Returns whether it moved."""
+        while self.require_needs(url, checked=checked, one=True):
+            if policy.origin(self._url_of(tab, cancel)) != policy.origin(url):
+                return True
+        return False
+
     def require_here(self, capability: str, url: str, *, checked: list[str], also: tuple[str, ...] = (),
                      then: tuple[str, ...] = (), look: Look | None = None) -> str:  # fmt: skip
         """A tool acting on the tab where it is. An address agents never act on (data:, blob:, an internal page) is
@@ -1830,7 +1840,10 @@ class Bridge:
             elsewhere = f"{done} and took the tab elsewhere; the form that page then tried to send was not sent"
             try:
                 self._in_scope_now(here, done)
-                self.require_needs(here, checked=checked)
+                if self._needs_where_it_went(tab, here, checked, cancel):
+                    # It moved on while a question about where the action took it was open (#743): its forms were of
+                    # the page it left, and those of where it is now stay held for the next action.
+                    return False
             except Denied as denied:
                 denied.detail = elsewhere + "."
                 raise
@@ -2138,7 +2151,8 @@ class Bridge:
         and a form the new page sent by itself as it loaded is settled like any other. Where that
         form lands is checked the same way, a few times over (a chain of posted forms: four are
         sent, and where the fourth lands is checked like the others). Returns the address checked
-        last, which is what the call may describe (_landed), and whether a form was let go, which a
+        last, which is what the call may describe (_landed), or "" when the tab moved on while a question about
+        where it was is open (then no address was checked in full), and whether a form was let go, which a
         refusal at that description says (_done).
 
         Every refusal here names the tab (tab_new's result was the only place its id was given). A refusal with no
@@ -2159,7 +2173,10 @@ class Bridge:
                 try:
                     final = self._url_of(tab, cancel)  # a tab that is gone (#1351)
                     self._in_scope_now(final, done)  # a Denied: not caught here
-                    self.require_needs(final, checked=checked)  # an address agents do not act on (_here)
+                    # An address agents do not act on (_here). The tab moved on while a question about it was open
+                    # (#743): nothing more is asked about the page it left, and it is described as one not checked.
+                    if self._needs_where_it_went(tab, final, checked, cancel):
+                        return "", sent
                 except ToolError as refused:
                     raise ToolError(f"{done}; {refused}.") from None
                 if not more or self._open_dialog(tab) is not None:
@@ -2260,12 +2277,14 @@ class Bridge:
         """What navigate and tab_new say about where the tab ended: the address _arrived checked and the page's
         title. The checks can wait for the user's answer while the page is already running, so a tab that has moved on
         to another origin since is described only where `_hidden` would let it, and its title only with its address.
-        `done`: what a refusal then says was done (_hidden_after)."""
+        So is every address when `checked_at` is "" (_arrived: the tab moved while it was asked about, #743), back
+        where it was included. `done`: what a refusal then says was done (_hidden_after)."""
         url = self._url_of(tab, cancel)
         title = self._title(tab, cancel)
         after = self._url_of(tab, cancel)  # the title is of a page at one of these two addresses
         for now in (url, after):
-            if policy.origin(now) != policy.origin(checked_at) and (hidden := self._hidden_after(tab, now, done)):
+            moved = not checked_at or policy.origin(now) != policy.origin(checked_at)
+            if moved and (hidden := self._hidden_after(tab, now, done)):
                 return {"url": None, "title": None, **hidden}
         return {"url": url, "title": title}
 

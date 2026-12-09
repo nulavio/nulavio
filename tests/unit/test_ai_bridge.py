@@ -5717,6 +5717,75 @@ class OpenProfileTest(Home):
                 self.assertEqual([c for c, _ in approver.asked], ["authenticated_sessions", "navigate"])
                 self.assertNotIn("input.performActions", commands)
 
+    def test_where_a_navigation_ended_is_not_asked_about_after_the_tab_left_it(self):
+        # _arrived asked what the address a redirect ended at needs in a row: the local network and then the signed-in
+        # session in a profile's tab. The tab moved on while local_resources was open, and the session question named
+        # the page it had left; an answer "until the agent disconnects" was stored for it. The tab is now read again
+        # after each question: nothing more is asked about the page it left, and the result does not describe it, nor
+        # the page it came back to (it was not asked about in full).
+        # (tab_new enters its new tab where the navigation ended, so the session there is asked before the rest.)
+        local = "http://192.168.1.5/"
+        real_url_of = tools.Bridge._url_of
+        for answer, back in itertools.product(("once", "session"), (False, True)):
+            with self.subTest(answer=answer, comes_back=back):
+                agent, bridge, approver, _target, _commands = self.opened(answer=answer)
+                registry.grant(agent["id"], "local_resources", "ask")
+                self.redirects["https://mail.example/x"] = local
+                self.move_on(approver, "local_resources", "https://news.example/")
+
+                def url_of(bridge, tab, cancel, back=back, **kwargs):
+                    url = real_url_of(bridge, tab, cancel, **kwargs)
+                    if back and url == "https://news.example/":
+                        self.tabs[tab] = local  # read once there, and then it is back where it was asked about
+                    return url
+
+                with (
+                    mock.patch.object(tools.Bridge, "_url_of", url_of),
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_settle", return_value=False) as settle,
+                ):
+                    result = bridge.call("navigate", {"tab": "w1", "url": "https://mail.example/x"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(approver.asked[-1], ("local_resources", "http://192.168.1.5"))
+                self.assertNotIn(("authenticated_sessions", "http://192.168.1.5"), approver.asked)
+                settle.assert_not_called()  # the forms of a page it left are not settled there
+                where = result["structuredContent"]
+                self.assertEqual((where["url"], where["title"]), (None, None))
+                self.assertIn("authenticated_sessions", where.get("needs_permission", []))
+                self.assertNotIn("192.168.1.5", json.dumps(result))
+                self.assertNotIn("news.example", json.dumps(result))
+                self.assertNotIn("Inbox", json.dumps(result))
+
+    def test_where_a_click_took_the_tab_is_not_asked_about_after_it_left(self):
+        # _forms_settle asked what the address a click took the tab to needs, before its form, in a row: the local
+        # network and then the signed-in session in a profile's tab. The tab moved on while local_resources was open:
+        # the session question named the page it had left, and its form was then asked about too. Now nothing more is
+        # asked about the page it left, and nothing of it is sent.
+        for answer in ("once", "session"):
+            with self.subTest(answer=answer):
+                agent, bridge, approver, _target, _commands = self.opened(answer=answer)
+                registry.grant(agent["id"], "local_resources", "ask")
+                self.click_goes = "http://192.168.1.5/"
+                self.move_on(approver, "local_resources", "https://news.example/")
+                with (
+                    mock.patch.object(tools.Bridge, "_call_fn", return_value={"connected": True}),
+                    mock.patch.object(tools.Bridge, "_settle", return_value=True),
+                    mock.patch.object(tools.Bridge, "_earlier_forms", return_value=None),
+                    mock.patch.object(tools.Bridge, "_forms_prepare"),
+                    mock.patch.object(tools.Bridge, "_forms_where", return_value=["realm-1"]),
+                    mock.patch.object(tools.Bridge, "_in_realms") as in_realms,
+                    mock.patch.object(tools.Bridge, "_open_dialog", return_value=None),
+                ):
+                    result = bridge.call("click", {"tab": "w1", "element": "e1"})
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(approver.asked, [("authenticated_sessions", "https://mail.example"),
+                                                  ("local_resources", "http://192.168.1.5")])  # fmt: skip
+                in_realms.assert_not_called()  # nothing of that page is sent or dropped: its forms stay held
+                where = result["structuredContent"]
+                self.assertEqual((where["url"], where.get("needs_permission")), (None, ["authenticated_sessions"]))
+                self.assertNotIn("192.168.1.5", json.dumps(result))
+                self.assertNotIn("news.example", json.dumps(result))
+
 
 class LocalRequestsTest(Home):
     """R29 (LESIS 83a648d8): an agent without local_resources has every request of its engines held, and one
