@@ -206,9 +206,11 @@ export const DNS_PROVIDERS = Object.freeze([
   Object.freeze({ id: "mullvad", uri: "https://dns.mullvad.net/dns-query" }),
 ]);
 export const PREF_DNS_CHOSEN = "nulavio.dns.chosen";
-/* The new tab's first run (audit 2026-11 FR-01): the steps answered or skipped, comma-separated. */
+/* The new tab's first run (audit 2026-11 FR-01): the steps answered or skipped, comma-separated. "filter-private" is
+   not a question: it is recorded once the line that uBlock Origin runs in private windows too has been on screen
+   (#1369), and until then the normal new tab says it as well (firstRun().privateUntold). */
 export const PREF_FIRSTRUN = "nulavio.firstrun.done";
-export const FIRSTRUN_STEPS = Object.freeze(["welcome", "layout", "dns", "passwords", "default-browser", "updates", "profile", "finished"]);
+export const FIRSTRUN_STEPS = Object.freeze(["welcome", "layout", "dns", "passwords", "default-browser", "updates", "profile", "finished", "filter-private"]);
 // NulavioLayout.PREF_SHELL_START: set once, for a genuinely new profile (the layout adoption's rule).
 const PREF_NEW_PROFILE = "nulavio.startpage.shellFirstTab";
 const MODE = { system: Ci.nsIDNSService.MODE_TRROFF, fallback: Ci.nsIDNSService.MODE_TRRFIRST, strict: Ci.nsIDNSService.MODE_TRRONLY };
@@ -315,14 +317,17 @@ class Privacy {
   /**
    * The first-run sequence: only in a genuinely new profile, never in an AI Workspace or a temporary
    * profile (the page itself skips private windows); `done` lists the steps answered or skipped.
+   * `privateUntold`: in such a profile, the line that uBlock Origin runs in private windows too has not been on screen
+   * yet, so the normal new tab says it after the first run, whichever way the person left it (#1369).
    */
   firstRun() {
     const done = Services.prefs.getStringPref(PREF_FIRSTRUN, "").split(",").filter(step => FIRSTRUN_STEPS.includes(step));
     // An agent's window by NulavioAI's test of the mark, never the pref alone: a killed bridge leaves it behind (#827).
     const nonInteractive = Boolean(lazy.NulavioAI.workspaceAgentNow())
       || Services.prefs.getBoolPref("nulavio.profile.temporary", false);
-    const active = Services.prefs.getBoolPref(PREF_NEW_PROFILE, false) && !nonInteractive && !done.includes("finished");
-    return { active, done };
+    const ownNew = Services.prefs.getBoolPref(PREF_NEW_PROFILE, false) && !nonInteractive;
+    const active = ownNew && !done.includes("finished");
+    return { active, done, privateUntold: ownNew && !done.includes("filter-private") };
   }
 
   /** Record first-run steps as answered (or skipped): a step answered is never asked again. */

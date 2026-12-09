@@ -62,8 +62,9 @@ TEST_PREFS = {
     "browser.download.alwaysOpenPanel": False,
     "browser.shell.checkDefaultBrowser": False,
     # The new tab's first-run sequence stays out of every test that does not ask for it
-    # (tests/integration/test_newtab_ui.py clears it to walk through it).
-    "nulavio.firstrun.done": "finished",
+    # (tests/integration/test_newtab_ui.py clears it to walk through it), and so does the new tab's line that
+    # uBlock Origin runs in private windows, said after the first run until it has been seen (#1369).
+    "nulavio.firstrun.done": "finished,filter-private",
     # The bar after an update (#198) stays out too: a release build packs its notes, and a test profile
     # that skipped the first run looks like an updated one (tests/integration/test_whats_new_browser.py turns it on).
     "nulavio.whatsnew.notice": False,
@@ -952,7 +953,7 @@ PROFILE_TEST_PREFS = {
     "marionette.port": 0,
     "remote.prefs.recommended": False,
     "browser.shell.checkDefaultBrowser": False,
-    "nulavio.firstrun.done": "finished",
+    "nulavio.firstrun.done": "finished,filter-private",
     "nulavio.whatsnew.notice": False,
 }
 
