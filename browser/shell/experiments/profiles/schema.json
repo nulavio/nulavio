@@ -17,7 +17,13 @@
           }
         }]
       },
-      { "name": "switchTo", "type": "function", "async": true, "parameters": [{ "name": "id", "type": "integer" }] },
+      {
+        "name": "switchTo", "type": "function", "async": true,
+        "parameters": [
+          { "name": "id", "type": "integer" },
+          { "name": "path", "type": "string", "optional": true, "maxLength": 4096 }
+        ]
+      },
       { "name": "here", "type": "function", "async": true, "parameters": [] },
       { "name": "openTemporary", "type": "function", "async": true, "parameters": [] },
       {
