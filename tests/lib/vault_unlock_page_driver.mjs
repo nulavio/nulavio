@@ -12,6 +12,10 @@
 // the forms for a secret, the recovery guide, the alternatives' buttons and a field marked as refused. When the profile
 // cannot be read again after that, the page offers to read it again (its one alternative): the `again` cases press it.
 //
+// #1169: a page bound to a profile's directory (the engine's menus hold it, with no link) passes that directory to
+// switchTo() with its "Open", which refuses a profile that got the id since as "not-found"; the page then shows the
+// profile as gone. `held` plays the routing module's held record; `switchTo`, what "Open" is answered.
+//
 // Used by tests/unit/test_shell.py; the real engine runs the page in tests/integration/test_vault_ui.py.
 //
 //     node tests/lib/vault_unlock_page_driver.mjs <unlock.js>
@@ -191,12 +195,21 @@ const UNLOCKED = { ...LOCKED, locked: false };
 const NO_WORDS = "no-words-here";
 
 /** The page with these Vault answers: `statuses`, what each `status` reads in turn (the last one again after that; an
-    Error is a refusal); `unlock` and `phoneOpen`, an answer or an Error; `phone`, what the phone session's status says. */
-async function open({ statuses = [LOCKED], unlock = null, phoneOpen = null, phone = { state: "waiting-for-phone" } } = {}) {
+    Error is a refusal); `unlock` and `phoneOpen`, an answer or an Error; `phone`, what the phone session's status says;
+    `held`, the routing module's held record for the page (null: none); `switchTo`, what "Open" with no link is answered
+    (an Error is a refusal; undefined: left pending, as the page would close its tab on an answer). */
+async function open({
+  statuses = [LOCKED],
+  unlock = null,
+  phoneOpen = null,
+  phone = { state: "waiting-for-phone" },
+  held: heldRecord = null,
+  switchTo = undefined,
+} = {}) {
   const doc = makeDocument();
-  const log = { starts: [], polled: [], timers: [], unlocks: [], phoneOpens: [], reads: 0, switches: 0 };
+  const log = { starts: [], polled: [], timers: [], unlocks: [], phoneOpens: [], reads: 0, switches: 0, switched: [], statusArgs: [] };
   globalThis.document = doc;
-  globalThis.location = { search: "?p=3" };
+  globalThis.location = { search: heldRecord ? "?p=3&h=h1" : "?p=3" };
   globalThis.console.error = () => {};
   globalThis.setInterval = callback => {
     log.timers.push(callback);
@@ -214,18 +227,23 @@ async function open({ statuses = [LOCKED], unlock = null, phoneOpen = null, phon
       getUILanguage: () => "en",
     },
     runtime: { sendMessage: async () => true },
-    nulavioRouting: { held: async () => null },
-    // "Open" with no held link: counted, and left pending (the page would close its tab on an answer).
+    nulavioRouting: { held: async () => (heldRecord ? structuredClone(heldRecord) : null) },
+    // "Open" with no held link: counted, with what it was given, and left pending unless the case answers it.
     nulavioProfiles: {
-      switchTo: () => {
+      switchTo: (...args) => {
         log.switches += 1;
-        return new Promise(() => {});
+        log.switched.push(args);
+        if (switchTo instanceof Error) {
+          return Promise.reject(switchTo);
+        }
+        return switchTo === undefined ? new Promise(() => {}) : Promise.resolve(switchTo);
       },
     },
     nulavioVault: {
       capabilities: async () => ({ storage: true, sodium: true, phone: true }),
-      status: async () => {
+      status: async (...args) => {
         log.reads += 1;
+        log.statusArgs.push(args);
         const read = statuses.length > 1 ? statuses.shift() : statuses[0];
         if (read instanceof Error) {
           throw read;
@@ -432,5 +450,24 @@ out.after_unlock = {
   phone_opened: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: { opened: "launched" } }),
   phone_staging_unproven: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: refused("staging-unproven") }),
   phone_migrating: await phoned({ statuses: [LOCKED, UNLOCKED], phoneOpen: refused("migrating"), phone: { settled: "finished" } }),
+};
+// #1169: "Open" on a page that reads the profile as not locked, with no link.
+async function openPressed(answers) {
+  const { doc, log } = await open(answers);
+  const button = doc.byId.alternatives.children[0];
+  const before = button?.textContent ?? null;
+  button?.click();
+  await flush();
+  // JSON keeps an undefined argument as null: the page's "no directory".
+  return { before, ...seen(doc, log), switched: log.switched.map(args => args.map(a => a ?? null)), statusArgs: log.statusArgs };
+}
+const BOUND = { p: 3, u: null, path: "/profiles/three", src: null };
+out.open_button = {
+  // Bound to a directory: "Open" passes it; a profile that got the id since is refused, and the page says it is gone.
+  bound_gone: await openPressed({ held: BOUND, statuses: [UNLOCKED, refusal("not-found")], switchTo: refusal("not-found") }),
+  // Bound, and still that profile: "Open" passes the directory, and the answer closes nothing here (left pending).
+  bound: await openPressed({ held: BOUND, statuses: [UNLOCKED] }),
+  // Not bound (a bare `p`): by id, as before.
+  unbound: await openPressed({ statuses: [UNLOCKED] }),
 };
 console.log(JSON.stringify(out));

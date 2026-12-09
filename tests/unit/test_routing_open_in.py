@@ -778,6 +778,82 @@ class ListedProfileIdentityTest(unittest.TestCase):
 
 
 @requires_node
+class BoundSwitchTest(unittest.TestCase):
+    """#1169: the unlock page's window with no link went by the id alone at the end: the Vault's unlock checked the
+    directory before its helper and then called switchTo(id), phoneOpen() switched by id, and so did the page's "Open"
+    (tests/unit/test_shell.py, VaultUnlockOpenButtonTest). A profile deleted, and its id given to a new one, while the
+    helper unlocked, the phone was asked or before the click had the new profile started or brought forward. switchTo()
+    takes the directory its caller checked now and refuses another profile with the id as "not-found"; the Vault passes
+    it. The Vault's `status` read the profile only before the list and the helper, which reads a missing vault directory
+    as not protected, so the page could offer "Open" for a profile that was gone: it reads the profile again after them.
+    The real NulavioProfiles and NulavioVault run here."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive()["bound_switch"]
+        # The profile's window alone, brought forward on the profile at the directory checked.
+        cls.ACTIVATE = [{"path": "/profiles/other", "args": ["--profiles-activate"], "activate": True}]
+
+    def assert_nothing_opened(self, case: dict) -> None:
+        self.assertEqual((case["sent"], case["started"], case["pages"]), ([], [], []), case)
+
+    def test_switch_to_with_a_directory_opens_only_the_profile_there(self):
+        case = self.cases["switch_checked"]
+        self.assertEqual((case["error"], case["answer"], case["sent"]), (None, {"action": "launched"}, self.ACTIVATE), case)
+        for name in ("switch_reused", "switch_current_reused", "switch_deleted"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), ("not-found", None), case)
+                self.assert_nothing_opened(case)
+        case = self.cases["switch_bad_path"]
+        self.assertEqual(case["error"], "bad-request", case)
+        self.assert_nothing_opened(case)
+
+    def test_switch_to_without_a_directory_goes_by_the_id_as_before(self):
+        """The profile panel and Settings name a profile from the list they just read: no directory, as before."""
+        case = self.cases["switch_unchecked_reused"]
+        self.assertEqual((case["error"], case["answer"]), (None, {"action": "launched"}), case)
+        self.assertEqual([sent["path"] for sent in case["sent"]], [HEIR], case)
+
+    def test_the_window_after_an_unlock_with_no_link_is_only_the_profile_unlocked(self):
+        for name in ("unlock_no_link", "phone_open_no_link"):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), (None, {"opened": "launched"}), case)
+                self.assertEqual(case["sent"], self.ACTIVATE, case)
+        # Replaced while the helper unlocked (Argon2id, mounting), or before the phone's approval was read: the unlock is
+        # answered, its window is refused as gone (#1389), and the new profile is neither started nor brought forward.
+        for name, tool in (
+            ("unlock_no_link_replaced_meanwhile", ["unlock"]),
+            ("unlock_no_link_unchecked_replaced_meanwhile", ["unlock"]),
+            ("phone_open_no_link_reused", []),
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), (None, {"opened": None, "refused": "not-found"}), case)
+                self.assertEqual(case["tool"], tool, case)
+                self.assert_nothing_opened(case)
+        # The phone's window on a page with no directory (a bare `p`): by id, as before.
+        case = self.cases["phone_open_no_link_unchecked_reused"]
+        self.assertEqual([sent["path"] for sent in case["sent"]], [HEIR], case)
+
+    def test_status_reads_the_profile_again_after_its_waits(self):
+        case = self.cases["status_checked"]
+        self.assertEqual((case["error"], case["answer"]["id"], case["answer"]["color"]), (None, 2, "sky"), case)
+        for name in (
+            "status_replaced_during_helper",
+            "status_deleted_during_helper",
+            "status_unchecked_deleted_during_helper",
+            "status_replaced_during_list",
+            "status_deleted_during_list",
+        ):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["answer"]), ("not-found", None), case)
+                self.assert_nothing_opened(case)
+
+
+@requires_node
 class HeirProfileTest(unittest.TestCase):
     """#1128: in the profile that got a deleted rule destination's id (the heir), decide() compared the rule's id alone,
     so a link the rule names stayed there as "already here", the band credited it to that rule ("Aberto pela sua

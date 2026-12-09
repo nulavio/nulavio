@@ -291,9 +291,10 @@ function notLocked() {
   }
   // A refusal is said here, not dropped: switchTo() fails with "migrating" for a protection it cannot settle (#1043),
   // with the code of an entry refused at the staging path (#1186; the recovery guide is offered for it),
-  // and with "locked" for a profile locked since this was shown, whose methods the page then shows (#1062).
+  // and with "locked" for a profile locked since this was shown, whose methods the page then shows (#1062). Bound to a
+  // directory, with no link too: a profile that got the id since is refused as "not-found", and shown as gone (#1169).
   const open = () =>
-    (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId)).then(
+    (url ? browser.nulavioRouting.openIn(profileId, url.href, profilePath) : browser.nulavioProfiles.switchTo(profileId, profilePath)).then(
       closeSoon,
       e => showFailure(e)
     );
