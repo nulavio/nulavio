@@ -2178,6 +2178,67 @@ class AuditTest(Home):
                     own = tools.BY_NAME[tool].capability
                     self.assertEqual(again.asked, [(own, "https://example.org")])
 
+    def test_a_held_forms_drop_that_finds_no_tab_keeps_the_refusal(self):
+        # #1385, left by #1367: _act_here drops a form held from an earlier action once submit_forms is refused before
+        # asking, and that drop looks the tab up again (bidi(tab)). A tab its owner no longer holds (close() after a stop
+        # turned off again before the drop) got _owner's "no tab t1; call tabs_list", which took the place of the
+        # person's refusal: the agent read no refusal, and the activity recorded a tool error for a call that was
+        # refused. A tab that is gone took its forms with it: the refusal is said, with its detail, and recorded.
+        cases = (
+            ("click", "restricted", {}),
+            ("type", "restricted", {"text": "abc"}),  # no submit: Enter's own submit_forms leaves the form held
+            ("upload", "assisted", {"file": "report.txt"}),
+        )
+        folder = self.home / "uploads"
+        folder.mkdir()
+        (folder / "report.txt").write_text("artificial")
+        owner_lookup = tools.Bridge._owner  # the real one: upload's harness stands in for it
+        # How the tab is gone at the drop: _in_realms' own error for it (_GoneMidway, #1367), or the real lookup with
+        # the tab's owner forgotten, which makes a new AI Workspace whose engine does not hold the tab.
+        for (tool, level, extra), how in itertools.product(cases, ("gone midway", "owner lost")):
+            with self.subTest(tool=tool, how=how):
+                approver = Approve("session")
+                bridge, done, page = self.element_page(level, approver, self.FIELD, held=1,
+                                                       grants=(("submit_forms", "block"),))  # fmt: skip
+                bridge.workspace = mock.Mock(uploads=True, bidi=None)
+                fresh = mock.Mock(uploads=True)
+                fresh.start.return_value.command.return_value = {"contexts": []}
+                bridge.workspace_factory = lambda _agent, fresh=fresh: fresh
+                in_realms = tools.Bridge._in_realms  # element_page's stand-in
+
+                def drop_finds_no_tab(bridge_, tab, realms, fn, cancel_, until=None, real=in_realms, how=how, done=done):
+                    if fn != tools.FORMS_DROP_FN:
+                        return real(bridge_, tab, realms, fn, cancel_, until=until)
+                    done.append("drop")
+                    if how == "gone midway":
+                        raise tools._GoneMidway(tools.ToolError(f"no tab {tab}; call tabs_list"), [])
+                    bridge_.owner.clear()
+                    bridge_.profiles.clear()
+                    bridge_.workspace = None
+                    try:
+                        owner_lookup(bridge_, tab)
+                    except tools.ToolError as gone:
+                        raise tools._GoneMidway(gone, []) from None
+                    self.fail("the tab was found")
+
+                with (
+                    mock.patch.object(tools, "_uploads", return_value=folder),
+                    mock.patch.object(tools.Bridge, "_owner", return_value=""),
+                    mock.patch.object(tools.Bridge, "_in_realms", drop_finds_no_tab),
+                ):
+                    result = bridge.call(tool, {"tab": "t1", "element": "e1", **extra})
+                self.assert_refused_before_asking(result, approver, bridge, done, "submit_forms", "grant",
+                                                  "https://example.org")  # fmt: skip
+                text = result["content"][0]["text"]
+                self.assertTrue(text.startswith("Denied by Nulavio: '"), text)
+                self.assertTrue(text.endswith(
+                    " An earlier action was done; the form the page then tried to send was not sent."
+                ), text)  # fmt: skip
+                self.assertNotIn("no tab", text)
+                self.assertEqual((done.count("drop"), page["held"]), (1, 1))  # tried once; the stand-in kept it
+                entry = json.loads(audit.audit_path().read_text().splitlines()[-1])
+                self.assertEqual(entry["outcome"], "denied")
+
     def test_a_form_held_from_an_earlier_action_is_still_asked_about_when_an_answer_can_allow_it(self):
         # I7: with submit_forms on ask, the held form is asked about after interact, and sent; nothing else is done.
         approver = Approve("once")
@@ -8771,20 +8832,18 @@ class EngineStateTest(Home):
         self.assertIsNotNone(connection.open_dialog(f"t{bidi_mod.Bidi.DIALOGS + 9}"))
 
     def test_an_event_of_another_shape_does_not_stop_the_reader(self):
-        """#1358's class: an event whose params or fields are not what the state expects is left out of it, and the
-        reader goes on (a TypeError there would end it with the connection not marked dropped)."""
+        """#1358's class: an event whose fields are not what the state expects is left out of it, and the reader goes
+        on (a TypeError there would end it with the connection not marked dropped). Params that are not an object are
+        refused by the reader since #1384 (BidiRepliesTest, BidiDropTest)."""
         connection = self.connection()
         self.push(connection, [
-            ("browsingContext.userPromptOpened", ["not", "an", "object"]),
             ("browsingContext.userPromptOpened", {"context": ["t1"], "type": "alert", "message": "m"}),
             ("browsingContext.userPromptOpened", {"context": "t1", "type": "alert", "message": {"x": 1}}),
             ("browsingContext.userPromptClosed", {"context": {"t1": 1}}),
             ("browsingContext.contextDestroyed", {"context": "t9", "children": "none"}),
             ("browsingContext.contextDestroyed", {"context": "t9", "children": [["x"], {"context": ["y"]}]}),
-            ("browsingContext.downloadWillBegin", "x"),
             ("browsingContext.downloadWillBegin", {"context": "t1", "navigation": ["n1"]}),
             ("browsingContext.downloadEnd", {"context": "t1", "navigation": {"n": 1}, "status": "complete"}),
-            ("browsingContext.downloadEnd", 7),
         ])  # fmt: skip
         self.assertEqual(connection.open_dialog("t1"), {"type": "alert", "message": "{'x': 1}"})
         self.assertEqual(len(connection.downloads()), 0)
@@ -8859,8 +8918,9 @@ class EngineStateTest(Home):
         methods = bidi_mod.Bidi.WAIT_METHODS
         self.push(connection, [(f"test.m{i}", {"context": "t4"}) for i in range(methods + 5)])
         self.assertEqual(list(connection._latest["t4"]), [f"test.m{i}" for i in range(5, methods + 5)])
-        # An event of another shape is left out, and the reader goes on (#1358's class).
-        self.push(connection, [("browsingContext.load", {"context": ["t3"]}), ("browsingContext.load", ["t3"])])
+        # An event whose context is not a string is left out, and the reader goes on (#1358's class); params that are
+        # not an object are refused by the reader since #1384.
+        self.push(connection, [("browsingContext.load", {"context": ["t3"]})])
         self.assertFalse(connection.disconnected)
 
 
@@ -8966,6 +9026,71 @@ class BidiRepliesTest(unittest.TestCase):
         # Without the cancel the same connection still sends and answers.
         self.assertEqual(connection.command("input.setFiles", {"context": "t1"}), {})
         self.assertEqual([s["method"] for s in connection.ws.sent], ["input.setFiles"])
+
+    # #1384: a reply or an event of a shape the waits cannot use is refused by the reader, as #1358's are, so the
+    # command waiting on it fails with BidiError("disconnected") and the connection is marked refused (#1350). Before,
+    # it was kept and failed later in the caller's thread, outside BidiError, or was returned as is.
+
+    def assert_refused(self, connection: bidi_mod.Bidi, caught: BaseException) -> None:
+        self.assertIsInstance(caught, bidi_mod.BidiError)
+        self.assertEqual(caught.error, "disconnected")
+        self.assertTrue(connection.disconnected)
+        self.assertIs(connection.refused, True)
+
+    def test_an_event_whose_params_are_not_an_object_is_refused(self):
+        prompt = "browsingContext.userPromptOpened"
+        for params in ([], None, "x"):
+            event = {"type": "event", "method": prompt, "params": params}
+            with self.subTest(params=params, wait="until"):
+                connection = self.connect(on_send=lambda socket, _sent, event=event: socket.queue.put(json.dumps(event)))
+                mark = connection.mark()
+                with self.assertRaises(Exception) as caught:
+                    connection.command("input.performActions", {}, timeout=1, until=(prompt, "t1", mark))
+                self.assert_refused(connection, caught.exception)
+            with self.subTest(params=params, wait="wait_event"):
+                connection = self.connect()
+                mark = connection.mark()
+                connection.ws.queue.put(json.dumps(event))
+                self.assertIsNone(connection.wait_event(prompt, "t1", mark, 1))
+                with self.assertRaises(Exception) as caught:
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_an_error_reply_whose_error_or_message_is_not_a_string_is_refused(self):
+        # Before: an int or null message raised TypeError, an object KeyError, and a list became the BidiError's text.
+        for fields in ({"message": 1}, {"message": None}, {"message": {}}, {"message": ["x"]}, {"error": 1}, {"error": None}):
+            reply = {"type": "error", "error": "unknown error", "message": "", **fields}
+
+            def answer(socket, sent, reply=reply):
+                socket.queue.put(json.dumps({**reply, "id": sent["id"]}))
+
+            with self.subTest(fields):
+                connection = self.connect(on_send=answer)
+                with self.assertRaises(Exception) as caught:
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_a_success_reply_whose_result_is_not_an_object_is_refused(self):
+        for result in ([], "x", 1, True):
+            with self.subTest(result=result):
+                connection = self.connect(answers={"script.evaluate": result})
+                with self.assertRaises(Exception) as caught:  # before: returned as is, to callers that call .get on it
+                    connection.command("script.evaluate", {}, timeout=1)
+                self.assert_refused(connection, caught.exception)
+
+    def test_a_null_result_is_not_taken_for_the_until_event(self):
+        # Before: `"result": null` came back as None, what `command` returns when the `until` event came first, so a
+        # click with `until` read it as a dialog that opened. No such event comes here.
+        connection = self.connect(answers={"input.performActions": None})
+        mark = connection.mark()
+        with self.assertRaises(Exception) as caught:
+            connection.command("input.performActions", {}, timeout=1, until=("browsingContext.userPromptOpened", "t1", mark))
+        self.assert_refused(connection, caught.exception)
+        # A result that is absent stays an empty one, as before.
+        bare = {"type": "success"}
+        connection = self.connect(on_send=lambda socket, sent: socket.queue.put(json.dumps({**bare, "id": sent["id"]})))
+        self.assertEqual(connection.command("script.evaluate", {}, timeout=1), {})
+        self.assertIs(connection.refused, False)
 
 
 class FormsDropWhenCancelledTest(Home):
@@ -9092,7 +9217,9 @@ class BidiDropTest(unittest.TestCase):
     64 MiB limit, a masked frame, an unknown opcode, text that is not JSON or not UTF-8) while the engine may still run.
     Only the first is an engine quitting by itself, which the Bridge then gives the time a clean shutdown takes. A text
     that is JSON but not an object, an event whose method is not a string, or JSON nested deeper than the parser goes
-    (RecursionError, not a ValueError) is refused the same way (#1358)."""
+    (RecursionError, not a ValueError) is refused the same way (#1358), and so is an event whose params are not an
+    object, an error reply whose error or message is not a string, and a success reply whose result is not an object
+    (#1384)."""
 
     # Balanced, so only its depth is wrong; a million levels, far past the limit of any Python the tests run on.
     DEEP = b"[" * 1_000_000 + b"]" * 1_000_000
@@ -9163,6 +9290,16 @@ class BidiDropTest(unittest.TestCase):
             ("null", [frame(0x1, b"null")], False, True),
             ("an event whose method is not a string", [frame(0x1, b'{"type": "event", "method": []}')], False, True),
             ("nested past the parser's limit", [frame(0x1, self.DEEP)], False, True),
+            # A reply or an event of a shape the waits cannot use (#1384): before, it was kept, and failed later in the
+            # caller's thread outside BidiError, or was returned as is. Refused whether a command waits for it or not.
+            ("an event whose params are a list", [frame(0x1, b'{"type": "event", "method": "m", "params": []}')], False, True),
+            ("an event whose params are null", [frame(0x1, b'{"type": "event", "method": "m", "params": null}')], False, True),
+            ("an error reply whose error is not a string", [frame(0x1, b'{"type": "error", "id": 2, "error": 1}')], False, True),
+            ("an error reply whose message is a number", [frame(0x1, b'{"type": "error", "id": 2, "message": 1}')], False, True),
+            ("an error reply whose message is null", [frame(0x1, b'{"type": "error", "id": 2, "message": null}')], False, True),
+            ("an error reply whose message is a dict", [frame(0x1, b'{"type": "error", "id": 2, "message": {}}')], False, True),
+            ("a success reply whose result is a list", [frame(0x1, b'{"type": "success", "id": 2, "result": []}')], False, True),
+            ("a success reply whose result is null", [frame(0x1, b'{"type": "success", "id": 2, "result": null}')], False, True),
         ):
             with self.subTest(case):
                 connection = self.connect(frames, close=close)

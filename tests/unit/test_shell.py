@@ -323,14 +323,16 @@ class PrivilegedApiTest(unittest.TestCase):
         self.assertEqual(self.SHARED_ERROR_CODES - set(shared), set(), "an allowed code is no longer shared")
 
 
-# experiments/profiles/parent.js under Node, with stand-ins for the engine: ExtensionAPIPersistent as Firefox 161 has it
-# (ExtensionCommon.sys.mjs: registerEventListener for a live page's listener, primeListener for a suspended page's, both
-# through PERSISTENT_EVENTS), an EventManager that keeps what it was built with, and a module whose subscribers a test
-# calls as the engine's profile notifications do.
-PROFILES_EVENT_DRIVER = r"""
+# An experiment's parent.js with a persistent onChanged (profiles, #1376; personalise, #1378) under Node, with stand-ins
+# for the engine: ExtensionAPIPersistent as Firefox 161 has it (ExtensionCommon.sys.mjs: registerEventListener for a live
+# page's listener, primeListener for a suspended page's, both through PERSISTENT_EVENTS), an EventManager that keeps what
+# it was built with, and a module (exported under the name given) whose subscribers a test calls as the engine's
+# notifications do. Arguments: the parent.js, the API's global name, the module's export name.
+PERSISTENT_EVENT_DRIVER = r"""
 const vm = await import("node:vm");
 const { readFileSync } = await import("node:fs");
 const source = readFileSync(process.argv[1], "utf8");
+const [apiName, exportName] = process.argv.slice(2);
 const subscribers = new Set();
 const NulavioProfiles = {
   guardLaunches() {},
@@ -373,7 +375,7 @@ const sandbox = {
       }
     },
   },
-  ChromeUtils: { importESModule: () => ({ NulavioProfiles }) },
+  ChromeUtils: { importESModule: () => ({ [exportName]: NulavioProfiles }) },
 };
 vm.createContext(sandbox);
 vm.runInContext(source, sandbox);
@@ -382,7 +384,7 @@ const fireOf = () => {
   fire.async = () => { fire.calls += 1; return Promise.resolve(); };
   return fire;
 };
-const api = new sandbox.nulavioProfiles({ id: "shell@nulavio.net" });
+const api = new sandbox[apiName]({ id: "shell@nulavio.net" });
 const context = { envType: "addon_parent" };
 api.getAPI(context);
 const made = built.find(params => params.event === "onChanged" || String(params.name).endsWith(".onChanged"));
@@ -429,11 +431,13 @@ class ProfilesPersistentEventTest(unittest.TestCase):
     while the page is suspended (tests/integration/test_profiles.py test_09b checks it on the engine)."""
 
     PARENT = SHELL / "experiments" / "profiles" / "parent.js"
+    API = "nulavioProfiles"  # the manifest's experiment_apis key
+    EXPORT = "NulavioProfiles"
 
     @classmethod
     def setUpClass(cls):
         done = subprocess.run(
-            ["node", "--input-type=module", "-e", PROFILES_EVENT_DRIVER, str(cls.PARENT)],
+            ["node", "--input-type=module", "-e", PERSISTENT_EVENT_DRIVER, str(cls.PARENT), cls.API, cls.EXPORT],
             capture_output=True,
             text=True,
             timeout=60,
@@ -444,7 +448,7 @@ class ProfilesPersistentEventTest(unittest.TestCase):
     def test_the_event_is_named_by_module_and_event_for_the_engine_to_persist(self):
         self.assertTrue(self.out["persistentClass"], "the API is not an ExtensionAPIPersistent")
         manager = self.out["manager"]
-        self.assertEqual(manager["module"], "nulavioProfiles")
+        self.assertEqual(manager["module"], self.API)
         self.assertEqual(manager["event"], "onChanged")
         self.assertTrue(manager["extensionApiIsTheInstance"], manager)
         self.assertTrue(manager["sameContext"], manager)
@@ -476,6 +480,73 @@ class ProfilesPersistentEventTest(unittest.TestCase):
         self.assertEqual(primed["afterConvert"], {"primed": 1, "woken": 1})
         self.assertEqual(primed["afterUnregister"], 0)
         self.assertIsNone(self.out["unknownEvent"])
+
+
+@requires_node
+class PersonalisePersistentEventTest(ProfilesPersistentEventTest):
+    """#1378: nulavioPersonalise.onChanged, whose only background listener redraws the ink of the toolbar's profile
+    icon, was a plain EventManager too: a light/dark change made while the Shell's event page was suspended left the
+    icon in the other scheme's ink until something else woke the page. It is persistent now, as nulavioProfiles' is
+    (the same checks, on its own parent.js); PersonaliseSubscribeTest runs it over the real module
+    (tests/integration/test_profiles.py SuspendedShellInkTest checks it on the engine)."""
+
+    PARENT = SHELL / "experiments" / "personalise" / "parent.js"
+    API = "nulavioPersonalise"
+    EXPORT = "NulavioPersonalise"
+
+
+@requires_node
+class PersonaliseSubscribeTest(unittest.TestCase):
+    """#1378: NulavioPersonalise.subscribe called its listener once its pref observers were in place, to read again
+    whatever changed before. With onChanged persistent, the engine subscribes again each time the Shell's event page is
+    suspended (a primed listener), so that call would wake the page after every suspension. Subscribing calls nothing by
+    itself now; every subscriber reads state() for what is in effect (background.js at its start, lib/appearance.js
+    after adding its listener, the settings page's look source in the same turn). tests/lib/personalise_subscribe_driver.mjs
+    runs the real module, then the real parent.js over it, against stand-ins for the engine."""
+
+    @classmethod
+    def setUpClass(cls):
+        done = subprocess.run(
+            [
+                "node",
+                str(ROOT / "tests" / "lib" / "personalise_subscribe_driver.mjs"),
+                str(SHELL / "modules" / "NulavioPersonalise.sys.mjs"),
+                str(SHELL / "experiments" / "personalise" / "parent.js"),
+                str(SHELL / "shared" / "options.json"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        cls.out = json.loads(done.stdout)
+
+    def test_subscribing_calls_nothing_by_itself(self):
+        self.assertEqual(self.out["cold"]["callsAfterSubscribe"], 0, self.out["cold"])
+        self.assertEqual(self.out["warm"]["callsAfterSubscribe"], 0, self.out["warm"])
+
+    def test_a_state_read_after_subscribing_comes_after_the_observers(self):
+        # Nothing re-reads for a subscriber any more, so a change between its state() and the observers would be lost:
+        # one read of the options file serves both, and the observers come first.
+        self.assertEqual(self.out["cold"]["fetchesInFlight"], 1, self.out["cold"])
+        self.assertTrue(self.out["cold"]["observedBeforeRead"], self.out["cold"])
+        self.assertIn("nulavio.appearance.accent", self.out["cold"]["observed"])
+        # A failed read is not kept: the next caller reads the file again.
+        self.assertEqual(self.out["failedRead"], {"code": "options-missing", "fetches": 0})
+
+    def test_a_change_is_still_announced_and_unsubscribing_leaves_nothing(self):
+        self.assertEqual(self.out["prefChange"], 1)
+        # The system's appearance: now, and again once the windows have restyled (#368).
+        self.assertEqual(self.out["lookChange"], {"now": 1, "pending": 2, "after": 3})
+        self.assertEqual(self.out["afterUnsubscribe"], {"prefObservers": 0, "lookObservers": 0, "timers": 0, "calls": 0})
+
+    def test_a_suspended_pages_primed_listener_wakes_it_only_for_a_change(self):
+        primed = self.out["primed"]
+        # Each suspension primes the listener again: none of them wakes the page by itself.
+        self.assertEqual(primed["runs"], [{"handler": True, "wakes": 0}, {"handler": True, "wakes": 0}])
+        self.assertEqual((primed["prefObservers"], primed["lookObservers"]), (0, 0))
+        # A light/dark change while it is suspended does.
+        self.assertEqual(primed["lookWakes"], 1)
 
 
 class VaultMethodsPageErrorsTest(unittest.TestCase):
