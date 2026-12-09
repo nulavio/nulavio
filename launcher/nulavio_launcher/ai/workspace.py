@@ -666,11 +666,11 @@ class ProfileTarget(Workspace):
 
         Under prefs_js_lock, which `nulavio run` holds while it appends to prefs.js: what it wrote meanwhile stays.
         And under the engine's own lock on the profile from the look at its engine to the replace (profile.engine_lock,
-        #842): an engine started meanwhile from outside the Bridge (the browser run directly, its profile menu) cannot
-        open the profile, so it neither loads the old file nor saves over the new one; one that took it first is
-        found, and the file is left to it. A prefs.js that cannot be read or replaced, or a lock still held after
-        PREFS_WAIT, leaves the file as it is: the next agent session clears it (R36), and this one starts or ends all
-        the same (review 2 of #826)."""
+        #842): an engine started meanwhile from outside the Bridge (the browser run directly, its profile menu) waits
+        for it (the engine tries again for up to 5 s) and opens the profile once the replace is done, so it neither
+        loads the old file nor saves over the new one; one that took it first is found, and the file is left to it. A
+        prefs.js that cannot be read or replaced, or a lock still held after PREFS_WAIT, leaves the file as it is: the
+        next agent session clears it (R36), and this one starts or ends all the same (review 2 of #826)."""
         prefs_js = self.profile_dir / "prefs.js"
         try:
             with profile.prefs_js_lock(self.profile_dir, wait=self.PREFS_WAIT):

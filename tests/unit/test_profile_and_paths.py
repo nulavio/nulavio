@@ -1854,7 +1854,7 @@ fd = os.open(os.path.join(folder, ".parentlock"), os.O_WRONLY | os.O_CREAT, 0o60
 try:
     fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # F_SETLK over the whole file, as nsProfileLock::LockWithFcntl
 except OSError:
-    print("refused", flush=True)  # the engine does not open the profile
+    print("refused", flush=True)  # one try: the engine tries again for up to 5 s (LockProfile), the test starts it again
     sys.exit(0)
 link = os.path.join(folder, "lock")
 os.symlink(f"127.0.0.1:+{os.getpid()}", link)  # after the lock, as the engine makes it
@@ -1877,10 +1877,11 @@ sys.stdin.read()
 
 def engine_stand_in(test: unittest.TestCase, folder: Path) -> tuple[subprocess.Popen, str]:
     """An engine started on `folder` from outside the launcher (#842): a child process that takes the fcntl lock of
-    the folder's `.parentlock` as the engine does (F_SETLK, never waited for), and only then makes its `+` link and
-    loads prefs.js. Gives the child and what it said: "refused" when the lock was held (the engine does not open the
-    profile), "open" when it has the profile; then a line on its stdin is its change, saved over prefs.js as the engine
-    saves it (what it loaded, with that change), and it says "saved"."""
+    the folder's `.parentlock` as the engine does (F_SETLK, which does not wait), and only then makes its `+` link and
+    loads prefs.js. Gives the child and what it said: "refused" when the lock was held (one try; the engine tries again
+    every 100 ms for up to 5 s, which a test does by starting it again), "open" when it has the profile; then a line
+    on its stdin is its change, saved over prefs.js as the engine saves it (what it loaded, with that change), and it
+    says "saved"."""
     child = subprocess.Popen(
         [sys.executable, "-I", "-c", ENGINE_STAND_IN, str(folder)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
@@ -1900,7 +1901,8 @@ class EngineStartedDuringPrepareTest(TempHome):
     """#842: `nulavio run` replaces prefs.js only while no engine uses the profile, and an engine started from outside
     the launcher (the packaged browser run directly, its own profile menu) does not take prefs_js_lock. The launcher
     holds the engine's own lock from its look at the profile to the end of the replace: such an engine started in
-    between does not open the profile, and one that took the profile first is left its prefs.js."""
+    between opens the profile only once the launcher is done, and one that took the profile first is left its
+    prefs.js."""
 
     ENGINE_CHANGE = 'user_pref("browser.engine.saved", true);'
 
@@ -1910,7 +1912,7 @@ class EngineStartedDuringPrepareTest(TempHome):
         self.prefs_js = self.prof.path / "prefs.js"
         (self.prof.path / ".parentlock").touch(0o600)  # as an engine that opened the profile before left it
 
-    def test_an_engine_started_during_the_replace_does_not_open_the_profile(self):
+    def test_an_engine_started_during_the_replace_opens_the_profile_only_after_it(self):
         self.prefs_js.write_text('user_pref("termsofuse.acceptedVersion", 4);\n')
         real_write = paths.write_private_file
         said = []

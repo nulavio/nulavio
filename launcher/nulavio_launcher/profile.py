@@ -1084,8 +1084,11 @@ def engine_lock(profile_dir: Path, name: str):
     """The engine's own lock on a profile, held by the launcher while it reads and then replaces the profile's prefs.js
     (#842): a write lock over the whole of its `.parentlock`, the lock an engine must take before it opens the profile
     (nsProfileLock::LockWithFcntl, F_SETLK, before its `+` lock link and before it reads prefs.js). An engine started
-    meanwhile, from anywhere (the packaged browser run directly, the engine's own profile menu), fails to take it and
-    does not open the profile, so it neither loads the file the launcher is about to replace nor saves over it.
+    meanwhile, from anywhere (the packaged browser run directly, the engine's own profile menu), cannot take it: it
+    tries again every 100 ms for up to 5 s (LockProfile, toolkit/xre/nsAppRunner.cpp) and opens the profile once the
+    launcher lets go, loading the replaced file, so it neither loads the file the launcher is about to replace nor
+    saves over it. Only a lock held past those 5 s makes it report the profile as in use; the launcher holds it for a
+    few file operations.
 
     Taken after the caller's own look (`running_pid`) and under prefs_js_lock, as an open-file-description lock: it
     conflicts with the engine's POSIX lock, and it is not let go when this process closes another handle on that file

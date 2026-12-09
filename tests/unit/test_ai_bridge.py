@@ -6916,10 +6916,10 @@ class WorkspaceTest(Home):
 
     ENGINE_CHANGE = 'user_pref("browser.engine.saved", true);'
 
-    def test_an_engine_started_during_the_clean_up_does_not_open_the_profile(self):
+    def test_an_engine_started_during_the_clean_up_opens_the_profile_only_after_it(self):
         """#842: an engine started from outside the Bridge (the browser run directly, its profile menu) between the
         clean-up's look at the profile and its replace of prefs.js fails to take the engine's own lock, which the
-        clean-up holds, and does not open the profile; once the clean-up is done it opens it and saves over the clean
+        clean-up holds, and tries again (for up to 5 s); once the clean-up is done it opens it and saves over the clean
         file."""
         from nulavio_launcher import paths
         from test_profile_and_paths import engine_saves, engine_stand_in
