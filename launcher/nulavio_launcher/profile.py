@@ -114,10 +114,11 @@ def _command_line(pid: int) -> list[str]:
     """Process `pid`'s command line, one string per argument, read as paths are: a profile directory whose name is not
     UTF-8 keeps its bytes (#942).
 
-    To give /proc/<pid>/cmdline, the kernel reads the process's memory under its mmap lock, which a process stuck
-    faulting on a network mount whose server no longer answers (its program installed there, say) holds as long
-    (#1463). That read is a bounded look (`_bounded_look`), and one that is not done in time raises TimeoutError, an
-    OSError, so the process is kept for the engine. An error of the read (the process gone, another user's) is raised
+    To give /proc/<pid>/cmdline, the kernel reads the process's memory under its mmap lock, and so may wait as long as
+    a process stuck on a network mount whose server no longer answers (its program installed there, say) keeps that
+    lock held, or wanted for writing (#1463; read in the kernel's code, not reproduced). That read is a bounded look
+    (`_bounded_look`), and one that is not done in time raises TimeoutError, an OSError, so the process is kept for
+    the engine. An error of the read (the process gone, another user's) is raised
     here, in the caller's thread, as before."""
 
     def read() -> bytes | OSError:
@@ -232,7 +233,7 @@ def _bounded_look(look: Callable[[], _Answer]) -> _Answer | None:
     The looks at files that reading an engine's lock makes beyond /proc (another profile's folder, #1086; the
     executable's file and a fork server's child's title, #1448) may be on a network mount whose server no longer
     answers (NFS `hard`, SSHFS), where they do not return, and the command (`vault status`, with the protection's lock
-    held) would wait as long; so may the read of the process's command line, which waits on the process's mmap lock
+    held) would wait as long; so may the read of the process's command line, which may wait on the process's mmap lock
     (#1463). Each caller reads None as the safe side: the process is kept for the engine. A look that
     did not end is left to end by itself, and while it has not, the next one is not started and is None at once, so a
     process never has more than one such thread. None too when no thread can be started (a limit on threads)."""

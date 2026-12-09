@@ -1058,8 +1058,9 @@ class ProfileTest(TempHome):
 
     def test_a_command_line_that_cannot_be_read_in_time_keeps_the_process_for_the_engine(self):
         """#1463: the command line (/proc/<pid>/cmdline) was read in the command's own thread. To give it, the kernel
-        takes the process's mmap lock, which a process stuck faulting on a network mount whose server no longer
-        answers (its program installed there) holds as long, so `vault status` waited with the protection's lock held.
+        takes the process's mmap lock, which a process stuck on a network mount whose server no longer answers (its
+        program installed there) may keep held, or wanted for writing, as long, so `vault status` could wait with the
+        protection's lock held.
         It is a bounded look now (`_bounded_look`, as the looks of #1086 and #1448): one that does not end in time
         keeps the process for this profile's engine, the safe side, whatever its executable; while it still waits, the
         next read starts no thread and keeps the process at once; once it ends, the command line is read again."""
@@ -1076,7 +1077,7 @@ class ProfileTest(TempHome):
 
         def hung_read():
             looked.set()
-            answers.wait(10)  # the process's mmap lock, held while it waits on the mount
+            answers.wait(10)  # the process's mmap lock, kept while it waits on the mount
 
         self.addCleanup(answers.set)
         for name, (exe, argv) in cases.items():
