@@ -372,12 +372,19 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     # folder is hidden whole rather than left read-only.
     hidden = [Path("/home"), home, *(Path(f) for f in EMPTY_DIRS), *runtime, *nulavio_dirs()]
     emptied: list[Path] = []
-    for folder in sorted(hidden, key=lambda f: len(f.parts)):  # a folder before those inside it
+    for folder in sorted(hidden, key=lambda f: len(f.parts)):
         if folder.is_dir() and not folder.is_symlink():  # /home is a link on some systems
-            # A runtime folder stays private (0700), as programs that use it check.
-            args += ["--perms", "0700"] if folder in runtime else []
-            args += ["--tmpfs", str(folder)]
             emptied.append(folder)
+    # Each is emptied where it leads on the host (#798): a folder under a linked parent (/var/tmp, /var a link) is
+    # reached inside through that link, which a folder emptied before may have taken away (/var -> /mnt/var-link with
+    # /mnt hidden), and bubblewrap then stops ("Can't mkdir parents"). The resolved path has no link, so the empty
+    # folder lands there, a folder before those inside it; bubblewrap makes the folders on the way in one emptied
+    # before. A path with no link (all but EMPTY_DIRS under a linked parent) is mounted as before.
+    places = {folder: _resolved(folder, f"the hidden folder {folder}") for folder in emptied}
+    for folder in sorted(emptied, key=lambda f: len(places[f].parts)):
+        # A runtime folder stays private (0700), as programs that use it check.
+        args += ["--perms", "0700"] if folder in runtime else []
+        args += ["--tmpfs", str(places[folder])]
     # Put back.
     sockets = [wayland] if wayland else []
     if socket_dir is not None:
@@ -423,10 +430,10 @@ def wrap(command: list[str], *, profile_dir: Path, engine_dir: Path, supervised:
     # The engine's folder may live under a hidden folder. Refused: / or a folder that holds one hidden or put back
     # before, such as the home folder (an engine straight in it, NULAVIO_ENGINE=~/nulavio) or a folder above it: put
     # back read-only there, it would show the browser what is hidden (#712).
-    # A folder hidden under a linked parent (/var/tmp, /var a link) is emptied where the link leads, as the link is
-    # still there inside: that place counts too (none of them is under another hidden folder).
+    # A folder hidden under a linked parent (/var/tmp, /var a link) is emptied where the link leads (#798): that place
+    # counts too.
     engine_dir = _resolved(Path(engine_dir), f"the engine's folder {engine_dir}")
-    linked = [_resolved(f) for f in emptied if _resolved(f) != f]
+    linked = [places[f] for f in emptied if places[f] != f]
     earlier = [Path("/proc"), Path("/dev"), *nodes, *emptied, *linked, *read_only]
     covered = Path("/") if engine_dir == Path("/") else next((f for f in earlier if f.is_relative_to(engine_dir)), None)
     if covered is not None:

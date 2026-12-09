@@ -222,9 +222,11 @@ def _run_temporary(args: argparse.Namespace, eng) -> int:
         temp.release()
 
 
-def _guard_allows(args: argparse.Namespace, prof) -> bool:
-    """Report the Guard's findings on the profile's prefs; False when a critical one refuses the start."""
-    findings = guard.audit(prof.path)
+def _guard_allows(args: argparse.Namespace, prof, findings: list[guard.Finding] | None = None) -> bool:
+    """Report the Guard's findings on the profile's prefs (`findings`, when the audit has run already); False when a
+    critical one refuses the start."""
+    if findings is None:
+        findings = guard.audit(prof.path)
     for finding in findings:
         if finding.severity != "info":
             _err(f"guard [{finding.severity}] {finding.pref}={finding.actual!r}: {finding.message}")
@@ -279,10 +281,12 @@ def _run(args: argparse.Namespace, eng, prof, supervise: bool = False, box=None)
     pid = prof.running_pid()
     if pid is not None:
         # An open profile is not prepared again: its files as they are now are audited before anything else.
-        if not _guard_allows(args, prof):
-            return 3
-        # It may have closed during the audit: then it is started afresh, prepared and audited below.
+        findings = guard.audit(prof.path)
+        # It may have closed during the audit: then it is started afresh, prepared and audited below, and this audit
+        # neither refuses nor is reported, a critical user.js line it found being one preparing may remove (#805).
         pid = prof.running_pid()
+        if pid is not None and not _guard_allows(args, prof, findings):
+            return 3
     command = engine_mod.build_command(eng, prof.path, url=args.url, private=args.private)
     confined = bool(getattr(args, "confined", False))
     if confined and pid is not None:
