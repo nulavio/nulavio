@@ -97,10 +97,23 @@ function showFilter(ublock, ready) {
    Where the build's policy grants it (`privateByPolicy`, read before uBlock Origin is installed), the line keeps its
    room while it is hidden (data-keep-room, pages.css), from the card's first frame: it comes in place, and nothing
    around it moves in a card the person may be reading (ADR 0010, item 5). Once read, that room stays: the policy
-   does not change while the browser runs, and a reading that fails does not take it back. */
+   does not change while the browser runs, and a reading that fails does not take it back.
+   The normal new tab says it too (#1369), under its one line of facts, while the line has not yet been on screen in
+   this profile (`privateUntold`, NulavioPrivacy.firstRun()): a person who leaves the welcome before uBlock Origin is
+   active ("Usar os padrões", "Configurar em 1 minuto" and "Começar a navegar" before it) meets it there, as every
+   way out of the first run ends on the normal new tab. Closing the tab records nothing, so the next new tab is the
+   first run's stage again, and the normal new tab says it once the person leaves that. Not while this tab is the
+   first run's stage (`firstRunHere`), and not in a tab that has already shown it in the welcome or "Tudo pronto". It
+   keeps no room: the new tab's line and details change with the filter's line anyway. Once a line is on screen in a
+   tab that is shown, that is recorded (seePrivate()), and the new tabs opened after it no longer say it; the one that
+   said it keeps it. */
 let filterPrivate = null;
 let filterPrivateRoom = false;
-const PRIVATE_NOTES = { "firstrun-welcome-filter-now": "firstrun-filter-private", "firstrun-filter-now": "firstrun-done-filter-private" };
+let privateUntold = false;
+let firstRunHere = false;
+let privateSeenOn = null;
+const PRIVATE_NOTES = { "firstrun-welcome-filter-now": "firstrun-filter-private", "firstrun-filter-now": "firstrun-done-filter-private",
+  "filter-now": "here-filter-private" };
 function notePrivate() {
   const on = filterPrivate === "policy" && document.querySelector('[data-status="filter"]').dataset.level === "ok";
   const drawn = { "firstrun-filter-private": "#firstrun-facts li", "firstrun-done-filter-private": '[data-copy="filter"]' };
@@ -110,6 +123,26 @@ function notePrivate() {
     if (filterPrivateRoom) {
       note.dataset.keepRoom = "";
     }
+  }
+  const here = privateUntold && !firstRunHere && (privateSeenOn === null || privateSeenOn === "here-filter-private");
+  document.getElementById("here-filter-private").hidden = !(on && here);
+  seePrivate();
+}
+
+/* The line counts as told once one of its copies is shown in a card on screen, in a tab the person is looking at
+   (#1369): recorded once per tab, never taken back. A tab in the background records it when it is shown (the
+   visibilitychange listener below). */
+function seePrivate() {
+  if (!privateUntold || privateSeenOn !== null || document.visibilityState !== "visible") {
+    return;
+  }
+  const shown = Object.values(PRIVATE_NOTES).find(id => {
+    const note = document.getElementById(id);
+    return !note.hidden && !note.closest("[hidden]");
+  });
+  if (shown) {
+    privateSeenOn = shown;
+    browser.nulavioPrivacy?.firstRunDone(["filter-private"]).catch(() => {});
   }
 }
 
@@ -226,6 +259,9 @@ for (const event of ["onInstalled", "onEnabled", "onDisabled", "onUninstalled"])
     }
   });
 }
+
+// A tab opened in the background tells the private-window line once it is looked at (#1369).
+document.addEventListener("visibilitychange", () => seePrivate());
 
 async function refresh() {
   // Every new tab reads these; they are independent, so they go out together
@@ -817,6 +853,11 @@ async function firstRun() {
     return;
   }
   const start = await privacy.firstRun().catch(() => null);
+  // Whether the private-window line is still to be said (#1369): by the stage's cards while this tab is the first run,
+  // and by the normal new tab once it is not.
+  privateUntold = start?.privateUntold === true;
+  firstRunHere = Boolean(start?.active);
+  notePrivate();
   if (!start?.active) {
     return;
   }
@@ -891,6 +932,9 @@ async function firstRun() {
     // While a first-run card is the page's question, the search is not its main action.
     searchButton.classList.toggle("button--primary", !step);
     searchButton.classList.toggle("button--secondary", Boolean(step));
+    // The private-window line: told once a card that shows it is on screen; the normal new tab's copy once it ends.
+    firstRunHere = Boolean(step);
+    notePrivate();
   };
   const leave = () => {
     // A card shown again by "Voltar" and left as it was is not a question any more.

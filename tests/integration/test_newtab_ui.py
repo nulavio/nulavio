@@ -242,7 +242,7 @@ return {
             "Services.prefs.setBoolPref('nulavio.dns.chosen', false);",
             [done],
         )
-        self.addCleanup(self.m.chrome, "Services.prefs.setStringPref('nulavio.firstrun.done', 'finished');")
+        self.addCleanup(self.m.chrome, "Services.prefs.setStringPref('nulavio.firstrun.done', 'finished,filter-private');")
 
     def cards(self) -> dict:
         return self.m.execute(self.FIRSTRUN)

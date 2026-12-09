@@ -318,6 +318,8 @@ async function procFile(path, maxBytes) {
   }
   return new TextEncoder().encode(text).slice(0, maxBytes ?? 0);
 }
+// The root file system, a local one: the engine's lock reader looks at another profile's folder there (#1086).
+const ROOT_MOUNT = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n";
 globalThis.IOUtils = {
   exists: async path => state.files.has(path),
   // The mount table, as bytes: a volume at the profile's folder while its state is "unlocked", after `filler` bytes of
@@ -338,7 +340,7 @@ globalThis.IOUtils = {
     const point = profile.path.replace(/[ \t\n\\]/g, c => `\\${c.charCodeAt(0).toString(8).padStart(3, "0")}`);
     const rows = (kinds, from) => kinds.map((kind, i) => `${from + i} ${i ? from - 1 + i : 25} 0:${from + 4 + i} / ${point} rw - ${kind} /x rw\n`);
     const twin = rows(state.twin, 60).flatMap(row => row.split("\uFFFD").flatMap((part, i) => [...(i ? [0xff] : []), ...new TextEncoder().encode(part)]));
-    const head = new TextEncoder().encode(other + rows(at, 36).join(""));
+    const head = new TextEncoder().encode(ROOT_MOUNT + other + rows(at, 36).join(""));
     const table = new Uint8Array(head.length + twin.length);
     table.set(head);
     table.set(twin, head.length);
@@ -597,6 +599,7 @@ async function launch({
   state.processes = new Map();
   state.lockAges = new Map();
   state.replaced = new Map();
+  state.files.set("/profiles", "folder");
   state.files.set("/profiles/personal", "folder"); // another profile's folder
   state.files.set(PERSONAL_LOSSY, "folder"); // and one whose name ends in U+FFFD
   state.files.set("/opt/tools/firefox (deleted)", "file");

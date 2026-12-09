@@ -21,8 +21,8 @@
       {
         "name": "firstRunDone", "type": "function", "async": true,
         "parameters": [{
-          "name": "steps", "type": "array", "maxItems": 8,
-          "items": { "type": "string", "enum": ["welcome", "layout", "dns", "passwords", "default-browser", "updates", "profile", "finished"] }
+          "name": "steps", "type": "array", "maxItems": 9,
+          "items": { "type": "string", "enum": ["welcome", "layout", "dns", "passwords", "default-browser", "updates", "profile", "finished", "filter-private"] }
         }]
       }
     ],
