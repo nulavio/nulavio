@@ -2135,6 +2135,46 @@ class VaultFolderTest(StorageCase):
             self.assertFalse(first[0] == second[0] == "fusermount", "two attempts with no pause between them")
         self.assertEqual(table, [self._own_volume_row(prof, b"40", b"35")])
 
+    def test_a_volume_gone_during_the_pause_after_a_success_leaves_the_other_file_system(self):
+        # #1001 review, round 3: SSHFS over the volume, the first `-u` takes it, and during the pause before the next
+        # attempt the volume goes (unmounted by hand, P.vault moved aside) and SSHFS is mounted at P again, or nothing
+        # is left. The volume is asked for again after the pause: no second `-u` takes the user's file system, and the
+        # profile is locked (#1101).
+        requests = {
+            "Container.unmount, strict": lambda prof: storage.Container(prof.path).unmount(strict=True),
+            "nulavio vault lock": lambda prof: profiles.lock(prof),
+            "end of a supervised run": lambda prof: profiles.lock(prof, after_exit=True),
+        }
+        for n, (name, request) in enumerate(requests.items()):
+            for leave in (True, False):
+                with self.subTest(name, sshfs_left=leave):
+                    prof, _ = self.encrypted_profile(f"pause-swap-{n}-{int(leave)}")
+                    os.chmod(prof.path, 0o700)
+                    root = storage.Container(prof.path).root
+                    table = [self._own_volume_row(prof, b"40", b"35"), self._sshfs_at(prof, b"41", b"40")]
+                    sshfs = self._sshfs_at(prof, b"36", b"35")
+                    swapped = []
+
+                    def sleep(_seconds, table=table, sshfs=sshfs, root=root, swapped=swapped, leave=leave):
+                        if not swapped:
+                            swapped.append(True)
+                            table[:] = [sshfs] if leave else []
+                            os.rename(root, root.with_name(root.name + ".aside"))
+
+                    clock = mock.Mock(wraps=time)  # storage's clock only
+                    clock.sleep.side_effect = sleep
+                    with (
+                        self._stack_at_folder(prof, table) as fusermount,
+                        mock.patch.object(storage, "time", clock),
+                        mock.patch.object(profile.Profile, "running_pid", autospec=True, return_value=None),
+                    ):
+                        request(prof)
+                    self.assertEqual(swapped, [True])
+                    self.assertEqual(fusermount, [["-u", str(prof.path)]])
+                    self.assertEqual(table, [sshfs] if leave else [])
+                    if not leave:
+                        self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), storage.LOCKED_MODE)
+
     def test_deleting_a_profile_whose_folder_still_has_another_file_system_after_the_unmount_deletes_nothing(self):
         # #1001 review: Container.destroy() (the clean-up of a protection that failed in profiles.create) unmounts, then
         # walks the profile's folder P, makes every directory writable and deletes it. The unmount now stops, as locked,
