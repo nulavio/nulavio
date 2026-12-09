@@ -1618,12 +1618,28 @@ def open_private_window(m: Marionette, timeout: float = 20) -> str:
                 m.switch_to(start)
             except (MarionetteError, OSError):  # OSError: the connection to Marionette is lost or timed out
                 pass  # that window is gone too
+        elif target is not None:
+            _leave_window(m, target)  # no tab to go back to: not the one about to close, or Marionette loses its context
         if target is not None:
             try:
                 m.chrome(CLOSE_WINDOW, [target])
             except (MarionetteError, OSError):
                 pass  # closed already, or Marionette was in it and lost its context
         raise
+
+
+def _leave_window(m: Marionette, target: str) -> None:
+    """Switch to a tab of any window but the one whose browsing context id is `target`, if one still answers."""
+    try:
+        for handle in m.window_handles():
+            try:
+                m.switch_to(handle)
+                if not m.chrome("return String(window.browsingContext.id) === arguments[0];", [target]):
+                    return
+            except MarionetteError:
+                continue  # a tab that closed meanwhile
+    except (MarionetteError, OSError):
+        pass
 
 
 def _ready_private_window(m: Marionette, target: str, timeout: float) -> str:

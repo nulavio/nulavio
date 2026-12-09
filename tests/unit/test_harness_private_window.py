@@ -198,7 +198,7 @@ class OpenPrivateWindowTest(unittest.TestCase):
         m.windows["7"]["url"] = "http://127.0.0.1/"
         with self.assertRaisesRegex(AssertionError, "about:privatebrowsing"):
             harness.open_private_window(m, timeout=0.3)
-        self.assertEqual(m.current, "new")  # nowhere to go back to
+        self.assertEqual(m.current, "main")  # not its start tab, which is gone, but a tab outside the closed window
         self.assertEqual(m.closed, ["7"])
 
 
