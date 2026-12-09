@@ -125,8 +125,8 @@ async function commandLine(pid) {
     That the title is no file is looked up as `walk` looks (#1448): it starts with the executable's path, so the look
     goes through the executable's folder, which may be on a network mount that no longer answers. Looked up only on
     local file systems with no link on the way (`mounts`, the mount table), it is no file when an entry on the way is
-    not there; anything else (a link, a mount elsewhere, a table that cannot be read) is not a child, and the process
-    stays the engine. */
+    not there, or is a name too long to be one (a whole title has one); anything else (a link, a mount elsewhere, a
+    table that cannot be read) is not a child, and the process stays the engine. */
 function engineChild(argv, exe, flags, mounts) {
   if (argv.length > 1 && argv[1] === "-contentproc") {
     return true;
@@ -259,7 +259,9 @@ const NOT_THERE = Symbol("not there");
     otherwise. Each is checked before it is looked at, from the root down, so no look reaches another file system. A
     link is not followed: nsIFile reads where one leads only by looking there (`target`), and `normalize` follows every
     link on the way. `missing` is what an entry on the way that is not there gives (null unless asked, #1448): one
-    checked as the others were, so nothing below it is either. */
+    checked as the others were, so nothing below it is either. A name too long for its file system (ENAMETOOLONG,
+    over 255 bytes on most) is not there either: a fork server's child's title has one, from the executable's name to
+    the next "/" in its arguments. */
 function walk(path, mounts, depth = 0, missing = null) {
   if (!path.startsWith("/")) {
     return null;
@@ -280,7 +282,8 @@ function walk(path, mounts, depth = 0, missing = null) {
       }
     }
   } catch (e) {
-    return e?.result === Cr.NS_ERROR_FILE_NOT_FOUND ? missing : null; // not there, or it cannot be looked up
+    const absent = e?.result === Cr.NS_ERROR_FILE_NOT_FOUND || e?.result === Cr.NS_ERROR_FILE_NAME_TOO_LONG;
+    return absent && e.result !== undefined ? missing : null; // not there, or it cannot be looked up
   }
   return walked || "/";
 }

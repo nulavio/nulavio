@@ -292,8 +292,11 @@ const ctypes = {
     };
   },
 };
+// A name over 255 bytes (NAME_MAX), which lstat refuses (ENAMETOOLONG) before it looks for it, as access(F_OK) does
+// (#1448).
+const tooLong = path => new TextEncoder().encode(path.split("/").pop()).length > 255;
 globalThis.Ci = { nsIFile: {} };
-globalThis.Cr = { NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
 globalThis.Cc = {
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
@@ -311,6 +314,9 @@ globalThis.Cc = {
       isSymlink() {
         hangs(this.path, false); // lstat: the link itself
         state.onLook?.(this.path);
+        if (tooLong(this.path)) {
+          throw Object.assign(new Error("NS_ERROR_FILE_NAME_TOO_LONG"), { result: 0x80520011 });
+        }
         if (!state.files.has(this.path)) {
           throw Object.assign(new Error("NS_ERROR_FILE_NOT_FOUND"), { result: 0x80520012 });
         }
@@ -362,6 +368,12 @@ const STAGING = `${PROFILE}.plaintext-migrating`;
 // LOCK_AGE ago). The engine made the lock after it started; every other one started after the lock.
 const ENGINE = "/usr/lib64/nulavio/nulavio-bin";
 const NAS_ENGINE = "/mnt/nas/nulavio/nulavio-bin";
+const WHOLE_TITLE = [
+  `${ENGINE} -contentproc -isForBrowser -prefsHandle 0:27109 -prefMapHandle 1:301886 -jsInitHandle 2:161360`,
+  "-parentBuildID 20261127145149 -sandboxReporter 3 -chrootClient 4 -ipcHandle 5",
+  "-initialChannelId {cba1cac4-5f0e-4d1b-9a43-2c7e8b6d1f20} -parentPid 14362 -greomni /usr/lib64/nulavio/omni.ja",
+  "-appomni /usr/lib64/nulavio/browser/omni.ja -appDir /usr/lib64/nulavio/browser 2 tab",
+].join(" ");
 const later = LOCK_AGE - 60e3;
 const PROCESSES = {
   running: { comm: "nulavio-bin", state: "S", threads: 60, age: LOCK_AGE + 5e3, exe: ENGINE, argv: [ENGINE, "--profile", PROFILE] },
@@ -386,6 +398,9 @@ const PROCESSES = {
   other_profile_via_nas: { comm: "firefox", state: "S", threads: 60, age: later, exe: "/usr/lib64/firefox/firefox", argv: ["firefox", "--profile", "/profiles/to-nas"], holds: "/mnt/nas/personal" },
   // A fork server's child: retitled, forked with no exec since (flags: PF_FORKNOEXEC).
   content: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [`${ENGINE} -contentproc -isForBrowser 4000 tab`], flags: 0x40 },
+  // #1448 review: one with a whole title, as the engine gives it. From the executable's name to the next "/" (in
+  // -greomni's value) it is one entry of 268 bytes, too long to be a file's name.
+  content_whole_title: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: ENGINE, argv: [WHOLE_TITLE], flags: 0x40 },
   // #1448: the engine program installed on a network mount: a fork server's child of it, and another profile's engine
   // (its profile's folder on the root file system).
   content_nas: { comm: "Isolated Web Co", state: "S", threads: 30, age: later, exe: NAS_ENGINE, argv: [`${NAS_ENGINE} -contentproc -isForBrowser 4000 tab`], flags: 0x40 },
@@ -431,6 +446,10 @@ function prepare(conditions) {
   }
   state.files.set("/profiles/to-nas", "link");
   state.targets.set("/profiles/to-nas", "/mnt/nas/personal");
+  // The engine program's folders (#1448: a fork server's child's title is looked up one entry at a time).
+  for (const folder of ["/usr", "/usr/lib64", "/usr/lib64/nulavio"]) {
+    state.files.set(folder, "folder");
+  }
   if (engine) {
     state.files.set(`${PROFILE}/lock`, "link");
     state.targets.set(`${PROFILE}/lock`, "127.0.1.1:+4242");
@@ -623,6 +642,7 @@ const cases = {
   staged_plain_reused_pid: () => launch({ staged: true, settle: undone, engine: "reused", running: false }),
   staged_plain_other_profile: () => launch({ staged: true, settle: undone, engine: "other_profile", running: false }),
   staged_plain_content_process: () => launch({ staged: true, settle: undone, engine: "content", running: false }),
+  staged_plain_content_whole_title: () => launch({ staged: true, settle: undone, engine: "content_whole_title", running: false }),
   staged_plain_zombie: () => launch({ staged: true, settle: undone, engine: "zombie", running: false }),
   staged_moved_reused_pid: () => launch({ lock: "unlocked", staged: true, settle: undone, engine: "reused", running: false, urls: ["https://example.org/moved"] }),
   staged_locked_reused_pid: () => launch({ lock: "locked", staged: true, settle: finished, engine: "reused", urls: ["https://example.org/moved"] }),

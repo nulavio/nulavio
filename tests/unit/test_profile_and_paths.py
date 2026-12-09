@@ -910,6 +910,24 @@ class ProfileTest(TempHome):
         # A child started as `<executable> -contentproc ...` (its second argument) is one whatever its flags.
         with self.subTest("a content process"):
             self.assertTrue(self.later_process(engine, [engine, "-contentproc", "4242", "tab"], mine, forked=False))
+        # #1448 review: a whole title, the executable's folder there. From the executable's name to the next "/" (in
+        # -greomni's value) it is one entry longer than a file's name can be (ENAMETOOLONG): no file, so a child.
+        installed = base / "engine"
+        installed.mkdir()
+        engine = str(installed / "nulavio-bin")
+        whole = " ".join(
+            [
+                f"{engine} -contentproc -isForBrowser -prefsHandle 0:27109 -prefMapHandle 1:301886",
+                "-jsInitHandle 2:161360 -parentBuildID 20261127145149 -sandboxReporter 3 -chrootClient 4 -ipcHandle 5",
+                "-initialChannelId {cba1cac4-5f0e-4d1b-9a43-2c7e8b6d1f20} -parentPid 14362",
+                f"-greomni {installed}/omni.ja -appomni {installed}/browser/omni.ja -appDir {installed}/browser 2 tab",
+            ]
+        )
+        self.assertGreater(len(os.fsencode(whole[len(str(installed)) + 1 :].split("/")[0])), 255)
+        with self.subTest("a fork server's child with a whole title"):
+            self.assertTrue(self.later_process(engine, [whole], mine, forked=True))
+        with self.subTest("an engine run by a file of that name"):
+            self.assertFalse(self.later_process(engine, [whole], mine, forked=False))
 
     def test_forked_without_exec_reads_the_kernels_flag(self):
         """_forked_without_exec on real processes: a process started by exec is not, its child forked with no exec is
