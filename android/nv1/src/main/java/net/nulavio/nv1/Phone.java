@@ -143,8 +143,14 @@ public final class Phone {
         if (!(qr.get("e") instanceof Long)) {
             throw new PhoneRejected("bad-message"); // no expiry to compare: malformed, not expired
         }
-        if (now() > (Long) qr.get("e")) {
+        long expiry = (Long) qr.get("e");
+        long now = now();
+        if (now > expiry) {
             throw new PhoneRejected("expired");
+        }
+        long maxExpiry = now > Long.MAX_VALUE - Nv1.MAX_PAIRING_AHEAD ? Long.MAX_VALUE : now + Nv1.MAX_PAIRING_AHEAD;
+        if (expiry > maxExpiry) {
+            throw new PhoneRejected("bad-message"); // further ahead than invite lifetime + clock skew (#797)
         }
         byte[] commitment = B64.decode(str(qr, "c"));
         if (commitment.length != 32) {
