@@ -1472,6 +1472,10 @@ class LastTabCloseTest(unittest.TestCase):
         self.assertIn('(await browser.runtime.sendMessage({ type: "close-own-tab" })) !== true', body)
         self.assertIn('failed(t("tabCloseFailed"))', body.split("catch", 1)[1])
         self.assertNotIn("about:", body)
+        # The page asks once its own document has loaded: the background refuses a tab it finds loading (#1433).
+        wait = 'if (document.readyState !== "complete") {'
+        self.assertLess(body.index(wait), body.index("browser.runtime.sendMessage("))
+        self.assertIn('window.addEventListener("load", resolve, { once: true })', body)
         # A second click while the tab closes does nothing; a failure lets the page try again.
         self.assertLess(body.index("if (closing) {"), body.index("browser.runtime.sendMessage("))
         self.assertLess(body.index("closing = true;"), body.index("try {"))
@@ -1533,7 +1537,8 @@ class LastTabCloseTest(unittest.TestCase):
 # Tab events (#1394) travel as the engine's do, on one ordered channel with the answers: an event for a change made
 # before a call's answer was read reaches the listeners before that answer; one for a change made after it comes
 # a turn later, after the closer has acted on the answer. `startLoading` starts a navigation whose address has not
-# changed yet; `reorder` moves a tab within its window.
+# changed yet, and the tab reads as loading until `stopLoading` (a load that ended without a new page, as a 204
+# does); `reorder` moves a tab within its window.
 TAB_CLOSER = r"""
 const { readFileSync } = await import("node:fs");
 const source = readFileSync(process.argv[1], "utf8");
@@ -1573,7 +1578,12 @@ function world(windows) {
   w.tabs = {
     onUpdated: event("onUpdated"), onAttached: event("onAttached"), onDetached: event("onDetached"),
     onMoved: event("onMoved"), onRemoved: event("onRemoved"),
-    async get(id) { await later(); flush(); const f = find(id); return { id, windowId: f.windowId, url: f.tab.url }; },
+    async get(id) {
+      await later();
+      flush();
+      const f = find(id);
+      return { id, windowId: f.windowId, url: f.tab.url, status: f.tab.status ?? "complete" };
+    },
     async query({ windowId, hidden }) {
       const first = w.beforeQuery;
       w.beforeQuery = null;
@@ -1584,7 +1594,7 @@ function world(windows) {
       flush();
       const found = (state.get(windowId) ?? [])
         .filter(t => hidden === undefined || Boolean(t.hidden) === hidden)
-        .map(t => ({ id: t.id, windowId, url: t.url, hidden: Boolean(t.hidden) }));
+        .map(t => ({ id: t.id, windowId, url: t.url, hidden: Boolean(t.hidden), status: t.status ?? "complete" }));
       const then = w.afterQuery;
       w.afterQuery = null;
       then?.();
@@ -1633,11 +1643,18 @@ function world(windows) {
   w.navigate = (id, url) => {
     const { windowId, tab } = find(id);
     tab.url = url;
+    tab.status = "loading";
     emit("onUpdated", id, { status: "loading", url }, info(id, windowId, tab));
   };
   w.startLoading = id => {
     const { windowId, tab } = find(id);
+    tab.status = "loading";
     emit("onUpdated", id, { status: "loading" }, info(id, windowId, tab));
+  };
+  w.stopLoading = id => {
+    const { windowId, tab } = find(id);
+    tab.status = "complete";
+    emit("onUpdated", id, { status: "complete" }, info(id, windowId, tab));
   };
   w.reorder = id => {
     const { windowId, list, tab } = find(id);
@@ -1823,6 +1840,22 @@ const out = {};
   const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
   out.loadingAfterReplacement = { left, closed: w.closed, one: w.tabsOf(1) };
 }
+{ // #1433: a navigation started in the tab, its address not changed yet, reported before the close was asked (the
+  // page set its address and asked in one script): the look finds the tab loading, and it is never removed.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  w.startLoading(1);
+  await later(); // the event reached the background before the close did, with no close listening yet
+  const left = await tabCloser(w.tabs)(1, page(1)).then(() => "removed", e => String(e.message));
+  out.loadingBeforeAsked = { left, closed: w.closed, one: w.tabsOf(1), listening: w.listening() };
+}
+{ // #1433: a load that ended before the close was asked, with no new page (a 204): the tab closes.
+  const w = world({ 1: [{ id: 1 }, { id: 3 }] });
+  w.startLoading(1);
+  w.stopLoading(1);
+  await later();
+  const answer = await tabCloser(w.tabs)(1, page(1));
+  out.loadEndedBeforeAsked = { answer, closed: w.closed, one: w.tabsOf(1) };
+}
 { // #1394: dragged within its tab strip as it was counted: looked at once more before it is removed.
   const w = world({ 1: [{ id: 1 }, { id: 3 }] });
   let looks = 0;
@@ -1933,6 +1966,14 @@ class TabCloserTest(unittest.TestCase):
         self.assertEqual(self.out["loadingAsCounted"], {"left": left, "closed": [], "one": [1, 3], "listening": 0})
         self.assertEqual(self.out["loadingWhileQueued"], {"left": left, "closed": [], "one": [2, 3], "listening": 0})
         self.assertEqual(self.out["loadingAfterReplacement"], {"left": left, "closed": [], "one": [1]})
+
+    def test_a_tab_already_loading_when_its_close_is_asked_is_never_removed(self):
+        # #1433: on the engine, a page that sets its address and asks to close in one script starts the load before
+        # its message reaches the background, so the engine reports the load before the close listens: the look
+        # finds the tab loading. A load that ended before the close (no new page) does not keep the tab.
+        left = "the page that asked left its tab"
+        self.assertEqual(self.out["loadingBeforeAsked"], {"left": left, "closed": [], "one": [1, 3], "listening": 0})
+        self.assertEqual(self.out["loadEndedBeforeAsked"], {"answer": True, "closed": [], "one": [3]})
 
     def test_a_tab_moved_as_it_was_counted_is_counted_again_before_it_is_removed(self):
         # #1394: two counts to decide, and one more because the engine reported the move before the second answer.
