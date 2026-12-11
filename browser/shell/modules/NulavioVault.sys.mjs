@@ -93,9 +93,10 @@ const NO_TOOLS = new Set(["tools-missing", "storage-unavailable"]);
  * start, or one closing the profile whose engine had just exited, unmounted the volume, and the engine started on the
  * bare, read-only folder. Resolves "held", or "unheld" when the tools are not there (tools-missing,
  * storage-unavailable), which never stopped an unlocked profile from starting. Throws VaultError: "locked" when the
- * volume is gone by now (the caller turns the launch into an unlock), or the helper's refusal ("busy",
- * "storage-failed", "failed", "helper-failed"; "hold-failed" for an answer that is no hold), and nothing may be started
- * then.
+ * volume is gone by now (the caller turns the launch into an unlock), or the helper's refusal ("storage-failed",
+ * "failed", "helper-failed"; "hold-failed" for an answer that is no hold), and nothing may be started then. The
+ * helper's "busy" is "hold-busy" here (#1464): it means that another change holds the profile's state lock, which
+ * err_busy's words (files of the profile still in use) do not say.
  */
 export async function holdForStart(path) {
   let answer;
@@ -104,6 +105,9 @@ export async function holdForStart(path) {
   } catch (e) {
     if (NO_TOOLS.has(e?.code)) {
       return "unheld";
+    }
+    if (e?.code === "busy") {
+      fail("hold-busy");
     }
     throw e;
   }

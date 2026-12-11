@@ -1682,7 +1682,10 @@ class SiteTest(unittest.TestCase):
             with self.subTest(page=page):
                 tree = self.tree(page)
                 lead = " ".join(next(n for n in tree.all("p") if "lead" in n.classes()).text().split())
-                self.assertRegex(lead, r"cifra no disco os perfis que você protege|encrypts the profiles you protect")
+                self.assertRegex(
+                    lead,
+                    r"cifra no disco os arquivos dos perfis que você protege|encrypts the files of the profiles you protect",
+                )
                 vault = next(n for n in tree.all("section") if n.attrs.get("id") == "vault")
                 fine = " ".join(next(n for n in vault.walk() if "fine" in n.classes()).text().split())
                 # The fine line carries C09's sentence on the system login, whole, with the empty keyring (U-T1).
@@ -1732,6 +1735,12 @@ class SiteTest(unittest.TestCase):
             with self.subTest(page=page):
                 self.assertNotRegex(text, r"(?i)cifra seus perfis|encrypts your profiles")
                 self.assertNotRegex(text, r"(?i)separados e cifrados|kept apart and encrypted")
+                # #1363 (R89): say a protected profile's files stay encrypted, not the whole profile.
+                self.assertNotRegex(text, r"(?i)perfis cifrados no disco|profiles encrypted on disk")
+                self.assertNotRegex(
+                    text,
+                    r"(?i)cifrados no disco os perfis que você protege|(?<!files of )the profiles you protect encrypted on disk",
+                )
                 self.assertNotRegex(text, r"(?i)todos parecem iguais|everyone looks alike|igual a todos|identical to every")
                 if shipped:
                     self.assertNotRegex(text, r"(?i)ainda não pode ser baixado|cannot be downloaded yet")
@@ -1750,6 +1759,14 @@ class SiteTest(unittest.TestCase):
                 text = " ".join(self.read(page).split())
                 self.assertNotRegex(text, r"(?i)celular e chave FIDO2 em breve|phone and FIDO2 key coming soon")
                 self.assertIn("#227", text)
+        # #1363 (R89): message-house boilerplates also say the files of protected profiles stay encrypted.
+        mh = (ROOT / "docs" / "marketing" / "message-house.md").read_text(encoding="utf-8")
+        self.assertNotRegex(
+            mh,
+            r"(?i)keeps the profiles you protect encrypted|mantém criptografados os perfis que você protege",
+        )
+        self.assertIn("keeps the files of the profiles you protect encrypted while they are locked", mh)
+        self.assertIn("mantém criptografados os arquivos dos perfis que você protege enquanto estão bloqueados", mh)
 
     def test_the_link_page_is_one_form_that_posts_to_its_own_address(self):
         """What a sign-up is answered with: the worker serves it with the key in the address (?k=…), and
