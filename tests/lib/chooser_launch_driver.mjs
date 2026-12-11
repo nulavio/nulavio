@@ -270,8 +270,8 @@ const modules = {
       throw Object.assign(new Error("not here"), { code: "helper-failed" });
     },
     // holdForStart (#1108), as the Vault's tools answer it: held while the volume is open (here, while the profile's
-    // files read as unlocked), "locked" once it is gone; holdFails: the helper's refusal, by its code; noTools: no tools
-    // there, "unheld". holds: how many were asked.
+    // files read as unlocked), "locked" once it is gone; holdFails: the refusal it throws, by its code ("hold-busy" for
+    // the helper's "busy", #1464); noTools: no tools there, "unheld". holds: how many were asked.
     holdForStart: async () => {
       state.holds += 1;
       if (state.holdFails) {
@@ -856,7 +856,9 @@ const cases = {
   startup_unlocked_unmounted: () => launch({ lock: "unlocked", startup: true, onRead: () => (state.lock = "locked") }),
   startup_unlocked_unmounted_unlocked_again: () =>
     launch({ lock: "unlocked", startup: true, onRead: () => (state.lock = "locked"), unlock: () => ((state.lock = "unlocked"), {}) }),
-  startup_unlocked_busy: () => launch({ lock: "unlocked", startup: true, holdFails: "busy" }),
+  startup_unlocked_busy: () => launch({ lock: "unlocked", startup: true, holdFails: "hold-busy" }),
+  // #1464: the tools are there (without them the profile starts unheld) and did not answer: not the "missing" words.
+  startup_unlocked_helper_failed: () => launch({ lock: "unlocked", startup: true, holdFails: "helper-failed" }),
   startup_unlocked_failed: () => launch({ lock: "unlocked", startup: true, holdFails: "storage-failed" }),
   startup_unlocked_no_tools: () => launch({ lock: "unlocked", startup: true, noTools: true }),
   startup_plain: () => launch({ startup: true }),
