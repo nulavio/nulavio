@@ -11094,5 +11094,62 @@ class LaunchHoldTest(StorageCase):
         (prof.path / "lock").unlink()
 
 
+class MigrationUnderLockTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-miglock-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_encrypt_existing_refuses_a_profile_opened_before_the_migration_lock_was_taken(self):
+        """#1037, #1471: encrypt_existing() rechecks running_pid(strict=True) under _migration_lock before recording
+        or renaming P, so an engine (or AI Bridge start) that opened the profile while protection waited for the lock
+        never has its live profile moved underneath it."""
+        prof_dir = self.tmp / "plain"
+        prof_dir.mkdir()
+        (prof_dir / "prefs.js").write_text("// ok\n", encoding="utf-8")
+        box = storage.Container(prof_dir)
+        vault = core.Vault.create(box.vault_path)
+        self.addCleanup(vault.lock)
+        vault.add_password("test-passphrase-for-migration-check")
+
+        with (
+            mock.patch.object(profile.Profile, "running_pid", return_value=4242) as check_pid,
+            self.assertRaises(profile.ProfileInUse) as ctx,
+        ):
+            storage.encrypt_existing(prof_dir, vault)
+        self.assertIn("is open", str(ctx.exception))
+        check_pid.assert_called_once_with(strict=True)
+        self.assertTrue(prof_dir.is_dir())
+        self.assertFalse(prof_dir.with_name(prof_dir.name + ".plaintext-migrating").exists())
+        self.assertFalse(box.root.exists())
+
+        with (
+            mock.patch.object(profile.Profile, "running_pid", side_effect=OSError(errno.EIO, "io error")),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            storage.encrypt_existing(prof_dir, vault)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertTrue(prof_dir.is_dir())
+        self.assertFalse(prof_dir.with_name(prof_dir.name + ".plaintext-migrating").exists())
+
+    def test_release_closes_the_migration_lock_descriptor_even_when_unlink_fails(self):
+        """#1471 review: a failing unlink in _release() must still close the fd so the flock is never leaked."""
+        prof_dir = self.tmp / "plain"
+        prof_dir.mkdir()
+        fd = storage._migration_lock(prof_dir, wait=False)
+        self.assertIsNotNone(fd)
+        with (
+            mock.patch.object(Path, "unlink", side_effect=OSError(errno.EACCES, "denied")),
+            self.assertRaises(OSError),
+        ):
+            storage._release(prof_dir, fd)
+        # Descriptor must be closed (EBADF on fstat) and a fresh lock acquisition must succeed.
+        with self.assertRaises(OSError) as closed_err:
+            os.fstat(fd)
+        self.assertEqual(closed_err.exception.errno, errno.EBADF)
+        fd2 = storage._migration_lock(prof_dir, wait=False)
+        self.assertIsNotNone(fd2)
+        storage._release(prof_dir, fd2)
+
+
 if __name__ == "__main__":
     unittest.main()

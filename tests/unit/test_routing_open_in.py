@@ -113,6 +113,17 @@ class OpenInTest(unittest.TestCase):
         self.assertEqual((case["error"], case["tool"]), ("locked", ["hold-for-engine"]), case)
         self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
 
+    def test_a_hold_the_helper_refuses_as_busy_is_hold_busy_and_starts_nothing(self):
+        """#1464: the helper's "busy" for the hold means that another change holds the profile's state lock, which
+        err_busy's words (files still in use) do not say: the real holdForStart answers "hold-busy" for it, the code
+        the menus, the panel, Settings and the chooser show in words of its own. Any other refusal is passed on as the
+        helper said it. Either way, no engine is started."""
+        for name, code in (("hold_busy", "hold-busy"), ("hold_storage_failed", "storage-failed")):
+            with self.subTest(name):
+                case = self.cases[name]
+                self.assertEqual((case["error"], case["tool"]), (code, ["hold-for-engine"]), case)
+                self.assertEqual((case["sent"], case["started"], case["helper"]), ([], [], []), case)
+
     def test_a_profile_deleted_as_its_lock_is_read_again_gets_no_engine_started(self):
         """#1106 review: nothing answered, and the profile is deleted in Settings (or its id given to a new profile)
         while its lock state is read again before the start. That read still says "plain", so the profile is looked up
