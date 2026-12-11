@@ -68,6 +68,7 @@ const IDS = [
   "open-unread", "copy-guide", "guide-copied", "guide-copy-failed",
   "must-choose", "agent-headline", "agent-window", "migrating-headline", "migrating", "staging-refused-headline",
   "staging-unproven-headline", "profile-folder-refused-headline", "other-mount-headline", "busy-headline", "busy",
+  "helper-failed-headline", "helper-failed",
 ];
 let l10n = null;
 const words = new Map();
@@ -631,7 +632,8 @@ function atStartup(document) {
  * true once held, when the tools are not there (an unlocked profile never needed them to start), and from a running
  * profile's chooser, whose launch is held by the Shell's own check (atStartup). LOCKED when its
  * volume is gone by now: the caller asks for it as for a locked profile. Otherwise nothing is started, and a notice
- * says why (false): another change to the profile in progress ("busy"), the tools gone, or anything else.
+ * says why (false): another change to the profile in progress ("hold-busy"), the tools not answering ("helper-failed":
+ * they are there, since without them the profile starts unheld, so not the "missing" words, #1464), or anything else.
  */
 async function hold(document, profile) {
   if (!atStartup(document)) {
@@ -650,8 +652,11 @@ async function hold(document, profile) {
     }
     console.error("Nulavio chooser: hold", e);
     await loadWords();
-    if (e?.code === "busy") {
+    if (e?.code === "hold-busy") {
       return await noticeDialog(document, t("busy-headline"), t("busy"));
+    }
+    if (e?.code === "helper-failed") {
+      return await noticeDialog(document, t("helper-failed-headline"), t("helper-failed"));
     }
     if (UNAVAILABLE.has(e?.code ?? "")) {
       return await noticeDialog(document, t("unavailable-headline"), t("storage-missing"));
