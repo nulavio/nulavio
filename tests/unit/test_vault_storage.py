@@ -10655,10 +10655,10 @@ class MigrationUnderLockTest(unittest.TestCase):
 
         with (
             mock.patch.object(profile.Profile, "running_pid", return_value=4242) as check_pid,
-            self.assertRaises(storage.StorageError) as ctx,
+            self.assertRaises(profile.ProfileInUse) as ctx,
         ):
             storage.encrypt_existing(prof_dir, vault)
-        self.assertEqual(ctx.exception.code, "in-use")
+        self.assertIn("is open", str(ctx.exception))
         check_pid.assert_called_once_with(strict=True)
         self.assertTrue(prof_dir.is_dir())
         self.assertFalse(prof_dir.with_name(prof_dir.name + ".plaintext-migrating").exists())

@@ -1901,7 +1901,7 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
                 f"the engine lock of {printable(path.name)} could not be read; nothing was changed",
             ) from None
         if pid:
-            raise StorageError("in-use", f"profile '{printable(path.name)}' is open (pid {pid}); close it first")
+            raise profile.ProfileInUse(f"profile '{printable(path.name)}' is open (pid {pid}); close it first")
         with _signals_as_exceptions():
             container = Container(path)
             operation = _start_migration(path, container.root)
