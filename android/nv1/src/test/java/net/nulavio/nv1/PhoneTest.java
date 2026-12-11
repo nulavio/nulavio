@@ -277,16 +277,21 @@ public class PhoneTest {
             }
         }
 
-        // Deadline arithmetic clamps instead of overflowing or truncating negative.
+        // Deadline arithmetic preserves exact boundary seconds and clamps without overflow or negative truncation.
         long nowMs = desktop.now * 1000L;
         assertEquals(300_000, Nv1.remainingMillis(Nv1.deadlineMillis(desktop.now + 300), nowMs));
         assertEquals(1, Nv1.remainingMillis(nowMs, nowMs));
         assertEquals(1, Nv1.remainingMillis(nowMs - 5000L, nowMs));
+        assertEquals((Long.MAX_VALUE / 1000L) * 1000L, Nv1.deadlineMillis(Long.MAX_VALUE / 1000L));
+        assertEquals((Long.MIN_VALUE / 1000L) * 1000L, Nv1.deadlineMillis(Long.MIN_VALUE / 1000L));
         assertEquals(Long.MAX_VALUE, Nv1.deadlineMillis(Long.MAX_VALUE / 1000L + 1));
+        assertEquals(Long.MIN_VALUE, Nv1.deadlineMillis(Long.MIN_VALUE / 1000L - 1));
         assertEquals(Long.MAX_VALUE, Nv1.deadlineMillis(999_999_999_999_999_999L));
         assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(Nv1.deadlineMillis(Long.MAX_VALUE / 1000L + 1), nowMs));
         assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(Nv1.deadlineMillis(999_999_999_999_999_999L), nowMs));
         assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(Nv1.deadlineMillis(desktop.now + 30L * 86_400L), nowMs));
         assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(Long.MAX_VALUE, -1L));
+        assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(0L, Long.MIN_VALUE));
+        assertEquals(Integer.MAX_VALUE - 1, Nv1.remainingMillis(Long.MAX_VALUE, Long.MAX_VALUE - Integer.MAX_VALUE + 1L));
     }
 }

@@ -27,25 +27,24 @@ public final class Nv1 {
 
     /** Convert Unix epoch seconds to milliseconds without long overflow (#797). */
     public static long deadlineMillis(long epochSeconds) {
-        if (epochSeconds >= Long.MAX_VALUE / 1000L) {
+        if (epochSeconds > Long.MAX_VALUE / 1000L) {
             return Long.MAX_VALUE;
         }
-        if (epochSeconds <= Long.MIN_VALUE / 1000L) {
+        if (epochSeconds < Long.MIN_VALUE / 1000L) {
             return Long.MIN_VALUE;
         }
         return epochSeconds * 1000L;
     }
 
-    /** Remaining positive socket timeout in milliseconds, clamped to [1, Integer.MAX_VALUE] (#797). */
+    /** Remaining positive socket timeout in milliseconds, clamped to [1, Integer.MAX_VALUE] without overflow (#797). */
     public static int remainingMillis(long deadlineMillis, long nowMillis) {
         if (deadlineMillis <= nowMillis) {
             return 1;
         }
-        long diff = deadlineMillis - nowMillis;
-        if (diff < 0 || diff > Integer.MAX_VALUE) {
+        if (nowMillis <= Long.MAX_VALUE - Integer.MAX_VALUE && deadlineMillis >= nowMillis + Integer.MAX_VALUE) {
             return Integer.MAX_VALUE;
         }
-        return (int) Math.max(1L, diff);
+        return (int) (deadlineMillis - nowMillis);
     }
 
     static byte[] bytesOf(Object part) {
