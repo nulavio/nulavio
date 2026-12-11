@@ -1423,8 +1423,11 @@ def _migration_lock(path: Path, *, wait: bool) -> int | None:
 def _release(path: Path, fd: int) -> None:
     # Removed while the lock is still held, never after: a run that waited then sees that its file has
     # no name any more (_migration_lock), and no run can lock a file that is about to be removed.
-    path.with_name(path.name + ".migrating.lock").unlink(missing_ok=True)
-    os.close(fd)
+    # Close the descriptor in finally so an unlink failure never leaks the flock into a long-lived process (#1471).
+    try:
+        path.with_name(path.name + ".migrating.lock").unlink(missing_ok=True)
+    finally:
+        os.close(fd)
 
 
 def _start_migration(path: Path, root: Path) -> bytes:
@@ -1887,6 +1890,18 @@ def encrypt_existing(path: Path, vault: Vault) -> Container:
             )
         if not stat.S_ISDIR(source.st_mode):
             raise StorageError("missing", printable(str(path)))
+        # Re-check under the migration lock before recording or renaming anything (#1037, #1471): an engine
+        # (including an AI Bridge ProfileTarget) that started while this protection derived its key or waited for
+        # _migration_lock must never have its live profile moved underneath it.
+        try:
+            pid = profile.Profile(name=path.name, path=path).running_pid(strict=True)
+        except OSError:
+            raise StorageError(
+                "storage-failed",
+                f"the engine lock of {printable(path.name)} could not be read; nothing was changed",
+            ) from None
+        if pid:
+            raise StorageError("in-use", f"profile '{printable(path.name)}' is open (pid {pid}); close it first")
         with _signals_as_exceptions():
             container = Container(path)
             operation = _start_migration(path, container.root)
