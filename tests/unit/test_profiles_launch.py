@@ -428,6 +428,20 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         self.assertEqual([bar["open"] for bar in case["bars"]], [False, True], case)
         self.assert_nothing_started(case)
 
+    def test_a_refusal_shows_in_the_initiating_window_even_if_another_gains_focus(self):
+        """#1464 review: the refusal bar binds to the browser window where the launch began, so focusing another window
+        while the Vault check is pending still shows the notice in the initiating window, and falls back to the most
+        recent window only if the initiating window closed meanwhile."""
+        messages = json.loads((ROOT / "browser" / "shell" / "_locales" / "en" / "messages.json").read_text(encoding="utf-8"))
+        moved = self.cases["refused_after_focus_change"]
+        self.assertEqual([bar["label"] for bar in moved.get("bars", [])], [messages["err_migrating"]["message"]], moved)
+        self.assertEqual(moved["otherBars"], [], moved)
+        self.assert_nothing_started(moved)
+        closed = self.cases["refused_after_origin_closed"]
+        self.assertNotIn("bars", closed)
+        self.assertEqual([bar["label"] for bar in closed["otherBars"]], [messages["err_migrating"]["message"]], closed)
+        self.assert_nothing_started(closed)
+
     def test_an_engine_program_on_a_mount_that_does_not_answer_is_not_looked_at(self):
         """#1448: two more looks went beyond /proc, at the engine program's own file system: nsIFile's `target` on
         /proc/<pid>/exe also looks at the file it leads to, and a fork server's child's title, which starts with the

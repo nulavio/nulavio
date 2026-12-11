@@ -1012,15 +1012,16 @@ class NulavioProfilesClass {
       return;
     }
     const guarded = (profile, urls) => {
+      const origin = Services.wm?.getMostRecentWindow?.("navigator:browser") ?? null;
       this.#launchChecked(profile, urls).then(
         done => {
           if (done !== "launched" && done !== "unlock") {
-            this.#sayRefused(done); // logged where it was decided
+            this.#sayRefused(done, origin); // logged where it was decided
           }
         },
         e => {
           console.error("Nulavio profiles: launch", e);
-          this.#sayRefused(e?.code);
+          this.#sayRefused(e?.code, origin);
         }
       );
     };
@@ -1029,17 +1030,18 @@ class NulavioProfilesClass {
   }
 
   /**
-   * Why a launch from the engine's menus started nothing (#1464): a bar in the browser window used last (the one whose
-   * menus the person chose from, or that opened the profile chooser), in the words the profile panel and Settings show
-   * for the same refusal: the Shell's `err_<code>` message, or err_unexpected for a code it has no message for (as
-   * lib/ui.js errorText). A later refusal replaces it. Bars are shown one at a time, in the order the refusals came: the
-   * engine's appendNotification waits before it puts a window's first bar in place, and a refusal meanwhile would not
-   * see that bar to replace it (as NulavioRouting.showRefusal, #1167); the next one waits for that for REFUSAL_WAIT_MS
-   * at most. With no browser window, or without the Shell's messages, nothing is shown, and the refusal stays logged.
+   * Why a launch from the engine's menus started nothing (#1464): a bar in the browser window where the launch started
+   * (captured before the async check, falling back to the most recent browser window if it closed meanwhile), in the
+   * words the profile panel and Settings show for the same refusal: the Shell's `err_<code>` message, or err_unexpected
+   * for a code it has no message for (as lib/ui.js errorText). A later refusal replaces it. Bars are shown one at a
+   * time, in the order the refusals came: the engine's appendNotification waits before it puts a window's first bar in
+   * place, and a refusal meanwhile would not see that bar to replace it (as NulavioRouting.showRefusal, #1167); the next
+   * one waits for that for REFUSAL_WAIT_MS at most. With no browser window, or without the Shell's messages, nothing is
+   * shown, and the refusal stays logged.
    */
-  #sayRefused(code) {
+  #sayRefused(code, origin = null) {
     const turn = this.#refusals.then(() => {
-      const win = Services.wm.getMostRecentWindow("navigator:browser");
+      const win = origin && !origin.closed ? origin : Services.wm?.getMostRecentWindow?.("navigator:browser") ?? null;
       const box = win && !win.closed ? win.gNotificationBox : null;
       const key = typeof code === "string" && /^[a-z][a-z-]{0,63}$/.test(code) ? `err_${code.replaceAll("-", "_")}` : null;
       const label = (key && shellMessage(key)) || shellMessage("err_unexpected");

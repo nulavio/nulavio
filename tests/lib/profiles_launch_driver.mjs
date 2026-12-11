@@ -234,14 +234,14 @@ globalThis.ChromeUtils = {
 // notification box as the engine's: appendNotification puts the bar in place only after a wait (at a window's first
 // bar the engine defines the bar's element first), and getNotificationWithValue sees a bar once it is there.
 // bars: each bar appended in a case, with its words, and whether it is still open at the case's end.
-const notificationBox = () => ({
+const notificationBox = (bars = state.bars) => ({
   PRIORITY_WARNING_MEDIUM: "warning-medium",
-  getNotificationWithValue: value => state.bars.find(bar => bar.value === value && bar.open) ?? null,
+  getNotificationWithValue: value => bars.find(bar => bar.value === value && bar.open) ?? null,
   async appendNotification(value, { label, priority }, buttons) {
     await flush();
     const bar = { value, label, priority, buttons: buttons.length, open: true };
     bar.close = () => (bar.open = false);
-    state.bars.push(bar);
+    bars.push(bar);
     return bar;
   },
 });
@@ -707,6 +707,28 @@ const cases = {
     service.launchInstance({ id: "other", path: PROFILE }, []);
     service.launchInstance({ id: "other", path: PROFILE }, []);
   }),
+  // #1464 review: focus moves to another window while the async check runs — the bar still lands in the window where
+  // the menu was used, and falls back to the newer window only if the initiating window closed meanwhile.
+  refused_after_focus_change: async () => {
+    const otherBars = [];
+    const otherWin = { closed: false, gNotificationBox: notificationBox(otherBars) };
+    const r = await launch({ staged: true, settle: left }, () => {
+      service.launchInstance({ id: "other", path: PROFILE }, []);
+      state.window = otherWin;
+    });
+    return { ...r, otherBars: otherBars.map(({ value, label, priority, buttons, open }) => ({ value, label, priority, buttons, open })) };
+  },
+  refused_after_origin_closed: async () => {
+    const otherBars = [];
+    const otherWin = { closed: false, gNotificationBox: notificationBox(otherBars) };
+    const r = await launch({ staged: true, settle: left }, () => {
+      const origin = state.window;
+      service.launchInstance({ id: "other", path: PROFILE }, []);
+      origin.closed = true;
+      state.window = otherWin;
+    });
+    return { ...r, otherBars: otherBars.map(({ value, label, priority, buttons, open }) => ({ value, label, priority, buttons, open })) };
+  },
   // Any other code of the helper's is no word for the person to act on: "migrating", as before.
   switch_staged_other_code: () => launch({ staged: true, settle: helperRefuses("in-use") }, switchTo),
   // #1132: #settled's own reading, or the helper's code, decides; a second look-up after it does not.
