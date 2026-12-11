@@ -2111,6 +2111,28 @@ def _rekey_remove_staging(box: Container) -> None:
         staging.rmdir()
 
 
+def _read_proc_cmdline_bounded(cmdline: Path, timeout: float = profile.LOOK_SECONDS) -> bytes | None:
+    """Read /proc/<pid>/cmdline on a daemon thread bounded by `timeout` (#1476).
+
+    Returns bytes on success, b"" when the process is gone or unreadable (OSError), or None if the read did not
+    finish in time (or no thread could start), so _volume_in_use() treats a hung gocryptfs candidate as still in use."""
+    result: list[bytes] = []
+
+    def read() -> None:
+        try:
+            result.append(cmdline.read_bytes())
+        except OSError:
+            result.append(b"")
+
+    try:
+        worker = threading.Thread(target=read, daemon=True)
+        worker.start()
+    except RuntimeError:
+        return None
+    worker.join(timeout)
+    return result[0] if result else None
+
+
 def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
     """Whether the profile's volume is mounted anywhere, or still served: at the profile's own directory,
     from its encrypted directory (also under the name it gets while the new one takes its place), or by a
@@ -2119,6 +2141,29 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
     A profile's folder that is a link loop raises UnresolvedFolder at the first look, before any wait (#1071)."""
     paths = (box.cipher, box.root / "cipher.old")
     sources = {str(path) for path in paths} | {str(path.resolve()) for path in paths}  # gocryptfs keeps the path as given
+    expected_exes: set[str] = set()
+    binary = shutil.which("gocryptfs")
+    if binary:
+        expected_exes.add(binary)
+        with contextlib.suppress(OSError):
+            expected_exes.add(os.path.realpath(binary))
+
+    def _is_gocryptfs_candidate(entry: Path) -> bool:
+        """Fast path on /proc/<pid>/comm and /proc/<pid>/exe (neither takes mmap_lock, #1476).
+
+        Matches exact comm == 'gocryptfs', an exe link matching the resolved gocryptfs binary (including renamed
+        wrapper targets or '(deleted)' after upgrade), or falls back to True on an unexpected comm OSError."""
+        try:
+            if (entry / "comm").read_bytes().rstrip(b"\n") == b"gocryptfs":
+                return True
+        except OSError as exc:
+            # Vanished or another user's process -> skip; unexpected error on a live PID -> bounded cmdline fallback.
+            return exc.errno not in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM)
+        try:
+            target = os.readlink(entry / "exe").removesuffix(" (deleted)")
+        except OSError:
+            return False
+        return target in expected_exes or Path(target).name == "gocryptfs"
 
     def now() -> bool:
         if box.mounted():
@@ -2131,17 +2176,16 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
-            try:
-                # Filter on /proc/<pid>/comm before reading cmdline (#1476): comm is read from the kernel task struct
-                # without taking the target process's mmap lock, so an unrelated process stuck on a hung mount cannot
-                # block _rekey_finish().
-                if (entry / "comm").read_bytes().rstrip(b"\n") != b"gocryptfs":
-                    continue
-                # Read as paths are, as the mount table is: a profile under a name that is not UTF-8 keeps its
-                # bytes in `sources`, so a replaced byte here would miss its volume (#926 review, round 3).
-                args = os.fsdecode((entry / "cmdline").read_bytes()).split("\0")
-            except OSError:
+            if not _is_gocryptfs_candidate(entry):
+                continue
+            raw = _read_proc_cmdline_bounded(entry / "cmdline")
+            if raw is None:
+                return True  # safe side: a hung candidate may still serve this volume
+            if not raw:
                 continue  # gone meanwhile, or another user's
+            # Read as paths are, as the mount table is: a profile under a name that is not UTF-8 keeps its
+            # bytes in `sources`, so a replaced byte here would miss its volume (#926 review, round 3).
+            args = os.fsdecode(raw).split("\0")
             if args and Path(args[0]).name == "gocryptfs" and sources.intersection(args[1:]):
                 return True
         return False

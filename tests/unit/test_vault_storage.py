@@ -5071,12 +5071,13 @@ class OverlappingUnlockTest(StorageCase):
             self.assertFalse(storage._volume_in_use(box))
 
     def test_volume_in_use_skips_reading_cmdline_of_unrelated_processes(self):
-        """#1476: _volume_in_use pre-filters on /proc/<pid>/comm == 'gocryptfs' so unrelated processes stuck on a
-        hung mount never have their /proc/<pid>/cmdline read."""
+        """#1476: _volume_in_use pre-filters on /proc/<pid>/comm and /proc/<pid>/exe so unrelated processes stuck on a
+        hung mount never have their /proc/<pid>/cmdline read, while wrapped/renamed gocryptfs binaries and hung
+        gocryptfs candidates still fail safe (in use)."""
         box = storage.Container(self.tmp / "rekey-proc")
         table = b"36 35 98:0 / / rw,noatime - ext4 /dev/sda1 rw\n"
         served = b"\0".join([b"/usr/bin/gocryptfs", b"-fg", os.fsencode(str(box.cipher)), os.fsencode(str(box.mountpoint))])
-        real_bytes, real_iterdir = Path.read_bytes, Path.iterdir
+        real_bytes, real_iterdir, real_readlink = Path.read_bytes, Path.iterdir, os.readlink
         cmdline_reads: list[str] = []
 
         def read_bytes(path):
@@ -5093,19 +5094,58 @@ class OverlappingUnlockTest(StorageCase):
             if s == "/proc/2222/cmdline":
                 cmdline_reads.append(s)
                 return served + b"\0"
+            if s == "/proc/3333/comm":
+                return b"gocryptfs-real\n"
+            if s == "/proc/3333/cmdline":
+                cmdline_reads.append(s)
+                return served + b"\0"
             return real_bytes(path)
 
-        def iterdir(path):
-            if str(path) == "/proc":
-                return iter([Path("/proc/1111"), Path("/proc/2222")])
-            return real_iterdir(path)
+        def readlink(path):
+            s = str(path)
+            if s == "/proc/1111/exe":
+                return "/usr/bin/stuck-app"
+            if s == "/proc/3333/exe":
+                return "/usr/libexec/gocryptfs-real"
+            return real_readlink(path)
+
+        def proc_entries(pids):
+            return lambda p: iter([Path(f"/proc/{pid}") for pid in pids]) if str(p) == "/proc" else real_iterdir(p)
 
         with (
+            self.subTest("skips-unrelated-reads-gocryptfs"),
             mock.patch.object(Path, "read_bytes", read_bytes),
-            mock.patch.object(Path, "iterdir", iterdir),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(Path, "iterdir", proc_entries((1111, 2222))),
         ):
             self.assertTrue(storage._volume_in_use(box))
-        self.assertEqual(cmdline_reads, ["/proc/2222/cmdline"])
+            self.assertEqual(cmdline_reads, ["/proc/2222/cmdline"])
+
+        real_realpath = os.path.realpath
+
+        def fake_realpath(p, *a, **kw):
+            return "/usr/libexec/gocryptfs-real" if str(p) == "/usr/bin/gocryptfs" else real_realpath(p, *a, **kw)
+
+        cmdline_reads.clear()
+        with (
+            self.subTest("matches-renamed-exe-target-of-which-gocryptfs"),
+            mock.patch.object(storage.shutil, "which", return_value="/usr/bin/gocryptfs"),
+            mock.patch.object(os.path, "realpath", fake_realpath),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(Path, "iterdir", proc_entries((1111, 3333))),
+        ):
+            self.assertTrue(storage._volume_in_use(box))
+            self.assertEqual(cmdline_reads, ["/proc/3333/cmdline"])
+
+        with (
+            self.subTest("hung-gocryptfs-candidate-fails-safe-in-use"),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(storage, "_read_proc_cmdline_bounded", return_value=None),
+            mock.patch.object(Path, "iterdir", proc_entries((2222,))),
+        ):
+            self.assertTrue(storage._volume_in_use(box))
 
     def test_a_second_unlock_waits_for_the_first_ones_generation_check(self):
         # The second request finds the volume mounted while the first is still checking its generation: it says
