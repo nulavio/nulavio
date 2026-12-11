@@ -5049,7 +5049,7 @@ class OverlappingUnlockTest(StorageCase):
         box = storage.Container(Path(os.fsdecode(os.fsencode(str(self.tmp)) + b"/caf\xe9")))
         table = b"36 35 98:0 / /mnt/disk\xe9 rw,noatime - ext4 /dev/sdb1 rw\n"
         served = b"\0".join([b"/usr/bin/gocryptfs", b"-fg", os.fsencode(str(box.cipher)), os.fsencode(str(box.mountpoint))])
-        fake = {"/proc/self/mountinfo": table, "/proc/4242/cmdline": served + b"\0"}
+        fake = {"/proc/self/mountinfo": table, "/proc/4242/comm": b"gocryptfs\n", "/proc/4242/cmdline": served + b"\0"}
         real_bytes, real_text, real_iterdir = Path.read_bytes, Path.read_text, Path.iterdir
 
         def read_bytes(path):
@@ -5069,6 +5069,43 @@ class OverlappingUnlockTest(StorageCase):
             self.assertTrue(storage._volume_in_use(box))
             fake["/proc/4242/cmdline"] = served.replace(b"gocryptfs", b"sshfs", 1) + b"\0"
             self.assertFalse(storage._volume_in_use(box))
+
+    def test_volume_in_use_skips_reading_cmdline_of_unrelated_processes(self):
+        """#1476: _volume_in_use pre-filters on /proc/<pid>/comm == 'gocryptfs' so unrelated processes stuck on a
+        hung mount never have their /proc/<pid>/cmdline read."""
+        box = storage.Container(self.tmp / "rekey-proc")
+        table = b"36 35 98:0 / / rw,noatime - ext4 /dev/sda1 rw\n"
+        served = b"\0".join([b"/usr/bin/gocryptfs", b"-fg", os.fsencode(str(box.cipher)), os.fsencode(str(box.mountpoint))])
+        real_bytes, real_iterdir = Path.read_bytes, Path.iterdir
+        cmdline_reads: list[str] = []
+
+        def read_bytes(path):
+            s = str(path)
+            if s == "/proc/self/mountinfo":
+                return table
+            if s == "/proc/1111/comm":
+                return b"stuck-app\n"
+            if s == "/proc/1111/cmdline":
+                cmdline_reads.append(s)
+                raise AssertionError("unrelated process cmdline must not be read")
+            if s == "/proc/2222/comm":
+                return b"gocryptfs\n"
+            if s == "/proc/2222/cmdline":
+                cmdline_reads.append(s)
+                return served + b"\0"
+            return real_bytes(path)
+
+        def iterdir(path):
+            if str(path) == "/proc":
+                return iter([Path("/proc/1111"), Path("/proc/2222")])
+            return real_iterdir(path)
+
+        with (
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(Path, "iterdir", iterdir),
+        ):
+            self.assertTrue(storage._volume_in_use(box))
+        self.assertEqual(cmdline_reads, ["/proc/2222/cmdline"])
 
     def test_a_second_unlock_waits_for_the_first_ones_generation_check(self):
         # The second request finds the volume mounted while the first is still checking its generation: it says

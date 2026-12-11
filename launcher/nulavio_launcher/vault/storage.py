@@ -2132,6 +2132,11 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
             if not entry.name.isdigit():
                 continue
             try:
+                # Filter on /proc/<pid>/comm before reading cmdline (#1476): comm is read from the kernel task struct
+                # without taking the target process's mmap lock, so an unrelated process stuck on a hung mount cannot
+                # block _rekey_finish().
+                if (entry / "comm").read_bytes().rstrip(b"\n") != b"gocryptfs":
+                    continue
                 # Read as paths are, as the mount table is: a profile under a name that is not UTF-8 keeps its
                 # bytes in `sources`, so a replaced byte here would miss its volume (#926 review, round 3).
                 args = os.fsdecode((entry / "cmdline").read_bytes()).split("\0")
