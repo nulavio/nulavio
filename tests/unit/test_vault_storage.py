@@ -5475,19 +5475,139 @@ class InterruptedMigrationTest(StorageCase):
 
     def test_the_chooser_s_status_leaves_a_protection_that_is_still_running(self):
         """With the protection's lock held by the run that is copying, `status` settles nothing and the staged files stay:
-        the chooser then refuses, since it finds them still there (browser/shell/chooser/chooser.mjs)."""
+        the chooser then refuses, since it finds them still there (browser/shell/chooser/chooser.mjs). Since #1191 the
+        helper's `status` says so itself ("migrating", once it has waited for the lock), where it answered the half-copied
+        volume as the profile open."""
         path = self.plain_profile()
         self.assertEqual(self.interrupt(path, "kill-mid-copy").returncode, -signal.SIGKILL)
         fd = storage._migration_lock(path, wait=False)  # as the copying run holds it
         self.assertIsNotNone(fd)
         try:
-            answer = self.chooser_status(path)
+            with mock.patch.object(storage, "MIGRATION_WAIT", 0.2):
+                with self.assertRaises(storage.MigrationRunning) as ctx:
+                    self.chooser_status(path)
+                self.assertEqual(json.loads(self.helper_status(path)), {"error": "migrating"})
         finally:
             storage._release(path, fd)
-        self.assertEqual((answer["encrypted"], answer["locked"]), (True, False), answer)
+        self.assertEqual(ctx.exception.code, "migrating")
+        self.assertEqual(storage.Container(path).mount_kinds(), (True, False))  # the copy's volume, left to that run
         self.assertTrue(self.staging(path).exists())
         self.assertEqual(self.chooser_status(path), {"profile": "work", "encrypted": False})  # settled once it is free
         self.assertFalse(self.staging(path).exists())
+
+    def launcher_profile(self, name: str, how: str) -> Path:
+        """A plain launcher profile (`nulavio run --profile <name>` finds it), its protection stopped as `how` says."""
+        paths.ensure_private_dir(paths.profiles_root())
+        path = paths.profiles_root() / name
+        path.mkdir(mode=0o700)
+        for index in range(10):
+            (path / f"file{index}.txt").write_text(f"{MARKER} {index}")
+        self.assertEqual(self.interrupt(path, how).returncode, -signal.SIGKILL)
+        self.assertTrue(self.staging(path).is_dir())
+        return path
+
+    def test_nulavio_run_starts_no_engine_beside_a_staged_folder_while_another_process_holds_the_migration_lock(self):
+        """#1191: while another process held the protection's lock (a protection copying now, another call's undo),
+        recover_interrupted() returned None, as for nothing staged, and `nulavio run` went on: it unlocked and started
+        the engine on a P whose key file was saved and whose volume was not made yet (kill-before-volume), or started it
+        on the half-copied volume at P (kill-mid-copy), which the holder was still copying into or about to undo. It now
+        waits for that lock a moment (MIGRATION_WAIT), then refuses ("migrating") and starts nothing; so does the
+        helper's `unlock`. A holder that lets the lock go within that wait is waited for, and the profile settled."""
+        from nulavio_launcher import cli as launcher_cli
+
+        for how, engine in (("kill-before-volume", "_run_encrypted"), ("kill-mid-copy", "_run")):
+            with self.subTest(how):
+                name = how.replace("kill-", "")
+                path = self.launcher_profile(name, how)
+                box = storage.Container(path)
+                mounted = box.mount_kinds()
+                fd = storage._migration_lock(path, wait=False)  # as the copying run, or another call's undo, holds it
+                self.assertIsNotNone(fd)
+                stderr = io.StringIO()
+                try:
+                    with (
+                        mock.patch.dict(os.environ, self.fake_engine()),
+                        mock.patch.object(storage, "MIGRATION_WAIT", 0.3),
+                        mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+                        mock.patch.object(launcher_cli, "_run_encrypted", return_value=0) as run_encrypted,
+                        contextlib.redirect_stderr(stderr),
+                    ):
+                        started = time.monotonic()
+                        code = launcher_cli.main(["run", "--profile", name])
+                        waited = time.monotonic() - started
+                        try:
+                            vault_cli.api_request({"op": "unlock", "path": str(path), "method": "password", "secret": PASSWORD})
+                            unlocked = "unlocked"
+                        except VaultError as exc:
+                            unlocked = exc.code
+                finally:
+                    storage._release(path, fd)
+                self.assertEqual((code, run.call_count, run_encrypted.call_count), (1, 0, 0), (engine, stderr.getvalue()))
+                self.assertEqual(unlocked, "migrating")  # the helper's `unlock`, which the unlock page opens after
+                self.assertGreaterEqual(waited, 0.3)  # it waited for the holder before it refused
+                self.assertIn(vault_cli.MESSAGES["migrating"], stderr.getvalue())
+                self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+                self.assertTrue(box.vault_path.exists())
+                self.assertEqual(box.mount_kinds(), mounted)  # nothing mounted or unmounted
+        # A holder that lets the lock go within the wait: settled (undone), then started as the plain profile it is.
+        path = paths.profiles_root() / "before-volume"
+        fd = storage._migration_lock(path, wait=False)
+        letting_go = threading.Timer(0.3, storage._release, (path, fd))
+        letting_go.start()
+        self.addCleanup(letting_go.cancel)
+        with (
+            mock.patch.dict(os.environ, self.fake_engine()),
+            mock.patch.object(storage, "MIGRATION_WAIT", 30.0),
+            mock.patch.object(launcher_cli, "_run", return_value=0) as run,
+            mock.patch.object(launcher_cli, "_run_encrypted", return_value=0) as run_encrypted,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(launcher_cli.main(["run", "--profile", "before-volume"]), 0)
+        letting_go.join(10)
+        self.assertEqual((run.call_count, run_encrypted.call_count), (1, 0))
+        self.assertFalse(os.path.lexists(self.staging(path)))
+        self.assertEqual(sorted(p.name for p in path.iterdir()), [f"file{i}.txt" for i in range(10)])
+
+    def test_files_written_into_the_profiles_folder_after_the_undo_looked_at_it_are_kept(self):
+        """#1190: the undo looked at P once (_left_by_protection: absent, or the empty mount point once the copy's
+        volume is unmounted), then deleted what is in P.vault (the key file and the protection's records) before its
+        rename of the staged folder to P, which failed on a P that a process of the user's (a backup restore, a sync
+        tool) wrote into after that look (ENOTEMPTY). P is now removed first, with a call that removes only an empty
+        folder: such a P is refused ("staging-refused"), and what was written there, P.vault and the staged files are
+        kept. Written here as the look returns, for P absent (kill-before-volume) and for the volume at P
+        (kill-mid-copy)."""
+        real = storage._left_by_protection
+        for how in ("kill-before-volume", "kill-mid-copy"):
+            with self.subTest(how):
+                path = self.tmp / how.replace("kill-", "")
+                path.mkdir()
+                for index in range(10):
+                    (path / f"file{index}.txt").write_text(f"{MARKER} {index}")
+                self.assertEqual(self.interrupt(path, how).returncode, -signal.SIGKILL)
+                box = storage.Container(path)
+                written = path / "restored.txt"
+
+                def look_then_write(folder: Path, staging: Path, path=path, written=written) -> None:
+                    real(folder, staging)
+                    if folder == path and not written.exists():
+                        path.mkdir(mode=0o700, exist_ok=True)  # an absent P made again by the restore
+                        os.chmod(path, 0o700)  # the mount point the unmount left is 0500: the restore makes it writable
+                        written.write_text("written by a restore")
+
+                with (
+                    mock.patch.object(storage, "_left_by_protection", look_then_write),
+                    self.assertRaises(storage.UnsafeStaging) as ctx,
+                ):
+                    storage.recover_interrupted(path)
+                self.assertEqual((ctx.exception.code, ctx.exception.entry), ("staging-refused", self.staging(path)))
+                self.assertEqual(written.read_text(), "written by a restore")
+                self.assertEqual(sorted(p.name for p in path.iterdir()), ["restored.txt"])
+                self.assertTrue(box.vault_path.exists())  # P.vault not deleted: its key file and records are there
+                self.assertIsNotNone(storage._migration_id(box.root))
+                self.assertEqual(sorted(p.name for p in self.staging(path).iterdir()), [f"file{i}.txt" for i in range(10)])
+                self.assertEqual(box.mount_kinds(), (False, False))
+                if how == "kill-mid-copy":
+                    self.assertTrue((box.cipher / "gocryptfs.conf").exists())
 
     def engine_on(self, path: Path, pid: int | None = None) -> Path:
         """The engine's lock in P, "<ip>:+<pid>", as an engine on the profile makes it. By default it names this test's
@@ -6141,8 +6261,9 @@ class InterruptedMigrationTest(StorageCase):
                 profiles.is_encrypted(profile.Profile(name=path.name, path=path))
             self.assert_kept(path, staging, read, before)
             os.unlink(staging)
-            os.mkdir(staging, 0o700)  # a protection's: left to the run that holds the lock
-            self.assertIsNone(storage.recover_interrupted(path))
+            os.mkdir(staging, 0o700)  # a protection's: left to the run that holds the lock, and refused meanwhile (#1191)
+            with self.assertRaises(storage.MigrationRunning):
+                storage.recover_interrupted(path)
             self.assertTrue(staging.is_dir())
         finally:
             storage._release(path, held)

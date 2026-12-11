@@ -84,6 +84,23 @@ class EngineOnProfile(StorageError):
         )
 
 
+class MigrationRunning(StorageError):
+    """A folder of the user's at P.plaintext-migrating while another process holds the protection's lock, still there
+    once recover_interrupted() has waited for it (#1191): a protection running now (encrypt_existing() holds that lock
+    while it copies into the volume), or another call settling one that was stopped. "migrating", the code the Shell
+    already says for a protection it cannot settle now, and nothing is settled or changed. recover_interrupted()
+    returned None for it before, as for nothing to do, and every caller went on as if nothing were staged: `nulavio run`
+    started an engine on a P that the holder was still copying into or was about to undo, or that it refused as no
+    protection's. Only a lock request and the watcher go on past it (profiles.container's `closing`), as they did."""
+
+    def __init__(self):
+        super().__init__(
+            "migrating",
+            "protecting this profile is not finished, and another process is protecting it or settling it now: nothing "
+            "was changed",
+        )
+
+
 class UnsafeStaging(StorageError):
     """What is at P.plaintext-migrating is not a protection's staged files (#1032): a link (one that leads nowhere
     too), a file, or a folder of another user's. encrypt_existing() only ever makes a folder of the user's there, by
@@ -1416,6 +1433,12 @@ def signals_as_exceptions():
     return _signals_as_exceptions()
 
 
+# How long a call that would open the profile waits for another process's protection lock beside a staged folder before
+# it refuses ("migrating", #1191): another call's undo lets it go within moments, a running protection holds it for its
+# whole copy. profiles.container() passes it; a lock request and the watcher do not wait.
+MIGRATION_WAIT = 5.0
+
+
 def _migration_lock(path: Path, *, wait: bool) -> int | None:
     """An exclusive lock held for the whole migration; released by the kernel if the process dies.
 
@@ -1652,11 +1675,14 @@ def _undo(path: Path, staging: Path) -> None:
     SSHFS mounted at a new folder P after the stop, alone or over a volume), or a second gocryptfs volume over the
     first (round 2), is not the protection's to unmount: the profile cannot be put back while P is taken, so this
     refuses ("storage-failed") and leaves those mounts, P, P.vault and the staged files as they are. Unmounting the top
-    one of two would leave P's clean-up deleting files through the one under it."""
+    one of two would leave P's clean-up deleting files through the one under it.
+
+    P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only."""
     container = Container(path)
     if _protection_volume(container):  # one read of the mount table for the check and the unmount (#1011 review)
         container.unmount(lazy_after=True)
         _left_by_protection(path, staging)  # check the directory the mount concealed
+    _remove_profile_folder(path, staging)
     # Keep the root's stamp until the rename is durable. A second stop while removing a
     # partial volume can then be undone again, including when only an empty root remains.
     for item in container.root.iterdir():
@@ -1671,6 +1697,25 @@ def _undo(path: Path, staging: Path) -> None:
     _fsync_dir(path.parent)
     container.root.rmdir()
     os.removexattr(path, MIGRATION_ATTR)
+
+
+def _remove_profile_folder(path: Path, staging: Path) -> None:
+    """Remove P before the undo deletes anything in P.vault (#1190), with a call that removes only an empty folder.
+    _left_by_protection() looked at P once (absent, or empty: the protection's mount point, the volume unmounted from
+    it or never made), and a process of the user's (a backup restore, a sync tool) may write into it after that look:
+    the undo then deleted P.vault, the protection's key file and records included, and its rename failed on that P
+    (ENOTEMPTY, said as that error by `nulavio run`). Removed here, a P that gained entries is refused as the look refuses it
+    ("staging-refused"), and so is a file or a link put there ("profile-folder-refused"), with P, what was written
+    there, P.vault and the staged files left as they are; a P that is gone is nothing to remove. A P made again after
+    this, before the rename, is not seen (TB6): the rename still replaces only an absent P or an empty folder, and fails
+    on one that holds files, P.vault already emptied, with the staged files kept."""
+    try:
+        os.rmdir(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _left_by_protection(path, staging)  # what P is now, said as the look says it
+        raise StorageError("storage-failed", f"{path.name} cannot be removed ({type(exc).__name__})") from None
 
 
 def _left_by_protection(path: Path, staging: Path) -> None:
@@ -1711,7 +1756,7 @@ def _left_by_protection(path: Path, staging: Path) -> None:
         raise UnsafeStaging("a folder, while the profile's own folder holds files", staging)
 
 
-def recover_interrupted(path: Path, *, removed: list | None = None) -> str | None:
+def recover_interrupted(path: Path, *, removed: list | None = None, wait: float = 0.0) -> str | None:
     """Finish or undo a migration that a crash, SIGKILL or power loss interrupted (audit V5).
 
     `removed`, when given, gets the attributes of the computer-login entries that the key file an undo removed
@@ -1722,7 +1767,11 @@ def recover_interrupted(path: Path, *, removed: list | None = None) -> str | Non
     profile was reported as protected. A complete copy is finished (the plaintext is
     deleted); an incomplete copy is undone (the profile is back as it was, unprotected).
     Either action requires matching v1 protection records. Ambiguous legacy copies stay in place.
-    Returns "finished", "undone", or None (nothing to do, or a migration is running).
+    Returns "finished", "undone", or None (nothing to do).
+
+    With a staged folder there and the protection's lock held by another process (a protection running now, or another
+    call settling it), it waits up to `wait` seconds for that lock, then refuses (MigrationRunning, "migrating", #1191)
+    while the folder is still there. It returned None then, and its callers went on as if nothing were staged.
 
     Never undone while an engine has the profile open (#1033): one started on P (the profile's menus in the Shell,
     say) is using what the undo deletes, P itself or the volume mounted there. This refuses then (EngineOnProfile,
@@ -1747,7 +1796,9 @@ def recover_interrupted(path: Path, *, removed: list | None = None) -> str | Non
     of another user's there is refused with words that name P ("profile-folder-refused", #1192), once the mount table
     and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
     is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review), once the
-    engine's lock is read: an engine on P is "in-use" first, as on main (round 3).
+    engine's lock is read: an engine on P is "in-use" first, as on main (round 3). The undo then removes P with a call
+    that removes only an empty folder, before anything in P.vault is deleted (#1190, _remove_profile_folder): a P that
+    gained entries after that look is refused the same way, and nothing written there is deleted.
 
     A link at P is never read as the protection's volume (#1189, _protection_volume): with anything mounted where it
     leads, "storage-failed" where another file system at P is refused, so that no lock request goes on to unmount it
@@ -1758,9 +1809,16 @@ def recover_interrupted(path: Path, *, removed: list | None = None) -> str | Non
     if not _staged(path, staging):
         _drop_unused_root(path, staging)
         return None
-    fd = _migration_lock(path, wait=False)
-    if fd is None:
-        return None  # another process is migrating it now: what it set aside is a folder of the user's (checked above)
+    deadline = time.monotonic() + wait
+    while (fd := _migration_lock(path, wait=False)) is None:
+        # Another process holds the protection's lock (#1191): one protecting the profile now, or settling the folder
+        # it set aside (checked above: a folder of the user's). Waited for up to `wait` seconds, then refused
+        # ("migrating"), never taken for nothing staged; nothing to do once that process has settled it meanwhile.
+        if not _staged(path, staging):
+            return None
+        if time.monotonic() >= deadline:
+            raise MigrationRunning()
+        time.sleep(0.05)
     try:
         if not _staged(path, staging):
             return None

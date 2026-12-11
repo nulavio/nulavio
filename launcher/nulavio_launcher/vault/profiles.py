@@ -65,8 +65,12 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         return Container(prof.path)
     removed: list[dict[str, str]] = []
     try:
-        outcome = recover_interrupted(prof.path, removed=removed)
-    except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile) as exc:
+        # A staged folder while another process holds the protection's lock (#1191): every call but `closing` waits a
+        # moment for it, then refuses ("migrating") below, so `nulavio run`, the helper's `status` and `unlock` start or
+        # open nothing on a P that a protection is still copying into or another call is about to undo. A lock request
+        # and the watcher do not wait, and go on as they did.
+        outcome = recover_interrupted(prof.path, removed=removed, wait=0.0 if closing else storage.MIGRATION_WAIT)
+    except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile, storage.MigrationRunning) as exc:
         # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
         # Or what is at P.plaintext-migrating is not a protection's copy (a file, a link, another user's folder; #1032),
         # and the undo would put it where P is: P and the entry stay as they are. With another file system at P, that
