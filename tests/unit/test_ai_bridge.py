@@ -7840,6 +7840,7 @@ class WorkspaceTest(Home):
 
     BRIDGE_REFUSALS: ClassVar[dict[str, str]] = {
         "profile-locked": "the profile Trabalho is locked: only the user can unlock it; agents never get keys",
+        "profile-migrating": "the profile Trabalho is being protected or has an unfinished protection; nothing was started",
         "profile-other-mount": "another file system is mounted at the folder of the profile Trabalho; nothing was started",
         "profile-unchecked": "the folder of the profile Trabalho could not be checked; nothing was started",
         "profile-unsafe-file": (
@@ -7881,6 +7882,70 @@ class WorkspaceTest(Home):
                 popen.assert_not_called()
                 self.assertNotIn("Trabalho", bridge.profiles)
                 self.assertEqual(list(folder.iterdir()), [])
+
+    def test_an_agent_is_refused_a_profile_with_a_staging_entry_beside_it(self):
+        """#1471: while a protection is copying (volume mounted at P, P.plaintext-migrating beside it) or stopped
+        mid-copy, an agent session must refuse the profile (profile-migrating) without writing prefs or starting an
+        engine — both at check() (protected or plain, folder or symlink) and if staging appears before _before_launch()."""
+        from nulavio_launcher import engine
+        from nulavio_launcher.ai import workspace
+
+        nulavio = engine.Engine(path=Path("/fake"), version="161.0", vendor="Nulavio")
+
+        for kind in ("protected-folder", "plain-folder", "protected-symlink"):
+            with self.subTest(kind):
+                folder = self.home / "profiles" / f"work-{kind}"
+                folder.mkdir(parents=True)
+                if kind.startswith("protected"):
+                    self.protected(folder)
+                staging = folder.with_name(f"{folder.name}.plaintext-migrating")
+                if kind.endswith("symlink"):
+                    staging.symlink_to(self.home / "nowhere")
+                else:
+                    staging.mkdir()
+                bridge = self.protected_bridge(folder)
+                table = [self.volume_row(folder)] if kind.startswith("protected") else []
+                with (
+                    self.faked_mounts(table),
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                    self.assertTrue(result["isError"], result)
+                    text = result["content"][0]["text"]
+                    self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], text)
+                    self.assertNotIn(str(self.home), text)
+                    popen.assert_not_called()
+                    self.assertNotIn("Trabalho", bridge.profiles)
+                    self.assertEqual(list(folder.iterdir()), [])
+
+        with self.subTest("staging-appears-before-launch"):
+            folder = self.home / "profiles" / "work-mid-start"
+            folder.mkdir(parents=True)
+            staging = folder.with_name(f"{folder.name}.plaintext-migrating")
+            bridge = self.protected_bridge(folder)
+            write_prefs = ProfileTarget._write_prefs
+
+            def written(this):
+                write_prefs(this)
+                staging.mkdir()  # protection started between check() and _before_launch()
+
+            with (
+                self.faked_mounts([]),
+                mock.patch.object(ProfileTarget, "_write_prefs", written),
+                mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                mock.patch.object(workspace.engine_mod, "check_supported"),
+                mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+            ):
+                result = bridge.call("tab_new", {"profile": "Trabalho"})
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], text)
+                popen.assert_not_called()
+                self.assertNotIn("Trabalho", bridge.profiles)
 
     def test_a_protected_profile_is_looked_at_again_right_before_its_engine_starts(self):
         """#1041, as #1013 for `nulavio run`: check() looks at P before the temporary prefs are written, and the engine

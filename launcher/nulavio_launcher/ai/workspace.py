@@ -564,11 +564,26 @@ class ProfileTarget(Workspace):
         if self.unresolved is not None:
             raise TargetError(self.unresolved, self.label)
 
+    def _check_staging(self) -> None:
+        """Refuse a profile with a staging entry beside its folder (#1471): either a protection is copying into a
+        half-built volume now, or one was stopped mid-copy and has not been settled yet. Agents never settle or undo a
+        protection; they refuse as `nulavio run` and the helper do (#1191). Read with lstat so a link (even dangling)
+        is seen as an entry; any other OSError refuses as `profile-unchecked`."""
+        staging = self.profile_dir.with_name(f"{self.profile_dir.name}.plaintext-migrating")
+        try:
+            os.lstat(staging)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise TargetError("profile-unchecked", self.label) from None
+        raise TargetError("profile-migrating", self.label)
+
     def check(self) -> None:
         from ..profile import Profile
         from ..vault.storage import Container
 
         self._refuse_unresolved()
+        self._check_staging()
         if not self.profile_dir.is_dir():
             raise TargetError("profile-missing", self.label)
         box = Container(self.profile_dir)
@@ -601,11 +616,13 @@ class ProfileTarget(Workspace):
             raise TargetError("profile-locked", self.label)
 
     def _before_launch(self) -> None:
-        """check() looked at P before the temporary prefs were written, and the engine is handed P as a path: a file
-        system mounted over the volume in between, the volume unmounted meanwhile (by hand, say: the watcher locks
-        under the state lock this start holds) or a mount table that cannot be read now is refused as check() refuses
-        it, as the last step before the engine starts (as #1013 for `nulavio run`). This narrows the gap to the
-        engine's own start, it does not close it (vault-and-unlock.md)."""
+        """check() looked at P before the temporary prefs were written, and the engine is handed P as a path: a
+        protection started meanwhile (P.plaintext-migrating appeared, #1471), a file system mounted over the volume in
+        between, the volume unmounted meanwhile (by hand, say: the watcher locks under the state lock this start holds)
+        or a mount table that cannot be read now is refused as check() refuses it, as the last step before the engine
+        starts (as #1013 for `nulavio run`). This narrows the gap to the engine's own start, it does not close it
+        (vault-and-unlock.md)."""
+        self._check_staging()
         if self.vault_box is not None:
             self._check_volume(self.vault_box)
 
