@@ -65,8 +65,12 @@ def container(prof: profile.Profile, *, closing: bool = False) -> Container:
         return Container(prof.path)
     removed: list[dict[str, str]] = []
     try:
-        outcome = recover_interrupted(prof.path, removed=removed)
-    except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile) as exc:
+        # A staged folder while another process holds the protection's lock (#1191): every call but `closing` waits a
+        # moment for it, then refuses ("migrating") below, so `nulavio run`, the helper's `status` and `unlock` start or
+        # open nothing on a P that a protection is still copying into or another call is about to undo. A lock request
+        # and the watcher do not wait, and go on as they did.
+        outcome = recover_interrupted(prof.path, removed=removed, wait=0.0 if closing else storage.MIGRATION_WAIT)
+    except (storage.UnsafeVaultPath, storage.UnsafeStaging, storage.EngineOnProfile, storage.MigrationRunning) as exc:
         # P.vault refused while a protection's copy is left: the copy stays as it is until P.vault is put right.
         # Or what is at P.plaintext-migrating is not a protection's copy (a file, a link, another user's folder; #1032),
         # and the undo would put it where P is: P and the entry stay as they are. With another file system at P, that
@@ -304,7 +308,7 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
             budget = max(0.0, budget - spent)
             time.sleep(0.5)
             try:
-                mounted = box.mounted(strict=True)  # strict, as every look of a lock (#1050)
+                mounted = _volume_left(box)  # strict, as every look of a lock (#1050); the volume, not anything (#1101)
             except (OSError, RuntimeError) as exc:
                 # The volume may be gone by then (unmounted by hand) and the state lock is not held here, so nothing
                 # else repairs its bare folder: the same guarded repair as below first, which checks through its
@@ -314,7 +318,8 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
                 raise storage.mount_check_failed(printable(prof.name), exc) from None
             if not mounted:
                 # Unmounted meanwhile (`nulavio vault lock`, or by hand): the bare folder is still made read-only, as
-                # the end of an unmount makes it (#1076 review, round 2).
+                # the end of an unmount makes it (#1076 review, round 2). Another file system alone at P by then is not
+                # this profile's and stays mounted: the profile is locked (#1101); the repair changes nothing under it.
                 box._lock_bare_unless_busy(wait=storage.UNMOUNT_LOCK_WAIT)
                 outcome = "locked"
                 break
@@ -435,6 +440,16 @@ def _other_file_system_guard(box: Container, prof: profile.Profile):
     return other_file_system
 
 
+def _volume_left(box: Container) -> bool:
+    """Whether a gocryptfs volume is still mounted at P, visible or covered, by the mount table's type field: the looks
+    of a lock and the watcher between two tries at the unmount (#1101). They asked whether anything was mounted there,
+    and another file system mounted at P after the volume went (unmounted by hand, P.vault moved aside) was then
+    unmounted in its place, or detached: with only such a file system left, the profile is locked and it stays mounted.
+    Strict, as every look of a lock (#1050): a table that cannot be read raises its OSError, a link loop at P
+    UnresolvedFolder (#1109). Anything mounted is asked first, then the type."""
+    return box.mounted(strict=True) and box.gocryptfs_mounted(strict=True)
+
+
 def _mount_type(kind: bytes) -> str:
     """A mount table's type field, said in printable ASCII only and at most 64 characters: a FUSE file system's
     subtype is the mounting program's to choose, and the line goes to a terminal."""
@@ -454,12 +469,12 @@ def _plain(box: Container, *, strict: bool = False) -> bool:
     """Whether the profile has no P.vault at all: a plain profile, which has nothing to lock. Whatever is mounted at
     its folder then is the user's own file system (SSHFS, say), and a lock request or the watcher leaves it mounted
     and the folder's mode as it is (#970). Only a P.vault that is not there makes a profile plain: one that is there
-    in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock as
-    before: the top mount at P is unmounted, or, with P.vault refused, a gocryptfs volume visible there (lock(), #1111;
-    autolock(), #1129).
+    in any form (a link, one that leads nowhere too, a file, another user's) or cannot be looked up keeps the lock:
+    the mount visible at P is unmounted and then any gocryptfs volume left under it (#1001), or, with P.vault refused,
+    only a gocryptfs volume visible there (lock(), #1111; autolock(), #1129).
     Nor does a gocryptfs volume mounted at P, visible or covered: a P.vault
     renamed or deleted while the profile is open leaves its decrypted volume there, and the lock runs as before (#970
-    review; covered, only the top mount goes, as on main: #1001). Only the mount table's type field says so; nothing
+    review; covered, the cover and then the volume go, #1001). Only the mount table's type field says so; nothing
     in P.vault is looked at. P.vault is looked up again after the mount table shows no volume: one put back while a
     watcher unmounted the volume meanwhile is a protected profile, now locked, not a plain one (#996 review).
     `strict`, for a lock and the watcher: a mount table that cannot be read raises its OSError instead of reading as
@@ -839,8 +854,10 @@ class _MountTable:
                       code=errno.errorcode.get(number or 0, "OSError"))  # fmt: skip
 
     def mounted(self) -> bool | None:
+        """Whether this profile's volume is still at P (_volume_left): another file system alone there is no volume
+        to wait for or unmount, and the watcher stops as already locked, leaving it mounted (#1101)."""
         try:
-            return self.box.mounted(strict=True)
+            return _volume_left(self.box)
         except OSError as exc:
             self.unreadable(exc.errno)
             return None
