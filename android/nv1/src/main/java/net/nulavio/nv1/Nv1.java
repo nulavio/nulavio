@@ -12,6 +12,9 @@ public final class Nv1 {
     public static final long CLOCK_SKEW = 120;
     /** A request may not claim to stay valid longer than one request lifetime (60 s) plus clock skew. */
     public static final long MAX_REQUEST_AHEAD = 60 + CLOCK_SKEW;
+    /** A pairing invite may not claim to stay valid longer than one invite lifetime (300 s) plus clock skew (#797). */
+    public static final long PAIRING_TTL = 300;
+    public static final long MAX_PAIRING_AHEAD = PAIRING_TTL + CLOCK_SKEW;
     /**
      * Pairing version 2: the QR commits to a nonce the desktop reveals in its accept, and the 6 digits cover it
      * (ADR 0005, amendment of 2026-11-24). The phone refuses a QR of any other version, and the desktop a hello of
@@ -21,6 +24,29 @@ public final class Nv1 {
     public static final int NONCE_BYTES = 32;
 
     private Nv1() {}
+
+    /** Convert Unix epoch seconds to milliseconds without long overflow (#797). */
+    public static long deadlineMillis(long epochSeconds) {
+        if (epochSeconds >= Long.MAX_VALUE / 1000L) {
+            return Long.MAX_VALUE;
+        }
+        if (epochSeconds <= Long.MIN_VALUE / 1000L) {
+            return Long.MIN_VALUE;
+        }
+        return epochSeconds * 1000L;
+    }
+
+    /** Remaining positive socket timeout in milliseconds, clamped to [1, Integer.MAX_VALUE] (#797). */
+    public static int remainingMillis(long deadlineMillis, long nowMillis) {
+        if (deadlineMillis <= nowMillis) {
+            return 1;
+        }
+        long diff = deadlineMillis - nowMillis;
+        if (diff < 0 || diff > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        return (int) Math.max(1L, diff);
+    }
 
     static byte[] bytesOf(Object part) {
         if (part instanceof byte[]) {
