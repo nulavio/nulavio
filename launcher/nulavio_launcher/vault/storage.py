@@ -2126,6 +2126,75 @@ def _rekey_remove_staging(box: Container) -> None:
         staging.rmdir()
 
 
+_cmdline_look_lock = threading.Lock()
+_pending_cmdline_read: threading.Thread | None = None
+
+
+def _read_proc_cmdline_bounded(cmdline: Path, timeout: float | None = None) -> bytes | None:
+    """Read /proc/<pid>/cmdline on a daemon thread bounded by `timeout` (#1476).
+
+    At most one blocked read may be pending at a time (as `profile._bounded_look` does): while an earlier read is
+    still stuck, retries return None at once without accumulating daemon threads. Returns bytes on success, b"" when
+    the process is gone or unreadable (OSError), or None on timeout/pending/thread error so `_volume_in_use()` fails
+    safe (treats the volume as in use)."""
+    global _pending_cmdline_read
+    if timeout is None:
+        timeout = profile.LOOK_SECONDS
+    with _cmdline_look_lock:
+        if _pending_cmdline_read is not None and _pending_cmdline_read.is_alive():
+            return None
+        _pending_cmdline_read = None
+        result: list[bytes] = []
+
+        def read() -> None:
+            try:
+                result.append(cmdline.read_bytes())
+            except OSError:
+                result.append(b"")
+
+        try:
+            worker = threading.Thread(target=read, daemon=True)
+            worker.start()
+        except RuntimeError:
+            return None
+        _pending_cmdline_read = worker
+    worker.join(timeout)
+    if worker.is_alive():
+        return None
+    with _cmdline_look_lock:
+        if _pending_cmdline_read is worker:
+            _pending_cmdline_read = None
+    return result[0] if result else None
+
+
+def _serves_source_via_fuse(entry: Path, sources: set[str]) -> bool:
+    """Whether `/proc/<pid>/fd` holds both `/dev/fuse` and an open descriptor on one of `sources` (read via `readlink`
+    without taking `mmap_lock`, #1476).
+
+    A real `gocryptfs` daemon serving a mounted or lazily detached volume holds both `/dev/fuse` and a directory fd on
+    its cipher directory (updated across rename to `cipher.old`), so this catches a wrapper executing a differently
+    named binary without admitting unrelated FUSE daemons like `sshfs`."""
+    try:
+        fds = os.listdir(entry / "fd")
+    except OSError:
+        return False
+    fd_dir = entry / "fd"
+    has_fuse = False
+    has_source = False
+    for name in fds:
+        try:
+            target = os.readlink(fd_dir / name)
+        except OSError:
+            continue
+        if target == "/dev/fuse":
+            has_fuse = True
+        elif target.removesuffix(" (deleted)") in sources:
+            has_source = True
+        if has_fuse and has_source:
+            return True
+    return False
+
+
 def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
     """Whether the profile's volume is mounted anywhere, or still served: at the profile's own directory,
     from its encrypted directory (also under the name it gets while the new one takes its place), or by a
@@ -2134,6 +2203,29 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
     A profile's folder that is a link loop raises UnresolvedFolder at the first look, before any wait (#1071)."""
     paths = (box.cipher, box.root / "cipher.old")
     sources = {str(path) for path in paths} | {str(path.resolve()) for path in paths}  # gocryptfs keeps the path as given
+    expected_exes: set[str] = set()
+    binary = shutil.which("gocryptfs")
+    if binary:
+        expected_exes.add(binary)
+        with contextlib.suppress(OSError):
+            expected_exes.add(os.path.realpath(binary))
+
+    def _is_gocryptfs_candidate(entry: Path) -> bool:
+        """Fast path on /proc/<pid>/comm and /proc/<pid>/exe (neither takes mmap_lock, #1476).
+
+        Matches exact comm == 'gocryptfs', an exe link matching the resolved gocryptfs binary (including '(deleted)'
+        after upgrade), or falls back to True on an unexpected comm OSError."""
+        try:
+            if (entry / "comm").read_bytes().rstrip(b"\n") == b"gocryptfs":
+                return True
+        except OSError as exc:
+            # Vanished or another user's process -> skip; unexpected error on a live PID -> bounded cmdline fallback.
+            return exc.errno not in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM)
+        try:
+            target = os.readlink(entry / "exe").removesuffix(" (deleted)")
+            return target in expected_exes or Path(target).name == "gocryptfs"
+        except OSError:
+            return False
 
     def now() -> bool:
         if box.mounted():
@@ -2146,12 +2238,18 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
-            try:
-                # Read as paths are, as the mount table is: a profile under a name that is not UTF-8 keeps its
-                # bytes in `sources`, so a replaced byte here would miss its volume (#926 review, round 3).
-                args = os.fsdecode((entry / "cmdline").read_bytes()).split("\0")
-            except OSError:
+            if _serves_source_via_fuse(entry, sources):
+                return True
+            if not _is_gocryptfs_candidate(entry):
+                continue
+            raw = _read_proc_cmdline_bounded(entry / "cmdline")
+            if raw is None:
+                return True  # safe side: a hung candidate may still serve this volume
+            if not raw:
                 continue  # gone meanwhile, or another user's
+            # Read as paths are, as the mount table is: a profile under a name that is not UTF-8 keeps its
+            # bytes in `sources`, so a replaced byte here would miss its volume (#926 review, round 3).
+            args = os.fsdecode(raw).split("\0")
             if args and Path(args[0]).name == "gocryptfs" and sources.intersection(args[1:]):
                 return True
         return False
