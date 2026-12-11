@@ -487,12 +487,14 @@ class SamplesTest(unittest.TestCase):
         self.assertIn(f"fixed {record_site.ROUTED_SETTLE} s pause", cut)
 
     def test_the_cut_says_where_its_seconds_start_and_what_the_blocker_check_shows(self):
-        """#928 round 2: the timer starts after the last filmed frame of the window cut from, and some start-up or
-        routing happens before it; the blocker check only sees that no tab is marked late, not that it is installed."""
+        """#943: the last frame stays on screen through the end of watch. Only then does the cut timer start.
+        #928: some start-up or routing happens earlier, and the blocker check only sees whether a tab is marked late."""
         self.assertEqual(self.manifest["edits"], record_site.EDITS)
         cut = next(edit for edit in record_site.EDITS if "nothing is recorded" in edit)
-        self.assertIn("the real seconds cut count from that last frame", cut)
-        self.assertIn("while the window the video cuts from was still filmed is not in them", cut)
+        self.assertIn("the video holds the outgoing window's last frame until its final Recorder.watch call returns", cut)
+        self.assertIn("The real seconds cut run from that return to Recorder.cut, when the next window is ready to film", cut)
+        self.assertNotIn("count from that last frame", cut)
+        self.assertIn("The cut excludes any start-up or routing while the outgoing window was still being filmed", cut)
         self.assertIn("does not show that the blocker is installed", cut)
         self.assertNotIn("content blocker was ready", cut)
 
