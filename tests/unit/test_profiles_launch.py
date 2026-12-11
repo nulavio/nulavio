@@ -352,10 +352,95 @@ class ProfilesLaunchGuardTest(unittest.TestCase):
         profile never needed them to start) it is started unheld, as before."""
         case = self.cases["unlocked_hold_busy"]
         self.assertEqual((case["started"], case["sent"], case["unlockPages"]), ([], [], 0), case)
-        self.assertEqual(case["logged"], ["Nulavio profiles: launch busy"], case)
+        self.assertEqual(case["logged"], ["Nulavio profiles: launch hold-busy"], case)
         case = self.cases["unlocked_no_tools"]
         self.assertEqual((case["started"], case["unlockPages"], case["logged"]), ([WINDOW_STARTED], 0, []), case)
         self.assertEqual(len(case["holds"]), 1, case)
+
+    # #1464: a launch from the menus refused for each of these reasons, and the code the profile panel and Settings
+    # (switchTo) fail with for it, whose words (err_<code>) they show.
+    MENU_REFUSALS = (
+        ("unlocked_hold_busy", "hold-busy"),
+        ("unlocked_hold_storage_failed", "storage-failed"),
+        ("unlocked_hold_hold_failed", "hold-failed"),
+        ("unlocked_hold_helper_failed", "helper-failed"),
+        ("staged_plain_left", "migrating"),
+        ("staged_tools_missing", "migrating"),
+        ("staged_file", "staging-refused"),
+        ("staged_folder_refused", "staging-refused"),
+        ("staged_folder_unproven", "staging-unproven"),
+        ("staged_profile_folder_refused", "profile-folder-refused"),
+        ("staged_deleted_refused", "not-found"),
+    )
+
+    def test_a_launch_the_menus_refuse_says_why_in_the_words_of_the_profile_panel(self):
+        """#1464: the app menu's and the menu bar's Profiles lists, "Move tab to profile" and the chooser opened from a
+        running profile go through guardLaunches, which only logged a refusal: nothing started, and the person saw
+        nothing. Each refusal now shows one bar, with no buttons, in the browser window used last, with the message the
+        profile panel and Settings show for the same code (the Shell's err_<code>), and still starts nothing."""
+        messages = json.loads((ROOT / "browser" / "shell" / "_locales" / "en" / "messages.json").read_text(encoding="utf-8"))
+        for name, code in self.MENU_REFUSALS:
+            with self.subTest(name, code=code):
+                case = self.cases[name]
+                self.assert_nothing_started(case)
+                self.assertEqual(case["unlockPages"], 0, case)
+                words = messages[f"err_{code.replace('-', '_')}"]["message"]
+                bar = {"value": "nulavio-launch-refused", "label": words, "priority": "warning-medium", "buttons": 0}
+                self.assertEqual(case.get("bars"), [{**bar, "open": True}], case)
+
+    def test_the_menus_refusals_are_the_codes_the_profile_panel_fails_with(self):
+        """#1464: the same refusal reaches the panel and Settings as that code, so both say the same words."""
+        same = {
+            "unlocked_hold_busy": "switch_unlocked_hold_busy",
+            "unlocked_hold_storage_failed": "switch_unlocked_hold_storage_failed",
+            "unlocked_hold_hold_failed": "switch_unlocked_hold_hold_failed",
+            "unlocked_hold_helper_failed": "switch_unlocked_hold_failed",
+            "staged_plain_left": "switch_staged_left",
+            "staged_tools_missing": "switch_staged_tools_missing",
+            "staged_file": "switch_staged_file",
+            "staged_folder_refused": "switch_staged_folder_refused",
+            "staged_folder_unproven": "switch_staged_folder_unproven",
+            "staged_profile_folder_refused": "switch_staged_profile_folder_refused",
+            "staged_deleted_refused": "switch_staged_deleted_refused",
+        }
+        for name, code in self.MENU_REFUSALS:
+            with self.subTest(name):
+                self.assertEqual(self.cases[same[name]].get("error"), code, self.cases[same[name]])
+
+    def test_a_refusal_the_shell_has_no_words_for_is_said_as_unexpected_and_a_launch_shows_no_bar(self):
+        """#1464: a code with no err_ message is said as the panel says it (err_unexpected); with no browser window
+        open nothing is shown and the refusal stays logged; a launch that starts, reaches or unlocks a profile shows no
+        bar."""
+        messages = json.loads((ROOT / "browser" / "shell" / "_locales" / "en" / "messages.json").read_text(encoding="utf-8"))
+        case = self.cases["unlocked_hold_unknown_code"]
+        self.assertEqual([bar["label"] for bar in case["bars"]], [messages["err_unexpected"]["message"]], case)
+        case = self.cases["unlocked_hold_busy_no_window"]
+        self.assertNotIn("bars", case)
+        self.assertEqual((case["started"], case["logged"]), ([], ["Nulavio profiles: launch hold-busy"]), case)
+        for name in ("plain", "plain_cold", "moved_cold", "unlocked_cold", "unlocked_no_tools", "locked", "unreadable"):
+            with self.subTest(name):
+                self.assertNotIn("bars", self.cases[name])
+
+    def test_two_refusals_at_once_leave_one_bar(self):
+        """#1464: the engine puts a window's bar in place only after a wait; the second refusal waits for the first's
+        bar and replaces it, rather than standing beside it."""
+        case = self.cases["refused_twice"]
+        self.assertEqual([bar["open"] for bar in case["bars"]], [False, True], case)
+        self.assert_nothing_started(case)
+
+    def test_a_refusal_shows_in_the_initiating_window_even_if_another_gains_focus(self):
+        """#1464 review: the refusal bar binds to the browser window where the launch began, so focusing another window
+        while the Vault check is pending still shows the notice in the initiating window, and falls back to the most
+        recent window only if the initiating window closed meanwhile."""
+        messages = json.loads((ROOT / "browser" / "shell" / "_locales" / "en" / "messages.json").read_text(encoding="utf-8"))
+        moved = self.cases["refused_after_focus_change"]
+        self.assertEqual([bar["label"] for bar in moved.get("bars", [])], [messages["err_migrating"]["message"]], moved)
+        self.assertEqual(moved["otherBars"], [], moved)
+        self.assert_nothing_started(moved)
+        closed = self.cases["refused_after_origin_closed"]
+        self.assertNotIn("bars", closed)
+        self.assertEqual([bar["label"] for bar in closed["otherBars"]], [messages["err_migrating"]["message"]], closed)
+        self.assert_nothing_started(closed)
 
     def test_an_engine_program_on_a_mount_that_does_not_answer_is_not_looked_at(self):
         """#1448: two more looks went beyond /proc, at the engine program's own file system: nsIFile's `target` on
@@ -400,10 +485,16 @@ class SwitchToTest(unittest.TestCase):
 
     def test_an_unlocked_profile_the_watcher_unmounts_before_its_start_is_said_to_be_locked(self):
         """#1108, for the profile panel and Settings: the volume unmounted between the look and the start fails with
-        "locked", as a profile read as locked does, with nothing started; a hold refused otherwise fails with its code."""
+        "locked", as a profile read as locked does, with nothing started; a hold refused otherwise fails with its code
+        (the helper's "busy" as "hold-busy", whose words say what it means there, #1464)."""
         case = self.cases["switch_unlocked_unmounted_before_start"]
         self.assertEqual((case.get("error"), case["started"], case["unlockPages"]), ("locked", [], 0), case)
-        for name, code in (("switch_unlocked_hold_busy", "busy"), ("switch_unlocked_hold_failed", "helper-failed")):
+        for name, code in (
+            ("switch_unlocked_hold_busy", "hold-busy"),
+            ("switch_unlocked_hold_failed", "helper-failed"),
+            ("switch_unlocked_hold_storage_failed", "storage-failed"),
+            ("switch_unlocked_hold_hold_failed", "hold-failed"),
+        ):
             with self.subTest(name):
                 case = self.cases[name]
                 self.assertEqual((case.get("error"), case["started"], case["unlockPages"]), (code, [], 0), case)
@@ -793,15 +884,22 @@ class ChooserLaunchTest(unittest.TestCase):
 
     def test_at_start_up_a_hold_that_is_refused_says_why_and_starts_nothing(self):
         """#1108: another change to the profile (or the watcher's own unmount) holding the state lock past the hold's
-        wait gets words of its own; any other refusal is said as an unexpected error. A profile unlocked here whose
-        volume is gone again by its hold is said to have locked again."""
-        for name, headline in (("startup_unlocked_busy", "busy-headline"), ("startup_unlocked_failed", "unread-headline")):
+        wait gets words of its own; so do tools that did not answer, which were said to be missing before (#1464); any
+        other refusal is said as an unexpected error. A profile unlocked here whose volume is gone again by its hold is
+        said to have locked again."""
+        for name, headline in (
+            ("startup_unlocked_busy", "busy-headline"),
+            ("startup_unlocked_helper_failed", "helper-failed-headline"),
+            ("startup_unlocked_failed", "unread-headline"),
+        ):
             with self.subTest(name):
                 case = self.cases[name]
                 notice = [{"headline": f"nulavio-chooser-{headline}", "password": False}]
                 self.assertEqual((case["answer"], case["dialogs"], case["holds"]), (False, notice, 1), case)
         case = self.cases["startup_unlocked_busy"]
         self.assertEqual(case["described"][0]["description"], "nulavio-chooser-busy", case)
+        case = self.cases["startup_unlocked_helper_failed"]
+        self.assertEqual(case["described"][0]["description"], "nulavio-chooser-helper-failed", case)
         case = self.cases["startup_locked_unlocked_gone_again"]
         said = {"headline": "nulavio-chooser-headline", "password": False}
         self.assertEqual((case["answer"], case["dialogs"][-1], case["holds"]), (False, said, 1), case)
@@ -1374,6 +1472,7 @@ class ChooserLaunchTest(unittest.TestCase):
             "profile-folder-refused-headline": "profile-folder-refused",
             "other-mount-headline": "other-mount",
             "busy-headline": "busy",  # the hold refused while another change holds the profile (#1108)
+            "helper-failed-headline": "helper-failed",  # the tools did not answer the hold (#1464)
             "headline": "locked-again",  # a profile unlocked here and gone again by its hold (#1108)
         }
         shown = set()

@@ -645,6 +645,11 @@ const unmountedWhileHeldBack = request => {
   state.lock = "locked";
   return holdAnswers(request);
 };
+// The helper refuses the hold (#1464): "busy" while another change holds the profile's state lock, which holdForStart
+// says as "hold-busy"; any other refusal ("storage-failed" here) is passed on as the helper said it.
+const holdRefused = code => () => {
+  throw Object.assign(new Error("the hold was refused"), { code });
+};
 
 const results = {
   running: await openIn(2, "https://bank.example/page"),
@@ -652,6 +657,8 @@ const results = {
   // watcher before that start, nothing is started, and the unlock page is offered.
   unlocked_cold: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdAnswers }),
   unmounted_before_start: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
+  hold_busy: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdRefused("busy") }),
+  hold_storage_failed: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdRefused("storage-failed") }),
   cold: await openIn(2, "https://bank.example/page", { running: false }),
   unlocked: await openIn(2, "https://bank.example/page", { lock: "unlocked" }),
   current: await openIn(1, "https://bank.example/page"),

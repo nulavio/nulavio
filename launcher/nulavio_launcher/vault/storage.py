@@ -84,6 +84,23 @@ class EngineOnProfile(StorageError):
         )
 
 
+class MigrationRunning(StorageError):
+    """A folder of the user's at P.plaintext-migrating while another process holds the protection's lock, still there
+    once recover_interrupted() has waited for it (#1191): a protection running now (encrypt_existing() holds that lock
+    while it copies into the volume), or another call settling one that was stopped. "migrating", the code the Shell
+    already says for a protection it cannot settle now, and nothing is settled or changed. recover_interrupted()
+    returned None for it before, as for nothing to do, and every caller went on as if nothing were staged: `nulavio run`
+    started an engine on a P that the holder was still copying into or was about to undo, or that it refused as no
+    protection's. Only a lock request and the watcher go on past it (profiles.container's `closing`), as they did."""
+
+    def __init__(self):
+        super().__init__(
+            "migrating",
+            "protecting this profile is not finished, and another process is protecting it or settling it now: nothing "
+            "was changed",
+        )
+
+
 class UnsafeStaging(StorageError):
     """What is at P.plaintext-migrating is not a protection's staged files (#1032): a link (one that leads nowhere
     too), a file, or a folder of another user's. encrypt_existing() only ever makes a folder of the user's there, by
@@ -1215,6 +1232,17 @@ class Container:
         A last attempt that fails past `wait` looks again first: a volume gone
         meanwhile by other means ends as a lock, with the folder made 0500 (#1162).
 
+        It acts on this profile's gocryptfs volume, not on whatever is mounted
+        at P. The first attempt takes the mount visible at P, as before; the
+        loop then goes on down while a gocryptfs volume is still there, covered
+        or not, so another file system mounted over it does not leave it
+        mounted under a lock said done (#1001). Before every later attempt, and
+        after a failed last one or a detach, it asks whether a gocryptfs volume
+        is still at P: when only another file system is left (the volume
+        unmounted meanwhile, or the one a detach took was over another file
+        system), the profile is locked and that file system stays mounted
+        (#1101, #1144). A volume still there after the detach raises "busy".
+
         `strict`, for a lock and the watcher: every look at whether the volume
         is still mounted reads the mount table strictly, and one that cannot be
         read raises "storage-failed" (mount_check_failed), never read as
@@ -1230,11 +1258,11 @@ class Container:
             if unless is not None and unless():
                 raise StorageError("in-use", "an engine took the profile while it was being locked")
 
-        def mounted() -> bool:
+        def look(ask) -> bool:
             if not strict:
-                return self.mounted()
+                return ask()
             try:
-                return self.mounted(strict=True)
+                return ask(strict=True)
             except (OSError, RuntimeError) as exc:
                 # The folder 0500 first, as the lenient look did by going on to the repair below: a detach that did
                 # happen must not leave a bare folder made writable before writable (I8), when no state lock was had
@@ -1245,25 +1273,54 @@ class Container:
                     self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
                 raise mount_check_failed(self.mountpoint.name, exc) from None
 
+        def mounted() -> bool:  # anything at P
+            return look(self.mounted)
+
+        def volume() -> bool:  # a gocryptfs volume at P, visible or covered: this profile's to unmount
+            return look(self.gocryptfs_mounted)
+
+        attempted = late_success = succeeded = False
         while mounted():
+            # The first attempt takes the mount visible at P, as before. Each later one only while a gocryptfs volume is
+            # still there: another file system alone at P by then (the volume unmounted by hand and that one mounted
+            # there, P.vault moved aside) is not this profile's, and the profile is locked (#1101).
+            if attempted and not volume():
+                break
+            if succeeded:  # a success that left a volume pauses too: one mounted again as fast as it goes is not a spin
+                time.sleep(0.3)
+                if not volume():  # asked again after the pause, right before the attempt: gone meanwhile, locked (#1101)
+                    break
             check()
             result = subprocess.run([tool, "-u", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
-            if result.returncode == 0:
+            attempted, late = True, time.monotonic() > deadline
+            succeeded = result.returncode == 0
+            if succeeded and not (late and late_success):
+                # It took the mount visible at P, and a volume may still be under it (SSHFS mounted over it): on down to
+                # it, never "locked" with a gocryptfs volume left at P (#1001). Past the deadline, one more attempt
+                # only: a stack that never ends (mounted again as fast as it goes) is "busy" below, not a loop.
+                late_success = late
+                continue
+            if not late:
+                time.sleep(0.3)  # engine helper processes still closing files
+                continue
+            # Past the deadline, after a failed attempt or one more success that left a volume under it. The volume
+            # may have gone between this loop's look and that last attempt (unmounted by hand, or another lock won),
+            # and fusermount then fails as P is no longer a mount point. No gocryptfs volume at P now, nothing or only
+            # another file system, is a locked profile: on to the bare folder's repair below, not "busy", and no detach
+            # of a bare folder or of that file system (#1162, #1101). Asked as every look here is (strictly for a
+            # lock), before the detach and its `unless`.
+            if not volume():
                 break
-            if time.monotonic() > deadline:
-                # The volume may have gone between this loop's look and that last attempt (unmounted by hand, or
-                # another lock won), and fusermount then fails as P is no longer a mount point. Nothing mounted now is
-                # a locked profile: on to the bare folder's repair below, not "busy", and no detach of a bare folder
-                # (#1162). Asked as every look here is (strictly for a lock), before the detach and its `unless`.
-                if not mounted():
+            if lazy_after:
+                check()
+                subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
+                # Whether the volume is still there, not whether anything is: one detached from over another file
+                # system leaves that one mounted at P, and the profile is locked (#1144). A detach that failed, or
+                # took another file system over the volume, leaves it: "busy".
+                if not volume():
                     break
-                if lazy_after:
-                    check()
-                    subprocess.run([tool, "-u", "-z", str(self.mountpoint)], capture_output=True, timeout=30, check=False)
-                    if not mounted():
-                        break
-                raise StorageError("busy", result.stderr.decode(errors="replace").strip()[:200])
-            time.sleep(0.3)  # engine helper processes still closing files
+            said = result.stderr.decode(errors="replace").strip()[:200]
+            raise StorageError("busy", said or "a volume is still mounted at the profile's folder")
         self._lock_bare_unless_busy(wait=UNMOUNT_LOCK_WAIT)
 
     def destroy(self) -> None:
@@ -1271,6 +1328,15 @@ class Container:
         self.check_root()
         if self.mounted():
             self.unmount()
+            # The unmount stops, as locked, with only another file system left at P (under the volume, or mounted there
+            # once the volume went): the user's, never walked, made writable or deleted through. Read strictly: a table
+            # that cannot be read is not nothing mounted (#1001 review).
+            try:
+                left = self.mounted(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise mount_check_failed(self.mountpoint.name, exc) from None
+            if left:
+                raise StorageError("busy", "another file system is still mounted at the profile's folder")
         for top in (self.mountpoint, self.root):
             if top.exists():
                 for dirpath, _dirs, _files in os.walk(top):
@@ -1365,6 +1431,12 @@ def signals_as_exceptions():
     the computer-login entry until encrypt_existing() is done, so that a SIGTERM or SIGHUP while the recovery code's
     key is derived or the migration lock is waited for reaches its clean-up, which takes the entry back (#974)."""
     return _signals_as_exceptions()
+
+
+# How long a call that would open the profile waits for another process's protection lock beside a staged folder before
+# it refuses ("migrating", #1191): another call's undo lets it go within moments, a running protection holds it for its
+# whole copy. profiles.container() passes it; a lock request and the watcher do not wait.
+MIGRATION_WAIT = 5.0
 
 
 def _migration_lock(path: Path, *, wait: bool) -> int | None:
@@ -1603,11 +1675,14 @@ def _undo(path: Path, staging: Path) -> None:
     SSHFS mounted at a new folder P after the stop, alone or over a volume), or a second gocryptfs volume over the
     first (round 2), is not the protection's to unmount: the profile cannot be put back while P is taken, so this
     refuses ("storage-failed") and leaves those mounts, P, P.vault and the staged files as they are. Unmounting the top
-    one of two would leave P's clean-up deleting files through the one under it."""
+    one of two would leave P's clean-up deleting files through the one under it.
+
+    P itself is removed before anything in P.vault is (#1190, _remove_profile_folder): an empty folder only."""
     container = Container(path)
     if _protection_volume(container):  # one read of the mount table for the check and the unmount (#1011 review)
         container.unmount(lazy_after=True)
         _left_by_protection(path, staging)  # check the directory the mount concealed
+    _remove_profile_folder(path, staging)
     # Keep the root's stamp until the rename is durable. A second stop while removing a
     # partial volume can then be undone again, including when only an empty root remains.
     for item in container.root.iterdir():
@@ -1622,6 +1697,25 @@ def _undo(path: Path, staging: Path) -> None:
     _fsync_dir(path.parent)
     container.root.rmdir()
     os.removexattr(path, MIGRATION_ATTR)
+
+
+def _remove_profile_folder(path: Path, staging: Path) -> None:
+    """Remove P before the undo deletes anything in P.vault (#1190), with a call that removes only an empty folder.
+    _left_by_protection() looked at P once (absent, or empty: the protection's mount point, the volume unmounted from
+    it or never made), and a process of the user's (a backup restore, a sync tool) may write into it after that look:
+    the undo then deleted P.vault, the protection's key file and records included, and its rename failed on that P
+    (ENOTEMPTY, said as that error by `nulavio run`). Removed here, a P that gained entries is refused as the look refuses it
+    ("staging-refused"), and so is a file or a link put there ("profile-folder-refused"), with P, what was written
+    there, P.vault and the staged files left as they are; a P that is gone is nothing to remove. A P made again after
+    this, before the rename, is not seen (TB6): the rename still replaces only an absent P or an empty folder, and fails
+    on one that holds files, P.vault already emptied, with the staged files kept."""
+    try:
+        os.rmdir(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _left_by_protection(path, staging)  # what P is now, said as the look says it
+        raise StorageError("storage-failed", f"{path.name} cannot be removed ({type(exc).__name__})") from None
 
 
 def _left_by_protection(path: Path, staging: Path) -> None:
@@ -1662,7 +1756,7 @@ def _left_by_protection(path: Path, staging: Path) -> None:
         raise UnsafeStaging("a folder, while the profile's own folder holds files", staging)
 
 
-def recover_interrupted(path: Path, *, removed: list | None = None) -> str | None:
+def recover_interrupted(path: Path, *, removed: list | None = None, wait: float = 0.0) -> str | None:
     """Finish or undo a migration that a crash, SIGKILL or power loss interrupted (audit V5).
 
     `removed`, when given, gets the attributes of the computer-login entries that the key file an undo removed
@@ -1673,7 +1767,11 @@ def recover_interrupted(path: Path, *, removed: list | None = None) -> str | Non
     profile was reported as protected. A complete copy is finished (the plaintext is
     deleted); an incomplete copy is undone (the profile is back as it was, unprotected).
     Either action requires matching v1 protection records. Ambiguous legacy copies stay in place.
-    Returns "finished", "undone", or None (nothing to do, or a migration is running).
+    Returns "finished", "undone", or None (nothing to do).
+
+    With a staged folder there and the protection's lock held by another process (a protection running now, or another
+    call settling it), it waits up to `wait` seconds for that lock, then refuses (MigrationRunning, "migrating", #1191)
+    while the folder is still there. It returned None then, and its callers went on as if nothing were staged.
 
     Never undone while an engine has the profile open (#1033): one started on P (the profile's menus in the Shell,
     say) is using what the undo deletes, P itself or the volume mounted there. This refuses then (EngineOnProfile,
@@ -1698,7 +1796,9 @@ def recover_interrupted(path: Path, *, removed: list | None = None) -> str | Non
     of another user's there is refused with words that name P ("profile-folder-refused", #1192), once the mount table
     and the engine's lock are read, and P and the entry are left as they are. That look at the mount table
     is strict: one that cannot be read is "storage-failed", never taken for no volume at P (#1131 review), once the
-    engine's lock is read: an engine on P is "in-use" first, as on main (round 3).
+    engine's lock is read: an engine on P is "in-use" first, as on main (round 3). The undo then removes P with a call
+    that removes only an empty folder, before anything in P.vault is deleted (#1190, _remove_profile_folder): a P that
+    gained entries after that look is refused the same way, and nothing written there is deleted.
 
     A link at P is never read as the protection's volume (#1189, _protection_volume): with anything mounted where it
     leads, "storage-failed" where another file system at P is refused, so that no lock request goes on to unmount it
@@ -1709,9 +1809,16 @@ def recover_interrupted(path: Path, *, removed: list | None = None) -> str | Non
     if not _staged(path, staging):
         _drop_unused_root(path, staging)
         return None
-    fd = _migration_lock(path, wait=False)
-    if fd is None:
-        return None  # another process is migrating it now: what it set aside is a folder of the user's (checked above)
+    deadline = time.monotonic() + wait
+    while (fd := _migration_lock(path, wait=False)) is None:
+        # Another process holds the protection's lock (#1191): one protecting the profile now, or settling the folder
+        # it set aside (checked above: a folder of the user's). Waited for up to `wait` seconds, then refused
+        # ("migrating"), never taken for nothing staged; nothing to do once that process has settled it meanwhile.
+        if not _staged(path, staging):
+            return None
+        if time.monotonic() >= deadline:
+            raise MigrationRunning()
+        time.sleep(0.05)
     try:
         if not _staged(path, staging):
             return None
