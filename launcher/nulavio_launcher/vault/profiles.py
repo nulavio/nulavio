@@ -282,6 +282,9 @@ def lock(prof: profile.Profile, *, force: bool = False, wait: float = 30.0, afte
     """
     _refuse_profile_link(prof)
     box, refused = _container(prof, closing=True)
+    # Carry _container()'s refusal (#1465) AND still refuse if P.vault became unsafe right after _container():
+    # either observation keeps #1111's other-file-system guard active.
+    refused = refused or _refused(box)
     try:
         # Strict reads of the mount table, here and in the unmount below: one that cannot be read (ENOMEM) is not
         # taken for nothing mounted, which did nothing and told the caller the profile was locked while its volume
@@ -924,6 +927,7 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
     """
     _refuse_profile_link(prof)
     box, refused_at_start = _container(prof, closing=True)
+    refused_at_start = refused_at_start or _refused(box)
     table = _MountTable(prof, box)
     if not refused_at_start:
         while (plain := table.plain()) is None:
@@ -996,7 +1000,7 @@ def autolock(prof: profile.Profile, *, grace: float = AUTOLOCK_GRACE, poll: floa
             # (#1185). So does a link loop met at P by this look (UnresolvedFolder, on every Python: no os_error,
             # #1109); met at the watcher's own looks, a loop raises UnresolvedFolder, storage-failed too, which
             # _MountTable does not catch.
-            if not exc.os_error or _refused(box):
+            if not exc.os_error or refused_at_start or _refused(box):
                 raise
             table.unreadable(exc.errno)
             budget = max(0.0, budget - exc.spent)
