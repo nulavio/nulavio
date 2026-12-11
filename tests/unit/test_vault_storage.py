@@ -2279,13 +2279,18 @@ class VaultFolderTest(StorageCase):
         # into a link while it followed the engine, it ran without #1129's guard: the volume replaced by another file
         # system (or covered by one) meanwhile, that file system was unmounted, where a lock request would refuse. The
         # refusal is read again before each unmount attempt, and the guard applies whenever it is refused then.
+        # Replaced, no gocryptfs volume is left at P, and its look after the engine stops it as already locked (#1101);
+        # covered, the guard refuses.
         volume = b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"
         sshfs = b" rw,nosuid - fuse.sshfs host:/home rw"
         changes = {
-            "the volume replaced by SSHFS": lambda table, at: table.__setitem__(slice(None), [b"36 35 0:99 / " + at + sshfs]),
-            "SSHFS mounted over the volume": lambda table, at: table.append(b"41 40 0:99 / " + at + sshfs),
+            "the volume replaced by SSHFS": (
+                lambda table, at: table.__setitem__(slice(None), [b"36 35 0:99 / " + at + sshfs]),
+                "already-locked",
+            ),
+            "SSHFS mounted over the volume": (lambda table, at: table.append(b"41 40 0:99 / " + at + sshfs), "other-file-system"),
         }
-        for number, (what, change) in enumerate(changes.items()):
+        for number, (what, (change, expected)) in enumerate(changes.items()):
             with self.subTest(what):
                 prof, _ = self.encrypted_profile(f"flipped-{number}")
                 root = storage.Container(prof.path).root
@@ -2311,7 +2316,7 @@ class VaultFolderTest(StorageCase):
                     outcome = profiles.autolock(prof, grace=5, poll=0.01)
                 self.assertGreaterEqual(len(looks), 2)  # the flip did happen, mid-watch
                 self.assertTrue(root.is_symlink())
-                self.assertEqual(outcome, "other-file-system")
+                self.assertEqual(outcome, expected)
                 self.assertEqual(fusermount, [])
                 self.assertIn(b"fuse.sshfs", table[-1])  # the user's SSHFS still mounted
                 self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
