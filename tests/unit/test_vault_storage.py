@@ -5099,6 +5099,11 @@ class OverlappingUnlockTest(StorageCase):
             if s == "/proc/3333/cmdline":
                 cmdline_reads.append(s)
                 return served + b"\0"
+            if s == "/proc/4444/comm":
+                return b"custom-wrapper\n"
+            if s == "/proc/4444/cmdline":
+                cmdline_reads.append(s)
+                return served + b"\0"
             return real_bytes(path)
 
         def readlink(path):
@@ -5107,7 +5112,21 @@ class OverlappingUnlockTest(StorageCase):
                 return "/usr/bin/stuck-app"
             if s == "/proc/3333/exe":
                 return "/usr/libexec/gocryptfs-real"
+            if s == "/proc/4444/exe":
+                return "/opt/custom-wrapper"
+            if s == "/proc/4444/fd/3":
+                return "/dev/fuse"
             return real_readlink(path)
+
+        real_listdir = os.listdir
+
+        def listdir(path):
+            s = str(path)
+            if s == "/proc/1111/fd":
+                return []
+            if s == "/proc/4444/fd":
+                return ["3"]
+            return real_listdir(path)
 
         def proc_entries(pids):
             return lambda p: iter([Path(f"/proc/{pid}") for pid in pids]) if str(p) == "/proc" else real_iterdir(p)
@@ -5116,6 +5135,7 @@ class OverlappingUnlockTest(StorageCase):
             self.subTest("skips-unrelated-reads-gocryptfs"),
             mock.patch.object(Path, "read_bytes", read_bytes),
             mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "listdir", listdir),
             mock.patch.object(Path, "iterdir", proc_entries((1111, 2222))),
         ):
             self.assertTrue(storage._volume_in_use(box))
@@ -5133,19 +5153,56 @@ class OverlappingUnlockTest(StorageCase):
             mock.patch.object(os.path, "realpath", fake_realpath),
             mock.patch.object(Path, "read_bytes", read_bytes),
             mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "listdir", listdir),
             mock.patch.object(Path, "iterdir", proc_entries((1111, 3333))),
         ):
             self.assertTrue(storage._volume_in_use(box))
             self.assertEqual(cmdline_reads, ["/proc/3333/cmdline"])
 
+        cmdline_reads.clear()
         with (
-            self.subTest("hung-gocryptfs-candidate-fails-safe-in-use"),
+            self.subTest("matches-arbitrary-wrapper-holding-dev-fuse"),
             mock.patch.object(Path, "read_bytes", read_bytes),
             mock.patch.object(os, "readlink", readlink),
-            mock.patch.object(storage, "_read_proc_cmdline_bounded", return_value=None),
-            mock.patch.object(Path, "iterdir", proc_entries((2222,))),
+            mock.patch.object(os, "listdir", listdir),
+            mock.patch.object(Path, "iterdir", proc_entries((1111, 4444))),
         ):
             self.assertTrue(storage._volume_in_use(box))
+            self.assertEqual(cmdline_reads, ["/proc/4444/cmdline"])
+
+        with self.subTest("hung-candidate-fails-safe-without-accumulating-threads"):
+            entered = threading.Event()
+            release = threading.Event()
+            calls: list[str] = []
+
+            def blocked_read_bytes(path):
+                s = str(path)
+                if s == "/proc/2222/cmdline":
+                    calls.append(s)
+                    entered.set()
+                    release.wait(5)
+                    return served + b"\0"
+                return read_bytes(path)
+
+            try:
+                with (
+                    mock.patch.object(Path, "read_bytes", blocked_read_bytes),
+                    mock.patch.object(os, "readlink", readlink),
+                    mock.patch.object(os, "listdir", listdir),
+                    mock.patch.object(Path, "iterdir", proc_entries((2222,))),
+                    mock.patch.object(storage.profile, "LOOK_SECONDS", 0.05),
+                ):
+                    self.assertIsNone(storage._read_proc_cmdline_bounded(Path("/proc/2222/cmdline"), timeout=0.05))
+                    self.assertTrue(entered.wait(1))
+                    # Retries while the first thread is blocked must return None at once without spawning more threads.
+                    self.assertTrue(storage._volume_in_use(box))
+                    self.assertTrue(storage._volume_in_use(box))
+                    self.assertEqual(len(calls), 1)
+            finally:
+                release.set()
+                worker = storage._pending_cmdline_read
+                if worker is not None:
+                    worker.join(2)
 
     def test_a_second_unlock_waits_for_the_first_ones_generation_check(self):
         # The second request finds the volume mounted while the first is still checking its generation: it says

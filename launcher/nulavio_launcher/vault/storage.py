@@ -2111,26 +2111,64 @@ def _rekey_remove_staging(box: Container) -> None:
         staging.rmdir()
 
 
-def _read_proc_cmdline_bounded(cmdline: Path, timeout: float = profile.LOOK_SECONDS) -> bytes | None:
+_cmdline_look_lock = threading.Lock()
+_pending_cmdline_read: threading.Thread | None = None
+
+
+def _read_proc_cmdline_bounded(cmdline: Path, timeout: float | None = None) -> bytes | None:
     """Read /proc/<pid>/cmdline on a daemon thread bounded by `timeout` (#1476).
 
-    Returns bytes on success, b"" when the process is gone or unreadable (OSError), or None if the read did not
-    finish in time (or no thread could start), so _volume_in_use() treats a hung gocryptfs candidate as still in use."""
-    result: list[bytes] = []
+    At most one blocked read may be pending at a time (as `profile._bounded_look` does): while an earlier read is
+    still stuck, retries return None at once without accumulating daemon threads. Returns bytes on success, b"" when
+    the process is gone or unreadable (OSError), or None on timeout/pending/thread error so `_volume_in_use()` fails
+    safe (treats the volume as in use)."""
+    global _pending_cmdline_read
+    if timeout is None:
+        timeout = profile.LOOK_SECONDS
+    with _cmdline_look_lock:
+        if _pending_cmdline_read is not None and _pending_cmdline_read.is_alive():
+            return None
+        _pending_cmdline_read = None
+        result: list[bytes] = []
 
-    def read() -> None:
+        def read() -> None:
+            try:
+                result.append(cmdline.read_bytes())
+            except OSError:
+                result.append(b"")
+
         try:
-            result.append(cmdline.read_bytes())
-        except OSError:
-            result.append(b"")
-
-    try:
-        worker = threading.Thread(target=read, daemon=True)
-        worker.start()
-    except RuntimeError:
-        return None
+            worker = threading.Thread(target=read, daemon=True)
+            worker.start()
+        except RuntimeError:
+            return None
+        _pending_cmdline_read = worker
     worker.join(timeout)
+    if worker.is_alive():
+        return None
+    with _cmdline_look_lock:
+        if _pending_cmdline_read is worker:
+            _pending_cmdline_read = None
     return result[0] if result else None
+
+
+def _holds_fuse_device(entry: Path) -> bool:
+    """Whether `/proc/<pid>/fd` holds an open `/dev/fuse` descriptor (read without taking mmap_lock, #1476).
+
+    A FUSE daemon serving a mounted or lazily detached volume must hold `/dev/fuse` open, so checking it catches a
+    wrapper that executes a differently named binary while keeping `argv[0] == 'gocryptfs'`."""
+    try:
+        fds = os.listdir(entry / "fd")
+    except OSError:
+        return False
+    fd_dir = entry / "fd"
+    for name in fds:
+        try:
+            if os.readlink(fd_dir / name) == "/dev/fuse":
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
@@ -2149,10 +2187,10 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
             expected_exes.add(os.path.realpath(binary))
 
     def _is_gocryptfs_candidate(entry: Path) -> bool:
-        """Fast path on /proc/<pid>/comm and /proc/<pid>/exe (neither takes mmap_lock, #1476).
-
-        Matches exact comm == 'gocryptfs', an exe link matching the resolved gocryptfs binary (including renamed
-        wrapper targets or '(deleted)' after upgrade), or falls back to True on an unexpected comm OSError."""
+        """Fast path on /proc/<pid>/comm, /proc/<pid>/exe, and /proc/<pid>/fd -> /dev/fuse (none takes mmap_lock,
+        #1476). Matches exact comm == 'gocryptfs', an exe link matching the resolved gocryptfs binary (including
+        '(deleted)' after upgrade), any FUSE daemon holding /dev/fuse (catches wrappers executing a differently named
+        binary with argv[0] == 'gocryptfs'), or falls back to True on an unexpected comm OSError."""
         try:
             if (entry / "comm").read_bytes().rstrip(b"\n") == b"gocryptfs":
                 return True
@@ -2161,9 +2199,11 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
             return exc.errno not in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM)
         try:
             target = os.readlink(entry / "exe").removesuffix(" (deleted)")
+            if target in expected_exes or Path(target).name == "gocryptfs":
+                return True
         except OSError:
-            return False
-        return target in expected_exes or Path(target).name == "gocryptfs"
+            pass
+        return _holds_fuse_device(entry)
 
     def now() -> bool:
         if box.mounted():
