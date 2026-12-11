@@ -7921,16 +7921,46 @@ class WorkspaceTest(Home):
                     self.assertNotIn("Trabalho", bridge.profiles)
                     self.assertEqual(list(folder.iterdir()), [])
 
-        with self.subTest("staging-appears-before-launch"):
+        with self.subTest("migration-lock-held"):
+            from nulavio_launcher.vault import storage
+
+            folder = self.home / "profiles" / "work-locked-migration"
+            folder.mkdir(parents=True)
+            bridge = self.protected_bridge(folder)
+            fd = storage._migration_lock(folder, wait=False)
+            self.assertIsNotNone(fd)
+            try:
+                with (
+                    self.faked_mounts([]),
+                    mock.patch.object(workspace.engine_mod, "find_engine", return_value=nulavio),
+                    mock.patch.object(workspace.engine_mod, "check_supported"),
+                    mock.patch.object(workspace.engine_mod, "require_nulavio"),
+                    mock.patch.object(workspace.subprocess, "Popen", side_effect=AssertionError("engine started")) as popen,
+                ):
+                    result = bridge.call("tab_new", {"profile": "Trabalho"})
+                    self.assertTrue(result["isError"], result)
+                    self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], result["content"][0]["text"])
+                    popen.assert_not_called()
+                    self.assertNotIn("Trabalho", bridge.profiles)
+                    self.assertEqual(list(folder.iterdir()), [])
+            finally:
+                storage._release(folder, fd)
+
+        with self.subTest("migration-lock-held-across-write-prefs-and-rollback"):
+            from nulavio_launcher.vault import storage
+
             folder = self.home / "profiles" / "work-mid-start"
             folder.mkdir(parents=True)
             staging = folder.with_name(f"{folder.name}.plaintext-migrating")
             bridge = self.protected_bridge(folder)
             write_prefs = ProfileTarget._write_prefs
+            observed_lock = []
 
             def written(this):
                 write_prefs(this)
-                staging.mkdir()  # protection started between check() and _before_launch()
+                # While _write_prefs -> _before_launch runs, encrypt_existing cannot acquire the migration lock to rename P.
+                observed_lock.append(storage._migration_lock(folder, wait=False))
+                staging.mkdir()  # even if a staging entry appeared, _before_launch refuses and stop() cleans user.js
 
             with (
                 self.faked_mounts([]),
@@ -7946,6 +7976,10 @@ class WorkspaceTest(Home):
                 self.assertIn(self.BRIDGE_REFUSALS["profile-migrating"], text)
                 popen.assert_not_called()
                 self.assertNotIn("Trabalho", bridge.profiles)
+                self.assertEqual(observed_lock, [None])
+                # Temporary user.js lines were rolled back and the migration lock file was released.
+                self.assertFalse((folder / "user.js").exists())
+                self.assertFalse(folder.with_name(f"{folder.name}.migrating.lock").exists())
 
     def test_a_protected_profile_is_looked_at_again_right_before_its_engine_starts(self):
         """#1041, as #1013 for `nulavio run`: check() looks at P before the temporary prefs are written, and the engine

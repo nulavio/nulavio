@@ -714,16 +714,44 @@ class ProfileTarget(Workspace):
             # between the look and the lock (ProfileInUse, #842): that engine owns prefs.js now.
             return
 
+    @contextlib.contextmanager
+    def _migration_guard(self):
+        """Hold the profile's migration lock (non-blocking) across check(), _write_prefs(), _before_launch() and any
+        rollback stop() (#1471).
+
+        While another process holds it (encrypt_existing() copying now, or recover_interrupted() settling), the start
+        refuses at once with `profile-migrating` before writing anything into P. While this start holds it, no
+        protection can rename P to P.plaintext-migrating after _write_prefs() and copy the Bridge's temporary user.js
+        lines into the encrypted volume. Released as soon as start() returns or rolls back; never inherited by the
+        engine (O_CLOEXEC / close_fds=True). Never waits, so it cannot deadlock with _held()."""
+        from ..vault import storage
+
+        try:
+            fd = storage._migration_lock(self.profile_dir, wait=False)
+        except FileNotFoundError:
+            raise TargetError("profile-missing", self.label) from None
+        except OSError:
+            raise TargetError("profile-unchecked", self.label) from None
+        if fd is None:
+            raise TargetError("profile-migrating", self.label)
+        try:
+            yield
+        finally:
+            storage._release(self.profile_dir, fd)
+
     def start(self, timeout: float = 60.0) -> Bidi:
         if self.bidi is not None:
             return self.bidi
         self._refuse_unresolved()  # before a Vault or its lock is looked for beside a path not resolved
-        with self._held():
+        self._check_staging()
+        if not self.profile_dir.is_dir():
+            raise TargetError("profile-missing", self.label)
+        with self._migration_guard(), self._held():
             self.check()
             try:
                 return super().start(timeout)
             except Exception as exc:
-                # Clean up before letting the Vault watcher take the state lock: the start stopped only the engine.
+                # Clean up before letting the Vault watcher or migration lock go: the start stopped only the engine.
                 if self.wrote_prefs:
                     self.stop()
                 if isinstance(exc, (OSError, WebSocketError)):
