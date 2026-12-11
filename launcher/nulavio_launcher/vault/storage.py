@@ -2152,22 +2152,31 @@ def _read_proc_cmdline_bounded(cmdline: Path, timeout: float | None = None) -> b
     return result[0] if result else None
 
 
-def _holds_fuse_device(entry: Path) -> bool:
-    """Whether `/proc/<pid>/fd` holds an open `/dev/fuse` descriptor (read without taking mmap_lock, #1476).
+def _serves_source_via_fuse(entry: Path, sources: set[str]) -> bool:
+    """Whether `/proc/<pid>/fd` holds both `/dev/fuse` and an open descriptor on one of `sources` (read via `readlink`
+    without taking `mmap_lock`, #1476).
 
-    A FUSE daemon serving a mounted or lazily detached volume must hold `/dev/fuse` open, so checking it catches a
-    wrapper that executes a differently named binary while keeping `argv[0] == 'gocryptfs'`."""
+    A real `gocryptfs` daemon serving a mounted or lazily detached volume holds both `/dev/fuse` and a directory fd on
+    its cipher directory (updated across rename to `cipher.old`), so this catches a wrapper executing a differently
+    named binary without admitting unrelated FUSE daemons like `sshfs`."""
     try:
         fds = os.listdir(entry / "fd")
     except OSError:
         return False
     fd_dir = entry / "fd"
+    has_fuse = False
+    has_source = False
     for name in fds:
         try:
-            if os.readlink(fd_dir / name) == "/dev/fuse":
-                return True
+            target = os.readlink(fd_dir / name)
         except OSError:
             continue
+        if target == "/dev/fuse":
+            has_fuse = True
+        elif target.removesuffix(" (deleted)") in sources:
+            has_source = True
+        if has_fuse and has_source:
+            return True
     return False
 
 
@@ -2187,10 +2196,10 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
             expected_exes.add(os.path.realpath(binary))
 
     def _is_gocryptfs_candidate(entry: Path) -> bool:
-        """Fast path on /proc/<pid>/comm, /proc/<pid>/exe, and /proc/<pid>/fd -> /dev/fuse (none takes mmap_lock,
-        #1476). Matches exact comm == 'gocryptfs', an exe link matching the resolved gocryptfs binary (including
-        '(deleted)' after upgrade), any FUSE daemon holding /dev/fuse (catches wrappers executing a differently named
-        binary with argv[0] == 'gocryptfs'), or falls back to True on an unexpected comm OSError."""
+        """Fast path on /proc/<pid>/comm and /proc/<pid>/exe (neither takes mmap_lock, #1476).
+
+        Matches exact comm == 'gocryptfs', an exe link matching the resolved gocryptfs binary (including '(deleted)'
+        after upgrade), or falls back to True on an unexpected comm OSError."""
         try:
             if (entry / "comm").read_bytes().rstrip(b"\n") == b"gocryptfs":
                 return True
@@ -2199,11 +2208,9 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
             return exc.errno not in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM)
         try:
             target = os.readlink(entry / "exe").removesuffix(" (deleted)")
-            if target in expected_exes or Path(target).name == "gocryptfs":
-                return True
+            return target in expected_exes or Path(target).name == "gocryptfs"
         except OSError:
-            pass
-        return _holds_fuse_device(entry)
+            return False
 
     def now() -> bool:
         if box.mounted():
@@ -2216,6 +2223,8 @@ def _volume_in_use(box: Container, wait: float = 0.0) -> bool:
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
                 continue
+            if _serves_source_via_fuse(entry, sources):
+                return True
             if not _is_gocryptfs_candidate(entry):
                 continue
             raw = _read_proc_cmdline_bounded(entry / "cmdline")

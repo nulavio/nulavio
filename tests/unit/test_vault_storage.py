@@ -5103,7 +5103,12 @@ class OverlappingUnlockTest(StorageCase):
                 return b"custom-wrapper\n"
             if s == "/proc/4444/cmdline":
                 cmdline_reads.append(s)
-                return served + b"\0"
+                raise AssertionError("wrapper detected via /dev/fuse + cipher fd needs no cmdline read")
+            if s == "/proc/5555/comm":
+                return b"sshfs\n"
+            if s == "/proc/5555/cmdline":
+                cmdline_reads.append(s)
+                raise AssertionError("unrelated FUSE daemon cmdline must not be read")
             return real_bytes(path)
 
         def readlink(path):
@@ -5116,6 +5121,14 @@ class OverlappingUnlockTest(StorageCase):
                 return "/opt/custom-wrapper"
             if s == "/proc/4444/fd/3":
                 return "/dev/fuse"
+            if s == "/proc/4444/fd/4":
+                return str(box.cipher)
+            if s == "/proc/5555/exe":
+                return "/usr/bin/sshfs"
+            if s == "/proc/5555/fd/3":
+                return "/dev/fuse"
+            if s == "/proc/5555/fd/4":
+                return "/home/user/remote"
             return real_readlink(path)
 
         real_listdir = os.listdir
@@ -5124,8 +5137,8 @@ class OverlappingUnlockTest(StorageCase):
             s = str(path)
             if s == "/proc/1111/fd":
                 return []
-            if s == "/proc/4444/fd":
-                return ["3"]
+            if s in ("/proc/4444/fd", "/proc/5555/fd"):
+                return ["3", "4"]
             return real_listdir(path)
 
         def proc_entries(pids):
@@ -5161,14 +5174,25 @@ class OverlappingUnlockTest(StorageCase):
 
         cmdline_reads.clear()
         with (
-            self.subTest("matches-arbitrary-wrapper-holding-dev-fuse"),
+            self.subTest("matches-arbitrary-wrapper-holding-dev-fuse-and-cipher-fd"),
             mock.patch.object(Path, "read_bytes", read_bytes),
             mock.patch.object(os, "readlink", readlink),
             mock.patch.object(os, "listdir", listdir),
             mock.patch.object(Path, "iterdir", proc_entries((1111, 4444))),
         ):
             self.assertTrue(storage._volume_in_use(box))
-            self.assertEqual(cmdline_reads, ["/proc/4444/cmdline"])
+            self.assertEqual(cmdline_reads, [])
+
+        cmdline_reads.clear()
+        with (
+            self.subTest("skips-unrelated-fuse-daemon-like-sshfs"),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "listdir", listdir),
+            mock.patch.object(Path, "iterdir", proc_entries((5555,))),
+        ):
+            self.assertFalse(storage._volume_in_use(box))
+            self.assertEqual(cmdline_reads, [])
 
         with self.subTest("hung-candidate-fails-safe-without-accumulating-threads"):
             entered = threading.Event()
