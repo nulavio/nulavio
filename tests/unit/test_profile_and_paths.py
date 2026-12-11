@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -857,11 +858,19 @@ class ProfileTest(TempHome):
         self.assertEqual(prof.running_pid(), engine.pid)
 
     def later_process(
-        self, exe: str, argv: list[str], profile_dir: Path, *, exe_file: str | None = None, forked: bool = True
+        self,
+        exe: str,
+        argv: list[str],
+        profile_dir: Path,
+        *,
+        exe_file: str | None = None,
+        forked: bool = True,
+        reading_command_line: Callable[[], None] | None = None,
     ) -> bool:
         """_reused_pid for a process started after the lock, a minute ago, whose executable (/proc/<pid>/exe's target,
         and the file it is: `exe_file`, or a deleted one) and command line are these. `forked`: it was forked and ran
-        no exec since (a fork server's child); an engine started from a command line was not."""
+        no exec since (a fork server's child); an engine started from a command line was not. `reading_command_line`:
+        called as /proc/<pid>/cmdline is read, before it gives the command line."""
         lock = Path(self._tmp.name) / "lock"
         lock.touch()
         os.utime(lock, (LOCK_FIXTURE_NOW - 120,) * 2)
@@ -871,7 +880,11 @@ class ProfileTest(TempHome):
         real_stat = os.stat
 
         def read_bytes(path):
-            return cmdline if str(path) == "/proc/4242/cmdline" else real(path)
+            if str(path) != "/proc/4242/cmdline":
+                return real(path)
+            if reading_command_line is not None:
+                reading_command_line()
+            return cmdline
 
         def readlink(path, *args, **kwargs):
             return exe if str(path) == "/proc/4242/exe" else real_readlink(path, *args, **kwargs)
@@ -1042,6 +1055,54 @@ class ProfileTest(TempHome):
                     self.assertFalse(profile._pending_look.is_alive())
                     # It answers now: a browser's child, a later process.
                     self.assertTrue(self.later_process(exe, argv, mine, exe_file=engine))
+
+    def test_a_command_line_that_cannot_be_read_in_time_keeps_the_process_for_the_engine(self):
+        """#1463: the command line (/proc/<pid>/cmdline) was read in the command's own thread. To give it, the kernel
+        takes the process's mmap lock, which a process stuck on a network mount whose server no longer answers (its
+        program installed there) may keep held, or wanted for writing, as long, so `vault status` could wait with the
+        protection's lock held.
+        It is a bounded look now (`_bounded_look`, as the looks of #1086 and #1448): one that does not end in time
+        keeps the process for this profile's engine, the safe side, whatever its executable; while it still waits, the
+        next read starts no thread and keeps the process at once; once it ends, the command line is read again."""
+        base = Path(self._tmp.name)
+        mine = base / "mine"
+        mine.mkdir()
+        engine = "/usr/lib64/nulavio/nulavio-bin"
+        cases = {
+            # Once read: a browser's child, and a program that does not name this profile, both later processes.
+            "an engine's child": (engine, [engine, "-contentproc", "-childID", "3", "4242", "tab"]),
+            "another program": ("/usr/bin/sleep", ["sleep", "600"]),
+        }
+        looked, answers = threading.Event(), threading.Event()
+
+        def hung_read():
+            looked.set()
+            answers.wait(10)  # the process's mmap lock, kept while it waits on the mount
+
+        self.addCleanup(answers.set)
+        for name, (exe, argv) in cases.items():
+            with self.subTest(name):
+                looked.clear()
+                answers.clear()
+                with mock.patch.object(profile, "LOOK_SECONDS", 0.2):
+                    began = time.monotonic()
+                    self.assertFalse(self.later_process(exe, argv, mine, reading_command_line=hung_read))
+                    self.assertTrue(looked.is_set())
+                    with mock.patch.object(profile.threading, "Thread", side_effect=AssertionError("a second look")):
+                        self.assertFalse(self.later_process(exe, argv, mine))  # kept at once
+                    self.assertLess(time.monotonic() - began, 5)
+                    answers.set()
+                    profile._pending_look.join(10)
+                    self.assertFalse(profile._pending_look.is_alive())
+                    self.assertTrue(self.later_process(exe, argv, mine))
+        # A command line that cannot be read (the process gone, another user's) keeps it too, as before, and the
+        # look's thread prints nothing of it.
+        refused = mock.Mock(side_effect=PermissionError("/proc/4242/cmdline"))
+        printed = io.StringIO()
+        with redirect_stderr(printed):
+            self.assertFalse(self.later_process(*cases["another program"], mine, reading_command_line=refused))
+        refused.assert_called_once_with()
+        self.assertEqual(printed.getvalue(), "")
 
     def test_a_browser_of_another_profile_that_got_the_pid_is_not_the_engine(self):
         """#1052: a Firefox or Nulavio started after the lock was taken for this profile's engine whatever it ran, so a
