@@ -3,7 +3,8 @@
 // state, the Vault helper and the agent's environment, and prints, as JSON, what each case did: whether the engine's
 // own launchInstance ran (never under the check: since #1334 the Shell sends or starts a profile's window too), which
 // command lines went to a running instance or started a new one, whether the unlock page opened, what the Vault
-// helper was asked, and which error code was logged. The profile panel's switchTo() runs
+// helper was asked, which error code was logged, and the bars shown in the window the menus were used from (#1464: a
+// refused launch says why, in the words of the panel's error). The profile panel's switchTo() runs
 // against the same stand-ins: what it answered, or the code it failed with. A profile can have an interrupted
 // protection's staged files beside it (#1023, #1033), and the helper's `status` then settles it (the launcher's
 // recover_interrupted), leaves it (a protection still running), or refuses. Used by
@@ -12,6 +13,7 @@
 //
 //     node tests/lib/profiles_launch_driver.mjs <NulavioProfiles module> <routed flag> <route-by flag>
 
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -175,9 +177,9 @@ const stand = {
     },
   },
   // NulavioVault's holdForStart (#1108), as the Vault's tools answer it: "held" while the volume is open (read here as
-  // the profile's files reading unlocked), "locked" once it is gone; holdFails: the helper's refusal, by its code
-  // ("busy": a change, or the watcher's own unmount, holds the state lock); noTools: no tools there, "unheld". holds:
-  // each hold asked, and how many engines had been started by then.
+  // the profile's files reading unlocked), "locked" once it is gone; holdFails: the refusal it throws, by its code
+  // ("hold-busy", the helper's "busy": a change, or the watcher's own unmount, holds the state lock; #1464);
+  // noTools: no tools there, "unheld". holds: each hold asked, and how many engines had been started by then.
   holdForStart: async path => {
     state.holds.push({ path, started: state.started.length });
     if (state.holdFails) {
@@ -228,7 +230,33 @@ globalThis.ChromeUtils = {
   },
 };
 
-globalThis.Services = { prefs: { getBoolPref: () => true, getIntPref: () => 0 } };
+// #1464: the browser window used last, where a refused launch from the menus says why (null: none is open). Its
+// notification box as the engine's: appendNotification puts the bar in place only after a wait (at a window's first
+// bar the engine defines the bar's element first), and getNotificationWithValue sees a bar once it is there.
+// bars: each bar appended in a case, with its words, and whether it is still open at the case's end.
+const notificationBox = (bars = state.bars) => ({
+  PRIORITY_WARNING_MEDIUM: "warning-medium",
+  getNotificationWithValue: value => bars.find(bar => bar.value === value && bar.open) ?? null,
+  async appendNotification(value, { label, priority }, buttons) {
+    await flush();
+    const bar = { value, label, priority, buttons: buttons.length, open: true };
+    bar.close = () => (bar.open = false);
+    bars.push(bar);
+    return bar;
+  },
+});
+globalThis.Services = {
+  prefs: { getBoolPref: () => true, getIntPref: () => 0 },
+  wm: {
+    getMostRecentWindow: type => (type === "navigator:browser" ? state.window : null),
+  },
+};
+// The Shell's own messages (its _locales), as the extension gives them to its modules: "" for a key it has none for.
+const MESSAGES = JSON.parse(readFileSync(new URL("../_locales/en/messages.json", pathToFileURL(process.argv[2])), "utf8"));
+globalThis.WebExtensionPolicy = {
+  getByID: id =>
+    id === "shell@nulavio.net" ? { extension: { localizeMessage: key => MESSAGES[key]?.message ?? "" } } : null,
+};
 // /proc as the engine's lock reader sees it: booted BOOT_AGE ms ago, the lock made LOCK_AGE ms ago; a process's
 // start is given in ms before now.
 const FIXTURE_NOW = 1_800_000_000_000;
@@ -455,6 +483,8 @@ function prepare(conditions) {
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
   Object.assign(state, { holds: [], holdFails: conditions.holdFails ?? null, noTools: Boolean(conditions.noTools) });
+  state.bars = [];
+  state.window = conditions.noWindow ? null : { closed: false, gNotificationBox: notificationBox() };
   state.unmountOnSend = Boolean(conditions.unmountOnSend);
   Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false, onLook: conditions.onLook ?? null });
   Object.assign(state, { mounts: conditions.mounts === undefined ? [] : conditions.mounts, hung: conditions.hung ?? null, hungLooks: [] });
@@ -518,8 +548,13 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
     ...(conditions.locks ? { lockReads: state.lockReads } : {}),
     ...(conditions.lock === "unlocked" || conditions.holds ? { holds: state.holds } : {}),
     ...(conditions.hung ? { hungLooks: state.hungLooks } : {}),
+    ...(state.bars.length ? { bars: shownBars() } : {}),
   };
 }
+
+/** The bars a case appended: their words, and whether each is still open. */
+const shownBars = () =>
+  state.bars.map(({ value, label, priority, buttons, open }) => ({ value, label, priority, buttons, open }));
 
 // What the launcher's `status` does with a staged protection: undone (the files back at P, no P.vault), finished (the
 // staged copy deleted, the profile locked), left as it is (another run holds the protection's lock), or refused
@@ -609,10 +644,19 @@ const cases = {
   unlocked_unmounted_before_start: () => launch({ lock: "unlocked", running: false, unmountOnSend: true }),
   moved_unlocked_unmounted_before_start: () => launch({ lock: "unlocked", running: false, unmountOnSend: true, urls: ["https://example.org/moved"] }),
   switch_unlocked_unmounted_before_start: () => launch({ lock: "unlocked", running: false, unmountOnSend: true }, switchTo),
-  unlocked_hold_busy: () => launch({ lock: "unlocked", running: false, holdFails: "busy" }),
-  switch_unlocked_hold_busy: () => launch({ lock: "unlocked", running: false, holdFails: "busy" }, switchTo),
+  unlocked_hold_busy: () => launch({ lock: "unlocked", running: false, holdFails: "hold-busy" }),
+  switch_unlocked_hold_busy: () => launch({ lock: "unlocked", running: false, holdFails: "hold-busy" }, switchTo),
   switch_unlocked_hold_failed: () => launch({ lock: "unlocked", running: false, holdFails: "helper-failed" }, switchTo),
   unlocked_no_tools: () => launch({ lock: "unlocked", running: false, noTools: true }),
+  // #1464: each refusal of the hold from the menus, which said nothing before; a code the Shell has no words for; and
+  // a refusal with no browser window to say it in.
+  unlocked_hold_storage_failed: () => launch({ lock: "unlocked", running: false, holdFails: "storage-failed" }),
+  unlocked_hold_hold_failed: () => launch({ lock: "unlocked", running: false, holdFails: "hold-failed" }),
+  unlocked_hold_helper_failed: () => launch({ lock: "unlocked", running: false, holdFails: "helper-failed" }),
+  unlocked_hold_unknown_code: () => launch({ lock: "unlocked", running: false, holdFails: "no-such-refusal" }),
+  unlocked_hold_busy_no_window: () => launch({ lock: "unlocked", running: false, holdFails: "hold-busy", noWindow: true }),
+  switch_unlocked_hold_storage_failed: () => launch({ lock: "unlocked", running: false, holdFails: "storage-failed" }, switchTo),
+  switch_unlocked_hold_hold_failed: () => launch({ lock: "unlocked", running: false, holdFails: "hold-failed" }, switchTo),
   plain_cold: () => launch({ running: false, holds: true }),
   locked: () => launch({ lock: "locked", urls: ["https://example.org/moved"] }),
   locked_gone: () => launch({ lock: "locked", urls: ["https://example.org/moved"], unlockGone: true }),
@@ -653,6 +697,38 @@ const cases = {
   switch_staged_profile_folder_refused: () => launch({ staged: true, settle: helperRefuses("profile-folder-refused") }, switchTo),
   switch_staged_locked_folder_refused: () => launch({ lock: "locked", staged: true, settle: helperRefuses("staging-refused") }, switchTo),
   staged_folder_refused: () => launch({ staged: true, settle: helperRefuses("staging-refused") }),
+  // #1464: the menus say each of these, and a profile deleted while `status` ran ("not-found"), in the panel's words.
+  staged_folder_unproven: () => launch({ staged: true, settle: helperRefuses("staging-unproven") }),
+  staged_profile_folder_refused: () => launch({ staged: true, settle: helperRefuses("profile-folder-refused") }),
+  staged_deleted_refused: () => launch({ staged: true, settle: gone(refused) }),
+  // Two refusals from the menus at once: the later one's bar takes the place of the first, which the engine was still
+  // putting in place when it came (one bar, not two).
+  refused_twice: () => launch({ staged: true, settle: left }, () => {
+    service.launchInstance({ id: "other", path: PROFILE }, []);
+    service.launchInstance({ id: "other", path: PROFILE }, []);
+  }),
+  // #1464 review: focus moves to another window while the async check runs — the bar still lands in the window where
+  // the menu was used, and falls back to the newer window only if the initiating window closed meanwhile.
+  refused_after_focus_change: async () => {
+    const otherBars = [];
+    const otherWin = { closed: false, gNotificationBox: notificationBox(otherBars) };
+    const r = await launch({ staged: true, settle: left }, () => {
+      service.launchInstance({ id: "other", path: PROFILE }, []);
+      state.window = otherWin;
+    });
+    return { ...r, otherBars: otherBars.map(({ value, label, priority, buttons, open }) => ({ value, label, priority, buttons, open })) };
+  },
+  refused_after_origin_closed: async () => {
+    const otherBars = [];
+    const otherWin = { closed: false, gNotificationBox: notificationBox(otherBars) };
+    const r = await launch({ staged: true, settle: left }, () => {
+      const origin = state.window;
+      service.launchInstance({ id: "other", path: PROFILE }, []);
+      origin.closed = true;
+      state.window = otherWin;
+    });
+    return { ...r, otherBars: otherBars.map(({ value, label, priority, buttons, open }) => ({ value, label, priority, buttons, open })) };
+  },
   // Any other code of the helper's is no word for the person to act on: "migrating", as before.
   switch_staged_other_code: () => launch({ staged: true, settle: helperRefuses("in-use") }, switchTo),
   // #1132: #settled's own reading, or the helper's code, decides; a second look-up after it does not.

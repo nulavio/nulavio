@@ -2118,6 +2118,9 @@ class Bridge:
                 "profile-in-use": f"the profile {label} is open in a window; the user must close it before an agent can use it",
                 "profile-missing": f"the profile {label} no longer exists",
                 "profile-busy": f"the profile {label} is being locked or changed right now; try again in a minute",
+                "profile-migrating": (
+                    f"the profile {label} is being protected or has an unfinished protection; nothing was started"
+                ),
                 # #1041: as `nulavio run` says them, with the profile's name and no path.
                 "profile-other-mount": (
                     f"another file system is mounted at the folder of the profile {label}; nothing was started"

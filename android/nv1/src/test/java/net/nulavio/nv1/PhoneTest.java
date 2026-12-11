@@ -247,4 +247,51 @@ public class PhoneTest {
             assertEquals("bad-message", e.code);
         }
     }
+
+    @Test
+    public void aPairingExpiryFarInTheFutureIsRefusedAndDeadlinesNeverOverflow() {
+        Desktop desktop = new Desktop();
+        Phone phone = Phone.create("Pixel", Secrets.generate(), () -> desktop.now);
+        // Exact upper bound (300 s invite TTL + 120 s clock skew) is still accepted.
+        Map<String, Object> atBound = desktop.qr(2);
+        atBound.put("e", desktop.now + Nv1.MAX_PAIRING_AHEAD);
+        assertEquals(2L, phone.scan(atBound).get("v"));
+        phone.cancelPairing();
+
+        // Past the bound: 1 s past, a day ahead, Long.MAX_VALUE / 1000 + 1, an 18-digit value, and Long.MAX_VALUE.
+        long[] tooFar = new long[] {
+            desktop.now + Nv1.MAX_PAIRING_AHEAD + 1,
+            desktop.now + 86_400L,
+            Long.MAX_VALUE / 1000L + 1,
+            999_999_999_999_999_999L,
+            Long.MAX_VALUE,
+        };
+        for (long expiry : tooFar) {
+            Map<String, Object> qr = desktop.qr(2);
+            qr.put("e", expiry);
+            try {
+                phone.scan(qr);
+                fail("expiry " + expiry + " must be refused");
+            } catch (PhoneRejected e) {
+                assertEquals("bad-message", e.code);
+            }
+        }
+
+        // Deadline arithmetic preserves exact boundary seconds and clamps without overflow or negative truncation.
+        long nowMs = desktop.now * 1000L;
+        assertEquals(300_000, Nv1.remainingMillis(Nv1.deadlineMillis(desktop.now + 300), nowMs));
+        assertEquals(1, Nv1.remainingMillis(nowMs, nowMs));
+        assertEquals(1, Nv1.remainingMillis(nowMs - 5000L, nowMs));
+        assertEquals((Long.MAX_VALUE / 1000L) * 1000L, Nv1.deadlineMillis(Long.MAX_VALUE / 1000L));
+        assertEquals((Long.MIN_VALUE / 1000L) * 1000L, Nv1.deadlineMillis(Long.MIN_VALUE / 1000L));
+        assertEquals(Long.MAX_VALUE, Nv1.deadlineMillis(Long.MAX_VALUE / 1000L + 1));
+        assertEquals(Long.MIN_VALUE, Nv1.deadlineMillis(Long.MIN_VALUE / 1000L - 1));
+        assertEquals(Long.MAX_VALUE, Nv1.deadlineMillis(999_999_999_999_999_999L));
+        assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(Nv1.deadlineMillis(Long.MAX_VALUE / 1000L + 1), nowMs));
+        assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(Nv1.deadlineMillis(999_999_999_999_999_999L), nowMs));
+        assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(Nv1.deadlineMillis(desktop.now + 30L * 86_400L), nowMs));
+        assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(Long.MAX_VALUE, -1L));
+        assertEquals(Integer.MAX_VALUE, Nv1.remainingMillis(0L, Long.MIN_VALUE));
+        assertEquals(Integer.MAX_VALUE - 1, Nv1.remainingMillis(Long.MAX_VALUE, Long.MAX_VALUE - Integer.MAX_VALUE + 1L));
+    }
 }

@@ -5110,7 +5110,7 @@ class OverlappingUnlockTest(StorageCase):
         box = storage.Container(Path(os.fsdecode(os.fsencode(str(self.tmp)) + b"/caf\xe9")))
         table = b"36 35 98:0 / /mnt/disk\xe9 rw,noatime - ext4 /dev/sdb1 rw\n"
         served = b"\0".join([b"/usr/bin/gocryptfs", b"-fg", os.fsencode(str(box.cipher)), os.fsencode(str(box.mountpoint))])
-        fake = {"/proc/self/mountinfo": table, "/proc/4242/cmdline": served + b"\0"}
+        fake = {"/proc/self/mountinfo": table, "/proc/4242/comm": b"gocryptfs\n", "/proc/4242/cmdline": served + b"\0"}
         real_bytes, real_text, real_iterdir = Path.read_bytes, Path.read_text, Path.iterdir
 
         def read_bytes(path):
@@ -5130,6 +5130,164 @@ class OverlappingUnlockTest(StorageCase):
             self.assertTrue(storage._volume_in_use(box))
             fake["/proc/4242/cmdline"] = served.replace(b"gocryptfs", b"sshfs", 1) + b"\0"
             self.assertFalse(storage._volume_in_use(box))
+
+    def test_volume_in_use_skips_reading_cmdline_of_unrelated_processes(self):
+        """#1476: _volume_in_use pre-filters on /proc/<pid>/comm and /proc/<pid>/exe so unrelated processes stuck on a
+        hung mount never have their /proc/<pid>/cmdline read, while wrapped/renamed gocryptfs binaries and hung
+        gocryptfs candidates still fail safe (in use)."""
+        box = storage.Container(self.tmp / "rekey-proc")
+        table = b"36 35 98:0 / / rw,noatime - ext4 /dev/sda1 rw\n"
+        served = b"\0".join([b"/usr/bin/gocryptfs", b"-fg", os.fsencode(str(box.cipher)), os.fsencode(str(box.mountpoint))])
+        real_bytes, real_iterdir, real_readlink = Path.read_bytes, Path.iterdir, os.readlink
+        cmdline_reads: list[str] = []
+
+        def read_bytes(path):
+            s = str(path)
+            if s == "/proc/self/mountinfo":
+                return table
+            if s == "/proc/1111/comm":
+                return b"stuck-app\n"
+            if s == "/proc/1111/cmdline":
+                cmdline_reads.append(s)
+                raise AssertionError("unrelated process cmdline must not be read")
+            if s == "/proc/2222/comm":
+                return b"gocryptfs\n"
+            if s == "/proc/2222/cmdline":
+                cmdline_reads.append(s)
+                return served + b"\0"
+            if s == "/proc/3333/comm":
+                return b"gocryptfs-real\n"
+            if s == "/proc/3333/cmdline":
+                cmdline_reads.append(s)
+                return served + b"\0"
+            if s == "/proc/4444/comm":
+                return b"custom-wrapper\n"
+            if s == "/proc/4444/cmdline":
+                cmdline_reads.append(s)
+                raise AssertionError("wrapper detected via /dev/fuse + cipher fd needs no cmdline read")
+            if s == "/proc/5555/comm":
+                return b"sshfs\n"
+            if s == "/proc/5555/cmdline":
+                cmdline_reads.append(s)
+                raise AssertionError("unrelated FUSE daemon cmdline must not be read")
+            return real_bytes(path)
+
+        def readlink(path):
+            s = str(path)
+            if s == "/proc/1111/exe":
+                return "/usr/bin/stuck-app"
+            if s == "/proc/3333/exe":
+                return "/usr/libexec/gocryptfs-real"
+            if s == "/proc/4444/exe":
+                return "/opt/custom-wrapper"
+            if s == "/proc/4444/fd/3":
+                return "/dev/fuse"
+            if s == "/proc/4444/fd/4":
+                return str(box.cipher)
+            if s == "/proc/5555/exe":
+                return "/usr/bin/sshfs"
+            if s == "/proc/5555/fd/3":
+                return "/dev/fuse"
+            if s == "/proc/5555/fd/4":
+                return "/home/user/remote"
+            return real_readlink(path)
+
+        real_listdir = os.listdir
+
+        def listdir(path):
+            s = str(path)
+            if s == "/proc/1111/fd":
+                return []
+            if s in ("/proc/4444/fd", "/proc/5555/fd"):
+                return ["3", "4"]
+            return real_listdir(path)
+
+        def proc_entries(pids):
+            return lambda p: iter([Path(f"/proc/{pid}") for pid in pids]) if str(p) == "/proc" else real_iterdir(p)
+
+        with (
+            self.subTest("skips-unrelated-reads-gocryptfs"),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "listdir", listdir),
+            mock.patch.object(Path, "iterdir", proc_entries((1111, 2222))),
+        ):
+            self.assertTrue(storage._volume_in_use(box))
+            self.assertEqual(cmdline_reads, ["/proc/2222/cmdline"])
+
+        real_realpath = os.path.realpath
+
+        def fake_realpath(p, *a, **kw):
+            return "/usr/libexec/gocryptfs-real" if str(p) == "/usr/bin/gocryptfs" else real_realpath(p, *a, **kw)
+
+        cmdline_reads.clear()
+        with (
+            self.subTest("matches-renamed-exe-target-of-which-gocryptfs"),
+            mock.patch.object(storage.shutil, "which", return_value="/usr/bin/gocryptfs"),
+            mock.patch.object(os.path, "realpath", fake_realpath),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "listdir", listdir),
+            mock.patch.object(Path, "iterdir", proc_entries((1111, 3333))),
+        ):
+            self.assertTrue(storage._volume_in_use(box))
+            self.assertEqual(cmdline_reads, ["/proc/3333/cmdline"])
+
+        cmdline_reads.clear()
+        with (
+            self.subTest("matches-arbitrary-wrapper-holding-dev-fuse-and-cipher-fd"),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "listdir", listdir),
+            mock.patch.object(Path, "iterdir", proc_entries((1111, 4444))),
+        ):
+            self.assertTrue(storage._volume_in_use(box))
+            self.assertEqual(cmdline_reads, [])
+
+        cmdline_reads.clear()
+        with (
+            self.subTest("skips-unrelated-fuse-daemon-like-sshfs"),
+            mock.patch.object(Path, "read_bytes", read_bytes),
+            mock.patch.object(os, "readlink", readlink),
+            mock.patch.object(os, "listdir", listdir),
+            mock.patch.object(Path, "iterdir", proc_entries((5555,))),
+        ):
+            self.assertFalse(storage._volume_in_use(box))
+            self.assertEqual(cmdline_reads, [])
+
+        with self.subTest("hung-candidate-fails-safe-without-accumulating-threads"):
+            entered = threading.Event()
+            release = threading.Event()
+            calls: list[str] = []
+
+            def blocked_read_bytes(path):
+                s = str(path)
+                if s == "/proc/2222/cmdline":
+                    calls.append(s)
+                    entered.set()
+                    release.wait(5)
+                    return served + b"\0"
+                return read_bytes(path)
+
+            try:
+                with (
+                    mock.patch.object(Path, "read_bytes", blocked_read_bytes),
+                    mock.patch.object(os, "readlink", readlink),
+                    mock.patch.object(os, "listdir", listdir),
+                    mock.patch.object(Path, "iterdir", proc_entries((2222,))),
+                    mock.patch.object(storage.profile, "LOOK_SECONDS", 0.05),
+                ):
+                    self.assertIsNone(storage._read_proc_cmdline_bounded(Path("/proc/2222/cmdline"), timeout=0.05))
+                    self.assertTrue(entered.wait(1))
+                    # Retries while the first thread is blocked must return None at once without spawning more threads.
+                    self.assertTrue(storage._volume_in_use(box))
+                    self.assertTrue(storage._volume_in_use(box))
+                    self.assertEqual(len(calls), 1)
+            finally:
+                release.set()
+                worker = storage._pending_cmdline_read
+                if worker is not None:
+                    worker.join(2)
 
     def test_a_second_unlock_waits_for_the_first_ones_generation_check(self):
         # The second request finds the volume mounted while the first is still checking its generation: it says
@@ -10995,6 +11153,63 @@ class LaunchHoldTest(StorageCase):
         self.assertEqual(ready, [1, 4])
         end()
         (prof.path / "lock").unlink()
+
+
+class MigrationUnderLockTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nv-miglock-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_encrypt_existing_refuses_a_profile_opened_before_the_migration_lock_was_taken(self):
+        """#1037, #1471: encrypt_existing() rechecks running_pid(strict=True) under _migration_lock before recording
+        or renaming P, so an engine (or AI Bridge start) that opened the profile while protection waited for the lock
+        never has its live profile moved underneath it."""
+        prof_dir = self.tmp / "plain"
+        prof_dir.mkdir()
+        (prof_dir / "prefs.js").write_text("// ok\n", encoding="utf-8")
+        box = storage.Container(prof_dir)
+        vault = core.Vault.create(box.vault_path)
+        self.addCleanup(vault.lock)
+        vault.add_password("test-passphrase-for-migration-check")
+
+        with (
+            mock.patch.object(profile.Profile, "running_pid", return_value=4242) as check_pid,
+            self.assertRaises(profile.ProfileInUse) as ctx,
+        ):
+            storage.encrypt_existing(prof_dir, vault)
+        self.assertIn("is open", str(ctx.exception))
+        check_pid.assert_called_once_with(strict=True)
+        self.assertTrue(prof_dir.is_dir())
+        self.assertFalse(prof_dir.with_name(prof_dir.name + ".plaintext-migrating").exists())
+        self.assertFalse(box.root.exists())
+
+        with (
+            mock.patch.object(profile.Profile, "running_pid", side_effect=OSError(errno.EIO, "io error")),
+            self.assertRaises(storage.StorageError) as ctx,
+        ):
+            storage.encrypt_existing(prof_dir, vault)
+        self.assertEqual(ctx.exception.code, "storage-failed")
+        self.assertTrue(prof_dir.is_dir())
+        self.assertFalse(prof_dir.with_name(prof_dir.name + ".plaintext-migrating").exists())
+
+    def test_release_closes_the_migration_lock_descriptor_even_when_unlink_fails(self):
+        """#1471 review: a failing unlink in _release() must still close the fd so the flock is never leaked."""
+        prof_dir = self.tmp / "plain"
+        prof_dir.mkdir()
+        fd = storage._migration_lock(prof_dir, wait=False)
+        self.assertIsNotNone(fd)
+        with (
+            mock.patch.object(Path, "unlink", side_effect=OSError(errno.EACCES, "denied")),
+            self.assertRaises(OSError),
+        ):
+            storage._release(prof_dir, fd)
+        # Descriptor must be closed (EBADF on fstat) and a fresh lock acquisition must succeed.
+        with self.assertRaises(OSError) as closed_err:
+            os.fstat(fd)
+        self.assertEqual(closed_err.exception.errno, errno.EBADF)
+        fd2 = storage._migration_lock(prof_dir, wait=False)
+        self.assertIsNotNone(fd2)
+        storage._release(prof_dir, fd2)
 
 
 if __name__ == "__main__":
