@@ -83,6 +83,36 @@ export async function helper(request, timeoutMs = TIMEOUT_MS) {
   }
 }
 
+// Without these the Vault's tools are not there to hold a profile: it is started as before #1108, unheld.
+const NO_TOOLS = new Set(["tools-missing", "storage-unavailable"]);
+
+/**
+ * Before an engine is started on a protected profile read as unlocked (#1108): the Vault's tools keep its auto-lock
+ * watcher off it until that engine holds it (the helper's `hold-for-engine`, under the profile's state lock, which the
+ * watcher unmounts under). Without it, a watcher whose grace period ended between the Shell's look and the engine's
+ * start, or one closing the profile whose engine had just exited, unmounted the volume, and the engine started on the
+ * bare, read-only folder. Resolves "held", or "unheld" when the tools are not there (tools-missing,
+ * storage-unavailable), which never stopped an unlocked profile from starting. Throws VaultError: "locked" when the
+ * volume is gone by now (the caller turns the launch into an unlock), or the helper's refusal ("busy",
+ * "storage-failed", "failed", "helper-failed"; "hold-failed" for an answer that is no hold), and nothing may be started
+ * then.
+ */
+export async function holdForStart(path) {
+  let answer;
+  try {
+    answer = await helper({ op: "hold-for-engine", path });
+  } catch (e) {
+    if (NO_TOOLS.has(e?.code)) {
+      return "unheld";
+    }
+    throw e;
+  }
+  if (answer?.held !== true) {
+    fail("hold-failed"); // an answer that is no hold: nothing is started
+  }
+  return "held";
+}
+
 class Vault {
   #capabilities = null;
 

@@ -441,7 +441,10 @@ try {
   ({ NulavioRouting } = await import(`data:text/javascript;base64,${Buffer.from(loaded).toString("base64")}`));
   stand.NulavioRouting = NulavioRouting;
   // The Vault module has lazy imports only: loaded as it is, with the stand-ins above.
-  ({ NulavioVault } = await import(`data:text/javascript;base64,${readFileSync(process.argv[5]).toString("base64")}`));
+  const vaultModule = await import(`data:text/javascript;base64,${readFileSync(process.argv[5]).toString("base64")}`);
+  ({ NulavioVault } = vaultModule);
+  // Routing holds an unlocked profile through it before an engine is started (#1108): its helper is `callTool` too.
+  stand.holdForStart = vaultModule.holdForStart;
 } catch (e) {
   // A stack here would print the whole module as its address.
   process.stderr.write(`NulavioRouting or NulavioVault did not load: ${e?.name}: ${e?.message}\n`);
@@ -628,8 +631,27 @@ function receive(args) {
   };
 }
 
+// The Vault's tools as they answer the hold before an engine is started on an unlocked profile (#1108): held while the
+// volume is open (here, while the profile's files read as unlocked), "locked" once it is gone. unmountedWhileHeldBack:
+// the auto-lock watcher, which held the state lock the hold waits for, has unmounted the volume by the time the hold
+// has it: after routing read the profile as unlocked, and before an engine is started on it.
+const holdAnswers = request => {
+  if (request.op === "hold-for-engine" && state.lock === "unlocked") {
+    return { held: true };
+  }
+  throw Object.assign(new Error("the profile is locked"), { code: "locked" });
+};
+const unmountedWhileHeldBack = request => {
+  state.lock = "locked";
+  return holdAnswers(request);
+};
+
 const results = {
   running: await openIn(2, "https://bank.example/page"),
+  // #1108: read as unlocked and not running: held by the Vault's tools before its engine is started; unmounted by the
+  // watcher before that start, nothing is started, and the unlock page is offered.
+  unlocked_cold: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: holdAnswers }),
+  unmounted_before_start: await openIn(2, "https://bank.example/page", { lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
   cold: await openIn(2, "https://bank.example/page", { running: false }),
   unlocked: await openIn(2, "https://bank.example/page", { lock: "unlocked" }),
   current: await openIn(1, "https://bank.example/page"),
@@ -693,6 +715,8 @@ results.rule = {
   plain: await routed({ running: false }),
   locked: await routed({ lock: "locked" }),
   locks_on_send: await routed({ lock: "unlocked", running: false, lockOnSend: true }), // #1106
+  unlocked_cold: await routed({ lock: "unlocked", running: false, onTool: holdAnswers }), // #1108
+  unmounted_before_start: await routed({ lock: "unlocked", running: false, onTool: unmountedWhileHeldBack }),
   deleted_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.delete(2) }), // #1106 review
   id_reused_before_start: await routed({ running: false, onLockRead: n => n === 2 && profiles.set(2, HEIR) }),
   staged_plain_undone: await routed({ running: false, staged: true, settle: undone }),

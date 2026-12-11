@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import errno
 import getpass
@@ -725,6 +726,45 @@ def spawn_phone_session(request: dict, timeout: float = 20.0) -> dict:
     return answer
 
 
+# What the hold answers before an engine starts (#1108): its refusals by code, anything else as "failed".
+HOLD_REFUSALS = frozenset({"locked", "busy", "storage-failed"})
+
+
+def spawn_hold(prof: profile.Profile, timeout: float = profiles.LAUNCH_HOLD_WAIT + 10.0) -> dict:
+    """The helper's `hold-for-engine` (#1108): a detached `vault hold` that takes the profile's state lock, sees its
+    volume open and keeps the lock until an engine holds the profile (profiles.hold_for_engine). Returns its first
+    answer, {"held": true} once it holds the lock, or {"error": <code>}; the Shell starts the engine only after the
+    first. A holder that answers nothing in `timeout` is ended, and this fails."""
+    launcher_dir = Path(__file__).resolve().parents[2]
+    bootstrap = "import sys; sys.path.insert(0, sys.argv[1]); from nulavio_launcher.cli import main; sys.exit(main(sys.argv[2:]))"
+    holder = subprocess.Popen(
+        [sys.executable, "-I", "-c", bootstrap, str(launcher_dir), "vault", "hold", "--path", str(prof.path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,  # it outlives this API call: it lets the lock go once the engine has the profile
+        close_fds=True,
+    )
+    import selectors
+
+    with selectors.DefaultSelector() as selector:
+        selector.register(holder.stdout, selectors.EVENT_READ)
+        ready = selector.select(timeout)
+    line = holder.stdout.readline() if ready else b""
+    holder.stdout.close()
+    try:
+        answer = json.loads(line)
+    except ValueError:
+        answer = None
+    if isinstance(answer, dict) and answer.get("held") is True:
+        return {"held": True}
+    if not isinstance(answer, dict) or "error" not in answer:
+        holder.kill()
+        raise VaultError("failed", "the hold did not start")
+    code = answer["error"]
+    return {"error": code if isinstance(code, str) and code in HOLD_REFUSALS else "failed"}
+
+
 def _reauth(vault, current: str) -> None:
     profiles.reauthenticate(vault, current)
 
@@ -794,6 +834,11 @@ def api_request(request: dict) -> dict:
             raise VaultError("not-encrypted")
         spawn_autolock(prof)
         return {"watching": True}
+    if op == "hold-for-engine":
+        # Before the Shell starts an engine on a profile it read as unlocked (#1108): the watcher is kept off it until
+        # that engine holds it, or this answers why not ("locked": its volume went away, and the launch becomes an
+        # unlock).
+        return spawn_hold(prof)
     if op == "phone-pair-start":
         return spawn_phone_session({"kind": "pair", "path": str(prof.path), "current": str(request.get("current") or "")})
     if op == "phone-unlock-start":
@@ -916,9 +961,35 @@ def _autolock(args) -> int:
     return 0
 
 
+def _hold(args) -> int:
+    """`vault hold`, started by the helper's `hold-for-engine` (spawn_hold): one JSON line, {"held": true} once it holds
+    the profile's state lock with its volume open, or {"error": <code>}; then, held, it waits for the engine (#1108)."""
+    answered = False
+
+    def ready() -> None:
+        nonlocal answered
+        print(json.dumps({"held": True}), flush=True)
+        answered = True
+        sys.stdout.close()  # the helper reads one line: nothing more is written
+
+    try:
+        profiles.hold_for_engine(target(args), ready=ready)
+    except (VaultError, StorageError) as exc:
+        code = exc.code
+    except (profile.ProfileError, OSError, ValueError):
+        code = "failed"
+    else:
+        return 0
+    if not answered:
+        with contextlib.suppress(OSError):  # the helper gone: nothing to tell
+            print(json.dumps({"error": code}), flush=True)
+    return 0
+
+
 HANDLERS = {
     "api": _api,
     "autolock": _autolock,
+    "hold": _hold,
     "phone-session": _phone_session,
     "create": _create,
     "encrypt": _encrypt,
@@ -986,4 +1057,6 @@ def add_parser(sub) -> None:
     q.add_argument("name", nargs="?")
     q.add_argument("--path")
     q.add_argument("--grace", type=float, default=120.0)
+    q = vsub.add_parser("hold", help=argparse.SUPPRESS)  # keeps the watcher off while the Shell starts an engine; by `api`
+    q.add_argument("--path", required=True)
     p.set_defaults(func=cmd)

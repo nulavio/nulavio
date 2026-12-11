@@ -1482,6 +1482,38 @@ class ProfileTest(TempHome):
         with mock.patch.object(profile.fcntl, "fcntl", getlk):
             self.assertEqual(prof.running_pid(), 999999999)
 
+    def test_a_strict_look_sees_an_engine_that_holds_parentlock_before_its_link(self):
+        """#1168: an engine takes its .parentlock lock before it makes its lock link (nsProfileLock::Lock), so one
+        started outside the launcher has the profile with no link for a moment. running_pid() returned None as soon as
+        the link was missing, and an interrupted protection's undo (strict) removed P under it. A strict look now gives
+        the holder; any other lock held there with no link is a lock that cannot be read (EBUSY). A look that is not
+        strict, and one with nothing held, are unchanged."""
+        prof = self.make()
+        self.assertFalse(os.path.lexists(prof.path / "lock"))
+        engine = self.hold_parentlock(prof.path)
+        self.assertEqual(prof.running_pid(strict=True), engine.pid)
+        self.assertIsNone(prof.running_pid())  # not strict: as before
+        engine.stdin.close()
+        engine.wait(10)
+        self.assertIsNone(prof.running_pid(strict=True))  # free, no link: no engine
+        ofd = "fcntl.fcntl(fd, fcntl.F_OFD_SETLK, struct.pack('hhqqi', fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(64, b'\\0'))"
+        tool = self.hold_parentlock(prof.path, take=ofd)  # a lock whose holder the kernel does not name
+        try:
+            with self.assertRaises(OSError) as caught:
+                prof.running_pid(strict=True)
+            self.assertEqual(caught.exception.errno, errno.EBUSY)
+            self.assertIsNone(prof.running_pid())
+        finally:
+            tool.stdin.close()
+            tool.wait(10)
+
+        def getlk(fd, command, arg):  # a holder in a PID namespace this process cannot see: PID 0
+            return struct.pack("hhqqi", profile.fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0).ljust(len(arg), b"\0")
+
+        with mock.patch.object(profile.fcntl, "fcntl", getlk), self.assertRaises(OSError) as caught:
+            prof.running_pid(strict=True)
+        self.assertEqual(caught.exception.errno, errno.EBUSY)
+
     def test_an_engine_lock_that_cannot_be_read_falls_back_to_proc(self):
         """#1083: when .parentlock cannot answer (no POSIX locks on that file system: F_GETLK fails; or it is not a
         file), the PID's process is read from /proc as before, never taken for no engine."""

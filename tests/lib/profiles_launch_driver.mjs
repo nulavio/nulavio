@@ -90,6 +90,12 @@ const service = {
       state.files.delete("/proc/4242");
       state.processes.delete(4242);
     }
+    if (state.unmountOnSend) {
+      // #1108: the profile's auto-lock watcher unmounts it now, after the Shell read it as unlocked and before an engine
+      // is started on it (its grace period ended, or it was closing the profile whose engine had just exited).
+      state.unmountOnSend = false;
+      state.lock = "locked";
+    }
     if (!state.running) {
       throw new Error("no running instance");
     }
@@ -167,6 +173,23 @@ const stand = {
       }
       state.unlockPages.push({ id, url });
     },
+  },
+  // NulavioVault's holdForStart (#1108), as the Vault's tools answer it: "held" while the volume is open (read here as
+  // the profile's files reading unlocked), "locked" once it is gone; holdFails: the helper's refusal, by its code
+  // ("busy": a change, or the watcher's own unmount, holds the state lock); noTools: no tools there, "unheld". holds:
+  // each hold asked, and how many engines had been started by then.
+  holdForStart: async path => {
+    state.holds.push({ path, started: state.started.length });
+    if (state.holdFails) {
+      throw Object.assign(new Error(state.holdFails), { code: state.holdFails });
+    }
+    if (state.noTools) {
+      return "unheld";
+    }
+    if (state.lock !== "unlocked") {
+      throw Object.assign(new Error("the profile is locked"), { code: "locked" });
+    }
+    return "held";
   },
   vaultHelper: async request => {
     state.helper.push(request.op);
@@ -431,6 +454,8 @@ function prepare(conditions) {
   Object.assign(state, { failMs, stalls, stalling: false, blocked: [], deletes: conditions.deletes, removed: false });
   Object.assign(state, { launched: [], sent: [], started: [], unlockPages: [], logged: [], helper: [] });
   state.unlockCalls = [];
+  Object.assign(state, { holds: [], holdFails: conditions.holdFails ?? null, noTools: Boolean(conditions.noTools) });
+  state.unmountOnSend = Boolean(conditions.unmountOnSend);
   Object.assign(state, { locks: [...(conditions.locks ?? [])], lockReads: 0, lookupFails: false, onLook: conditions.onLook ?? null });
   Object.assign(state, { mounts: conditions.mounts === undefined ? [] : conditions.mounts, hung: conditions.hung ?? null, hungLooks: [] });
   state.files = new Map(staged ? [[STAGING, staged === true ? "folder" : staged]] : []);
@@ -491,6 +516,7 @@ async function launch(conditions = {}, start = () => service.launchInstance({ id
     helper: state.helper,
     staged: state.files.has(STAGING),
     ...(conditions.locks ? { lockReads: state.lockReads } : {}),
+    ...(conditions.lock === "unlocked" || conditions.holds ? { holds: state.holds } : {}),
     ...(conditions.hung ? { hungLooks: state.hungLooks } : {}),
   };
 }
@@ -574,6 +600,20 @@ const cases = {
   moved_running: () => launch({ urls: ["https://example.org/a", "https://example.org/b"] }),
   moved_cold: () => launch({ running: false, urls: ["https://example.org/moved"] }),
   moved_unlocked: () => launch({ lock: "unlocked", urls: ["https://example.org/moved"] }),
+  // #1108: an unlocked profile that is not running. Held by the Vault's tools before its engine is started; its volume
+  // unmounted by the watcher between the menus' look and that start, it is not started, and the launch is an unlock;
+  // the hold refused otherwise, nothing is started; without the tools, it starts unheld, as before. A plain one is never
+  // held.
+  unlocked_cold: () => launch({ lock: "unlocked", running: false }),
+  moved_unlocked_cold: () => launch({ lock: "unlocked", running: false, urls: ["https://example.org/moved"] }),
+  unlocked_unmounted_before_start: () => launch({ lock: "unlocked", running: false, unmountOnSend: true }),
+  moved_unlocked_unmounted_before_start: () => launch({ lock: "unlocked", running: false, unmountOnSend: true, urls: ["https://example.org/moved"] }),
+  switch_unlocked_unmounted_before_start: () => launch({ lock: "unlocked", running: false, unmountOnSend: true }, switchTo),
+  unlocked_hold_busy: () => launch({ lock: "unlocked", running: false, holdFails: "busy" }),
+  switch_unlocked_hold_busy: () => launch({ lock: "unlocked", running: false, holdFails: "busy" }, switchTo),
+  switch_unlocked_hold_failed: () => launch({ lock: "unlocked", running: false, holdFails: "helper-failed" }, switchTo),
+  unlocked_no_tools: () => launch({ lock: "unlocked", running: false, noTools: true }),
+  plain_cold: () => launch({ running: false, holds: true }),
   locked: () => launch({ lock: "locked", urls: ["https://example.org/moved"] }),
   locked_gone: () => launch({ lock: "locked", urls: ["https://example.org/moved"], unlockGone: true }),
   unreadable: () => launch({ lock: "unreadable" }),
