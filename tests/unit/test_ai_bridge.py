@@ -9729,22 +9729,40 @@ class AssistantForgetKeyringTest(Home):
             f"#!{sys.executable} -I\nimport sys\nsys.stderr.write({self.NO_SERVICE + chr(10)!r})\nsys.exit(1)\n"
         )
         no_service.chmod(0o700)
-        for tool, code, words in (
-            (no_service, "keyring-clear-failed", "Unlock or start the system keyring, then try again"),
-            (self.home / "no-secret-tool-here", "keyring-unavailable", "then try again"),
+        missing = self.home / "no-secret-tool-here"
+        for locale, refusal, keyring, unlock, install in (
+            (
+                "en_US.UTF-8",
+                "the assistant was not removed",
+                "system keyring",
+                "Unlock or start the system keyring, then try again",
+                "Make sure the system keyring is installed and running",
+            ),
+            (
+                "pt_BR.UTF-8",
+                "O assistente não foi removido",
+                "chaveiro do sistema",
+                "Desbloqueie ou inicie o chaveiro do sistema e tente de novo",
+                "Verifique se o chaveiro do sistema está instalado",
+            ),
         ):
-            with self.subTest(code=code):
-                answer = self.forget(tool)
-                self.assertEqual(answer["error"], code)  # the code the Shell words, unchanged
-                detail = answer["detail"]
-                self.assertTrue(detail.startswith("the assistant was not removed"), detail)
-                self.assertIn("system keyring", detail)
-                self.assertIn(words, detail)
-                self.assertNotIn("\n", detail)
-                self.assertTrue(assistant.state()["configured"])
-                self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
-        # What secret-tool wrote goes with the words, so the person can tell which keyring problem it is.
-        self.assertIn(self.NO_SERVICE, self.forget(no_service)["detail"])
+            for tool, code, words in (
+                (no_service, "keyring-clear-failed", unlock),
+                (missing, "keyring-unavailable", install),
+            ):
+                with self.subTest(locale=locale, code=code), mock.patch.dict(os.environ, {"LC_ALL": locale}):
+                    answer = self.forget(tool)
+                    self.assertEqual(answer["error"], code)  # the code the Shell words, unchanged
+                    detail = answer["detail"]
+                    self.assertTrue(detail.startswith(refusal), detail)
+                    self.assertIn(keyring, detail)
+                    self.assertIn(words, detail)
+                    self.assertIn("tente de novo" if locale.startswith("pt") else "then try again", detail)
+                    self.assertNotIn("\n", detail)
+                    if tool == no_service:
+                        self.assertIn(self.NO_SERVICE, detail)
+                    self.assertTrue(assistant.state()["configured"])
+                    self.assertFalse(registry.get(state["agent"]["id"]).get("revoked"))
 
 
 class AutonomyControlsTest(Home):
