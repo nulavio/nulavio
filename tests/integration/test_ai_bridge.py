@@ -633,8 +633,9 @@ class AiBridgeTest(unittest.TestCase):
         return text
 
     def stop_from_the_bar(self, bidi: Bidi) -> None:
-        self.chrome(bidi, "window.gNotificationBox.getNotificationWithValue('nulavio-ai-workspace')"
-                          ".querySelector('.notification-button').doCommand()")  # fmt: skip
+        bar = "window.gNotificationBox.getNotificationWithValue('nulavio-ai-workspace')"
+        self.assertTrue(harness.wait_until(lambda: self.chrome(bidi, f"{bar} && !{bar}._clickjackingDelayActive"), 10))
+        self.chrome(bidi, f"{bar}.querySelector('.notification-button').click()")
 
     def farol(self, bidi: Bidi) -> dict:
         return json.loads(self.chrome(bidi, f"JSON.stringify({BAND_PROBE})"))

@@ -18,7 +18,9 @@ const text = name => {
   return e && e.checkVisibility() ? e.textContent.trim() : null;
 };
 const footer = panel => {
-  const f = panel.querySelector('split-view-footer');
+  // Firefox 162 renamed split-view-footer to address-footer. Both versions
+  // expose the inactive side's site identity through this panel-level element.
+  const f = panel.querySelector('split-view-footer, address-footer');
   return f?.checkVisibility() ? f.textContent.replace(/\\s+/g, ' ').trim() : null;
 };
 const panels = [...document.querySelectorAll('.split-view-panel')];

@@ -289,11 +289,7 @@ class ContentFilterDefaultsTest(unittest.TestCase):
         )
         self.assertNotIn("error", trusted, trusted)
         # The engine's own exception, as the shield in the address bar gives it (kept by site, whatever the scheme).
-        allow = (
-            "const { ContentBlockingAllowList } = ChromeUtils.importESModule("
-            "'resource://gre/modules/ContentBlockingAllowList.sys.mjs');"
-            "ContentBlockingAllowList[arguments[0]](gBrowser.selectedBrowser);"
-        )
+        allow = f"{harness.CONTENT_BLOCKING_ALLOW_LIST}[arguments[0]](gBrowser.selectedBrowser);"
         self.m.navigate(f"{site}/page/control")
         self.m.chrome(allow, ["add"])
         try:
