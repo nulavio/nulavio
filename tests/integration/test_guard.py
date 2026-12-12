@@ -876,7 +876,7 @@ class GuardTest(unittest.TestCase):
                 harness.wait_until(lambda: self.m.chrome(f"return {button} && !{button}._clickjackingDelayActive;"), 10)
             )
             tabs = set(self.m.window_handles())
-            self.m.chrome(f'{button}.buttonContainer.querySelector("button").click();')
+            self.m.chrome(f'{button}.buttonContainer.querySelector(".notification-button").click();')
             self.assertTrue(harness.wait_until(lambda: set(self.m.window_handles()) - tabs, 10))
             self.m.switch_to((set(self.m.window_handles()) - tabs).pop())
             self.assertTrue(
