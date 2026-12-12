@@ -422,14 +422,14 @@ CLIP_EDITS = (
     # prepares the window, and a routed tab gets a fixed pause), so the page says only that they were cut.
     (
         "cut",
-        r"after the last frame of the window the video cuts from, nothing is recorded until the window it cuts to is"
-        r" ready to film; the real seconds cut count from that last frame and hold what comes after it: either the"
-        r" rest of a new instance starting and the script preparing its window \(its size, layout and fixture pages,"
-        r" then at least 2 s in which the content blocker's button did not mark a tab as loaded before the blocker was"
-        r" ready, which does not show that the blocker is installed\), or the rest of one already running opening the"
-        r" link, the script selecting that tab and a fixed [0-9]+(?:\.[0-9]+)? s pause after the page loads, so the"
-        r" tab's loading animation is over; what the browser did while the window the video cuts from was still"
-        r" filmed is not in them",
+        r"the video holds the outgoing window's last frame until its final Recorder\.watch call returns\."
+        r" The real seconds cut run from that return to Recorder\.cut, when the next window is ready to film\."
+        r" During this interval nothing is recorded\. The cut includes either the rest of a new instance starting and"
+        r" the script preparing its window \(its size, layout and fixture pages, then at least 2 s in which the content"
+        r" blocker's button did not mark a tab as loaded before the blocker was ready, which does not show that the"
+        r" blocker is installed\), or the rest of an instance already running opening the link, the script selecting"
+        r" that tab and a fixed [0-9]+(?:\.[0-9]+)? s pause after the page loads, so the tab's loading animation is over\."
+        r" The cut excludes any start-up or routing while the outgoing window was still being filmed",
         None,
         None,
     ),
