@@ -448,10 +448,10 @@ index 0000000..a55de17
 +
 +// Nulavio (#1037): coordinate profile locking with Vault protection and undo
 +// through the shared <profile>.migrating.lock file (flock + inode verification
-+// protocol matching launcher/nulavio_launcher/vault/storage.py). Held across
-+// nsProfileLock::Lock so the engine owns .parentlock and the lock symlink
-+// before releasing it, and refusing to open or recreate a profile while
-+// protection/undo runs or <profile>.plaintext-migrating is present.
++// protocol matching launcher/nulavio_launcher/vault/storage.py). Hold it until
++// nsProfileLock::Lock owns .parentlock and the lock symlink. Refuse to open
++// or recreate a profile while protection or undo runs or while
++// <profile>.plaintext-migrating is present.
 +namespace mozilla::nulavio {
 +
 +enum class MigrationLockStatus : uint8_t {
