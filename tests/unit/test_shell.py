@@ -1449,6 +1449,20 @@ class GuardSearchUndoTest(unittest.TestCase):
         self.assertEqual(click["engine"], {"default": "C", "private": "B"})
         self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
 
+    def test_a_hidden_engine_is_not_set_even_when_it_can_be_found_by_name(self):
+        click = self.out["hidden"]["clicks"][0]
+        self.assertEqual(click["error"], "search-restore-default")
+        self.assertEqual(click["set"], [["private", "B", "user_private_split"]])
+        self.assertEqual(click["engine"], {"default": "C", "private": "B"})
+        self.assertEqual(click["saved"], {"before": self.WAS, "after": click["engine"]})
+
+    def test_a_missing_shared_engine_is_reported_without_splitting_the_defaults(self):
+        click = self.out["linkedMissing"]["clicks"][0]
+        self.assertEqual(click["error"], "engine-gone")
+        self.assertFalse(click["split"])
+        self.assertEqual(click["set"], [])
+        self.assertEqual(click["saved"], {"before": {"default": "A", "private": "A"}, "after": {"default": "C", "private": "C"}})
+
     def test_linked_defaults_stay_linked(self):
         click = self.out["linked"]["clicks"][0]
         self.assertFalse(click["split"])

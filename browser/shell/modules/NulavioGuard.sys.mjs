@@ -1060,7 +1060,6 @@ class Guard {
       // Gecko's private setter enables the split itself, or changes the regular engine if the feature is off.
       const split = Services.prefs.getBoolPref("browser.search.separatePrivateDefault.featureGate", false) &&
                     Services.prefs.getBoolPref("browser.search.separatePrivateDefault.enabled", false);
-      if (!split && (part === "private" || !wanted.includes("private"))) continue;
       try {
         const service = lazy.SearchService;
         const engine = service.getEngineByName(card.before[part]);
@@ -1069,6 +1068,8 @@ class Guard {
           continue;
         }
         if (engine.hidden) continue;
+        // A linked engine can still be missing. Check its availability before deciding which setters are safe.
+        if (!split && (part === "private" || !wanted.includes("private"))) continue;
         if (part === "default") await service.setDefault(engine, service.CHANGE_REASON.USER);
         else await service.setDefaultPrivate(engine, service.CHANGE_REASON.USER_PRIVATE_SPLIT);
       } catch {

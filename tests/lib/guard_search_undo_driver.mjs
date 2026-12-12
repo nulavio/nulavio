@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 const files = new Map(); // the record, by path
 const search = { default: null, private: null, installed: new Set(), unreadable: false, set: [] };
 let shutdown;
-const engine = name => (search.installed.has(name) ? { name } : null);
+const engine = name => (search.installed.has(name) ? { name, hidden: search.hidden === name } : null);
 
 globalThis.Ci = {
   nsIFile: {},
@@ -140,7 +140,7 @@ async function profile({ record, now, installed, pending = [], ...options }) {
   if (record !== undefined) snapshot.search = record;
   files.set(path, { schema: 1, snapshot, pending, expected: {}, owned: {} });
   Object.assign(search, { ...now, installed: new Set(installed), unreadable: false, set: [], gate: true, split: true,
-    ignored: null, diskFull: false, rejectPrivate: false, ...options });
+    ignored: null, hidden: null, diskFull: false, rejectPrivate: false, ...options });
   fakes.SearchService = service;
   return restart();
 }
@@ -191,6 +191,8 @@ const out = {
 };
 const options = { record: was, now: changed, installed: all };
 out.fallback = await start({ ...options, ignored: "A" });
+out.hidden = await start({ ...options, hidden: "A" });
+out.linkedMissing = await start({ ...options, record: { default: "A", private: "A" }, installed: ["C"], split: false });
 out.linked = await start({ ...options, record: { default: "A", private: "A" }, split: false });
 out.gated = await start({ ...options, gate: false });
 out.coupledRegularOnly = await start({ ...options, record: { default: "A", private: "C" }, split: false });
