@@ -1,0 +1,47 @@
+Subject: [PATCH] sidebar: keep vertical tabs when removing sidebar-button in Immersive
+
+In Firefox 161+, SidebarManager.onWidgetRemoved() forces sidebar.verticalTabs
+to false and calls closeAllSidebars() whenever sidebar-button is removed from
+every toolbar area (Bugzilla 1970015). That prevents losing access to vertical
+tabs in stock Firefox, where the toolbar button is the main toggle.
+
+In Nulavio's Immersive mode (nulavio.layout.immersive = true, ADR 0009), the
+tab list is revealed by the side edge, keyboard focus and the band's pin, so
+the "Expand sidebar" toolbar button is redundant. Removing it during toolbar
+customization switched the user to horizontal tabs and wiped open sidebar
+state. Furthermore, on a profile whose first session started with
+sidebar.revamp already true, CustomizableUI's updateForNewVersion() never
+marked browser.toolbarbuttons.introduced.sidebar-button, so restarting after
+removing sidebar-button in that first session re-added the button to nav-bar.
+
+Why a patch: SidebarManager.onWidgetRemoved() runs unconditionally before any
+Shell listener can cancel it, and restoring sidebar.verticalTabs afterwards
+would toggle tab orientation, rewrite CustomizableUI snapshots, close open
+sidebars and reset SidebarController._state to defaults. Returning early when
+nulavio.layout.immersive is true — and setting Firefox's own
+browser.toolbarbuttons.introduced.sidebar-button marker so a restart keeps the
+removal — preserves vertical tabs, open sidebars and toolbar customisation in
+Immersive while keeping native Firefox behaviour outside Immersive.
+
+Owner: Nulavio maintainers
+Upstream: not proposed (Nulavio Immersive mode pref; #1490).
+---
+--- a/browser/components/sidebar/SidebarManager.sys.mjs
++++ b/browser/components/sidebar/SidebarManager.sys.mjs
+@@ -204,6 +204,16 @@
+       // know if we were _really_ removed or just moved elsewhere.
+       await Promise.resolve();
+       if (!lazy.CustomizableUI.getPlacementOfWidget(aWidgetId)) {
++        // Nulavio (#1490): in Immersive, vertical tabs are revealed by the edge,
++        // keyboard and pin; removing the redundant toolbar button keeps them,
++        // and marks Firefox's own introduced pref so a restart keeps it removed.
++        if (Services.prefs.getBoolPref("nulavio.layout.immersive", false)) {
++          Services.prefs.setBoolPref(
++            "browser.toolbarbuttons.introduced.sidebar-button",
++            true
++          );
++          return;
++        }
+         // Removing sidebar button should force horizontal tabs (Bug 1970015).
+         Services.prefs.setBoolPref(VERTICAL_TABS_PREF, false);
+         this.closeAllSidebars();
