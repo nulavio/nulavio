@@ -33,15 +33,22 @@ if (arguments[3]) tip.keyup(ctrl);
 EDITOR = """
 const editor = document.getElementById('tab-group-editor');
 const a11y = Cc['@mozilla.org/accessibilityService;1'].getService(Ci.nsIAccessibilityService);
-return [...editor.querySelectorAll('input[name=tab-group-color]')].map(e => {
-  const label=e.nextElementSibling, s=getComputedStyle(label), r=label.getBoundingClientRect();
-  const a=a11y.getAccessibleFor(e), state={}, extra={};
+const inputs = [...editor.querySelectorAll('input[name=tab-group-color]')];
+const items = [...editor.querySelectorAll('moz-visual-picker.tab-group-editor-swatches moz-visual-picker-item')];
+return (inputs.length ? inputs : items).map(e => {
+  const modern=e.localName === 'moz-visual-picker-item';
+  const label=modern ? e.querySelector('.tab-group-editor-swatch') : e.nextElementSibling;
+  const target=modern ? e.shadowRoot.querySelector('button') : e;
+  const s=getComputedStyle(modern ? target : label), r=(modern ? e : label).getBoundingClientRect();
+  const a=a11y.getAccessibleFor(target), state={}, extra={};
   a?.getState(state, extra);
-  return {value:e.value, checked:e.checked, visible:s.display!=='none' && r.width>0,
-    inputDisplay:getComputedStyle(e).display, focus:document.activeElement===e,
-    focusVisible:e.matches(':focus-visible'), outline:s.outlineStyle, outlineWidth:s.outlineWidth,
+  return {value:e.value, checked:e.checked, modern, visible:s.display!=='none' && r.width>0,
+    inputDisplay:getComputedStyle(e).display, disabled:e.disabled, labelSize:parseFloat(getComputedStyle(label).fontSize),
+    focus:document.activeElement===e || document.activeElement===target,
+    focusVisible:target.matches(':focus-visible'), outline:s.outlineStyle, outlineWidth:s.outlineWidth,
     name:a?.name, accessibleChecked:!!(state.value & Ci.nsIAccessibleStates.STATE_CHECKED),
-    text:label.textContent, title:label.title, l10n:label.dataset.l10nId, color:s.backgroundColor};
+    text:label?.textContent.trim(), title:label.title,
+    l10n:label?.dataset.l10nId, color:getComputedStyle(label).backgroundColor};
 });
 """
 
@@ -86,11 +93,22 @@ class HorizonGroupsTest(unittest.TestCase):
 
     def tearDown(self):
         self.m.chrome("""
-          document.getElementById('tab-group-editor').panel.hidePopup();
+          const panel=document.getElementById('tab-group-editor').panel;
+          if(panel.state !== 'closed') panel.hidePopup();
           for(const group of [...gBrowser.getAllTabGroups()]) gBrowser.removeTabGroup(group);
           for(const key of ['sidebar.verticalTabs','ui.systemUsesDarkTheme','nulavio.horizon.enabled',
             'ui.prefersReducedMotion','ui.useAccessibilityTheme']) Services.prefs.clearUserPref(key);
         """)
+        self.assertTrue(
+            harness.wait_until(lambda: self.m.chrome("return gBrowser.getAllTabGroups().length;") == 0, 10),
+            "tab group cleanup did not finish",
+        )
+        self.assertTrue(
+            harness.wait_until(
+                lambda: self.m.chrome("return document.getElementById('tab-group-editor').panel.state;") == "closed", 5
+            ),
+            "the tab group editor panel did not close",
+        )
 
     def pref(self, key, value):
         kind = {bool: "Bool", int: "Int", str: "String"}[type(value)]
@@ -103,9 +121,12 @@ class HorizonGroupsTest(unittest.TestCase):
             """
           const [index, create] = arguments;
           const editor=document.getElementById('tab-group-editor');
-          const shown=new Promise(r=>editor.panel.addEventListener('popupshown',r,{once:true}));
+          const panel=editor.panel;
+          const shown=panel.state === 'open' ? Promise.resolve() :
+            new Promise(r=>panel.addEventListener('popupshown',r,{once:true}));
           if(create) editor.openCreateModal(nvGroups[index]); else editor.openEditModal(nvGroups[index]);
-          await shown; await document.l10n.translateFragment(editor);
+          if(panel.state !== 'open') await shown;
+          await document.l10n.translateFragment(editor);
           return {mode:editor.createMode, color:editor.activeGroup.color};
         """,
             [index, create],
@@ -119,8 +140,12 @@ class HorizonGroupsTest(unittest.TestCase):
 
     def focus_color(self, color):
         self.m.chrome(
-            "Services.focus.setFocus(document.getElementById('tab-group-editor-swatch-'+arguments[0]),"
-            "Ci.nsIFocusManager.FLAG_BYKEY);",
+            """
+          const editor=document.getElementById('tab-group-editor');
+          const item=editor.querySelector('#tab-group-editor-swatch-'+arguments[0]);
+          const target=item.localName==='moz-visual-picker-item' ? item.shadowRoot.querySelector('button') : item;
+          Services.focus.setFocus(target, Ci.nsIFocusManager.FLAG_BYKEY);
+        """,
             [color],
         )
 
@@ -140,13 +165,20 @@ class HorizonGroupsTest(unittest.TestCase):
     def click_label(self, selector):
         self.m.chrome(
             """
-          const e=document.querySelector(arguments[0]), r=e.getBoundingClientRect();
+          const e=document.querySelector(arguments[0]);
+          const target=e.localName==='moz-visual-picker-item'
+            ? e.shadowRoot.querySelector('button')
+            : e.localName==='input' ? e.nextElementSibling : e;
+          const r=target.getBoundingClientRect();
           const x=r.x+r.width/2,y=r.y+r.height/2;
           window.synthesizeMouseEvent('mousedown',x,y,{button:0,clickCount:1},{});
           window.synthesizeMouseEvent('mouseup',x,y,{button:0,clickCount:1},{});
         """,
             [selector],
         )
+
+    def click_color(self, color):
+        self.click_label(f"#tab-group-editor-swatch-{color}")
 
     def test_01_native_default_skips_reserved_including_exhaustion(self):
         self.assertEqual(self.m.chrome("return document.getElementById('tab-group-editor').nextUnusedColor;"), "yellow")
@@ -189,8 +221,14 @@ class HorizonGroupsTest(unittest.TestCase):
                 self.assertTrue(current["accessibleChecked"] and current["name"], current)
                 self.assertEqual(current["name"], current["text"])
                 self.assertEqual(current["title"], current["text"])
-        self.click_label('label[for="tab-group-editor-swatch-green"]')
+        self.click_color("green")
         self.assertEqual(self.m.chrome("return nvGroups[0].color;"), "green")
+        if current["modern"]:
+            # Enter activates the focused picker button in Gecko 162. Submit from the name field.
+            self.focus_color("green")
+            nova = self.m.chrome("return Services.prefs.getBoolPref('browser.nova.enabled',false);")
+            self.key("Tab", shift=not nova)
+            self.assertEqual(self.m.chrome("return document.activeElement.id;"), "tab-group-name")
         self.key("Enter")
         self.assertTrue(
             harness.wait_until(
@@ -200,7 +238,7 @@ class HorizonGroupsTest(unittest.TestCase):
         self.assertFalse(self.open_editor()["mode"])
         self.assertEqual(next(s["value"] for s in self.editor() if s["checked"]), "green")
         for color in ALLOWED:
-            self.click_label(f'label[for="tab-group-editor-swatch-{color}"]')
+            self.click_color(color)
             current = next(s for s in self.editor() if s["checked"])
             self.assertEqual(current["value"], color)
             self.assertEqual(self.m.chrome("return nvGroups[0].color;"), color)
@@ -223,6 +261,8 @@ class HorizonGroupsTest(unittest.TestCase):
                 self.assertTrue(current["visible"] and current["accessibleChecked"] and current["name"], current)
                 self.assertEqual(current["text"], current["name"])
                 self.assertEqual(current["title"], current["text"])
+                self.assertGreater(current["labelSize"], 0, current)
+                self.assertFalse(current["disabled"], current)
                 (self.capture_dir() / f"legacy-{color}.json").write_text(json.dumps(states, indent=2) + "\n")
                 self.m.chrome("document.getElementById('tab-group-editor').close();")
                 time.sleep(0.15)
@@ -245,6 +285,8 @@ class HorizonGroupsTest(unittest.TestCase):
                 self.assertIn(current["value"], ALLOWED)
                 self.assertTrue(current["visible"] and current["focus"] and current["accessibleChecked"], current)
                 self.assertEqual([s["value"] for s in states if s["visible"]], ALLOWED)
+                if current["modern"]:
+                    self.assertTrue(all(s["disabled"] for s in states if s["value"] in LEGACY), states)
                 self.m.chrome("document.getElementById('tab-group-editor').close();")
                 time.sleep(0.15)
 
@@ -362,7 +404,11 @@ class HorizonGroupsTest(unittest.TestCase):
                     self.assertTrue(test_horizon.HorizonTest.enable_theme(self, "firefox-alpenglow@mozilla.org"))
                 try:
                     self.open_editor()
-                    self.assertEqual(len([s for s in self.editor() if s["visible"]]), 9)
+                    if guard == "pref":
+                        self.pref("nulavio.horizon.enabled", True)
+                        self.assertEqual([s["value"] for s in self.editor() if s["visible"]], ALLOWED)
+                        self.pref("nulavio.horizon.enabled", False)
+                    self.assertEqual(len([s for s in self.editor() if s["visible"] and not s["disabled"]]), 9)
                     self.assertEqual(
                         self.m.chrome("return getComputedStyle(nvGroups[0].labelElement,'::before').content;"), "none"
                     )

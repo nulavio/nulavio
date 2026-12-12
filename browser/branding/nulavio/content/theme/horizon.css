@@ -507,19 +507,20 @@
       inset-inline-start: var(--nv-space-1);
     }
 
-    /* Filter the radio too: a hidden label alone remains an invisible arrow-key
-     * destination. The native checked legacy radio is an explicit current-value
-     * exception, not a new choice. Keep its original Fluent text and tooltip
-     * visible until the user chooses an available colour; never rewrite data. */
+    /* Gecko 162 reflects selection on the visual picker item. Earlier releases
+     * use a radio and its adjacent label. In both, keep the selected legacy
+     * colour and its original Fluent name visible until the user changes it. */
     :root:not([lwtheme]) #tab-group-editor :is(#tab-group-editor-swatch-orange,
-      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):not(:checked),
+      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):not(:checked, [checked]),
     :root:not([lwtheme]) #tab-group-editor :is(#tab-group-editor-swatch-orange,
-      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):not(:checked) + label {
+      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):not(:checked, [checked]) + label {
       display: none;
     }
 
     :root:not([lwtheme]) #tab-group-editor :is(#tab-group-editor-swatch-orange,
-      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):checked + label {
+      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red):checked + label,
+    :root:not([lwtheme]) #tab-group-editor :is(#tab-group-editor-swatch-orange,
+      #tab-group-editor-swatch-purple, #tab-group-editor-swatch-red)[checked] > .tab-group-editor-swatch {
       font-size: inherit;
       inline-size: auto;
       block-size: auto;
