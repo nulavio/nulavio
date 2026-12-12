@@ -21,6 +21,7 @@
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { makeCmdlineStreamStandIns } from "./cmdline_stream_standin.mjs";
 
 // -- stand-ins for what the engine and the other Shell modules give the module ------------------------
 
@@ -212,6 +213,15 @@ const uri = spec => new URI(spec);
 
 class FileURL {}
 
+const mainThread = { name: "main" };
+const cmdlineStreams = makeCmdlineStreamStandIns({
+  mainThread,
+  readBytes: path => {
+    const { held } = proc(path);
+    return new TextEncoder().encode(held.argv.map(arg => `${arg}\0`).join(""));
+  },
+});
+
 globalThis.Ci = {
   nsIURI: URI,
   nsIFileURL: FileURL,
@@ -220,8 +230,9 @@ globalThis.Ci = {
   nsICommandLine: { STATE_INITIAL_LAUNCH: 0, STATE_REMOTE_AUTO: 1 },
   nsICommandLineHandler: {},
   nsIBrowserDOMWindow: { OPEN_NEWTAB: 3, OPEN_EXTERNAL: 2 },
+  ...cmdlineStreams.ci,
 };
-globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012, ...cmdlineStreams.cr };
 // Cu.createCommandLine: the command line the module hands to the browser's own handler (#1377), as the engine makes it.
 // engineDirs: the working directory it was given (its path), against which the engine resolves a relative value.
 globalThis.Cu = {
@@ -234,7 +245,8 @@ globalThis.Cu = {
   },
 };
 globalThis.Cc = {
-  "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {} }) },
+  ...cmdlineStreams.cc,
+  "@mozilla.org/timer;1": { createInstance: () => ({ initWithCallback() {}, cancel() {} }) },
   // The browser's own command-line handler (BrowserContentHandler), handed a command line by the module alone (#1377).
   "@mozilla.org/browser/clh;1": { getService: () => ({ handle: cmdLine => engineHandles(cmdLine.left, "handler") }) },
   "@mozilla.org/file/local;1": {
@@ -337,6 +349,7 @@ const window = {
 globalThis.WebExtensionPolicy = { getByID: () => ({ getURL: page => `moz-extension://shell/${page}` }) };
 
 globalThis.Services = {
+  tm: { currentThread: mainThread },
   io: { newURI: uri },
   scriptSecurityManager: { getSystemPrincipal: () => ({ system: true }) },
   // This instance's profile folder, as the new tab's "Você está em" line reads its protection (NulavioProfiles.here).
