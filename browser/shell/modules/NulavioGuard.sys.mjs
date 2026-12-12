@@ -18,6 +18,7 @@
 
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
+  SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
   SessionStore: "moz-src:///browser/components/sessionstore/SessionStore.sys.mjs",
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
   AddonManagerPrivate: "resource://gre/modules/AddonManager.sys.mjs",
@@ -74,6 +75,9 @@ export const WATCHED_PREFS = Object.freeze([
   "signon.rememberSignons",
   "media.peerconnection.enabled",
 ]);
+
+/* The two default search engines the Guard follows: the regular one and the one for private windows. */
+const SEARCH_DEFAULTS = Object.freeze(["default", "private"]);
 
 /* Watched settings whose seed (browser/config/prefs/baseline.js) came after profiles were in use, with the seed's
    value (#1319). Such a profile's Guard record has no value for the setting, and at the first start after the update
@@ -236,7 +240,8 @@ class Guard {
   #timer = null;
   #checked = null;
   #wanted = false; // a look at the record was asked for while the start-up check was still at work
-  #looks = Promise.resolve(); // one look at a time
+  #looks = Promise.resolve(); // serialize refreshes and review decisions that write the same record
+  #firstSearchRead = true;
   #touched = new Set(); // extensions the browser itself installed, removed, turned on or off since the last look
   #scanning = 0; // our own readings of the extensions folders under way
 
@@ -453,10 +458,10 @@ class Guard {
 
   async #search() {
     try {
-      await Services.search.init();
+      await lazy.SearchService.init();
       return {
-        default: (await Services.search.getDefault())?.name ?? null,
-        private: (await Services.search.getDefaultPrivate())?.name ?? null,
+        default: (await lazy.SearchService.getDefault())?.name ?? null,
+        private: (await lazy.SearchService.getDefaultPrivate())?.name ?? null,
       };
     } catch {
       return null;
@@ -550,12 +555,52 @@ class Guard {
     if (before.userJs !== after.userJs && after.userJs !== null) {
       add(before.userJs === null ? "userjs-added" : "userjs-changed", "user.js", {});
     }
-    const searchThen = before.search ?? {};
-    const searchNow = after.search ?? {};
-    if (after.search && (searchThen.default !== searchNow.default || searchThen.private !== searchNow.private)) {
-      add("search-changed", "search", { before: before.search ?? null, after: after.search });
-    }
+    // A record without the search defaults (a record from before this check, or one whose first start could not
+    // read them) is not compared against: there is no previous engine to name or put back (#896). The record takes
+    // them at this start.
+    const search = Guard.compareSearch(before.search, after.search);
+    if (search) findings.push(search);
     return findings;
+  }
+
+  static compareSearch(before, after) {
+    if (!before || !after || !Guard.searchChanges(before, after).length) return null;
+    return { id: "search-changed:search", kind: "search-changed", key: "search", before, after };
+  }
+
+  /** Which of the two search defaults differ between two readings: "default" (the regular one), "private". */
+  static searchChanges(before, after) {
+    return SEARCH_DEFAULTS.filter(part => (before?.[part] ?? null) !== (after?.[part] ?? null));
+  }
+
+  /** Keep the original target for each outstanding context. New differences are reported only on the first
+   * readable comparison of a session; during the session an unreported context follows the person's choices. */
+  #reconcileSearch(current, targets = null) {
+    const { pending, snapshot } = this.#state;
+    const index = pending.findIndex(f => f.kind === "search-changed");
+    const waiting = pending[index];
+    if (!current) {
+      // Older records could contain a card for a reading that had never succeeded.
+      if (waiting && !waiting.before) pending.splice(index, 1);
+      return null;
+    }
+    if (!targets) {
+      targets = { ...(this.#firstSearchRead && snapshot.search ? snapshot.search : current) };
+      if (waiting?.before && waiting.after) {
+        for (const part of Guard.searchChanges(waiting.before, waiting.after)) targets[part] = waiting.before[part];
+      }
+    }
+    this.#firstSearchRead = false;
+    snapshot.search = current;
+    const change = Guard.compareSearch(targets, current);
+    if (change) {
+      const card = { ...change, at: waiting?.at ?? new Date().toISOString() };
+      if (waiting) pending[index] = card;
+      else pending.push(card);
+      return card;
+    }
+    if (waiting) pending.splice(index, 1);
+    return null;
   }
 
   /**
@@ -686,7 +731,7 @@ class Guard {
    * to the findings waiting for review; the record then holds the current state.
    */
   check() {
-    this.#checked ??= this.#check().catch(e => {
+    this.#checked ??= this.#inOrder(() => this.#check()).catch(e => {
       console.error("Nulavio Guard: check failed", e);
       this.#checked = null;
       throw e;
@@ -705,6 +750,7 @@ class Guard {
     const expected = await this.#heldUpdates(); // what the engine holds now, for the start after this one
     if (!saved) {
       this.#state = { snapshot: now, pending: [], expected, owned: ownedNow };
+      this.#firstSearchRead = !now.search;
       await this.#save();
       this.#lookAgainIfAsked();
       return { state: "first", findings: [] };
@@ -720,15 +766,17 @@ class Guard {
     // look that follows (asked for by the same announcement) still counts it, and follows the result. A seed added
     // later, from no value to exactly its value, is left out (SEEDS_ADDED_LATER, #1319), and so is a setting whose
     // own value is gone where the default now holds that very value (withoutDefaultInEffect, #1319).
+    const { search: previousSearch, ...previous } = saved.snapshot;
     const found = Guard.withoutDefaultInEffect(Guard.withoutLauncherSeeds(Guard.withoutOwnDoings(
-      Guard.withoutHeldUpdates(Guard.compare(saved.snapshot, now), saved.expected, installed),
+      Guard.withoutHeldUpdates(Guard.compare(previous, now), saved.expected, installed),
       this.#touched
     )), defaults).filter(f => f.kind !== "pref-changed" || !own(f.key));
     const fresh = Guard.withoutOwnValues(found, saved.owned, ownedNow, ownedFrom);
     const seen = new Set(fresh.map(f => f.id));
     const at = new Date().toISOString();
     const pending = [...saved.pending.filter(f => !seen.has(f.id)), ...fresh.map(f => ({ ...f, at }))];
-    this.#state = { snapshot: now, pending, expected, owned: ownedNow };
+    this.#state = { snapshot: { ...now, search: previousSearch ?? null }, pending, expected, owned: ownedNow };
+    this.#reconcileSearch(now.search);
     await this.#save();
     this.#lookAgainIfAsked();
     return { state: pending.length ? "changed" : "clean", findings: this.findings() };
@@ -898,9 +946,13 @@ class Guard {
 
   /** Bring the record up to date with what the browser did, and report what it did not do. One at a time. */
   #refresh() {
-    const look = this.#looks.then(() => this.#look());
-    this.#looks = look.catch(() => {});
-    return look;
+    return this.#inOrder(() => this.#look());
+  }
+
+  #inOrder(operation) {
+    const result = this.#looks.then(operation);
+    this.#looks = result.catch(() => {});
+    return result;
   }
 
   async #look() {
@@ -941,13 +993,13 @@ class Guard {
       }
     }
     // The prefs, and what Nulavio holds as its own among them, in one step (as #taken).
-    this.#state.snapshot = { ...this.#state.snapshot, extensions, prefs: this.#prefs(), search };
+    this.#state.snapshot = { ...this.#state.snapshot, extensions, prefs: this.#prefs() };
+    const count = this.#state.pending.length;
+    this.#reconcileSearch(search);
     this.#state.owned = { ...this.#owned };
     this.#state.expected = expected;
     await this.#save();
-    if (grew) {
-      this.showBar();
-    }
+    if (grew || count !== this.#state.pending.length) this.#updateBar();
   }
 
   // -- the user's decisions ------------------------------------------------------------
@@ -958,6 +1010,10 @@ class Guard {
    */
   async resolve(id, action) {
     await this.check();
+    return this.#inOrder(() => this.#resolve(id, action));
+  }
+
+  async #resolve(id, action) {
     const finding = this.#state?.pending.find(f => f.id === id);
     if (!finding) {
       throw new GuardError("not-found");
@@ -966,30 +1022,79 @@ class Guard {
       if (!UNDOABLE.has(finding.kind)) {
         throw new GuardError("not-undoable");
       }
+      if (finding.kind === "search-changed") return this.#restoreSearch();
       await this.#undo(finding);
     } else if (action !== "keep") {
       throw new GuardError("bad-action");
     }
     this.#state.pending = this.#state.pending.filter(f => f.id !== id);
-    if (this.#barObserver) {
-      // A bar still shown says what waits now: one change fewer, or nothing (and then it goes).
-      if (this.#state.pending.length) {
-        this.showBar();
-      } else {
-        this.hideBar();
-      }
-    }
+    this.#updateBar();
     if (action === "undo") {
       const snapshot = this.#state.snapshot;
       if (finding.kind === "root-added" || finding.kind === "module-added") {
         const part = finding.kind === "root-added" ? "roots" : "modules";
         snapshot[part] = Object.fromEntries(Object.entries(snapshot[part] ?? {}).filter(([key]) => key !== finding.key));
       } else {
-        await this.#refresh();
+        await this.#look();
         return this.findings();
       }
     }
     await this.#save();
+    return this.findings();
+  }
+
+  #updateBar() {
+    if (!this.#bar) return;
+    if (this.#state.pending.length) this.showBar();
+    else this.hideBar();
+  }
+
+  async #restoreSearch() {
+    let current = await this.#search();
+    if (!current) throw new GuardError("search-unreadable");
+    const card = this.#reconcileSearch(current);
+    const wanted = card ? Guard.searchChanges(card.before, current) : [];
+    const missing = new Set();
+    for (const part of wanted) {
+      if (current[part] === card.before[part]) continue;
+      // Gecko's private setter enables the split itself, or changes the regular engine if the feature is off.
+      const split = Services.prefs.getBoolPref("browser.search.separatePrivateDefault.featureGate", false) &&
+                    Services.prefs.getBoolPref("browser.search.separatePrivateDefault.enabled", false);
+      try {
+        const service = lazy.SearchService;
+        const engine = service.getEngineByName(card.before[part]);
+        if (!engine) {
+          if (card.before[part]) missing.add(part);
+          continue;
+        }
+        if (engine.hidden) continue;
+        // A linked engine can still be missing. Check its availability before deciding which setters are safe.
+        if (!split && (part === "private" || !wanted.includes("private"))) continue;
+        if (part === "default") await service.setDefault(engine, service.CHANGE_REASON.USER);
+        else await service.setDefaultPrivate(engine, service.CHANGE_REASON.USER_PRIVATE_SPLIT);
+      } catch {
+        // A setter can throw after a side effect. Its effective result determines the card, as for a fallback.
+      }
+      current = await this.#search();
+      if (!current) throw new GuardError("search-unreadable");
+    }
+    const remaining = this.#reconcileSearch(current, card?.before);
+    const left = remaining ? Guard.searchChanges(remaining.before, current) : [];
+    const context = left.length === 2 ? "both" : left[0];
+    this.#updateBar();
+    try {
+      await this.#save();
+    } catch {
+      // The previous atomic record survives. The next successful write (or next start) reconciles it again.
+      Services.obs.notifyObservers(null, "nulavio-guard-changed");
+      throw new GuardError(`search-save-${context ?? "restored"}`);
+    }
+    if (left.length) {
+      if (left.every(part => missing.has(part))) {
+        throw new GuardError(left.length === wanted.length ? "engine-gone" : `engine-gone-${context}`);
+      }
+      throw new GuardError(`search-restore-${context}`);
+    }
     return this.findings();
   }
 
@@ -1032,21 +1137,6 @@ class Guard {
       case "module-added": {
         const db = Cc["@mozilla.org/security/pkcs11moduledb;1"].getService(Ci.nsIPKCS11ModuleDB);
         await db.deleteModule(finding.key);
-        return;
-      }
-      case "search-changed": {
-        const before = finding.before ?? {};
-        const engine = before.default ? Services.search.getEngineByName(before.default) : null;
-        const privateEngine = before.private ? Services.search.getEngineByName(before.private) : null;
-        if (!engine && !privateEngine) {
-          throw new GuardError("engine-gone");
-        }
-        if (engine) {
-          await Services.search.setDefault(engine, Ci.nsISearchService.CHANGE_REASON_USER);
-        }
-        if (privateEngine) {
-          await Services.search.setDefaultPrivate(privateEngine, Ci.nsISearchService.CHANGE_REASON_USER);
-        }
         return;
       }
       default:
