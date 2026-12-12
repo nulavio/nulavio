@@ -13,7 +13,7 @@ import os
 import secrets
 import sys
 
-from .. import paths
+from .. import paths, profile
 from . import audit, connect, policy, registry
 from .log import log
 
@@ -375,13 +375,22 @@ ASSISTANT_LIMIT = 512 * 1024  # a question plus the page's text
 # revoked or the settings are dropped. The answer keeps the keyring's code, which the Shell words, and says beside it
 # what happened and what the person can do (#1375), in the terms `nulavio vault` uses for a key left in the keyring.
 # Not "nothing was changed": a clear can remove the key and then fail on the look-up after it.
-FORGET_KEYRING = {
+FORGET_KEYRING_EN = {
     "keyring-clear-failed": "the assistant was not removed, and its settings were left as they were: the system "
     "keyring did not confirm that the assistant's API key is gone (it may be locked, or not running in this session). "
     "Unlock or start the system keyring, then try again",
     "keyring-unavailable": "the assistant was not removed, and its settings were left as they were: the system "
     "keyring is not available (secret-tool is missing, or the keyring did not answer in time). Make sure the system "
     "keyring is installed and running, answer its unlock prompt if one is showing, then try again",
+}
+FORGET_KEYRING_PT = {
+    "keyring-clear-failed": "O assistente não foi removido e as configurações foram mantidas. O chaveiro do sistema "
+    "não confirmou que a chave de API do assistente foi apagada. Ele pode estar bloqueado ou fora de execução "
+    "nesta sessão. Desbloqueie ou inicie o chaveiro do sistema e tente de novo.",
+    "keyring-unavailable": "O assistente não foi removido e as configurações foram mantidas. O chaveiro do sistema "
+    "está indisponível. O secret-tool não foi encontrado ou o chaveiro não respondeu a tempo. "
+    "Verifique se o chaveiro do sistema está instalado e em execução. Responda ao pedido de desbloqueio, "
+    "se houver, e tente de novo.",
 }
 
 
@@ -398,9 +407,12 @@ def _assistant_error(exc: BaseException, op: object = None) -> dict:
             result["status"] = exc.status
         return result
     if isinstance(exc, VaultError):  # the system keyring
-        if op == "forget" and exc.code in FORGET_KEYRING:
+        if op == "forget" and exc.code in FORGET_KEYRING_EN:
+            portuguese = profile.ui_language() == "pt-BR"
+            messages = FORGET_KEYRING_PT if portuguese else FORGET_KEYRING_EN
+            label = "detalhes" if portuguese else "details"
             said = str(exc)  # secret-tool's own words in one printable line (providers.Keyring), or how the call ended
-            detail = FORGET_KEYRING[exc.code] + (f" (details: {said[:200]})" if said != exc.code else "")
+            detail = messages[exc.code] + (f" ({label}: {said[:200]})" if said != exc.code else "")
             return {"error": exc.code, "detail": detail}
         return {"error": exc.code}
     if isinstance(exc, registry.RegistryError):
