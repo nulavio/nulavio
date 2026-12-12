@@ -16,3 +16,4 @@
 0014-lna-an-agents-engine-ignores-a-sites-saved-local-network-permission.patch
 0015-lna-an-agents-engine-refuses-a-local-page-before-sending.patch
 0016-rfp-the-audio-noise-on-what-a-node-reads-in-an-offline-rendering.patch
+0017-profiles-coordinate-profile-lock-with-vault-migration.patch

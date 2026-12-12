@@ -11184,8 +11184,15 @@ class MigrationUnderLockTest(unittest.TestCase):
         self.addCleanup(vault.lock)
         vault.add_password("test-passphrase-for-migration-check")
 
+        def running_pid(*, strict):
+            # A separate open must still contend with the migration lock at the instant of the check.
+            lock = prof_dir.with_name(prof_dir.name + ".migrating.lock")
+            with lock.open("rb") as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return 4242
+
         with (
-            mock.patch.object(profile.Profile, "running_pid", return_value=4242) as check_pid,
+            mock.patch.object(profile.Profile, "running_pid", side_effect=running_pid) as check_pid,
             self.assertRaises(profile.ProfileInUse) as ctx,
         ):
             storage.encrypt_existing(prof_dir, vault)
@@ -11203,6 +11210,24 @@ class MigrationUnderLockTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "storage-failed")
         self.assertTrue(prof_dir.is_dir())
         self.assertFalse(prof_dir.with_name(prof_dir.name + ".plaintext-migrating").exists())
+
+    def test_a_waiter_on_the_old_inode_can_proceed_even_if_an_older_engine_keeps_its_copy(self):
+        # A child without patch 0017 keeps its copy until exit. The Bridge may have finished starting it much earlier.
+        folder = self.tmp / "work"
+        folder.mkdir()
+        lock = self.tmp / "work.migrating.lock"
+        fd = storage._migration_lock(folder, wait=False)
+        self.assertIsNotNone(fd)
+        with os.fdopen(os.dup(fd), "rb") as child, lock.open("rb") as waiter:
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                storage._release(folder, fd)
+            self.assertFalse(lock.exists())
+            self.assertEqual(os.fstat(child.fileno()).st_ino, os.fstat(waiter.fileno()).st_ino)
+            # A blocked waiter can now wake, see the unlink, and look up the current inode.
+            fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_release_closes_the_migration_lock_descriptor_even_when_unlink_fails(self):
         """#1471 review: a failing unlink in _release() must still close the fd so the flock is never leaked."""

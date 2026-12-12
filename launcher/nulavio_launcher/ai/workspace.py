@@ -155,6 +155,8 @@ class Workspace:
     # The descriptor holding SESSION_LOCK, from claim() until stop(); a class default, so ProfileTarget (whose
     # __init__ is its own) has it too, and never takes one (#705).
     _session_fd: int | None = None
+    # Only ProfileTarget starts an engine while holding a user's migration lock.
+    _migration_fd: int | None = None
     CLAIM_WAIT = 0.5  # seconds claim() waits out a look (held_elsewhere) or a session that is letting the lock go
 
     @property
@@ -260,6 +262,11 @@ class Workspace:
             env = engine_mod.launch_env()  # sandboxes stay on; no MOZ_* debugging knobs
             env["MOZ_APP_REMOTINGNAME"] = APP_ID
             env[WORKSPACE_ENV] = self.marker()
+            pass_fds = ()
+            if self._migration_fd is not None:
+                # A fresh open, even by the child, would contend with our own flock.
+                env["NULAVIO_AI_MIGRATION_FD"] = str(self._migration_fd)
+                pass_fds = (self._migration_fd,)
             if self.local_file is not None:
                 env[LOCAL_ENV] = str(self.local_file)
             # Outside the engine's lock: a look at a folder that cannot be answered (a stalled cover) never holds up a
@@ -269,7 +276,7 @@ class Workspace:
                 self._give_up_if_called_off()
                 process = self.process = subprocess.Popen(
                     [*die_with_parent(), *self.command()], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, start_new_session=True, preexec_fn=lambda: os.umask(0o077),
+                    stderr=subprocess.DEVNULL, pass_fds=pass_fds, start_new_session=True, preexec_fn=lambda: os.umask(0o077),
                 )  # fmt: skip
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
@@ -722,8 +729,8 @@ class ProfileTarget(Workspace):
         While another process holds it (encrypt_existing() copying now, or recover_interrupted() settling), the start
         refuses at once with `profile-migrating` before writing anything into P. While this start holds it, no
         protection can rename P to P.plaintext-migrating after _write_prefs() and copy the Bridge's temporary user.js
-        lines into the encrypted volume. Released as soon as start() returns or rolls back; never inherited by the
-        engine (O_CLOEXEC / close_fds=True). Never waits, so it cannot deadlock with _held()."""
+        lines into the encrypted volume. The child takes its profile lock under this same open file description
+        (#1037). Only the Bridge removes the lock file, after startup or rollback. Never waits for _held() here."""
         from ..vault import storage
 
         try:
@@ -734,9 +741,11 @@ class ProfileTarget(Workspace):
             raise TargetError("profile-unchecked", self.label) from None
         if fd is None:
             raise TargetError("profile-migrating", self.label)
+        self._migration_fd = fd
         try:
             yield
         finally:
+            self._migration_fd = None
             storage._release(self.profile_dir, fd)
 
     def start(self, timeout: float = 60.0) -> Bidi:
