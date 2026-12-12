@@ -1747,6 +1747,7 @@ class EngineLockCommandLineTest(unittest.TestCase):
         big = self.cases["long_cmdline_over_bound_keeps_process_and_frees_slot"]
         self.assertEqual((big["longAnswer"], big["nextAnswer"], big["copiesStarted"]), (True, False, 2), big)
         self.assertEqual(big["canceledCopies"], 1, big)
+        self.assertEqual(big["bytesCopied"], 65536, big)
 
         errs = self.cases["errors_and_exists_fallback"]
         self.assertEqual(

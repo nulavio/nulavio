@@ -61,7 +61,6 @@ const SLACK_MS = 2000;
 const STAT_BYTES = 4096;
 const UPTIME_BYTES = 256;
 const CMDLINE_BYTES = 65536;
-const CMDLINE_CHUNK_BYTES = 4096;
 /* How long a read of /proc/<pid>/cmdline may wait (#1463): the same 2 s bound as the launcher's LOOK_SECONDS. */
 const CMDLINE_TIMEOUT_MS = 2000;
 /* PF_FORKNOEXEC (include/linux/sched.h), in the flags of /proc/<pid>/stat: forked, and no exec since. */
@@ -99,11 +98,11 @@ function waitWithin(promise, ms) {
   });
 }
 
-/** Read up to `CMDLINE_BYTES` from `path` on Gecko's StreamTrans pool (off IOUtils' serial queue), bounded to
-    `timeoutMs` (#1463). Uses DEFER_OPEN so open() never runs on the main thread, drains the bounded non-blocking pipe
-    as data arrives so a >64 KiB command line cancels at once without stalling, and relies on nsIAsyncStreamCopier's
-    `onStopRequest` (which fires only after the StreamTrans thread has left the read and closed both streams) to clear
-    `abandonedCommandLine` if the read timed out. */
+/** The copier and the pipe each use a single CMDLINE_BYTES segment. Gecko's nsPipeOutputStream::WriteSegments
+    fills that segment before notifying the reader, unless the source hits EOF or errors first. Leave it in the
+    pipe until onStopRequest: draining it early would make room for another read beyond the limit. On a full
+    pipe, close the input to wake the writer without waiting for the timeout. Only onStopRequest tells us a
+    cancelled copy has left StreamTrans. */
 function startCommandLineRead(path, pid, timeoutMs) {
   let releaseActive;
   const inFlight = new Promise(resolve => {
@@ -112,14 +111,11 @@ function startCommandLineRead(path, pid, timeoutMs) {
   activeCommandLine = inFlight;
 
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
     let tooLong = false;
     let settled = false;
     let timedOut = false;
     let started = false;
     let pipe = null;
-    let binary = null;
     let copier = null;
     let timer = null;
 
@@ -159,65 +155,22 @@ function startCommandLineRead(path, pid, timeoutMs) {
       }
     };
 
-    const drain = () => {
-      if (!binary || tooLong) {
-        return false;
-      }
-      for (;;) {
-        let available;
-        try {
-          available = pipe.inputStream.available();
-        } catch {
-          return false; // closed (EOF or error)
-        }
-        if (available === 0) {
-          return true; // still open; wait for more
-        }
-        const want = Math.min(available, CMDLINE_BYTES - total);
-        if (want > 0) {
-          const part = binary.readByteArray(want);
-          if (part.length > 0) {
-            chunks.push(part);
-            total += part.length;
-          }
-        }
-        if (total >= CMDLINE_BYTES) {
-          tooLong = true;
-          closePipe();
-          try {
-            copier?.cancel(Cr.NS_BINDING_ABORTED);
-          } catch {}
-          return false;
-        }
-      }
-    };
-
-    const armWait = () => {
-      if (settled || tooLong || !pipe) {
+    const onInputStreamReady = input => {
+      if (settled) {
         return;
       }
-      pipe.inputStream.asyncWait(
-        {
-          onInputStreamReady() {
-            if (settled || tooLong) {
-              return;
-            }
-            try {
-              if (drain()) {
-                armWait();
-              }
-            } catch {
-              closePipe();
-              try {
-                copier?.cancel(Cr.NS_BINDING_ABORTED);
-              } catch {}
-            }
-          },
-        },
-        0,
-        0,
-        Services.tm.currentThread
-      );
+      try {
+        if (input.available() < CMDLINE_BYTES) {
+          return; // EOF or read error. onStopRequest supplies the status.
+        }
+      } catch {
+        return; // No data. onStopRequest distinguishes EOF from an error.
+      }
+      tooLong = true;
+      try {
+        copier.cancel(Cr.NS_BINDING_ABORTED);
+      } catch {}
+      closePipe();
     };
 
     const observer = {
@@ -231,14 +184,6 @@ function startCommandLineRead(path, pid, timeoutMs) {
         if (settled) {
           return;
         }
-        if (!tooLong && status === 0) {
-          try {
-            drain();
-          } catch (e) {
-            finish(e);
-            return;
-          }
-        }
         if (tooLong) {
           finish(new Error(`the command line of ${pid} is longer than read`));
           return;
@@ -247,13 +192,30 @@ function startCommandLineRead(path, pid, timeoutMs) {
           finish(new Error(`the command line of ${pid} could not be read (${status})`));
           return;
         }
-        const bytes = new Uint8Array(total);
-        let offset = 0;
-        for (const part of chunks) {
-          bytes.set(part, offset);
-          offset += part.length;
+        const input = pipe.inputStream;
+        let size;
+        try {
+          size = input.available();
+        } catch (e) {
+          // A successful copy with no bytes left in the pipe reports EOF here.
+          if (e.result === Cr.NS_BASE_STREAM_CLOSED) {
+            finish(null, new Uint8Array());
+          } else {
+            finish(e);
+          }
+          return;
         }
-        finish(null, bytes);
+        if (size >= CMDLINE_BYTES) {
+          finish(new Error(`the command line of ${pid} is longer than read`));
+          return;
+        }
+        try {
+          const binary = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+          binary.setInputStream(input);
+          finish(null, new Uint8Array(binary.readByteArray(size)));
+        } catch (e) {
+          finish(e);
+        }
       },
     };
 
@@ -261,11 +223,9 @@ function startCommandLineRead(path, pid, timeoutMs) {
       const source = Cc["@mozilla.org/network/file-input-stream;1"].createInstance(Ci.nsIFileInputStream);
       source.init(file(path), -1, -1, Ci.nsIFileInputStream.DEFER_OPEN | Ci.nsIFileInputStream.CLOSE_ON_EOF);
       pipe = Cc["@mozilla.org/pipe;1"].createInstance(Ci.nsIPipe);
-      pipe.init(true, true, CMDLINE_CHUNK_BYTES, CMDLINE_BYTES / CMDLINE_CHUNK_BYTES);
-      binary = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
-      binary.setInputStream(pipe.inputStream);
+      pipe.init(true, true, CMDLINE_BYTES, 1);
       copier = Cc["@mozilla.org/network/async-stream-copier;1"].createInstance(Ci.nsIAsyncStreamCopier);
-      copier.init(source, pipe.outputStream, null, false, true, CMDLINE_CHUNK_BYTES, true, true);
+      copier.init(source, pipe.outputStream, null, false, true, CMDLINE_BYTES, true, true);
       copier.asyncCopy(observer, null);
       started = true;
       timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
@@ -284,7 +244,7 @@ function startCommandLineRead(path, pid, timeoutMs) {
         timeoutMs,
         Ci.nsITimer.TYPE_ONE_SHOT
       );
-      armWait();
+      pipe.inputStream.asyncWait({ onInputStreamReady }, 0, 0, Services.tm.currentThread);
     } catch (e) {
       if (started) {
         timedOut = true;

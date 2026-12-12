@@ -449,6 +449,12 @@ class FakeAsyncStreamCopier {
             return;
           }
           offset += n;
+          held.copied = offset;
+          // Let the reader run between writes, as it can when StreamTrans and the main thread race.
+          if (held.yieldAfterWrite && offset === this.chunkSize && offset < data.length) {
+            queueMicrotask(pump);
+            return;
+          }
         }
         complete(NS_OK);
       };
@@ -763,10 +769,10 @@ const cases = {
   async long_cmdline_over_bound_keeps_process_and_frees_slot() {
     reset();
     addProfile(PROFILE_A, 4242);
-    // 70 KiB command line (> 64 KiB CMDLINE_BYTES), copied in 4 KiB chunks.
+    // A 70 KiB source. No more than 64 KiB should enter the pipe, even if the reader runs early.
     const big = new Uint8Array(70 * 1024);
     big.fill(65); // 'A'
-    addProcess(4242, { cmdlineBytes: big });
+    addProcess(4242, { cmdlineBytes: big, yieldAfterWrite: true });
     addProfile(PROFILE_B, 4243);
     addProcess(4243, { argv: ["/usr/bin/sleep", "999"] });
 
@@ -781,6 +787,7 @@ const cases = {
 
     return {
       longAnswer,
+      bytesCopied: state.processes.get(4242).copied,
       nextAnswer,
       copiesStarted: state.copiesStarted,
       canceledCopies: state.canceledCopies,
