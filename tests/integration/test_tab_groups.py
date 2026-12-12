@@ -194,6 +194,9 @@ class TabGroupsTest(unittest.TestCase):
             )
         finally:
             self.m.set_context("content")
+        # In newer Gecko releases removeTabGroup schedules tab removal and can
+        # resolve its promise before the group leaves the live tab strip.
+        self.assertTrue(harness.wait_until(lambda: self.groups() == [], 10), self.groups())
         self.assertEqual(self.groups(), [])
         closed = "return SessionStore.getClosedTabGroups({ sourceWindow: window }).map(g => [g.id, g.name, g.tabs.length]);"
         # The closed group itself, with both tabs: not any closed group (its entry may still be filling).
