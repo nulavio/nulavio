@@ -1,0 +1,38 @@
+{
+  "version": "162.0-0.1",
+  "date": "2026-12-12",
+  "channel": "alpha",
+  "firefox": "162.0",
+  "pt-BR": {
+    "summary": "Uma atualização de segurança urgente da alpha, com o motor no Firefox 162.0 e as correções de segurança da Mozilla. Traz também o aviso para conexões TLS sem renegociação segura, novidades no visual de Novidades e melhorias em pesquisa, perfis protegidos, tradução de página e agentes de IA.",
+    "new": [
+      "Conexões TLS 1.2 sem renegociação segura passam a aparecer como não seguras na barra de endereços e no painel do site, mantendo a barra visível no modo Imersivo.",
+      "A página Novidades passa a exibir a versão como título principal e o tipo de cada mudança ao lado de cada item."
+    ],
+    "fixed": [
+      "O motor passa ao Firefox 162.0, com as correções de segurança do aviso da Mozilla mfsa2026-136, de gravidade alta.",
+      "No motor, itens de menu de contexto não ficam mais em branco após atualizações, a página não salta mais ao digitar em alguns sites e janelas restauram sua posição no GNOME 51 ou mais novo.",
+      "A nova aba diz claramente para qual site a busca será enviada e só envia a pesquisa para o buscador exibido.",
+      "Os menus de perfil e a página de desbloqueio agora informam por que um perfil ou link retido não pôde ser aberto.",
+      "A opção Sempre abrir aqui substitui a regra existente do site em vez de criar uma regra encoberta.",
+      "Traduzir página envia a página em que o menu foi aberto, e a troca entre tema claro e escuro atualiza páginas suspensas do Shell.",
+      "Perfis protegidos (Vault) e agentes de IA recebem correções de segurança e estabilidade ao montar, travar, encerrar sessões e limpar chaves do chaveiro."
+    ]
+  },
+  "en-US": {
+    "summary": "An urgent security update of the alpha, with the engine on Firefox 162.0 and Mozilla's security fixes. It also adds warnings for TLS connections without secure renegotiation, an updated What's new layout, and fixes in search, protected profiles, page translation and AI agents.",
+    "new": [
+      "TLS 1.2 connections without secure renegotiation are now shown as not secure in the address bar and site panel, keeping the toolbar visible in Immersive mode.",
+      "The What's new page now displays the version as its main headline with each item's kind beside it."
+    ],
+    "fixed": [
+      "The engine moves to Firefox 162.0, with the security fixes of Mozilla's advisory mfsa2026-136, of high severity.",
+      "In the engine, context menu items no longer appear blank after updates, pages stop jumping while typing on affected sites and windows restore their saved position on GNOME 51 and later.",
+      "The new tab clearly states which host searches go to and sends the search only to the displayed search engine.",
+      "The profile menus and the unlock page now explain why a profile or held link could not be opened.",
+      "Always open here replaces the site's existing routing rule instead of adding a shadowed one.",
+      "Translate page translates the page the menu was opened on, and switching between light and dark themes wakes suspended Shell pages.",
+      "Protected profiles (Vault) and AI agents include reliability and safety fixes for mounting, locking, session shutdown and keyring cleanup."
+    ]
+  }
+}
