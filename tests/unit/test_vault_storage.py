@@ -11184,8 +11184,15 @@ class MigrationUnderLockTest(unittest.TestCase):
         self.addCleanup(vault.lock)
         vault.add_password("test-passphrase-for-migration-check")
 
+        def running_pid(*, strict):
+            # A separate open must still contend with the migration lock at the instant of the check.
+            lock = prof_dir.with_name(prof_dir.name + ".migrating.lock")
+            with lock.open("rb") as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return 4242
+
         with (
-            mock.patch.object(profile.Profile, "running_pid", return_value=4242) as check_pid,
+            mock.patch.object(profile.Profile, "running_pid", side_effect=running_pid) as check_pid,
             self.assertRaises(profile.ProfileInUse) as ctx,
         ):
             storage.encrypt_existing(prof_dir, vault)
