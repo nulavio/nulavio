@@ -1,0 +1,623 @@
+Subject: [PATCH] profiles: coordinate profile locking with Vault migration lock
+
+Every profile launch path (chooser, Shell profile menus, switching, routing,
+launcher, and direct engine starts) acquires the profile lock through
+nsToolkitProfileLock::Init(). Before this patch, the engine did not take
+<profile>.migrating.lock or check <profile>.plaintext-migrating, so a Vault
+protection (storage.encrypt_existing) or interrupted-protection undo
+(storage.recover_interrupted) could race with a starting engine, or an engine
+could open a profile being moved or left with unsettled staging (#1037).
+
+With this patch (maintainer option A on #1037):
+- NulavioMigrationLock acquires <profile>.migrating.lock with the same
+  flock + (st_dev, st_ino) verification protocol as storage._migration_lock
+  (O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0600,
+  unlink while still holding flock before close) and refuses if
+  <profile>.plaintext-migrating exists (via lstat, including dangling
+  symlinks) or cannot be read.
+- nsToolkitProfileLock::Init holds MigrationLockGuard across the entire
+  nsProfileLock::Lock call (both .parentlock fcntl and the lock symlink),
+  so once the engine releases <profile>.migrating.lock it already holds the
+  profile lock that Profile.running_pid(strict=True) reads. Non-profile
+  callers of nsProfileLock (nsRemoteService startup lock in /tmp,
+  nsUpdateMutex, BackgroundTasks) are untouched.
+- EnsureDirExists checks CanCreateProfileDir before creating a missing
+  --profile directory so an engine start never recreates a folder just
+  renamed to .plaintext-migrating.
+- LockProfile and XRE_mainStartup release gStartupLock, report the refusal on
+  stderr, and exit non-zero without calling ProfileLockedDialog or writing
+  Telemetry.FailedProfileLocks.txt into the profile directory.
+- When the parent directory itself is non-writable (EACCES/EPERM/EROFS) and
+  neither .migrating.lock nor .plaintext-migrating exists, locking a writable
+  profile directory is still allowed (no same-user Vault migration can run in
+  a non-writable parent). No mount source or mount ID is read.
+
+Owner: Nulavio maintainers
+Upstream: not applicable (Nulavio Vault migration lock coordination).
+---
+diff --git a/toolkit/profile/NulavioMigrationLock.cpp b/toolkit/profile/NulavioMigrationLock.cpp
+new file mode 100644
+index 0000000..5325b07
+--- /dev/null
++++ b/toolkit/profile/NulavioMigrationLock.cpp
+@@ -0,0 +1,384 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "NulavioMigrationLock.h"
++
++#ifndef NULAVIO_MIGRATION_LOCK_STANDALONE
++#  include "nsIFile.h"
++#  include "nsString.h"
++#endif
++
++#if defined(XP_UNIX)
++#  include <errno.h>
++#  include <fcntl.h>
++#  include <stdlib.h>
++#  include <sys/file.h>
++#  include <sys/stat.h>
++#  include <unistd.h>
++#endif
++
++namespace mozilla::nulavio {
++
++#if defined(XP_UNIX)
++
++namespace {
++
++// Must match launcher/nulavio_launcher/vault/storage.py verbatim.
++constexpr const char kMigrationLockSuffix[] = ".migrating.lock";
++constexpr const char kStagingSuffix[] = ".plaintext-migrating";
++constexpr int kMaxInodeRetries = 64;
++
++enum class StagingStatus : uint8_t {
++  Absent,
++  Present,
++  Unreadable,
++};
++
++struct SiblingPaths {
++  std::string parentDir;
++  std::string lockPath;
++  std::string stagingPath;
++  // Populated only when aProfilePath itself is a symlink whose raw parent+leaf
++  // staging path differs from the canonical target's staging path.
++  std::string rawStagingPath;
++};
++
++bool ResolveRealPath(const std::string& aPath, std::string& aOut, int& aErr) {
++  char* resolved = realpath(aPath.c_str(), nullptr);
++  if (!resolved) {
++    aErr = errno;
++    return false;
++  }
++  aOut.assign(resolved);
++  free(resolved);
++  return true;
++}
++
++bool SplitParentAndLeaf(const std::string& aPath, std::string& aParent,
++                        std::string& aLeaf) {
++  std::string trimmed(aPath);
++  while (trimmed.size() > 1 && trimmed.back() == '/') {
++    trimmed.pop_back();
++  }
++  if (trimmed.empty() || trimmed == "/") {
++    return false;
++  }
++  const size_t slash = trimmed.rfind('/');
++  if (slash == std::string::npos) {
++    aParent = ".";
++    aLeaf = trimmed;
++  } else {
++    aParent = (slash == 0) ? "/" : trimmed.substr(0, slash);
++    aLeaf = trimmed.substr(slash + 1);
++  }
++  if (aLeaf.empty() || aLeaf == "." || aLeaf == "..") {
++    return false;
++  }
++  return true;
++}
++
++std::string JoinPath(const std::string& aParent, const std::string& aLeaf) {
++  if (aParent == "/") {
++    return "/" + aLeaf;
++  }
++  return aParent + "/" + aLeaf;
++}
++
++bool BuildSiblingPaths(const char* aProfilePath, SiblingPaths& aOut,
++                       int* aParentErr = nullptr) {
++  if (!aProfilePath || !*aProfilePath) {
++    return false;
++  }
++  std::string input(aProfilePath);
++  std::string resolved;
++  int err = 0;
++  if (ResolveRealPath(input, resolved, err)) {
++    std::string parent;
++    std::string leaf;
++    if (!SplitParentAndLeaf(resolved, parent, leaf)) {
++      return false;
++    }
++    const std::string base = JoinPath(parent, leaf);
++    aOut.parentDir = parent;
++    aOut.lockPath = base + kMigrationLockSuffix;
++    aOut.stagingPath = base + kStagingSuffix;
++
++    std::string rawParent;
++    std::string rawLeaf;
++    if (SplitParentAndLeaf(input, rawParent, rawLeaf)) {
++      std::string resolvedRawParent;
++      int rawErr = 0;
++      if (ResolveRealPath(rawParent, resolvedRawParent, rawErr)) {
++        const std::string rawBase = JoinPath(resolvedRawParent, rawLeaf);
++        const std::string rawStaging = rawBase + kStagingSuffix;
++        if (rawStaging != aOut.stagingPath) {
++          aOut.rawStagingPath = rawStaging;
++        }
++      }
++    }
++    return true;
++  }
++
++  // Only fall back to parent+leaf when the profile path itself is absent
++  // (e.g., just renamed to .plaintext-migrating or not yet created).
++  if (err != ENOENT) {
++    return false;
++  }
++
++  std::string rawParent;
++  std::string rawLeaf;
++  if (!SplitParentAndLeaf(input, rawParent, rawLeaf)) {
++    return false;
++  }
++  std::string resolvedParent;
++  int parentErr = 0;
++  if (!ResolveRealPath(rawParent, resolvedParent, parentErr)) {
++    if (aParentErr) {
++      *aParentErr = parentErr;
++    }
++    return false;
++  }
++  const std::string base = JoinPath(resolvedParent, rawLeaf);
++  aOut.parentDir = resolvedParent;
++  aOut.lockPath = base + kMigrationLockSuffix;
++  aOut.stagingPath = base + kStagingSuffix;
++  return true;
++}
++
++StagingStatus CheckStagingPath(const std::string& aStagingPath) {
++  struct stat st;
++  if (lstat(aStagingPath.c_str(), &st) == 0) {
++    // Any entry (dir, file, symlink including dangling, mountpoint) is staged.
++    return StagingStatus::Present;
++  }
++  if (errno == ENOENT) {
++    return StagingStatus::Absent;
++  }
++  return StagingStatus::Unreadable;
++}
++
++StagingStatus CheckAllStagingAbsent(const SiblingPaths& aPaths) {
++  StagingStatus st = CheckStagingPath(aPaths.stagingPath);
++  if (st != StagingStatus::Absent) {
++    return st;
++  }
++  if (!aPaths.rawStagingPath.empty()) {
++    return CheckStagingPath(aPaths.rawStagingPath);
++  }
++  return StagingStatus::Absent;
++}
++
++}  // namespace
++
++MigrationLockStatus MigrationLockGuard::AcquirePath(const char* aProfilePath) {
++  Release();
++
++  SiblingPaths paths;
++  if (!BuildSiblingPaths(aProfilePath, paths)) {
++    return MigrationLockStatus::Failed;
++  }
++
++  for (int attempt = 0; attempt < kMaxInodeRetries; ++attempt) {
++    int fd = -1;
++    do {
++      fd = open(paths.lockPath.c_str(),
++                O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK |
++                    O_NOCTTY,
++                0600);
++    } while (fd < 0 && errno == EINTR);
++
++    if (fd < 0) {
++      const int openErr = errno;
++      if (openErr == EACCES || openErr == EPERM || openErr == EROFS) {
++        const StagingStatus st = CheckAllStagingAbsent(paths);
++        if (st == StagingStatus::Present) {
++          return MigrationLockStatus::Staged;
++        }
++        if (st != StagingStatus::Absent) {
++          return MigrationLockStatus::Failed;
++        }
++        struct stat lockSt;
++        if (lstat(paths.lockPath.c_str(), &lockSt) == 0 || errno != ENOENT) {
++          return MigrationLockStatus::Failed;
++        }
++        if (access(paths.parentDir.c_str(), W_OK) != 0 &&
++            (errno == EACCES || errno == EPERM || errno == EROFS)) {
++          // Non-writable parent directory with neither .migrating.lock nor
++          // .plaintext-migrating present: no same-user Vault migration or
++          // rename can run here, so allow locking a writable profile dir.
++          return MigrationLockStatus::Acquired;
++        }
++      }
++      return MigrationLockStatus::Failed;
++    }
++
++    struct stat held;
++    if (fstat(fd, &held) != 0 || !S_ISREG(held.st_mode) ||
++        held.st_uid != geteuid()) {
++      (void)close(fd);
++      return MigrationLockStatus::Failed;
++    }
++
++    int lockRc = -1;
++    do {
++      lockRc = flock(fd, LOCK_EX | LOCK_NB);
++    } while (lockRc != 0 && errno == EINTR);
++
++    if (lockRc != 0) {
++      const int lockErr = errno;
++      (void)close(fd);
++      if (lockErr == EWOULDBLOCK || lockErr == EAGAIN) {
++        return MigrationLockStatus::Busy;
++      }
++      return MigrationLockStatus::Failed;
++    }
++
++    struct stat named;
++    if (lstat(paths.lockPath.c_str(), &named) == 0) {
++      if (S_ISREG(named.st_mode) && named.st_dev == held.st_dev &&
++          named.st_ino == held.st_ino) {
++        mFd = fd;
++        mLockPath = paths.lockPath;
++        mOwnsLock = true;
++
++        const StagingStatus st = CheckAllStagingAbsent(paths);
++        if (st == StagingStatus::Present) {
++          Release();
++          return MigrationLockStatus::Staged;
++        }
++        if (st != StagingStatus::Absent) {
++          Release();
++          return MigrationLockStatus::Failed;
++        }
++        return MigrationLockStatus::Acquired;
++      }
++      // Lock file was unlinked and replaced while we acquired flock: close
++      // our stale fd (never unlink the replacement) and retry.
++      (void)close(fd);
++      continue;
++    }
++
++    const int statErr = errno;
++    (void)close(fd);
++    if (statErr == ENOENT) {
++      // Unlinked by the previous holder before we took flock: retry.
++      continue;
++    }
++    return MigrationLockStatus::Failed;
++  }
++
++  return MigrationLockStatus::Busy;
++}
++
++void MigrationLockGuard::Release() {
++  if (mFd < 0) {
++    return;
++  }
++  if (mOwnsLock && !mLockPath.empty()) {
++    // Unlink while the flock is still held, never after: matches
++    // launcher/nulavio_launcher/vault/storage.py _release() (#434, #1471).
++    (void)unlink(mLockPath.c_str());
++  }
++  // Always close the descriptor even if unlink failed so the flock never leaks.
++  (void)close(mFd);
++  mFd = -1;
++  mOwnsLock = false;
++  mLockPath.clear();
++}
++
++MigrationLockStatus CheckCanCreateProfileDirPath(const char* aProfilePath) {
++  SiblingPaths paths;
++  int parentErr = 0;
++  if (!BuildSiblingPaths(aProfilePath, paths, &parentErr)) {
++    // If the parent directory itself does not exist yet (e.g., --profile
++    // pointing inside a new directory tree), neither staging nor a migration
++    // lock can exist there.
++    if (parentErr == ENOENT || parentErr == ENOTDIR) {
++      return MigrationLockStatus::Acquired;
++    }
++    return MigrationLockStatus::Failed;
++  }
++
++  const StagingStatus st = CheckAllStagingAbsent(paths);
++  if (st == StagingStatus::Present) {
++    return MigrationLockStatus::Staged;
++  }
++  if (st != StagingStatus::Absent) {
++    return MigrationLockStatus::Failed;
++  }
++
++  struct stat lockSt;
++  if (lstat(paths.lockPath.c_str(), &lockSt) == 0) {
++    // A migration lock file exists: acquire and release it to confirm it is
++    // not held by an active protection/undo, not unsafe, and no staging
++    // appeared concurrently.
++    MigrationLockGuard guard;
++    return guard.AcquirePath(aProfilePath);
++  }
++  if (errno != ENOENT) {
++    return MigrationLockStatus::Failed;
++  }
++  return MigrationLockStatus::Acquired;
++}
++
++#else
++
++MigrationLockStatus MigrationLockGuard::AcquirePath(const char*) {
++  return MigrationLockStatus::Acquired;
++}
++
++void MigrationLockGuard::Release() {}
++
++MigrationLockStatus CheckCanCreateProfileDirPath(const char*) {
++  return MigrationLockStatus::Acquired;
++}
++
++#endif  // XP_UNIX
++
++#ifndef NULAVIO_MIGRATION_LOCK_STANDALONE
++
++namespace {
++
++nsresult StatusToNsResult(MigrationLockStatus aStatus) {
++  switch (aStatus) {
++    case MigrationLockStatus::Acquired:
++      return NS_OK;
++    case MigrationLockStatus::Busy:
++      return NS_ERROR_FILE_IS_LOCKED;
++    case MigrationLockStatus::Staged:
++    case MigrationLockStatus::Failed:
++      return NS_ERROR_FILE_CORRUPTED;
++  }
++  return NS_ERROR_FILE_CORRUPTED;
++}
++
++}  // namespace
++
++nsresult MigrationLockGuard::Acquire(nsIFile* aProfileDir) {
++  if (!aProfileDir) {
++    return NS_ERROR_INVALID_ARG;
++  }
++  nsAutoCString nativePath;
++  nsresult rv = aProfileDir->GetNativePath(nativePath);
++  if (NS_FAILED(rv)) {
++    return rv;
++  }
++  return StatusToNsResult(AcquirePath(nativePath.get()));
++}
++
++nsresult CanCreateProfileDir(nsIFile* aProfileDir) {
++  if (!aProfileDir) {
++    return NS_ERROR_INVALID_ARG;
++  }
++  nsAutoCString nativePath;
++  nsresult rv = aProfileDir->GetNativePath(nativePath);
++  if (NS_FAILED(rv)) {
++    return rv;
++  }
++  return StatusToNsResult(CheckCanCreateProfileDirPath(nativePath.get()));
++}
++
++#endif  // NULAVIO_MIGRATION_LOCK_STANDALONE
++
++}  // namespace mozilla::nulavio
+diff --git a/toolkit/profile/NulavioMigrationLock.h b/toolkit/profile/NulavioMigrationLock.h
+new file mode 100644
+index 0000000..a55de17
+--- /dev/null
++++ b/toolkit/profile/NulavioMigrationLock.h
+@@ -0,0 +1,69 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef mozilla_nulavio_NulavioMigrationLock_h
++#define mozilla_nulavio_NulavioMigrationLock_h
++
++#include <cstdint>
++#include <string>
++
++#ifndef NULAVIO_MIGRATION_LOCK_STANDALONE
++#  include "nscore.h"
++class nsIFile;
++#endif
++
++// Nulavio (#1037): coordinate profile locking with Vault protection and undo
++// through the shared <profile>.migrating.lock file (flock + inode verification
++// protocol matching launcher/nulavio_launcher/vault/storage.py). Held across
++// nsProfileLock::Lock so the engine owns .parentlock and the lock symlink
++// before releasing it, and refusing to open or recreate a profile while
++// protection/undo runs or <profile>.plaintext-migrating is present.
++namespace mozilla::nulavio {
++
++enum class MigrationLockStatus : uint8_t {
++  Acquired,
++  Busy,
++  Staged,
++  Failed,
++};
++
++class MigrationLockGuard final {
++ public:
++  MigrationLockGuard() = default;
++  ~MigrationLockGuard() { Release(); }
++
++  MigrationLockGuard(const MigrationLockGuard&) = delete;
++  MigrationLockGuard& operator=(const MigrationLockGuard&) = delete;
++
++  // Pure POSIX core: acquires <profile>.migrating.lock (non-blocking flock +
++  // st_dev/st_ino verification) and confirms <profile>.plaintext-migrating is
++  // absent. Holds the lock until Release() or destruction.
++  MigrationLockStatus AcquirePath(const char* aProfilePath);
++
++  void Release();
++
++  bool HoldsLockFile() const { return mFd >= 0 && mOwnsLock; }
++
++#ifndef NULAVIO_MIGRATION_LOCK_STANDALONE
++  nsresult Acquire(nsIFile* aProfileDir);
++#endif
++
++ private:
++  int mFd = -1;
++  bool mOwnsLock = false;
++  std::string mLockPath;
++};
++
++// Before creating a missing profile directory (e.g. --profile <path>), refuse
++// when <profile>.plaintext-migrating exists or <profile>.migrating.lock is
++// active/unsafe so an engine start never recreates a moved profile folder.
++MigrationLockStatus CheckCanCreateProfileDirPath(const char* aProfilePath);
++
++#ifndef NULAVIO_MIGRATION_LOCK_STANDALONE
++nsresult CanCreateProfileDir(nsIFile* aProfileDir);
++#endif
++
++}  // namespace mozilla::nulavio
++
++#endif  // mozilla_nulavio_NulavioMigrationLock_h
+diff --git a/toolkit/profile/moz.build b/toolkit/profile/moz.build
+index db7baf6..bec8c79 100644
+--- a/toolkit/profile/moz.build
++++ b/toolkit/profile/moz.build
+@@ -35,8 +35,13 @@ UNIFIED_SOURCES += [
+     "nsToolkitProfileService.cpp",
+ ]
+ 
++SOURCES += [
++    "NulavioMigrationLock.cpp",
++]
++
+ SOURCE_HEADERS += [
+     "nsToolkitProfileService.h",
++    "NulavioMigrationLock.h",
+ ]
+ 
+ if CONFIG["OS_ARCH"] == "Darwin" and CONFIG["NIGHTLY_BUILD"]:
+diff --git a/toolkit/profile/nsToolkitProfileService.cpp b/toolkit/profile/nsToolkitProfileService.cpp
+index 4f38180..778248d 100644
+--- a/toolkit/profile/nsToolkitProfileService.cpp
++++ b/toolkit/profile/nsToolkitProfileService.cpp
+@@ -15,6 +15,7 @@
+ #include "nsCRTGlue.h"
+ #include "nsNetUtil.h"
+ #include "nsProfileLock.h"
++#include "NulavioMigrationLock.h"
+ #include "nsStringFwd.h"
+ 
+ #include <cstdio>
+@@ -607,6 +608,16 @@ nsresult nsToolkitProfileLock::Init(nsIFile* aDirectory,
+                                     nsIFile* aLocalDirectory,
+                                     nsIProfileUnlocker** aUnlocker) {
+   nsresult rv;
++#ifdef XP_UNIX
++  // Nulavio (#1037): coordinate with Vault protection and undo through
++  // <profile>.migrating.lock until the profile lock (.parentlock and lock
++  // symlink) is held, and refuse while <profile>.plaintext-migrating exists.
++  mozilla::nulavio::MigrationLockGuard migrationLock;
++  rv = migrationLock.Acquire(aDirectory);
++  if (NS_FAILED(rv)) {
++    return rv;
++  }
++#endif
+ 
+   rv = mLock.Lock(aDirectory, aUnlocker);
+ 
+@@ -1530,6 +1541,12 @@ nsresult EnsureDirExists(nsIFile* aPath) {
+   if (rv != NS_ERROR_FILE_NOT_FOUND) {
+     return rv;
+   }
++#ifdef XP_UNIX
++  rv = mozilla::nulavio::CanCreateProfileDir(aPath);
++  if (NS_FAILED(rv)) {
++    return rv;
++  }
++#endif
+   return aPath->Create(nsIFile::DIRECTORY_TYPE, 0700);
+ }
+ 
+@@ -1691,6 +1708,9 @@ nsresult nsToolkitProfileService::SelectStartupProfile(
+     // Make sure that the profile path exists and it's a directory.
+     rv = EnsureDirExists(lf);
+     if (NS_FAILED(rv)) {
++      if (rv == NS_ERROR_FILE_IS_LOCKED || rv == NS_ERROR_FILE_CORRUPTED) {
++        return rv;
++      }
+       PR_fprintf(PR_STDERR,
+                  "Error: argument --profile requires a path to a directory\n");
+       return NS_ERROR_FAILURE;
+diff --git a/toolkit/xre/nsAppRunner.cpp b/toolkit/xre/nsAppRunner.cpp
+index acd570a..5de9a5b 100644
+--- a/toolkit/xre/nsAppRunner.cpp
++++ b/toolkit/xre/nsAppRunner.cpp
+@@ -3241,10 +3241,26 @@ static nsresult LockProfile(nsINativeAppSupport* aNative, nsIFile* aRootDir,
+       StartupTimeline::Record(StartupTimeline::AFTER_PROFILE_LOCKED);
+       return NS_OK;
+     }
++    if (rv == NS_ERROR_FILE_CORRUPTED) {
++      break;
++    }
+     PR_Sleep(kLockRetrySleepMS);
+   } while (TimeStamp::Now() - start <
+            TimeDuration::FromSeconds(kLockRetrySeconds));
+ 
++  if (rv == NS_ERROR_FILE_IS_LOCKED || rv == NS_ERROR_FILE_CORRUPTED) {
++#if defined(MOZ_HAS_REMOTE)
++    gStartupLock = nullptr;
++#endif
++    Output(true,
++           rv == NS_ERROR_FILE_IS_LOCKED
++               ? "Nulavio: profile protection or recovery is in progress; "
++                 "refusing to open it.\n"
++               : "Nulavio: profile has an unsettled or unreadable protection "
++                 "state; refusing to open it.\n");
++    return rv;
++  }
++
+   return ProfileLockedDialog(aRootDir, aLocalDir, unlocker, aNative, aResult);
+ }
+ 
+@@ -5717,6 +5733,19 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
+     return 0;
+   }
+ 
++  if (rv == NS_ERROR_FILE_IS_LOCKED || rv == NS_ERROR_FILE_CORRUPTED) {
++#if defined(MOZ_HAS_REMOTE)
++    gStartupLock = nullptr;
++#endif
++    Output(true,
++           rv == NS_ERROR_FILE_IS_LOCKED
++               ? "Nulavio: profile protection or recovery is in progress; "
++                 "refusing to open it.\n"
++               : "Nulavio: profile has an unsettled or unreadable protection "
++                 "state; refusing to open it.\n");
++    return 1;
++  }
++
+   if (NS_FAILED(rv)) {
+     // We failed to choose or create profile - notify user and quit
+     ProfileMissingDialog(mNativeApp);
