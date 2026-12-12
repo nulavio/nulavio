@@ -37,6 +37,7 @@ import java.util.function.Consumer;
 import javax.crypto.Cipher;
 import net.nulavio.nv1.Json;
 import net.nulavio.nv1.Link;
+import net.nulavio.nv1.Nv1;
 import net.nulavio.nv1.Phone;
 import net.nulavio.nv1.PhoneRejected;
 import net.nulavio.nv1.Secrets;
@@ -281,7 +282,7 @@ public final class MainActivity extends Activity {
             showProblem(scannedCodeProblem(e));
             return;
         }
-        long deadline = ((Long) qr.get("e")) * 1000;
+        long deadline = Nv1.deadlineMillis((Long) qr.get("e"));
         showWorking(getString(R.string.waiting_for_computer));
         io.execute(() -> {
             try {
@@ -371,8 +372,8 @@ public final class MainActivity extends Activity {
         }
         String profile = String.valueOf(request.get("profile_name"));
         String computer = String.valueOf(request.get("desktop_name"));
-        long expiresAt = ((Long) request.get("expiry")) * 1000;
-        long deadline = expiresAt + SKEW_MILLIS;
+        long expiresAt = Nv1.deadlineMillis((Long) request.get("expiry"));
+        long deadline = expiresAt > Long.MAX_VALUE - SKEW_MILLIS ? Long.MAX_VALUE : expiresAt + SKEW_MILLIS;
         // Listen now, so the computer can show that the phone has the request while the user decides.
         CompletableFuture<Link.Channel> connected = CompletableFuture.supplyAsync(() -> {
             try {
@@ -574,7 +575,7 @@ public final class MainActivity extends Activity {
     }
 
     private static int remaining(long deadlineMillis) {
-        return (int) Math.max(1, deadlineMillis - System.currentTimeMillis());
+        return Nv1.remainingMillis(deadlineMillis, System.currentTimeMillis());
     }
 
     private int dp(int value) {
