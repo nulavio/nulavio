@@ -248,6 +248,49 @@ class LockedGroupProfileTest(unittest.TestCase):
                 " if (tab.linkedBrowser.currentURI.spec.includes('/vault/unlock.html')) { gBrowser.removeTab(tab); } }"
             )
 
+    def test_direct_start_observes_the_migration_lock(self):
+        """A direct --profile launch goes through patch 0017 even without the chooser or launcher (#1037)."""
+        folder = self.session.tmp / "direct"
+        folder.mkdir(mode=0o700)
+        staging = folder.with_name("direct.plaintext-migrating")
+        marker = folder / "kept.txt"
+        marker.write_text("keep")
+        image = self.session.tmp / "direct.png"
+
+        def launch():
+            # --screenshot makes a successful direct start exit by itself.
+            return self.session._run("--no-remote", "--profile", str(folder), "--screenshot", str(image), "about:blank")
+
+        def refused(reason):
+            done = launch()
+            self.assertNotEqual(done.returncode, 0, done.stderr)
+            self.assertIn(reason, done.stderr)
+            self.assertFalse(image.exists())
+
+        # A development package can still have the older engine. The from-tree build must carry patch 0017.
+        if harness.built_from_this_tree():
+            active = "Nulavio: profile protection or recovery is in progress"
+            fd = storage._migration_lock(folder, wait=False)
+            self.assertIsNotNone(fd)
+            try:
+                refused(active)
+                self.assertEqual(list(folder.iterdir()), [marker])
+                folder.rename(staging)
+                refused(active)
+                self.assertFalse(folder.exists())
+            finally:
+                storage._release(folder, fd)
+            refused("Nulavio: profile has an unsettled or unreadable protection state")
+            self.assertFalse(folder.exists())
+            self.assertEqual(list(staging.iterdir()), [staging / marker.name])
+            self.assertEqual((staging / marker.name).read_text(), "keep")
+            staging.rename(folder)
+
+        done = launch()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertGreater(image.stat().st_size, 0)
+        self.assertEqual(marker.read_text(), "keep")
+
     def test_engine_profile_menus_still_start_a_profile_without_a_password(self):
         """The lock check in front of launchInstance lets every other profile start as the engine meant."""
         plain = self.call("return P.create({templateId: 'banking', name: 'Livre'});")["ok"]
