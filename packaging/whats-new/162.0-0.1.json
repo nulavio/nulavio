@@ -11,11 +11,11 @@
     ],
     "fixed": [
       "O motor passa ao Firefox 162.0, com as correções de segurança do aviso da Mozilla mfsa2026-136, de gravidade alta.",
-      "No motor, itens de menu de contexto não ficam mais em branco após atualizações, a página não salta mais ao digitar em alguns sites e janelas restauram sua posição no GNOME 51 ou mais novo.",
+      "Os menus de contexto voltam a mostrar os nomes das opções após atualizações. Em alguns sites, a página deixou de saltar durante a digitação. No GNOME 51 ou posterior, as janelas voltam à posição salva ao restaurar a sessão anterior.",
       "A nova aba diz claramente para qual site a busca será enviada e só envia a pesquisa para o buscador exibido.",
       "Os menus de perfil e a página de desbloqueio agora informam por que um perfil ou link retido não pôde ser aberto.",
       "A opção Sempre abrir aqui substitui a regra existente do site em vez de criar uma regra encoberta.",
-      "Traduzir página envia a página em que o menu foi aberto, e a troca entre tema claro e escuro atualiza páginas suspensas do Shell.",
+      "A opção Traduzir página só envia o endereço da página em que você abriu o menu. Ao alternar entre os temas claro e escuro, o ícone de perfil na barra de ferramentas acompanha o novo tema.",
       "Perfis protegidos (Vault) e agentes de IA recebem correções de segurança e estabilidade ao montar, travar, encerrar sessões e limpar chaves do chaveiro."
     ]
   },
@@ -27,11 +27,11 @@
     ],
     "fixed": [
       "The engine moves to Firefox 162.0, with the security fixes of Mozilla's advisory mfsa2026-136, of high severity.",
-      "In the engine, context menu items no longer appear blank after updates, pages stop jumping while typing on affected sites and windows restore their saved position on GNOME 51 and later.",
+      "Context menus show their labels after updates. Pages no longer jump while you type on affected sites. On GNOME 51 and later, windows return to their saved positions when you restore the previous session.",
       "The new tab clearly states which host searches go to and sends the search only to the displayed search engine.",
       "The profile menus and the unlock page now explain why a profile or held link could not be opened.",
       "Always open here replaces the site's existing routing rule instead of adding a shadowed one.",
-      "Translate page translates the page the menu was opened on, and switching between light and dark themes wakes suspended Shell pages.",
+      "Translate page sends only the address of the page where you opened the menu. The profile icon in the toolbar now updates when you switch between light and dark themes.",
       "Protected profiles (Vault) and AI agents include reliability and safety fixes for mounting, locking, session shutdown and keyring cleanup."
     ]
   }
