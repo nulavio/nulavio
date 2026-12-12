@@ -1476,7 +1476,12 @@ def _release(path: Path, fd: int) -> None:
     try:
         path.with_name(path.name + ".migrating.lock").unlink(missing_ok=True)
     finally:
-        os.close(fd)
+        # A Bridge child running an older engine may still own a duplicate. Wake waiters on the old inode
+        # after unlink so they can recheck the name, even if that child keeps its copy for the entire session.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _start_migration(path: Path, root: Path) -> bytes:

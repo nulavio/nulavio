@@ -143,7 +143,16 @@ int main(int argc, char** argv) {
         !guard.HoldsLockFile()) {
       return 43;
     }
+    // Simulate Gecko retrying when its own profile lock was briefly busy.
+    guard.KeepForProfileRetry();
+    if (guard.AcquirePath(path) != MigrationLockStatus::Acquired ||
+        !guard.HoldsLockFile()) {
+      return 45;
+    }
     guard.Release();
+    if (getenv("NULAVIO_AI_MIGRATION_FD")) {
+      return 46;
+    }
     // A separate open must still see the Bridge's lock during startup.
     if (guard.AcquirePath(path) != MigrationLockStatus::Busy) {
       return 44;
@@ -299,6 +308,7 @@ class EngineMigrationLockPatchPinTest(unittest.TestCase):
             tps_hunk.index("migrationLock.Acquire(aDirectory)"), tps_hunk.index("rv = mLock.Lock(aDirectory, aUnlocker);")
         )
         self.assertNotIn("migrationLock.Release()", tps_hunk)
+        self.assertIn("if (NS_FAILED(rv)) {\n+    migrationLock.KeepForProfileRetry();", tps_hunk)
         # LockProfile and XRE_mainStartup release gStartupLock and skip ProfileLockedDialog on migration refusal.
         app_hunk = self.patch_text.split("+++ b/toolkit/xre/nsAppRunner.cpp", 1)[1]
         self.assertEqual(app_hunk.count("rv == NS_ERROR_FILE_IS_LOCKED || rv == NS_ERROR_FILE_CORRUPTED"), 2)

@@ -40,10 +40,10 @@ Upstream: not applicable (Nulavio Vault migration lock coordination).
 ---
 diff --git a/toolkit/profile/NulavioMigrationLock.cpp b/toolkit/profile/NulavioMigrationLock.cpp
 new file mode 100644
-index 0000000..91d17d4
+index 0000000..c34b4b1
 --- /dev/null
 +++ b/toolkit/profile/NulavioMigrationLock.cpp
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,434 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -74,6 +74,7 @@ index 0000000..91d17d4
 +// Must match launcher/nulavio_launcher/vault/storage.py verbatim.
 +constexpr const char kMigrationLockSuffix[] = ".migrating.lock";
 +constexpr const char kStagingSuffix[] = ".plaintext-migrating";
++constexpr const char kBridgeFd[] = "NULAVIO_AI_MIGRATION_FD";
 +constexpr int kMaxInodeRetries = 64;
 +
 +enum class StagingStatus : uint8_t {
@@ -220,8 +221,7 @@ index 0000000..91d17d4
 +// stopped. Reuse the same open file description only for this exact sibling.
 +// The caller still takes flock and checks the inode again under the lock.
 +int BridgeLockFd(const std::string& aLockPath) {
-+  constexpr const char* key = "NULAVIO_AI_MIGRATION_FD";
-+  const char* value = getenv(key);
++  const char* value = getenv(kBridgeFd);
 +  if (!value || *value < '0' || *value > '9') {
 +    return -1;
 +  }
@@ -238,8 +238,8 @@ index 0000000..91d17d4
 +      held.st_dev != named.st_dev || held.st_ino != named.st_ino) {
 +    return -1;
 +  }
-+  // Consume the handoff once. Do not pass it to other processes.
-+  if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || unsetenv(key) != 0) {
++  // Retain the descriptor through profile lock retries, never across exec.
++  if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
 +    return -1;
 +  }
 +  return fd;
@@ -354,6 +354,15 @@ index 0000000..91d17d4
 +  return MigrationLockStatus::Busy;
 +}
 +
++void MigrationLockGuard::KeepForProfileRetry() {
++  if (mFd >= 0 && mLockPath.empty()) {
++    // The engine's own profile lock failed. The next guard revalidates
++    // the descriptor against the named file before using it again.
++    mFd = -1;
++    mOwnsLock = false;
++  }
++}
++
 +void MigrationLockGuard::Release() {
 +  if (mFd < 0) {
 +    return;
@@ -362,6 +371,8 @@ index 0000000..91d17d4
 +    // Unlink while the flock is still held, never after: matches
 +    // launcher/nulavio_launcher/vault/storage.py _release() (#434, #1471).
 +    (void)unlink(mLockPath.c_str());
++  } else {
++    (void)unsetenv(kBridgeFd);
 +  }
 +  // Always close the descriptor even if unlink failed so the flock never leaks.
 +  (void)close(mFd);
@@ -410,6 +421,8 @@ index 0000000..91d17d4
 +MigrationLockStatus MigrationLockGuard::AcquirePath(const char*) {
 +  return MigrationLockStatus::Acquired;
 +}
++
++void MigrationLockGuard::KeepForProfileRetry() {}
 +
 +void MigrationLockGuard::Release() {}
 +
@@ -467,10 +480,10 @@ index 0000000..91d17d4
 +}  // namespace mozilla::nulavio
 diff --git a/toolkit/profile/NulavioMigrationLock.h b/toolkit/profile/NulavioMigrationLock.h
 new file mode 100644
-index 0000000..a55de17
+index 0000000..d9d1799
 --- /dev/null
 +++ b/toolkit/profile/NulavioMigrationLock.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,71 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -514,6 +527,8 @@ index 0000000..a55de17
 +  // absent. Holds the lock until Release() or destruction.
 +  MigrationLockStatus AcquirePath(const char* aProfilePath);
 +
++  // Leave a Bridge descriptor in place for LockProfile's next attempt.
++  void KeepForProfileRetry();
 +  void Release();
 +
 +  bool HoldsLockFile() const { return mFd >= 0 && mOwnsLock; }
@@ -559,7 +574,7 @@ index db7baf6..bec8c79 100644
  
  if CONFIG["OS_ARCH"] == "Darwin" and CONFIG["NIGHTLY_BUILD"]:
 diff --git a/toolkit/profile/nsToolkitProfileService.cpp b/toolkit/profile/nsToolkitProfileService.cpp
-index 4f38180..778248d 100644
+index 4f38180..bbfbc76 100644
 --- a/toolkit/profile/nsToolkitProfileService.cpp
 +++ b/toolkit/profile/nsToolkitProfileService.cpp
 @@ -15,6 +15,7 @@
@@ -570,7 +585,7 @@ index 4f38180..778248d 100644
  #include "nsStringFwd.h"
  
  #include <cstdio>
-@@ -607,6 +608,16 @@ nsresult nsToolkitProfileLock::Init(nsIFile* aDirectory,
+@@ -607,6 +608,21 @@ nsresult nsToolkitProfileLock::Init(nsIFile* aDirectory,
                                      nsIFile* aLocalDirectory,
                                      nsIProfileUnlocker** aUnlocker) {
    nsresult rv;
@@ -586,8 +601,13 @@ index 4f38180..778248d 100644
 +#endif
  
    rv = mLock.Lock(aDirectory, aUnlocker);
++#ifdef XP_UNIX
++  if (NS_FAILED(rv)) {
++    migrationLock.KeepForProfileRetry();
++  }
++#endif
  
-@@ -1530,6 +1541,12 @@ nsresult EnsureDirExists(nsIFile* aPath) {
+@@ -1530,6 +1546,12 @@ nsresult EnsureDirExists(nsIFile* aPath) {
    if (rv != NS_ERROR_FILE_NOT_FOUND) {
      return rv;
    }
@@ -600,7 +620,7 @@ index 4f38180..778248d 100644
    return aPath->Create(nsIFile::DIRECTORY_TYPE, 0700);
  }
  
-@@ -1691,6 +1708,9 @@ nsresult nsToolkitProfileService::SelectStartupProfile(
+@@ -1691,6 +1713,9 @@ nsresult nsToolkitProfileService::SelectStartupProfile(
      // Make sure that the profile path exists and it's a directory.
      rv = EnsureDirExists(lf);
      if (NS_FAILED(rv)) {
