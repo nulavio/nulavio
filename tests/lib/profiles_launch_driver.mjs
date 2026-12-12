@@ -15,6 +15,7 @@
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { makeCmdlineStreamStandIns } from "./cmdline_stream_standin.mjs";
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
@@ -245,8 +246,10 @@ const notificationBox = (bars = state.bars) => ({
     return bar;
   },
 });
+const mainThread = { name: "main" };
 globalThis.Services = {
   prefs: { getBoolPref: () => true, getIntPref: () => 0 },
+  tm: { currentThread: mainThread },
   wm: {
     getMostRecentWindow: type => (type === "navigator:browser" ? state.window : null),
   },
@@ -343,12 +346,34 @@ const ctypes = {
     };
   },
 };
+const cmdlineStreams = makeCmdlineStreamStandIns({
+  mainThread,
+  readBytes: path => {
+    const { held } = proc(path);
+    return new TextEncoder().encode(held.argv.map(arg => `${arg}\0`).join(""));
+  },
+});
 // A name over 255 bytes (NAME_MAX), which lstat refuses (ENAMETOOLONG) before it looks for it, as access(F_OK) does
 // (#1448).
 const tooLong = path => new TextEncoder().encode(path.split("/").pop()).length > 255;
-globalThis.Ci = { nsIFile: {} };
-globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Ci = { nsIFile: {}, ...cmdlineStreams.ci };
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012, ...cmdlineStreams.cr };
 globalThis.Cc = {
+  ...cmdlineStreams.cc,
+  "@mozilla.org/timer;1": {
+    createInstance: () => ({
+      id: null,
+      initWithCallback(cb, ms) {
+        this.id = stand.setTimeout(typeof cb === "function" ? cb : () => cb.notify(this), ms);
+      },
+      cancel() {
+        if (this.id !== null) {
+          stand.clearTimeout(this.id);
+          this.id = null;
+        }
+      },
+    }),
+  },
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
       initWithPath(path) {

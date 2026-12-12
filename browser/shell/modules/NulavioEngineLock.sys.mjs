@@ -37,7 +37,18 @@
    elsewhere is not looked at, and the process is kept for the engine; the launcher looks at it in a thread of its
    own, bounded in time, so it still tells such an engine apart when its server answers. The same goes for the engine
    program itself (#1448): its path is read from /proc/<pid>/exe's text alone (`linkText`), and a fork server's child's
-   title, which starts with that path, is looked up only as that folder is (`engineChild`). */
+   title, which starts with that path, is looked up only as that folder is (`engineChild`).
+
+   Reading /proc/<pid>/cmdline can also wait on a process stuck faulting on a hung mount (#1463): the kernel takes the
+   target process's mmap lock (`mmap_read_lock_killable`) to read its memory. IOUtils runs every task (`read`,
+   `exists`, and the rest of the browser's parent-process I/O) on one global serial task queue (`IOUtils::EventQueue`),
+   so a hung `IOUtils.read` would stall all of `IOUtils`, including the error fallback `IOUtils.exists("/proc/<pid>")`.
+   `commandLine` therefore reads through `nsIFileInputStream` (`DEFER_OPEN`) and `nsIAsyncStreamCopier` on Gecko's
+   `StreamTrans` thread pool (25 threads, off `IOUtils`), bounded to `CMDLINE_TIMEOUT_MS` (2 s), with at most one
+   in-flight or abandoned read at a time. A slow or skipped read throws and falls through to `IOUtils.exists`, keeping
+   any live process for the engine. Limit: if a `StreamTrans` thread is still stuck in the kernel when the browser
+   exits, `nsStreamTransportService` joins its pool at `xpcom-shutdown-threads` until the mount answers or Gecko's
+   shutdown watchdog terminates the process. */
 
 /** The executable names of the engine, as the launcher's ENGINE_NAMES. */
 const ENGINE_NAMES = new Set(["nulavio", "nulavio-bin", "firefox", "firefox-bin"]);
@@ -50,8 +61,227 @@ const SLACK_MS = 2000;
 const STAT_BYTES = 4096;
 const UPTIME_BYTES = 256;
 const CMDLINE_BYTES = 65536;
+/* How long a read of /proc/<pid>/cmdline may wait (#1463): the same 2 s bound as the launcher's LOOK_SECONDS. */
+const CMDLINE_TIMEOUT_MS = 2000;
 /* PF_FORKNOEXEC (include/linux/sched.h), in the flags of /proc/<pid>/stat: forked, and no exec since. */
 const FORKED_NO_EXEC = 0x40;
+
+/* One bounded /proc/<pid>/cmdline read at a time (#1463): concurrent callers wait for an in-flight read within their
+   own 2 s budget, and while a timed-out read has not yet left StreamTrans (`onStopRequest`), no new copy is started. */
+let activeCommandLine = null;
+let abandonedCommandLine = false;
+
+function monotonicNow() {
+  return typeof ChromeUtils?.now === "function" ? ChromeUtils.now() : Date.now();
+}
+
+/** Wait for `promise` to settle for at most `ms`. Returns true if it settled first, false on timeout. */
+function waitWithin(promise, ms) {
+  return new Promise(resolve => {
+    let done = false;
+    const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    const finish = settled => {
+      if (done) {
+        return;
+      }
+      done = true;
+      try {
+        timer.cancel();
+      } catch {}
+      resolve(settled);
+    };
+    timer.initWithCallback(() => finish(false), ms, Ci.nsITimer.TYPE_ONE_SHOT);
+    promise.then(
+      () => finish(true),
+      () => finish(true)
+    );
+  });
+}
+
+/** The copier and the pipe each use a single CMDLINE_BYTES segment. Gecko's nsPipeOutputStream::WriteSegments
+    fills that segment before notifying the reader, unless the source hits EOF or errors first. Leave it in the
+    pipe until onStopRequest: draining it early would make room for another read beyond the limit. On a full
+    pipe, close the input to wake the writer without waiting for the timeout. Only onStopRequest tells us a
+    cancelled copy has left StreamTrans. */
+function startCommandLineRead(path, pid, timeoutMs) {
+  let releaseActive;
+  const inFlight = new Promise(resolve => {
+    releaseActive = resolve;
+  });
+  activeCommandLine = inFlight;
+
+  return new Promise((resolve, reject) => {
+    let tooLong = false;
+    let settled = false;
+    let timedOut = false;
+    let started = false;
+    let pipe = null;
+    let copier = null;
+    let timer = null;
+
+    const release = () => {
+      if (activeCommandLine === inFlight) {
+        activeCommandLine = null;
+        releaseActive();
+      }
+    };
+
+    const closePipe = () => {
+      if (!pipe) {
+        return;
+      }
+      try {
+        pipe.inputStream.asyncWait(null, 0, 0, null);
+      } catch {}
+      try {
+        pipe.inputStream.close();
+      } catch {}
+    };
+
+    const finish = (error, bytes = null) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      try {
+        timer?.cancel();
+      } catch {}
+      closePipe();
+      release();
+      if (error) {
+        reject(error);
+      } else {
+        resolve(bytes);
+      }
+    };
+
+    const onInputStreamReady = input => {
+      if (settled) {
+        return;
+      }
+      try {
+        if (input.available() < CMDLINE_BYTES) {
+          return; // EOF or read error. onStopRequest supplies the status.
+        }
+      } catch {
+        return; // No data. onStopRequest distinguishes EOF from an error.
+      }
+      tooLong = true;
+      try {
+        copier.cancel(Cr.NS_BINDING_ABORTED);
+      } catch {}
+      closePipe();
+    };
+
+    const observer = {
+      onStartRequest() {},
+      onStopRequest(_request, status) {
+        if (timedOut) {
+          // The abandoned copy has left StreamTrans; later reads may start again.
+          abandonedCommandLine = false;
+          return;
+        }
+        if (settled) {
+          return;
+        }
+        if (tooLong) {
+          finish(new Error(`the command line of ${pid} is longer than read`));
+          return;
+        }
+        if (status !== 0) {
+          finish(new Error(`the command line of ${pid} could not be read (${status})`));
+          return;
+        }
+        const input = pipe.inputStream;
+        let size;
+        try {
+          size = input.available();
+        } catch (e) {
+          // A successful copy with no bytes left in the pipe reports EOF here.
+          if (e.result === Cr.NS_BASE_STREAM_CLOSED) {
+            finish(null, new Uint8Array());
+          } else {
+            finish(e);
+          }
+          return;
+        }
+        if (size >= CMDLINE_BYTES) {
+          finish(new Error(`the command line of ${pid} is longer than read`));
+          return;
+        }
+        try {
+          const binary = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+          binary.setInputStream(input);
+          finish(null, new Uint8Array(binary.readByteArray(size)));
+        } catch (e) {
+          finish(e);
+        }
+      },
+    };
+
+    try {
+      const source = Cc["@mozilla.org/network/file-input-stream;1"].createInstance(Ci.nsIFileInputStream);
+      source.init(file(path), -1, -1, Ci.nsIFileInputStream.DEFER_OPEN | Ci.nsIFileInputStream.CLOSE_ON_EOF);
+      pipe = Cc["@mozilla.org/pipe;1"].createInstance(Ci.nsIPipe);
+      pipe.init(true, true, CMDLINE_BYTES, 1);
+      copier = Cc["@mozilla.org/network/async-stream-copier;1"].createInstance(Ci.nsIAsyncStreamCopier);
+      copier.init(source, pipe.outputStream, null, false, true, CMDLINE_BYTES, true, true);
+      copier.asyncCopy(observer, null);
+      started = true;
+      timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+      timer.initWithCallback(
+        () => {
+          if (settled) {
+            return;
+          }
+          timedOut = true;
+          abandonedCommandLine = true;
+          try {
+            copier.cancel(Cr.NS_BINDING_ABORTED);
+          } catch {}
+          finish(new Error(`the command line of ${pid} could not be read in time`));
+        },
+        timeoutMs,
+        Ci.nsITimer.TYPE_ONE_SHOT
+      );
+      pipe.inputStream.asyncWait({ onInputStreamReady }, 0, 0, Services.tm.currentThread);
+    } catch (e) {
+      if (started) {
+        timedOut = true;
+        abandonedCommandLine = true;
+        try {
+          copier?.cancel(Cr.NS_BINDING_ABORTED);
+        } catch {}
+      } else {
+        try {
+          pipe?.outputStream.close();
+        } catch {}
+      }
+      finish(e);
+    }
+  });
+}
+
+async function readCommandLineBytes(pid) {
+  if (abandonedCommandLine) {
+    throw new Error(`the command line of ${pid} was not read while an earlier read is pending`);
+  }
+  const deadline = monotonicNow() + CMDLINE_TIMEOUT_MS;
+  while (activeCommandLine) {
+    const remaining = deadline - monotonicNow();
+    if (remaining <= 0 || !(await waitWithin(activeCommandLine, remaining))) {
+      throw new Error(`the command line of ${pid} could not be read in time`);
+    }
+    if (abandonedCommandLine) {
+      throw new Error(`the command line of ${pid} was not read while an earlier read is pending`);
+    }
+  }
+  const remaining = deadline - monotonicNow();
+  if (remaining <= 0) {
+    throw new Error(`the command line of ${pid} could not be read in time`);
+  }
+  return startCommandLineRead(`/proc/${pid}/cmdline`, pid, remaining);
+}
 
 /** A /proc file's bytes, up to `maxBytes`, as text: what is not UTF-8 (a process's own name) does not stop the read. */
 async function procText(path, maxBytes) {
@@ -85,9 +315,10 @@ async function startTime(fields) {
 
 /** A command line, one string per argument, as /proc/<pid>/cmdline holds it (NUL after each). An argument that is
     not UTF-8 is null: decoded with a stand-in character, it could read as another path (#1074 review). One that fills
-    the bound may have been cut, and throws: what cannot be read keeps the process for the engine. */
+    the bound may have been cut, and throws: what cannot be read (or is not read in time, #1463) keeps the process for
+    the engine. */
 async function commandLine(pid) {
-  const bytes = await IOUtils.read(`/proc/${pid}/cmdline`, { maxBytes: CMDLINE_BYTES });
+  const bytes = await readCommandLineBytes(pid);
   if (bytes.length >= CMDLINE_BYTES) {
     throw new Error(`the command line of ${pid} is longer than read`);
   }

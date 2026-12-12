@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "tests" / "lib"))
 from node_tool import requires_node  # noqa: E402
 
 MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioProfiles.sys.mjs"
+ENGINE_LOCK = ROOT / "browser" / "shell" / "modules" / "NulavioEngineLock.sys.mjs"
 CHOOSER = ROOT / "browser" / "shell" / "chooser" / "chooser.mjs"
 AGENT_NETWORK = ROOT / "browser" / "shell" / "modules" / "NulavioAgentNetwork.sys.mjs"
 ROUTER = ROOT / "browser" / "shell" / "modules" / "NulavioRouter.sys.mjs"
@@ -1686,6 +1687,75 @@ class AgentEngineProfilePagesTest(unittest.TestCase):
         case = self.cases["agent_restore_locked_on"]
         self.assertEqual(case["armed"], "error: browser.backup.restore.enabled is locked to another value")
         self.assertFalse([e for e in case["events"] if e.startswith("write ")])
+
+
+@requires_node
+class EngineLockCommandLineTest(unittest.TestCase):
+    """#1463: bounded /proc/<pid>/cmdline reads in NulavioEngineLock.sys.mjs, off IOUtils' global serial queue."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cases = drive("engine_lock_driver.mjs", ENGINE_LOCK)
+
+    def test_a_hung_command_line_keeps_the_process_and_leaves_ioutils_free(self):
+        """A /proc/<pid>/cmdline read that does not finish within 2 s keeps the process for the engine without touching
+        IOUtils' global serial queue, so the fallback IOUtils.exists("/proc/<pid>") and later IOUtils calls still run."""
+        case = self.cases["hung_cmdline_keeps_process_and_leaves_ioutils_free"]
+        self.assertIsNone(case["beforeBound"], case)
+        self.assertIs(case["result"], True, case)
+        self.assertEqual(case["settledAt"], 2000, case)
+        self.assertIs(case["ioAlive"], True, case)
+        self.assertEqual(case["ioCmdlineReads"], [], case)
+        # Initial existence check + catch-block fallback + explicit post-timeout probe.
+        self.assertEqual(case["ioExistsCount"], 3, case)
+        self.assertEqual((case["copiesStarted"], case["canceledCopies"], case["deferOpenChecked"]), (1, 1, 1), case)
+
+    def test_an_abandoned_read_skips_further_reads_until_it_finishes_then_recovers(self):
+        """While a timed-out read has not yet left StreamTrans (no onStopRequest), later checks start no new copy and
+        fail safe immediately; once onStopRequest arrives, normal reading resumes."""
+        case = self.cases["abandoned_read_skips_later_reads_until_it_finishes_then_recovers"]
+        self.assertIs(case["first"], True, case)
+        self.assertEqual(case["copiesAfterFirst"], 1, case)
+        self.assertIs(case["second"], True, case)
+        self.assertEqual(case["secondAt"], 0, case)
+        self.assertEqual(case["copiesAfterSecond"], 1, case)
+        self.assertIs(case["third"], False, case)
+        self.assertEqual(case["copiesAfterThird"], 1, case)
+        self.assertIs(case["recovered"], False, case)
+        self.assertEqual(case["copiesAfterRecovery"], 2, case)
+        self.assertEqual(case["ioCmdlineReads"], [], case)
+
+    def test_concurrent_reads_serialize_and_share_the_bound_on_a_hang(self):
+        """Concurrent callers do not queue parallel copies: fast reads finish in turn, and when the first hangs the
+        waiting caller keeps the process at the same 2 s deadline without starting a second copy."""
+        fast = self.cases["concurrent_fast_reads_serialize_and_both_resolve"]
+        self.assertEqual(fast["answers"], [False, False], fast)
+        self.assertEqual((fast["copiesStarted"], fast["maxConcurrentCopies"]), (2, 1), fast)
+        self.assertLess(fast["doneAt"], 2000, fast)
+
+        hung = self.cases["concurrent_reads_when_first_hangs_share_bound_and_skip_second_copy"]
+        self.assertEqual(hung["answers"], [True, True], hung)
+        self.assertEqual((hung["doneAt"], hung["copiesStarted"], hung["maxConcurrentCopies"]), (2000, 1, 1), hung)
+
+    def test_slow_within_bound_long_command_line_and_error_fallbacks(self):
+        """A slow read that finishes within 2 s still resolves; a command line over 64 KiB keeps the process and frees
+        the slot; reaped, unreadable and exists-error fallbacks keep or drop as before and free the slot."""
+        slow = self.cases["slow_cmdline_within_bound_still_resolves"]
+        self.assertEqual((slow["settled"], slow["value"], slow["error"]), (True, False, None), slow)
+        self.assertEqual((slow["copiesStarted"], slow["ioCmdlineReads"]), (1, []), slow)
+
+        big = self.cases["long_cmdline_over_bound_keeps_process_and_frees_slot"]
+        self.assertEqual((big["longAnswer"], big["nextAnswer"], big["copiesStarted"]), (True, False, 2), big)
+        self.assertEqual(big["canceledCopies"], 1, big)
+        self.assertEqual(big["bytesCopied"], 65536, big)
+
+        errs = self.cases["errors_and_exists_fallback"]
+        self.assertEqual(
+            (errs["reaped"], errs["unreadable"], errs["existsFailed"], errs["afterErrors"]),
+            (False, True, True, False),
+            errs,
+        )
+        self.assertEqual(errs["copiesStarted"], 4, errs)
 
 
 if __name__ == "__main__":

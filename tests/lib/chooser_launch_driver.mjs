@@ -10,6 +10,7 @@
 //     node tests/lib/chooser_launch_driver.mjs <chooser.mjs>
 
 import { pathToFileURL } from "node:url";
+import { makeCmdlineStreamStandIns } from "./cmdline_stream_standin.mjs";
 
 // files: path -> "folder", "file" or "link" (a link to a folder), and "/proc/<pid>" for a process that is there.
 // targets: a link's path -> what it points to (the engine's lock, "<ip>:+<pid>"). onRead: run once, just after the
@@ -417,12 +418,44 @@ function replaceAfter(path, what) {
     state.lockAges.set(path, replace.age);
   }
 }
-globalThis.Ci = { nsIFile: {}, nsIDialogParamBlock: class {} };
+const mainThread = { name: "main" };
+globalThis.Services = { tm: { currentThread: mainThread } };
+const cmdlineStreams = makeCmdlineStreamStandIns({
+  mainThread,
+  readBytes: path => {
+    const { held } = proc(path);
+    if (held.reaped) {
+      state.files.delete("/proc/4242");
+      state.processes.delete(4242);
+      throw new Error(`no such file: ${path}`);
+    }
+    if (held.cmdline) {
+      return held.cmdline;
+    }
+    return new TextEncoder().encode(held.argv.map(arg => `${arg}\0`).join(""));
+  },
+});
+globalThis.Ci = { nsIFile: {}, nsIDialogParamBlock: class {}, ...cmdlineStreams.ci };
 // A name over 255 bytes (NAME_MAX), which lstat refuses (ENAMETOOLONG) before it looks for it, as access(F_OK) does
 // (#1448).
 const tooLong = path => new TextEncoder().encode(path.split("/").pop()).length > 255;
-globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012 };
+globalThis.Cr = { NS_ERROR_FILE_NAME_TOO_LONG: 0x80520011, NS_ERROR_FILE_NOT_FOUND: 0x80520012, ...cmdlineStreams.cr };
 globalThis.Cc = {
+  ...cmdlineStreams.cc,
+  "@mozilla.org/timer;1": {
+    createInstance: () => ({
+      id: null,
+      initWithCallback(cb, ms) {
+        this.id = setTimeout(typeof cb === "function" ? cb : () => cb.notify(this), ms);
+      },
+      cancel() {
+        if (this.id !== null) {
+          clearTimeout(this.id);
+          this.id = null;
+        }
+      },
+    }),
+  },
   "@mozilla.org/file/local;1": {
     createInstance: () => ({
       initWithPath(path) {
