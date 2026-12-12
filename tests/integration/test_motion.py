@@ -244,7 +244,10 @@ class MotionTest(unittest.TestCase):
         "  for (let i = 0; i < 120 && tab.isConnected; i++) { await frame(); }"
         "  done({vertical: gBrowser.tabContainer.verticalMode, opening, moved, closing, goneAtOnce,"
         "    gone: !tab.isConnected,"
-        "    room: strip.getPropertyValue('--tab-dragover-transition').replace(/\\s+/g, ' ').trim()});"
+        "    room: strip.getPropertyValue('--tab-dragover-transition').replace(/\\s+/g, ' ').trim(),"
+        "    engineMajor: Number.parseInt(Services.appinfo.version, 10),"
+        "    verticalEnter: getComputedStyle(gBrowser.tabContainer).getPropertyValue('--sidebar-motion-duration-enter').trim(),"
+        "    verticalExit: getComputedStyle(gBrowser.tabContainer).getPropertyValue('--sidebar-motion-duration-exit').trim()});"
         "})().catch(e => done({error: String(e)}));"
     )
 
@@ -268,18 +271,29 @@ class MotionTest(unittest.TestCase):
         # The engine follows the system setting live (gReduceMotion); wait until it has.
         self.assertTrue(harness.wait_until(lambda: self.m.chrome("return window.gReduceMotion === arguments[0];", [on]), 10))
 
-    def test_06_in_the_vertical_list_a_tab_opens_and_closes_at_once(self):
-        """The motion map: in the vertical list the engine shows a new tab and removes a closed one at once, and
-        Nulavio adds nothing there (a tab's arrival is proposed and held for a real-desktop measurement, #555). A
-        moved tab does not move either."""
+    def test_06_vertical_tabs_follow_native_motion_and_respect_reduced_motion(self):
+        """The engine's vertical-tab arrival is immediate through 161 and height-animated from 162.
+        Nulavio adds no transition. Reduced motion keeps both versions immediate."""
         try:
             for reduce in (False, True):
                 with self.subTest(reduced=reduce):
                     self.reduced(reduce)
                     got = self.tab_in("lateral")
                     self.assertTrue(got["vertical"])
-                    self.assertEqual((got["opening"], got["moved"], got["closing"]), ([], [], []))
-                    self.assertTrue(got["goneAtOnce"], "closing waited in the vertical list")
+                    self.assertEqual(got["moved"], [])
+                    if reduce or got["engineMajor"] < 162:
+                        self.assertEqual((got["opening"], got["closing"]), ([], []))
+                        self.assertTrue(got["goneAtOnce"], "closing waited in the vertical list")
+                    else:
+                        properties = ["grid-template-rows", "padding-bottom", "padding-top"]
+                        self.assertEqual(sorted(a[2] for a in got["opening"]), properties)
+                        self.assertEqual(sorted(a[2] for a in got["closing"]), properties)
+                        self.assertEqual(got["verticalEnter"], "220ms")
+                        self.assertEqual(got["verticalExit"], "160ms")
+                        self.assertEqual({a[3] for a in got["opening"]}, {220})
+                        self.assertEqual({a[3] for a in got["closing"]}, {160})
+                        self.assertFalse(got["goneAtOnce"], "the engine removes the closing tab before its height transition")
+                        self.assertTrue(got["gone"], "the closing tab never left")
         finally:
             self.m.chrome("Services.prefs.clearUserPref('ui.prefersReducedMotion');")
 
