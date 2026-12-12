@@ -1,52 +1,134 @@
-"""#1490: removing sidebar-button in Immersive preserves vertical tabs (patch 0018),
-and every revealed native toolbar in Immersive paints an opaque theme background.
+"""#1490: removing sidebar-button in Immersive preserves vertical tabs in the Shell
+(no engine patch), and every revealed native toolbar in Immersive paints an opaque
+theme background.
 
 What the window draws and persists across customization, new windows and restarts is
 exercised in tests/integration/test_immersive_toolbar.py against the engine."""
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PATCH_NAME = "0018-sidebar-keep-vertical-tabs-when-removing-button-in-immersive.patch"
-PATCH_PATH = ROOT / "browser" / "patches" / PATCH_NAME
+sys.path.insert(0, str(ROOT / "tests" / "lib"))
+from node_tool import requires_node  # noqa: E402
+
+WINDOW_MODULE = ROOT / "browser" / "shell" / "modules" / "NulavioWindow.sys.mjs"
 WINDOW_BAND_CSS = ROOT / "browser" / "shell" / "shared" / "window-band.css"
 ADR_0009 = ROOT / "docs" / "adr" / "0009-immersive-layout.md"
 
 
-def added_lines(patch_text: str) -> str:
-    return "\n".join(line[1:] for line in patch_text.splitlines() if line.startswith("+") and not line.startswith("+++"))
+@requires_node
+class ImmersiveSidebarButtonGuardTest(unittest.TestCase):
+    def test_shell_guards_sidebar_manager_without_engine_patch(self):
+        source = WINDOW_MODULE.read_text(encoding="utf-8")
+        self.assertIn(
+            'SidebarManager: "moz-src:///browser/components/sidebar/SidebarManager.sys.mjs"',
+            source,
+        )
+        self.assertIn("#keepVerticalTabsOnButtonRemoval()", source)
+        self.assertIn("this.#restoreSidebarRemoval?.();", source)
+        series = (ROOT / "browser" / "patches" / "series").read_text(encoding="utf-8")
+        self.assertNotIn("0018-", series)
 
+    def test_guard_preserves_vertical_tabs_in_immersive_and_delegates_outside(self):
+        source = WINDOW_MODULE.read_text(encoding="utf-8")
+        match = re.search(
+            r"#keepVerticalTabsOnButtonRemoval\(\)\s*\{(?P<body>.*?)\n  \}",
+            source,
+            re.S,
+        )
+        self.assertIsNotNone(match, "expected #keepVerticalTabsOnButtonRemoval() in NulavioWindow.sys.mjs")
+        body = match.group("body")
+        driver = f"""
+const PREF_IMMERSIVE = "nulavio.layout.immersive";
+const prefs = new Map([[PREF_IMMERSIVE, true]]);
+let placement = null;
+const nativeCalls = [];
+class FakeSidebarManager {{
+  async onWidgetRemoved(id) {{
+    nativeCalls.push(id);
+  }}
+}}
+const manager = new FakeSidebarManager();
+const lazy = {{
+  SidebarManager: manager,
+  CustomizableUI: {{ getPlacementOfWidget: () => placement }},
+}};
+globalThis.Services = {{
+  prefs: {{
+    getBoolPref: (k, d = false) => (prefs.has(k) ? prefs.get(k) : d),
+    setBoolPref: (k, v) => prefs.set(k, Boolean(v)),
+    prefIsLocked: () => false,
+  }},
+}};
+function install() {{{body}}}
+const restore = install();
 
-class ImmersiveSidebarButtonPatchTest(unittest.TestCase):
-    def test_patch_is_in_series_and_scoped_to_sidebar_manager(self):
-        series = [
-            line.strip()
-            for line in (ROOT / "browser" / "patches" / "series").read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
-        self.assertIn(PATCH_NAME, series)
-        patch_text = PATCH_PATH.read_text(encoding="utf-8")
-        files = set(re.findall(r"(?m)^\+\+\+ b/(\S+)", patch_text))
-        self.assertEqual(files, {"browser/components/sidebar/SidebarManager.sys.mjs"})
-        self.assertRegex(patch_text, r"(?m)^Owner: ")
-        self.assertRegex(patch_text, r"(?m)^Upstream: ")
+// 1. Removing sidebar-button in Immersive skips native switch and marks introduced pref.
+placement = null;
+await manager.onWidgetRemoved("sidebar-button");
+const afterRemove = {{
+  nativeCalls: [...nativeCalls],
+  introduced: prefs.get("browser.toolbarbuttons.introduced.sidebar-button") ?? null,
+}};
 
-    def test_patch_guards_on_widget_removed_with_existing_immersive_pref(self):
-        patch_text = PATCH_PATH.read_text(encoding="utf-8")
-        added = added_lines(patch_text)
-        # Only reads the existing Immersive pref (default false) and marks Firefox's own
-        # introduced pref so a first-session removal survives restart.
-        self.assertIn('Services.prefs.getBoolPref("nulavio.layout.immersive", false)', added)
-        self.assertIn('"browser.toolbarbuttons.introduced.sidebar-button"', added)
-        self.assertIn("return;", added)
-        # Purely additive: upstream lines of onWidgetRemoved remain untouched outside Immersive.
-        self.assertNotRegex(patch_text, r"(?m)^-(?!--)")
-        self.assertNotIn("setStringPref", added)
-        self.assertNotIn("addWidgetToArea", added)
+// 2. Moving sidebar-button to another area in Immersive neither triggers native nor marks introduced.
+prefs.delete("browser.toolbarbuttons.introduced.sidebar-button");
+placement = {{ area: "PersonalToolbar" }};
+await manager.onWidgetRemoved("sidebar-button");
+const afterMove = {{
+  nativeCalls: [...nativeCalls],
+  introduced: prefs.get("browser.toolbarbuttons.introduced.sidebar-button") ?? null,
+}};
+
+// 3. Removing another widget delegates to native immediately.
+placement = null;
+await manager.onWidgetRemoved("other-button");
+const afterOther = [...nativeCalls];
+
+// 4. Outside Immersive, removing sidebar-button delegates to native Firefox behaviour.
+prefs.set(PREF_IMMERSIVE, false);
+await manager.onWidgetRemoved("sidebar-button");
+const afterOutside = [...nativeCalls];
+
+// 5. Restoring on stop() removes the instance override and restores prototype method.
+const overriddenBefore = Object.prototype.hasOwnProperty.call(manager, "onWidgetRemoved");
+restore();
+const overriddenAfter = Object.prototype.hasOwnProperty.call(manager, "onWidgetRemoved");
+prefs.set(PREF_IMMERSIVE, true);
+await manager.onWidgetRemoved("sidebar-button");
+
+console.log(JSON.stringify({{
+  afterRemove,
+  afterMove,
+  afterOther,
+  afterOutside,
+  overriddenBefore,
+  overriddenAfter,
+  afterRestore: [...nativeCalls],
+}}));
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", driver],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["afterRemove"], {"nativeCalls": [], "introduced": True})
+        self.assertEqual(result["afterMove"], {"nativeCalls": [], "introduced": None})
+        self.assertEqual(result["afterOther"], ["other-button"])
+        self.assertEqual(result["afterOutside"], ["other-button", "sidebar-button"])
+        self.assertTrue(result["overriddenBefore"])
+        self.assertFalse(result["overriddenAfter"])
+        self.assertEqual(result["afterRestore"], ["other-button", "sidebar-button", "sidebar-button"])
 
 
 class ImmersiveRevealedToolbarsPaintCssTest(unittest.TestCase):
@@ -75,10 +157,10 @@ class ImmersiveRevealedToolbarsPaintCssTest(unittest.TestCase):
         self.assertNotIn("!important", body)
         self.assertNotRegex(body, r"#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(")
 
-    def test_adr_0009_documents_patch_0018_and_revealed_toolbars(self):
+    def test_adr_0009_documents_shell_guard_and_revealed_toolbars(self):
         adr = ADR_0009.read_text(encoding="utf-8")
         self.assertIn("#1490", adr)
-        self.assertIn("0018", adr)
+        self.assertIn("SidebarManager.onWidgetRemoved", adr)
         self.assertIn("#TabsToolbar", adr)
 
 
