@@ -85,6 +85,12 @@ The watcher's report (`--json`, schema 2) has, for each newer release: `version`
 
 What stays manual: reviewing the worktree's diff and landing the bump on `main` by pull request (CI refuses a pin the networking check's record does not name, so the two go together); rebasing a patch that no longer applies; signing with the real key and publishing (they need the key and the host); the security changelog entry; deciding about platform notes; any change to the pinned Mozilla key.
 
+### Responding to an upstream alert
+
+At the start of a session, check [open Firefox alerts](https://github.com/nulavio/nulavio/issues?q=is%3Aissue+is%3Aopen+label%3Aupstream-firefox). An alert marked `target-24h` takes [P0 priority](../process/issues.md#priority). Check for an existing owner and the [local timer](#local-timer-opt-in)'s pre-check before starting a build.
+
+When you take the update, comment on the issue with the start time and the status of the pre-check. If work stalls, record the blocker and who can take the next step. Include these times in the security changelog so the next [review of the engine choice](../adr/0001-engine-selection.md#firefox-release-review-on-2026-12-11) can distinguish time waiting for a response from time spent on the patch stack.
+
 ### Local timer (opt-in)
 
 Nothing installs or enables it. Before enabling: a local `main` branch to build from (the timer never fetches or pulls, so only code already in your clone runs), the Google Safe Browsing key at `~/.config/nulavio-build/google-safebrowsing.key` (mode 600, as for `build_nulavio.sh`), about 30 GiB free under `~/.cache/nulavio-build`, and a file `~/.config/nulavio-build/autobuild.env` with one line, `NULAVIO_REPO=/path/to/your/clone`. Then, from the clone:
