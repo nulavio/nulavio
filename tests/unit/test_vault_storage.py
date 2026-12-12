@@ -7304,6 +7304,9 @@ class InterruptedMigrationTest(StorageCase):
         for (at_p, what), (mounted, fields) in cases.items():
             for call_name, call in calls.items():
                 with self.subTest(at_p, mounted=what, call=call_name):
+                    # A lock refuses the link itself before looking up any mount (#1459). Recovery and
+                    # status still report the mount at the destination (#1189).
+                    lock_on_link = at_p == "a link" and call_name == "a lock request"
                     if at_p == "a link":
                         path.symlink_to(elsewhere)
                         words = "is a link to a folder where a file system is mounted"
@@ -7321,14 +7324,20 @@ class InterruptedMigrationTest(StorageCase):
 
                     try:
                         with (
-                            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda _t=table, **_kw: list(_t)),
+                            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda _t=table, **_kw: list(_t)) as mounts,
                             mock.patch.object(storage.subprocess, "run", side_effect=run),
                             contextlib.redirect_stderr(io.StringIO()),
                             self.assertRaises(storage.StorageError) as ctx,
                         ):
                             call()
                         self.assertEqual(ctx.exception.code, "storage-failed")
-                        self.assertIn(words, str(ctx.exception))
+                        if lock_on_link:
+                            mounts.assert_not_called()
+                            self.assertEqual(
+                                str(ctx.exception), f"profile folder '{path.name}' is a link; nothing was unmounted or changed"
+                            )
+                        else:
+                            self.assertIn(words, str(ctx.exception))
                         self.assertEqual(unmounts, [])
                         self.assertEqual(box.vault_path.read_bytes(), key)
                         self.assertEqual(sorted((p.name, p.read_text()) for p in staging.iterdir()), staged)
@@ -8281,7 +8290,10 @@ class RekeyTest(StorageCase):
                     with python(which), self.assertRaises(VaultError) as ctx:
                         request()
                     self.assertEqual(ctx.exception.code, "storage-failed")
-                    self.assertIn(f"could not check whether profile '{self.prof.name}' is mounted", str(ctx.exception))
+                    # The lock detects the link before looking for a mount or attempting recovery (#1459).
+                    self.assertEqual(
+                        str(ctx.exception), f"profile folder '{self.prof.name}' is a link; nothing was unmounted or changed"
+                    )
                     self.assertEqual(left(), was)
             with self.subTest(python=which, caller="nulavio run"):
                 stderr, stdout = io.StringIO(), io.StringIO()

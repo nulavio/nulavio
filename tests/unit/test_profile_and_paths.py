@@ -1692,7 +1692,7 @@ class ProfileTest(TempHome):
         self.lock_naming(prof, 999999999, made=time.time())  # the crashed engine's link: no such process here
         self.assertEqual(prof.running_pid(), tool.pid)  # in use
         with (
-            mock.patch.object(profiles, "container", return_value=box),
+            mock.patch.object(profiles, "_container", return_value=(box, False)),
             mock.patch.object(profiles, "_plain", return_value=False),
         ):
             with self.assertRaisesRegex(profile.ProfileInUse, "not signalled"):
@@ -1710,7 +1710,7 @@ class ProfileTest(TempHome):
         box = mock.Mock()
         box.mounted.return_value = True
         with (
-            mock.patch.object(profiles, "container", return_value=box),
+            mock.patch.object(profiles, "_container", return_value=(box, False)),
             mock.patch.object(profiles, "_plain", return_value=False),
         ):
             profiles.lock(prof, force=True, **kwargs)
