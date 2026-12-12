@@ -2321,6 +2321,67 @@ class VaultFolderTest(StorageCase):
                 self.assertIn(b"fuse.sshfs", table[-1])  # the user's SSHFS still mounted
                 self.assertEqual(stat.S_IMODE(os.stat(prof.path).st_mode), mode)
 
+    def test_a_lock_and_watcher_refuse_a_link_at_the_profile_folder_with_no_staging_entry(self):
+        # #1459: with no P.plaintext-migrating staging entry, lock() and autolock() followed a symlink at P through
+        # resolved_folder() and acted on whatever was mounted where it led. Both now refuse a link at P before any
+        # look at the mount table, any fusermount call, or any engine signal.
+        prof, _ = self.encrypted_profile("linked-p")
+        target = self.tmp / "elsewhere"
+        target.mkdir()
+        os.rename(prof.path, prof.path.with_name("linked-p-real"))
+        os.symlink(target, prof.path)
+        self.assertFalse(prof.path.with_name(prof.path.name + ".plaintext-migrating").exists())
+        table = [b"40 35 0:98 / " + mount_field(target) + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw"]
+        for name, call in (
+            ("lock", lambda: profiles.lock(prof, force=True)),
+            ("autolock", lambda: profiles.autolock(prof, grace=5, poll=0.01)),
+        ):
+            with (
+                self.subTest(name),
+                self._mount_table(*table) as fusermount,
+                mock.patch.object(storage, "mountinfo_lines", side_effect=AssertionError("mount table must not be read")),
+                mock.patch.object(profile.Profile, "running_pid", side_effect=AssertionError("engine must not be signalled")),
+            ):
+                with self.assertRaises(storage.StorageError) as ctx:
+                    call()
+                self.assertEqual(ctx.exception.code, "storage-failed")
+                self.assertEqual(fusermount, [])
+                self.assertTrue(prof.path.is_symlink())
+                self.assertEqual(os.readlink(prof.path), str(target))
+                self.assertTrue(target.is_dir())
+
+    def test_a_lock_keeps_its_vault_folder_refusal_when_the_link_goes_away_mid_lock(self):
+        # #1465: lock() checked P.vault in container(closing=True) and then asked _refused(box) again. If the P.vault
+        # link went away between those two looks while SSHFS covered the profile's volume, _refused() returned False
+        # and #1001's lock unmounted the user's SSHFS. One look in _container() now decides for the whole lock request.
+        prof = self._refused_vault_folder("vanishing-link")
+        root = storage.Container(prof.path).root
+        self.assertTrue(root.is_symlink())
+        table = [
+            b"40 35 0:98 / " + mount_field(prof.path) + b" rw,nosuid - fuse.gocryptfs /elsewhere/cipher rw",
+            b"41 40 0:99 / " + mount_field(prof.path) + b" rw,nosuid - fuse.sshfs host:/home rw",
+        ]
+        real_check = storage.Container.check_root
+
+        def check_root_then_remove(container_self):
+            try:
+                return real_check(container_self)
+            except storage.UnsafeVaultPath:
+                if container_self.root == root and root.is_symlink():
+                    root.unlink()  # P.vault link disappears immediately after container() refuses it
+                raise
+
+        with (
+            self._mount_table(live=table) as fusermount,
+            mock.patch.object(storage.Container, "check_root", check_root_then_remove),
+            mock.patch.object(profile.Profile, "running_pid", return_value=None),
+        ):
+            with self.assertRaises(profiles.OtherFileSystem):
+                profiles.lock(prof)
+            self.assertEqual(fusermount, [])
+            self.assertIn(b"fuse.sshfs", table[-1])
+            self.assertFalse(root.exists())
+
     def test_the_watcher_with_its_vault_folder_refused_stops_when_its_unmount_cannot_read_the_mount_table(self):
         # #1059: the watcher's unmount read the table leniently, so with it unreadable at that look (ENOMEM) no unmount
         # was tried and the watcher said it had locked the profile. That look is strict now. With P.vault refused, a
@@ -7243,6 +7304,9 @@ class InterruptedMigrationTest(StorageCase):
         for (at_p, what), (mounted, fields) in cases.items():
             for call_name, call in calls.items():
                 with self.subTest(at_p, mounted=what, call=call_name):
+                    # A lock refuses the link itself before looking up any mount (#1459). Recovery and
+                    # status still report the mount at the destination (#1189).
+                    lock_on_link = at_p == "a link" and call_name == "a lock request"
                     if at_p == "a link":
                         path.symlink_to(elsewhere)
                         words = "is a link to a folder where a file system is mounted"
@@ -7260,14 +7324,20 @@ class InterruptedMigrationTest(StorageCase):
 
                     try:
                         with (
-                            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda _t=table, **_kw: list(_t)),
+                            mock.patch.object(storage, "mountinfo_lines", side_effect=lambda _t=table, **_kw: list(_t)) as mounts,
                             mock.patch.object(storage.subprocess, "run", side_effect=run),
                             contextlib.redirect_stderr(io.StringIO()),
                             self.assertRaises(storage.StorageError) as ctx,
                         ):
                             call()
                         self.assertEqual(ctx.exception.code, "storage-failed")
-                        self.assertIn(words, str(ctx.exception))
+                        if lock_on_link:
+                            mounts.assert_not_called()
+                            self.assertEqual(
+                                str(ctx.exception), f"profile folder '{path.name}' is a link; nothing was unmounted or changed"
+                            )
+                        else:
+                            self.assertIn(words, str(ctx.exception))
                         self.assertEqual(unmounts, [])
                         self.assertEqual(box.vault_path.read_bytes(), key)
                         self.assertEqual(sorted((p.name, p.read_text()) for p in staging.iterdir()), staged)
@@ -8220,7 +8290,10 @@ class RekeyTest(StorageCase):
                     with python(which), self.assertRaises(VaultError) as ctx:
                         request()
                     self.assertEqual(ctx.exception.code, "storage-failed")
-                    self.assertIn(f"could not check whether profile '{self.prof.name}' is mounted", str(ctx.exception))
+                    # The lock detects the link before looking for a mount or attempting recovery (#1459).
+                    self.assertEqual(
+                        str(ctx.exception), f"profile folder '{self.prof.name}' is a link; nothing was unmounted or changed"
+                    )
                     self.assertEqual(left(), was)
             with self.subTest(python=which, caller="nulavio run"):
                 stderr, stdout = io.StringIO(), io.StringIO()
