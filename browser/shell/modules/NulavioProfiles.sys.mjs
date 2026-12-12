@@ -1321,7 +1321,7 @@ class NulavioProfilesClass {
       // service, or to a new one started on the profile's folder with an argument list, no shell.
       // "explicit": the band of the other profile does not credit the tab to a rule there (#785 review).
       // Its window alone (the menus' Profiles lists, the profile panel's "Open"): the engine's activation flag, which
-      // its launchInstance (Firefox 161.0.1) sends a running instance when there are no addresses, and otherwise
+      // its launchInstance (Firefox 162.0) sends a running instance when there are no addresses, and otherwise
       // starts the engine with, after "--profile <path>". Through sendOrStart, which knows which of the two it did
       // (#1334): only a start is held as a start in flight, so a window brought forward holds nothing, and a profile
       // closed after that starts again at its next launch. While a start of the profile is in flight it waits for that
