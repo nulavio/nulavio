@@ -34,13 +34,15 @@ A maintainer's tool with nothing to choose: the scenes, the languages, the frame
 the output directory are fixed below. What it does not try to handle (two runs at once, hostile
 captures, other hosts' fonts) is in docs/design/site-redesign.md.
 
-What a recording changes, all listed in the manifest: the window's ``remotecontrol`` attribute is
-removed (the striped address bar of automation); the cursor is drawn afterwards, because a headless
-window has no pointer, so hover states are not shown; from the last frame of the window a scene cuts from
-until the window it cuts to is ready to film, nothing is recorded (a cut between windows says so, with the
-real seconds counted from that last frame): the rest of a new instance starting and the script preparing
-its window, or of one already running opening the link, and a fixed pause after the page loads
-(``link-routed``); typing is shown at a fixed pace, one frame per key really typed.
+The manifest lists the edits. The script removes the window's ``remotecontrol`` attribute (the striped
+address bar of automation) and draws the cursor afterwards. A headless window has no pointer, so hover
+states are not shown. Typing is shown at a fixed pace, one frame per key really typed.
+
+The video holds the outgoing window's last frame until its final ``Recorder.watch`` call returns.
+``real_seconds_cut`` runs from that return to the call to ``Recorder.cut``, when the next window is ready
+to film. Nothing is recorded in that interval. It includes the rest of a new instance starting and the
+script preparing its window, or, in ``link-routed``, an instance already running opening the link, the
+script selecting its tab and a fixed pause after the page loads.
 """
 
 from __future__ import annotations
@@ -95,13 +97,14 @@ DOM_CHANGES = ["removed the remotecontrol attribute from each browser window's r
 EDITS = [
     "cursor and click ripples drawn on the frames afterwards (a headless window has no pointer; hover states are not shown)",
     "typing shown at a fixed pace of one frame per key, each key really typed into the field",
-    "after the last frame of the window the video cuts from, nothing is recorded until the window it cuts to is ready"
-    " to film; the real seconds cut count from that last frame and hold what comes after it: either the rest of a new"
-    " instance starting and the script preparing its window (its size, layout and fixture pages, then at least 2 s in"
-    " which the content blocker's button did not mark a tab as loaded before the blocker was ready, which does not"
-    " show that the blocker is installed), or the rest of one already running opening the link, the script selecting"
-    f" that tab and a fixed {ROUTED_SETTLE} s pause after the page loads, so the tab's loading animation is over; what"
-    " the browser did while the window the video cuts from was still filmed is not in them",
+    "the video holds the outgoing window's last frame until its final Recorder.watch call returns."
+    " The real seconds cut run from that return to Recorder.cut, when the next window is ready to film."
+    " During this interval nothing is recorded. The cut includes either the rest of a new instance starting and"
+    " the script preparing its window (its size, layout and fixture pages, then at least 2 s in which the content"
+    " blocker's button did not mark a tab as loaded before the blocker was ready, which does not show that the"
+    " blocker is installed), or the rest of an instance already running opening the link, the script selecting"
+    f" that tab and a fixed {ROUTED_SETTLE} s pause after the page loads, so the tab's loading animation is over."
+    " The cut excludes any start-up or routing while the outgoing window was still being filmed",
     f"the last frame is held for {TAIL} s at the end",
 ]
 
