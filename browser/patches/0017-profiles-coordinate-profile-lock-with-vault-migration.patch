@@ -21,6 +21,9 @@ With this patch (maintainer option A on #1037):
   profile lock that Profile.running_pid(strict=True) reads. Non-profile
   callers of nsProfileLock (nsRemoteService startup lock in /tmp,
   nsUpdateMutex, BackgroundTasks) are untouched.
+- A Bridge launching a user's profile shares its flock with the child.
+  The engine checks the same file, lock and staging state. Only the Bridge
+  removes the sibling after startup or rollback.
 - EnsureDirExists checks CanCreateProfileDir before creating a missing
   --profile directory so an engine start never recreates a folder just
   renamed to .plaintext-migrating.
@@ -37,10 +40,10 @@ Upstream: not applicable (Nulavio Vault migration lock coordination).
 ---
 diff --git a/toolkit/profile/NulavioMigrationLock.cpp b/toolkit/profile/NulavioMigrationLock.cpp
 new file mode 100644
-index 0000000..5325b07
+index 0000000..91d17d4
 --- /dev/null
 +++ b/toolkit/profile/NulavioMigrationLock.cpp
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,421 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -55,6 +58,7 @@ index 0000000..5325b07
 +#if defined(XP_UNIX)
 +#  include <errno.h>
 +#  include <fcntl.h>
++#  include <limits.h>
 +#  include <stdlib.h>
 +#  include <sys/file.h>
 +#  include <sys/stat.h>
@@ -212,6 +216,35 @@ index 0000000..5325b07
 +  return StagingStatus::Absent;
 +}
 +
++// A ProfileTarget keeps the migration lock until its child is ready or has
++// stopped. Reuse the same open file description only for this exact sibling.
++// The caller still takes flock and checks the inode again under the lock.
++int BridgeLockFd(const std::string& aLockPath) {
++  constexpr const char* key = "NULAVIO_AI_MIGRATION_FD";
++  const char* value = getenv(key);
++  if (!value || *value < '0' || *value > '9') {
++    return -1;
++  }
++  char* end = nullptr;
++  errno = 0;
++  const long number = strtol(value, &end, 10);
++  if (*end || errno || number < 3 || number > INT_MAX) {
++    return -1;
++  }
++  const int fd = static_cast<int>(number);
++  struct stat held, named;
++  if (fstat(fd, &held) != 0 || !S_ISREG(held.st_mode) ||
++      held.st_uid != geteuid() || lstat(aLockPath.c_str(), &named) != 0 ||
++      held.st_dev != named.st_dev || held.st_ino != named.st_ino) {
++    return -1;
++  }
++  // Consume the handoff once. Do not pass it to other processes.
++  if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || unsetenv(key) != 0) {
++    return -1;
++  }
++  return fd;
++}
++
 +}  // namespace
 +
 +MigrationLockStatus MigrationLockGuard::AcquirePath(const char* aProfilePath) {
@@ -223,13 +256,16 @@ index 0000000..5325b07
 +  }
 +
 +  for (int attempt = 0; attempt < kMaxInodeRetries; ++attempt) {
-+    int fd = -1;
-+    do {
-+      fd = open(paths.lockPath.c_str(),
-+                O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK |
-+                    O_NOCTTY,
-+                0600);
-+    } while (fd < 0 && errno == EINTR);
++    int fd = BridgeLockFd(paths.lockPath);
++    const bool fromBridge = fd >= 0;
++    if (!fromBridge) {
++      do {
++        fd = open(paths.lockPath.c_str(),
++                  O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK |
++                      O_NOCTTY,
++                  0600);
++      } while (fd < 0 && errno == EINTR);
++    }
 +
 +    if (fd < 0) {
 +      const int openErr = errno;
@@ -282,7 +318,11 @@ index 0000000..5325b07
 +      if (S_ISREG(named.st_mode) && named.st_dev == held.st_dev &&
 +          named.st_ino == held.st_ino) {
 +        mFd = fd;
-+        mLockPath = paths.lockPath;
++        // Only the parent Bridge unlinks a shared lock file. Closing our
++        // descriptor leaves its flock in force through readiness or rollback.
++        if (!fromBridge) {
++          mLockPath = paths.lockPath;
++        }
 +        mOwnsLock = true;
 +
 +        const StagingStatus st = CheckAllStagingAbsent(paths);
@@ -343,14 +383,6 @@ index 0000000..5325b07
 +    return MigrationLockStatus::Failed;
 +  }
 +
-+  const StagingStatus st = CheckAllStagingAbsent(paths);
-+  if (st == StagingStatus::Present) {
-+    return MigrationLockStatus::Staged;
-+  }
-+  if (st != StagingStatus::Absent) {
-+    return MigrationLockStatus::Failed;
-+  }
-+
 +  struct stat lockSt;
 +  if (lstat(paths.lockPath.c_str(), &lockSt) == 0) {
 +    // A migration lock file exists: acquire and release it to confirm it is
@@ -362,6 +394,14 @@ index 0000000..5325b07
 +  if (errno != ENOENT) {
 +    return MigrationLockStatus::Failed;
 +  }
++  const StagingStatus st = CheckAllStagingAbsent(paths);
++  if (st == StagingStatus::Present) {
++    return MigrationLockStatus::Staged;
++  }
++  if (st != StagingStatus::Absent) {
++    return MigrationLockStatus::Failed;
++  }
++
 +  return MigrationLockStatus::Acquired;
 +}
 +

@@ -19,11 +19,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "launcher"))
 sys.path.insert(0, str(ROOT / "scripts" / "build"))
 
+from nulavio_launcher import engine  # noqa: E402
+from nulavio_launcher.ai import workspace  # noqa: E402
 from nulavio_launcher import profile as prof_mod  # noqa: E402
 from nulavio_launcher.vault import storage  # noqa: E402
 
@@ -133,6 +136,20 @@ int main(int argc, char** argv) {
   }
   const std::string cmd = argv[1];
   const char* path = argv[2];
+
+  if (cmd == "bridge-start") {
+    MigrationLockGuard guard;
+    if (guard.AcquirePath(path) != MigrationLockStatus::Acquired ||
+        !guard.HoldsLockFile()) {
+      return 43;
+    }
+    guard.Release();
+    // A separate open must still see the Bridge's lock during startup.
+    if (guard.AcquirePath(path) != MigrationLockStatus::Busy) {
+      return 44;
+    }
+    return 42;  // simulate an engine that then fails to start
+  }
 
   if (cmd == "acquire") {
     MigrationLockGuard guard;
@@ -360,6 +377,50 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
             out[k] = v
         return out
 
+    def test_bridge_child_can_lock_the_profile_without_a_gap_before_rollback(self):
+        target = workspace.ProfileTarget(
+            "ag-1",
+            "Work",
+            self.profile_dir,
+            downloads_dir=self.tmp / "dl",
+            engine=engine.Engine(path=self.binary, version="161.0.1", vendor="Nulavio"),
+        )
+        self.addCleanup(target.stop)
+        command = [str(self.binary), "bridge-start", str(self.profile_dir)]
+        with (
+            mock.patch.object(engine, "require_nulavio"),
+            mock.patch.object(target, "command", return_value=command),
+            self.assertRaisesRegex(workspace.WorkspaceError, "engine exited with 42"),
+        ):
+            target.start(timeout=5)
+        self.assertFalse(self.lock_file.exists())
+        self.assertFalse((self.profile_dir / "user.js").exists())
+        self.assertEqual(self._run("acquire", self.profile_dir), {"status": "acquired", "holds": "1"})
+
+    def test_bridge_descriptor_must_lock_the_named_file_and_staging_still_refuses(self):
+        fd = storage._migration_lock(self.profile_dir, wait=False)
+        self.assertIsNotNone(fd)
+        self.addCleanup(storage._release, self.profile_dir, fd)
+
+        def start(passed):
+            result = subprocess.run(
+                [str(self.binary), "acquire", str(self.profile_dir)],
+                env={"NULAVIO_AI_MIGRATION_FD": str(passed)},
+                pass_fds=(passed,),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return result.stdout.strip()
+
+        with (self.tmp / "other").open("wb") as other, self.lock_file.open("r+b") as independent:
+            self.assertEqual(start(other.fileno()), "status=busy holds=0")
+            self.assertEqual(start(independent.fileno()), "status=busy holds=0")
+        self.staging.mkdir()
+        self.assertEqual(start(fd), "status=staged holds=0")
+        self.assertTrue(self.lock_file.is_file())
+        self.assertIsNone(storage._migration_lock(self.profile_dir, wait=False))
+
     def test_normal_acquire_and_release_cleans_up_lock_file(self):
         out = self._run("acquire", self.profile_dir)
         self.assertEqual(out, {"status": "acquired", "holds": "1"})
@@ -390,7 +451,7 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
         try:
             os.rename(self.profile_dir, self.staging)
             # Direct --profile P EnsureDirExists check must refuse to recreate P.
-            self.assertEqual(self._run("can-create", self.profile_dir), {"status": "staged"})
+            self.assertEqual(self._run("can-create", self.profile_dir), {"status": "busy"})
             self.assertFalse(self.profile_dir.exists())
             # Locking P while protection holds the lock refuses as busy.
             self.assertEqual(self._run("acquire", self.profile_dir), {"status": "busy", "holds": "0"})
@@ -406,12 +467,14 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
 
     def test_engine_wins_first_and_blocks_protection_until_profile_locks_owned(self):
         """#1037 ordering 2: engine takes _migration_lock first; launcher waits and then sees running_pid(strict=True)."""
-        proc = subprocess.Popen(
-            [str(self.binary), "hold-then-lock", str(self.profile_dir)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        proc = self.enterContext(
+            subprocess.Popen(
+                [str(self.binary), "hold-then-lock", str(self.profile_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
         )
         try:
             line = proc.stdout.readline().strip()
@@ -425,11 +488,13 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
 
             # Start a blocking launcher _migration_lock(wait=True) in a background thread:
             # it MUST stay blocked until the engine finishes acquiring .parentlock + lock symlink.
+            entering = threading.Event()
             acquired = threading.Event()
             seen_pid: list[int | None] = []
             launcher_fd: list[int | None] = []
 
             def launcher_waiter():
+                entering.set()
                 fd = storage._migration_lock(self.profile_dir, wait=True)
                 launcher_fd.append(fd)
                 try:
@@ -439,8 +504,7 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
 
             t = threading.Thread(target=launcher_waiter)
             t.start()
-            # Give the thread time to enter blocking flock().
-            time.sleep(0.15)
+            self.assertTrue(entering.wait(timeout=5))
             self.assertFalse(acquired.is_set(), "launcher must block while engine holds .migrating.lock")
 
             # Let engine acquire .parentlock + lock symlink and release .migrating.lock.
@@ -464,12 +528,14 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
 
     def test_engine_holds_migration_lock_across_fcntl_to_symlink_interval(self):
         """#1037 comment 3: .migrating.lock stays held between LockWithFcntl(.parentlock) and LockWithSymlink(lock)."""
-        proc = subprocess.Popen(
-            [str(self.binary), "hold-between-fcntl-and-symlink", str(self.profile_dir)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        proc = self.enterContext(
+            subprocess.Popen(
+                [str(self.binary), "hold-between-fcntl-and-symlink", str(self.profile_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
         )
         try:
             line = proc.stdout.readline().strip()
@@ -638,12 +704,14 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
 
     def test_concurrent_startup_already_in_progress_serializes_cleanly(self):
         """Two engines starting on the same profile serialize on .migrating.lock, then the second sees .parentlock."""
-        proc = subprocess.Popen(
-            [str(self.binary), "hold-then-lock", str(self.profile_dir)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        proc = self.enterContext(
+            subprocess.Popen(
+                [str(self.binary), "hold-then-lock", str(self.profile_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
         )
         try:
             line = proc.stdout.readline().strip()
@@ -676,12 +744,14 @@ class EngineMigrationLockBehaviourTest(unittest.TestCase):
 
     def test_recover_interrupted_coordinates_with_engine_holding_migration_and_profile_locks(self):
         """recover_interrupted sees MigrationRunning while engine holds .migrating.lock, then EngineOnProfile after."""
-        proc = subprocess.Popen(
-            [str(self.binary), "hold-then-lock", str(self.profile_dir)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        proc = self.enterContext(
+            subprocess.Popen(
+                [str(self.binary), "hold-then-lock", str(self.profile_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
         )
         try:
             line = proc.stdout.readline().strip()
